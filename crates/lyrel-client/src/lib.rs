@@ -100,7 +100,13 @@ fn dial(endpoint: &Endpoint) -> Result<Wire> {
         .context("Runtime endpoint unavailable, unauthenticated, or incompatible")
 }
 
-fn managed_endpoint(runtime: &Path, spec: &ManagedSsh, push: bool) -> Result<(Vec<u8>, Tunnel)> {
+fn managed_endpoint(
+    runtime: &Path,
+    spec: &ManagedSsh,
+    push: bool,
+    bootstrap: bool,
+    holder: Option<&str>,
+) -> Result<(Vec<u8>, Tunnel)> {
     let child = Command::new(runtime)
         .arg("--managed-ssh")
         .stdin(Stdio::piped())
@@ -113,13 +119,17 @@ fn managed_endpoint(runtime: &Path, spec: &ManagedSsh, push: bool) -> Result<(Ve
         .stdin
         .take()
         .context("missing managed SSH transport input")?;
+    let mut request = serde_json::to_value(spec)?;
     if push {
-        let mut request = serde_json::to_value(spec)?;
         request["prefer_push"] = serde_json::Value::Bool(true);
-        serde_json::to_writer(&mut input, &request)?;
-    } else {
-        serde_json::to_writer(&mut input, spec)?;
     }
+    if bootstrap {
+        request["bootstrap"] = serde_json::Value::Bool(true);
+    }
+    if let Some(holder) = holder {
+        request["holder"] = serde_json::Value::String(holder.to_owned());
+    }
+    serde_json::to_writer(&mut input, &request)?;
     input.flush()?;
     drop(input);
     let mut output = BufReader::new(
@@ -149,7 +159,24 @@ impl Client {
     }
 
     pub fn connect_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Self> {
-        let (advertisement, tunnel) = managed_endpoint(runtime, spec, false)?;
+        Self::connect_managed_with_options(runtime, spec, false, None)
+    }
+
+    pub fn connect_managed_bootstrap(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        holder: Option<&str>,
+    ) -> Result<Self> {
+        Self::connect_managed_with_options(runtime, spec, true, holder)
+    }
+
+    fn connect_managed_with_options(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        bootstrap: bool,
+        holder: Option<&str>,
+    ) -> Result<Self> {
+        let (advertisement, tunnel) = managed_endpoint(runtime, spec, false, bootstrap, holder)?;
         let endpoint = serde_json::from_slice(&advertisement)
             .context("managed Runtime endpoint unavailable or incompatible")?;
         let wire = dial(&endpoint)?;

@@ -17,7 +17,7 @@ function graph() {
     packages: [
       { name: 'lyrel', features: {}, dependencies: [dep('rusqlite', 'dev'), dep('lyrel-updater')] },
       { name: 'lyrel-server', dependencies: [workspaceDep('lyrel-core'), workspaceDep('lyrel-insights', 'dev')] },
-      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
+      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-client'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-protocol', dependencies: [] },
       { name: 'lyrel-conpty', dependencies: [] },
@@ -25,8 +25,10 @@ function graph() {
       { name: 'lyrel-transport', dependencies: [workspaceDep('lyrel-wire'), dep('hmac')] },
       { name: 'lyrel-client', dependencies: [workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire')] },
       { name: 'lyrel-holder', dependencies: [workspaceDep('lyrel-conpty'), workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), dep('portable-pty')] },
-      { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-vt')] },
+      { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-vt'), workspaceDep('lyrel-tsp'), workspaceDep('lyrel-luau')] },
       { name: 'lyrel-vt', dependencies: [workspaceDep('lyrel-wire'), dep('rio-vt')] },
+      { name: 'lyrel-tsp', dependencies: [] },
+      { name: 'lyrel-luau', dependencies: [] },
       { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-protocol'), dep('russh-sftp')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
@@ -39,7 +41,8 @@ function graph() {
       { name: 'lyrel-workbench-editor', dependencies: [dep('lyrel-ui-base'), dep('lyrel-document'), dep('lyrel-core')] },
     ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
-      ['lyrel-cli', new Set(['lyrel-protocol'])],
+      ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
+      ['lyrel-cli', new Set(['lyrel-protocol', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
       ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'rusqlite'])],
       ['lyrel-core', new Set(['lyrel-protocol', 'rusqlite'])],
       ['lyrel-protocol', new Set()],
@@ -47,8 +50,10 @@ function graph() {
       ['lyrel-transport', new Set(['lyrel-wire', 'hmac'])],
       ['lyrel-client', new Set(['lyrel-transport', 'lyrel-wire', 'hmac'])],
       ['lyrel-holder', new Set(['lyrel-conpty', 'lyrel-transport', 'lyrel-wire', 'hmac', 'portable-pty'])],
-      ['lyrel-runtime', new Set(['lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'hmac', 'rio-vt'])],
+      ['lyrel-runtime', new Set(['lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
       ['lyrel-vt', new Set(['lyrel-wire', 'rio-vt'])],
+      ['lyrel-tsp', new Set()],
+      ['lyrel-luau', new Set()],
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-protocol', 'lsp-types'])],
       ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
@@ -240,6 +245,29 @@ test('terminal may inherit GPUI LSP values but cannot declare its own LSP depend
   const input = graph();
   input.packages.find(pkg => pkg.name === 'lyrel-terminal').dependencies.push(dep('lsp-types'));
   assert.deepEqual(check(input), ['lyrel-terminal declares a direct production dependency on lsp-types']);
+});
+
+test('rejects linking L1 crates into lyrel-cli, lyrel-client, or lyrel-app', () => {
+  const input = graph();
+  input.normal.get('lyrel-cli').add('lyrel-runtime');
+  input.normal.get('lyrel-cli').add('lyrel-holder');
+  input.normal.get('lyrel-cli').add('lyrel-vt');
+  input.normal.get('lyrel-client').add('lyrel-vt');
+  input.normal.get('lyrel').add('lyrel-runtime');
+  input.normal.get('lyrel').add('lyrel-holder');
+  input.normal.get('lyrel').add('lyrel-vt');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-cli reaches lyrel-runtime through normal dependencies',
+    'lyrel-cli reaches lyrel-holder through normal dependencies',
+    'lyrel-cli reaches lyrel-vt through normal dependencies',
+    'lyrel-client reaches lyrel-vt through normal dependencies',
+    'lyrel reaches lyrel-runtime through normal dependencies',
+    'lyrel reaches lyrel-holder through normal dependencies',
+    'lyrel reaches lyrel-vt through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
 });
 
 test('keeps shared fixtures out of production and build dependency declarations', () => {

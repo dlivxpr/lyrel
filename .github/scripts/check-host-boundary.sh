@@ -176,6 +176,18 @@ src/ui/next_terminal/transport_gate.rs|use std::fs::File;
 src/ui/next_terminal/transport_gate.rs|std::fs::read(&fixture.draft)
 src/ui/next_terminal/transport_gate.rs|std::fs::read(&draft)
 
+# Declarative shell layouts (`<config_dir>/layouts/*.json`), safe-mode recovery
+# state (`<config_dir>/recovery-state.json`), and local `--shot --out <path>`
+# PNG capture belong strictly to this desktop app's local config/CLI paths,
+# never to a remote or local workspace tree.
+src/ui/shell_layout.rs|std::fs::read_to_string(&candidate)
+src/ui/shell_layout.rs|std::fs::read_to_string(&as_path)
+src/ui/shell_layout.rs|std::fs::read_dir(&layouts_dir)
+src/ui/shell_layout.rs|std::fs::create_dir_all(config_dir)
+src/ui/shell_layout.rs|std::fs::write(&path, json)
+src/ui/shell_layout.rs|std::fs::create_dir_all(parent)
+src/ui/shell_layout.rs|std::fs::metadata(&opts.out)
+
 # LSP fixtures are excluded through their actual cfg(test) module declaration.
 EOF
 )

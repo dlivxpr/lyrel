@@ -321,6 +321,13 @@ impl Terminal {
         self.modes.contains(TerminalModes::ALT_SCREEN)
     }
 
+    pub(crate) fn cursor_anchor(&self) -> u64 {
+        self.screen
+            .lines
+            .get(self.screen.caret.row)
+            .map_or(0, |line| line.position.anchor)
+    }
+
     pub(crate) fn swap_screen(&mut self, alternate: bool) {
         if self.alternate() == alternate {
             return;

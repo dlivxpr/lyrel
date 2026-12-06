@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::Result;
 use serde_json::json;
 
@@ -5,13 +7,38 @@ use super::{Outcome, report};
 use crate::address::{self, Context};
 use crate::backend::Backend;
 use crate::cli::CaptureArgs;
-use crate::{output, screen};
+use crate::{next, output, screen};
 
 pub(super) fn capture(
     args: CaptureArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    {
+        let target_str = match args.target.as_deref() {
+            Some(t) => t.to_owned(),
+            None => next::resolve_block_id(None)?.to_string(),
+        };
+        let terminal = next::resolve_terminal(&mut client, &target_str)?;
+        let rendered = next::capture_terminal_text(&mut client, terminal, args.scrollback)?;
+        let bytes = rendered.len();
+        let text = match args.tail {
+            Some(keep) => last_lines(&rendered, keep as usize),
+            None => rendered,
+        };
+        return report(
+            text.clone(),
+            json!({
+                "target": target_str,
+                "terminal": terminal,
+                "text": text,
+                "bytes": bytes,
+            }),
+        );
+    }
     let pane = address::pane_or_context(args.target.as_deref(), ctx)?;
     let segments = backend.capture(pane, args.scrollback)?;
     // How much the replay actually carried, counted before anything renders or

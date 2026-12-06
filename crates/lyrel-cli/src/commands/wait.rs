@@ -1,5 +1,8 @@
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
+use lyrel_wire::agent::WaitFilter;
 use serde_json::json;
 
 use super::target::fetch_machine;
@@ -7,6 +10,7 @@ use super::{Outcome, Report, report};
 use crate::address::{self, Context};
 use crate::backend::Backend;
 use crate::cli::{WaitArgs, WaitState};
+use crate::next;
 
 /// The one verb that *blocks*: poll until the watched pane reaches a requested
 /// state, then report it. This is what turns the CLI into an orchestration tool
@@ -26,7 +30,66 @@ use crate::cli::{WaitArgs, WaitState};
 /// --plain`), survives a server restart mid-wait, and needs no cursor
 /// management. At the default 500ms interval an agent wait costs one aggregate
 /// control request per tick — the same request `lyrel agents` makes once.
-pub(super) fn wait(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn wait(
+    args: WaitArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    {
+        return wait_next_v3(args, &mut client);
+    }
+    wait_legacy(args, ctx, backend)
+}
+
+fn parse_wait_filter(raw: &str) -> Result<WaitFilter> {
+    match raw.trim() {
+        "any" => Ok(WaitFilter::Any),
+        "process_exited" => Ok(WaitFilter::ProcessExited),
+        "turn_completed" => Ok(WaitFilter::TurnCompleted),
+        "block_closed" => Ok(WaitFilter::BlockClosed),
+        "terminal_hibernated" => Ok(WaitFilter::TerminalHibernated),
+        other => bail!(
+            "unknown wait filter '{other}'; expected one of: any, process_exited, turn_completed, block_closed, terminal_hibernated"
+        ),
+    }
+}
+
+fn wait_next_v3(args: WaitArgs, client: &mut lyrel_client::PushClient) -> Result<Outcome> {
+    let block_id = next::resolve_block_id(args.target.as_deref())?;
+    let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
+    let mut filters = Vec::new();
+    for raw in &args.filter {
+        filters.push(parse_wait_filter(raw)?);
+    }
+    let result = client.agent_wait(block_id, args.since_cursor, timeout_ms, filters)?;
+    let human = format!(
+        "{}  state={:?}  task_gen={}  source={:?}  freshness={:?}  cursor={}  events={}\n",
+        result.snapshot.block_id,
+        result.snapshot.state,
+        result.snapshot.task_gen,
+        result.snapshot.source,
+        result.snapshot.freshness,
+        result.cursor,
+        result.events.len()
+    );
+    let json_val = serde_json::to_value(&result)?;
+    if result.timed_out && args.since_cursor.is_some() {
+        Ok(Outcome::Exit(
+            124,
+            Report {
+                human,
+                json: json_val,
+            },
+        ))
+    } else {
+        report(human, json_val)
+    }
+}
+
+fn wait_legacy(args: WaitArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     use lyrel_protocol::core::cli_agent::AgentStatus;
     use std::time::{Duration, Instant};
 

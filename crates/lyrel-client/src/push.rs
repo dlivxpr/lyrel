@@ -6,16 +6,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::agent::{
+    AgentRequest, AgentResponse, BlockActivityState, BlockLifecycleSnapshot, InboxSnapshot,
+    PtyTokenGrant, PtyTokenScope, ResumeStatus, SendMode, SendOutcome, SenderIdentity, WaitFilter,
+    WaitResult,
+};
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
+use lyrel_wire::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
-    MAX_STREAMED_FILE,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION_V2,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
     Terminal, ViewportResources,
+};
+use lyrel_wire::workspace::{
+    BlockId, OpReceipt, WorkspaceId, WorkspaceLayout, WorkspaceMutation, WorkspaceRequest,
+    WorkspaceResponse, WorkspaceSummary,
 };
 
 use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
@@ -40,15 +50,30 @@ pub enum PushNotice {
         outcome: Result<ResourceContent>,
     },
     MappingWithdrawn(uuid::Uuid),
+    Surface(SurfaceFrame),
+}
+
+enum BulkKind {
+    SurfaceSnapshot { seq: u64 },
+    Blob { mime: Option<String> },
+}
+
+struct BytesDownload {
+    kind: BulkKind,
+    total_bytes: usize,
+    data: Vec<u8>,
+    acknowledged: usize,
 }
 
 enum Incoming {
     Control(Control),
     Display(Display),
     Event(Event),
+    Surface(SurfaceFrame),
     Input(ClientResponse),
     Image(ImageRef, Result<ResourceContent>),
     ImageProgress,
+    BulkDone(BulkKind, Vec<u8>),
 }
 
 struct Upload {
@@ -89,6 +114,7 @@ pub struct PushClient {
     input_deficit: usize,
     upload: Option<Upload>,
     download: Option<Download>,
+    bytes_download: Option<BytesDownload>,
     _tunnel: Option<Tunnel>,
     attachment_id: Option<uuid::Uuid>,
 }
@@ -96,6 +122,425 @@ pub struct PushClient {
 impl PushClient {
     pub fn connect(state: &Path) -> Result<Self> {
         Self::dial(&Endpoint::push_runtime(state)?, None)
+    }
+
+    pub fn connect_v2(state: &Path) -> Result<Self> {
+        let endpoint = Endpoint::push_runtime(state)?;
+        let wire = endpoint
+            .connect_push_version(VERSION_V2)
+            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+        Ok(Self::from_wire(wire, None))
+    }
+
+    pub fn protocol_version(&self) -> u16 {
+        self.wire.version()
+    }
+
+    pub fn send_surface(&mut self, frame: &SurfaceFrame) -> Result<()> {
+        Ok(self.wire.send(SURFACE, frame)?)
+    }
+
+    pub fn send_surface_paint_ack(&mut self, surface_id: String, seq: u64) -> Result<()> {
+        self.send_surface(&SurfaceFrame::PaintAck { surface_id, seq })
+    }
+
+    pub fn send_surface_event(
+        &mut self,
+        surface_id: String,
+        event: serde_json::Value,
+    ) -> Result<()> {
+        self.send_surface(&SurfaceFrame::Event { surface_id, event })
+    }
+
+    pub fn set_surface_visibility(&mut self, visible: bool) -> Result<()> {
+        self.send_surface(&SurfaceFrame::Visibility { visible })
+    }
+
+    /// Streams a surface recovery snapshot (up to 64 MiB) over 16 KiB `BULK` fragments.
+    pub fn read_surface_snapshot(&mut self, surface_id: String) -> Result<(u64, Vec<u8>)> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::ReadSurfaceSnapshot {
+                surface_id: surface_id.clone(),
+            },
+        )?;
+        let header = match self.control()? {
+            Control::SurfaceSnapshot {
+                surface_id: got,
+                result,
+            } if got == surface_id => result.map_err(anyhow::Error::msg)?,
+            _ => bail!("expected surface snapshot header"),
+        };
+        if header.bytes == 0 {
+            return Ok((header.seq, Vec::new()));
+        }
+        if header.bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
+            bail!("surface snapshot exceeds 64 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::SurfaceSnapshot { seq: header.seq },
+            total_bytes: header.bytes,
+            data: Vec::with_capacity(header.bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::SurfaceSnapshot { seq, .. }, data) => {
+                    return Ok((seq, data));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("surface snapshot bulk transfer timed out")
+    }
+
+    /// Streams a TSP Blob (up to 16 MiB) over 16 KiB `BULK` fragments.
+    pub fn read_blob(&mut self, blob_id: String) -> Result<(Option<String>, Vec<u8>)> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::ReadBlob {
+                blob_id: blob_id.clone(),
+            },
+        )?;
+        let header = match self.control()? {
+            Control::Blob {
+                blob_id: got,
+                result,
+            } if got == blob_id => result.map_err(anyhow::Error::msg)?,
+            _ => bail!("expected blob header"),
+        };
+        if header.bytes == 0 {
+            return Ok((header.mime, Vec::new()));
+        }
+        if header.bytes > lyrel_wire::push::MAX_STREAMED_FILE {
+            bail!("blob exceeds 16 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::Blob { mime: header.mime },
+            total_bytes: header.bytes,
+            data: Vec::with_capacity(header.bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::Blob { mime, .. }, data) => {
+                    return Ok((mime, data));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("blob bulk transfer timed out")
+    }
+
+    pub fn api_list(&mut self) -> Result<ApiCatalog> {
+        self.wire.send(CONTROL, &Command::ApiList)?;
+        match self.control()? {
+            Control::ApiList(catalog) => Ok(catalog),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected runtime API catalog")
+            }
+            _ => bail!("expected runtime API catalog"),
+        }
+    }
+
+    pub fn list_host_blocks(&mut self) -> Result<Vec<lyrel_wire::push::HostBlockInfo>> {
+        self.wire.send(CONTROL, &Command::ListHostBlocks)?;
+        match self.control()? {
+            Control::HostBlocks(blocks) => Ok(blocks),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected host blocks list")
+            }
+            _ => bail!("expected host blocks list"),
+        }
+    }
+
+    pub fn api_describe(&mut self, method: impl Into<String>) -> Result<Option<MethodDescriptor>> {
+        self.wire.send(
+            CONTROL,
+            &Command::ApiDescribe {
+                method: method.into(),
+            },
+        )?;
+        match self.control()? {
+            Control::ApiDescribe(descriptor) => Ok(descriptor),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected runtime method descriptor")
+            }
+            _ => bail!("expected runtime method descriptor"),
+        }
+    }
+
+    pub fn workspace_request(&mut self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
+        self.wire.send(CONTROL, &Command::Workspace(request))?;
+        match self.control()? {
+            Control::Workspace(response) => Ok(response),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected workspace response")
+            }
+            _ => bail!("expected workspace response"),
+        }
+    }
+
+    pub fn list_workspaces(&mut self) -> Result<Vec<WorkspaceSummary>> {
+        match self.workspace_request(WorkspaceRequest::List)? {
+            WorkspaceResponse::Listed { workspaces } => Ok(workspaces),
+            _ => bail!("expected workspace list"),
+        }
+    }
+
+    pub fn workspace_snapshot(&mut self, workspace_id: WorkspaceId) -> Result<WorkspaceLayout> {
+        match self.workspace_request(WorkspaceRequest::Snapshot { workspace_id })? {
+            WorkspaceResponse::Snapshot { layout } => Ok(layout),
+            _ => bail!("expected workspace snapshot"),
+        }
+    }
+
+    pub fn mutate_workspace(&mut self, mutation: WorkspaceMutation) -> Result<OpReceipt> {
+        match self.workspace_request(WorkspaceRequest::Mutate { mutation })? {
+            WorkspaceResponse::Receipt { receipt } => Ok(receipt),
+            _ => bail!("expected workspace receipt"),
+        }
+    }
+
+    pub fn workspace_receipt(
+        &mut self,
+        workspace_id: WorkspaceId,
+        op_id: uuid::Uuid,
+    ) -> Result<Option<OpReceipt>> {
+        match self.workspace_request(WorkspaceRequest::GetReceipt {
+            workspace_id,
+            op_id,
+        })? {
+            WorkspaceResponse::ReceiptLookup { receipt } => Ok(receipt),
+            _ => bail!("expected workspace receipt lookup"),
+        }
+    }
+
+    pub fn agent_request(&mut self, request: AgentRequest) -> Result<AgentResponse> {
+        self.wire.send(CONTROL, &Command::Agent(request))?;
+        match self.control()? {
+            Control::Agent(response) => Ok(response),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected agent response")
+            }
+            _ => bail!("expected agent response"),
+        }
+    }
+
+    pub fn inbox_deliver(
+        &mut self,
+        target_block: BlockId,
+        body: impl Into<String>,
+        kind: Option<String>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<(u64, u64, SenderIdentity)> {
+        match self.agent_request(AgentRequest::InboxDeliver {
+            target_block,
+            body: body.into(),
+            kind,
+            metadata,
+        })? {
+            AgentResponse::InboxDelivered {
+                message_id,
+                dropped_count,
+                sender,
+            } => Ok((message_id, dropped_count, sender)),
+            _ => bail!("expected InboxDelivered response"),
+        }
+    }
+
+    pub fn inbox_read(
+        &mut self,
+        block_id: BlockId,
+        consume: bool,
+        limit: Option<usize>,
+    ) -> Result<InboxSnapshot> {
+        match self.agent_request(AgentRequest::InboxRead {
+            block_id,
+            consume,
+            limit,
+        })? {
+            AgentResponse::Inbox(snapshot) => Ok(snapshot),
+            _ => bail!("expected Inbox response"),
+        }
+    }
+
+    pub fn inbox_ack(
+        &mut self,
+        block_id: BlockId,
+        message_ids: Vec<u64>,
+        up_to_id: Option<u64>,
+    ) -> Result<(usize, usize)> {
+        match self.agent_request(AgentRequest::InboxAck {
+            block_id,
+            message_ids,
+            up_to_id,
+        })? {
+            AgentResponse::InboxAcked { acked, remaining } => Ok((acked, remaining)),
+            _ => bail!("expected InboxAcked response"),
+        }
+    }
+
+    pub fn agent_send(
+        &mut self,
+        target_block: BlockId,
+        text: impl Into<String>,
+        mode: SendMode,
+    ) -> Result<SendOutcome> {
+        match self.agent_request(AgentRequest::Send {
+            target_block,
+            text: text.into(),
+            mode,
+        })? {
+            AgentResponse::Sent(outcome) => Ok(outcome),
+            _ => bail!("expected Sent response"),
+        }
+    }
+
+    pub fn grant_pty_token(
+        &mut self,
+        scope: PtyTokenScope,
+        ttl_secs: Option<u64>,
+    ) -> Result<PtyTokenGrant> {
+        match self.agent_request(AgentRequest::GrantPtyToken { scope, ttl_secs })? {
+            AgentResponse::PtyTokenGranted(grant) => Ok(grant),
+            _ => bail!("expected PtyTokenGranted response"),
+        }
+    }
+
+    pub fn revoke_pty_token(&mut self, token_id: uuid::Uuid) -> Result<bool> {
+        match self.agent_request(AgentRequest::RevokePtyToken { token_id })? {
+            AgentResponse::PtyTokenRevoked { revoked } => Ok(revoked),
+            _ => bail!("expected PtyTokenRevoked response"),
+        }
+    }
+
+    pub fn request_pty_confirm(
+        &mut self,
+        target_block: BlockId,
+        submit: bool,
+        preview: impl Into<String>,
+    ) -> Result<uuid::Uuid> {
+        match self.agent_request(AgentRequest::RequestPtyConfirm {
+            target_block,
+            submit,
+            preview: preview.into(),
+        })? {
+            AgentResponse::PtyConfirmRequested { confirm_id } => Ok(confirm_id),
+            _ => bail!("expected PtyConfirmRequested response"),
+        }
+    }
+
+    pub fn respond_pty_confirm(&mut self, confirm_id: uuid::Uuid, approved: bool) -> Result<bool> {
+        match self.agent_request(AgentRequest::RespondPtyConfirm {
+            confirm_id,
+            approved,
+        })? {
+            AgentResponse::PtyConfirmResponded { approved, .. } => Ok(approved),
+            _ => bail!("expected PtyConfirmResponded response"),
+        }
+    }
+
+    pub fn register_editable_draft(&mut self, block_id: BlockId) -> Result<()> {
+        match self.agent_request(AgentRequest::RegisterEditableDraft { block_id })? {
+            AgentResponse::EditableDraftRegistered { .. } => Ok(()),
+            _ => bail!("expected EditableDraftRegistered response"),
+        }
+    }
+
+    pub fn read_editable_draft(&mut self, block_id: BlockId) -> Result<(String, bool)> {
+        match self.agent_request(AgentRequest::ReadEditableDraft { block_id })? {
+            AgentResponse::EditableDraft {
+                text, submitted, ..
+            } => Ok((text, submitted)),
+            _ => bail!("expected EditableDraft response"),
+        }
+    }
+
+    pub fn report_hook(
+        &mut self,
+        block_id: BlockId,
+        state: BlockActivityState,
+        message: Option<String>,
+        exit_code: Option<i32>,
+        turn_completed: bool,
+    ) -> Result<BlockLifecycleSnapshot> {
+        match self.agent_request(AgentRequest::ReportHook {
+            block_id,
+            state,
+            message,
+            exit_code,
+            turn_completed,
+        })? {
+            AgentResponse::HookRecorded(snap) => Ok(snap),
+            _ => bail!("expected HookRecorded response"),
+        }
+    }
+
+    pub fn agent_wait(
+        &mut self,
+        block_id: BlockId,
+        since_cursor: Option<u64>,
+        timeout_ms: u64,
+        filter: Vec<WaitFilter>,
+    ) -> Result<WaitResult> {
+        match self.agent_request(AgentRequest::Wait {
+            block_id,
+            since_cursor,
+            timeout_ms,
+            filter,
+        })? {
+            AgentResponse::Wait(result) => Ok(result),
+            _ => bail!("expected Wait response"),
+        }
+    }
+
+    pub fn restrict_scopes(&mut self, scopes: &[PermissionScope]) -> Result<Vec<PermissionScope>> {
+        self.wire.send(
+            CONTROL,
+            &Command::RestrictScopes {
+                scopes: scopes.to_vec(),
+            },
+        )?;
+        match self.control()? {
+            Control::ScopesRestricted { scopes } => Ok(scopes),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected ScopesRestricted response")
+            }
+            _ => bail!("expected ScopesRestricted response"),
+        }
+    }
+
+    pub fn list_agents(&mut self) -> Result<Vec<BlockLifecycleSnapshot>> {
+        match self.agent_request(AgentRequest::ListAgents)? {
+            AgentResponse::Agents { agents } => Ok(agents),
+            _ => bail!("expected Agents response"),
+        }
+    }
+
+    pub fn resume_status(&mut self, terminal: Terminal) -> Result<ResumeStatus> {
+        match self.agent_request(AgentRequest::ResumeStatus { terminal })? {
+            AgentResponse::ResumeStatus(status) => Ok(status),
+            _ => bail!("expected ResumeStatus response"),
+        }
     }
 
     pub fn prefer_local(state: &Path, terminal: Terminal) -> Result<Option<Self>> {
@@ -123,7 +568,24 @@ impl PushClient {
     }
 
     pub fn prefer_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Option<Self>> {
-        let (endpoints, tunnel) = managed_endpoint(runtime, spec, true)?;
+        Self::prefer_managed_with_options(runtime, spec, false, None)
+    }
+
+    pub fn prefer_managed_bootstrap(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        holder: Option<&str>,
+    ) -> Result<Option<Self>> {
+        Self::prefer_managed_with_options(runtime, spec, true, holder)
+    }
+
+    fn prefer_managed_with_options(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        bootstrap: bool,
+        holder: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let (endpoints, tunnel) = managed_endpoint(runtime, spec, true, bootstrap, holder)?;
         let endpoints: lyrel_transport::PublicEndpoints = serde_json::from_slice(&endpoints)
             .context("managed Runtime endpoint unavailable or incompatible")?;
         endpoints
@@ -136,8 +598,12 @@ impl PushClient {
     fn dial(endpoint: &Endpoint, tunnel: Option<Tunnel>) -> Result<Self> {
         let wire = endpoint
             .connect_push()
-            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
-        Ok(Self {
+            .context("Next Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+        Ok(Self::from_wire(wire, tunnel))
+    }
+
+    fn from_wire(wire: Mux, tunnel: Option<Tunnel>) -> Self {
+        Self {
             wire,
             notices: VecDeque::new(),
             screen: None,
@@ -154,9 +620,10 @@ impl PushClient {
             input_deficit: 0,
             upload: None,
             download: None,
+            bytes_download: None,
             _tunnel: tunnel,
             attachment_id: None,
-        })
+        }
     }
 
     pub fn attach(
@@ -383,6 +850,7 @@ impl PushClient {
                     return Ok(Some(PushNotice::Image { image, outcome }));
                 }
                 Incoming::ImageProgress => continue,
+                Incoming::BulkDone(_, _) => continue,
                 Incoming::Event(event) => {
                     let previous = self.delivered_event.context("event before attachment")?;
                     if event.cursor.stream != previous.stream
@@ -393,6 +861,7 @@ impl PushClient {
                     self.delivered_event = Some(event.cursor);
                     return Ok(Some(PushNotice::Event(event)));
                 }
+                Incoming::Surface(surface) => return Ok(Some(PushNotice::Surface(surface))),
                 Incoming::Display(display) => {
                     let base_revision = display.base_rev;
                     let revision = display.screen.rev;
@@ -631,39 +1100,60 @@ impl PushClient {
             },
             DISPLAY => Incoming::Display(decode_payload(payload)?),
             EVENTS => Incoming::Event(decode_payload(payload)?),
+            SURFACE => Incoming::Surface(decode_payload(payload)?),
             BULK => {
-                let download = self
-                    .download
-                    .as_mut()
-                    .context("unsolicited terminal image fragment")?;
-                let header = download
-                    .header
-                    .context("image fragment before its header")?;
-                if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
-                    bail!("invalid terminal image fragment length");
-                }
-                download.pixels.extend_from_slice(payload);
-                let received = download.pixels.len();
-                if received == header.bytes
-                    || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
-                {
-                    self.wire
-                        .send(CONTROL, &Command::ImageCredit { received })?;
-                    download.acknowledged = received;
-                }
-                if received == header.bytes {
-                    let download = self.download.take().unwrap();
-                    Incoming::Image(
-                        download.image,
-                        Ok(ResourceContent::Pixels {
-                            width: header.width,
-                            height: header.height,
-                            channels: header.channels,
-                            bytes: download.pixels,
-                        }),
-                    )
+                if let Some(dl) = self.bytes_download.as_mut() {
+                    if payload.is_empty() || dl.data.len() + payload.len() > dl.total_bytes {
+                        bail!("invalid bulk fragment length");
+                    }
+                    dl.data.extend_from_slice(payload);
+                    let received = dl.data.len();
+                    if received == dl.total_bytes
+                        || received - dl.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                    {
+                        self.wire.send(CONTROL, &Command::BulkCredit { received })?;
+                        dl.acknowledged = received;
+                    }
+                    if received == dl.total_bytes {
+                        let done = self.bytes_download.take().unwrap();
+                        Incoming::BulkDone(done.kind, done.data)
+                    } else {
+                        Incoming::ImageProgress
+                    }
                 } else {
-                    Incoming::ImageProgress
+                    let download = self
+                        .download
+                        .as_mut()
+                        .context("unsolicited terminal image fragment")?;
+                    let header = download
+                        .header
+                        .context("image fragment before its header")?;
+                    if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
+                        bail!("invalid terminal image fragment length");
+                    }
+                    download.pixels.extend_from_slice(payload);
+                    let received = download.pixels.len();
+                    if received == header.bytes
+                        || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                    {
+                        self.wire
+                            .send(CONTROL, &Command::ImageCredit { received })?;
+                        download.acknowledged = received;
+                    }
+                    if received == header.bytes {
+                        let download = self.download.take().unwrap();
+                        Incoming::Image(
+                            download.image,
+                            Ok(ResourceContent::Pixels {
+                                width: header.width,
+                                height: header.height,
+                                channels: header.channels,
+                                bytes: download.pixels,
+                            }),
+                        )
+                    } else {
+                        Incoming::ImageProgress
+                    }
                 }
             }
             _ => bail!("unknown terminal channel {channel}"),

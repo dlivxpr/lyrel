@@ -290,6 +290,76 @@ fn apply_config_dir_arg(args: &[std::ffi::OsString]) {
     }
 }
 
+pub(crate) fn safe_mode_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == std::ffi::OsStr::new("--safe-mode"))
+}
+
+pub(crate) fn shot_options_from(
+    args: &[std::ffi::OsString],
+) -> Option<anyhow::Result<crate::ui::shell_layout::OffscreenShotOptions>> {
+    if !args.iter().any(|arg| arg == std::ffi::OsStr::new("--shot")) {
+        return None;
+    }
+    let mut out = None::<std::path::PathBuf>;
+    let mut layout = None::<String>;
+    let mut width = 1280u32;
+    let mut height = 800u32;
+    let mut config_dir = None::<std::path::PathBuf>;
+    let mut safe_mode = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == std::ffi::OsStr::new("--safe-mode") {
+            safe_mode = true;
+        } else if let Some(val) = strip_os_arg_prefix(arg, "--out=") {
+            out = Some(val.into());
+        } else if arg == std::ffi::OsStr::new("--out") {
+            i += 1;
+            out = args.get(i).map(Into::into);
+        } else if let Some(val) = strip_os_arg_prefix(arg, "--layout=") {
+            layout = val.to_str().map(str::to_owned);
+        } else if arg == std::ffi::OsStr::new("--layout") {
+            i += 1;
+            layout = args.get(i).and_then(|v| v.to_str().map(str::to_owned));
+        } else if let Some(val) = strip_os_arg_prefix(arg, "--width=") {
+            if let Some(Ok(parsed)) = val.to_str().map(str::parse::<u32>) {
+                width = parsed;
+            }
+        } else if arg == std::ffi::OsStr::new("--width") {
+            i += 1;
+            if let Some(Ok(parsed)) = args.get(i).and_then(|v| v.to_str()).map(str::parse::<u32>) {
+                width = parsed;
+            }
+        } else if let Some(val) = strip_os_arg_prefix(arg, "--height=") {
+            if let Some(Ok(parsed)) = val.to_str().map(str::parse::<u32>) {
+                height = parsed;
+            }
+        } else if arg == std::ffi::OsStr::new("--height") {
+            i += 1;
+            if let Some(Ok(parsed)) = args.get(i).and_then(|v| v.to_str()).map(str::parse::<u32>) {
+                height = parsed;
+            }
+        } else if let Some(val) = strip_os_arg_prefix(arg, "--config-dir=") {
+            config_dir = Some(val.into());
+        } else if arg == std::ffi::OsStr::new("--config-dir") {
+            i += 1;
+            config_dir = args.get(i).map(Into::into);
+        }
+        i += 1;
+    }
+    let Some(out) = out else {
+        return Some(Err(anyhow::anyhow!("--shot requires --out <path>")));
+    };
+    Some(Ok(crate::ui::shell_layout::OffscreenShotOptions {
+        out,
+        layout,
+        width,
+        height,
+        config_dir,
+        safe_mode,
+    }))
+}
+
 fn open_path_from(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
@@ -701,6 +771,11 @@ pub fn run() {
         isolate_updated_legacy_config();
     }
     apply_config_dir_arg(&args);
+    // Parsed before reading any user layout (`~/.config/lyrel/layouts/*.json`)
+    // or plugin (`~/.config/lyrel/plugins/`): Safe Mode mounts the compiled-in
+    // default layout, shows a persistent recovery banner, writes only to
+    // `recovery-state.json`, and never mutates user config.
+    let safe_mode = safe_mode_from(args.iter().cloned());
 
     let daemon = args
         .iter()
@@ -737,6 +812,21 @@ pub fn run() {
     if daemon {
         if crate::daemon::server::run_daemon().is_err() {
             std::process::exit(1);
+        }
+        return;
+    }
+
+    if let Some(shot_res) = shot_options_from(&args) {
+        match shot_res.and_then(|opts| crate::ui::shell_layout::render_offscreen_shot(&opts)) {
+            Ok(report) => {
+                if let Ok(json) = serde_json::to_string(&report) {
+                    println!("{json}");
+                }
+            }
+            Err(err) => {
+                eprintln!("lyrel --shot failed: {err:#}");
+                std::process::exit(1);
+            }
         }
         return;
     }
@@ -918,6 +1008,8 @@ pub fn run() {
         // The load above is reused rather than re-read: reading the same
         // file twice at launch would report the same failure twice.
         cx.set_global(config);
+        crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
+        crate::ui::window_plugins::WindowPluginRuntime::install(cx);
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_core::host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
@@ -1395,6 +1487,21 @@ mod argument_tests {
 
         let equals = config_dir_from([OsString::from("--config-dir=C:\\cfg")].into_iter());
         assert_eq!(equals, Some(PathBuf::from("C:\\cfg")));
+    }
+
+    #[test]
+    fn safe_mode_flag_detected_before_loading_user_config() {
+        assert!(super::safe_mode_from(
+            ["--config-dir", "/cfg", "--safe-mode"]
+                .into_iter()
+                .map(OsString::from),
+        ));
+        assert!(!super::safe_mode_from(
+            ["--config-dir", "/cfg", "--open-path", "/work"]
+                .into_iter()
+                .map(OsString::from),
+        ));
+        assert!(!super::safe_mode_from(std::iter::empty()));
     }
 
     #[cfg(windows)]

@@ -57,6 +57,9 @@ impl Grid {
     pub fn cursor(&self, size: Size) -> Cursor {
         self.terminal.cursor(size)
     }
+    pub fn cursor_anchor(&self) -> u64 {
+        self.terminal.cursor_anchor()
+    }
     pub fn modes(&self) -> TerminalModes {
         self.terminal.modes
     }

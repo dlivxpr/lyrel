@@ -4,10 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use base64::Engine as _;
 use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint};
 use lyrel_wire::holder::{
-    Decision, Event, Evidence, HistoryPreparation, Position, Request, Response, TRANSFER_FILE,
-    Writer,
+    Decision, Event, Evidence, HistoryPreparation, MEMORY_HANDOVER_CHUNK_BYTES, Position, Request,
+    Response, TRANSFER_FILE, Writer,
 };
 use lyrel_wire::terminal::{
     ClientResponse, HistoryRange, Process, RecoveryIssue, RecoveryReason, STATE_VERSION, Terminal,
@@ -41,7 +42,7 @@ impl Replay {
         self.cost += event.checkpoint_cost();
         match event {
             Event::Output { start, bytes } => {
-                self.grid.feed(start, &bytes, false);
+                self.grid.feed(start, &bytes, false, None);
             }
             Event::Resize { size, .. } => self.grid.resize(size),
         }
@@ -263,8 +264,10 @@ impl Runtime {
                 frozen: false,
             };
             let known_issue = local.recovery_issue.clone();
+            let tsp_issue = local.tsp_integrity_issue();
             let exact = participant.exception.is_none();
-            if exact && participant.logical {
+            let use_memory = exact && local.needs_memory_handover();
+            if exact && (participant.logical || use_memory) {
                 if local.begin_history_preparation().is_err() {
                     drop(local);
                     let evidence = participant.evidence().ok();
@@ -280,15 +283,17 @@ impl Runtime {
                     participant.cold_pages.extend(cold.readable_pages());
                 }
             }
-            let logical = (exact && participant.logical)
+            let memory_handover = use_memory.then(|| local.memory_handover_payload());
+            let logical = (exact && !use_memory && participant.logical)
                 .then(|| local.logical_checkpoint())
                 .flatten();
-            let checkpoint = (exact && !participant.logical)
+            let checkpoint = (exact && !use_memory && !participant.logical)
                 .then(|| local.checkpoint())
                 .flatten();
-            let at = logical
+            let at = memory_handover
                 .as_ref()
-                .map(|(checkpoint, _)| checkpoint.through)
+                .and_then(|res| res.as_ref().ok().map(|(through, _, _)| *through))
+                .or_else(|| logical.as_ref().map(|(checkpoint, _)| checkpoint.through))
                 .or_else(|| checkpoint.as_ref().map(|checkpoint| checkpoint.through))
                 .unwrap_or(Position::INITIAL);
             drop(local);
@@ -312,7 +317,15 @@ impl Runtime {
                     blockers.push(issue);
                     continue;
                 }
-                if participant.logical && logical.is_none() {
+                if let Some(reason) = tsp_issue {
+                    blockers.push(participant.issue(reason, Some(&evidence), None));
+                    continue;
+                }
+                if let Some(Err(reason)) = &memory_handover {
+                    blockers.push(participant.issue(*reason, Some(&evidence), None));
+                    continue;
+                }
+                if !use_memory && participant.logical && logical.is_none() {
                     blockers.push(participant.issue(
                         RecoveryReason::CheckpointQuota,
                         Some(&evidence),
@@ -323,7 +336,7 @@ impl Runtime {
                 if !at.covers(evidence.first_kept) {
                     let missing = (at.next_needed < evidence.first_kept.next_needed)
                         .then_some(at.next_needed..evidence.first_kept.next_needed);
-                    let reason = if participant.logical {
+                    let reason = if participant.logical || use_memory {
                         RecoveryReason::PinnedQuota
                     } else if checkpoint.is_none() {
                         RecoveryReason::CheckpointQuota
@@ -336,6 +349,25 @@ impl Runtime {
                     continue;
                 }
             }
+            let memory_transfer = memory_handover.and_then(|res| {
+                let (through, bytes, mut grid) = res.ok()?;
+                let pin = HistoryPreparation {
+                    terminal: id,
+                    from: participant.verified,
+                    through: participant.verified,
+                    allowance,
+                };
+                if through == pin.from {
+                    grid.pin_history(allowance);
+                }
+                participant.replay = Some(Replay {
+                    grid,
+                    at: through,
+                    pin,
+                    cost: bytes.len(),
+                });
+                Some((through, bytes))
+            });
             let logical = logical.map(|(checkpoint, mut grid)| {
                 let pin = HistoryPreparation {
                     terminal: id,
@@ -356,26 +388,90 @@ impl Runtime {
             });
             preparation.participants.push(participant);
             let participant = preparation.participants.last().unwrap();
-            let request = match logical {
-                Some(checkpoint) => Request::PrepareLogical {
+            if let Some((through, bytes)) = memory_transfer {
+                let sha256 = lyrel_tsp::blob_sha256_hex(&bytes);
+                let begin = participant.rpc(&Request::PrepareMemoryBegin {
                     writer: participant.writer,
                     target,
-                    pin_from: checkpoint.through,
-                    checkpoint,
-                },
-                None => Request::PrepareTransfer {
-                    writer: participant.writer,
-                    target,
-                    checkpoint,
-                    allow_inexact: participant.exception.is_some(),
-                },
-            };
-            if !matches!(participant.rpc(&request), Ok(Response::Prepared)) {
-                blockers.push(participant.issue(
-                    RecoveryReason::HolderUnavailable,
-                    Some(&evidence),
-                    None,
-                ));
+                    through,
+                    total_bytes: bytes.len(),
+                    sha256,
+                });
+                match begin {
+                    Ok(Response::Done) => {
+                        let mut offset = 0usize;
+                        let mut chunk_ok = true;
+                        while offset < bytes.len() {
+                            let end = (offset + MEMORY_HANDOVER_CHUNK_BYTES).min(bytes.len());
+                            let data = base64::engine::general_purpose::STANDARD
+                                .encode(&bytes[offset..end]);
+                            if !matches!(
+                                participant.rpc(&Request::PrepareMemoryChunk {
+                                    writer: participant.writer,
+                                    target,
+                                    offset,
+                                    data,
+                                }),
+                                Ok(Response::Done)
+                            ) {
+                                chunk_ok = false;
+                                break;
+                            }
+                            offset = end;
+                        }
+                        if !chunk_ok
+                            || !matches!(
+                                participant.rpc(&Request::PrepareMemoryCommit {
+                                    writer: participant.writer,
+                                    target,
+                                }),
+                                Ok(Response::Prepared)
+                            )
+                        {
+                            blockers.push(participant.issue(
+                                RecoveryReason::HolderUnavailable,
+                                Some(&evidence),
+                                None,
+                            ));
+                        }
+                    }
+                    Ok(Response::Error { code, .. }) if code == "MemoryHandoverQuota" => {
+                        blockers.push(participant.issue(
+                            RecoveryReason::CheckpointQuota,
+                            Some(&evidence),
+                            None,
+                        ));
+                    }
+                    _ => {
+                        blockers.push(participant.issue(
+                            RecoveryReason::HolderUnavailable,
+                            Some(&evidence),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                let request = match logical {
+                    Some(checkpoint) => Request::PrepareLogical {
+                        writer: participant.writer,
+                        target,
+                        pin_from: checkpoint.through,
+                        checkpoint,
+                    },
+                    None => Request::PrepareTransfer {
+                        writer: participant.writer,
+                        target,
+                        checkpoint,
+                        allow_inexact: participant.exception.is_some(),
+                    },
+                };
+                if !matches!(participant.rpc(&request), Ok(Response::Prepared)) {
+                    blockers.push(participant.issue(
+                        RecoveryReason::HolderUnavailable,
+                        Some(&evidence),
+                        None,
+                    ));
+                }
             }
         }
         if !blockers.is_empty() {

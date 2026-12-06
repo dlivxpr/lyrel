@@ -1,0 +1,20 @@
+[package]
+name = "lyrel-luau"
+version.workspace = true
+edition.workspace = true
+description = "Dual-half sandboxed Luau plugin runtime, capability manifest, static checker, and quota guard for Lyrel"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+mlua = { version = "0.10", default-features = false, features = ["luau", "vendored", "serialize", "send"] }
+serde.workspace = true
+serde_json.workspace = true
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

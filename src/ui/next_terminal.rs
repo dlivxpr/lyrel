@@ -7,6 +7,7 @@ mod grid;
 mod input;
 #[cfg(feature = "test-support")]
 pub(crate) mod transport_gate;
+mod tsp;
 
 pub(super) use self::connection::connect_local;
 pub(super) use self::document::{document_writer, register_document_route};
@@ -47,6 +48,14 @@ impl EventEmitter<Closed> for NextTerminal {}
 pub(crate) struct SleepChanged(pub(crate) bool);
 impl EventEmitter<SleepChanged> for NextTerminal {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingPtyConfirm {
+    confirm_id: uuid::Uuid,
+    sender_label: String,
+    submit: bool,
+    preview: String,
+}
+
 pub struct NextTerminal {
     focus: FocusHandle,
     commands: Sender<Command>,
@@ -58,6 +67,9 @@ pub struct NextTerminal {
     #[cfg(feature = "test-support")]
     gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
+    tsp: tsp::TspSurfaceStore,
+    program_status: Option<lyrel_wire::push::ProgramStatusSnapshot>,
+    pending_pty_confirms: Vec<PendingPtyConfirm>,
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
@@ -114,6 +126,9 @@ impl NextTerminal {
             #[cfg(feature = "test-support")]
             gate: None,
             graphics: Arc::default(),
+            tsp: tsp::TspSurfaceStore::default(),
+            program_status: None,
+            pending_pty_confirms: Vec::new(),
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
@@ -125,8 +140,31 @@ impl NextTerminal {
         }
     }
 
+    fn respond_pty_confirm(
+        &mut self,
+        confirm_id: uuid::Uuid,
+        approved: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_pty_confirms
+            .retain(|item| item.confirm_id != confirm_id);
+        self.send(
+            Command::RespondPtyConfirm {
+                confirm_id,
+                approved,
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
     pub(crate) fn focus(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_surface_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.send(Command::SurfaceVisibility(visible), cx);
     }
 
     pub(crate) fn identity(&self) -> Option<Terminal> {
@@ -182,7 +220,49 @@ impl NextTerminal {
             Event::Reliable(lyrel_wire::push::Change::Controller(controller), client) => {
                 if let Some((screen, _)) = &mut self.live {
                     screen.controlling = client.is_some() && client == controller;
+                    if !screen.controlling {
+                        self.pending_pty_confirms.clear();
+                    }
                 }
+            }
+            Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
+                self.program_status = Some(status);
+            }
+            Event::Reliable(
+                lyrel_wire::push::Change::PtyConfirmRequest {
+                    confirm_id,
+                    sender,
+                    submit,
+                    preview,
+                    ..
+                },
+                _,
+            ) => {
+                if self.controller()
+                    && !self
+                        .pending_pty_confirms
+                        .iter()
+                        .any(|item| item.confirm_id == confirm_id)
+                {
+                    let sender_label = sender
+                        .block_id
+                        .map(|b| format!("block:{b}"))
+                        .unwrap_or_else(|| sender.client_id.to_string());
+                    self.pending_pty_confirms.push(PendingPtyConfirm {
+                        confirm_id,
+                        sender_label,
+                        submit,
+                        preview,
+                    });
+                }
+            }
+            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(_), _)
+            | Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
+            Event::Surface(frame) => {
+                self.tsp.apply_frame(frame);
+            }
+            Event::SurfaceSnapshot(bytes) => {
+                self.tsp.apply_snapshot_bytes(&bytes);
             }
             Event::Closed => {
                 self.closed = true;
@@ -428,12 +508,15 @@ impl Render for NextTerminal {
         } else {
             t(L10nKey::PaneReadOnlyObserver).to_string()
         };
+        let alt_screen = screen.is_some_and(|s| s.modes.contains(TerminalModes::ALT_SCREEN));
         let rows = if viewing_history {
             self.history.clone()
         } else {
-            self.live
+            let raw = self
+                .live
                 .as_ref()
-                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone())
+                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone());
+            self.tsp.visible_rows(&raw, alt_screen)
         };
         let cursor = (!viewing_history)
             .then(|| screen.map(|screen| screen.cursor))
@@ -444,6 +527,10 @@ impl Render for NextTerminal {
             .filter(|_| !viewing_history)
             .zip(self.painted.as_ref())
             .map(|(screen, painted)| (screen.rev, painted.clone()));
+        let surface_paint_receipt = (!viewing_history)
+            .then(|| self.painted.clone())
+            .flatten()
+            .map(|painted| (self.tsp.paintable_seqs(), painted));
         #[cfg(feature = "test-support")]
         let gate = self.gate.clone();
         let grid = grid::canvas(
@@ -476,6 +563,9 @@ impl Render for NextTerminal {
                 }
                 if let Some((revision, painted)) = paint_receipt {
                     painted.record(revision);
+                }
+                if let Some((seqs, painted)) = surface_paint_receipt {
+                    painted.record_surfaces(&seqs);
                 }
             },
         );
@@ -623,7 +713,96 @@ impl Render for NextTerminal {
             .when_some(self.error.clone(), |view, error| {
                 view.child(div().px_2().text_sm().text_color(theme.danger).child(error))
             })
-            .child(grid)
+            .when(
+                controlling && !self.pending_pty_confirms.is_empty(),
+                |view| {
+                    let mut stack = div()
+                        .id("next-pty-confirm-banner")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.warning)
+                        .bg(theme.secondary);
+                    for req in self.pending_pty_confirms.clone() {
+                        let id_approve = format!("next-pty-confirm-approve-{}", req.confirm_id);
+                        let id_deny = format!("next-pty-confirm-deny-{}", req.confirm_id);
+                        let confirm_id = req.confirm_id;
+                        let submit_tag = if req.submit { " [Enter]" } else { "" };
+                        let summary = format!(
+                            "PTY injection request from {}{}: {}",
+                            req.sender_label, submit_tag, req.preview
+                        );
+                        stack = stack.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(summary)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(id_approve))
+                                                .primary()
+                                                .xsmall()
+                                                .label(message("Approve", "批准"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.respond_pty_confirm(confirm_id, true, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(id_deny))
+                                                .danger()
+                                                .xsmall()
+                                                .label(message("Deny", "拒绝"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.respond_pty_confirm(confirm_id, false, cx);
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                    view.child(stack)
+                },
+            )
+            .when(!self.tsp.is_empty(), |view| {
+                let commands = self.commands.clone();
+                let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
+                    let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
+                });
+                let entity = cx.entity().downgrade();
+                let toggle_raw: tsp::LensToggleSink = Arc::new(move |surface_id, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.tsp.toggle_lens_raw(&surface_id);
+                        cx.notify();
+                    });
+                });
+                view.child(tsp::render_tsp_surfaces(
+                    &self.tsp,
+                    controlling,
+                    sink,
+                    Some(toggle_raw),
+                    cx,
+                ))
+            })
+            .child(if self.tsp.has_active_screen() {
+                // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.
+                div()
+                    .h(gpui_kit::px(0.0))
+                    .overflow_hidden()
+                    .child(grid)
+                    .into_any_element()
+            } else {
+                grid.into_any_element()
+            })
     }
 }
 
@@ -650,4 +829,199 @@ pub(crate) fn launch(
         cwd,
         size: INITIAL_SIZE,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use lyrel_wire::agent::SenderIdentity;
+    use lyrel_wire::push::Change;
+    use lyrel_wire::terminal::{Cursor, HistoryRange, Precision, TerminalModes};
+    use uuid::Uuid;
+
+    fn test_screen(controlling: bool) -> Screen {
+        Screen {
+            terminal: Terminal {
+                id: Uuid::new_v4(),
+                generation: Uuid::new_v4(),
+            },
+            process: Process::Running { pid: 1 },
+            precision: Precision::Exact,
+            history: HistoryRange { first: 0, end: 0 },
+            retained_output: None,
+            holder_memory_lost: false,
+            hibernated: false,
+            controlling,
+            rev: 1,
+            geometry_rev: 1,
+            size: INITIAL_SIZE,
+            viewport: INITIAL_SIZE,
+            cursor: Cursor {
+                col: 0,
+                row: 0,
+                visible: true,
+                shape: Default::default(),
+            },
+            modes: TerminalModes::default(),
+            resume_verified: false,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn pty_confirm_banner_is_controller_only_and_dispatches_approve_and_deny(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(16);
+        let confirm_approve = Uuid::new_v4();
+        let confirm_deny = Uuid::new_v4();
+        let sender = SenderIdentity {
+            client_id: Uuid::new_v4(),
+            terminal: None,
+            block_id: Some(Uuid::new_v4()),
+        };
+
+        let (view, cx_window) = cx.add_window_view(|_window, cx| NextTerminal {
+            focus: cx.focus_handle(),
+            commands: commands_tx,
+            identity: None,
+            route: Route::Local,
+            recipe: None,
+            live: Some((test_screen(false), Arc::from([]))),
+            painted: None,
+            #[cfg(feature = "test-support")]
+            gate: None,
+            graphics: Arc::default(),
+            tsp: tsp::TspSurfaceStore::default(),
+            program_status: None,
+            pending_pty_confirms: Vec::new(),
+            history: Arc::from([]),
+            history_pending: false,
+            size: INITIAL_SIZE,
+            font_size: 13.0,
+            error: None,
+            marked_text: String::new(),
+            connected: true,
+            closed: false,
+        });
+
+        // 1. Non-controller observer ignores PtyConfirmRequest.
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(
+                        Change::PtyConfirmRequest {
+                            confirm_id: confirm_approve,
+                            target_block: Uuid::new_v4(),
+                            sender: sender.clone(),
+                            submit: true,
+                            preview: "rm -rf /tmp/demo".into(),
+                        },
+                        None,
+                    ),
+                    window,
+                    cx,
+                );
+                assert!(
+                    this.pending_pty_confirms.is_empty(),
+                    "observer must ignore PtyConfirmRequest"
+                );
+            });
+        });
+
+        // 2. Promote to controller, receive two confirmation requests, approve one and deny one.
+        let client_id = Uuid::new_v4();
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(Change::Controller(Some(client_id)), Some(client_id)),
+                    window,
+                    cx,
+                );
+                assert!(this.controller());
+
+                this.accept(
+                    Event::Reliable(
+                        Change::PtyConfirmRequest {
+                            confirm_id: confirm_approve,
+                            target_block: Uuid::new_v4(),
+                            sender: sender.clone(),
+                            submit: true,
+                            preview: "echo approve".into(),
+                        },
+                        Some(client_id),
+                    ),
+                    window,
+                    cx,
+                );
+                this.accept(
+                    Event::Reliable(
+                        Change::PtyConfirmRequest {
+                            confirm_id: confirm_deny,
+                            target_block: Uuid::new_v4(),
+                            sender: sender.clone(),
+                            submit: false,
+                            preview: "echo deny".into(),
+                        },
+                        Some(client_id),
+                    ),
+                    window,
+                    cx,
+                );
+                assert_eq!(this.pending_pty_confirms.len(), 2);
+
+                this.respond_pty_confirm(confirm_approve, true, cx);
+                this.respond_pty_confirm(confirm_deny, false, cx);
+                assert!(this.pending_pty_confirms.is_empty());
+            });
+        });
+
+        // Verify both Approve and Deny commands were dispatched (ignoring any initial Resize).
+        let mut confirm_replies = Vec::new();
+        while let Ok(cmd) = commands_rx.try_recv() {
+            if let Command::RespondPtyConfirm {
+                confirm_id,
+                approved,
+            } = cmd
+            {
+                confirm_replies.push((confirm_id, approved));
+            }
+        }
+        assert_eq!(
+            confirm_replies,
+            vec![(confirm_approve, true), (confirm_deny, false)]
+        );
+
+        // 3. Losing controller role clears any pending confirmation prompts.
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(
+                        Change::PtyConfirmRequest {
+                            confirm_id: Uuid::new_v4(),
+                            target_block: Uuid::new_v4(),
+                            sender: sender.clone(),
+                            submit: false,
+                            preview: "pending".into(),
+                        },
+                        Some(client_id),
+                    ),
+                    window,
+                    cx,
+                );
+                assert_eq!(this.pending_pty_confirms.len(), 1);
+                this.accept(
+                    Event::Reliable(Change::Controller(None), Some(client_id)),
+                    window,
+                    cx,
+                );
+                assert!(!this.controller());
+                assert!(this.pending_pty_confirms.is_empty());
+            });
+        });
+    }
 }

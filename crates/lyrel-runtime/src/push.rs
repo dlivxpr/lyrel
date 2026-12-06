@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
+use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
-    Attachment, BULK, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, Gap,
+    Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
+    DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, SURFACE, SURFACE_MAX_BYTES,
+    SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
 use uuid::Uuid;
@@ -260,7 +262,46 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
     runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
+struct BytesDownload {
+    data: Vec<u8>,
+    sent: usize,
+    received: usize,
+}
+
+impl BytesDownload {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            sent: 0,
+            received: 0,
+        }
+    }
+
+    fn acknowledge(&mut self, received: usize) -> Result<bool> {
+        anyhow::ensure!(
+            received > self.received && received <= self.sent,
+            "invalid bulk delivery credit"
+        );
+        self.received = received;
+        Ok(received == self.data.len())
+    }
+
+    fn queue(&mut self, wire: &mut Mux) -> Result<bool> {
+        let end = (self.sent + FRAGMENT_BYTES)
+            .min(self.data.len())
+            .min(self.received + BULK_WINDOW);
+        if end == self.sent {
+            return Ok(false);
+        }
+        wire.queue_bytes(BULK, &self.data[self.sent..end])?;
+        self.sent = end;
+        Ok(true)
+    }
+}
+
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
+    let protocol_version = wire.version();
+    let mut allowed_scopes: HashSet<PermissionScope> = PermissionScope::ALL.into_iter().collect();
     let mut delivery = None::<Delivery>;
     let mut displays = Displays::default();
     let mut initial = None;
@@ -271,7 +312,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut upload = None::<Upload>;
     let mut committing = None::<(Uuid, Receiver<ClientResponse>)>;
     let mut download = None::<Download<'_>>;
+    let mut bytes_download = None::<BytesDownload>;
     let mut bulk_due = false;
+    let mut surface_cursor: u64 = 0;
+    let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -282,228 +326,387 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
         {
             progressed = true;
             match channel {
-                CONTROL => match decode_payload(payload)? {
-                    Command::Attach {
-                        terminal,
-                        viewport,
-                        resume,
-                    } if view.is_none() => {
-                        let (response, active) = Operation::run(
-                            runtime,
-                            id,
-                            view,
-                            ClientRequest::Attach { terminal, viewport },
-                        );
-                        operation = Some(active);
-                        if let ClientResponse::Frame(frame) = response {
-                            let attached = view.as_mut().unwrap();
-                            let (info, confirmed_bytes, replay_end, frame) = with_source(
+                CONTROL => {
+                    let command: Command = decode_payload(payload)?;
+                    if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
+                        && !allowed_scopes.contains(&scope)
+                    {
+                        reply = Some(Control::Reply(Runtime::error(
+                            "PermissionDenied",
+                            format!(
+                                "connection does not hold required permission scope '{}'",
+                                scope.as_str()
+                            ),
+                        )));
+                        continue;
+                    }
+                    match command {
+                        Command::RestrictScopes { scopes } => {
+                            let requested: HashSet<PermissionScope> = scopes.into_iter().collect();
+                            allowed_scopes.retain(|scope| requested.contains(scope));
+                            let active: Vec<PermissionScope> = PermissionScope::ALL
+                                .into_iter()
+                                .filter(|scope| allowed_scopes.contains(scope))
+                                .collect();
+                            reply = Some(Control::ScopesRestricted { scopes: active });
+                        }
+                        Command::Attach {
+                            terminal,
+                            viewport,
+                            resume,
+                        } if view.is_none() => {
+                            let (response, active) = Operation::run(
                                 runtime,
-                                attached.terminal,
                                 id,
-                                |source, journal, controller| {
-                                    let resumed = resume.and_then(|cursor| {
-                                        journal.position(cursor).map(|offset| (cursor, offset))
-                                    });
-                                    let (cursor, confirmed_bytes) =
-                                        resumed.unwrap_or((journal.head, journal.bytes));
-                                    let gap =
-                                        resume.filter(|_| resumed.is_none()).map(|requested| Gap {
-                                            requested,
-                                            process: source.process.clone(),
-                                            controller,
+                                view,
+                                ClientRequest::Attach { terminal, viewport },
+                            );
+                            operation = Some(active);
+                            if let ClientResponse::Frame(frame) = response {
+                                let attached = view.as_mut().unwrap();
+                                let (info, confirmed_bytes, replay_end, frame) = with_source(
+                                    runtime,
+                                    attached.terminal,
+                                    id,
+                                    |source, journal, controller| {
+                                        let resumed = resume.and_then(|cursor| {
+                                            journal.position(cursor).map(|offset| (cursor, offset))
                                         });
-                                    let frame = if attached.previous.as_ref().is_some_and(
-                                        |(_, revision, _)| *revision == source.revision,
-                                    ) {
-                                        frame
-                                    } else {
-                                        attached.frame_from(source, 0)
-                                    };
-                                    Ok((
-                                        Attachment {
-                                            client: id,
-                                            cursor,
-                                            gap,
-                                            reliable_bytes: runtime.reliable_bytes,
-                                            logical_history: true,
-                                        },
-                                        confirmed_bytes,
-                                        journal.bytes,
-                                        frame,
-                                    ))
+                                        let (cursor, confirmed_bytes) =
+                                            resumed.unwrap_or((journal.head, journal.bytes));
+                                        let gap =
+                                            resume.filter(|_| resumed.is_none()).map(|requested| {
+                                                Gap {
+                                                    requested,
+                                                    process: source.process.clone(),
+                                                    controller,
+                                                }
+                                            });
+                                        let frame = if attached.previous.as_ref().is_some_and(
+                                            |(_, revision, _)| *revision == source.revision,
+                                        ) {
+                                            frame
+                                        } else {
+                                            attached.frame_from(source, 0)
+                                        };
+                                        Ok((
+                                            Attachment {
+                                                client: id,
+                                                cursor,
+                                                gap,
+                                                reliable_bytes: runtime.reliable_bytes,
+                                                logical_history: true,
+                                            },
+                                            confirmed_bytes,
+                                            journal.bytes,
+                                            frame,
+                                        ))
+                                    },
+                                )?;
+                                delivery = Some(Delivery {
+                                    confirmed: info.cursor,
+                                    confirmed_bytes,
+                                    sent: info.cursor.sequence,
+                                    sent_bytes: confirmed_bytes,
+                                    replay_end,
+                                    limit: info.reliable_bytes as u64,
+                                });
+                                initial = Some(frame);
+                                if protocol_version >= PUSH_V3
+                                    && let Ok(handle) = runtime.terminal(attached.terminal)
+                                {
+                                    let mut local = handle.lock().unwrap();
+                                    local.tsp.set_window_visibility(id, true);
+                                    surface_cursor = local.surface_seq;
+                                    for snapshot in local.tsp.all_snapshots() {
+                                        let bytes = serde_json::to_vec(&snapshot)
+                                            .map(|v| v.len())
+                                            .unwrap_or(0);
+                                        pending_surface_frames.push_back(
+                                            SurfaceFrame::SnapshotAvailable {
+                                                surface_id: snapshot.id,
+                                                seq: snapshot.seq,
+                                                bytes,
+                                            },
+                                        );
+                                    }
+                                }
+                                let nonce = Uuid::new_v4();
+                                probe = Some((nonce, None));
+                                reply = Some(Control::Attached(info));
+                            } else {
+                                reply = Some(Control::Reply(response));
+                            }
+                        }
+                        Command::Pong(nonce) => {
+                            if let Some((expected, Some(started))) = probe.take()
+                                && nonce == expected
+                            {
+                                displays.observe_rtt(Instant::now().duration_since(started));
+                            }
+                        }
+                        Command::StartSave {
+                            id,
+                            target,
+                            baseline,
+                            candidate,
+                        } if upload.is_none() && committing.is_none() => {
+                            reply = Some(
+                                match Upload::start(runtime, id, target, baseline, candidate) {
+                                    Ok(started) => {
+                                        upload = Some(started);
+                                        Control::SaveProgress { id, received: 0 }
+                                    }
+                                    Err(error) => Control::SaveFinished {
+                                        id,
+                                        response: Runtime::error(
+                                            "StreamedSaveFailed",
+                                            format!("{error:#}"),
+                                        ),
+                                    },
                                 },
-                            )?;
-                            delivery = Some(Delivery {
-                                confirmed: info.cursor,
-                                confirmed_bytes,
-                                sent: info.cursor.sequence,
-                                sent_bytes: confirmed_bytes,
-                                replay_end,
-                                limit: info.reliable_bytes as u64,
+                            );
+                        }
+                        Command::FinishSave(id)
+                            if upload.as_ref().is_some_and(|upload| upload.id == id) =>
+                        {
+                            match upload.take().unwrap().finish() {
+                                Ok(completion) => committing = Some((id, completion)),
+                                Err(error) => {
+                                    reply = Some(Control::SaveFinished {
+                                        id,
+                                        response: Runtime::error(
+                                            "StreamedSaveFailed",
+                                            format!("{error:#}"),
+                                        ),
+                                    })
+                                }
+                            }
+                        }
+                        Command::ReadImage(image) => {
+                            let requested = (|| {
+                                let view = view
+                                    .as_ref()
+                                    .context("attach to a terminal before reading images")?;
+                                anyhow::ensure!(
+                                    download.is_none(),
+                                    "an image transfer is already active"
+                                );
+                                anyhow::ensure!(
+                                    displays.images.contains(&image),
+                                    "image is outside the attached viewport"
+                                );
+                                let data =
+                                    with_source(runtime, view.terminal, id, |source, _, _| {
+                                        source
+                                            .grid
+                                            .image(image)
+                                            .context("image generation is no longer available")
+                                    })?;
+                                let transfer = Download::new(runtime, data)?;
+                                let header = transfer.header();
+                                download = Some(transfer);
+                                Ok::<_, anyhow::Error>(header)
+                            })();
+                            reply = Some(Control::Image {
+                                image,
+                                result: requested.map_err(|error| error.to_string()),
                             });
-                            initial = Some(frame);
-                            let nonce = Uuid::new_v4();
-                            probe = Some((nonce, None));
-                            reply = Some(Control::Attached(info));
-                        } else {
+                        }
+                        Command::ImageCredit { received } => {
+                            if download
+                                .as_mut()
+                                .context("no image transfer")?
+                                .acknowledge(received)?
+                            {
+                                download = None;
+                            }
+                        }
+                        Command::OfferMapping { image, proof } => {
+                            #[cfg(any(target_os = "linux", windows))]
+                            let offer = (|| {
+                                let view = view.as_ref()?;
+                                if !displays.images.contains(&image) {
+                                    return None;
+                                }
+                                let (local, remote) = wire.socket_addresses().ok()?;
+                                let data =
+                                    with_source(runtime, view.terminal, id, |source, _, _| {
+                                        source
+                                            .grid
+                                            .image(image)
+                                            .context("image generation is no longer available")
+                                    })
+                                    .ok()?;
+                                runtime
+                                    .mappings
+                                    .lock()
+                                    .unwrap()
+                                    .offer(id, local, remote, proof, image, &data)
+                            })();
+                            #[cfg(not(any(target_os = "linux", windows)))]
+                            let offer = {
+                                let _ = (image, proof);
+                                None
+                            };
+                            reply = Some(Control::Mapping(offer));
+                        }
+                        Command::AcceptMapping(lease) => {
+                            #[cfg(any(target_os = "linux", windows))]
+                            let file = runtime.mappings.lock().unwrap().accept(id, lease);
+                            #[cfg(not(any(target_os = "linux", windows)))]
+                            let file = None;
+                            reply = Some(Control::MappingAccepted { id: lease, file });
+                        }
+                        Command::Unmap(lease) => {
+                            #[cfg(any(target_os = "linux", windows))]
+                            runtime.mappings.lock().unwrap().release(id, lease);
+                            #[cfg(not(any(target_os = "linux", windows)))]
+                            let _ = lease;
+                        }
+                        Command::ApiList => {
+                            reply = Some(Control::ApiList(lyrel_wire::methods::ApiCatalog {
+                                protocol_version,
+                                capabilities: lyrel_wire::methods::default_capabilities(),
+                                methods: lyrel_wire::methods::list(),
+                            }));
+                        }
+                        Command::ApiDescribe { method } => {
+                            reply =
+                                Some(Control::ApiDescribe(lyrel_wire::methods::describe(&method)));
+                        }
+                        Command::ListHostBlocks => {
+                            reply = Some(Control::HostBlocks(runtime.host_blocks()));
+                        }
+                        Command::Workspace(request) => {
+                            reply = Some(
+                                match runtime
+                                    .workspaces
+                                    .lock()
+                                    .unwrap()
+                                    .handle(request, &runtime.agent)
+                                {
+                                    Ok(response) => Control::Workspace(response),
+                                    Err(error) => Control::Reply(Runtime::error(
+                                        "WorkspaceOperationFailed",
+                                        format!("{error:#}"),
+                                    )),
+                                },
+                            );
+                        }
+                        Command::Agent(request) => {
+                            reply = Some(
+                                match crate::agent::handle_agent_request(
+                                    runtime,
+                                    id,
+                                    view.as_ref(),
+                                    request,
+                                ) {
+                                    Ok(response) => Control::Agent(response),
+                                    Err((code, message)) => {
+                                        Control::Reply(Runtime::error(code, message))
+                                    }
+                                },
+                            );
+                        }
+                        Command::ReadSurfaceSnapshot { surface_id } => {
+                            let requested = (|| {
+                                let view = view.as_ref().context(
+                                    "attach to a terminal before reading surface snapshots",
+                                )?;
+                                anyhow::ensure!(
+                                    download.is_none() && bytes_download.is_none(),
+                                    "a bulk transfer is already active"
+                                );
+                                let handle = runtime.terminal(view.terminal)?;
+                                let local = handle.lock().unwrap();
+                                let snapshot = local
+                                    .tsp
+                                    .surface_snapshot(&surface_id)
+                                    .context("unknown surface")?;
+                                let data = serde_json::to_vec(&snapshot)?;
+                                let header = SurfaceSnapshotHeader {
+                                    seq: snapshot.seq,
+                                    bytes: data.len(),
+                                };
+                                if !data.is_empty() {
+                                    bytes_download = Some(BytesDownload::new(data));
+                                }
+                                Ok::<_, anyhow::Error>(header)
+                            })();
+                            reply = Some(Control::SurfaceSnapshot {
+                                surface_id,
+                                result: requested.map_err(|error| error.to_string()),
+                            });
+                        }
+                        Command::ReadBlob { blob_id } => {
+                            let requested = (|| {
+                                let view = view
+                                    .as_ref()
+                                    .context("attach to a terminal before reading blobs")?;
+                                anyhow::ensure!(
+                                    download.is_none() && bytes_download.is_none(),
+                                    "a bulk transfer is already active"
+                                );
+                                let handle = runtime.terminal(view.terminal)?;
+                                let local = handle.lock().unwrap();
+                                let blob = local.tsp.blob(&blob_id).context("unknown blob")?;
+                                let header = BlobHeader {
+                                    mime: blob.mime.clone(),
+                                    bytes: blob.data.len(),
+                                };
+                                if !blob.data.is_empty() {
+                                    bytes_download = Some(BytesDownload::new(blob.data.clone()));
+                                }
+                                Ok::<_, anyhow::Error>(header)
+                            })();
+                            reply = Some(Control::Blob {
+                                blob_id,
+                                result: requested.map_err(|error| error.to_string()),
+                            });
+                        }
+                        Command::BulkCredit { received } => {
+                            if bytes_download
+                                .as_mut()
+                                .context("no bulk transfer active")?
+                                .acknowledge(received)?
+                            {
+                                bytes_download = None;
+                            }
+                        }
+                        Command::Request(request)
+                            if !matches!(
+                                request,
+                                ClientRequest::Attach { .. } | ClientRequest::Update { .. }
+                            ) =>
+                        {
+                            let (response, active) = Operation::run(runtime, id, view, request);
+                            operation = Some(active);
                             reply = Some(Control::Reply(response));
                         }
-                    }
-                    Command::Pong(nonce) => {
-                        if let Some((expected, Some(started))) = probe.take()
-                            && nonce == expected
-                        {
-                            displays.observe_rtt(Instant::now().duration_since(started));
-                        }
-                    }
-                    Command::StartSave {
-                        id,
-                        target,
-                        baseline,
-                        candidate,
-                    } if upload.is_none() && committing.is_none() => {
-                        reply = Some(
-                            match Upload::start(runtime, id, target, baseline, candidate) {
-                                Ok(started) => {
-                                    upload = Some(started);
-                                    Control::SaveProgress { id, received: 0 }
+                        Command::History(request) => {
+                            let page = (|| {
+                                let view = view.as_ref().context("attach to a terminal first")?;
+                                if view.terminal != request.terminal {
+                                    bail!(
+                                        "history cursor belongs to a different terminal generation"
+                                    );
                                 }
-                                Err(error) => Control::SaveFinished {
-                                    id,
-                                    response: Runtime::error(
-                                        "StreamedSaveFailed",
-                                        format!("{error:#}"),
-                                    ),
-                                },
-                            },
-                        );
-                    }
-                    Command::FinishSave(id)
-                        if upload.as_ref().is_some_and(|upload| upload.id == id) =>
-                    {
-                        match upload.take().unwrap().finish() {
-                            Ok(completion) => committing = Some((id, completion)),
-                            Err(error) => {
-                                reply = Some(Control::SaveFinished {
-                                    id,
-                                    response: Runtime::error(
-                                        "StreamedSaveFailed",
-                                        format!("{error:#}"),
-                                    ),
+                                with_source(runtime, view.terminal, id, |source, _, _| {
+                                    source.grid.logical_history(request)
                                 })
-                            }
+                            })();
+                            reply = Some(match page {
+                                Ok(page) => Control::History(page),
+                                Err(error) => Control::Reply(Runtime::error(
+                                    "HistoryUnavailable",
+                                    format!("{error:#}"),
+                                )),
+                            });
                         }
+                        _ => bail!("invalid v2 terminal control request"),
                     }
-                    Command::ReadImage(image) => {
-                        let requested = (|| {
-                            let view = view
-                                .as_ref()
-                                .context("attach to a terminal before reading images")?;
-                            anyhow::ensure!(
-                                download.is_none(),
-                                "an image transfer is already active"
-                            );
-                            anyhow::ensure!(
-                                displays.images.contains(&image),
-                                "image is outside the attached viewport"
-                            );
-                            let data = with_source(runtime, view.terminal, id, |source, _, _| {
-                                source
-                                    .grid
-                                    .image(image)
-                                    .context("image generation is no longer available")
-                            })?;
-                            let transfer = Download::new(runtime, data)?;
-                            let header = transfer.header();
-                            download = Some(transfer);
-                            Ok::<_, anyhow::Error>(header)
-                        })();
-                        reply = Some(Control::Image {
-                            image,
-                            result: requested.map_err(|error| error.to_string()),
-                        });
-                    }
-                    Command::ImageCredit { received } => {
-                        if download
-                            .as_mut()
-                            .context("no image transfer")?
-                            .acknowledge(received)?
-                        {
-                            download = None;
-                        }
-                    }
-                    Command::OfferMapping { image, proof } => {
-                        #[cfg(any(target_os = "linux", windows))]
-                        let offer = (|| {
-                            let view = view.as_ref()?;
-                            if !displays.images.contains(&image) {
-                                return None;
-                            }
-                            let (local, remote) = wire.socket_addresses().ok()?;
-                            let data = with_source(runtime, view.terminal, id, |source, _, _| {
-                                source
-                                    .grid
-                                    .image(image)
-                                    .context("image generation is no longer available")
-                            })
-                            .ok()?;
-                            runtime
-                                .mappings
-                                .lock()
-                                .unwrap()
-                                .offer(id, local, remote, proof, image, &data)
-                        })();
-                        #[cfg(not(any(target_os = "linux", windows)))]
-                        let offer = {
-                            let _ = (image, proof);
-                            None
-                        };
-                        reply = Some(Control::Mapping(offer));
-                    }
-                    Command::AcceptMapping(lease) => {
-                        #[cfg(any(target_os = "linux", windows))]
-                        let file = runtime.mappings.lock().unwrap().accept(id, lease);
-                        #[cfg(not(any(target_os = "linux", windows)))]
-                        let file = None;
-                        reply = Some(Control::MappingAccepted { id: lease, file });
-                    }
-                    Command::Unmap(lease) => {
-                        #[cfg(any(target_os = "linux", windows))]
-                        runtime.mappings.lock().unwrap().release(id, lease);
-                        #[cfg(not(any(target_os = "linux", windows)))]
-                        let _ = lease;
-                    }
-                    Command::Request(request)
-                        if !matches!(
-                            request,
-                            ClientRequest::Attach { .. } | ClientRequest::Update { .. }
-                        ) =>
-                    {
-                        let (response, active) = Operation::run(runtime, id, view, request);
-                        operation = Some(active);
-                        reply = Some(Control::Reply(response));
-                    }
-                    Command::History(request) => {
-                        let page = (|| {
-                            let view = view.as_ref().context("attach to a terminal first")?;
-                            if view.terminal != request.terminal {
-                                bail!("history cursor belongs to a different terminal generation");
-                            }
-                            with_source(runtime, view.terminal, id, |source, _, _| {
-                                source.grid.logical_history(request)
-                            })
-                        })();
-                        reply = Some(match page {
-                            Ok(page) => Control::History(page),
-                            Err(error) => Control::Reply(Runtime::error(
-                                "HistoryUnavailable",
-                                format!("{error:#}"),
-                            )),
-                        });
-                    }
-                    _ => bail!("invalid v2 terminal control request"),
-                },
+                }
                 DISPLAY if view.is_some() => match decode_payload(payload)? {
                     DisplayAck::Applied(revision) => displays.acknowledge(revision)?,
                     DisplayAck::Resync(revision) => {
@@ -530,7 +733,39 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         });
                     }
                 }
-                _ => bail!("invalid v2 terminal channel"),
+                SURFACE if protocol_version >= PUSH_V3 => {
+                    let surface: SurfaceFrame = decode_payload(payload)?;
+                    if let Some(view) = view.as_ref()
+                        && let Ok(handle) = runtime.terminal(view.terminal)
+                    {
+                        let mut local = handle.lock().unwrap();
+                        match surface {
+                            SurfaceFrame::PaintAck { surface_id, seq } => {
+                                let controller = local.controller;
+                                if let Some(ack_bytes) =
+                                    local.tsp.record_paint(id, controller, &surface_id, seq)
+                                {
+                                    let _ = local.write_pty_bytes(&ack_bytes);
+                                }
+                            }
+                            SurfaceFrame::Event { surface_id, event } => {
+                                let is_controller = local.controller == Some(id);
+                                if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
+                                    is_controller,
+                                    &surface_id,
+                                    event,
+                                ) {
+                                    let _ = local.write_pty_bytes(&ev_bytes);
+                                }
+                            }
+                            SurfaceFrame::Visibility { visible } => {
+                                local.tsp.set_window_visibility(id, visible);
+                            }
+                            SurfaceFrame::Ops { .. } | SurfaceFrame::SnapshotAvailable { .. } => {}
+                        }
+                    }
+                }
+                _ => bail!("invalid terminal push channel"),
             }
         }
         if !runtime.transferred.load(Ordering::Acquire)
@@ -592,6 +827,56 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 bulk_due = false;
                 continue;
             }
+            if bulk_due
+                && let Some(download) = bytes_download.as_mut()
+                && download.queue(wire)?
+            {
+                bulk_due = false;
+                continue;
+            }
+            if protocol_version >= PUSH_V3
+                && let Some(view) = view.as_ref()
+            {
+                if pending_surface_frames.is_empty()
+                    && let Ok(handle) = runtime.terminal(view.terminal)
+                {
+                    let local = handle.lock().unwrap();
+                    if local.surface_seq > surface_cursor {
+                        for (seq_id, update) in &local.surface_journal {
+                            if *seq_id <= surface_cursor {
+                                continue;
+                            }
+                            surface_cursor = *seq_id;
+                            let frame = SurfaceFrame::Ops {
+                                surface_id: update.surface_id.clone(),
+                                seq: update.seq,
+                                payload: update.payload.clone(),
+                            };
+                            let encoded_len = serde_json::to_vec(&frame)
+                                .map(|v| v.len())
+                                .unwrap_or(usize::MAX);
+                            if encoded_len <= SURFACE_MAX_BYTES {
+                                pending_surface_frames.push_back(frame);
+                            } else if let Some(snapshot) =
+                                local.tsp.surface_snapshot(&update.surface_id)
+                            {
+                                let bytes =
+                                    serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
+                                pending_surface_frames.push_back(SurfaceFrame::SnapshotAvailable {
+                                    surface_id: snapshot.id,
+                                    seq: snapshot.seq,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(frame) = pending_surface_frames.pop_front() {
+                    wire.queue(SURFACE, &frame)?;
+                    bulk_due = true;
+                    continue;
+                }
+            }
             if let Some((view, delivery)) = view.as_mut().zip(delivery.as_mut()) {
                 let (frame, event) =
                     with_source(runtime, view.terminal, id, |source, journal, _| {
@@ -618,6 +903,11 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 }
             }
             if let Some(download) = download.as_mut()
+                && download.queue(wire)?
+            {
+                continue;
+            }
+            if let Some(download) = bytes_download.as_mut()
                 && download.queue(wire)?
             {
                 continue;

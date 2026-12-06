@@ -1,20 +1,27 @@
-//! Public terminal dialect v2. The v1 and Holder wire types remain independent.
+//! Public terminal dialect v3 (with v2 fallback for adjacent-version rollback).
+//! The v1 and Holder wire types remain independent.
 use std::io;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
+use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
 };
+use crate::workspace::{BlockId, WorkspaceRequest, WorkspaceResponse};
 
-pub const VERSION: u16 = 2;
+pub const VERSION_V2: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
 pub const BULK: u32 = 3;
+pub const SURFACE: u32 = 4;
+pub const SURFACE_MAX_BYTES: usize = 64 * 1024;
 pub const FRAGMENT_BYTES: usize = 16 * 1024;
 pub const BULK_WINDOW: usize = 640 * 1024;
 pub const BULK_ACK_BYTES: usize = 8 * FRAGMENT_BYTES;
@@ -48,6 +55,37 @@ pub enum Command {
     },
     AcceptMapping(Uuid),
     Unmap(Uuid),
+    ApiList,
+    ApiDescribe {
+        method: String,
+    },
+    Workspace(WorkspaceRequest),
+    ReadSurfaceSnapshot {
+        surface_id: String,
+    },
+    ReadBlob {
+        blob_id: String,
+    },
+    BulkCredit {
+        received: usize,
+    },
+    Agent(AgentRequest),
+    /// Monotonically restrict the permission scopes granted to this connection.
+    /// A connection can only narrow its active scopes, never escalate them.
+    RestrictScopes {
+        scopes: Vec<PermissionScope>,
+    },
+    /// Query cross-client reconstructible Host Blocks emitted by `host.luau` plugins.
+    ListHostBlocks,
+}
+
+/// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBlockInfo {
+    pub plugin_id: String,
+    pub kind: String,
+    pub title: String,
+    pub payload: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +112,35 @@ pub enum Control {
         file: Option<MappedFile>,
     },
     MappingWithdrawn(Uuid),
+    ApiList(ApiCatalog),
+    ApiDescribe(Option<MethodDescriptor>),
+    Workspace(WorkspaceResponse),
+    SurfaceSnapshot {
+        surface_id: String,
+        result: Result<SurfaceSnapshotHeader, String>,
+    },
+    Blob {
+        blob_id: String,
+        result: Result<BlobHeader, String>,
+    },
+    Agent(AgentResponse),
+    ScopesRestricted {
+        scopes: Vec<PermissionScope>,
+    },
+    HostBlocks(Vec<HostBlockInfo>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceSnapshotHeader {
+    pub seq: u64,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -190,16 +257,105 @@ pub struct EventCursor {
     pub sequence: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Done,
+    Blocked,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockedKind {
+    Permission,
+    Question,
+    Auth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramRecord {
+    pub id: String,
+    pub state: ProgramState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<BlockedKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    pub updated: u64,
+    pub semantic_version: u64,
+    pub result_version: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramStatusSnapshot {
+    pub semantic_version: u64,
+    pub result_version: u64,
+    pub records: Vec<ProgramRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandBoundary {
+    pub start_anchor: u64,
+    pub end_anchor: u64,
+    pub cmdline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     Process(Process),
     Controller(Option<Uuid>),
+    ProgramStatus(ProgramStatusSnapshot),
+    CommandBoundary(CommandBoundary),
+    Lifecycle(LifecycleEvent),
+    PtyConfirmRequest {
+        confirm_id: Uuid,
+        target_block: BlockId,
+        sender: SenderIdentity,
+        submit: bool,
+        preview: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub cursor: EventCursor,
     pub change: Change,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SurfaceFrame {
+    Ops {
+        surface_id: String,
+        seq: u64,
+        payload: serde_json::Value,
+    },
+    PaintAck {
+        surface_id: String,
+        seq: u64,
+    },
+    Event {
+        surface_id: String,
+        event: serde_json::Value,
+    },
+    Visibility {
+        visible: bool,
+    },
+    SnapshotAvailable {
+        surface_id: String,
+        seq: u64,
+        bytes: usize,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

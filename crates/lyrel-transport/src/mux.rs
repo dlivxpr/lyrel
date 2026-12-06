@@ -48,10 +48,11 @@ impl Drop for QueueSample {
         self.record(0);
     }
 }
-/// One authenticated v2 byte stream. Partial reads and writes stay owned by
+/// One authenticated v2/v3 byte stream. Partial reads and writes stay owned by
 /// this connection. The writer holds at most one frame, including its envelope.
 pub struct Mux {
     stream: TcpStream,
+    version: u16,
     header: [u8; frame::HEADER_LEN],
     header_read: usize,
     input: Vec<u8>,
@@ -63,9 +64,10 @@ pub struct Mux {
 }
 
 impl Mux {
-    pub(crate) fn new(stream: TcpStream) -> Self {
+    pub(crate) fn with_version(stream: TcpStream, version: u16) -> Self {
         Self {
             stream,
+            version,
             header: [0; frame::HEADER_LEN],
             header_read: 0,
             input: Vec::new(),
@@ -74,6 +76,28 @@ impl Mux {
             output_written: 0,
             input_queued: 0,
             sample: None,
+        }
+    }
+
+    pub fn version(&self) -> u16 {
+        self.version
+    }
+
+    fn channel_limit(&self, channel: u32, for_send: bool) -> io::Result<usize> {
+        let kind = if for_send {
+            io::ErrorKind::InvalidInput
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        match channel {
+            push::BULK => Ok(push::FRAGMENT_BYTES),
+            push::SURFACE if self.version >= push::VERSION => Ok(push::SURFACE_MAX_BYTES),
+            push::SURFACE => Err(io::Error::new(
+                kind,
+                "surface channel requires push dialect v3",
+            )),
+            push::CONTROL | push::DISPLAY | push::EVENTS => Ok(frame::MAX_FRAME),
+            _ => Err(io::Error::new(kind, "unknown push channel")),
         }
     }
 
@@ -114,13 +138,16 @@ impl Mux {
             }
             let mut envelope = self.header;
             envelope[6..10].fill(0);
-            let size = frame::decode_header(envelope, push::VERSION, frame::PUBLIC)?;
+            let size = frame::decode_header(envelope, self.version, frame::PUBLIC)?;
             let channel = u32::from_le_bytes(self.header[6..10].try_into().unwrap());
-            if channel == push::BULK && size > push::FRAGMENT_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "oversize bulk fragment",
-                ));
+            let limit = self.channel_limit(channel, false)?;
+            if size > limit {
+                let message = match channel {
+                    push::BULK => "oversize bulk fragment",
+                    push::SURFACE => "oversize surface frame",
+                    _ => "oversize Next frame",
+                };
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
             }
             self.input.resize(size, 0);
         }
@@ -150,26 +177,27 @@ impl Mux {
     }
 
     pub fn queue(&mut self, channel: u32, message: &impl Serialize) -> io::Result<()> {
+        let limit = self.channel_limit(channel, true)?;
         self.start_frame()?;
         if let Err(error) = serde_json::to_writer(
             LimitedWriter {
                 output: &mut self.output,
-                remaining: frame::MAX_FRAME,
+                remaining: limit,
             },
             message,
         ) {
             self.output.clear();
+            if error.is_io() {
+                let io_err: io::Error = error.into();
+                return Err(io_err);
+            }
             return Err(io::Error::other(error));
         }
         self.finish_frame(channel)
     }
 
     pub fn queue_bytes(&mut self, channel: u32, payload: &[u8]) -> io::Result<()> {
-        let limit = if channel == push::BULK {
-            push::FRAGMENT_BYTES
-        } else {
-            frame::MAX_FRAME
-        };
+        let limit = self.channel_limit(channel, true)?;
         if payload.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -195,7 +223,7 @@ impl Mux {
     fn finish_frame(&mut self, channel: u32) -> io::Result<()> {
         let mut header = frame::encode_header(
             self.output.len() - frame::HEADER_LEN,
-            push::VERSION,
+            self.version,
             frame::PUBLIC,
         )?;
         header[6..10].copy_from_slice(&channel.to_le_bytes());

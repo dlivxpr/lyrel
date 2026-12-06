@@ -6782,6 +6782,9 @@ pub(crate) mod test_window {
             lyrel_workbench_editor::code_editor::drawio_document::test_support::mark_automated(cx);
             crate::ui::browser::test_support::mark_automated(cx);
             cx.set_global(Config::default());
+            if !cx.has_global::<crate::ui::shell_layout::ShellLayoutRuntime>() {
+                cx.set_global(crate::ui::shell_layout::ShellLayoutRuntime::builtin_for_tests());
+            }
             lyrel_ui_base::host_registry::HostRegistry::insert(
                 cx,
                 lyrel_core::host::local::shared(),
@@ -7136,6 +7139,9 @@ mod restart_server_gpui_tests {
         cx.update(|cx| {
             gpui_kit::component::init(cx);
             cx.set_global(Config::default());
+            if !cx.has_global::<crate::ui::shell_layout::ShellLayoutRuntime>() {
+                cx.set_global(crate::ui::shell_layout::ShellLayoutRuntime::builtin_for_tests());
+            }
             crate::ui::keymap::init(cx);
             crate::ui::windows::WindowRegistry::init(cx);
             crate::ui::notification_history::install_source_resolver(cx);
@@ -7187,6 +7193,9 @@ mod shell_menu_gpui_tests {
         cx.update(|cx| {
             gpui_kit::component::init(cx);
             cx.set_global(Config::default());
+            if !cx.has_global::<crate::ui::shell_layout::ShellLayoutRuntime>() {
+                cx.set_global(crate::ui::shell_layout::ShellLayoutRuntime::builtin_for_tests());
+            }
             crate::ui::keymap::init(cx);
             crate::ui::windows::WindowRegistry::init(cx);
             crate::ui::notification_history::install_source_resolver(cx);

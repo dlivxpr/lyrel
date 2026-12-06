@@ -1,3 +1,4 @@
+mod agent;
 mod bare;
 mod cold;
 mod continuity;
@@ -6,14 +7,18 @@ mod group;
 #[cfg(any(target_os = "linux", windows))]
 mod image_mapping;
 mod image_transfer;
+mod lens;
 mod local;
+mod program_status;
 mod push;
 mod resources;
 mod resume;
 mod saves;
+mod splitter;
 mod ssh;
 mod store;
 mod streamed_save;
+mod workspace;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -47,10 +52,16 @@ struct Runtime {
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
+    workspaces: Mutex<workspace::Workspaces>,
+    agent: Arc<agent::AgentHub>,
+    host_id: String,
     staged_bytes: AtomicUsize,
     staged_peak: AtomicUsize,
     transport_peak: Arc<lyrel_transport::QueuePeak>,
     image_bytes: AtomicUsize,
+    tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
+    lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
+    host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -72,6 +83,19 @@ struct View {
 }
 
 impl Runtime {
+    pub(crate) fn host_blocks(&self) -> Vec<lyrel_wire::push::HostBlockInfo> {
+        self.host_plugins
+            .host_blocks()
+            .into_iter()
+            .map(|b| lyrel_wire::push::HostBlockInfo {
+                plugin_id: b.plugin_id,
+                kind: b.kind,
+                title: b.title,
+                payload: b.payload,
+            })
+            .collect()
+    }
+
     fn error(code: &str, message: impl Into<String>) -> ClientResponse {
         ClientResponse::Error {
             code: code.into(),
@@ -138,6 +162,10 @@ impl Runtime {
             launch,
             self.retained_bytes,
             disk_history,
+            self.tsp_budget.clone(),
+            self.lens_registry.clone(),
+            self.host_id.clone(),
+            self.agent.clone(),
         )?;
         let id = terminal.entry.terminal;
         if let Some((source, record)) = hibernated {
@@ -445,6 +473,7 @@ impl Runtime {
             && let Ok(handle) = self.terminal(view.terminal)
         {
             let mut terminal = handle.lock().unwrap();
+            terminal.tsp.detach_window(client);
             if terminal.controller == Some(client) {
                 terminal.set_controller(None);
             }
@@ -623,8 +652,28 @@ fn run() -> Result<()> {
     let mut terminals = HashMap::new();
     let mut pending_claim = false;
     let mut claimed = Vec::new();
+    let tsp_budget = lyrel_tsp::GlobalBudget::default_shared();
+    let host_plugins = Arc::new(load_host_plugins(&root));
+    let mut initial_lenses = lens::CommandLensRegistry::with_builtins();
+    initial_lenses.register(Arc::new(lens::LuauCommandLens::new(Arc::clone(
+        &host_plugins,
+    ))));
+    let lens_registry = Arc::new(RwLock::new(initial_lenses));
+    maybe_write_runtime_api();
+    let workspaces = workspace::Workspaces::load(&root)?;
+    let host_id = workspaces.host_id().to_owned();
+    let agent = Arc::new(agent::AgentHub::new());
+    workspaces.sync_bindings(&agent);
     for entry in &catalog.entries {
-        let mut terminal = Local::new(entry.clone(), &root, owner);
+        let mut terminal = Local::new(
+            entry.clone(),
+            &root,
+            owner,
+            tsp_budget.clone(),
+            lens_registry.clone(),
+            host_id.clone(),
+            agent.clone(),
+        );
         if let Some(source) = entry.hibernated_from
             && let Some(record) = load_hibernation(&root, source)?
         {
@@ -681,6 +730,51 @@ fn run() -> Result<()> {
             if let Err(error) = recovered {
                 terminal.lost();
                 report_unavailable(entry.terminal, &error);
+            }
+        }
+        if let Some(mut stored) = resume::load_stored(&root, entry.terminal) {
+            if matches!(terminal.process, Process::Running { .. }) {
+                // Strictly skip resume execution whenever lyrel-holder has adopted the live process.
+                terminal.resume_decision = lyrel_wire::agent::ResumeDecision::SkippedLiveHolder;
+                terminal.cold_stored_resume = Some(stored);
+            } else if matches!(terminal.process, Process::HolderLost { .. }) {
+                match resume::evaluate_cold_resume(&root, entry.terminal, &host_id, &mut stored) {
+                    Ok(exec) => {
+                        let spawn_res = std::process::Command::new(&exec.argv[0])
+                            .args(&exec.argv[1..])
+                            .current_dir(&exec.cwd)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        match spawn_res {
+                            Ok(mut child) => {
+                                let _ = std::thread::Builder::new()
+                                    .name("resume-reaper".into())
+                                    .spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                terminal.resume_decision =
+                                    lyrel_wire::agent::ResumeDecision::Executed {
+                                        argv: exec.argv,
+                                        cwd: exec.cwd.to_string_lossy().into_owned(),
+                                    };
+                            }
+                            Err(err) => {
+                                terminal.resume_decision =
+                                    lyrel_wire::agent::ResumeDecision::Refused {
+                                        reason: format!("launch failed: {err}"),
+                                    };
+                            }
+                        }
+                    }
+                    Err(refusal) => {
+                        terminal.resume_decision = lyrel_wire::agent::ResumeDecision::Refused {
+                            reason: refusal.to_string(),
+                        };
+                    }
+                }
+                terminal.cold_stored_resume = Some(stored);
             }
         }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
@@ -741,10 +835,16 @@ fn run() -> Result<()> {
         endpoint: endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
+        workspaces: Mutex::new(workspaces),
+        agent,
+        host_id,
         staged_bytes: AtomicUsize::new(0),
         staged_peak: AtomicUsize::new(0),
         transport_peak: Arc::default(),
         image_bytes: AtomicUsize::new(0),
+        tsp_budget,
+        lens_registry,
+        host_plugins,
         #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),
@@ -888,6 +988,39 @@ fn env_limit(name: &str, default: usize, range: std::ops::RangeInclusive<usize>)
         bail!("{name} is outside the supported range {range:?}")
     }
     Ok(count)
+}
+
+fn load_host_plugins(root: &std::path::Path) -> lyrel_luau::host::HostPluginPool {
+    if std::env::var_os("LYREL_SAFE_MODE").is_some_and(|v| v == "1" || v == "true") {
+        return lyrel_luau::host::HostPluginPool::new();
+    }
+    let dir = if let Some(explicit) = std::env::var_os("LYREL_PLUGINS_DIR") {
+        PathBuf::from(explicit)
+    } else if let Some(cfg) = lyrel_protocol::core::config::config_dir_path() {
+        cfg.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
+    } else {
+        root.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
+    };
+    if dir.is_dir() {
+        lyrel_luau::host::HostPluginPool::load_from_dir(&dir)
+    } else {
+        lyrel_luau::host::HostPluginPool::new()
+    }
+}
+
+fn maybe_write_runtime_api() {
+    let config_dir = std::env::var_os("LYREL_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(lyrel_protocol::core::config::config_dir_path);
+    if let Some(dir) = config_dir {
+        if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&dir) {
+            eprintln!(
+                "warning: failed to update runtime-api in {}: {err}",
+                dir.display()
+            );
+        }
+    }
 }
 
 fn main() -> Result<()> {

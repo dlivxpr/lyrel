@@ -9,13 +9,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE};
 use lyrel_wire::holder::{
-    Bootstrap, Checkpoint, Evidence, LogicalCheckpoint, Position, RecoveryMaterial, Request,
-    Response, VERSION_V2, Writer,
+    Bootstrap, Checkpoint, Evidence, LogicalCheckpoint, MEMORY_HANDOVER_BUDGET_BYTES,
+    MEMORY_HANDOVER_CHUNK_BYTES, MEMORY_STATE_VERSION, MemoryStateMeta, Position, RecoveryMaterial,
+    Request, Response, VERSION_V2, Writer,
 };
 use lyrel_wire::terminal::{HOLDER_VERSION, Process, Size, Terminal, WriteOutcome};
 use native::Native;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use journal::Journal;
@@ -29,12 +32,26 @@ struct Output {
     rendered: Position,
 }
 
+struct MemoryStaging {
+    target: Uuid,
+    through: Position,
+    total_bytes: usize,
+    sha256: String,
+    data: Vec<u8>,
+}
+
+struct MemoryState {
+    meta: MemoryStateMeta,
+    data: Vec<u8>,
+}
+
 struct Transfer {
     source: Uuid,
     target: Uuid,
     expires: Instant,
     checkpoint: Option<Checkpoint>,
     logical: Option<LogicalCheckpoint>,
+    memory_state: Option<MemoryState>,
 }
 
 impl Transfer {
@@ -64,12 +81,15 @@ struct Holder {
     terminal: Terminal,
     initial_size: Size,
     disk_history: bool,
+    memory_budget: usize,
     resume_token: String,
     rex_token: String,
     state_dir: std::path::PathBuf,
     output: Arc<(Mutex<Output>, Condvar)>,
     writer: Writer,
     transfer: Option<Transfer>,
+    memory_staging: Option<MemoryStaging>,
+    memory_state: Option<MemoryState>,
     baseline: Option<Checkpoint>,
     recovery: RecoveryMaterial,
     cold_generation: u64,
@@ -115,6 +135,7 @@ impl Holder {
 
     fn unpin(&mut self) {
         self.transfer = None;
+        self.memory_staging = None;
         let mut out = self.output.0.lock().unwrap();
         out.journal.pinned = None;
         out.saturated = false;
@@ -195,6 +216,38 @@ impl Holder {
             expires: Instant::now() + Duration::from_secs(8),
             checkpoint,
             logical,
+            memory_state: None,
+        });
+        Response::Prepared
+    }
+
+    fn prepare_memory(&mut self, target: Uuid, state: MemoryState) -> Response {
+        let mut out = self.output.0.lock().unwrap();
+        if self.transfer.is_some() {
+            return Self::error(
+                "TransferPending",
+                "a transfer already holds the terminal pin",
+            );
+        }
+        if !matches!(out.process, Process::Running { .. }) || self.closing.is_some() {
+            return Self::error("Exited", "the original foreground process is unavailable");
+        }
+        let baseline = state.meta.through;
+        if !out.rendered.covers(baseline) || !out.journal.contains(baseline) {
+            return Self::error(
+                "IncompleteEvidence",
+                "no complete memory checkpoint and retained event interval",
+            );
+        }
+        out.journal.pinned = Some(baseline);
+        out.saturated = false;
+        self.transfer = Some(Transfer {
+            source: self.writer.owner,
+            target,
+            expires: Instant::now() + Duration::from_secs(8),
+            checkpoint: None,
+            logical: None,
+            memory_state: Some(state),
         });
         Response::Prepared
     }
@@ -213,6 +266,9 @@ impl Holder {
                     }
                     if let Some(checkpoint) = transfer.logical.take() {
                         self.recovery.checkpoint = Some(checkpoint);
+                    }
+                    if let Some(memory_state) = transfer.memory_state.take() {
+                        self.memory_state = Some(memory_state);
                     }
                 }
                 self.unpin();
@@ -255,6 +311,136 @@ impl Holder {
                     );
                 }
                 self.prepare(target, None, false, Some(checkpoint))
+            }
+            Request::PrepareMemoryBegin {
+                writer,
+                target,
+                through,
+                total_bytes,
+                sha256,
+            } if version == VERSION_V2 && writer == self.writer => {
+                if self.transfer.is_some() {
+                    return Self::error(
+                        "TransferPending",
+                        "a transfer already holds the terminal pin",
+                    );
+                }
+                if total_bytes == 0 || total_bytes > self.memory_budget {
+                    self.memory_staging = None;
+                    return Self::error(
+                        "MemoryHandoverQuota",
+                        format!(
+                            "memory handover payload ({total_bytes} bytes) exceeds per-terminal budget ({} bytes)",
+                            self.memory_budget
+                        ),
+                    );
+                }
+                self.memory_staging = Some(MemoryStaging {
+                    target,
+                    through,
+                    total_bytes,
+                    sha256,
+                    data: Vec::with_capacity(total_bytes),
+                });
+                Response::Done
+            }
+            Request::PrepareMemoryChunk {
+                writer,
+                target,
+                offset,
+                data,
+            } if version == VERSION_V2 && writer == self.writer => {
+                let Some(staging) = self.memory_staging.as_mut().filter(|s| s.target == target)
+                else {
+                    return Self::error(
+                        "InvalidMemoryStaging",
+                        "no active memory handover staging",
+                    );
+                };
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else {
+                    self.memory_staging = None;
+                    return Self::error("InvalidMemoryChunk", "invalid base64 chunk");
+                };
+                if offset != staging.data.len()
+                    || bytes.len() > MEMORY_HANDOVER_CHUNK_BYTES
+                    || staging.data.len().saturating_add(bytes.len()) > staging.total_bytes
+                {
+                    self.memory_staging = None;
+                    return Self::error(
+                        "InvalidMemoryChunk",
+                        "memory handover chunk offset or length mismatch",
+                    );
+                }
+                staging.data.extend_from_slice(&bytes);
+                Response::Done
+            }
+            Request::PrepareMemoryCommit { writer, target }
+                if version == VERSION_V2 && writer == self.writer =>
+            {
+                let Some(staging) = self.memory_staging.take() else {
+                    return Self::error(
+                        "InvalidMemoryStaging",
+                        "no active memory handover staging",
+                    );
+                };
+                if staging.target != target || staging.data.len() != staging.total_bytes {
+                    return Self::error(
+                        "IncompleteEvidence",
+                        "memory handover transfer is incomplete",
+                    );
+                }
+                let digest = sha256_hex(&staging.data);
+                if digest != staging.sha256 {
+                    return Self::error("CorruptMemoryState", "memory handover checksum mismatch");
+                }
+                let state = MemoryState {
+                    meta: MemoryStateMeta {
+                        version: MEMORY_STATE_VERSION,
+                        terminal: self.terminal,
+                        through: staging.through,
+                        total_bytes: staging.total_bytes,
+                        sha256: staging.sha256,
+                    },
+                    data: staging.data,
+                };
+                self.prepare_memory(target, state)
+            }
+            Request::ReadMemoryInfo { writer }
+                if version == VERSION_V2 && writer == self.writer =>
+            {
+                let state = self
+                    .transfer
+                    .as_ref()
+                    .filter(|transfer| transfer.target == writer.owner)
+                    .and_then(|transfer| transfer.memory_state.as_ref())
+                    .or(self.memory_state.as_ref());
+                Response::MemoryInfo(state.map(|s| s.meta.clone()))
+            }
+            Request::ReadMemoryChunk {
+                writer,
+                offset,
+                max_bytes,
+            } if version == VERSION_V2 && writer == self.writer => {
+                let Some(state) = self
+                    .transfer
+                    .as_ref()
+                    .filter(|transfer| transfer.target == writer.owner)
+                    .and_then(|transfer| transfer.memory_state.as_ref())
+                    .or(self.memory_state.as_ref())
+                else {
+                    return Self::error("NoMemoryState", "no in-memory handover state available");
+                };
+                if offset > state.data.len() {
+                    return Self::error("InvalidOffset", "memory chunk offset out of range");
+                }
+                let limit = max_bytes.min(MEMORY_HANDOVER_CHUNK_BYTES);
+                let end = offset.saturating_add(limit).min(state.data.len());
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(&state.data[offset..end]);
+                Response::MemoryChunk {
+                    offset,
+                    data: encoded,
+                }
             }
             Request::ReadRecovery { writer } if version == VERSION_V2 && writer == self.writer => {
                 let checkpoint = self
@@ -376,10 +562,10 @@ impl Holder {
             Request::Claim { source, target } => {
                 if version != VERSION_V2
                     && (self.recovery.cold.is_some()
-                        || self
-                            .transfer
-                            .as_ref()
-                            .is_some_and(|transfer| transfer.logical.is_some()))
+                        || self.memory_state.is_some()
+                        || self.transfer.as_ref().is_some_and(|transfer| {
+                            transfer.logical.is_some() || transfer.memory_state.is_some()
+                        }))
                 {
                     return Self::error(
                         "UnsupportedRecovery",
@@ -568,12 +754,17 @@ fn serve() -> Result<()> {
         rex_token,
         output: Arc::clone(&output),
         disk_history: init.disk_history,
+        memory_budget: init
+            .memory_handover_budget
+            .unwrap_or(MEMORY_HANDOVER_BUDGET_BYTES),
         state_dir: init.state_dir,
         writer: Writer {
             owner: init.owner,
             epoch: 1,
         },
         transfer: None,
+        memory_staging: None,
+        memory_state: None,
         baseline: None,
         recovery: RecoveryMaterial::default(),
         cold_generation: 0,
@@ -646,6 +837,16 @@ fn serve() -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn main() {

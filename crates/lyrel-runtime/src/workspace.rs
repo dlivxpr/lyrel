@@ -1,0 +1,390 @@
+//! Host-owned workspace and Block layout authority (ADR-0009).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::Result;
+use lyrel_wire::workspace::{
+    BlockId, DEFAULT_SPLIT_RATIO_BPS, HostId, LayoutNode, OpReceipt, ReceiptOutcome,
+    WORKSPACE_MAX_BLOCKS, WORKSPACE_RECEIPT_LIMIT, WORKSPACE_RECEIPT_TTL_SECONDS, WorkspaceId,
+    WorkspaceLayout, WorkspaceMutation, WorkspaceOp, WorkspaceRequest, WorkspaceResponse,
+    WorkspaceSummary,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
+
+use crate::store;
+
+const HOST_IDENTITY_FILE: &str = "workspace-host-v1.json";
+const WORKSPACE_FORMAT_V1: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct HostIdentity {
+    host_id: HostId,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredReceipt {
+    op_id: Uuid,
+    at: u64,
+    receipt: OpReceipt,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StoredWorkspace {
+    format: u32,
+    layout: WorkspaceLayout,
+    used_block_ids: BTreeSet<BlockId>,
+    receipts: VecDeque<StoredReceipt>,
+    seen: BTreeMap<Uuid, [u8; 32]>,
+}
+
+impl StoredWorkspace {
+    fn empty(workspace_id: WorkspaceId, owner_host: HostId) -> Self {
+        Self {
+            format: WORKSPACE_FORMAT_V1,
+            layout: WorkspaceLayout {
+                workspace_id,
+                owner_host,
+                layout_rev: 0,
+                root: None,
+                blocks: BTreeMap::new(),
+            },
+            used_block_ids: BTreeSet::new(),
+            receipts: VecDeque::new(),
+            seen: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) struct Workspaces {
+    root: PathBuf,
+    host_id: HostId,
+    entries: HashMap<WorkspaceId, StoredWorkspace>,
+}
+
+impl Workspaces {
+    pub(crate) fn load(root: &Path) -> Result<Self> {
+        let host_id = if let Ok(env_id) = std::env::var("LYREL_NEXT_HOST_ID")
+            && !env_id.trim().is_empty()
+        {
+            env_id
+        } else if let Some(stored) = store::read::<HostIdentity>(root, HOST_IDENTITY_FILE)? {
+            stored.host_id
+        } else {
+            let generated = format!("host-{}", Uuid::new_v4());
+            store::write(
+                root,
+                HOST_IDENTITY_FILE,
+                &HostIdentity {
+                    host_id: generated.clone(),
+                },
+            )?;
+            generated
+        };
+
+        let mut entries = HashMap::new();
+        for entry in std::fs::read_dir(root)?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(id_str) = name
+                .strip_prefix("workspace-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let Ok(workspace_id) = Uuid::parse_str(id_str) else {
+                continue;
+            };
+            if let Some(stored) = store::read::<StoredWorkspace>(root, name)?
+                && stored.format == WORKSPACE_FORMAT_V1
+                && stored.layout.workspace_id == workspace_id
+            {
+                entries.insert(workspace_id, stored);
+            }
+        }
+
+        Ok(Self {
+            root: root.to_path_buf(),
+            host_id,
+            entries,
+        })
+    }
+
+    pub(crate) fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// Populates `AgentHub` with all persisted `Block::Terminal` bindings.
+    pub(crate) fn sync_bindings(&self, agent: &crate::agent::AgentHub) {
+        for (workspace_id, stored) in &self.entries {
+            for (block_id, block) in &stored.layout.blocks {
+                if let lyrel_wire::workspace::Block::Terminal { terminal } = block {
+                    agent.bind_terminal_block(*workspace_id, *block_id, *terminal);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        request: WorkspaceRequest,
+        agent: &crate::agent::AgentHub,
+    ) -> Result<WorkspaceResponse> {
+        match request {
+            WorkspaceRequest::List => Ok(WorkspaceResponse::Listed {
+                workspaces: self.list(),
+            }),
+            WorkspaceRequest::Snapshot { workspace_id } => Ok(WorkspaceResponse::Snapshot {
+                layout: self.snapshot(workspace_id),
+            }),
+            WorkspaceRequest::Mutate { mutation } => {
+                let workspace_id = mutation.workspace_id;
+                let op = mutation.operation.clone();
+                let receipt = self.mutate(mutation)?;
+                if receipt.outcome == ReceiptOutcome::Applied {
+                    match op {
+                        WorkspaceOp::SplitBlock {
+                            new_block_id,
+                            block: lyrel_wire::workspace::Block::Terminal { terminal },
+                            ..
+                        } => {
+                            agent.bind_terminal_block(workspace_id, new_block_id, terminal);
+                        }
+                        WorkspaceOp::CloseBlockLeaf { block_id } => {
+                            agent.on_block_closed(block_id, "workspace block closed".into());
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(WorkspaceResponse::Receipt { receipt })
+            }
+            WorkspaceRequest::GetReceipt {
+                workspace_id,
+                op_id,
+            } => Ok(WorkspaceResponse::ReceiptLookup {
+                receipt: self.get_receipt(workspace_id, op_id),
+            }),
+        }
+    }
+
+    fn list(&self) -> Vec<WorkspaceSummary> {
+        let mut out: Vec<WorkspaceSummary> = self
+            .entries
+            .values()
+            .map(|stored| WorkspaceSummary {
+                workspace_id: stored.layout.workspace_id,
+                owner_host: stored.layout.owner_host.clone(),
+                layout_rev: stored.layout.layout_rev,
+                block_count: stored.layout.blocks.len(),
+            })
+            .collect();
+        out.sort_by_key(|summary| summary.workspace_id);
+        out
+    }
+
+    fn snapshot(&self, workspace_id: WorkspaceId) -> WorkspaceLayout {
+        self.entries
+            .get(&workspace_id)
+            .map(|stored| stored.layout.clone())
+            .unwrap_or_else(|| WorkspaceLayout {
+                workspace_id,
+                owner_host: self.host_id.clone(),
+                layout_rev: 0,
+                root: None,
+                blocks: BTreeMap::new(),
+            })
+    }
+
+    fn get_receipt(&self, workspace_id: WorkspaceId, op_id: Uuid) -> Option<OpReceipt> {
+        let stored = self.entries.get(&workspace_id)?;
+        let now = unix_now();
+        if let Some(entry) = stored.receipts.iter().find(|entry| {
+            entry.op_id == op_id && now.saturating_sub(entry.at) < WORKSPACE_RECEIPT_TTL_SECONDS
+        }) {
+            return Some(entry.receipt.clone());
+        }
+        if stored.seen.contains_key(&op_id) {
+            return Some(OpReceipt {
+                op_id,
+                workspace_id,
+                outcome: ReceiptOutcome::Unknown,
+                layout_rev: stored.layout.layout_rev,
+            });
+        }
+        None
+    }
+
+    fn mutate(&mut self, mutation: WorkspaceMutation) -> Result<OpReceipt> {
+        let workspace_id = mutation.workspace_id;
+        let op_id = mutation.op_id;
+        let binding: [u8; 32] = Sha256::digest(serde_json::to_vec(&mutation)?).into();
+        let now = unix_now();
+
+        let stored = self
+            .entries
+            .entry(workspace_id)
+            .or_insert_with(|| StoredWorkspace::empty(workspace_id, self.host_id.clone()));
+
+        stored
+            .receipts
+            .retain(|entry| now.saturating_sub(entry.at) < WORKSPACE_RECEIPT_TTL_SECONDS);
+
+        if let Some(previous) = stored.seen.get(&op_id) {
+            if previous != &binding {
+                return Ok(OpReceipt {
+                    op_id,
+                    workspace_id,
+                    outcome: ReceiptOutcome::OpIdReused,
+                    layout_rev: stored.layout.layout_rev,
+                });
+            }
+            return Ok(stored
+                .receipts
+                .iter()
+                .find(|entry| entry.op_id == op_id)
+                .map(|entry| entry.receipt.clone())
+                .unwrap_or_else(|| OpReceipt {
+                    op_id,
+                    workspace_id,
+                    outcome: ReceiptOutcome::Unknown,
+                    layout_rev: stored.layout.layout_rev,
+                }));
+        }
+
+        let outcome = if mutation.expected_layout_rev != stored.layout.layout_rev {
+            ReceiptOutcome::Conflict {
+                current_layout_rev: stored.layout.layout_rev,
+            }
+        } else {
+            match apply_op(
+                &mut stored.layout,
+                &mut stored.used_block_ids,
+                mutation.operation,
+            ) {
+                Ok(()) => {
+                    stored.layout.layout_rev =
+                        stored.layout.layout_rev.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!("workspace layout revision exhausted")
+                        })?;
+                    ReceiptOutcome::Applied
+                }
+                Err(reason) => ReceiptOutcome::Invalid { reason },
+            }
+        };
+
+        let receipt = OpReceipt {
+            op_id,
+            workspace_id,
+            outcome,
+            layout_rev: stored.layout.layout_rev,
+        };
+        stored.seen.insert(op_id, binding);
+        stored.receipts.push_back(StoredReceipt {
+            op_id,
+            at: now,
+            receipt: receipt.clone(),
+        });
+        while stored.receipts.len() > WORKSPACE_RECEIPT_LIMIT {
+            stored.receipts.pop_front();
+        }
+
+        let filename = format!("workspace-{workspace_id}.json");
+        store::write(&self.root, &filename, stored)?;
+        Ok(receipt)
+    }
+}
+
+fn apply_op(
+    layout: &mut WorkspaceLayout,
+    used_block_ids: &mut BTreeSet<BlockId>,
+    operation: WorkspaceOp,
+) -> std::result::Result<(), String> {
+    match operation {
+        WorkspaceOp::SplitBlock {
+            anchor,
+            new_block_id,
+            block,
+            axis,
+            first,
+        } => {
+            if used_block_ids.contains(&new_block_id) || layout.blocks.contains_key(&new_block_id) {
+                return Err("BlockId is non-reusable and already used".into());
+            }
+            if layout.blocks.len() >= WORKSPACE_MAX_BLOCKS {
+                return Err("workspace block limit reached".into());
+            }
+            match (anchor, &mut layout.root) {
+                (None, None) => {
+                    layout.root = Some(LayoutNode::Leaf {
+                        block_id: new_block_id,
+                    });
+                }
+                (Some(anchor_id), Some(root)) => {
+                    if !root.split_leaf(
+                        anchor_id,
+                        new_block_id,
+                        axis,
+                        DEFAULT_SPLIT_RATIO_BPS,
+                        first,
+                    ) {
+                        return Err("anchor block not found in workspace layout".into());
+                    }
+                }
+                (None, Some(_)) => {
+                    return Err("anchor is required when workspace already has blocks".into());
+                }
+                (Some(_), None) => {
+                    return Err("cannot split an anchor in an empty workspace".into());
+                }
+            }
+            used_block_ids.insert(new_block_id);
+            layout.blocks.insert(new_block_id, block);
+            Ok(())
+        }
+        WorkspaceOp::MoveBlock {
+            block_id,
+            anchor,
+            axis,
+            first,
+        } => {
+            let Some(root) = &mut layout.root else {
+                return Err("workspace layout is empty".into());
+            };
+            if block_id == anchor {
+                return Err("cannot move a block onto itself".into());
+            }
+            if !root.contains(block_id) || !root.contains(anchor) {
+                return Err("block or anchor not found in workspace layout".into());
+            }
+            root.remove_leaf(block_id);
+            if !root.split_leaf(anchor, block_id, axis, DEFAULT_SPLIT_RATIO_BPS, first) {
+                return Err("failed to re-attach moved block".into());
+            }
+            Ok(())
+        }
+        WorkspaceOp::CloseBlockLeaf { block_id } => {
+            let Some(root) = &mut layout.root else {
+                return Err("workspace layout is empty".into());
+            };
+            match root.remove_leaf(block_id) {
+                Some(false) => return Err("block not found in workspace layout".into()),
+                Some(true) => {}
+                None => layout.root = None,
+            }
+            layout.blocks.remove(&block_id);
+            Ok(())
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}

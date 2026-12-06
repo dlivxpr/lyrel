@@ -1,0 +1,325 @@
+//! Unmodified upstream `tern-sdk` (v0.2.0, MIT) integration fixture binary.
+//!
+//! Run inside a real `lyrel-holder` PTY under `lyrel-runtime` to verify:
+//! - `hello` + `DA1` single-buffer ordering and exact pre-APC `flow` anchor
+//! - Windows ConPTY `OSC 877` + C1 escaping reverse framing
+//! - Non-TSP ANSI fallback when `DA1` arrives without `tsp;r`
+//! - `inline`, `screen`, `flow` modes and `main`, `dock`, `layer` regions
+//! - Large surface (>64 KiB) and Blob transfers
+//! - `ev: ack` flow control (pause while detached/hidden, resume on re-attach)
+//! - Controller-only interactive event delivery
+//! - Settled `flow` surface eviction tombstone
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use tern_sdk::input::{Item, Parser};
+use tern_sdk::wire::{Mode, Reply, feature};
+use tern_sdk::{Input, Options, Session, SurfaceOptions, ui};
+
+#[derive(Clone, Debug)]
+enum Msg {
+    Go,
+}
+
+fn write_result(path: &PathBuf, value: &serde_json::Value) {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    fs::rename(&tmp, path).unwrap();
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args.get(1).map(String::as_str).unwrap_or("handshake");
+    let out_path = PathBuf::from(args.get(2).expect("output json path"));
+
+    match mode {
+        "handshake" => run_handshake(&out_path),
+        "single-buffer" => run_single_buffer(&out_path),
+        "large-snapshot" => run_large_snapshot(&out_path),
+        "tombstone" => run_tombstone(&out_path),
+        "ack-and-events" => run_ack_and_events(&out_path),
+        "ack-pause" => run_ack_pause(&out_path),
+        other => panic!("unknown demo mode: {other}"),
+    }
+}
+
+fn run_handshake(out_path: &PathBuf) {
+    let opts = Options::new()
+        .app("tern-sdk-demo")
+        .version("0.2.0")
+        .feature(feature::SEND)
+        .timeout(Duration::from_secs(3));
+    match Session::<Msg>::connect(opts) {
+        Ok(Some(mut session)) => {
+            let caps = session.caps().clone();
+            let sf = session
+                .open(
+                    SurfaceOptions::new(Mode::Inline)
+                        .id("demo-inline")
+                        .title("Demo"),
+                )
+                .expect("open inline");
+            let doc = ui::col()
+                .child(ui::text("Hello from unmodified tern-sdk"))
+                .child(ui::html::button("Go").on_click(Msg::Go));
+            session.render(sf, doc).expect("render inline");
+
+            // Also upload a blob and verify `blobs` query round-trip.
+            let blob_bytes = b"lyrel-tsp-blob-payload".to_vec();
+            let blob_id = session
+                .blob(blob_bytes, Some("text/plain"))
+                .expect("send blob");
+            let have = session.blobs(vec![blob_id.clone()]).unwrap_or_default();
+
+            write_result(
+                out_path,
+                &json!({
+                    "connected": true,
+                    "term": caps.term,
+                    "version": caps.version,
+                    "kinds": caps.kinds,
+                    "features": caps.features,
+                    "has_web": caps.has_kind("web"),
+                    "has_media": caps.has_kind("media"),
+                    "has_ast_diff": caps.has_kind("lyrel.ast_diff"),
+                    "has_markdown": caps.has_kind("lyrel.markdown"),
+                    "blob_id": blob_id,
+                    "blobs_have": have,
+                }),
+            );
+            let _ = session.close();
+        }
+        Ok(None) => {
+            println!("FALLBACK_ANSI_OK");
+            write_result(
+                out_path,
+                &json!({
+                    "connected": false,
+                    "fallback": "ansi",
+                }),
+            );
+        }
+        Err(err) => {
+            write_result(
+                out_path,
+                &json!({
+                    "connected": false,
+                    "error": err.to_string(),
+                }),
+            );
+        }
+    }
+}
+
+fn run_single_buffer(out_path: &PathBuf) {
+    use tern_sdk::term::{Terminal as _, Tty};
+    let mut tty = Tty::open().expect("open raw tty");
+    // Emit preceding lines + TSP hello + anchored flow open + DA1 + trailing newlines in ONE single write.
+    let payload = concat!(
+        "PRE_LINE_0\r\n",
+        "PRE_LINE_1\r\n",
+        "PRE_LINE_2",
+        "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\",
+        "\x1b_tsp;o;{\"id\":\"anchored-flow\",\"mode\":\"flow\",\"title\":\"Anchored\"}\x1b\\",
+        "\x1b[c",
+        "\r\nPOST_LINE_1\r\nPOST_LINE_2\r\n"
+    );
+    tty.write(payload.as_bytes()).unwrap();
+
+    // Parse replies from tty using tern-sdk's unmodified input parser.
+    let mut parser = Parser::new();
+    let mut buf = [0u8; 4096];
+    let mut order: Vec<&'static str> = Vec::new();
+    let mut hello_term = None::<String>;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && order.len() < 2 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tty.read(&mut buf, Some(left.min(Duration::from_millis(100)))) {
+            Ok(Some(n)) if n > 0 => {
+                for item in parser.feed(&buf[..n]) {
+                    match item {
+                        Item::Reply(Reply::Hello(h)) => {
+                            hello_term = Some(h.term);
+                            order.push("hello");
+                        }
+                        Item::Da1 => {
+                            order.push("da1");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    write_result(
+        out_path,
+        &json!({
+            "order": order,
+            "hello_term": hello_term,
+        }),
+    );
+}
+
+fn run_large_snapshot(out_path: &PathBuf) {
+    let opts = Options::new()
+        .app("tern-large")
+        .timeout(Duration::from_secs(3));
+    let Some(mut session) = Session::<Msg>::connect(opts).expect("connect") else {
+        write_result(out_path, &json!({ "connected": false }));
+        return;
+    };
+    let sf = session
+        .open(
+            SurfaceOptions::new(Mode::Screen)
+                .id("big-screen")
+                .title("Big"),
+        )
+        .expect("open screen");
+    // Build a >96 KiB surface tree (exceeds SURFACE_MAX_BYTES = 64 KiB)
+    let chunk = "X".repeat(2048);
+    let mut col = ui::col();
+    for i in 0..50 {
+        col = col.child(ui::text(format!("row-{i:02}:{chunk}")));
+    }
+    session.render(sf, col).expect("render large");
+
+    // Also upload a 96 KiB Blob
+    let blob_data: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+    let blob_id = session
+        .blob(blob_data, Some("application/octet-stream"))
+        .expect("send large blob");
+
+    write_result(
+        out_path,
+        &json!({
+            "connected": true,
+            "surface_id": "big-screen",
+            "blob_id": blob_id,
+        }),
+    );
+    // Keep process alive briefly so client can fetch snapshot/blob
+    std::thread::sleep(Duration::from_secs(4));
+    let _ = session.close();
+}
+
+fn run_tombstone(out_path: &PathBuf) {
+    let mut stdout = std::io::stdout().lock();
+    let big = "T".repeat(450);
+    let seq = format!(
+        concat!(
+            "BEFORE_FLOW_1\r\n",
+            "\x1b_tsp;o;{{\"id\":\"flow-1\",\"mode\":\"flow\",\"title\":\"FirstFlow\"}}\x1b\\",
+            "\x1b_tsp;f;{{\"sf\":\"flow-1\",\"s\":1,\"ops\":[[\"add\",\"n1\",\"main\",null,{{\"id\":\"n1\",\"k\":\"text\",\"p\":{{\"text\":\"{big}\"}}}}]]}}\x1b\\",
+            "\x1b_tsp;x;{{\"id\":\"flow-1\",\"keep\":true}}\x1b\\",
+            "BETWEEN_FLOWS\r\n",
+            "\x1b_tsp;o;{{\"id\":\"flow-2\",\"mode\":\"flow\",\"title\":\"SecondFlow\"}}\x1b\\",
+            "\x1b_tsp;f;{{\"sf\":\"flow-2\",\"s\":1,\"ops\":[[\"add\",\"n2\",\"main\",null,{{\"id\":\"n2\",\"k\":\"text\",\"p\":{{\"text\":\"{big}\"}}}}]]}}\x1b\\",
+            "\x1b_tsp;x;{{\"id\":\"flow-2\",\"keep\":true}}\x1b\\",
+            "AFTER_FLOW_2\r\n"
+        ),
+        big = big
+    );
+    stdout.write_all(seq.as_bytes()).unwrap();
+    stdout.flush().unwrap();
+    write_result(out_path, &json!({ "emitted": true }));
+    std::thread::sleep(Duration::from_secs(3));
+}
+
+fn run_ack_and_events(out_path: &PathBuf) {
+    let opts = Options::new()
+        .app("tern-ack")
+        .timeout(Duration::from_secs(3));
+    let Some(mut session) = Session::<Msg>::connect(opts).expect("connect") else {
+        write_result(out_path, &json!({ "connected": false }));
+        return;
+    };
+    let sf = session
+        .open(
+            SurfaceOptions::new(Mode::Inline)
+                .id("ack-inline")
+                .title("AckTest"),
+        )
+        .expect("open");
+    session
+        .render(sf, ui::html::button("Trigger").on_click(Msg::Go))
+        .expect("render frame 1");
+
+    let mut clicked = false;
+    let mut received_c1_text = None::<String>;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        match session.next(Some(Duration::from_millis(100))) {
+            Ok(Some(Input::Msg(Msg::Go, ev))) => {
+                clicked = true;
+                if let Some(val) = ev.raw().get("note").and_then(|v| v.as_str()) {
+                    received_c1_text = Some(val.to_owned());
+                }
+                break;
+            }
+            Ok(Some(Input::Event(tern_sdk::wire::Event::Action(a)))) if a.act == "click" => {
+                clicked = true;
+                if let Some(val) = a.raw.get("note").and_then(|v| v.as_str()) {
+                    received_c1_text = Some(val.to_owned());
+                }
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    write_result(
+        out_path,
+        &json!({
+            "connected": true,
+            "clicked": clicked,
+            "received_c1_text": received_c1_text,
+        }),
+    );
+    let _ = session.close();
+}
+
+fn run_ack_pause(out_path: &PathBuf) {
+    let opts = Options::new()
+        .app("tern-ack-pause")
+        .timeout(Duration::from_secs(3));
+    let Some(mut session) = Session::<Msg>::connect(opts).expect("connect") else {
+        write_result(out_path, &json!({ "connected": false }));
+        return;
+    };
+    let sf = session
+        .open(
+            SurfaceOptions::new(Mode::Inline)
+                .id("pause-sf")
+                .title("PauseTest"),
+        )
+        .expect("open");
+    // Credits = 2: frames 1 and 2 send immediately; frame 3 waits for ack of frame 1/2!
+    session.render(sf, ui::text("frame-1")).expect("f1");
+    session.render(sf, ui::text("frame-2")).expect("f2");
+    session.render(sf, ui::text("frame-3")).expect("f3");
+
+    // Pump session.next() so incoming acks release credits and flush frame 3.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut ack_pulled = false;
+    while Instant::now() < deadline {
+        let _ = session.next(Some(Duration::from_millis(50)));
+        if out_path.with_extension("done").exists() {
+            ack_pulled = true;
+            break;
+        }
+    }
+    write_result(
+        out_path,
+        &json!({
+            "connected": true,
+            "ack_pulled": ack_pulled,
+        }),
+    );
+    let _ = session.close();
+}

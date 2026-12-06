@@ -1,34 +1,116 @@
+use std::path::{Path, PathBuf};
+
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
+use lyrel_protocol::core::program_resume::{
+    AcceptedResumeReport, AuthorizedResumeExec, MAX_OSC_7577_PAYLOAD, PaneResumeToken,
+    RESUME_RULES_FILENAME, ResumeRefusal, ResumeTrustConfig, StoreDecision, StoredResumeRecord,
+    authorize_accept, authorize_execute, authorize_store, parse_osc_7577,
+};
+use lyrel_wire::agent::{ResumeDecision, ResumeRecordSummary};
+use lyrel_wire::terminal::Terminal;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 
-use lyrel_protocol::core::program_resume::{
-    MAX_OSC_7577_PAYLOAD, MAX_TIMESTAMP_SKEW_SECS, PaneResumeToken, ResumeOp, parse_osc_7577,
-};
+use crate::store;
+
+pub(crate) fn resume_file(terminal: Terminal) -> String {
+    format!("terminal-resume-{}-v1.json", terminal.id)
+}
+
+pub(crate) fn load_stored(dir: &Path, terminal: Terminal) -> Option<StoredResumeRecord> {
+    store::read::<StoredResumeRecord>(dir, &resume_file(terminal))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn save_stored(dir: &Path, terminal: Terminal, record: &StoredResumeRecord) {
+    let _ = store::write(dir, &resume_file(terminal), record);
+}
+
+pub(crate) fn remove_stored(dir: &Path, terminal: Terminal) {
+    let _ = std::fs::remove_file(dir.join(resume_file(terminal)));
+}
+
+pub(crate) fn summarize(record: &StoredResumeRecord) -> ResumeRecordSummary {
+    ResumeRecordSummary {
+        host: record.host.clone(),
+        argv: record.argv.clone(),
+        cwd: record.cwd.clone(),
+        owning_pid: record.owning_pid,
+        reported_ts: record.reported_ts,
+        attempted: record.attempted,
+    }
+}
+
+/// Loads `resume-rules.toml` (checking `LYREL_RESUME_RULES_PATH` first, then
+/// `<state_dir>/resume-rules.toml`) and evaluates Stage 3 (`authorize_execute`).
+pub(crate) fn evaluate_cold_resume(
+    state_dir: &Path,
+    terminal: Terminal,
+    host_id: &str,
+    record: &mut StoredResumeRecord,
+) -> Result<AuthorizedResumeExec, ResumeRefusal> {
+    let rules_path = std::env::var_os("LYREL_RESUME_RULES_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join(RESUME_RULES_FILENAME));
+    let config_result = match std::fs::read_to_string(&rules_path) {
+        Ok(text) => ResumeTrustConfig::parse_toml(&text),
+        Err(_) => Err(ResumeRefusal::NoTrustRules),
+    };
+    let outcome = authorize_execute(record, config_result.as_ref(), host_id, None, |dir| {
+        dir.is_dir()
+    });
+    // One-shot auto-attempt invariant: mark attempted immediately on disk.
+    if !record.attempted {
+        record.attempted = true;
+        save_stored(state_dir, terminal, record);
+    }
+    outcome
+}
 
 pub(crate) struct Resume {
     token: PaneResumeToken,
     rex: String,
+    state_dir: PathBuf,
+    terminal: Terminal,
+    host_id: String,
+    is_local_pane: bool,
     candidate: Vec<u8>,
     escape: bool,
     in_osc: bool,
-    last: u64,
+    last: Option<u64>,
     pub(crate) verified: bool,
+    pub(crate) stored: Option<StoredResumeRecord>,
+    pub(crate) decision: ResumeDecision,
 }
 
 impl Resume {
-    pub(crate) fn new(token: String, rex: String) -> Self {
+    pub(crate) fn new(
+        token: String,
+        rex: String,
+        state_dir: PathBuf,
+        terminal: Terminal,
+        host_id: String,
+        is_local_pane: bool,
+    ) -> Self {
+        let existing = load_stored(&state_dir, terminal);
         Self {
             token: PaneResumeToken::from_secret(token),
             rex,
+            state_dir,
+            terminal,
+            host_id,
+            is_local_pane,
             candidate: Vec::new(),
             escape: false,
             in_osc: false,
-            last: 0,
+            last: None,
             verified: false,
+            stored: existing,
+            decision: ResumeDecision::None,
         }
     }
 
@@ -60,44 +142,48 @@ impl Resume {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let Ok(report) = parse_osc_7577(&self.candidate) else {
-            self.verify_rex(pid, now);
+        let accepted = match parse_osc_7577(&self.candidate) {
+            Ok(report) => authorize_accept(&report, &self.token, now, self.last, |p| p == pid).ok(),
+            Err(_) => self.verify_rex(pid, now),
+        };
+        let Some(accepted) = accepted else {
             return;
         };
-        if report.pid == pid
-            && report.ts > self.last
-            && now.abs_diff(report.ts) <= MAX_TIMESTAMP_SKEW_SECS
-            && self.token.verify_mac(
-                report.op,
-                report.pid,
-                report.ts,
-                report.cwd.as_deref(),
-                &report.argv,
-                &report.mac,
-            )
-        {
-            self.last = report.ts;
-            self.verified = report.op == ResumeOp::Set;
+        let ts = match &accepted {
+            AcceptedResumeReport::Set { ts, .. } | AcceptedResumeReport::Clear { ts, .. } => *ts,
+        };
+        if self.last.is_some_and(|prev| ts <= prev) {
+            return;
+        }
+        match authorize_store(accepted, &self.host_id, self.is_local_pane) {
+            Ok(StoreDecision::Store(record)) => {
+                self.last = Some(ts);
+                self.verified = true;
+                save_stored(&self.state_dir, self.terminal, &record);
+                self.stored = Some(record);
+            }
+            Ok(StoreDecision::Clear) => {
+                self.last = Some(ts);
+                self.verified = false;
+                remove_stored(&self.state_dir, self.terminal);
+                self.stored = None;
+            }
+            Err(_) => {}
         }
     }
 
-    fn verify_rex(&mut self, pid: u32, now: u64) {
-        let Some(raw) = self
+    fn verify_rex(&self, pid: u32, now: u64) -> Option<AcceptedResumeReport> {
+        let raw = self
             .candidate
             .strip_prefix(b"7577;")
-            .and_then(|b| std::str::from_utf8(b).ok())
-        else {
-            return;
-        };
-        let Some((body, tag)) = raw.rsplit_once(":mac=") else {
-            return;
-        };
+            .and_then(|b| std::str::from_utf8(b).ok())?;
+        let (body, tag) = raw.rsplit_once(":mac=")?;
         if tag.len() != 64
             || !tag
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         {
-            return;
+            return None;
         }
         let mut mac = Sha256::new();
         mac.update(body);
@@ -110,14 +196,12 @@ impl Resume {
             pair[1] = HEX[usize::from(byte & 15)];
         }
         if !bool::from(expected.as_slice().ct_eq(tag.as_bytes())) {
-            return;
+            return None;
         }
 
         let mut fields = std::collections::BTreeMap::new();
         for field in body.split(':') {
-            let Some((key, value)) = field.split_once('=') else {
-                return;
-            };
+            let (key, value) = field.split_once('=')?;
             if key.is_empty()
                 || !key.bytes().all(|b| b.is_ascii_lowercase())
                 || key == "mac"
@@ -126,17 +210,17 @@ impl Resume {
                     .all(|b| b.is_ascii_alphanumeric() || b"_.,+/=-".contains(&b))
                 || fields.insert(key, value).is_some()
             {
-                return;
+                return None;
             }
         }
-        let Some(timestamp) = fields.get("time").and_then(|time| time.parse::<u64>().ok()) else {
-            return;
-        };
+        let timestamp = fields
+            .get("time")
+            .and_then(|time| time.parse::<u64>().ok())?;
         if fields.get("pid").and_then(|id| id.parse::<u32>().ok()) != Some(pid)
-            || timestamp <= self.last
+            || self.last.is_some_and(|prev| timestamp <= prev)
             || now.abs_diff(timestamp) > 60
         {
-            return;
+            return None;
         }
         if fields.get("need").is_some_and(|need| {
             need.split(',').any(|key| {
@@ -146,34 +230,41 @@ impl Resume {
                 )
             })
         }) {
-            return;
+            return None;
         }
-        if fields.get("cwd").is_some_and(|cwd| {
-            !decode(cwd).is_some_and(|cwd| std::path::Path::new(&cwd).is_absolute())
-        }) {
-            return;
-        }
-        let verified = match (fields.get("clear"), fields.get("argv")) {
-            (Some(&"1"), None) => false,
-            (None, Some(argv)) => {
-                let mut args = argv.split(',');
-                let Some(program) = args.next().and_then(decode) else {
-                    return;
-                };
+        let cwd = match fields.get("cwd") {
+            Some(encoded) => {
+                let decoded = decode(encoded)?;
+                if !Path::new(&decoded).is_absolute() {
+                    return None;
+                }
+                Some(decoded)
+            }
+            None => None,
+        };
+        match (fields.get("clear"), fields.get("argv")) {
+            (Some(&"1"), None) => Some(AcceptedResumeReport::Clear { pid, ts: timestamp }),
+            (None, Some(argv_raw)) => {
+                let mut argv = Vec::new();
+                for part in argv_raw.split(',') {
+                    argv.push(decode(part)?);
+                }
+                let program = argv.first()?;
                 if program.is_empty()
                     || program.starts_with('-')
-                    || (program.contains(['/', '\\', ':'])
-                        && !std::path::Path::new(&program).is_absolute())
-                    || args.any(|arg| decode(arg).is_none())
+                    || (program.contains(['/', '\\', ':']) && !Path::new(program).is_absolute())
                 {
-                    return;
+                    return None;
                 }
-                true
+                Some(AcceptedResumeReport::Set {
+                    argv,
+                    cwd,
+                    pid,
+                    ts: timestamp,
+                })
             }
-            _ => return,
-        };
-        self.last = timestamp;
-        self.verified = verified;
+            _ => None,
+        }
     }
 }
 

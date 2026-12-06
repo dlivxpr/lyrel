@@ -33,6 +33,10 @@ impl Grid {
         }
     }
 
+    pub(crate) fn at_cut(&self) -> bool {
+        self.scanner.at_cut()
+    }
+
     pub(crate) fn checkpoint(&self) -> Option<String> {
         if !self.scanner.at_cut() || self.missing.is_some() {
             return None;
@@ -82,7 +86,13 @@ impl Grid {
         self.size = size;
     }
 
-    pub(crate) fn feed(&mut self, offset: u64, bytes: &[u8], reply: bool) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn feed(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        reply: bool,
+        surface_issue: Option<RecoveryReason>,
+    ) -> Vec<(u64, Vec<u8>)> {
         let mut responses = Vec::new();
         let mut begin = 0;
         for (index, &byte) in bytes.iter().enumerate() {
@@ -98,7 +108,9 @@ impl Grid {
                 }
             }
             if let Some(requirement) = requirement {
-                self.missing = self.missing.or_else(|| requirement.missing(&self.terminal));
+                self.missing = self
+                    .missing
+                    .or_else(|| requirement.missing(&self.terminal, surface_issue));
             }
         }
         if begin < bytes.len() {
@@ -384,6 +396,9 @@ impl Grid {
     }
     pub(crate) fn cursor(&self, viewport: Size) -> Cursor {
         self.terminal.cursor(viewport)
+    }
+    pub(crate) fn cursor_anchor(&self) -> u64 {
+        self.terminal.cursor_anchor()
     }
     pub(crate) fn modes(&self) -> TerminalModes {
         self.terminal.modes()

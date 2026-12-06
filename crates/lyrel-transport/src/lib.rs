@@ -76,14 +76,69 @@ impl Endpoint {
     }
 
     pub fn connect_push(&self) -> io::Result<Mux> {
-        let wire = self.connect(lyrel_wire::push::VERSION, PUBLIC)?;
-        Ok(Mux::new(wire.stream))
+        match self.connect_push_version(lyrel_wire::push::VERSION) {
+            Ok(mux) => Ok(mux),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                self.connect_push_version(lyrel_wire::push::VERSION_V2)
+            }
+            Err(error) => Err(error),
+        }
     }
 
-    pub fn accept_push(&self, stream: TcpStream) -> io::Result<Mux> {
-        let wire = self.accept(stream, lyrel_wire::push::VERSION, PUBLIC)?;
+    pub fn connect_push_version(&self, version: u16) -> io::Result<Mux> {
+        if !matches!(
+            version,
+            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported push dialect version",
+            ));
+        }
+        let wire = self.connect(version, PUBLIC)?;
+        Ok(Mux::with_version(wire.stream, version))
+    }
+
+    pub fn accept_push(&self, mut stream: TcpStream) -> io::Result<Mux> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(Duration::from_secs(12)))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        stream.set_nodelay(true)?;
+        let mut header = [0; frame::HEADER_LEN];
+        stream.read_exact(&mut header)?;
+        let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
+        if !matches!(
+            version,
+            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported push dialect version",
+            ));
+        }
+        let length = frame::decode_header(header, version, PUBLIC)?;
+        let mut wire = Wire::new(stream, version, PUBLIC)?;
+        wire.payload.resize(length, 0);
+        wire.stream.read_exact(&mut wire.payload)?;
+        let control: Uuid = frame::decode_payload(&wire.payload)?;
+        self.finish_accept(&mut wire, control, version, PUBLIC)?;
         wire.stream.set_nonblocking(true)?;
-        Ok(Mux::new(wire.stream))
+        Ok(Mux::with_version(wire.stream, version))
+    }
+
+    pub fn accept_push_version(&self, stream: TcpStream, version: u16) -> io::Result<Mux> {
+        let wire = self.accept(stream, version, PUBLIC)?;
+        wire.stream.set_nonblocking(true)?;
+        Ok(Mux::with_version(wire.stream, version))
     }
 
     pub fn connect(&self, version: u16, dialect: u8) -> io::Result<Wire> {
@@ -117,6 +172,17 @@ impl Endpoint {
     pub fn accept(&self, stream: TcpStream, version: u16, dialect: u8) -> io::Result<Wire> {
         let mut wire = Wire::new(stream, version, dialect)?;
         let control: Uuid = wire.recv()?;
+        self.finish_accept(&mut wire, control, version, dialect)?;
+        Ok(wire)
+    }
+
+    fn finish_accept(
+        &self,
+        wire: &mut Wire,
+        control: Uuid,
+        version: u16,
+        dialect: u8,
+    ) -> io::Result<()> {
         let peer = Uuid::new_v4();
         let proof: [u8; 32] = self
             .mac(control, peer, dialect, version, 0)
@@ -129,7 +195,7 @@ impl Endpoint {
             .verify_slice(&proof)
             .map_err(auth_error)?;
         wire.send(&())?;
-        Ok(wire)
+        Ok(())
     }
 
     fn mac(&self, client: Uuid, server: Uuid, dialect: u8, version: u16, side: u8) -> Hmac<Sha256> {
@@ -183,6 +249,10 @@ impl Wire {
 
     pub fn idle_read(&self) -> io::Result<()> {
         self.stream.set_read_timeout(None)
+    }
+
+    pub fn into_stream(self) -> TcpStream {
+        self.stream
     }
 
     pub fn send(&mut self, message: &impl Serialize) -> io::Result<()> {

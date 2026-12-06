@@ -1,18 +1,22 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use base64::Engine as _;
 use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE, Wire};
 use lyrel_wire::holder::{
     Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence,
-    HistoryPreparation, LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint, Position, RecoveryMaterial,
-    Request, Response, Writer,
+    HistoryPreparation, LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint,
+    MEMORY_HANDOVER_BUDGET_BYTES, MEMORY_HANDOVER_CHUNK_BYTES, MEMORY_STATE_VERSION, Position,
+    RecoveryMaterial, Request, Response, Writer,
 };
 use lyrel_wire::terminal::{
     HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
-    Terminal,
+    Terminal, TerminalModes,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -72,6 +76,40 @@ impl DiskCheckpoint<Vec<Event>> {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct MemoryHandoverPayload {
+    version: u16,
+    grid_checkpoint: String,
+    tsp: lyrel_tsp::TspStateSnapshot,
+    #[serde(default)]
+    program_status: crate::program_status::ProgramStatusStore,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_payload: Option<Vec<u8>>,
+}
+
+struct SafeMemoryCut {
+    through: Position,
+    grid_checkpoint: String,
+    tsp: lyrel_tsp::TspStateSnapshot,
+    program_status: crate::program_status::ProgramStatusStore,
+}
+
+#[derive(Default)]
+enum CommandPhase {
+    #[default]
+    Idle,
+    PromptInput {
+        buf: Vec<u8>,
+        explicit_cmdline: Option<String>,
+    },
+    Executing {
+        cmdline: String,
+        start_anchor: u64,
+        output: Vec<u8>,
+        aborted_interactive: bool,
+    },
+}
+
 pub(crate) struct Local {
     pub(crate) entry: Entry,
     pub(crate) writer: Writer,
@@ -82,15 +120,32 @@ pub(crate) struct Local {
     pub(crate) position: Position,
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
+    pub(crate) resume_decision: lyrel_wire::agent::ResumeDecision,
+    pub(crate) cold_stored_resume: Option<lyrel_protocol::core::program_resume::StoredResumeRecord>,
+    pub(crate) last_output_at: Instant,
+    state_dir: PathBuf,
+    host_id: String,
+    agent: Arc<crate::agent::AgentHub>,
     pub(crate) retained_output: Option<HistoryRange>,
     pub(crate) holder_memory_lost: bool,
     pub(crate) recovery_issue: Option<RecoveryIssue>,
     pub(crate) hibernated: bool,
     pub(crate) journal: crate::push::Journal,
+    pub(crate) tsp: lyrel_tsp::TspEngine,
+    pub(crate) surface_journal: VecDeque<(u64, lyrel_tsp::SurfaceUpdate)>,
+    pub(crate) surface_seq: u64,
+    pub(crate) program_status: crate::program_status::ProgramStatusStore,
+    lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
+    command_phase: CommandPhase,
+    lens_seq: u64,
+    splitter: crate::splitter::StreamSplitter,
+    tsp_enabled: bool,
     archive: Option<(usize, Vec<Event>)>,
     logical: bool,
     cut: lyrel_vt::SafeCut,
     safe_checkpoint: Option<LogicalCheckpoint>,
+    safe_memory_cut: Option<SafeMemoryCut>,
+    memory_handover_budget: usize,
     disk: Option<(PathBuf, Instant)>,
     pub(crate) preparing_history: bool,
     recovery_history: Option<HistoryPreparation>,
@@ -117,6 +172,10 @@ impl Local {
         launch: Launch,
         retained_bytes: usize,
         disk_history: bool,
+        tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
+        lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
+        host_id: String,
+        agent: Arc<crate::agent::AgentHub>,
     ) -> Result<Self> {
         let terminal = Terminal {
             id: Uuid::new_v4(),
@@ -126,6 +185,10 @@ impl Local {
         let mut command = Command::new(holder);
         detach(&mut command)?;
         let mut process = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting Holder. Check the lyrel-holder installation, available process slots, and host job child-process policy")?;
+        let memory_handover_budget = std::env::var("LYREL_NEXT_MEMORY_HANDOVER_BUDGET")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MEMORY_HANDOVER_BUDGET_BYTES);
         let boot = Bootstrap {
             terminal,
             owner,
@@ -133,6 +196,7 @@ impl Local {
             retained_bytes,
             state_dir: dir.to_owned(),
             disk_history,
+            memory_handover_budget: Some(memory_handover_budget),
         };
         if let Err(error) = serde_json::to_writer(process.stdin.take().unwrap(), &boot) {
             let _ = process.kill();
@@ -191,6 +255,10 @@ impl Local {
             },
             dir,
             owner,
+            tsp_budget,
+            lens_registry,
+            host_id,
+            agent,
         );
         if let Err(error) = local
             .adopt(Request::Owner { owner })
@@ -209,7 +277,15 @@ impl Local {
         Ok(local)
     }
 
-    pub(crate) fn new(entry: Entry, dir: &Path, owner: Uuid) -> Self {
+    pub(crate) fn new(
+        entry: Entry,
+        dir: &Path,
+        owner: Uuid,
+        tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
+        lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
+        host_id: String,
+        agent: Arc<crate::agent::AgentHub>,
+    ) -> Self {
         let size = entry.initial_size;
         let pid = entry.pid;
         let disk = entry.disk_history.then(|| {
@@ -224,6 +300,18 @@ impl Local {
                 Ok(_) => true,
                 Err(_) => cfg!(feature = "logical-handover"),
             };
+        let tsp_enabled = std::env::var("LYREL_TSP_DISABLED").as_deref() != Ok("1");
+        let mut limits = lyrel_tsp::Limits::default();
+        if let Ok(val) = std::env::var("LYREL_TSP_SETTLED_BYTES")
+            && let Ok(parsed) = val.parse::<usize>()
+        {
+            limits.settled_bytes = parsed;
+        }
+        let memory_handover_budget = std::env::var("LYREL_NEXT_MEMORY_HANDOVER_BUDGET")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MEMORY_HANDOVER_BUDGET_BYTES);
+        let framing = lyrel_tsp::ReverseFraming::for_local_platform();
         Self {
             entry,
             writer: Writer { owner, epoch: 1 },
@@ -237,15 +325,32 @@ impl Local {
             position: Position::INITIAL,
             rev: 1,
             resume: None,
+            resume_decision: lyrel_wire::agent::ResumeDecision::None,
+            cold_stored_resume: None,
+            last_output_at: Instant::now() - Duration::from_secs(60),
+            state_dir: dir.to_path_buf(),
+            host_id,
+            agent,
             retained_output: None,
             holder_memory_lost: true,
             recovery_issue: None,
             hibernated: false,
             journal: crate::push::Journal::new(),
+            tsp: lyrel_tsp::TspEngine::with_limits(framing, limits, tsp_budget),
+            surface_journal: VecDeque::new(),
+            surface_seq: 0,
+            program_status: crate::program_status::ProgramStatusStore::default(),
+            lens_registry,
+            command_phase: CommandPhase::Idle,
+            lens_seq: 0,
+            splitter: crate::splitter::StreamSplitter::default(),
+            tsp_enabled,
             archive: Some((0, Vec::new())),
             logical,
             cut: lyrel_vt::SafeCut::default(),
             safe_checkpoint: None,
+            safe_memory_cut: None,
+            memory_handover_budget,
             disk,
             cold_writer: None,
             cold_pending: None,
@@ -276,7 +381,14 @@ impl Local {
         self.writer = writer;
         self.holder_memory_lost = false;
         self.precision = Precision::Exact;
-        self.resume = Some(Resume::new(resume_token, rex_token));
+        self.resume = Some(Resume::new(
+            resume_token,
+            rex_token,
+            self.state_dir.clone(),
+            self.entry.terminal,
+            self.host_id.clone(),
+            true,
+        ));
         Ok(())
     }
 
@@ -313,10 +425,97 @@ impl Local {
         self.logical
     }
 
+    pub(crate) fn tsp_integrity_issue(&self) -> Option<RecoveryReason> {
+        match self.tsp.verify_integrity() {
+            Ok(()) => None,
+            Err(lyrel_tsp::TspIntegrityError::MissingSurface) => {
+                Some(RecoveryReason::MissingSurface)
+            }
+            Err(lyrel_tsp::TspIntegrityError::MissingBlob) => Some(RecoveryReason::MissingBlob),
+        }
+    }
+
+    /// Returns true when this terminal should transfer state via the chunked
+    /// in-memory Holder protocol (bypassing the 3 MiB Base64 `LogicalCheckpoint`
+    /// limit with zero disk writes).
+    pub(crate) fn needs_memory_handover(&self) -> bool {
+        self.entry.holder_v2.is_some()
+            && (!self.tsp.is_empty()
+                || !self.program_status.is_empty()
+                || !self.splitter.is_ground()
+                || self.tsp.has_open_chunk()
+                || self.agent.has_inbox_for_terminal(self.entry.terminal))
+    }
+
+    pub(crate) fn memory_handover_payload(
+        &self,
+    ) -> std::result::Result<(Position, Vec<u8>, Grid), RecoveryReason> {
+        if let Some(reason) = self.tsp_integrity_issue() {
+            return Err(reason);
+        }
+        let parser_safe = self.splitter.is_ground()
+            && !self.tsp.has_open_chunk()
+            && self.cut.ground()
+            && self.grid.at_cut();
+        let (through, grid_checkpoint, tsp, program_status) = if parser_safe {
+            let Some(grid_checkpoint) = self.grid.checkpoint() else {
+                return Err(RecoveryReason::CheckpointQuota);
+            };
+            (
+                self.position,
+                grid_checkpoint,
+                self.tsp.export_state(),
+                self.program_status.clone(),
+            )
+        } else if let Some(cut) = &self.safe_memory_cut {
+            (
+                cut.through,
+                cut.grid_checkpoint.clone(),
+                cut.tsp.clone(),
+                cut.program_status.clone(),
+            )
+        } else {
+            return Err(RecoveryReason::CheckpointQuota);
+        };
+        let Some(grid) = Grid::from_checkpoint(&grid_checkpoint) else {
+            return Err(RecoveryReason::CheckpointQuota);
+        };
+        let payload = MemoryHandoverPayload {
+            version: MEMORY_STATE_VERSION,
+            grid_checkpoint,
+            tsp,
+            program_status,
+            inbox_payload: self.agent.export_inbox_for_terminal(self.entry.terminal),
+        };
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return Err(RecoveryReason::CheckpointQuota);
+        };
+        if bytes.len() > self.memory_handover_budget {
+            return Err(RecoveryReason::CheckpointQuota);
+        }
+        Ok((through, bytes, grid))
+    }
+
+    fn freeze_memory_cut_at(&mut self, next_needed: u64) {
+        if self.safe_memory_cut.is_some() {
+            return;
+        }
+        if let Some(grid_checkpoint) = self.grid.checkpoint() {
+            self.safe_memory_cut = Some(SafeMemoryCut {
+                through: Position {
+                    next_needed,
+                    last_resize: self.position.last_resize,
+                },
+                grid_checkpoint,
+                tsp: self.tsp.export_state(),
+                program_status: self.program_status.clone(),
+            });
+        }
+    }
+
     pub(crate) fn logical_checkpoint(&self) -> Option<(LogicalCheckpoint, Grid)> {
-        let checkpoint = self
-            .cut
-            .ground()
+        let parser_safe = self.splitter.is_ground() && !self.tsp.has_open_chunk();
+        let checkpoint = (parser_safe && self.cut.ground())
             .then(|| self.checkpoint_at(self.position))
             .flatten()
             .or_else(|| self.safe_checkpoint.clone())?;
@@ -336,25 +535,239 @@ impl Local {
             .then_some(checkpoint)
     }
 
-    fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
+    fn feed_vt_chunk(&mut self, start: u64, bytes: &[u8], reply: bool) {
+        let surface_issue = self.tsp_integrity_issue();
         if self.logical
             && let Some(safe) = self.cut.advance(bytes)
         {
             if safe == bytes.len() {
-                self.safe_checkpoint = None;
+                if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
+                    self.safe_checkpoint = None;
+                }
             } else if safe != 0 || self.safe_checkpoint.is_none() {
                 self.pending
-                    .extend(self.grid.feed(start, &bytes[..safe], reply));
-                self.safe_checkpoint = self.checkpoint_at(Position {
-                    next_needed: start + safe as u64,
-                    last_resize: self.position.last_resize,
-                });
-                self.pending
-                    .extend(self.grid.feed(start + safe as u64, &bytes[safe..], reply));
+                    .extend(self.grid.feed(start, &bytes[..safe], reply, surface_issue));
+                if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
+                    self.safe_checkpoint = self.checkpoint_at(Position {
+                        next_needed: start + safe as u64,
+                        last_resize: self.position.last_resize,
+                    });
+                }
+                self.pending.extend(self.grid.feed(
+                    start + safe as u64,
+                    &bytes[safe..],
+                    reply,
+                    surface_issue,
+                ));
                 return;
             }
         }
-        self.pending.extend(self.grid.feed(start, bytes, reply));
+        self.pending
+            .extend(self.grid.feed(start, bytes, reply, surface_issue));
+    }
+
+    fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
+        if !self.tsp_enabled {
+            self.feed_vt_chunk(start, bytes, reply);
+            return;
+        }
+        let segments = self.splitter.feed(start, bytes);
+        for segment in segments {
+            match segment {
+                crate::splitter::Segment::VtBytes {
+                    start: seg_start,
+                    bytes: seg_bytes,
+                } => {
+                    // Raw command bytes ALWAYS flow into `lyrel-vt`'s authoritative grid.
+                    self.feed_vt_chunk(seg_start, &seg_bytes, reply);
+                    let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN)
+                        || contains_alt_screen_enter(&seg_bytes);
+                    match &mut self.command_phase {
+                        CommandPhase::PromptInput { buf, .. } => {
+                            let room = 4096usize.saturating_sub(buf.len());
+                            if room > 0 {
+                                buf.extend_from_slice(&seg_bytes[..seg_bytes.len().min(room)]);
+                            }
+                        }
+                        CommandPhase::Executing {
+                            output,
+                            aborted_interactive,
+                            ..
+                        } => {
+                            if in_alt {
+                                *aborted_interactive = true;
+                                output.clear();
+                            } else if !*aborted_interactive {
+                                let room = crate::lens::MAX_LENS_CAPTURE_BYTES
+                                    .saturating_sub(output.len());
+                                if room > 0 {
+                                    output
+                                        .extend_from_slice(&seg_bytes[..seg_bytes.len().min(room)]);
+                                }
+                            }
+                        }
+                        CommandPhase::Idle => {}
+                    }
+                }
+                crate::splitter::Segment::Osc133 { event, .. } => match event {
+                    crate::splitter::Osc133Event::PromptStart => {
+                        self.command_phase = CommandPhase::Idle;
+                    }
+                    crate::splitter::Osc133Event::CommandStart { cmdline } => {
+                        self.command_phase = CommandPhase::PromptInput {
+                            buf: Vec::new(),
+                            explicit_cmdline: cmdline,
+                        };
+                    }
+                    crate::splitter::Osc133Event::CommandExecuted { cmdline } => {
+                        let prev = std::mem::take(&mut self.command_phase);
+                        let resolved = cmdline.or_else(|| match prev {
+                            CommandPhase::PromptInput {
+                                buf,
+                                explicit_cmdline,
+                            } => explicit_cmdline.or_else(|| {
+                                let text = String::from_utf8_lossy(&buf);
+                                let clean = crate::lens::strip_ansi(&text);
+                                let trimmed = clean.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                            }),
+                            _ => None,
+                        });
+                        let start_anchor = self.grid.cursor_anchor();
+                        let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
+                        self.command_phase = CommandPhase::Executing {
+                            cmdline: resolved.unwrap_or_default(),
+                            start_anchor,
+                            output: Vec::new(),
+                            aborted_interactive: in_alt,
+                        };
+                        for ev in self.agent.observe_osc133_running(self.entry.terminal) {
+                            self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                        }
+                    }
+                    crate::splitter::Osc133Event::CommandFinished { exit_code } => {
+                        let prev = std::mem::take(&mut self.command_phase);
+                        if let CommandPhase::Executing {
+                            cmdline,
+                            start_anchor,
+                            output,
+                            aborted_interactive,
+                        } = prev
+                        {
+                            let end_anchor = self.grid.cursor_anchor().max(start_anchor);
+                            self.journal.push(lyrel_wire::push::Change::CommandBoundary(
+                                lyrel_wire::push::CommandBoundary {
+                                    start_anchor,
+                                    end_anchor,
+                                    cmdline: cmdline.clone(),
+                                    exit_code,
+                                },
+                            ));
+                            for ev in self
+                                .agent
+                                .observe_osc133_finished(self.entry.terminal, exit_code)
+                            {
+                                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                            }
+                            let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
+                            if !aborted_interactive && !in_alt && !cmdline.is_empty() {
+                                let text = String::from_utf8_lossy(&output);
+                                let ctx = crate::lens::CommandContext {
+                                    cmdline: &cmdline,
+                                    output: &text,
+                                    exit_code,
+                                    start_anchor,
+                                    end_anchor,
+                                };
+                                self.lens_seq += 1;
+                                let surface_id = format!("lens:{}", self.lens_seq);
+                                let surface = self
+                                    .lens_registry
+                                    .read()
+                                    .unwrap()
+                                    .build_flow_surface(surface_id, &ctx);
+                                if let Some(surface) = surface {
+                                    let updates = self.tsp.install_lens_surface(surface);
+                                    for update in updates {
+                                        self.surface_seq += 1;
+                                        self.surface_journal.push_back((self.surface_seq, update));
+                                        while self.surface_journal.len() > 256 {
+                                            self.surface_journal.pop_front();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                crate::splitter::Segment::Osc7501 { end, body, .. } => {
+                    match self.program_status.handle_osc7501(&body) {
+                        crate::program_status::Osc7501Outcome::Ignored => {}
+                        crate::program_status::Osc7501Outcome::QueryReply(bytes) => {
+                            if reply {
+                                self.pending.push((end, bytes));
+                            }
+                        }
+                        crate::program_status::Osc7501Outcome::Updated(snapshot) => {
+                            let lc_events =
+                                self.agent.observe_osc7501(self.entry.terminal, &snapshot);
+                            self.journal
+                                .push(lyrel_wire::push::Change::ProgramStatus(snapshot));
+                            for ev in lc_events {
+                                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                            }
+                        }
+                    }
+                }
+                crate::splitter::Segment::TspApc {
+                    start: apc_start,
+                    end,
+                    content,
+                } => {
+                    let was_open_chunk = self.tsp.has_open_chunk();
+                    let anchor = self.grid.cursor_anchor();
+                    let cols = u32::from(self.grid.size.cols);
+                    let outcome = self.tsp.handle_apc(&content, anchor, cols, Instant::now());
+                    if !was_open_chunk && self.tsp.has_open_chunk() {
+                        // Freeze state at the exact parser-safe cut immediately before
+                        // the first chunk APC; `export_state()` excludes open chunks.
+                        self.freeze_memory_cut_at(apc_start);
+                    }
+                    if reply {
+                        if let Some(sync_reply) = outcome.sync_reply {
+                            self.pending.push((end, sync_reply));
+                        }
+                        for ev in outcome.events {
+                            self.pending.push((end, ev));
+                        }
+                    }
+                    for update in outcome.updates {
+                        self.surface_seq += 1;
+                        self.surface_journal.push_back((self.surface_seq, update));
+                        while self.surface_journal.len() > 256 {
+                            self.surface_journal.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+        if !self.splitter.is_ground() {
+            if let Some(pending_start) = self.splitter.pending_start() {
+                self.freeze_memory_cut_at(pending_start);
+            }
+        } else if !self.tsp.has_open_chunk() && self.cut.ground() && self.grid.at_cut() {
+            self.safe_memory_cut = None;
+        }
+    }
+
+    pub(crate) fn write_pty_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(16 * 1024) {
+            self.rpc(Request::Input {
+                writer: self.writer,
+                bytes: chunk.to_vec(),
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn evidence(&mut self) -> Result<Evidence> {
@@ -380,6 +793,57 @@ impl Local {
         history: Option<HistoryPreparation>,
     ) -> Result<()> {
         let evidence = self.evidence()?;
+        let memory_payload = if self.entry.holder_v2.is_some() {
+            let Response::MemoryInfo(meta) = self.rpc(Request::ReadMemoryInfo {
+                writer: self.writer,
+            })?
+            else {
+                bail!("unexpected Holder memory info response");
+            };
+            if let Some(meta) = meta
+                && meta.version == MEMORY_STATE_VERSION
+                && meta.terminal == self.entry.terminal
+                && evidence.head.covers(meta.through)
+            {
+                let mut raw = Vec::with_capacity(meta.total_bytes);
+                let mut offset = 0usize;
+                while offset < meta.total_bytes {
+                    let Response::MemoryChunk {
+                        offset: chunk_offset,
+                        data,
+                    } = self.rpc(Request::ReadMemoryChunk {
+                        writer: self.writer,
+                        offset,
+                        max_bytes: MEMORY_HANDOVER_CHUNK_BYTES,
+                    })?
+                    else {
+                        bail!("unexpected Holder memory chunk response");
+                    };
+                    if chunk_offset != offset {
+                        bail!("Holder memory chunk offset mismatch");
+                    }
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(&data)
+                        .context("decoding Holder memory chunk")?;
+                    if decoded.is_empty() {
+                        bail!("Holder returned empty memory chunk before EOF");
+                    }
+                    raw.extend_from_slice(&decoded);
+                    offset = raw.len();
+                }
+                let digest = lyrel_tsp::blob_sha256_hex(&raw);
+                if digest != meta.sha256 {
+                    bail!("Holder memory handover checksum mismatch");
+                }
+                let payload: MemoryHandoverPayload =
+                    serde_json::from_slice(&raw).context("decoding Holder memory payload")?;
+                Some((meta.through, payload))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let recovery = if self.entry.holder_v2.is_some() {
             let Response::Recovery(recovery) = self.rpc(Request::ReadRecovery {
                 writer: self.writer,
@@ -426,7 +890,25 @@ impl Local {
                         .as_ref()
                         .is_none_or(|value| checkpoint.through.covers(value.through)))
         });
-        if let Some((checkpoint, grid)) = logical.and_then(|checkpoint| {
+        if let Some((through, payload)) = memory_payload
+            && let Some(grid) = Grid::from_checkpoint(&payload.grid_checkpoint)
+        {
+            self.position = through;
+            self.grid = grid;
+            self.program_status = payload.program_status;
+            if let Some(inbox_bytes) = &payload.inbox_payload {
+                self.agent.restore_inbox_payload(inbox_bytes);
+            }
+            if let Err(err) = self.tsp.restore_state(payload.tsp) {
+                let reason = match err {
+                    lyrel_tsp::TspIntegrityError::MissingSurface => RecoveryReason::MissingSurface,
+                    lyrel_tsp::TspIntegrityError::MissingBlob => RecoveryReason::MissingBlob,
+                };
+                self.note_issue(reason, None);
+            }
+            self.archive = None;
+            self.logical = true;
+        } else if let Some((checkpoint, grid)) = logical.and_then(|checkpoint| {
             Some((
                 checkpoint.through,
                 Grid::from_checkpoint(&checkpoint.state)?,
@@ -463,6 +945,9 @@ impl Local {
         self.recovering_to = None;
         self.replay_end = None;
         result?;
+        if let Some(reason) = self.tsp_integrity_issue() {
+            self.note_issue(reason, None);
+        }
         if self.recovery_history.take().is_some() {
             bail!("terminal handover could not restore its promised history");
         }
@@ -517,6 +1002,9 @@ impl Local {
     fn apply_event(&mut self, event: Event, live: bool) {
         match &event {
             Event::Output { start, bytes } => {
+                if live && !bytes.is_empty() {
+                    self.last_output_at = Instant::now();
+                }
                 let skip = if live {
                     self.replay_end.map_or(0, |end| {
                         end.saturating_sub(*start).min(bytes.len() as u64) as usize
@@ -782,6 +1270,12 @@ impl Local {
             self.rev += 1;
             self.journal
                 .push(lyrel_wire::push::Change::Process(self.process.clone()));
+            if let Some(ev) =
+                self.agent
+                    .observe_process(self.entry.terminal, &self.process, self.hibernated)
+            {
+                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+            }
         }
     }
 
@@ -865,6 +1359,8 @@ impl Local {
             pid: self.entry.pid,
             code: 0,
         });
+        let ev = self.agent.observe_hibernated(self.entry.terminal);
+        self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
         self.rev += 1;
     }
 
@@ -907,6 +1403,13 @@ impl Local {
         self.closed = true;
         Ok(())
     }
+}
+
+fn contains_alt_screen_enter(bytes: &[u8]) -> bool {
+    bytes
+        .windows(8)
+        .any(|w| w == b"\x1b[?1049h" || w == b"\x1b[?1047h")
+        || bytes.windows(6).any(|w| w == b"\x1b[?47h")
 }
 
 fn holder_refused(error: &anyhow::Error) -> bool {

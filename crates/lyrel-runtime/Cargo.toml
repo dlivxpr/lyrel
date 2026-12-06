@@ -18,6 +18,8 @@ lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }
+lyrel-tsp = { path = "../lyrel-tsp" }
+lyrel-luau = { path = "../lyrel-luau" }
 lyrel-vt = { path = "../lyrel-vt" }
 serde.workspace = true
 serde_json.workspace = true
@@ -39,6 +41,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 rio-vt = { workspace = true, features = ["graphics"] }
 rio-graphics.workspace = true
 lyrel-client = { path = "../lyrel-client" }
+tern-sdk = "=0.2.0"
 
 [lints]
 workspace = true

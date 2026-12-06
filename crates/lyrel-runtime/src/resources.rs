@@ -166,9 +166,16 @@ impl Resources {
 }
 
 impl Requirement {
-    pub(crate) fn missing(self, terminal: &lyrel_vt::Grid) -> Option<RecoveryReason> {
+    pub(crate) fn missing(
+        self,
+        terminal: &lyrel_vt::Grid,
+        surface_issue: Option<RecoveryReason>,
+    ) -> Option<RecoveryReason> {
         match self {
-            Self::Surface => Some(RecoveryReason::MissingSurface),
+            // `ESC _ tsp;...` sequences are intercepted by `StreamSplitter` and verified
+            // via `tsp_integrity_issue()`; any remaining `ESC _ t...` APC that reaches
+            // `resources.rs` is an unsupported non-TSP surface protocol.
+            Self::Surface => surface_issue.or(Some(RecoveryReason::MissingSurface)),
             Self::Glyph(cp) => (!cp.is_some_and(|cp| terminal.has_glyph(cp)))
                 .then_some(RecoveryReason::MissingBlob),
             Self::Atlas(before) => {
@@ -196,5 +203,35 @@ impl Requirement {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_requirement_reflects_real_tsp_integrity_status() {
+        let grid = lyrel_vt::Grid::new(lyrel_wire::terminal::Size { cols: 80, rows: 24 }, 0);
+        let mut scanner = Resources::default();
+        let mut req = None;
+        for &b in b"\x1b_tsp;o;{\"id\":\"s1\"}\x1b\\" {
+            if let Some(found) = scanner.advance(b, 0) {
+                req = Some(found);
+            }
+        }
+        assert!(matches!(req, Some(Requirement::Surface)));
+        assert_eq!(
+            Requirement::Surface.missing(&grid, None),
+            Some(RecoveryReason::MissingSurface)
+        );
+        assert_eq!(
+            Requirement::Surface.missing(&grid, Some(RecoveryReason::MissingSurface)),
+            Some(RecoveryReason::MissingSurface)
+        );
+        assert_eq!(
+            Requirement::Surface.missing(&grid, Some(RecoveryReason::MissingBlob)),
+            Some(RecoveryReason::MissingBlob)
+        );
     }
 }

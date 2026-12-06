@@ -1,9 +1,16 @@
-use anyhow::{Result, bail};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, bail};
+use lyrel_client::PushNotice;
 use lyrel_protocol::core::machine::PaneSeed;
 use lyrel_protocol::core::session::WorkspaceId;
 use lyrel_protocol::daemon::control::ControlRequest;
+use lyrel_wire::agent::SendMode;
+use lyrel_wire::push::Change;
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Process, Size};
 use serde_json::json;
-use std::time::Duration;
+use uuid::Uuid;
 
 use super::target::fetch_machine;
 use super::{Outcome, Report};
@@ -11,12 +18,115 @@ use crate::address::{self, Context};
 use crate::backend::{Backend, RunSpec};
 use crate::cli::{ExecArgs, RunArgs};
 use crate::exec::ExecEnd;
-use crate::{resolve, screen};
+use crate::{next, resolve, screen};
 
 const EXIT_CODE_UNKNOWN: &str = "the command exited but its real exit code could not be determined — exiting 1 as a \
      stand-in, not as the command's own code";
 
 pub(super) fn run(
+    args: RunArgs,
+    json_mode: bool,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    {
+        return run_next_v3(args, json_mode, &mut client);
+    }
+    run_legacy(args, json_mode, ctx, backend)
+}
+
+fn run_next_v3(
+    args: RunArgs,
+    json_mode: bool,
+    client: &mut lyrel_client::PushClient,
+) -> Result<Outcome> {
+    let size = Size {
+        cols: 120,
+        rows: 40,
+    };
+    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(Launch {
+        argv: args.cmd,
+        cwd: args.cwd,
+        size,
+    }))?
+    else {
+        bail!("unexpected response opening Next terminal");
+    };
+    if !args.wait {
+        return Ok(Outcome::Report(Report {
+            human: format!("{}:{}", terminal.id, terminal.generation),
+            json: json!({
+                "terminal": terminal,
+                "kept": args.keep,
+                "waiting": false,
+                "focus": args.focus,
+            }),
+        }));
+    }
+    let _ = client.attach(terminal, size, None)?;
+    let mut exit_code: Option<i32> = None;
+    loop {
+        if let Some(screen) = client.screen() {
+            match screen.process {
+                Process::Exited { code, .. } => {
+                    exit_code = Some(code as i32);
+                    break;
+                }
+                Process::HolderLost { .. } => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        match client.next(Duration::from_millis(50))? {
+            Some(PushNotice::Event(ev)) => {
+                if let Change::Process(Process::Exited { code, .. }) = ev.change {
+                    exit_code = Some(code as i32);
+                    break;
+                }
+            }
+            Some(PushNotice::Display { .. }) => {
+                if let Some(rev) = client.screen().map(|s| s.rev) {
+                    let _ = client.acknowledge_painted(rev);
+                }
+            }
+            _ => {}
+        }
+    }
+    let output = next::render_rows_plain(client.rows());
+    if !args.keep {
+        let _ = client.request(ClientRequest::Close);
+    }
+    let (code, exact) = match exit_code {
+        Some(c) => (c, true),
+        None => (1, false),
+    };
+    let human = if json_mode {
+        String::new()
+    } else {
+        output.clone()
+    };
+    Ok(Outcome::Exit(
+        code,
+        Report {
+            human,
+            json: json!({
+                "terminal": terminal,
+                "exit": code,
+                "exit_code_known": exact,
+                "output": output,
+                "kept": args.keep,
+                "waiting": true,
+                "focus": args.focus,
+            }),
+        },
+    ))
+}
+
+fn run_legacy(
     args: RunArgs,
     json_mode: bool,
     ctx: &Context,
@@ -101,7 +211,82 @@ pub(super) fn run(
     ))
 }
 
-pub(super) fn exec(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn exec(
+    args: ExecArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    {
+        return exec_next_v3(args, &mut client);
+    }
+    exec_legacy(args, ctx, backend)
+}
+
+fn exec_next_v3(args: ExecArgs, client: &mut lyrel_client::PushClient) -> Result<Outcome> {
+    let block_id = next::resolve_block_id(args.target.as_deref())?;
+    let terminal = next::resolve_terminal(client, &block_id.to_string())?;
+    let line = args.cmd.join(" ");
+    let confirm_id = args
+        .confirm_id
+        .as_deref()
+        .map(|raw| {
+            Uuid::parse_str(raw.trim()).with_context(|| format!("invalid --confirm-id '{raw}'"))
+        })
+        .transpose()?;
+
+    // Baseline cursor before submitting command line.
+    let before = client.agent_wait(block_id, None, 0, Vec::new())?;
+    let before_text = next::capture_terminal_text(client, terminal, false).unwrap_or_default();
+
+    let _outcome = client.agent_send(
+        block_id,
+        line,
+        SendMode::InjectPty {
+            submit: true,
+            token: args.pty_token.clone(),
+            confirm_id,
+            draft_wait_ms: Some(50),
+            draft_wait_timeout_ms: None,
+            allow_alt_screen: false,
+        },
+    )?;
+
+    let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let wait_res = client.agent_wait(
+        block_id,
+        Some(before.cursor),
+        timeout_ms.min(500),
+        vec![lyrel_wire::agent::WaitFilter::TurnCompleted],
+    )?;
+
+    // Capture fresh viewport text after command runs.
+    let mut after_text = next::capture_terminal_text(client, terminal, false).unwrap_or_default();
+    if after_text == before_text && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(120));
+        after_text = next::capture_terminal_text(client, terminal, false).unwrap_or_default();
+    }
+    let exit_code = wait_res.snapshot.exit_code.unwrap_or(0);
+    Ok(Outcome::Exit(
+        exit_code,
+        Report {
+            human: after_text.clone(),
+            json: json!({
+                "block_id": block_id,
+                "terminal": terminal,
+                "submitted": true,
+                "exit": exit_code,
+                "output": after_text,
+                "timed_out": wait_res.timed_out,
+            }),
+        },
+    ))
+}
+
+fn exec_legacy(args: ExecArgs, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
     let pane = address::pane_or_context(args.target.as_deref(), ctx)?;
     let line = args.cmd.join(" ");
     if line.trim().is_empty() {

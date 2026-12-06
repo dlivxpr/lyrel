@@ -13,26 +13,32 @@ const contentDiff = 'lyrel-content-diff';
 const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, contentDiff];
 const workspaceMembers = new Set([
   'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
-  'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt',
+  'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau',
   'lyrel-conpty', 'lyrel-sftp',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
 ]);
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
-const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt']);
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
 const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
+const cliAllowedDirectWorkspaceDeps = new Set(['lyrel-protocol', 'lyrel-wire', 'lyrel-client', 'lyrel-luau']);
+const cliAllowedTransitiveWorkspaceDeps = new Set(['lyrel-protocol', 'lyrel-wire', 'lyrel-client', 'lyrel-transport', 'lyrel-luau']);
+const l1KernelCrates = ['lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp'];
 const forbidden = {
-  'lyrel-cli': ['lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
+  'lyrel': [...l1KernelCrates],
+  'lyrel-cli': [...l1KernelCrates, 'lyrel-conpty', 'lyrel-sftp', 'lyrel-core', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
   'lyrel-server': ['lyrel-insights', contentDiff],
   'lyrel-core': [],
   'lyrel-protocol': [contentDiff],
   'lyrel-wire': ['lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty', 'hmac'],
   'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty'],
-  'lyrel-client': ['lyrel-runtime', 'lyrel-holder', 'lyrel-core', 'lyrel-protocol', 'lyrel-conpty', 'rio-vt', 'portable-pty'],
+  'lyrel-client': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-conpty', 'rio-vt', 'portable-pty'],
   'lyrel-holder': ['lyrel-runtime', 'lyrel-client', 'lyrel-protocol', 'lyrel-core', 'rio-vt'],
   'lyrel-runtime': ['lyrel-holder', 'lyrel-client', 'lyrel-core', 'portable-pty'],
-  'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-transport', 'portable-pty'],
+  'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-transport', 'lyrel-tsp', 'portable-pty'],
+  'lyrel-tsp': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
+  'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
   [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
   'lyrel-ui-base': ['lyrel', 'lyrel-core', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
   [terminal]: ['lyrel', editor, ...editorEngines],
@@ -70,7 +76,10 @@ function graphViolations(packages, normal, headless) {
   for (const dep of cli) {
     if (forbidden['lyrel-cli'].includes(dep.name)) {
       violations.push(`lyrel-cli declares a direct production dependency on ${dep.name}`);
-    } else if ((dep.path != null || workspaceMembers.has(dep.name)) && !isWorkspaceEdge(dep, 'lyrel-protocol')) {
+    } else if (
+      (dep.path != null || workspaceMembers.has(dep.name)) &&
+      !(cliAllowedDirectWorkspaceDeps.has(dep.name) && isWorkspaceEdge(dep, dep.name))
+    ) {
       violations.push(`lyrel-cli declares a production dependency on ${dep.name} outside its workspace protocol boundary`);
     }
   }
@@ -123,7 +132,7 @@ function graphViolations(packages, normal, headless) {
     const dependencies = normal.get(name);
     if (!dependencies) throw Error(`Missing resolved production graph: ${name}`);
     for (const dependency of dependencies) {
-      const violatesCliBoundary = name === 'lyrel-cli' && workspaceMembers.has(dependency) && dependency !== 'lyrel-protocol';
+      const violatesCliBoundary = name === 'lyrel-cli' && workspaceMembers.has(dependency) && !cliAllowedTransitiveWorkspaceDeps.has(dependency);
       if (denied.includes(dependency) || violatesCliBoundary || (guiFreeRoots.has(name) && gpuiFrameworks.has(dependency))) {
         violations.push(`${name} reaches ${dependency} through normal dependencies`);
       }
