@@ -3,15 +3,17 @@ use lyrel_wire::terminal::{
 };
 use rio_vt::ansi::{CursorShape, KeyboardModes};
 use rio_vt::crosswords::pos::{CharsetIndex, StandardCharset};
+use serde::{Deserialize, Serialize};
 
 use crate::storage::{Cell, DEFAULT_STYLE, History, Kind, Line, Position};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Caret {
     pub(crate) row: usize,
     pub(crate) col: usize,
     pub(crate) wrap: bool,
     pub(crate) style: Style,
+    #[serde(with = "crate::checkpoint::charsets")]
     pub(crate) charset: [StandardCharset; 4],
 }
 
@@ -27,11 +29,13 @@ impl Default for Caret {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Screen {
     pub(crate) lines: Vec<Line>,
     pub(crate) caret: Caret,
     pub(crate) saved: Caret,
     pub(crate) link: Option<Hyperlink>,
+    #[serde(with = "crate::checkpoint::keyboard")]
     pub(crate) keyboard: Vec<KeyboardModes>,
 }
 
@@ -181,6 +185,7 @@ fn fresh_line(next: &mut u64, cols: usize, bg: Color) -> Line {
     )
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Terminal {
     pub(crate) size: Size,
     pub(crate) screen: Screen,
@@ -191,8 +196,12 @@ pub(crate) struct Terminal {
     pub(crate) tabs: Vec<bool>,
     pub(crate) modes: TerminalModes,
     pub(crate) shape: CursorShape,
+    #[serde(with = "crate::checkpoint::charset_index")]
     pub(crate) charset: CharsetIndex,
+    #[serde(skip)]
     pub(crate) replies: Vec<Vec<u8>>,
+    pub(crate) preceding: Option<char>,
+    #[serde(with = "crate::graphics::snapshot")]
     pub(crate) graphics: crate::graphics::Images,
 }
 
@@ -226,13 +235,43 @@ impl Terminal {
             modes,
             shape: CursorShape::Block,
             charset: CharsetIndex::G0,
+            preceding: None,
             replies: Vec::new(),
             graphics: crate::graphics::Images::default(),
         }
     }
 
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        if !self.size.valid() || self.next_anchor == u64::MAX {
+            return false;
+        }
+        let rows = usize::from(self.size.rows);
+        let cols = usize::from(self.size.cols);
+        let screen_valid = |screen: &Screen| {
+            screen.lines.len() == rows
+                && [screen.caret, screen.saved]
+                    .into_iter()
+                    .all(|caret| caret.row < rows && caret.col < cols)
+                && screen
+                    .lines
+                    .iter()
+                    .all(|line| line.valid_checkpoint(cols, self.next_anchor))
+        };
+        screen_valid(&self.screen)
+            && (if self.other.lines.is_empty() {
+                !self.alternate()
+            } else {
+                screen_valid(&self.other)
+            })
+            && self.scrolling.start < self.scrolling.end
+            && self.scrolling.end <= rows
+            && self.tabs.len() == cols
+            && self.history.valid_checkpoint(self.next_anchor)
+    }
+
     pub(crate) fn reset(&mut self) {
         let next = self.next_anchor;
+        let preceding = self.preceding;
         let mut history = History::new(self.history.limit());
         std::mem::swap(&mut self.history, &mut history);
         history.clear();
@@ -240,6 +279,7 @@ impl Terminal {
         *self = Self::new(self.size, history.limit());
         self.modes.insert(TerminalModes::SIXEL_PRIV_PALETTE);
         self.replies = replies;
+        self.preceding = preceding;
         self.history = history;
         self.next_anchor = next;
         for line in &mut self.screen.lines {

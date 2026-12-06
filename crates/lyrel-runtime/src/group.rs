@@ -4,32 +4,36 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PRIVATE};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint};
 use lyrel_wire::holder::{Decision, Evidence, Position, Request, Response, TRANSFER_FILE, Writer};
 use lyrel_wire::terminal::{
-    ClientResponse, HOLDER_VERSION, HistoryRange, Process, RecoveryIssue, RecoveryReason,
-    STATE_VERSION, Terminal,
+    ClientResponse, HistoryRange, Process, RecoveryIssue, RecoveryReason, STATE_VERSION, Terminal,
 };
 use uuid::Uuid;
 
-use crate::{Runtime, local::Local, store};
+use crate::{
+    Runtime,
+    local::{Entry, Local},
+    store,
+};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_millis(650);
 const QUIET_WINDOW: Duration = Duration::from_millis(100);
 
 struct Participant {
     terminal: Terminal,
-    endpoint: Endpoint,
+    entry: Entry,
     writer: Writer,
     local: Arc<Mutex<Local>>,
     observation: Option<(Position, Instant)>,
+    logical: bool,
     verified: Position,
     exception: Option<RecoveryIssue>,
 }
 
 impl Participant {
     fn rpc(&self, request: &Request) -> Result<Response> {
-        let mut wire = self.endpoint.connect(HOLDER_VERSION, PRIVATE)?;
+        let mut wire = self.entry.connect_holder()?;
         wire.send(request)?;
         Ok(wire.recv()?)
     }
@@ -169,22 +173,27 @@ impl Runtime {
             }
             let participant = Participant {
                 terminal: id,
-                endpoint: local.entry.endpoint.clone(),
+                entry: local.entry.clone(),
                 writer: local.writer,
                 local: handle.clone(),
                 observation: None,
+                logical: local.logical_enabled(),
                 verified: local.position,
                 exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
             };
             let known_issue = local.recovery_issue.clone();
-            let checkpoint = participant
-                .exception
-                .is_none()
+            let exact = participant.exception.is_none();
+            let logical = (exact && participant.logical)
+                .then(|| local.logical_checkpoint())
+                .flatten();
+            let checkpoint = (exact && !participant.logical)
                 .then(|| local.checkpoint())
                 .flatten();
-            let at = checkpoint
+            let at = logical
                 .as_ref()
-                .map_or(Position::INITIAL, |checkpoint| checkpoint.through);
+                .map(|checkpoint| checkpoint.through)
+                .or_else(|| checkpoint.as_ref().map(|checkpoint| checkpoint.through))
+                .unwrap_or(Position::INITIAL);
             drop(local);
             let evidence = participant.evidence();
             let Ok(evidence) = evidence else {
@@ -206,10 +215,20 @@ impl Runtime {
                     blockers.push(issue);
                     continue;
                 }
+                if participant.logical && logical.is_none() {
+                    blockers.push(participant.issue(
+                        RecoveryReason::CheckpointQuota,
+                        Some(&evidence),
+                        None,
+                    ));
+                    continue;
+                }
                 if !at.covers(evidence.first_kept) {
                     let missing = (at.next_needed < evidence.first_kept.next_needed)
                         .then_some(at.next_needed..evidence.first_kept.next_needed);
-                    let reason = if checkpoint.is_none() {
+                    let reason = if participant.logical {
+                        RecoveryReason::PinnedQuota
+                    } else if checkpoint.is_none() {
                         RecoveryReason::CheckpointQuota
                     } else if missing.is_some() {
                         RecoveryReason::MissingOutput
@@ -222,11 +241,19 @@ impl Runtime {
             }
             preparation.participants.push(participant);
             let participant = preparation.participants.last().unwrap();
-            let request = Request::PrepareTransfer {
-                writer: participant.writer,
-                target,
-                checkpoint,
-                allow_inexact: participant.exception.is_some(),
+            let request = match logical {
+                Some(checkpoint) => Request::PrepareLogical {
+                    writer: participant.writer,
+                    target,
+                    pin_from: checkpoint.through,
+                    checkpoint,
+                },
+                None => Request::PrepareTransfer {
+                    writer: participant.writer,
+                    target,
+                    checkpoint,
+                    allow_inexact: participant.exception.is_some(),
+                },
             };
             if !matches!(participant.rpc(&request), Ok(Response::Prepared)) {
                 blockers.push(participant.issue(
@@ -282,7 +309,9 @@ impl Runtime {
                     let caught_up = participant.verified.covers(evidence.head);
                     let reason = if saturated {
                         Some(RecoveryReason::PinnedQuota)
-                    } else if !caught_up || now.duration_since(*quiet_since) < QUIET_WINDOW {
+                    } else if !caught_up
+                        || (!participant.logical && now.duration_since(*quiet_since) < QUIET_WINDOW)
+                    {
                         waiting = true;
                         (Instant::now() >= deadline).then_some(RecoveryReason::TimedOut)
                     } else {

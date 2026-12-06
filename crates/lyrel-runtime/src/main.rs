@@ -1,4 +1,5 @@
 mod bare;
+mod cold;
 mod continuity;
 mod grid;
 mod group;

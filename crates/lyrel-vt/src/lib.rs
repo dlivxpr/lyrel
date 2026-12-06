@@ -1,5 +1,6 @@
 //! Lyrel's authoritative terminal grid. Rio supplies the VT byte parser and
 //! graphics codec primitives. Only this grid owns terminal cells and history.
+mod checkpoint;
 mod graphics;
 mod handler;
 mod screen;
@@ -10,8 +11,9 @@ use lyrel_wire::terminal::{
 };
 use rio_vt::performer::handler::Processor;
 
+pub use checkpoint::SafeCut;
 use screen::Terminal;
-pub use storage::{HistoryMemory, Position};
+pub use storage::{ColdRows, HistoryMemory, Position};
 
 pub struct Grid {
     terminal: Terminal,
@@ -74,6 +76,18 @@ impl Grid {
     }
     pub fn history_memory(&self) -> HistoryMemory {
         self.terminal.history.memory()
+    }
+
+    pub fn encode_cold_page(
+        &self,
+        index: usize,
+    ) -> Option<(
+        lyrel_wire::holder::HistoryPoint,
+        lyrel_wire::holder::HistoryPoint,
+        u16,
+        Vec<u8>,
+    )> {
+        self.terminal.history.encode_cold_page(index)
     }
 
     pub fn last_atlas_id(&self) -> u64 {
