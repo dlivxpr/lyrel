@@ -90,7 +90,7 @@ impl Bare {
                                     let responses = {
                                         let mut state = tracked.lock().unwrap();
                                         let offset = state.offset;
-                                        let responses = state.grid.feed(offset, &data, true);
+                                        let responses = state.grid.feed(offset, &data, true, None);
                                         state.offset += data.len() as u64;
                                         state.revision += 1;
                                         responses

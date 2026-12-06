@@ -125,3 +125,45 @@ return M
         "expected E_WINDOW_FORBIDDEN_IO in {codes:?}"
     );
 }
+
+#[test]
+fn check_plugin_dir_catches_strict_undeclared_globals_and_unannotated_params() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("plugin.toml"),
+        r#"
+id = "strict-lint-test"
+name = "Strict Lint Test"
+version = "0.1.0"
+api_version = 1
+
+[capabilities]
+window_panels = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("window.luau"),
+        r#"--!strict
+local M = {}
+function M.format(untyped_arg)
+    leaked_global = 42
+    return unknown_helper(untyped_arg)
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let report = check_plugin_dir(dir.path());
+    assert!(!report.valid, "undeclared globals must fail strict check");
+    let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(
+        codes.contains(&"E_STRICT_UNDECLARED_GLOBAL"),
+        "expected E_STRICT_UNDECLARED_GLOBAL in {codes:?}"
+    );
+    assert!(
+        codes.contains(&"W_STRICT_MISSING_TYPE"),
+        "expected W_STRICT_MISSING_TYPE in {codes:?}"
+    );
+}

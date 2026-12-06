@@ -382,3 +382,341 @@ pub fn write_recovery_state(config_dir: &Path, state: &RecoveryState) -> std::io
     std::fs::write(&path, json)?;
     Ok(path)
 }
+
+/// Options for `lyrel-app --shot --out <path> [--layout <name>]` offscreen composition capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffscreenShotOptions {
+    pub out: PathBuf,
+    pub layout: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub config_dir: Option<PathBuf>,
+    pub safe_mode: bool,
+}
+
+/// Structured report emitted by `lyrel-app --shot` on stdout.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OffscreenShotReport {
+    pub out: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub layout: String,
+    pub source: String,
+    pub rendered_plugin_slots: Vec<String>,
+    pub renderer: String,
+    pub deterministic: bool,
+}
+
+/// Instantiate real `ShellLayoutRuntime` + `WindowPluginHost` composition and
+/// render the resolved shell regions and mounted `window.luau` plugin slots to
+/// a deterministic offscreen PNG.
+pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<OffscreenShotReport> {
+    use lyrel_luau::manifest::PLUGINS_DIR_NAME;
+    use lyrel_luau::window::{FrameBudget, WindowPluginHost};
+    use lyrel_wire::layout::{ComponentMount, LayoutSlot, ShellRegionId, validate_layout_str};
+
+    if opts.width < 160 || opts.height < 120 || opts.width > 4096 || opts.height > 4096 {
+        anyhow::bail!(
+            "invalid screenshot dimensions {}x{} (supported: 160..=4096 x 120..=4096)",
+            opts.width,
+            opts.height
+        );
+    }
+
+    let config_dir = opts
+        .config_dir
+        .clone()
+        .or_else(lyrel_core::core::config::config_dir_path)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // 1. Resolve layout through real `ShellLayoutRuntime` semantics (or explicit `--layout`).
+    let (layout, source_desc) = if let Some(spec) = opts.layout.as_deref() {
+        let as_path = PathBuf::from(spec);
+        if as_path.is_file() {
+            let raw = std::fs::read_to_string(&as_path)?;
+            let (parsed, report) = validate_layout_str(&raw);
+            let layout = parsed.ok_or_else(|| {
+                anyhow::anyhow!("invalid layout {}: {:?}", as_path.display(), report.diagnostics)
+            })?;
+            (layout, as_path.display().to_string())
+        } else if spec == "default" {
+            let candidate = config_dir.join(LAYOUTS_DIR_NAME).join("default.json");
+            if !opts.safe_mode && candidate.is_file() {
+                let raw = std::fs::read_to_string(&candidate)?;
+                let (parsed, report) = validate_layout_str(&raw);
+                let layout = parsed.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid layout {}: {:?}",
+                        candidate.display(),
+                        report.diagnostics
+                    )
+                })?;
+                (layout, candidate.display().to_string())
+            } else {
+                (ShellLayout::builtin_default(), "builtin:default".to_owned())
+            }
+        } else {
+            let candidate = config_dir
+                .join(LAYOUTS_DIR_NAME)
+                .join(format!("{spec}.json"));
+            let raw = std::fs::read_to_string(&candidate)?;
+            let (parsed, report) = validate_layout_str(&raw);
+            let layout = parsed.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid layout {}: {:?}",
+                    candidate.display(),
+                    report.diagnostics
+                )
+            })?;
+            (layout, candidate.display().to_string())
+        }
+    } else {
+        let rt = ShellLayoutRuntime::load_for_dir(config_dir.clone(), opts.safe_mode);
+        let src = rt
+            .fallback_source()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("runtime:{}", rt.active_layout().name));
+        (rt.active_layout().clone(), src)
+    };
+
+    // 2. Instantiate real `WindowPluginHost` wired to the real `WindowRpcHandler`
+    //    and evaluate every visible `plugin:<plugin_id>:<panel_id>` slot.
+    let snapshot = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::ui::window_plugins::ShellRpcSnapshot {
+            active_layout: layout.clone(),
+            safe_mode: opts.safe_mode,
+        },
+    ));
+    let rpc = Some(crate::ui::window_plugins::build_window_rpc_handler(snapshot));
+    let plugins_dir = config_dir.join(PLUGINS_DIR_NAME);
+    let mut plugin_host = if !opts.safe_mode && plugins_dir.is_dir() {
+        WindowPluginHost::load_from_dir(&plugins_dir, rpc)
+    } else {
+        WindowPluginHost::new(rpc)
+    };
+
+    let mut budget = FrameBudget::new();
+    let mut rendered_plugin_slots = Vec::new();
+    let mut plugin_rendered_ok = std::collections::HashSet::new();
+    for region_id in [
+        ShellRegionId::Titlebar,
+        ShellRegionId::Sidebar,
+        ShellRegionId::Canvas,
+        ShellRegionId::RightPanel,
+        ShellRegionId::Statusbar,
+    ] {
+        for (slot, plugin_id, panel_id) in layout.region(region_id).visible_plugin_slots() {
+            if let Ok(panel) = plugin_host.render_panel(&plugin_id, &mut budget) {
+                plugin_rendered_ok.insert(slot.id.clone());
+                rendered_plugin_slots.push(format!("{plugin_id}:{panel_id}={}", panel.title));
+            }
+        }
+    }
+
+    // 3. Deterministically rasterize the composed regions & plugin slots into RGBA PNG.
+    let mut rgba = vec![0u8; (opts.width as usize) * (opts.height as usize) * 4];
+    let fill_rect = |buf: &mut [u8], x: u32, y: u32, w: u32, h: u32, color: [u8; 4]| {
+        let xe = x.saturating_add(w).min(opts.width);
+        let ye = y.saturating_add(h).min(opts.height);
+        for py in y..ye {
+            let row = (py as usize) * (opts.width as usize) * 4;
+            for px in x..xe {
+                let idx = row + (px as usize) * 4;
+                buf[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    };
+    let draw_slots = |buf: &mut [u8],
+                      x: u32,
+                      y: u32,
+                      w: u32,
+                      h: u32,
+                      slots: &[LayoutSlot],
+                      horizontal: bool| {
+        let visible: Vec<_> = slots.iter().filter(|s| s.visible).collect();
+        if visible.is_empty() || w < 8 || h < 6 {
+            return;
+        }
+        let gap = 6u32;
+        let count = visible.len() as u32;
+        for (idx, slot) in visible.iter().enumerate() {
+            let color = match slot.parsed_component() {
+                Some(ComponentMount::Plugin { .. }) => {
+                    if plugin_rendered_ok.contains(&slot.id) {
+                        [0x3E, 0x8E, 0x62, 0xFF] // live rendered window.luau plugin
+                    } else {
+                        [0x7C, 0x4D, 0x99, 0xFF] // reserved/unavailable plugin slot
+                    }
+                }
+                _ => [0x2B, 0x5B, 0x84, 0xFF],
+            };
+            if horizontal {
+                let slot_w = (w.saturating_sub(gap * (count - 1))) / count;
+                let sx = x + (idx as u32) * (slot_w + gap);
+                fill_rect(buf, sx, y, slot_w.max(4), h, color);
+            } else {
+                let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
+                    .min(48)
+                    .max(8);
+                let sy = y + (idx as u32) * (slot_h + gap);
+                if sy + slot_h <= y + h {
+                    fill_rect(buf, x, sy, w, slot_h, color);
+                }
+            }
+        }
+    };
+
+    fill_rect(&mut rgba, 0, 0, opts.width, opts.height, [0x14, 0x16, 0x1B, 0xFF]);
+
+    let title = layout.region(ShellRegionId::Titlebar);
+    let title_h = if title.visible {
+        (apply_region_size_width(title.size.as_ref(), 36.0).round() as u32).min(opts.height / 4)
+    } else {
+        0
+    };
+    let status = layout.region(ShellRegionId::Statusbar);
+    let status_h = if status.visible {
+        (apply_region_size_width(status.size.as_ref(), 24.0).round() as u32).min(opts.height / 6)
+    } else {
+        0
+    };
+    let body_y = title_h;
+    let body_h = opts.height.saturating_sub(title_h + status_h);
+
+    if title_h > 0 {
+        fill_rect(&mut rgba, 0, 0, opts.width, title_h, [0x1C, 0x20, 0x28, 0xFF]);
+        draw_slots(&mut rgba, 12, 8, opts.width.saturating_sub(24), title_h.saturating_sub(16), &title.slots, true);
+    }
+    if status_h > 0 {
+        let sy = opts.height.saturating_sub(status_h);
+        fill_rect(&mut rgba, 0, sy, opts.width, status_h, [0x18, 0x1C, 0x24, 0xFF]);
+        draw_slots(&mut rgba, 8, sy + 4, opts.width.saturating_sub(16), status_h.saturating_sub(8), &status.slots, true);
+    }
+
+    let sidebar = layout.region(ShellRegionId::Sidebar);
+    let sidebar_w = if sidebar.visible {
+        (apply_region_size_width(sidebar.size.as_ref(), 240.0).round() as u32).min(opts.width / 3)
+    } else {
+        0
+    };
+    let right = layout.region(ShellRegionId::RightPanel);
+    let right_w = if right.visible {
+        (apply_region_size_width(right.size.as_ref(), 320.0).round() as u32).min(opts.width / 3)
+    } else {
+        0
+    };
+    let canvas_w = opts.width.saturating_sub(sidebar_w + right_w);
+
+    if sidebar_w > 0 {
+        fill_rect(&mut rgba, 0, body_y, sidebar_w, body_h, [0x18, 0x1B, 0x22, 0xFF]);
+        draw_slots(&mut rgba, 10, body_y + 10, sidebar_w.saturating_sub(20), body_h.saturating_sub(20), &sidebar.slots, false);
+    }
+    if canvas_w > 0 {
+        fill_rect(&mut rgba, sidebar_w, body_y, canvas_w, body_h, [0x11, 0x13, 0x18, 0xFF]);
+        let canvas = layout.region(ShellRegionId::Canvas);
+        draw_slots(&mut rgba, sidebar_w + 16, body_y + 16, canvas_w.saturating_sub(32), body_h.saturating_sub(32), &canvas.slots, false);
+    }
+    if right_w > 0 {
+        let rx = sidebar_w + canvas_w;
+        fill_rect(&mut rgba, rx, body_y, right_w, body_h, [0x19, 0x1D, 0x25, 0xFF]);
+        draw_slots(&mut rgba, rx + 10, body_y + 10, right_w.saturating_sub(20), body_h.saturating_sub(20), &right.slots, false);
+    }
+
+    if let Some(parent) = opts.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let img = image::RgbaImage::from_raw(opts.width, opts.height, rgba)
+        .ok_or_else(|| anyhow::anyhow!("failed to construct RGBA image buffer"))?;
+    img.save_with_format(&opts.out, image::ImageFormat::Png)?;
+    let bytes = std::fs::metadata(&opts.out)?.len() as usize;
+
+    Ok(OffscreenShotReport {
+        out: opts.out.display().to_string(),
+        width: opts.width,
+        height: opts.height,
+        bytes,
+        layout: layout.name,
+        source: source_desc,
+        rendered_plugin_slots,
+        renderer: "lyrel-app".to_owned(),
+        deterministic: true,
+    })
+}
+
+#[cfg(test)]
+mod offscreen_shot_tests {
+    use super::*;
+
+    #[test]
+    fn offscreen_shot_composes_shell_layout_and_live_window_plugin_to_png() {
+        let cfg = tempfile::tempdir().unwrap();
+        let layouts_dir = cfg.path().join("layouts");
+        std::fs::create_dir_all(&layouts_dir).unwrap();
+        let mut custom = ShellLayout::builtin_default();
+        custom.name = "shot-with-plugin".to_owned();
+        custom.regions.sidebar.slots.push(lyrel_wire::layout::LayoutSlot {
+            id: "badge-slot".to_owned(),
+            component: "plugin:shot-badge:main".to_owned(),
+            order: 10,
+            visible: true,
+            size: None,
+        });
+        std::fs::write(
+            layouts_dir.join("default.json"),
+            serde_json::to_string_pretty(&custom).unwrap(),
+        )
+        .unwrap();
+
+        let pdir = cfg.path().join("plugins").join("shot-badge");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.toml"),
+            r#"
+id = "shot-badge"
+name = "Shot Badge"
+version = "1.0.0"
+api_version = 1
+
+[capabilities]
+window_panels = true
+rpc_methods = ["shell.status"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("window.luau"),
+            r#"--!strict
+local M = {}
+function M.render_panel(): { title: string, body: string }
+    local st = lyrel.rpc.call("shell.status", {})
+    return { title = "Shot " .. tostring(st.layout), body = "ready" }
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        let out = cfg.path().join("capture.png");
+        let report = render_offscreen_shot(&OffscreenShotOptions {
+            out: out.clone(),
+            layout: None,
+            width: 640,
+            height: 400,
+            config_dir: Some(cfg.path().to_path_buf()),
+            safe_mode: false,
+        })
+        .expect("render offscreen shot");
+
+        assert_eq!(report.renderer, "lyrel-app");
+        assert_eq!(report.layout, "shot-with-plugin");
+        assert_eq!(
+            report.rendered_plugin_slots,
+            vec!["shot-badge:main=Shot shot-with-plugin".to_owned()]
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+}

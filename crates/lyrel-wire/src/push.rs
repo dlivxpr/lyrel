@@ -75,6 +75,17 @@ pub enum Command {
     RestrictScopes {
         scopes: Vec<PermissionScope>,
     },
+    /// Query cross-client reconstructible Host Blocks emitted by `host.luau` plugins.
+    ListHostBlocks,
+}
+
+/// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostBlockInfo {
+    pub plugin_id: String,
+    pub kind: String,
+    pub title: String,
+    pub payload: serde_json::Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -116,6 +127,7 @@ pub enum Control {
     ScopesRestricted {
         scopes: Vec<PermissionScope>,
     },
+    HostBlocks(Vec<HostBlockInfo>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

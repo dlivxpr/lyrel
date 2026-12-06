@@ -20,6 +20,13 @@ pub(super) fn execute(args: ShotArgs) -> Result<Outcome> {
         );
     }
 
+    // Prefer delegating to sibling desktop `lyrel-app --shot` so screenshots reflect
+    // live `ShellLayoutRuntime` + `WindowPluginRuntime` composition; fall back cleanly
+    // to the deterministic layout renderer in headless/CLI-only environments.
+    if let Some(outcome) = try_delegate_to_desktop_app(&args) {
+        return Ok(outcome);
+    }
+
     let (layout, source_desc) = resolve_layout(args.layout.as_deref(), args.config_dir.as_deref())?;
     let rgba = render_shell_layout_rgba(&layout, args.width, args.height);
     let png_bytes = encode_rgba_png(args.width, args.height, &rgba);
@@ -48,9 +55,76 @@ pub(super) fn execute(args: ShotArgs) -> Result<Outcome> {
         "bytes": png_bytes.len(),
         "layout": layout.name,
         "source": source_desc,
+        "renderer": "cli-fallback",
         "deterministic": true,
     });
     report(human, json_val)
+}
+
+fn try_delegate_to_desktop_app(args: &ShotArgs) -> Option<Outcome> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let bin_name = if cfg!(windows) {
+        "lyrel-app.exe"
+    } else {
+        "lyrel-app"
+    };
+    let desktop_bin = dir.join(bin_name);
+    if !desktop_bin.is_file() {
+        return None;
+    }
+
+    let mut cmd = std::process::Command::new(&desktop_bin);
+    cmd.arg("--shot")
+        .arg("--out")
+        .arg(&args.out)
+        .arg("--width")
+        .arg(args.width.to_string())
+        .arg("--height")
+        .arg(args.height.to_string());
+    if let Some(layout) = &args.layout {
+        cmd.arg("--layout").arg(layout);
+    }
+    if let Some(cfg) = &args.config_dir {
+        cmd.arg("--config-dir").arg(cfg);
+    }
+
+    let output = cmd.output().ok()?;
+    if !output.status.success() || !args.out.is_file() {
+        return None;
+    }
+    let json_val: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    let layout = json_val
+        .get("layout")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default");
+    let source = json_val
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("lyrel-app");
+    let bytes = json_val
+        .get("bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let human = format!(
+        "Captured {} ({}x{}, {} bytes, layout={} from {source} via lyrel-app)\n",
+        args.out.display(),
+        args.width,
+        args.height,
+        bytes,
+        layout
+    );
+    report(human, json_val).ok()
+}
+
+fn load_validated_layout(path: &Path) -> Result<(ShellLayout, String)> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading layout {}", path.display()))?;
+    let (parsed, report) = validate_layout_str(&raw);
+    let layout = parsed.ok_or_else(|| {
+        anyhow::anyhow!("invalid layout {}: {:?}", path.display(), report.diagnostics)
+    })?;
+    Ok((layout, path.display().to_string()))
 }
 
 fn resolve_layout(name: Option<&str>, config_dir: Option<&Path>) -> Result<(ShellLayout, String)> {
@@ -61,32 +135,13 @@ fn resolve_layout(name: Option<&str>, config_dir: Option<&Path>) -> Result<(Shel
     if let Some(spec) = name {
         let as_path = PathBuf::from(spec);
         if as_path.is_file() {
-            let raw = std::fs::read_to_string(&as_path)
-                .with_context(|| format!("reading layout {}", as_path.display()))?;
-            let (parsed, report) = validate_layout_str(&raw);
-            let layout = parsed.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "invalid layout {}: {:?}",
-                    as_path.display(),
-                    report.diagnostics
-                )
-            })?;
-            return Ok((layout, as_path.display().to_string()));
+            return load_validated_layout(&as_path);
         }
         if spec == "default" {
             if let Some(dir) = &base_dir {
                 let candidate = dir.join("layouts").join("default.json");
                 if candidate.is_file() {
-                    let raw = std::fs::read_to_string(&candidate)?;
-                    let (parsed, report) = validate_layout_str(&raw);
-                    let layout = parsed.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "invalid layout {}: {:?}",
-                            candidate.display(),
-                            report.diagnostics
-                        )
-                    })?;
-                    return Ok((layout, candidate.display().to_string()));
+                    return load_validated_layout(&candidate);
                 }
             }
             return Ok((ShellLayout::builtin_default(), "builtin:default".to_owned()));
@@ -95,26 +150,15 @@ fn resolve_layout(name: Option<&str>, config_dir: Option<&Path>) -> Result<(Shel
             anyhow::anyhow!("unable to locate config directory for layout {spec:?}; pass --config-dir")
         })?;
         let candidate = dir.join("layouts").join(format!("{spec}.json"));
-        let raw = std::fs::read_to_string(&candidate)
-            .with_context(|| format!("reading layout {}", candidate.display()))?;
-        let (parsed, report) = validate_layout_str(&raw);
-        let layout = parsed.ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid layout {}: {:?}",
-                candidate.display(),
-                report.diagnostics
-            )
-        })?;
-        return Ok((layout, candidate.display().to_string()));
+        return load_validated_layout(&candidate);
     }
 
     if let Some(dir) = &base_dir {
         let candidate = dir.join("layouts").join("default.json");
-        if candidate.is_file() {
-            let raw = std::fs::read_to_string(&candidate)?;
-            if let (Some(layout), _) = validate_layout_str(&raw) {
-                return Ok((layout, candidate.display().to_string()));
-            }
+        if candidate.is_file()
+            && let Ok(loaded) = load_validated_layout(&candidate)
+        {
+            return Ok(loaded);
         }
     }
     Ok((ShellLayout::builtin_default(), "builtin:default".to_owned()))

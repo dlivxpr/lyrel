@@ -10,16 +10,84 @@ use lyrel_luau::manifest::PLUGINS_DIR_NAME;
 use lyrel_luau::window::{
     FrameBudget, WindowPanelRender, WindowPluginHost, WindowPluginStatus, WindowRpcHandler,
 };
+use lyrel_wire::layout::ShellLayout;
 use serde_json::{Value, json};
 
 use crate::ui::shell_layout::ShellLayoutRuntime;
 
+/// Live shell state snapshot exposed to read-only `window.luau` RPC queries.
+#[derive(Clone, Debug)]
+pub struct ShellRpcSnapshot {
+    pub active_layout: ShellLayout,
+    pub safe_mode: bool,
+}
+
+impl Default for ShellRpcSnapshot {
+    fn default() -> Self {
+        Self {
+            active_layout: ShellLayout::builtin_default(),
+            safe_mode: false,
+        }
+    }
+}
+
+/// Rendered state of a declared `plugin:<plugin_id>:<panel_id>` layout slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginSlotContent {
+    Rendered(WindowPanelRender),
+    Quarantined(String),
+    Unavailable(String),
+}
+
 /// Process-wide window-half Luau plugin runtime stored as a GPUI Global.
 pub struct WindowPluginRuntime {
     host: Arc<Mutex<WindowPluginHost>>,
+    shell_snapshot: Arc<Mutex<ShellRpcSnapshot>>,
 }
 
 impl Global for WindowPluginRuntime {}
+
+/// Build the real message-passing RPC handler for `window.luau` plugins.
+///
+/// Serves safe read-only runtime/shell queries (`api.list`, `api.describe`,
+/// `layout.get`, `shell.status`) from `lyrel_wire::methods` and
+/// `ShellLayoutRuntime`, rejecting unknown or unauthorized methods fail-closed.
+pub fn build_window_rpc_handler(snapshot: Arc<Mutex<ShellRpcSnapshot>>) -> WindowRpcHandler {
+    Arc::new(move |_plugin_id, method, params| match method {
+        "api.list" => {
+            let catalog = lyrel_wire::methods::ApiCatalog {
+                protocol_version: lyrel_wire::push::VERSION,
+                capabilities: lyrel_wire::methods::default_capabilities(),
+                methods: lyrel_wire::methods::list(),
+            };
+            serde_json::to_value(catalog).map_err(|err| err.to_string())
+        }
+        "api.describe" => {
+            let target = params
+                .get("method")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "api.describe requires params.method string".to_owned())?;
+            let desc = lyrel_wire::methods::describe(target)
+                .ok_or_else(|| format!("unknown runtime method '{target}'"))?;
+            serde_json::to_value(desc).map_err(|err| err.to_string())
+        }
+        "layout.get" => {
+            let snap = snapshot.lock().unwrap().clone();
+            serde_json::to_value(snap.active_layout).map_err(|err| err.to_string())
+        }
+        "shell.status" => {
+            let snap = snapshot.lock().unwrap().clone();
+            Ok(json!({
+                "layout": snap.active_layout.name,
+                "safe_mode": snap.safe_mode,
+                "protocol_version": lyrel_wire::push::VERSION,
+            }))
+        }
+        other => Err(format!(
+            "unauthorized or unknown window RPC method '{other}'"
+        )),
+    })
+}
 
 impl WindowPluginRuntime {
     /// Install into GPUI `App` after `ShellLayoutRuntime::install`.
@@ -32,32 +100,54 @@ impl WindowPluginRuntime {
     ///   `Ctrl+Alt+Shift+Esc` immediately cancels all in-flight window-half
     ///   tasks and unloads every window VM.
     pub fn install(cx: &mut App) {
-        let (config_dir, allow_plugins) = if cx.has_global::<ShellLayoutRuntime>() {
+        let (config_dir, allow_plugins, initial_snap) = if cx.has_global::<ShellLayoutRuntime>() {
             let rt = cx.global::<ShellLayoutRuntime>();
-            (rt.config_dir().to_path_buf(), rt.allow_user_plugins())
+            (
+                rt.config_dir().to_path_buf(),
+                rt.allow_user_plugins(),
+                ShellRpcSnapshot {
+                    active_layout: rt.active_layout().clone(),
+                    safe_mode: rt.is_safe_mode(),
+                },
+            )
         } else {
             let dir = lyrel_core::core::config::config_dir_path()
                 .unwrap_or_else(|| PathBuf::from("."));
-            (dir, true)
+            (dir, true, ShellRpcSnapshot::default())
         };
 
-        let rpc: WindowRpcHandler = Arc::new(|plugin_id, method, params| {
-            Ok(json!({
-                "ok": true,
-                "plugin": plugin_id,
-                "method": method,
-                "params": params,
-            }))
-        });
-
-        Self::install_with_options(cx, config_dir, allow_plugins, Some(rpc));
+        let snapshot = Arc::new(Mutex::new(initial_snap));
+        let rpc = build_window_rpc_handler(Arc::clone(&snapshot));
+        Self::install_with_snapshot(cx, config_dir, allow_plugins, Some(rpc), snapshot);
     }
 
+    #[cfg(test)]
     pub fn install_with_options(
         cx: &mut App,
         config_dir: PathBuf,
         allow_plugins: bool,
         rpc: Option<WindowRpcHandler>,
+    ) {
+        let initial_snap = if cx.has_global::<ShellLayoutRuntime>() {
+            let rt = cx.global::<ShellLayoutRuntime>();
+            ShellRpcSnapshot {
+                active_layout: rt.active_layout().clone(),
+                safe_mode: rt.is_safe_mode(),
+            }
+        } else {
+            ShellRpcSnapshot::default()
+        };
+        let snapshot = Arc::new(Mutex::new(initial_snap));
+        let rpc = rpc.or_else(|| Some(build_window_rpc_handler(Arc::clone(&snapshot))));
+        Self::install_with_snapshot(cx, config_dir, allow_plugins, rpc, snapshot);
+    }
+
+    fn install_with_snapshot(
+        cx: &mut App,
+        config_dir: PathBuf,
+        allow_plugins: bool,
+        rpc: Option<WindowRpcHandler>,
+        shell_snapshot: Arc<Mutex<ShellRpcSnapshot>>,
     ) {
         if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&config_dir) {
             log::warn!(
@@ -87,29 +177,70 @@ impl WindowPluginRuntime {
                     }
                 }));
         }
-        cx.set_global(Self { host: shared });
+        cx.set_global(Self {
+            host: shared,
+            shell_snapshot,
+        });
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Keep the read-only shell RPC snapshot synchronized with `ShellLayoutRuntime`.
+    pub fn sync_shell_snapshot(&self, layout: &ShellLayout, safe_mode: bool) {
+        if let Ok(mut guard) = self.shell_snapshot.lock() {
+            guard.active_layout = layout.clone();
+            guard.safe_mode = safe_mode;
+        }
+    }
+
+    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.host.lock().unwrap().active_count()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn status(&self, plugin_id: &str) -> Option<WindowPluginStatus> {
         self.host.lock().unwrap().status(plugin_id)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn render_panel(
         &self,
         plugin_id: &str,
+        _panel_id: &str,
         budget: &mut FrameBudget,
     ) -> anyhow::Result<WindowPanelRender> {
         self.host.lock().unwrap().render_panel(plugin_id, budget)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Resolve a declared `plugin:<plugin_id>:<panel_id>` layout slot for rendering,
+    /// returning a clear quarantined or unavailable notice when the plugin cannot render.
+    pub fn render_slot_content(
+        &self,
+        plugin_id: &str,
+        panel_id: &str,
+        budget: &mut FrameBudget,
+    ) -> PluginSlotContent {
+        match self.status(plugin_id) {
+            Some(WindowPluginStatus::Quarantined { reason }) => {
+                return PluginSlotContent::Quarantined(reason);
+            }
+            Some(WindowPluginStatus::Unloaded) => {
+                return PluginSlotContent::Unavailable("unloaded".to_owned());
+            }
+            None => {
+                return PluginSlotContent::Unavailable("not loaded".to_owned());
+            }
+            Some(WindowPluginStatus::Active) => {}
+        }
+        match self.render_panel(plugin_id, panel_id, budget) {
+            Ok(panel) => PluginSlotContent::Rendered(panel),
+            Err(err) => match self.status(plugin_id) {
+                Some(WindowPluginStatus::Quarantined { reason }) => {
+                    PluginSlotContent::Quarantined(reason)
+                }
+                _ => PluginSlotContent::Unavailable(err.to_string()),
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub fn call_json(
         &self,
         plugin_id: &str,
@@ -207,7 +338,7 @@ return M
             assert_eq!(rt.active_count(), 1);
             let mut budget = FrameBudget::new();
             let panel = rt
-                .render_panel("ui-badge", &mut budget)
+                .render_panel("ui-badge", "main", &mut budget)
                 .expect("panel renders");
             assert_eq!(panel.title, "UI Badge");
             assert_eq!(panel.body, "layout=default");
@@ -224,6 +355,94 @@ return M
                 rt.call_json("ui-badge", "render_panel", Value::Null, &mut budget2)
                     .is_err()
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn real_window_rpc_serves_shell_and_api_queries_and_mounts_in_declared_slot(
+        cx: &mut TestAppContext,
+    ) {
+        let cfg = tempfile::tempdir().unwrap();
+        let pdir = cfg.path().join("plugins").join("status-panel");
+        fs::create_dir_all(&pdir).unwrap();
+        fs::write(
+            pdir.join("plugin.toml"),
+            r#"
+id = "status-panel"
+name = "Status Panel"
+version = "1.0.0"
+api_version = 1
+
+[capabilities]
+window_panels = true
+rpc_methods = ["shell.status", "api.list", "api.describe", "layout.get", "secret.admin"]
+"#,
+        )
+        .unwrap();
+        fs::write(
+            pdir.join("window.luau"),
+            r#"--!strict
+local M = {}
+function M.render_panel(): { title: string, body: string }
+    local st = lyrel.rpc.call("shell.status", {})
+    local api = lyrel.rpc.call("api.list", {})
+    local desc = lyrel.rpc.call("api.describe", { method = "workspace.list" })
+    local layout = lyrel.rpc.call("layout.get", {})
+    local denied_ok = pcall(function()
+        lyrel.rpc.call("secret.admin", {})
+    end)
+    return {
+        title = "Shell " .. tostring(st.layout),
+        body = "proto=" .. tostring(api.protocol_version)
+            .. ",desc=" .. tostring(desc.name)
+            .. ",layout=" .. tostring(layout.name)
+            .. ",denied=" .. tostring(not denied_ok),
+    }
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        cx.update(|cx| {
+            ShellLayoutRuntime::install_for_dir(cx, cfg.path().to_path_buf(), false);
+            WindowPluginRuntime::install(cx);
+
+            let rt = cx.global::<WindowPluginRuntime>();
+            let mut budget = FrameBudget::new();
+            match rt.render_slot_content("status-panel", "sidebar-status", &mut budget) {
+                super::PluginSlotContent::Rendered(panel) => {
+                    assert_eq!(panel.title, "Shell default");
+                    assert!(
+                        panel.body.contains("proto=3"),
+                        "expected real protocol_version=3, got: {}",
+                        panel.body
+                    );
+                    assert!(
+                        panel.body.contains("desc=workspace.list"),
+                        "expected real api.describe result, got: {}",
+                        panel.body
+                    );
+                    assert!(
+                        panel.body.contains("layout=default"),
+                        "expected real layout.get result, got: {}",
+                        panel.body
+                    );
+                    assert!(
+                        panel.body.contains("denied=true"),
+                        "unknown RPC method must be rejected fail-closed, got: {}",
+                        panel.body
+                    );
+                }
+                other => panic!("expected rendered panel, got {other:?}"),
+            }
+
+            // Missing plugin renders an explicit unavailable notice.
+            let mut budget2 = FrameBudget::new();
+            assert!(matches!(
+                rt.render_slot_content("missing-plugin", "card", &mut budget2),
+                super::PluginSlotContent::Unavailable(_)
+            ));
         });
     }
 

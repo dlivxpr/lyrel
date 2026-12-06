@@ -248,6 +248,18 @@ impl PushClient {
         }
     }
 
+    pub fn list_host_blocks(&mut self) -> Result<Vec<lyrel_wire::push::HostBlockInfo>> {
+        self.wire.send(CONTROL, &Command::ListHostBlocks)?;
+        match self.control()? {
+            Control::HostBlocks(blocks) => Ok(blocks),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected host blocks list")
+            }
+            _ => bail!("expected host blocks list"),
+        }
+    }
+
     pub fn api_describe(&mut self, method: impl Into<String>) -> Result<Option<MethodDescriptor>> {
         self.wire.send(
             CONTROL,

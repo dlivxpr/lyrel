@@ -1,7 +1,9 @@
 //! Offline `lyrel plugin check <dir>` validator for `plugin.toml` manifests and
 //! Luau `--!strict` scripts.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::process::Command;
 
 use mlua::Lua;
 use serde::{Deserialize, Serialize};
@@ -175,7 +177,12 @@ fn validate_script(
         });
     }
 
-    // 3. Static half-specific lints.
+    // 3. Offline `--!strict` static checks (undeclared globals & missing type annotations)
+    //    plus optional `luau-analyze` invocation when available on PATH.
+    lint_strict_mode(&source, rel_name, diagnostics);
+    run_optional_luau_analyze(path, rel_name, diagnostics);
+
+    // 4. Static half-specific lints.
     match half {
         ScriptHalf::Window => {
             let forbidden_tokens = [
@@ -261,6 +268,329 @@ fn strip_line_comment(line: &str) -> &str {
         Some(pos) => &line[..pos],
         None => line,
     }
+}
+
+fn is_luau_builtin_or_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "lyrel"
+            | "tostring"
+            | "tonumber"
+            | "type"
+            | "typeof"
+            | "pairs"
+            | "ipairs"
+            | "next"
+            | "pcall"
+            | "xpcall"
+            | "error"
+            | "assert"
+            | "select"
+            | "unpack"
+            | "string"
+            | "table"
+            | "math"
+            | "bit32"
+            | "utf8"
+            | "os"
+            | "io"
+            | "coroutine"
+            | "buffer"
+            | "print"
+            | "require"
+            | "setmetatable"
+            | "getmetatable"
+            | "rawequal"
+            | "rawget"
+            | "rawset"
+            | "rawlen"
+            | "newproxy"
+            | "_G"
+            | "_VERSION"
+            | "_"
+            | "self"
+            | "and"
+            | "break"
+            | "continue"
+            | "do"
+            | "else"
+            | "elseif"
+            | "end"
+            | "export"
+            | "false"
+            | "for"
+            | "function"
+            | "if"
+            | "in"
+            | "local"
+            | "nil"
+            | "not"
+            | "or"
+            | "repeat"
+            | "return"
+            | "then"
+            | "true"
+            | "until"
+            | "while"
+    )
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn collect_declared_locals(source: &str) -> HashSet<String> {
+    let mut locals = HashSet::new();
+    for line in source.lines() {
+        let code = strip_line_comment(line).trim();
+        if let Some(rest) = code.strip_prefix("local function ") {
+            if let Some(name) = rest.split('(').next().map(str::trim)
+                && !name.is_empty()
+            {
+                locals.insert(name.to_owned());
+            }
+        } else if let Some(rest) = code.strip_prefix("local ") {
+            let lhs = rest.split('=').next().unwrap_or(rest);
+            for part in lhs.split(',') {
+                let name = part.split(':').next().unwrap_or(part).trim();
+                if !name.is_empty()
+                    && name.bytes().next().is_some_and(is_ident_start)
+                    && name.bytes().all(is_ident_continue)
+                {
+                    locals.insert(name.to_owned());
+                }
+            }
+        } else if let Some(rest) = code.strip_prefix("for ") {
+            let lhs = rest
+                .split(" in ")
+                .next()
+                .and_then(|s| s.split('=').next())
+                .unwrap_or("");
+            for part in lhs.split(',') {
+                let name = part.split(':').next().unwrap_or(part).trim();
+                if !name.is_empty()
+                    && name.bytes().next().is_some_and(is_ident_start)
+                    && name.bytes().all(is_ident_continue)
+                {
+                    locals.insert(name.to_owned());
+                }
+            }
+        }
+        // Collect function parameter names on any `function ...(...)` header.
+        if let Some(fn_pos) = code.find("function")
+            && let Some(open) = code[fn_pos..].find('(')
+            && let Some(close) = code[fn_pos + open + 1..].find(')')
+        {
+            let params = &code[fn_pos + open + 1..fn_pos + open + 1 + close];
+            for param in params.split(',') {
+                let name = param.split(':').next().unwrap_or(param).trim();
+                if !name.is_empty()
+                    && name != "..."
+                    && name.bytes().next().is_some_and(is_ident_start)
+                    && name.bytes().all(is_ident_continue)
+                {
+                    locals.insert(name.to_owned());
+                }
+            }
+        }
+    }
+    locals
+}
+
+fn lint_strict_mode(source: &str, rel_name: &str, diagnostics: &mut Vec<PluginDiagnostic>) {
+    let locals = collect_declared_locals(source);
+    let mut brace_depth: usize = 0;
+
+    for (idx, line) in source.lines().enumerate() {
+        let code = strip_line_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        let line_no = idx + 1;
+
+        // 1. Check function parameter type annotations under `--!strict`.
+        if (code.starts_with("function ") || code.starts_with("local function "))
+            && let Some(open) = code.find('(')
+            && let Some(close) = code[open + 1..].find(')')
+        {
+            let params = code[open + 1..open + 1 + close].trim();
+            if !params.is_empty() {
+                for param in params.split(',') {
+                    let p = param.trim();
+                    if p.is_empty() || p == "self" || p == "..." || p.contains(':') {
+                        continue;
+                    }
+                    diagnostics.push(PluginDiagnostic {
+                        code: "W_STRICT_MISSING_TYPE".to_owned(),
+                        severity: DiagnosticSeverity::Warning,
+                        file: rel_name.to_owned(),
+                        line: Some(line_no),
+                        message: format!(
+                            "parameter `{p}` lacks an explicit `--!strict` type annotation"
+                        ),
+                    });
+                }
+            }
+        }
+
+        // 2. Detect bare undeclared global assignment at statement level (outside table literals).
+        if brace_depth == 0
+            && !code.starts_with("local ")
+            && !code.starts_with("return ")
+            && !code.starts_with("if ")
+            && !code.starts_with("elseif ")
+            && !code.starts_with("for ")
+            && !code.starts_with("while ")
+            && !code.starts_with("type ")
+            && !code.starts_with("export ")
+            && let Some((lhs, rhs)) = code.split_once('=')
+            && !rhs.starts_with('=')
+            && !lhs.ends_with(['~', '<', '>', '!', '+', '-', '*', '/', '.'])
+        {
+            let target = lhs.trim();
+            if !target.is_empty()
+                && target.bytes().next().is_some_and(is_ident_start)
+                && target.bytes().all(is_ident_continue)
+                && !locals.contains(target)
+                && !is_luau_builtin_or_keyword(target)
+            {
+                diagnostics.push(PluginDiagnostic {
+                    code: "E_STRICT_UNDECLARED_GLOBAL".to_owned(),
+                    severity: DiagnosticSeverity::Error,
+                    file: rel_name.to_owned(),
+                    line: Some(line_no),
+                    message: format!(
+                        "undeclared global assignment `{target}` is forbidden under `--!strict`; declare with `local`"
+                    ),
+                });
+            }
+        }
+
+        // 3. Detect bare undeclared global function calls (`ident(` not preceded by `.` / `:`).
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        let mut in_string: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_string {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_string = None;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' || b == b'\'' {
+                in_string = Some(b);
+                i += 1;
+                continue;
+            }
+            if is_ident_start(b) {
+                let start = i;
+                while i < bytes.len() && is_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                let ident = &code[start..i];
+                let prev_non_ws = code[..start].trim_end().as_bytes().last().copied();
+                let next_non_ws = code[i..].trim_start().as_bytes().first().copied();
+                if next_non_ws == Some(b'(')
+                    && !matches!(prev_non_ws, Some(b'.' | b':'))
+                    && !code[..start].trim_end().ends_with("function")
+                    && !locals.contains(ident)
+                    && !is_luau_builtin_or_keyword(ident)
+                {
+                    diagnostics.push(PluginDiagnostic {
+                        code: "E_STRICT_UNDECLARED_GLOBAL".to_owned(),
+                        severity: DiagnosticSeverity::Error,
+                        file: rel_name.to_owned(),
+                        line: Some(line_no),
+                        message: format!(
+                            "call to undeclared global `{ident}` under `--!strict`"
+                        ),
+                    });
+                }
+                continue;
+            }
+            i += 1;
+        }
+
+        // Update brace depth tracking for table literals on subsequent lines.
+        let mut in_str: Option<u8> = None;
+        let mut j = 0;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = in_str {
+                if b == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if b == q {
+                    in_str = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_str = Some(b);
+            } else if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+            j += 1;
+        }
+    }
+}
+
+fn run_optional_luau_analyze(
+    path: &Path,
+    rel_name: &str,
+    diagnostics: &mut Vec<PluginDiagnostic>,
+) {
+    let Ok(output) = Command::new("luau-analyze").arg(path).output() else {
+        // `luau-analyze` is optional; built-in offline strict lints already ran.
+        return;
+    };
+    if output.status.success() {
+        return;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut emitted = false;
+    for raw_line in combined.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        emitted = true;
+        diagnostics.push(PluginDiagnostic {
+            code: "E_LUAU_ANALYZE".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: rel_name.to_owned(),
+            line: extract_analyze_line(raw_line),
+            message: raw_line.to_owned(),
+        });
+    }
+    if !emitted {
+        diagnostics.push(PluginDiagnostic {
+            code: "E_LUAU_ANALYZE".to_owned(),
+            severity: DiagnosticSeverity::Error,
+            file: rel_name.to_owned(),
+            line: None,
+            message: format!("luau-analyze exited with status {}", output.status),
+        });
+    }
+}
+
+fn extract_analyze_line(line: &str) -> Option<usize> {
+    // Typical `luau-analyze` format: `path.luau(12,5): TypeError: ...`
+    let open = line.find('(')?;
+    let rest = &line[open + 1..];
+    let num = rest.split([',', ')']).next()?.trim();
+    num.parse::<usize>().ok()
 }
 
 fn extract_luau_error_line(msg: &str) -> Option<usize> {

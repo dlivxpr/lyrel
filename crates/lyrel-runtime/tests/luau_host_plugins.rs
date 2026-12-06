@@ -141,7 +141,20 @@ return M
         );
     }
 
-    // 2. Drive an OSC 133 command `custom-lint` through a real terminal and verify
+    // 2. Verify a real v3 PushClient can query the cross-client reconstructible
+    //    Host Block emitted by `host.luau` (`lyrel.emit_block`).
+    let mut rpc_client = PushClient::connect(&state_dir).expect("connect push client for host blocks");
+    let host_blocks = rpc_client
+        .list_host_blocks()
+        .expect("list_host_blocks over v3");
+    assert_eq!(host_blocks.len(), 1, "expected 1 emitted Host Block");
+    assert_eq!(host_blocks[0].plugin_id, "custom-lens");
+    assert_eq!(host_blocks[0].kind, "custom.status");
+    assert_eq!(host_blocks[0].title, "Custom Plugin Ready");
+    assert_eq!(host_blocks[0].payload, serde_json::json!({ "ok": true }));
+    drop(rpc_client);
+
+    // 3. Drive an OSC 133 command `custom-lint` through a real terminal and verify
     //    `lyrel-runtime` emits a TSP flow surface from `plugin.custom_lint`.
     let exe = fixture_binary_path();
     if exe.exists() {

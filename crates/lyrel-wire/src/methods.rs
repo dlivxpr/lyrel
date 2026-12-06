@@ -551,6 +551,24 @@ methods! {
             "required": ["terminal", "verified", "decision"]
         }),
     },
+    "plugin.host_blocks" => {
+        summary: "List cross-client reconstructible Host Blocks emitted by host.luau plugins",
+        capabilities: ["v3", "plugin"],
+        permissions: [PermissionScope::ReadStatus],
+        idempotency: Idempotency::ReadOnly,
+        params: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["plugin_id", "kind", "title", "payload"]
+            }
+        }),
+    },
 }
 
 pub fn list() -> Vec<MethodDescriptor> {
@@ -562,6 +580,125 @@ pub fn describe(name: &str) -> Option<MethodDescriptor> {
         .iter()
         .find(|entry| entry.name == name)
         .map(MethodEntry::to_descriptor)
+}
+
+/// Look up the declared permission scopes for a canonical RPC method from [`METHODS`].
+pub fn required_scopes(name: &str) -> Option<&'static [PermissionScope]> {
+    METHODS
+        .iter()
+        .find(|entry| entry.name == name)
+        .map(|entry| entry.permissions)
+}
+
+/// Derive the required permission scopes for a JSON-RPC / MCP method call from [`METHODS`].
+///
+/// For `agent.send`, `mode.mode == "inject_pty"` requires [`PermissionScope::InjectPty`]
+/// instead of [`PermissionScope::DeliverInbox`].
+pub fn required_scopes_for_call(
+    name: &str,
+    params: Option<&Value>,
+) -> Option<Vec<PermissionScope>> {
+    let base = required_scopes(name)?;
+    if name == "agent.send"
+        && params
+            .and_then(|p| p.get("mode"))
+            .and_then(|m| m.get("mode"))
+            .and_then(Value::as_str)
+            == Some("inject_pty")
+    {
+        return Some(vec![PermissionScope::InjectPty]);
+    }
+    Some(base.to_vec())
+}
+
+/// Map a v2/v3 wire [`crate::push::Command`] to its canonical method name in [`METHODS`]
+/// (when the command is governed by a permission scope) and derive the required
+/// [`PermissionScope`] directly from [`METHODS`].
+pub fn required_scope_for_command(command: &crate::push::Command) -> Option<PermissionScope> {
+    use crate::agent::{AgentRequest, SendMode};
+    use crate::push::Command;
+    use crate::terminal::ClientRequest;
+    use crate::workspace::{WorkspaceOp, WorkspaceRequest};
+
+    let method_name: &str = match command {
+        Command::RestrictScopes { .. }
+        | Command::Pong(_)
+        | Command::ImageCredit { .. }
+        | Command::BulkCredit { .. }
+        | Command::Unmap(_) => return None,
+        Command::ApiList => "api.list",
+        Command::ApiDescribe { .. } => "api.describe",
+        Command::ListHostBlocks => "plugin.host_blocks",
+        Command::Attach { .. }
+        | Command::History(_)
+        | Command::ReadImage(_)
+        | Command::OfferMapping { .. }
+        | Command::AcceptMapping(_)
+        | Command::ReadSurfaceSnapshot { .. }
+        | Command::ReadBlob { .. } => "terminal.list",
+        Command::StartSave { .. } | Command::FinishSave(_) => "terminal.open",
+        Command::Workspace(req) => match req {
+            WorkspaceRequest::List => "workspace.list",
+            WorkspaceRequest::Snapshot { .. } => "workspace.snapshot",
+            WorkspaceRequest::GetReceipt { .. } => "workspace.receipt",
+            WorkspaceRequest::Mutate { mutation, .. } => match &mutation.operation {
+                WorkspaceOp::SplitBlock { .. } => "workspace.split_block",
+                WorkspaceOp::MoveBlock { .. } => "workspace.move_block",
+                WorkspaceOp::CloseBlockLeaf { .. } => "workspace.close_block_leaf",
+            },
+        },
+        Command::Agent(req) => match req {
+            AgentRequest::InboxRead { .. } => "inbox.read",
+            AgentRequest::Wait { .. } => "agent.wait",
+            AgentRequest::ListAgents => "agent.list",
+            AgentRequest::ResumeStatus { .. } => "agent.resume_status",
+            AgentRequest::ReadEditableDraft { .. } => "inbox.read",
+            AgentRequest::InboxDeliver { .. } => "inbox.deliver",
+            AgentRequest::InboxAck { .. } => "inbox.ack",
+            AgentRequest::ReportHook { .. } => "agent.hook",
+            AgentRequest::Send { mode, .. } => {
+                return match mode {
+                    SendMode::Inbox { .. } | SendMode::Draft { .. } => {
+                        required_scopes("agent.send").and_then(|s| s.first().copied())
+                    }
+                    SendMode::InjectPty { .. } => {
+                        required_scopes("agent.pty_confirm.respond").and_then(|s| s.first().copied())
+                    }
+                };
+            }
+            AgentRequest::GrantPtyToken { .. } => "agent.pty_token.grant",
+            AgentRequest::RevokePtyToken { .. } => "agent.pty_token.revoke",
+            AgentRequest::RequestPtyConfirm { .. } | AgentRequest::RespondPtyConfirm { .. } => {
+                "agent.pty_confirm.respond"
+            }
+            AgentRequest::RegisterEditableDraft { .. } => "terminal.open",
+        },
+        Command::Request(req) => match req {
+            ClientRequest::List
+            | ClientRequest::DrainingTerminals
+            | ClientRequest::Attach { .. }
+            | ClientRequest::Update { .. }
+            | ClientRequest::History { .. }
+            | ClientRequest::ReadResource { .. } => "terminal.list",
+            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::TakeControl => {
+                "agent.pty_confirm.respond"
+            }
+            ClientRequest::Open(_)
+            | ClientRequest::OpenWithDiskHistory(_)
+            | ClientRequest::OpenSsh { .. }
+            | ClientRequest::Resize(_)
+            | ClientRequest::Close
+            | ClientRequest::Hibernate(_)
+            | ClientRequest::Wake { .. }
+            | ClientRequest::DisconnectDraining { .. }
+            | ClientRequest::Handover
+            | ClientRequest::HandoverWithExceptions { .. }
+            | ClientRequest::CancelHandover
+            | ClientRequest::Shutdown
+            | ClientRequest::File(_) => "terminal.open",
+        },
+    };
+    required_scopes(method_name).and_then(|scopes| scopes.first().copied())
 }
 
 pub fn default_capabilities() -> Vec<String> {
@@ -577,9 +714,11 @@ pub fn default_capabilities() -> Vec<String> {
         "wait".into(),
         "pty-auth".into(),
         "resume".into(),
+        "plugin".into(),
     ]
 }
 
+/// Canonical OpenRPC 1.3.2 specification builder derived directly from [`METHODS`].
 pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value {
     let methods: Vec<Value> = list()
         .into_iter()
@@ -587,6 +726,7 @@ pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value
             json!({
                 "name": method.name,
                 "summary": method.summary,
+                "paramStructure": "by-name",
                 "x-capabilities": method.capabilities,
                 "x-permissions": method.permissions,
                 "x-idempotency": method.idempotency,
@@ -607,6 +747,7 @@ pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value
         "info": {
             "title": "Lyrel Next Runtime API",
             "version": format!("v{protocol_version}"),
+            "description": "Auto-generated read-only OpenRPC specification derived from lyrel-wire::methods::METHODS.",
         },
         "x-protocol-version": protocol_version,
         "x-capabilities": capabilities,
@@ -617,6 +758,9 @@ pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::{AgentRequest, SendMode};
+    use crate::push::Command;
+    use crate::workspace::WorkspaceRequest;
 
     #[test]
     fn methods_table_exposes_unique_names_permissions_and_op_id_metadata() {
@@ -638,5 +782,57 @@ mod tests {
         assert_eq!(api_list.permissions, vec![PermissionScope::ReadStatus]);
 
         assert!(describe("nonexistent.method").is_none());
+    }
+
+    #[test]
+    fn single_permission_source_derives_scopes_for_calls_and_commands() {
+        assert_eq!(
+            required_scopes("workspace.split_block"),
+            Some(&[PermissionScope::MutateWorkspace][..])
+        );
+        assert_eq!(required_scopes("unknown.method"), None);
+
+        assert_eq!(
+            required_scopes_for_call("agent.send", Some(&json!({ "mode": { "mode": "inbox" } }))),
+            Some(vec![PermissionScope::DeliverInbox])
+        );
+        assert_eq!(
+            required_scopes_for_call(
+                "agent.send",
+                Some(&json!({ "mode": { "mode": "inject_pty" } }))
+            ),
+            Some(vec![PermissionScope::InjectPty])
+        );
+
+        assert_eq!(
+            required_scope_for_command(&Command::Workspace(WorkspaceRequest::List)),
+            Some(PermissionScope::ReadStatus)
+        );
+        assert_eq!(
+            required_scope_for_command(&Command::Agent(AgentRequest::Send {
+                target_block: uuid::Uuid::nil(),
+                text: "echo hi".into(),
+                mode: SendMode::InjectPty {
+                    submit: false,
+                    token: None,
+                    confirm_id: None,
+                    draft_wait_ms: None,
+                    draft_wait_timeout_ms: None,
+                    allow_alt_screen: false,
+                },
+            })),
+            Some(PermissionScope::InjectPty)
+        );
+        assert_eq!(
+            required_scope_for_command(&Command::Pong(uuid::Uuid::nil())),
+            None
+        );
+    }
+
+    #[test]
+    fn runtime_api_openrpc_uses_canonical_methods_openrpc_builder() {
+        let from_methods = openrpc_document(crate::push::VERSION, &default_capabilities());
+        let from_runtime_api = crate::runtime_api::methods_openrpc_json();
+        assert_eq!(from_methods, from_runtime_api);
     }
 }

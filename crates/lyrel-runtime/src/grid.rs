@@ -86,7 +86,13 @@ impl Grid {
         self.size = size;
     }
 
-    pub(crate) fn feed(&mut self, offset: u64, bytes: &[u8], reply: bool) -> Vec<(u64, Vec<u8>)> {
+    pub(crate) fn feed(
+        &mut self,
+        offset: u64,
+        bytes: &[u8],
+        reply: bool,
+        surface_issue: Option<RecoveryReason>,
+    ) -> Vec<(u64, Vec<u8>)> {
         let mut responses = Vec::new();
         let mut begin = 0;
         for (index, &byte) in bytes.iter().enumerate() {
@@ -102,7 +108,9 @@ impl Grid {
                 }
             }
             if let Some(requirement) = requirement {
-                self.missing = self.missing.or_else(|| requirement.missing(&self.terminal));
+                self.missing = self
+                    .missing
+                    .or_else(|| requirement.missing(&self.terminal, surface_issue));
             }
         }
         if begin < bytes.len() {

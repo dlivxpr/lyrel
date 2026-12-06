@@ -195,7 +195,7 @@ fn handle_tool_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let Some(entry) = METHODS.iter().find(|entry| entry.name == name) else {
+    let Some(required_scopes) = lyrel_wire::methods::required_scopes_for_call(name, Some(&arguments)) else {
         return json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -207,21 +207,11 @@ fn handle_tool_call(
         });
     };
 
-    // MCP-layer permission enforcement (defense-in-depth alongside runtime enforcement).
-    for required in entry.permissions {
-        if !active_scopes.contains(required) {
-            return permission_denied_error(id, name, *required);
+    // MCP-layer permission enforcement derived from single source `lyrel_wire::methods::METHODS`.
+    for required in required_scopes {
+        if !active_scopes.contains(&required) {
+            return permission_denied_error(id, name, required);
         }
-    }
-    if name == "agent.send"
-        && arguments
-            .get("mode")
-            .and_then(|m| m.get("mode"))
-            .and_then(Value::as_str)
-            == Some("inject_pty")
-        && !active_scopes.contains(&PermissionScope::InjectPty)
-    {
-        return permission_denied_error(id, name, PermissionScope::InjectPty);
     }
 
     match dispatch_method(client, name, arguments) {
@@ -277,6 +267,7 @@ fn permission_denied_error(id: Value, method: &str, scope: PermissionScope) -> V
 fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<Value> {
     match name {
         "api.list" => Ok(serde_json::to_value(client.api_list()?)?),
+        "plugin.host_blocks" => Ok(serde_json::to_value(client.list_host_blocks()?)?),
         "api.describe" => {
             let method = req_str(&args, "method")?;
             let desc = client.api_describe(method)?;

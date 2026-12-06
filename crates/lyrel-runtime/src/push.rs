@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
-use lyrel_wire::agent::{AgentRequest, SendMode};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
@@ -16,7 +15,6 @@ use lyrel_wire::push::{
     SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
-use lyrel_wire::workspace::WorkspaceRequest;
 use uuid::Uuid;
 
 use crate::image_transfer::Download;
@@ -301,79 +299,6 @@ impl BytesDownload {
     }
 }
 
-fn required_scope(command: &Command) -> Option<PermissionScope> {
-    match command {
-        Command::RestrictScopes { .. }
-        | Command::Pong(_)
-        | Command::ImageCredit { .. }
-        | Command::BulkCredit { .. }
-        | Command::Unmap(_) => None,
-        Command::Attach { .. }
-        | Command::History(_)
-        | Command::ReadImage(_)
-        | Command::OfferMapping { .. }
-        | Command::AcceptMapping(_)
-        | Command::ApiList
-        | Command::ApiDescribe { .. }
-        | Command::ReadSurfaceSnapshot { .. }
-        | Command::ReadBlob { .. } => Some(PermissionScope::ReadStatus),
-        Command::StartSave { .. } | Command::FinishSave(_) => {
-            Some(PermissionScope::MutateWorkspace)
-        }
-        Command::Workspace(req) => match req {
-            WorkspaceRequest::List
-            | WorkspaceRequest::Snapshot { .. }
-            | WorkspaceRequest::GetReceipt { .. } => Some(PermissionScope::ReadStatus),
-            WorkspaceRequest::Mutate { .. } => Some(PermissionScope::MutateWorkspace),
-        },
-        Command::Agent(req) => match req {
-            AgentRequest::InboxRead { .. }
-            | AgentRequest::Wait { .. }
-            | AgentRequest::ListAgents
-            | AgentRequest::ResumeStatus { .. }
-            | AgentRequest::ReadEditableDraft { .. } => Some(PermissionScope::ReadStatus),
-            AgentRequest::InboxDeliver { .. }
-            | AgentRequest::InboxAck { .. }
-            | AgentRequest::ReportHook { .. } => Some(PermissionScope::DeliverInbox),
-            AgentRequest::Send { mode, .. } => match mode {
-                SendMode::Inbox { .. } | SendMode::Draft { .. } => {
-                    Some(PermissionScope::DeliverInbox)
-                }
-                SendMode::InjectPty { .. } => Some(PermissionScope::InjectPty),
-            },
-            AgentRequest::GrantPtyToken { .. }
-            | AgentRequest::RevokePtyToken { .. }
-            | AgentRequest::RequestPtyConfirm { .. }
-            | AgentRequest::RespondPtyConfirm { .. } => Some(PermissionScope::InjectPty),
-            AgentRequest::RegisterEditableDraft { .. } => Some(PermissionScope::MutateWorkspace),
-        },
-        Command::Request(req) => match req {
-            ClientRequest::List
-            | ClientRequest::DrainingTerminals
-            | ClientRequest::Attach { .. }
-            | ClientRequest::Update { .. }
-            | ClientRequest::History { .. }
-            | ClientRequest::ReadResource { .. } => Some(PermissionScope::ReadStatus),
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::TakeControl => {
-                Some(PermissionScope::InjectPty)
-            }
-            ClientRequest::Open(_)
-            | ClientRequest::OpenWithDiskHistory(_)
-            | ClientRequest::OpenSsh { .. }
-            | ClientRequest::Resize(_)
-            | ClientRequest::Close
-            | ClientRequest::Hibernate(_)
-            | ClientRequest::Wake { .. }
-            | ClientRequest::DisconnectDraining { .. }
-            | ClientRequest::Handover
-            | ClientRequest::HandoverWithExceptions { .. }
-            | ClientRequest::CancelHandover
-            | ClientRequest::Shutdown
-            | ClientRequest::File(_) => Some(PermissionScope::MutateWorkspace),
-        },
-    }
-}
-
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let protocol_version = wire.version();
     let mut allowed_scopes: HashSet<PermissionScope> =
@@ -404,7 +329,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             match channel {
                 CONTROL => {
                     let command: Command = decode_payload(payload)?;
-                    if let Some(scope) = required_scope(&command)
+                    if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
                         && !allowed_scopes.contains(&scope)
                     {
                         reply = Some(Control::Reply(Runtime::error(
@@ -645,6 +570,9 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                     }
                     Command::ApiDescribe { method } => {
                         reply = Some(Control::ApiDescribe(lyrel_wire::methods::describe(&method)));
+                    }
+                    Command::ListHostBlocks => {
+                        reply = Some(Control::HostBlocks(runtime.host_blocks()));
                     }
                     Command::Workspace(request) => {
                         reply = Some(
