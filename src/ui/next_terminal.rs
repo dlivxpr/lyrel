@@ -197,7 +197,9 @@ impl NextTerminal {
             Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
                 self.program_status = Some(status);
             }
-            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(_), _) => {}
+            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(_), _)
+            | Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _)
+            | Event::Reliable(lyrel_wire::push::Change::PtyConfirmRequest { .. }, _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
             }

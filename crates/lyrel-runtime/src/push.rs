@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -7,13 +7,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::agent::{AgentRequest, SendMode};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
+use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
     DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, SURFACE, SURFACE_MAX_BYTES,
     SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
+use lyrel_wire::workspace::WorkspaceRequest;
 use uuid::Uuid;
 
 use crate::image_transfer::Download;
@@ -298,8 +301,83 @@ impl BytesDownload {
     }
 }
 
+fn required_scope(command: &Command) -> Option<PermissionScope> {
+    match command {
+        Command::RestrictScopes { .. }
+        | Command::Pong(_)
+        | Command::ImageCredit { .. }
+        | Command::BulkCredit { .. }
+        | Command::Unmap(_) => None,
+        Command::Attach { .. }
+        | Command::History(_)
+        | Command::ReadImage(_)
+        | Command::OfferMapping { .. }
+        | Command::AcceptMapping(_)
+        | Command::ApiList
+        | Command::ApiDescribe { .. }
+        | Command::ReadSurfaceSnapshot { .. }
+        | Command::ReadBlob { .. } => Some(PermissionScope::ReadStatus),
+        Command::StartSave { .. } | Command::FinishSave(_) => {
+            Some(PermissionScope::MutateWorkspace)
+        }
+        Command::Workspace(req) => match req {
+            WorkspaceRequest::List
+            | WorkspaceRequest::Snapshot { .. }
+            | WorkspaceRequest::GetReceipt { .. } => Some(PermissionScope::ReadStatus),
+            WorkspaceRequest::Mutate { .. } => Some(PermissionScope::MutateWorkspace),
+        },
+        Command::Agent(req) => match req {
+            AgentRequest::InboxRead { .. }
+            | AgentRequest::Wait { .. }
+            | AgentRequest::ListAgents
+            | AgentRequest::ResumeStatus { .. }
+            | AgentRequest::ReadEditableDraft { .. } => Some(PermissionScope::ReadStatus),
+            AgentRequest::InboxDeliver { .. }
+            | AgentRequest::InboxAck { .. }
+            | AgentRequest::ReportHook { .. } => Some(PermissionScope::DeliverInbox),
+            AgentRequest::Send { mode, .. } => match mode {
+                SendMode::Inbox { .. } | SendMode::Draft { .. } => {
+                    Some(PermissionScope::DeliverInbox)
+                }
+                SendMode::InjectPty { .. } => Some(PermissionScope::InjectPty),
+            },
+            AgentRequest::GrantPtyToken { .. }
+            | AgentRequest::RevokePtyToken { .. }
+            | AgentRequest::RequestPtyConfirm { .. }
+            | AgentRequest::RespondPtyConfirm { .. } => Some(PermissionScope::InjectPty),
+            AgentRequest::RegisterEditableDraft { .. } => Some(PermissionScope::MutateWorkspace),
+        },
+        Command::Request(req) => match req {
+            ClientRequest::List
+            | ClientRequest::DrainingTerminals
+            | ClientRequest::Attach { .. }
+            | ClientRequest::Update { .. }
+            | ClientRequest::History { .. }
+            | ClientRequest::ReadResource { .. } => Some(PermissionScope::ReadStatus),
+            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::TakeControl => {
+                Some(PermissionScope::InjectPty)
+            }
+            ClientRequest::Open(_)
+            | ClientRequest::OpenWithDiskHistory(_)
+            | ClientRequest::OpenSsh { .. }
+            | ClientRequest::Resize(_)
+            | ClientRequest::Close
+            | ClientRequest::Hibernate(_)
+            | ClientRequest::Wake { .. }
+            | ClientRequest::DisconnectDraining { .. }
+            | ClientRequest::Handover
+            | ClientRequest::HandoverWithExceptions { .. }
+            | ClientRequest::CancelHandover
+            | ClientRequest::Shutdown
+            | ClientRequest::File(_) => Some(PermissionScope::MutateWorkspace),
+        },
+    }
+}
+
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let protocol_version = wire.version();
+    let mut allowed_scopes: HashSet<PermissionScope> =
+        PermissionScope::ALL.into_iter().collect();
     let mut delivery = None::<Delivery>;
     let mut displays = Displays::default();
     let mut initial = None;
@@ -324,7 +402,30 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
         {
             progressed = true;
             match channel {
-                CONTROL => match decode_payload(payload)? {
+                CONTROL => {
+                    let command: Command = decode_payload(payload)?;
+                    if let Some(scope) = required_scope(&command)
+                        && !allowed_scopes.contains(&scope)
+                    {
+                        reply = Some(Control::Reply(Runtime::error(
+                            "PermissionDenied",
+                            format!(
+                                "connection does not hold required permission scope '{}'",
+                                scope.as_str()
+                            ),
+                        )));
+                        continue;
+                    }
+                    match command {
+                    Command::RestrictScopes { scopes } => {
+                        let requested: HashSet<PermissionScope> = scopes.into_iter().collect();
+                        allowed_scopes.retain(|scope| requested.contains(scope));
+                        let active: Vec<PermissionScope> = PermissionScope::ALL
+                            .into_iter()
+                            .filter(|scope| allowed_scopes.contains(scope))
+                            .collect();
+                        reply = Some(Control::ScopesRestricted { scopes: active });
+                    }
                     Command::Attach {
                         terminal,
                         viewport,
@@ -670,7 +771,8 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         });
                     }
                     _ => bail!("invalid v2 terminal control request"),
-                },
+                }
+                }
                 DISPLAY if view.is_some() => match decode_payload(payload)? {
                     DisplayAck::Applied(revision) => displays.acknowledge(revision)?,
                     DisplayAck::Resync(revision) => {

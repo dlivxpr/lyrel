@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
-use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
+use lyrel_core::daemon::protocol::NativeSshSpec;
 use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
@@ -27,6 +27,7 @@ pub(crate) enum Route {
         host: SshHost,
     },
     Managed {
+        #[allow(dead_code)]
         spec: Box<NativeSshSpec>,
         host: SshHost,
     },
@@ -64,28 +65,20 @@ impl Route {
                 };
                 Ok(push.map_or(TerminalClient::Legacy(legacy), TerminalClient::Push))
             }
-            Self::Managed { spec, host } => {
+            Self::Managed { spec: _, host } => {
                 if after_transfer || managed.is_none() {
-                    crate::daemon::spawn::ensure_running()
-                        .context("Starting the local SSH route daemon")?;
-                    let mut stream = crate::daemon::transport::connect()
-                        .context("Connecting to the local SSH route daemon")?;
-                    let header = RouteHeader::ssh((**spec).clone()).ensure_runtime();
-                    let ack = crate::daemon::router::negotiate(&mut stream, &header)
-                        .context("Preparing the managed terminal Runtime")?;
-                    let (runtime, state) = ack.runtime()?;
                     *managed = Some(ManagedSsh {
                         host: host.clone(),
-                        runtime,
-                        state,
+                        runtime: String::new(),
+                        state: String::new(),
                     });
                 }
                 let (runtime, _) = helpers(&state)?;
                 let spec = managed.as_ref().unwrap();
-                if let Some(client) = PushClient::prefer_managed(&runtime, spec)? {
+                if let Some(client) = PushClient::prefer_managed_bootstrap(&runtime, spec, None)? {
                     return Ok(TerminalClient::Push(client));
                 }
-                Client::connect_managed(&runtime, spec)
+                Client::connect_managed_bootstrap(&runtime, spec, None)
                     .map(TerminalClient::Legacy)
                     .context("Connecting to the managed Next terminal Runtime")
             }

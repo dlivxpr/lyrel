@@ -1,33 +1,19 @@
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use lyrel_client::PushClient;
 use serde_json::json;
 
 use super::{Outcome, report};
 use crate::cli::{ApiArgs, ApiCmd};
+use crate::next;
 
-fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    if let Some(dir) = explicit {
-        return Ok(dir);
-    }
-    if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
-        && !env_dir.is_empty()
-    {
-        return Ok(PathBuf::from(env_dir));
-    }
-    if let Some(config_dir) = lyrel_protocol::core::config::config_dir_path() {
-        let next = config_dir.join("next");
-        if next.join("terminal-runtime-v2.json").exists() {
-            return Ok(next);
-        }
-        return Ok(config_dir);
-    }
-    bail!("unable to locate Next runtime state directory; pass --runtime-dir or set LYREL_NEXT_STATE_DIR")
-}
-
-pub(super) fn execute(args: ApiArgs, machine: Option<&str>) -> Result<Outcome> {
+pub(super) fn execute(
+    args: ApiArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
     if let ApiCmd::Export { out } = args.command {
         let base_dir = out
             .or_else(lyrel_protocol::core::config::config_dir_path)
@@ -54,12 +40,7 @@ pub(super) fn execute(args: ApiArgs, machine: Option<&str>) -> Result<Outcome> {
         });
         return report(human, json_value);
     }
-    if machine.is_some() {
-        bail!("`lyrel api` targets a local Next runtime state directory (--runtime-dir)");
-    }
-    let state_dir = resolve_runtime_dir(args.runtime_dir)?;
-    let mut client = PushClient::connect(&state_dir)
-        .with_context(|| format!("connecting to Next runtime at {}", state_dir.display()))?;
+    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
     match args.command {
         ApiCmd::Export { .. } => unreachable!(),
         ApiCmd::List => {

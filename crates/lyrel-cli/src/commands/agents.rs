@@ -1,3 +1,6 @@
+use std::fmt::Write as _;
+use std::path::Path;
+
 use anyhow::{Result, bail};
 use lyrel_protocol::core::agent_hooks::{HookAgent, HooksState};
 use lyrel_protocol::core::machine::Machine;
@@ -7,9 +10,36 @@ use serde_json::{Value, json};
 use super::target::fetch_machine;
 use super::{Outcome, report};
 use crate::backend::Backend;
+use crate::next;
 use crate::output;
 
-pub(super) fn agents(backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn agents(
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+    backend: &mut dyn Backend,
+) -> Result<Outcome> {
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, config_dir)? {
+        let snapshots = client.list_agents()?;
+        let mut human = String::new();
+        if snapshots.is_empty() {
+            human.push_str("no agents reporting status\n");
+        } else {
+            for snap in &snapshots {
+                let _ = writeln!(
+                    human,
+                    "{}  state={:?}  task_gen={}  source={:?}  freshness={:?}  cursor={}",
+                    snap.block_id,
+                    snap.state,
+                    snap.task_gen,
+                    snap.source,
+                    snap.freshness,
+                    snap.cursor
+                );
+            }
+        }
+        return report(human, json!({ "agents": snapshots }));
+    }
     match backend.control(ControlRequest::AgentStates)? {
         ReplyOk::AgentStates(states) => {
             // AgentStates only contains panes that have already emitted a hook

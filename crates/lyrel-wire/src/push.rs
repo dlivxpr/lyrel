@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
-use crate::methods::{ApiCatalog, MethodDescriptor};
+use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
@@ -70,6 +70,11 @@ pub enum Command {
         received: usize,
     },
     Agent(AgentRequest),
+    /// Monotonically restrict the permission scopes granted to this connection.
+    /// A connection can only narrow its active scopes, never escalate them.
+    RestrictScopes {
+        scopes: Vec<PermissionScope>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,6 +113,9 @@ pub enum Control {
         result: Result<BlobHeader, String>,
     },
     Agent(AgentResponse),
+    ScopesRestricted {
+        scopes: Vec<PermissionScope>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
