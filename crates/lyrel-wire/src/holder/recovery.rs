@@ -41,6 +41,7 @@ pub struct RecoveryMaterial {
     pub cold: Option<ColdIndex>,
 }
 
+/// A point in a persisted cold page or loss range, scoped by its cold index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HistoryPoint {
     pub anchor: u64,
@@ -163,5 +164,30 @@ impl ColdIndex {
             .binary_search_by_key(&generation, |key| key.generation)
             .ok()?;
         Some(&self.keys[index].key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_page_keeps_v1_metadata_and_authenticated_bytes() {
+        let json = br#"{"id":"00000000-0000-0000-0000-000000000003","version":1,"first":{"anchor":31,"grapheme":73},"end":{"anchor":39,"grapheme":0},"rows":8,"key_generation":4,"nonce":[5,0,0,0,0,0,0,0,0,0,0,0],"ciphertext_len":67}"#;
+        let page = serde_json::from_slice::<ColdPage>(json).unwrap();
+        let terminal = Terminal {
+            id: Uuid::from_u128(1),
+            generation: Uuid::from_u128(2),
+        };
+        assert_eq!(serde_json::to_vec(&page).unwrap(), json);
+        assert_eq!(
+            &page.aad(terminal),
+            b"LYRELC\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\
+              \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x02\
+              \0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x03\
+              \x01\0\x1f\0\0\0\0\0\0\0I\0\0\0\0\0\0\0\
+              '\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
+              \x04\0\0\0\0\0\0\0\x05\0\0\0\0\0\0\0\0\0\0\0C\0\0\0\x08\0",
+        );
     }
 }

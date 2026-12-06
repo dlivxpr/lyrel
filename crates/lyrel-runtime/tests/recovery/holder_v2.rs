@@ -300,7 +300,12 @@ fn compatible_reader_uses_committed_encrypted_history_and_rejects_stale_material
     for _ in 0..232 {
         grid.advance(b"fixture-cold-only-diagnostic\r\n");
     }
-    let (first, end, rows, mut ciphertext) = grid.encode_cold_page(0).unwrap();
+    let lyrel_vt::EncodedPage {
+        first,
+        end,
+        rows,
+        data: mut ciphertext,
+    } = grid.encode_cold_page(0).unwrap();
     let page = ColdPage {
         id: uuid::Uuid::new_v4(),
         version: COLD_PAGE_VERSION,

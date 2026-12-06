@@ -8,11 +8,11 @@ use aes_gcm::{
     aead::{AeadInOut, KeyInit},
 };
 use anyhow::{Context, Result, ensure};
+use lyrel_vt::EncodedPage;
 use lyrel_wire::holder::{
     COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, HistorySpan,
     LogicalCheckpoint,
 };
-use lyrel_wire::push::HistoryPoint;
 use lyrel_wire::terminal::Terminal;
 use uuid::Uuid;
 
@@ -81,7 +81,12 @@ impl ColdWriter {
         &mut self,
         root: &Path,
         terminal: Terminal,
-        (first, end, rows, mut data): EncodedPage,
+        EncodedPage {
+            first,
+            end,
+            rows,
+            mut data,
+        }: EncodedPage,
     ) -> Result<ColdPage> {
         let nonce = self.nonce;
         self.nonce += 1;
@@ -113,8 +118,6 @@ impl ColdWriter {
         Ok(page)
     }
 }
-
-pub(crate) type EncodedPage = (HistoryPoint, HistoryPoint, u16, Vec<u8>);
 
 pub(crate) struct ColdSwap {
     pub(crate) index: ColdIndex,

@@ -6,15 +6,15 @@ mod handler;
 mod screen;
 mod storage;
 
+use lyrel_wire::push::HistoryRow;
 use lyrel_wire::terminal::{
     Cursor, HistoryRange, ResourceContent, ResourceId, Row, Size, TerminalModes, ViewportResources,
 };
-use lyrel_wire::{holder::HistoryPoint, push::HistoryRow};
 use rio_vt::performer::handler::Processor;
 
 pub use checkpoint::SafeCut;
 use screen::Terminal;
-pub use storage::{ColdRows, HistoryMemory, Position};
+pub use storage::{ColdRows, EncodedPage, HistoryMemory, Position};
 
 pub struct Grid {
     terminal: Terminal,
@@ -79,17 +79,17 @@ impl Grid {
         self.terminal.history.memory()
     }
 
-    pub fn history_truncation(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+    pub fn history_truncation(&self) -> Option<(Position, Position)> {
         self.terminal.history.truncated()
     }
 
-    pub fn history_first_point(&self) -> Option<HistoryPoint> {
+    pub fn history_first_point(&self) -> Option<Position> {
         self.terminal.history.first_point()
     }
 
     pub fn logical_history(
         &self,
-        before: Option<HistoryPoint>,
+        before: Option<Position>,
     ) -> impl Iterator<Item = HistoryRow> + '_ {
         self.terminal.history.logical_rows(before)
     }
@@ -119,15 +119,7 @@ impl Grid {
         self.terminal.history.clear_truncation();
     }
 
-    pub fn encode_cold_page(
-        &self,
-        index: usize,
-    ) -> Option<(
-        lyrel_wire::holder::HistoryPoint,
-        lyrel_wire::holder::HistoryPoint,
-        u16,
-        Vec<u8>,
-    )> {
+    pub fn encode_cold_page(&self, index: usize) -> Option<EncodedPage> {
         self.terminal.history.encode_cold_page(index)
     }
 

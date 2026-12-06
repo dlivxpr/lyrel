@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_client::{Client, PushClient, PushNotice, render};
+use lyrel_client::{Client, PushClient, PushNotice, TerminalClient, render};
 use lyrel_wire::file::{self, BEST_EFFORT, Baseline, Host, Reply, Target, Version};
 use lyrel_wire::push::{EventCursor, HISTORY_BYTES, HistoryItem, HistoryPoint, HistoryRequest};
 use lyrel_wire::terminal::{
@@ -64,10 +64,10 @@ fn main() -> Result<()> {
                 );
             }
             show_cursor(subscription.cursor)?;
-            let mut view = Attached::Push(client);
+            let mut view = TerminalClient::Push(client);
             let deadline = std::time::Instant::now() + Duration::from_secs(12);
             while view.screen().is_none() {
-                view.poll(Duration::from_millis(100))?;
+                poll(&mut view, Duration::from_millis(100))?;
                 if std::time::Instant::now() >= deadline {
                     bail!("initial terminal viewport timed out");
                 }
@@ -79,7 +79,7 @@ fn main() -> Result<()> {
             }
             let mut client = legacy()?;
             client.attach(terminal, DEFAULT_SIZE)?;
-            Attached::Legacy(client)
+            TerminalClient::Legacy(client)
         };
         return attach(view);
     }
@@ -262,60 +262,32 @@ fn show_cursor(cursor: EventCursor) -> Result<()> {
     Ok(())
 }
 
-enum Attached {
-    Legacy(Client),
-    Push(PushClient),
-}
-
-impl Attached {
-    fn screen(&self) -> Option<&lyrel_wire::terminal::Screen> {
-        match self {
-            Self::Legacy(client) => client.screen(),
-            Self::Push(client) => client.screen(),
-        }
-    }
-
-    fn rows(&self) -> &[lyrel_wire::terminal::Row] {
-        match self {
-            Self::Legacy(client) => client.rows(),
-            Self::Push(client) => client.rows(),
-        }
-    }
-
-    fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
-        match self {
-            Self::Legacy(client) => client.request(request),
-            Self::Push(client) => client.request(request),
-        }
-    }
-
-    fn poll(&mut self, timeout: Duration) -> Result<()> {
-        match self {
-            Self::Legacy(client) => client.update(),
-            Self::Push(client) => {
-                while let Some(notice) = client.next(timeout)? {
-                    match notice {
-                        PushNotice::Display { .. } => break,
-                        PushNotice::Event(event) => {
-                            eprintln!("Terminal event {:?}", event.change);
-                            client.acknowledge_event(event.cursor)?;
-                            show_cursor(event.cursor)?;
-                        }
-                        PushNotice::Input(response) => show(response)?,
-                        PushNotice::Save { outcome, .. } => show_file(outcome?)?,
-                        PushNotice::Image { outcome, .. } => {
-                            outcome?;
-                        }
-                        PushNotice::MappingWithdrawn(_) => {}
+fn poll(client: &mut TerminalClient, timeout: Duration) -> Result<()> {
+    match client {
+        TerminalClient::Legacy(client) => client.update(),
+        TerminalClient::Push(client) => {
+            while let Some(notice) = client.next(timeout)? {
+                match notice {
+                    PushNotice::Display { .. } => break,
+                    PushNotice::Event(event) => {
+                        eprintln!("Terminal event {:?}", event.change);
+                        client.acknowledge_event(event.cursor)?;
+                        show_cursor(event.cursor)?;
                     }
+                    PushNotice::Input(response) => show(response)?,
+                    PushNotice::Save { outcome, .. } => show_file(outcome?)?,
+                    PushNotice::Image { outcome, .. } => {
+                        outcome?;
+                    }
+                    PushNotice::MappingWithdrawn(_) => {}
                 }
-                Ok(())
             }
+            Ok(())
         }
     }
 }
 
-fn attach(mut client: Attached) -> Result<()> {
+fn attach(mut client: TerminalClient) -> Result<()> {
     let (send, input) = mpsc::sync_channel(8);
     std::thread::Builder::new()
         .name("terminal-client-input".into())
@@ -330,7 +302,7 @@ fn attach(mut client: Attached) -> Result<()> {
     let mut painted = None;
     let mut before = client.screen().unwrap().history.end;
     let mut history = HistoryNavigation::default();
-    let input_interval = Duration::from_millis(if matches!(client, Attached::Push(_)) {
+    let input_interval = Duration::from_millis(if matches!(client, TerminalClient::Push(_)) {
         8
     } else {
         32
@@ -361,7 +333,7 @@ fn attach(mut client: Attached) -> Result<()> {
             }
             io::stdout().flush()?;
             painted = Some(screen.rev);
-            if let Attached::Push(client) = &mut client {
+            if let TerminalClient::Push(client) = &mut client {
                 client.acknowledge_display()?;
             }
         }
@@ -425,7 +397,7 @@ fn attach(mut client: Attached) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        client.poll(Duration::from_millis(1))?;
+        poll(&mut client, Duration::from_millis(1))?;
     }
 }
 
@@ -437,12 +409,12 @@ struct HistoryNavigation {
 }
 
 impl HistoryNavigation {
-    fn command(&mut self, client: &mut Attached, line: &str, styled: bool) -> bool {
+    fn command(&mut self, client: &mut TerminalClient, line: &str, styled: bool) -> bool {
         let search = line.strip_prefix("/search ");
         if line != "/history" && line != "/select" && search.is_none() {
             return false;
         }
-        let Attached::Push(push) = client else {
+        let TerminalClient::Push(push) = client else {
             return unsupported_history(line);
         };
         if !push.supports_logical_history() {
@@ -527,8 +499,8 @@ fn unsupported_history(line: &str) -> bool {
     true
 }
 
-fn attached_save(client: &mut Attached, request: &str) -> Result<()> {
-    let Attached::Push(client) = client else {
+fn attached_save(client: &mut TerminalClient, request: &str) -> Result<()> {
+    let TerminalClient::Push(client) = client else {
         bail!("Streamed save requires a v2 endpoint");
     };
     let [id, baseline, draft, path]: [String; 4] =

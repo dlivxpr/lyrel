@@ -5,15 +5,15 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{AeadInOut, KeyInit},
 };
-use lyrel_vt::ColdRows;
+use lyrel_vt::{ColdRows, Position};
 use lyrel_wire::holder::{ColdIndex, ColdPage};
-use lyrel_wire::push::{HistoryGap, HistoryItem, HistoryLoss, HistoryPoint};
+use lyrel_wire::push::{HistoryGap, HistoryItem, HistoryLoss};
 use lyrel_wire::terminal::{Row, Terminal};
 
 mod write;
 pub(crate) use write::{
-    ColdSwap, ColdWriter, EncodedPage, drop_commit_reply, fault, idle_age, quota_spans,
-    ready_for_swap, remove_pages, stage,
+    ColdSwap, ColdWriter, drop_commit_reply, fault, idle_age, quota_spans, ready_for_swap,
+    remove_pages, stage,
 };
 
 pub(crate) struct ColdHistory {
@@ -64,24 +64,24 @@ impl ColdHistory {
         ColdRows::decode(page, &ciphertext).ok_or_else(damaged)
     }
 
-    pub(crate) fn earliest(&self) -> Option<HistoryPoint> {
+    pub(crate) fn earliest(&self) -> Option<Position> {
         self.index
             .pages
             .iter()
             .find(|page| self.read(page).is_ok())
-            .map(|page| page.first)
+            .map(|page| page.first.into())
     }
 
     pub(crate) fn logical_rows(
         &self,
-        before: Option<HistoryPoint>,
+        before: Option<Position>,
         limit: usize,
     ) -> impl Iterator<Item = HistoryItem> + '_ {
         self.index
             .pages
             .iter()
             .rev()
-            .filter(move |page| before.is_none_or(|at| page.first < at))
+            .filter(move |page| before.is_none_or(|at| Position::from(page.first) < at))
             .flat_map(move |page| match self.read(page) {
                 Ok(rows) => rows
                     .logical_rows(before)
@@ -89,8 +89,10 @@ impl ColdHistory {
                     .map(HistoryItem::Row)
                     .collect(),
                 Err(error) => vec![HistoryItem::Gap(HistoryGap {
-                    first: page.first,
-                    end: before.map_or(page.end, |at| at.min(page.end)),
+                    first: Position::from(page.first).into(),
+                    end: before
+                        .map_or(page.end.into(), |at| at.min(page.end.into()))
+                        .into(),
                     reason: if error.kind() == io::ErrorKind::NotFound {
                         HistoryLoss::MissingPage
                     } else {

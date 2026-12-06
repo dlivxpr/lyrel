@@ -6,14 +6,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use lyrel_client::{Client, PushClient, PushNotice};
+use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
 use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
 use lyrel_wire::push::{Change, EventCursor};
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, Row, Screen, Size,
-    SshHost, Terminal, WriteOutcome,
+    ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
+    Screen, Size, SshHost, Terminal, WriteOutcome,
 };
-use lyrel_wire::terminal::{ResourceContent, ResourceId, ViewportResources};
 use smol::channel::{Receiver, Sender};
 
 use super::INITIAL_SIZE;
@@ -106,59 +105,17 @@ impl Route {
     }
 }
 
-pub(super) enum TerminalClient {
-    Legacy(Client),
-    Push(PushClient),
-}
-
-impl TerminalClient {
-    fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
-        match self {
-            Self::Legacy(client) => client.request(request),
-            Self::Push(client) => client.request(request),
-        }
-    }
-
-    fn attach(
-        &mut self,
-        terminal: Terminal,
-        size: Size,
-        resume: &mut Option<EventCursor>,
-    ) -> Result<()> {
-        match self {
-            Self::Legacy(client) => client.attach(terminal, size),
-            Self::Push(client) => {
-                *resume = Some(client.attach(terminal, size, *resume)?.cursor);
-                Ok(())
-            }
-        }
-    }
-
-    fn screen(&self) -> Option<&Screen> {
-        match self {
-            Self::Legacy(client) => client.screen(),
-            Self::Push(client) => client.screen(),
-        }
-    }
-
-    fn rows(&self) -> &[Row] {
-        match self {
-            Self::Legacy(client) => client.rows(),
-            Self::Push(client) => client.rows(),
-        }
-    }
-
-    pub(super) fn resources(&self) -> &ViewportResources {
-        match self {
-            Self::Legacy(client) => client.resources(),
-            Self::Push(client) => client.resources(),
-        }
-    }
-
-    pub(super) fn resource(&mut self, id: ResourceId) -> Result<ResourceContent> {
-        match self {
-            Self::Legacy(client) => client.resource(id),
-            Self::Push(client) => client.resource(id),
+fn attach(
+    client: &mut TerminalClient,
+    terminal: Terminal,
+    size: Size,
+    resume: &mut Option<EventCursor>,
+) -> Result<()> {
+    match client {
+        TerminalClient::Legacy(client) => client.attach(terminal, size),
+        TerminalClient::Push(client) => {
+            *resume = Some(client.attach(terminal, size, *resume)?.cursor);
+            Ok(())
         }
     }
 }
@@ -248,7 +205,7 @@ fn serve(
     };
     let mut size = INITIAL_SIZE;
     let mut resume = None;
-    client.attach(terminal, size, &mut resume)?;
+    attach(&mut client, terminal, size, &mut resume)?;
     if fresh {
         client.request(ClientRequest::TakeControl)?;
     }
@@ -396,7 +353,7 @@ fn serve(
                         *client = route.connect(false, Some(terminal), &mut managed)?;
                         painted = Arc::default();
                         resume = None;
-                        client.attach(terminal, size, &mut resume)?;
+                        attach(client, terminal, size, &mut resume)?;
                         client.request(ClientRequest::TakeControl)?;
                         client.request(ClientRequest::Resize(size))?;
                         previous = None;
@@ -467,7 +424,7 @@ fn serve(
                     }
                 })
                 .and_then(|mut client| {
-                    client.attach(terminal, size, &mut resume)?;
+                    attach(&mut client, terminal, size, &mut resume)?;
                     Ok(client)
                 }) {
                 Ok(mut client) => {

@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use lyrel_vt::{EncodedPage, Position};
 use lyrel_wire::holder::HistorySpan;
 use lyrel_wire::push::{
     Control, HISTORY_BYTES, HISTORY_ROWS, HistoryGap, HistoryItem, HistoryLoss, HistoryPage,
@@ -9,7 +10,7 @@ use lyrel_wire::terminal::{
     ViewportResources,
 };
 
-use crate::cold::{ColdHistory, EncodedPage, quota_spans};
+use crate::cold::{ColdHistory, quota_spans};
 
 pub(crate) struct Grid {
     terminal: lyrel_vt::Grid,
@@ -242,7 +243,10 @@ impl Grid {
             .as_ref()
             .map_or_else(Vec::new, |cold| cold.evicted().to_vec());
         if let Some((first, end)) = self.terminal.history_truncation() {
-            spans.push(HistorySpan { first, end });
+            spans.push(HistorySpan {
+                first: first.into(),
+                end: end.into(),
+            });
         }
         quota_spans(spans)
     }
@@ -259,15 +263,16 @@ impl Grid {
             .and_then(ColdHistory::earliest)
             .or_else(|| self.terminal.history_first_point());
         let losses = self.quota_losses();
-        let prefix = losses.partition_point(|span| earliest.is_none_or(|first| span.end <= first));
+        let prefix = losses
+            .partition_point(|span| earliest.is_none_or(|first| Position::from(span.end) <= first));
         let truncated = (prefix != 0).then(|| HistoryGap {
-            first: losses[0].first,
-            end: losses[prefix - 1].end,
+            first: Position::from(losses[0].first).into(),
+            end: Position::from(losses[prefix - 1].end).into(),
             reason: HistoryLoss::Quota,
         });
         let mut reply = Control::History(HistoryPage {
             terminal: request.terminal,
-            earliest,
+            earliest: earliest.map(Into::into),
             truncated,
             items: Vec::new(),
             // Reserve enough space for any real continuation.
@@ -280,34 +285,35 @@ impl Grid {
         let Control::History(page) = &mut reply else {
             unreachable!()
         };
+        let before = request.before.map(Position::from);
         let mut available = self
             .terminal
-            .logical_history(request.before)
+            .logical_history(before)
             .map(HistoryItem::Row)
             .chain(
                 self.cold
                     .iter()
-                    .flat_map(|cold| cold.logical_rows(request.before, rows + 1)),
+                    .flat_map(|cold| cold.logical_rows(before, rows + 1)),
             )
             .peekable();
         let mut lost = losses
             .into_iter()
             .skip(prefix)
             .rev()
-            .filter(|span| request.before.is_none_or(|before| span.first < before))
+            .filter(|span| before.is_none_or(|at| Position::from(span.first) < at))
             .peekable();
         let mut candidates = std::iter::from_fn(|| {
             if let Some(span) = lost.peek()
-                && available
-                    .peek()
-                    .is_none_or(|item| span.first > history_start(item))
+                && available.peek().is_none_or(|item| {
+                    Position::from(span.first) > Position::from(history_start(item))
+                })
             {
                 let span = lost.next().unwrap();
                 return Some(HistoryItem::Gap(HistoryGap {
-                    first: span.first,
-                    end: request
-                        .before
-                        .map_or(span.end, |before| before.min(span.end)),
+                    first: Position::from(span.first).into(),
+                    end: before
+                        .map_or(span.end.into(), |at| at.min(span.end.into()))
+                        .into(),
                     reason: HistoryLoss::Quota,
                 }));
             }

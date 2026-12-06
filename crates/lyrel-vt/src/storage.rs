@@ -3,9 +3,8 @@ use std::mem::size_of;
 use std::time::{Duration, Instant};
 
 use bincode::Options;
-use lyrel_wire::holder::{ColdPage, HistoryPoint};
-use lyrel_wire::push::HistoryRow;
 use lyrel_wire::terminal::{Color, Hyperlink, Row, Style, StyleRun};
+use lyrel_wire::{holder, push};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_STYLE: Style = Style {
@@ -352,8 +351,8 @@ impl StoredRow {
         content
     }
 
-    fn logical(&self, dict: &Dictionary, before: Option<HistoryPoint>) -> Option<HistoryRow> {
-        let start = HistoryPoint::from(self.position);
+    fn logical(&self, dict: &Dictionary, before: Option<Position>) -> Option<push::HistoryRow> {
+        let start = self.position;
         if before.is_some_and(|before| start >= before) {
             return None;
         }
@@ -380,8 +379,8 @@ impl StoredRow {
             }
         }
         let wrapped = self.wrapped || max < grapheme;
-        Some(HistoryRow {
-            start,
+        Some(push::HistoryRow {
+            start: start.into(),
             end_grapheme: grapheme.min(max),
             wrapped,
             runs: project(cells.into_iter(), dict, 0, start.anchor, wrapped).runs,
@@ -389,11 +388,38 @@ impl StoredRow {
     }
 }
 
-impl From<Position> for HistoryPoint {
+impl From<Position> for push::HistoryPoint {
     fn from(position: Position) -> Self {
         Self {
             anchor: position.anchor,
             grapheme: position.grapheme,
+        }
+    }
+}
+
+impl From<push::HistoryPoint> for Position {
+    fn from(point: push::HistoryPoint) -> Self {
+        Self {
+            anchor: point.anchor,
+            grapheme: point.grapheme,
+        }
+    }
+}
+
+impl From<Position> for holder::HistoryPoint {
+    fn from(position: Position) -> Self {
+        Self {
+            anchor: position.anchor,
+            grapheme: position.grapheme,
+        }
+    }
+}
+
+impl From<holder::HistoryPoint> for Position {
+    fn from(point: holder::HistoryPoint) -> Self {
+        Self {
+            anchor: point.anchor,
+            grapheme: point.grapheme,
         }
     }
 }
@@ -554,15 +580,15 @@ pub(crate) struct History {
     pub(crate) len: usize,
     row_limit: usize,
     #[serde(skip)]
-    truncated: Option<(HistoryPoint, HistoryPoint)>,
+    truncated: Option<(Position, Position)>,
     #[serde(skip)]
     pin: Option<HistoryPin>,
 }
 
 struct HistoryPin {
-    end: HistoryPoint,
+    end: Position,
     allowance: usize,
-    promised: Vec<(HistoryPoint, u64)>,
+    promised: Vec<(Position, u64)>,
     used: usize,
     pages: VecDeque<HistoryPage>,
     saturated: bool,
@@ -606,7 +632,7 @@ impl History {
         if let Some((_, end)) = last {
             let promised = self
                 .rows()
-                .map(|(row, _)| (row.position.into(), row.extent()))
+                .map(|(row, _)| (row.position, row.extent()))
                 .collect();
             self.pin = Some(HistoryPin {
                 end,
@@ -637,7 +663,7 @@ impl History {
             .iter()
             .flat_map(|page| &page.rows)
             .chain(self.rows().map(|(row, _)| row))
-            .map(|row| (HistoryPoint::from(row.position), row.extent()))
+            .map(|row| (row.position, row.extent()))
             .peekable();
         for &(start, end) in &pin.promised {
             while actual.peek().is_some_and(|(point, end)| {
@@ -795,14 +821,14 @@ impl History {
         )
     }
 
-    pub(crate) fn truncated(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+    pub(crate) fn truncated(&self) -> Option<(Position, Position)> {
         self.truncated
     }
 
     pub(crate) fn logical_rows(
         &self,
-        before: Option<HistoryPoint>,
-    ) -> impl Iterator<Item = HistoryRow> + '_ {
+        before: Option<Position>,
+    ) -> impl Iterator<Item = push::HistoryRow> + '_ {
         self.open
             .rows
             .iter()
@@ -823,11 +849,11 @@ impl History {
             .filter_map(move |(row, dict)| row.logical(dict, before))
     }
 
-    pub(crate) fn first_point(&self) -> Option<HistoryPoint> {
+    pub(crate) fn first_point(&self) -> Option<Position> {
         self.pin
             .as_ref()
             .and_then(|pin| pin.pages.front()?.bounds().map(|(first, _)| first))
-            .or_else(|| self.rows().next().map(|(row, _)| row.position.into()))
+            .or_else(|| self.rows().next().map(|(row, _)| row.position))
     }
 
     pub(crate) fn take_prefix(&mut self, count: usize) -> HistoryPrefix {
@@ -938,24 +964,21 @@ impl History {
 pub struct ColdRows(HistoryPage);
 
 impl ColdRows {
-    pub fn decode(page: &ColdPage, plaintext: &[u8]) -> Option<Self> {
+    pub fn decode(page: &holder::ColdPage, plaintext: &[u8]) -> Option<Self> {
         let rows: HistoryPage = crate::checkpoint::codec(1024 * 1024)
             .deserialize(plaintext)
             .ok()?;
         (rows.valid(None)
-            && rows.bounds()? == (page.first, page.end)
+            && rows.bounds()? == (page.first.into(), page.end.into())
             && rows.rows.len() == usize::from(page.rows))
         .then_some(Self(rows))
     }
 
-    pub fn rows(&self) -> impl Iterator<Item = (HistoryPoint, Row)> + '_ {
+    pub fn rows(&self) -> impl Iterator<Item = (Position, Row)> + '_ {
         self.0.rows.iter().enumerate().map(|(index, row)| {
             let mut cells = Vec::new();
             row.cells.visit(|cell| cells.push(cell));
-            let at = HistoryPoint {
-                anchor: row.position.anchor,
-                grapheme: row.position.grapheme,
-            };
+            let at = row.position;
             (
                 at,
                 project(
@@ -971,8 +994,8 @@ impl ColdRows {
 
     pub fn logical_rows(
         &self,
-        before: Option<HistoryPoint>,
-    ) -> impl Iterator<Item = HistoryRow> + '_ {
+        before: Option<Position>,
+    ) -> impl Iterator<Item = push::HistoryRow> + '_ {
         self.0
             .rows
             .iter()
@@ -982,7 +1005,7 @@ impl ColdRows {
 }
 
 impl HistoryPage {
-    fn bounds(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+    fn bounds(&self) -> Option<(Position, Position)> {
         let first = self.rows.first()?.position;
         let last = self.rows.last()?;
         let end = if last.wrapped {
@@ -990,36 +1013,40 @@ impl HistoryPage {
             last.cells.visit(|cell| {
                 width += u64::from(!matches!(cell.kind(), Kind::Tail | Kind::Padding));
             });
-            HistoryPoint {
+            Position {
                 anchor: last.position.anchor,
                 grapheme: last.position.grapheme.checked_add(width)?,
             }
         } else {
-            HistoryPoint {
+            Position {
                 anchor: last.position.anchor.checked_add(1)?,
                 grapheme: 0,
             }
         };
-        Some((
-            HistoryPoint {
-                anchor: first.anchor,
-                grapheme: first.grapheme,
-            },
-            end,
-        ))
+        Some((first, end))
     }
 }
 
+/// A page ready to encrypt and commit to the cold history index.
+pub struct EncodedPage {
+    pub first: holder::HistoryPoint,
+    pub end: holder::HistoryPoint,
+    pub rows: u16,
+    pub data: Vec<u8>,
+}
+
 impl History {
-    pub(crate) fn encode_cold_page(
-        &self,
-        index: usize,
-    ) -> Option<(HistoryPoint, HistoryPoint, u16, Vec<u8>)> {
+    pub(crate) fn encode_cold_page(&self, index: usize) -> Option<EncodedPage> {
         let page = &self.pages.get(index)?.0;
         let (first, end) = page.bounds()?;
-        let bytes = crate::checkpoint::codec(1024 * 1024 - 16)
+        let data = crate::checkpoint::codec(1024 * 1024 - 16)
             .serialize(page)
             .ok()?;
-        Some((first, end, page.rows.len() as u16, bytes))
+        Some(EncodedPage {
+            first: first.into(),
+            end: end.into(),
+            rows: page.rows.len() as u16,
+            data,
+        })
     }
 }

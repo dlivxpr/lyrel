@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::connection::TerminalClient;
 use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, point, px, size};
+use lyrel_client::TerminalClient;
 use lyrel_terminal::glyph::GlyphView;
 use lyrel_wire::terminal::{ImageRef, Placement, ResourceContent, ResourceId};
 use rio_graphics::glyph::glyf_decode;

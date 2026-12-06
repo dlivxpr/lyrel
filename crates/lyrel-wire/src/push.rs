@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::file::{Baseline, Target, Version as FileVersion};
-pub use crate::holder::HistoryPoint;
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
@@ -110,6 +109,13 @@ pub struct MappedFile {
 pub const HISTORY_ROWS: u16 = 64;
 pub const HISTORY_BYTES: u32 = 256 * 1024;
 pub const MIN_HISTORY_BYTES: u32 = 1024;
+
+/// A point in the public v2 history of the request's terminal generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub anchor: u64,
+    pub grapheme: u64,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct HistoryRequest {
@@ -314,5 +320,30 @@ impl TryFrom<Display> for Frame {
             rows,
             resources: frame.resources,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_history_cursor_keeps_v2_request_bytes() {
+        let json = br#"{"History":{"terminal":{"id":"00000000-0000-0000-0000-000000000001","generation":"00000000-0000-0000-0000-000000000002"},"before":{"anchor":31,"grapheme":73},"rows":64,"bytes":262144}}"#;
+        let command = serde_json::from_slice::<Command>(json).unwrap();
+        let Command::History(request) = command else {
+            panic!("expected a history request");
+        };
+        assert_eq!(
+            request.before,
+            Some(HistoryPoint {
+                anchor: 31,
+                grapheme: 73,
+            })
+        );
+        assert_eq!(
+            serde_json::to_vec(&Command::History(request)).unwrap(),
+            json
+        );
     }
 }

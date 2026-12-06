@@ -1,5 +1,5 @@
 use super::{Runtime, SIZE, await_client, command, fixture_state, open};
-use lyrel_client::{PushClient, PushNotice};
+use lyrel_client::{PushClient, PushNotice, TerminalClient, render};
 use lyrel_transport::Endpoint;
 use lyrel_wire::{
     file,
@@ -39,9 +39,11 @@ fn v2_push_paints_the_original_process_alongside_v1() {
     let mut legacy = await_client(state.path());
     let terminal = open(&mut legacy, command());
     legacy.attach(terminal, SIZE).unwrap();
-    let mut client = PushClient::connect(state.path()).unwrap();
-    client.attach(terminal, SIZE, None).unwrap();
-    await_screen(&mut client, "original:");
+    let legacy = TerminalClient::Legacy(legacy);
+    let mut push = PushClient::connect(state.path()).unwrap();
+    push.attach(terminal, SIZE, None).unwrap();
+    await_screen(&mut push, "original:");
+    let mut client = TerminalClient::Push(push);
     assert_eq!(
         legacy.screen().unwrap().process,
         client.screen().unwrap().process
@@ -53,7 +55,17 @@ fn v2_push_paints_the_original_process_alongside_v1() {
     client
         .request(ClientRequest::Input(b"pushed-echo\r".to_vec()))
         .unwrap();
-    await_screen(&mut client, ":pushed-echo");
+    let TerminalClient::Push(push) = &mut client else {
+        unreachable!();
+    };
+    await_screen(push, ":pushed-echo");
+    assert!(render(client.rows(), false).contains(":pushed-echo"));
+    let TerminalClient::Legacy(mut legacy) = legacy else {
+        unreachable!();
+    };
+    legacy.update().unwrap();
+    let mut legacy = TerminalClient::Legacy(legacy);
+    assert!(render(legacy.rows(), false).contains(":pushed-echo"));
     legacy.request(ClientRequest::Shutdown).unwrap();
     runtime.wait();
 }

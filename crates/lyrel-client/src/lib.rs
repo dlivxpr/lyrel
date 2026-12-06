@@ -23,6 +23,49 @@ use lyrel_wire::terminal::{
     ResourceContent, ResourceId, Row, Screen, Size, Style, Terminal, ViewportResources,
 };
 
+/// A terminal connection using the negotiated public dialect.
+pub enum TerminalClient {
+    Legacy(Client),
+    Push(PushClient),
+}
+
+impl TerminalClient {
+    pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        match self {
+            Self::Legacy(client) => client.request(request),
+            Self::Push(client) => client.request(request),
+        }
+    }
+
+    pub fn screen(&self) -> Option<&Screen> {
+        match self {
+            Self::Legacy(client) => client.screen(),
+            Self::Push(client) => client.screen(),
+        }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        match self {
+            Self::Legacy(client) => client.rows(),
+            Self::Push(client) => client.rows(),
+        }
+    }
+
+    pub fn resources(&self) -> &ViewportResources {
+        match self {
+            Self::Legacy(client) => client.resources(),
+            Self::Push(client) => client.resources(),
+        }
+    }
+
+    pub fn resource(&mut self, id: ResourceId) -> Result<ResourceContent> {
+        match self {
+            Self::Legacy(client) => client.resource(id),
+            Self::Push(client) => client.resource(id),
+        }
+    }
+}
+
 pub struct Client {
     wire: Wire,
     save_wire: Option<SaveConnection>,
