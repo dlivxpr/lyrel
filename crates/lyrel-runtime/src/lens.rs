@@ -537,6 +537,61 @@ impl CommandLens for JsonViewerLens {
     }
 }
 
+/// Command Lens adapter delegating to `host.luau` plugins registered inside
+/// `lyrel_luau::host::HostPluginPool`.
+pub struct LuauCommandLens {
+    pool: Arc<lyrel_luau::host::HostPluginPool>,
+}
+
+impl LuauCommandLens {
+    pub fn new(pool: Arc<lyrel_luau::host::HostPluginPool>) -> Self {
+        Self { pool }
+    }
+}
+
+impl CommandLens for LuauCommandLens {
+    fn id(&self) -> &str {
+        "luau.host_plugins"
+    }
+
+    fn render(&self, ctx: &CommandContext<'_>) -> Option<LensCard> {
+        let plain = strip_ansi(ctx.output);
+        let output = self.pool.render_lens(&lyrel_luau::host::HostLensContext {
+            cmdline: ctx.cmdline.to_owned(),
+            output: plain,
+            exit_code: ctx.exit_code,
+        })?;
+        let mut children = Vec::new();
+        children.push(node(
+            "hdr",
+            "text",
+            json!({ "text": format!("{} ({})", output.title, output.plugin_id), "bold": true }),
+            vec![],
+        ));
+        if !output.summary.is_empty() {
+            children.push(node(
+                "summary",
+                "text",
+                json!({ "text": output.summary }),
+                vec![],
+            ));
+        }
+        for (idx, line) in output.lines.iter().take(64).enumerate() {
+            children.push(node(
+                format!("line-{idx}"),
+                "text",
+                json!({ "text": line, "mono": true }),
+                vec![],
+            ));
+        }
+        Some(LensCard {
+            lens_id: output.lens_id,
+            title: output.title,
+            nodes: vec![node("root", "column", json!({ "gap": 2 }), children)],
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +661,59 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn luau_host_plugin_registers_custom_command_lens_into_registry_and_builds_flow_surface() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdir = dir.path().join("custom");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.toml"),
+            "id = \"custom\"\nname = \"Custom\"\nversion = \"1.0.0\"\napi_version = 1\n[capabilities]\ncommand_lenses = true\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.join("host.luau"),
+            r#"--!strict
+local M = {}
+function M.init(): ()
+    lyrel.register_lens({
+        id = "plugin.custom_lint",
+        match_prefix = "custom-lint",
+        render = function(ctx)
+            return {
+                title = "Custom Lint Card",
+                summary = "ok: " .. ctx.cmdline,
+                lines = { "0 errors" },
+            }
+        end,
+    })
+end
+return M
+"#,
+        )
+        .unwrap();
+
+        let pool = Arc::new(lyrel_luau::host::HostPluginPool::load_from_dir(dir.path()));
+        let mut reg = CommandLensRegistry::with_builtins();
+        reg.register(Arc::new(LuauCommandLens::new(pool)));
+
+        let surface = reg
+            .build_flow_surface(
+                "lens-luau-1".to_owned(),
+                &CommandContext {
+                    cmdline: "custom-lint src/",
+                    output: "0 errors\n",
+                    exit_code: Some(0),
+                    start_anchor: 100,
+                    end_anchor: 105,
+                },
+            )
+            .expect("Luau custom Command Lens should produce a TSP flow surface");
+        assert_eq!(surface.id, "lens-luau-1");
+        assert_eq!(surface.lens_id.as_deref(), Some("plugin.custom_lint"));
+        assert_eq!(surface.fold_start, Some(100));
+        assert_eq!(surface.fold_end, Some(105));
     }
 }

@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::json;
 
 use super::{Outcome, report};
@@ -14,8 +14,35 @@ pub(super) fn execute(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
+    if let ApiCmd::Export { out } = args.command {
+        let base_dir = out
+            .or_else(lyrel_protocol::core::config::config_dir_path)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unable to determine config directory for runtime-api export; pass --out <DIR>"
+                )
+            })?;
+        let artifacts = lyrel_wire::runtime_api::write_runtime_api_dir(&base_dir)
+            .with_context(|| format!("exporting runtime-api into {}", base_dir.display()))?;
+        let human = format!(
+            "Exported read-only runtime-api to {}:\n  {}\n  {}\n  {}\n",
+            artifacts.dir.display(),
+            artifacts.openrpc_path.display(),
+            artifacts.layout_schema_path.display(),
+            artifacts.plugin_types_path.display(),
+        );
+        let json_value = json!({
+            "dir": artifacts.dir.display().to_string(),
+            "methods_openrpc": artifacts.openrpc_path.display().to_string(),
+            "layout_schema": artifacts.layout_schema_path.display().to_string(),
+            "plugin_types": artifacts.plugin_types_path.display().to_string(),
+            "readonly": true,
+        });
+        return report(human, json_value);
+    }
     let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
     match args.command {
+        ApiCmd::Export { .. } => unreachable!(),
         ApiCmd::List => {
             let catalog = client.api_list()?;
             let mut human = format!(

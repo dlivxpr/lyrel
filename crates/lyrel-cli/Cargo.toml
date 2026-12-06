@@ -20,6 +20,7 @@ path = "src/main.rs"
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-client = { path = "../lyrel-client" }
+lyrel-luau = { path = "../lyrel-luau" }
 
 anyhow.workspace = true
 serde_json.workspace = true

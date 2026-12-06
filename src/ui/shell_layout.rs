@@ -229,6 +229,10 @@ impl ShellLayoutRuntime {
         }
     }
 
+    pub fn config_dir(&self) -> &Path {
+        &self.config_dir
+    }
+
     pub fn active_layout(&self) -> &ShellLayout {
         &self.active_layout
     }

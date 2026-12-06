@@ -21,9 +21,11 @@ mod layout;
 mod legacy;
 mod mcp;
 mod pane;
+mod plugin;
 mod preview;
 mod send;
 mod server;
+mod shot;
 mod skill;
 mod tab;
 mod target;
@@ -93,6 +95,8 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
             machine.as_deref(),
             ctx.config_dir.as_deref(),
         ),
+        Some(Command::Plugin(args)) => plugin::execute(args),
+        Some(Command::Shot(args)) => shot::execute(args),
         Some(Command::Ws(cmd)) => workspace::execute(cmd, &command_ctx, backend),
         Some(Command::New { path, open }) => {
             workspace::new_workspace(path, open, machine.as_deref(), backend)

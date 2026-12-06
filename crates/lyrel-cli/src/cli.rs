@@ -87,6 +87,57 @@ pub enum ApiCmd {
         #[arg(value_name = "METHOD")]
         method: String,
     },
+    #[command(about = "Export read-only runtime-api/ (methods.openrpc.json, layout.schema.json, plugin.d.luau)")]
+    Export {
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Base config directory under which runtime-api/ is written (defaults to Lyrel config dir)"
+        )]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct PluginArgs {
+    #[command(subcommand)]
+    pub command: PluginCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PluginCmd {
+    #[command(about = "Validate a plugin directory (plugin.toml and --!strict Luau scripts) offline")]
+    Check {
+        #[arg(value_name = "DIR")]
+        dir: std::path::PathBuf,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ShotArgs {
+    #[arg(
+        long,
+        value_name = "NAME",
+        help = "Declarative layout name (under layouts/<NAME>.json) or JSON file path"
+    )]
+    pub layout: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        default_value = "lyrel-shot.png",
+        help = "Destination PNG path"
+    )]
+    pub out: std::path::PathBuf,
+    #[arg(long, default_value_t = 1280, help = "Output PNG width in pixels")]
+    pub width: u32,
+    #[arg(long, default_value_t = 720, help = "Output PNG height in pixels")]
+    pub height: u32,
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Configuration directory containing layouts/ (defaults to Lyrel config dir)"
+    )]
+    pub config_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -283,6 +334,12 @@ pub enum Command {
 
     #[command(about = "Validate declarative layouts offline or inspect live Next v3 workspace layouts")]
     Layout(LayoutArgs),
+
+    #[command(about = "Validate Dual-Half Luau plugins offline")]
+    Plugin(PluginArgs),
+
+    #[command(about = "Capture a deterministic offscreen PNG screenshot of a declarative workbench layout")]
+    Shot(ShotArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]
     Run(RunArgs),
