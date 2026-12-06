@@ -61,6 +61,7 @@ struct Runtime {
     image_bytes: AtomicUsize,
     tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
+    _host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -639,7 +640,13 @@ fn run() -> Result<()> {
     let mut pending_claim = false;
     let mut claimed = Vec::new();
     let tsp_budget = lyrel_tsp::GlobalBudget::default_shared();
-    let lens_registry = Arc::new(RwLock::new(lens::CommandLensRegistry::with_builtins()));
+    let host_plugins = Arc::new(load_host_plugins(&root));
+    let mut initial_lenses = lens::CommandLensRegistry::with_builtins();
+    initial_lenses.register(Arc::new(lens::LuauCommandLens::new(Arc::clone(
+        &host_plugins,
+    ))));
+    let lens_registry = Arc::new(RwLock::new(initial_lenses));
+    maybe_write_runtime_api();
     let workspaces = workspace::Workspaces::load(&root)?;
     let host_id = workspaces.host_id().to_owned();
     let agent = Arc::new(agent::AgentHub::new());
@@ -824,6 +831,7 @@ fn run() -> Result<()> {
         image_bytes: AtomicUsize::new(0),
         tsp_budget,
         lens_registry,
+        _host_plugins: host_plugins,
         #[cfg(any(target_os = "linux", windows))]
         mappings: Mutex::default(),
         catalog: Mutex::new(catalog),
@@ -967,6 +975,36 @@ fn env_limit(name: &str, default: usize, range: std::ops::RangeInclusive<usize>)
         bail!("{name} is outside the supported range {range:?}")
     }
     Ok(count)
+}
+
+fn load_host_plugins(root: &std::path::Path) -> lyrel_luau::host::HostPluginPool {
+    if std::env::var_os("LYREL_SAFE_MODE").is_some_and(|v| v == "1" || v == "true") {
+        return lyrel_luau::host::HostPluginPool::new();
+    }
+    let dir = if let Some(explicit) = std::env::var_os("LYREL_PLUGINS_DIR") {
+        PathBuf::from(explicit)
+    } else if let Some(cfg) = lyrel_protocol::core::config::config_dir_path() {
+        cfg.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
+    } else {
+        root.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
+    };
+    if dir.is_dir() {
+        lyrel_luau::host::HostPluginPool::load_from_dir(&dir)
+    } else {
+        lyrel_luau::host::HostPluginPool::new()
+    }
+}
+
+fn maybe_write_runtime_api() {
+    let config_dir = std::env::var_os("LYREL_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(lyrel_protocol::core::config::config_dir_path);
+    if let Some(dir) = config_dir {
+        if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&dir) {
+            eprintln!("warning: failed to update runtime-api in {}: {err}", dir.display());
+        }
+    }
 }
 
 fn main() -> Result<()> {
