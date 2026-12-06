@@ -4,6 +4,14 @@ use uuid::Uuid;
 
 use crate::terminal::{Launch, Process, RecoveryIssue, Size, Terminal, WriteOutcome};
 
+mod recovery;
+pub use recovery::{
+    COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, HistoryPoint, HistorySpan,
+    LOGICAL_CHECKPOINT_VERSION, LOGICAL_STATE_BYTES, LogicalCheckpoint, RecoveryMaterial,
+};
+
+pub const VERSION_V2: u16 = 2;
+
 #[derive(Serialize, Deserialize)]
 pub struct Bootstrap {
     pub terminal: Terminal,
@@ -11,6 +19,8 @@ pub struct Bootstrap {
     pub launch: Launch,
     pub retained_bytes: usize,
     pub state_dir: std::path::PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_history: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +178,26 @@ pub enum Request {
         writer: Writer,
         target: Uuid,
     },
+    PrepareLogical {
+        writer: Writer,
+        target: Uuid,
+        pin_from: Position,
+        checkpoint: LogicalCheckpoint,
+    },
+    ReadRecovery {
+        writer: Writer,
+    },
+    BeginColdWrite {
+        writer: Writer,
+        terminal: Terminal,
+    },
+    CommitCold {
+        writer: Writer,
+        terminal: Terminal,
+        expected: u64,
+        index: ColdIndex,
+        checkpoint: LogicalCheckpoint,
+    },
     ReadCheckpoint {
         writer: Writer,
     },
@@ -212,6 +242,9 @@ pub enum Response {
         evidence: Evidence,
         saturated: bool,
     },
+    Recovery(RecoveryMaterial),
+    ColdWriter(u64),
+    ColdCommitted(u64),
     Checkpoint(Option<Checkpoint>),
     Claimed {
         writer: Writer,
@@ -228,6 +261,14 @@ pub enum Response {
 
 pub const TRANSFER_FILE: &str = "terminal-transfer-v1.json";
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct HistoryPreparation {
+    pub terminal: Terminal,
+    pub from: Position,
+    pub through: Position,
+    pub allowance: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Decision {
     pub version: u16,
@@ -236,4 +277,6 @@ pub struct Decision {
     pub terminals: Vec<Terminal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<RecoveryIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryPreparation>,
 }

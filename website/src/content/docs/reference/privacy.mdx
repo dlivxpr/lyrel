@@ -74,5 +74,10 @@ native editor 的文件图片策略与 GitHub 标签页独立，不套用 GitHub
 | 设置、主题、窗口状态 | 配置目录，默认是 `~/.config/lyrel/`（Windows 上为 `%APPDATA%\lyrel\`） |
 | 已保存的 SSH 主机 | `<config>/servers.json`，Unix 上权限模式为 `0600`。保存地址、用户名和密钥路径，不含机密信息。 |
 | SSH 密码和密钥口令 | **操作系统钥匙串**——绝不存入 `config.json` 或 `servers.json`，也绝不以明文形式写入磁盘 |
-| 窗格回滚缓冲区的末尾内容 | `<config>/scrollback/*.bin`，Unix 上权限模式为 `0600`，Windows 上受配置目录的 ACL 保护。每个窗格最多 256 KiB，仅保留到不再可能被请求时：关闭窗格会立即删除其文件，恢复操作会消耗该文件。定期清理会回收其余文件，也会在写入进程退出后清除中断写入留下的临时副本。 |
+| 传统终端的窗格回滚缓冲区末尾 | `<config>/scrollback/*.bin`，Unix 上权限模式为 `0600`，Windows 上受配置目录的 ACL 保护。每个窗格最多 256 KiB，仅保留到不再可能被请求时：关闭窗格会立即删除其文件，恢复操作会消耗该文件。定期清理会回收其余文件，也会在写入进程退出后清除中断写入留下的临时副本。 |
+| Lyrel Next 终端的冷历史（主动启用磁盘历史时） | 本地 Runtime 默认在 `<config>/next-terminal/terminal-cold-*.page` 保存以 AES-256-GCM 加密的滚动历史页。历史页空闲至少 60 秒后可写入磁盘。每个终端最多保留 8192 行、32 MiB 和 2048 页，达到任一上限时优先淘汰最早的页。 |
 | Shell 历史记录 | 仍保存在你的 shell 自己的文件中，与以前完全相同；除非你启用了逐窗格历史记录，此时记录会合并回该文件。 |
+
+Lyrel Next 默认只在内存中保留终端内容，包括文本、图片、终端画面和交接缓冲区。要为新的本地终端启用磁盘历史，可运行 `lyrel-client STATE_DIR open-with-disk-history PROGRAM [ARG ...]`。
+
+冷历史的索引和解密密钥由维持前台进程的 Holder 保存在内存中。Runtime 崩溃且 Holder 仍在运行时，重新连接可以读取已提交的冷历史。Holder 终止或机器重启后，这些页无法恢复。达到配额时，旧页会在新索引提交后删除。Runtime 在启动时清理可确认没有实例引用的残留页。

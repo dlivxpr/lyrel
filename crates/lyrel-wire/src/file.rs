@@ -63,6 +63,14 @@ pub enum Request {
     Acknowledge {
         id: Uuid,
     },
+    /// Recover a streamed receipt, comparing the file when the operation did
+    /// not reach the Runtime or its acknowledgement already retired it.
+    ReconcileStream {
+        id: Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: Version,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

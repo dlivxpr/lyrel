@@ -13,6 +13,10 @@ default-run = "lyrel-app"
 name = "lyrel-app"
 path = "src/main.rs"
 
+[[example]]
+name = "next_transport_gate"
+required-features = ["test-support"]
+
 # AppKit initialization must run on the process main thread, not a libtest worker.
 [[test]]
 name = "native_markdown"

@@ -196,6 +196,12 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) -> PaneSlot {
         let view = cx.new(|cx| NextTerminal::new(route, launch, None, font_size, window, cx));
+        next_terminal::register_document_route(
+            WorkspaceStore::host_of(cx, workspace),
+            &view,
+            window,
+            cx,
+        );
         cx.subscribe_in(
             &view,
             window,
@@ -717,6 +723,8 @@ impl LyrelApp {
                                 .map(|shell| (shell.program.clone(), shell.args.clone())),
                         ),
                         Route::Bare { .. } => bare_launch(None),
+                        #[cfg(feature = "test-support")]
+                        Route::Fixture { .. } => next_terminal::launch(None, None),
                     };
                     let view = cx.new(|cx| {
                         NextTerminal::new(
@@ -728,6 +736,7 @@ impl LyrelApp {
                             cx,
                         )
                     });
+                    next_terminal::register_document_route(self.spawn_host(cx), &view, window, cx);
                     Self::watch_next_terminal(view, window, cx)
                 };
                 slots.insert(terminal.id, slot);

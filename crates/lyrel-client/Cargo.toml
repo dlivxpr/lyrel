@@ -11,5 +11,9 @@ lyrel-wire = { path = "../lyrel-wire" }
 serde_json.workspace = true
 uuid = { version = "1.28.0", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+memmap2 = "0.9.11"
+
 [lints]
 workspace = true

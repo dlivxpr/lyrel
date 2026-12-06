@@ -1,0 +1,708 @@
+use std::collections::VecDeque;
+use std::io;
+use std::io::Read;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::file::{Baseline, Reply, Target, Version};
+use lyrel_wire::frame::decode_payload;
+use lyrel_wire::push::{
+    Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
+    Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
+    MAX_STREAMED_FILE,
+};
+use lyrel_wire::terminal::{
+    ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
+    Terminal, ViewportResources,
+};
+
+use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
+
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
+const INPUT_WINDOW: usize = 256 * 1024;
+const INPUT_QUANTUM: usize = 4 * FRAGMENT_BYTES;
+
+pub enum PushNotice {
+    Display {
+        base_revision: Option<u64>,
+    },
+    Event(Event),
+    Input(ClientResponse),
+    Save {
+        id: uuid::Uuid,
+        outcome: Result<Reply>,
+        peak_in_flight: usize,
+    },
+    Image {
+        image: ImageRef,
+        outcome: Result<ResourceContent>,
+    },
+    MappingWithdrawn(uuid::Uuid),
+}
+
+enum Incoming {
+    Control(Control),
+    Display(Display),
+    Event(Event),
+    Input(ClientResponse),
+    Image(ImageRef, Result<ResourceContent>),
+    ImageProgress,
+}
+
+struct Upload {
+    id: uuid::Uuid,
+    source: Box<dyn Read + Send>,
+    length: u64,
+    sent: u64,
+    confirmed: Option<u64>,
+    peak: usize,
+    finished: bool,
+    next_fragment: Instant,
+}
+
+struct Download {
+    image: ImageRef,
+    header: Option<ImageHeader>,
+    pixels: Vec<u8>,
+    acknowledged: usize,
+}
+
+/// The renderer consumes notices on the same connection as its input.
+/// Display credit is returned explicitly after paint. Reliable events use a
+/// separate continuous cursor and can be acknowledged without painting.
+pub struct PushClient {
+    wire: Mux,
+    notices: VecDeque<Incoming>,
+    screen: Option<Screen>,
+    rows: Vec<Row>,
+    resources: ViewportResources,
+    received_frame: Option<u64>,
+    confirmed_event: Option<EventCursor>,
+    delivered_event: Option<EventCursor>,
+    recovering: bool,
+    logical_history: bool,
+    input_requests: usize,
+    pending_input: VecDeque<Vec<u8>>,
+    pending_input_bytes: usize,
+    input_deficit: usize,
+    upload: Option<Upload>,
+    download: Option<Download>,
+    _tunnel: Option<Tunnel>,
+    attachment_id: Option<uuid::Uuid>,
+}
+
+impl PushClient {
+    pub fn connect(state: &Path) -> Result<Self> {
+        Self::dial(&Endpoint::push_runtime(state)?, None)
+    }
+
+    pub fn prefer_local(state: &Path, terminal: Terminal) -> Result<Option<Self>> {
+        if draining_endpoint(state, terminal)?.is_some() {
+            return Ok(None);
+        }
+        Self::prefer_current(state)
+    }
+
+    pub fn prefer_current(state: &Path) -> Result<Option<Self>> {
+        match Self::connect(state) {
+            Ok(client) => Ok(Some(client)),
+            Err(error)
+                if error.downcast_ref::<io::Error>().is_some_and(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                    )
+                }) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn prefer_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Option<Self>> {
+        let (endpoints, tunnel) = managed_endpoint(runtime, spec, true)?;
+        let endpoints: lyrel_transport::PublicEndpoints = serde_json::from_slice(&endpoints)
+            .context("managed Runtime endpoint unavailable or incompatible")?;
+        endpoints
+            .push
+            .as_ref()
+            .map(|endpoint| Self::dial(endpoint, Some(tunnel)))
+            .transpose()
+    }
+
+    fn dial(endpoint: &Endpoint, tunnel: Option<Tunnel>) -> Result<Self> {
+        let wire = endpoint
+            .connect_push()
+            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+        Ok(Self {
+            wire,
+            notices: VecDeque::new(),
+            screen: None,
+            rows: Vec::new(),
+            resources: ViewportResources::default(),
+            received_frame: None,
+            confirmed_event: None,
+            delivered_event: None,
+            recovering: false,
+            logical_history: false,
+            input_requests: 0,
+            pending_input: VecDeque::new(),
+            pending_input_bytes: 0,
+            input_deficit: 0,
+            upload: None,
+            download: None,
+            _tunnel: tunnel,
+            attachment_id: None,
+        })
+    }
+
+    pub fn attach(
+        &mut self,
+        terminal: Terminal,
+        viewport: Size,
+        resume: Option<EventCursor>,
+    ) -> Result<Attachment> {
+        self.wire.send(
+            CONTROL,
+            &Command::Attach {
+                terminal,
+                viewport,
+                resume,
+            },
+        )?;
+        match self.control()? {
+            Control::Attached(info) => {
+                self.confirmed_event = Some(info.cursor);
+                self.delivered_event = Some(info.cursor);
+                self.logical_history = info.logical_history;
+                self.attachment_id = Some(info.client);
+                Ok(info)
+            }
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected a terminal subscription")
+            }
+            _ => bail!("expected a terminal subscription"),
+        }
+    }
+
+    pub fn attachment_id(&self) -> Option<uuid::Uuid> {
+        self.attachment_id
+    }
+
+    pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        self.flush_input(usize::MAX)?;
+        self.wire.send(CONTROL, &Command::Request(request))?;
+        match self.control()? {
+            Control::Reply(response) => check_response(response),
+            _ => bail!("expected a terminal operation reply"),
+        }
+    }
+
+    pub fn supports_logical_history(&self) -> bool {
+        self.logical_history
+    }
+
+    pub fn history_page(&mut self, request: HistoryRequest) -> Result<HistoryPage> {
+        if !self.logical_history {
+            bail!("this Runtime does not support logical history");
+        }
+        self.wire.send(CONTROL, &Command::History(request))?;
+        match self.control()? {
+            Control::History(page) if page.terminal == request.terminal => Ok(page),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected a history page")
+            }
+            _ => bail!("expected a history page for the attached terminal"),
+        }
+    }
+
+    pub fn send_input(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if self.input_requests + self.pending_input.len() >= 64
+            || self.pending_input_bytes.saturating_add(bytes.len()) > INPUT_WINDOW
+        {
+            bail!("Terminal input queue is full");
+        }
+        self.pending_input_bytes += bytes.len();
+        self.pending_input.push_back(bytes);
+        Ok(())
+    }
+
+    fn flush_input(&mut self, mut deficit: usize) -> Result<usize> {
+        while let Some(bytes) = self.pending_input.front() {
+            let cost = bytes.len().max(1);
+            if deficit < cost {
+                break;
+            }
+            let bytes = self.pending_input.pop_front().unwrap();
+            deficit -= cost;
+            self.pending_input_bytes -= bytes.len();
+            self.wire
+                .send(CONTROL, &Command::Request(ClientRequest::Input(bytes)))?;
+            self.input_requests += 1;
+        }
+        Ok(if self.pending_input.is_empty() {
+            0
+        } else {
+            deficit
+        })
+    }
+
+    pub fn start_save(
+        &mut self,
+        id: uuid::Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: Version,
+        source: impl Read + Send + 'static,
+    ) -> Result<()> {
+        if candidate.len > MAX_STREAMED_FILE as u64 || self.upload.is_some() {
+            bail!("Streamed save exceeds the limit or another save is active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::StartSave {
+                id,
+                target,
+                baseline,
+                candidate,
+            },
+        )?;
+        self.upload = Some(Upload {
+            id,
+            source: Box::new(source),
+            length: candidate.len,
+            sent: 0,
+            confirmed: None,
+            peak: 0,
+            finished: false,
+            next_fragment: Instant::now(),
+        });
+        Ok(())
+    }
+
+    fn send_bulk(&mut self) -> Result<bool> {
+        let Some(upload) = self.upload.as_mut() else {
+            return Ok(false);
+        };
+        let Some(confirmed) = upload.confirmed else {
+            return Ok(false);
+        };
+        if upload.finished {
+            return Ok(false);
+        }
+        if Instant::now() < upload.next_fragment {
+            return Ok(false);
+        }
+        if upload.sent == upload.length {
+            self.wire.send(CONTROL, &Command::FinishSave(upload.id))?;
+            upload.finished = true;
+            return Ok(true);
+        }
+        let size = (upload.length - upload.sent).min(FRAGMENT_BYTES as u64) as usize;
+        if upload.sent - confirmed + size as u64 > BULK_WINDOW as u64 {
+            return Ok(false);
+        }
+        let mut fragment = [0; FRAGMENT_BYTES];
+        upload.source.read_exact(&mut fragment[..size])?;
+        self.wire.queue_bytes(BULK, &fragment[..size])?;
+        if !self.wire.flush()? {
+            bail!("v2 terminal bulk write timed out");
+        }
+        upload.sent += size as u64;
+        upload.peak = upload.peak.max((upload.sent - confirmed) as usize);
+        upload.next_fragment = Instant::now() + Duration::from_millis(4);
+        Ok(true)
+    }
+
+    fn save_notice(&mut self, control: Control) -> Result<Option<PushNotice>> {
+        match control {
+            Control::SaveProgress { id, received } => {
+                let upload = self
+                    .upload
+                    .as_mut()
+                    .filter(|upload| upload.id == id)
+                    .context("unexpected save progress")?;
+                if received > upload.sent
+                    || upload
+                        .confirmed
+                        .is_some_and(|previous| received <= previous)
+                {
+                    bail!("invalid streamed save acknowledgement");
+                }
+                upload.confirmed = Some(received);
+                Ok(None)
+            }
+            Control::SaveFinished { id, response } => {
+                let upload = self
+                    .upload
+                    .take()
+                    .filter(|upload| upload.id == id)
+                    .context("unexpected save receipt")?;
+                let outcome = check_response(response).and_then(|response| match response {
+                    ClientResponse::File(reply) => Ok(reply),
+                    _ => bail!("invalid streamed save receipt"),
+                });
+                Ok(Some(PushNotice::Save {
+                    id,
+                    outcome,
+                    peak_in_flight: upload.peak,
+                }))
+            }
+            _ => bail!("unsolicited terminal control response"),
+        }
+    }
+
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<PushNotice>> {
+        let deadline = Instant::now() + timeout;
+        // Each round apportions bytes four to one between input and file data.
+        // Input can carry its remaining deficit into the next round. The bulk
+        // quantum equals one full fragment, so a ready fragment fits in one round.
+        self.input_deficit = self.flush_input(self.input_deficit + INPUT_QUANTUM)?;
+        let pumped = self.send_bulk()?;
+        let deadline = if pumped {
+            deadline.min(Instant::now() + Duration::from_millis(1))
+        } else {
+            deadline
+        };
+        loop {
+            let incoming = match self.notices.pop_front() {
+                Some(incoming) => incoming,
+                None => match self.receive(deadline)? {
+                    Some(incoming) => incoming,
+                    None => return Ok(None),
+                },
+            };
+            match incoming {
+                Incoming::Input(response) => return Ok(Some(PushNotice::Input(response))),
+                Incoming::Image(image, outcome) => {
+                    return Ok(Some(PushNotice::Image { image, outcome }));
+                }
+                Incoming::ImageProgress => continue,
+                Incoming::Event(event) => {
+                    let previous = self.delivered_event.context("event before attachment")?;
+                    if event.cursor.stream != previous.stream
+                        || event.cursor.sequence != previous.sequence + 1
+                    {
+                        bail!("noncontinuous reliable event stream");
+                    }
+                    self.delivered_event = Some(event.cursor);
+                    return Ok(Some(PushNotice::Event(event)));
+                }
+                Incoming::Display(display) => {
+                    let base_revision = display.base_rev;
+                    let revision = display.screen.rev;
+                    self.received_frame = Some(revision);
+                    if let Some(base) = base_revision
+                        && (self.recovering
+                            || self.screen.as_ref().is_none_or(|screen| {
+                                (screen.rev, screen.geometry_rev, screen.viewport)
+                                    != (base, display.screen.geometry_rev, display.screen.viewport)
+                            }))
+                    {
+                        if self.recovering {
+                            self.wire.send(DISPLAY, &DisplayAck::Applied(revision))?;
+                        } else {
+                            self.resynchronize_display()?;
+                        }
+                        continue;
+                    }
+                    let frame = Frame::try_from(display)?;
+                    apply_frame(&mut self.screen, &mut self.rows, &mut self.resources, frame)?;
+                    self.recovering = false;
+                    return Ok(Some(PushNotice::Display { base_revision }));
+                }
+                Incoming::Control(Control::Probe(nonce)) => {
+                    self.wire.send(CONTROL, &Command::Pong(nonce))?
+                }
+                Incoming::Control(Control::MappingWithdrawn(lease)) => {
+                    return Ok(Some(PushNotice::MappingWithdrawn(lease)));
+                }
+                Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
+                    self.input_requests -= 1;
+                    return Ok(Some(PushNotice::Input(response)));
+                }
+                Incoming::Control(control) => {
+                    if let Some(notice) = self.save_notice(control)? {
+                        return Ok(Some(notice));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Confirm the latest painted frame, including all earlier painted frames.
+    pub fn acknowledge_display(&mut self) -> Result<()> {
+        let revision = self.screen.as_ref().context("no display baseline")?.rev;
+        self.acknowledge_painted(revision)
+    }
+
+    pub fn acknowledge_painted(&mut self, revision: u64) -> Result<()> {
+        Ok(self.wire.send(DISPLAY, &DisplayAck::Applied(revision))?)
+    }
+
+    pub fn resynchronize_display(&mut self) -> Result<()> {
+        self.wire
+            .send(DISPLAY, &DisplayAck::Resync(self.received_frame))?;
+        self.recovering = true;
+        Ok(())
+    }
+
+    pub fn acknowledge_event(&mut self, cursor: EventCursor) -> Result<()> {
+        let previous = self
+            .confirmed_event
+            .context("event acknowledgement before attachment")?;
+        let delivered = self.delivered_event.expect("attached event cursor");
+        if cursor.stream != previous.stream
+            || cursor.sequence != previous.sequence + 1
+            || cursor.sequence > delivered.sequence
+        {
+            bail!("noncontinuous reliable event acknowledgement");
+        }
+        self.wire.send(EVENTS, &cursor)?;
+        self.confirmed_event = Some(cursor);
+        Ok(())
+    }
+
+    pub fn screen(&self) -> Option<&Screen> {
+        self.screen.as_ref()
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn resources(&self) -> &ViewportResources {
+        &self.resources
+    }
+
+    pub fn start_image(&mut self, image: ImageRef) -> Result<bool> {
+        if self.download.is_some() {
+            return Ok(false);
+        }
+        self.wire.send(CONTROL, &Command::ReadImage(image))?;
+        self.download = Some(Download {
+            image,
+            header: None,
+            pixels: Vec::new(),
+            acknowledged: 0,
+        });
+        Ok(true)
+    }
+
+    /// Reads an eligible local image before releasing its mapping. The caller
+    /// can start streaming if the platform or attachment cannot map it.
+    pub fn with_local_image<T>(
+        &mut self,
+        image: ImageRef,
+        read: impl FnOnce(ImageHeader, &[u8]) -> T,
+    ) -> Result<Option<T>> {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            if self.download.is_some() {
+                return Ok(None);
+            }
+            let Some(offer) = self.offer_mapping(image)? else {
+                return Ok(None);
+            };
+            let Some(mapping) = self.accept_mapping(offer)? else {
+                return Ok(None);
+            };
+            let image = read(mapping.header(), mapping.pixels());
+            self.release_mapping(mapping)?;
+            Ok(Some(image))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (image, read);
+            Ok(None)
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn offer_mapping(&mut self, image: ImageRef) -> Result<Option<lyrel_wire::push::MapOffer>> {
+        if self._tunnel.is_some() {
+            return Ok(None);
+        }
+        let (_challenge, proof) = crate::image_mapping::proof()?;
+        self.wire
+            .send(CONTROL, &Command::OfferMapping { image, proof })?;
+        match self.control()? {
+            Control::Mapping(offer) => Ok(offer),
+            _ => bail!("expected a terminal image mapping offer"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn accept_mapping(
+        &mut self,
+        offer: lyrel_wire::push::MapOffer,
+    ) -> Result<Option<crate::ImageMapping>> {
+        self.wire.send(CONTROL, &Command::AcceptMapping(offer.id))?;
+        match self.control()? {
+            Control::MappingAccepted { id, file } if id == offer.id => {
+                let Some(file) = file else {
+                    return Ok(None);
+                };
+                match crate::ImageMapping::open(offer, file) {
+                    Ok(mapping) => Ok(Some(mapping)),
+                    Err(error) => {
+                        self.wire.send(CONTROL, &Command::Unmap(id))?;
+                        Err(error)
+                    }
+                }
+            }
+            _ => bail!("expected terminal image mapping acceptance"),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub fn release_mapping(&mut self, mapping: crate::ImageMapping) -> Result<()> {
+        let id = mapping.lease;
+        drop(mapping);
+        Ok(self.wire.send(CONTROL, &Command::Unmap(id))?)
+    }
+
+    pub fn resource(
+        &mut self,
+        resource: lyrel_wire::terminal::ResourceId,
+    ) -> Result<lyrel_wire::terminal::ResourceContent> {
+        let screen_rev = self.screen.as_ref().map_or(0, |screen| screen.rev);
+        match self.request(ClientRequest::ReadResource {
+            resource,
+            screen_rev,
+        })? {
+            ClientResponse::Resource(content) => Ok(content),
+            _ => bail!("expected a terminal resource"),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        render(self.rows(), false)
+    }
+
+    fn receive(&mut self, deadline: Instant) -> Result<Option<Incoming>> {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Ok(None);
+        }
+        self.wire
+            .read_timeout(timeout.max(Duration::from_millis(1)))?;
+        let Some((channel, payload)) = self.wire.receive()? else {
+            return Ok(None);
+        };
+        Ok(Some(match channel {
+            CONTROL => match decode_payload(payload)? {
+                Control::Image { image, result } => {
+                    let download = self
+                        .download
+                        .as_mut()
+                        .filter(|download| download.image == image)
+                        .context("unsolicited terminal image")?;
+                    match result {
+                        Ok(header) => {
+                            if download.header.is_some()
+                                || !matches!(header.channels, 3 | 4)
+                                || header.bytes == 0
+                                || header.bytes > lyrel_wire::holder::CHECKPOINT_BYTES
+                                || header
+                                    .width
+                                    .checked_mul(header.height)
+                                    .and_then(|px| px.checked_mul(header.channels as usize))
+                                    != Some(header.bytes)
+                            {
+                                bail!("invalid image dimensions or length");
+                            }
+                            download.pixels = Vec::with_capacity(header.bytes);
+                            download.header = Some(header);
+                            Incoming::ImageProgress
+                        }
+                        Err(error) => {
+                            self.download = None;
+                            Incoming::Image(image, Err(anyhow::anyhow!(error)))
+                        }
+                    }
+                }
+                control => Incoming::Control(control),
+            },
+            DISPLAY => Incoming::Display(decode_payload(payload)?),
+            EVENTS => Incoming::Event(decode_payload(payload)?),
+            BULK => {
+                let download = self
+                    .download
+                    .as_mut()
+                    .context("unsolicited terminal image fragment")?;
+                let header = download
+                    .header
+                    .context("image fragment before its header")?;
+                if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
+                    bail!("invalid terminal image fragment length");
+                }
+                download.pixels.extend_from_slice(payload);
+                let received = download.pixels.len();
+                if received == header.bytes
+                    || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                {
+                    self.wire
+                        .send(CONTROL, &Command::ImageCredit { received })?;
+                    download.acknowledged = received;
+                }
+                if received == header.bytes {
+                    let download = self.download.take().unwrap();
+                    Incoming::Image(
+                        download.image,
+                        Ok(ResourceContent::Pixels {
+                            width: header.width,
+                            height: header.height,
+                            channels: header.channels,
+                            bytes: download.pixels,
+                        }),
+                    )
+                } else {
+                    Incoming::ImageProgress
+                }
+            }
+            _ => bail!("unknown terminal channel {channel}"),
+        }))
+    }
+
+    fn control(&mut self) -> Result<Control> {
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            if matches!(incoming, Incoming::ImageProgress) {
+                continue;
+            }
+            match incoming {
+                Incoming::Control(Control::Probe(nonce)) => {
+                    self.wire.send(CONTROL, &Command::Pong(nonce))?
+                }
+                Incoming::Control(control @ Control::MappingWithdrawn(_)) => {
+                    self.notices.push_back(Incoming::Control(control));
+                }
+                Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
+                    self.input_requests -= 1;
+                    self.notices.push_back(Incoming::Input(response));
+                }
+                Incoming::Control(
+                    control @ (Control::SaveProgress { .. } | Control::SaveFinished { .. }),
+                ) => {
+                    self.notices.push_back(Incoming::Control(control));
+                }
+                Incoming::Control(reply) => return Ok(reply),
+                notice => self.notices.push_back(notice),
+            }
+        }
+        bail!("terminal control reply timed out")
+    }
+}
+
+fn check_response(response: ClientResponse) -> Result<ClientResponse> {
+    match response {
+        ClientResponse::Error { code, message } => bail!("{code}: {message}"),
+        response => Ok(response),
+    }
+}

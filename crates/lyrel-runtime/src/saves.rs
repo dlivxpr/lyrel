@@ -23,6 +23,8 @@ const PENDING_LIMIT: usize = 1024;
 pub(crate) struct Saves {
     policy: HashSet<String>,
     pending: HashMap<Uuid, Pending>,
+    #[serde(skip)]
+    active_streams: HashSet<Uuid>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -30,6 +32,49 @@ struct Pending {
     target: [u8; 32],
     baseline: Baseline,
     candidate: Version,
+}
+
+impl Saves {
+    pub(crate) fn begin_stream(
+        &mut self,
+        root: &Path,
+        id: Uuid,
+        target: &Target,
+        baseline: Baseline,
+        candidate: Version,
+    ) -> Result<()> {
+        validate(target)?;
+        let key = target_key(target)?;
+        if self.pending.contains_key(&id) || self.pending.values().any(|entry| entry.target == key)
+        {
+            bail!("Reconcile the previous save before submitting a streamed write");
+        }
+        if self.pending.len() >= PENDING_LIMIT {
+            bail!("Too many unresolved document saves");
+        }
+        self.pending.insert(
+            id,
+            Pending {
+                target: key,
+                baseline,
+                candidate,
+            },
+        );
+        if let Err(error) = store::write(root, STORE, self) {
+            self.pending.remove(&id);
+            return Err(error);
+        }
+        self.active_streams.insert(id);
+        Ok(())
+    }
+
+    pub(crate) fn discard_stream(&mut self, root: &Path, id: Uuid) -> Result<()> {
+        self.remove(root, id)
+    }
+
+    pub(crate) fn end_stream(&mut self, id: Uuid) {
+        self.active_streams.remove(&id);
+    }
 }
 
 impl Runtime {
@@ -79,9 +124,43 @@ impl Saves {
                 if pending.target != target_key(&target)? {
                     bail!("save operation belongs to a different document");
                 }
+                if self.active_streams.contains(&id) {
+                    return Ok(Reply::Unresolved);
+                }
                 Ok(reconcile(pending, &target))
             }
+            Request::ReconcileStream {
+                id,
+                target,
+                baseline,
+                candidate,
+            } => {
+                validate(&target)?;
+                if target.host != Host::Runtime {
+                    bail!("streamed saves require a Runtime document");
+                }
+                let expected = Pending {
+                    target: target_key(&target)?,
+                    baseline,
+                    candidate,
+                };
+                if let Some(recorded) = self.pending.get(&id) {
+                    if recorded.target != expected.target
+                        || recorded.baseline != baseline
+                        || recorded.candidate != candidate
+                    {
+                        bail!("save operation ID was reused with different contents");
+                    }
+                    if self.active_streams.contains(&id) {
+                        return Ok(Reply::Unresolved);
+                    }
+                }
+                Ok(reconcile(&expected, &target))
+            }
             Request::Acknowledge { id } => {
+                if self.active_streams.contains(&id) {
+                    return Ok(Reply::Unresolved);
+                }
                 self.remove(state, id)?;
                 Ok(Reply::Acknowledged)
             }
@@ -103,6 +182,9 @@ impl Saves {
                         || pending.baseline != baseline
                     {
                         bail!("save operation ID was reused with different contents");
+                    }
+                    if self.active_streams.contains(&id) {
+                        return Ok(Reply::Unresolved);
                     }
                     return Ok(reconcile(pending, &target));
                 }
@@ -192,7 +274,11 @@ fn target_key(target: &Target) -> Result<[u8; 32]> {
 }
 
 fn reconcile(pending: &Pending, target: &Target) -> Reply {
-    match read(target).map(|observed| observed.as_deref().map(Version::of)) {
+    let observed = match target.host {
+        Host::Runtime => crate::streamed_save::observed_version(Path::new(&target.path)),
+        Host::Bare(_) => read(target).map(|observed| observed.as_deref().map(Version::of)),
+    };
+    match observed {
         Ok(Some(version)) if version == pending.candidate => Reply::Saved(version),
         Ok(None) if pending.baseline == Baseline::Missing => Reply::Unchanged,
         Ok(Some(observed)) if pending.baseline == Baseline::Version(observed) => Reply::Unchanged,

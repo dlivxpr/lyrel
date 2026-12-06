@@ -4,34 +4,108 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
-use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PRIVATE};
-use lyrel_wire::holder::{Decision, Evidence, Position, Request, Response, TRANSFER_FILE, Writer};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint};
+use lyrel_wire::holder::{
+    Decision, Event, Evidence, HistoryPreparation, Position, Request, Response, TRANSFER_FILE,
+    Writer,
+};
 use lyrel_wire::terminal::{
-    ClientResponse, HOLDER_VERSION, HistoryRange, Process, RecoveryIssue, RecoveryReason,
-    STATE_VERSION, Terminal,
+    ClientResponse, HistoryRange, Process, RecoveryIssue, RecoveryReason, STATE_VERSION, Terminal,
 };
 use uuid::Uuid;
 
-use crate::{Runtime, local::Local, store};
+use crate::{
+    Runtime,
+    grid::Grid,
+    local::{Entry, Local},
+    store,
+};
 
 const PREPARE_TIMEOUT: Duration = Duration::from_millis(650);
 const QUIET_WINDOW: Duration = Duration::from_millis(100);
+const HISTORY_ALLOWANCE: usize = 256 * 1024;
+const GROUP_ALLOWANCE: usize = 128 * 1024 * 1024;
+
+struct Replay {
+    grid: Grid,
+    at: Position,
+    pin: HistoryPreparation,
+    cost: usize,
+}
+
+impl Replay {
+    fn apply(&mut self, event: Event) -> Result<()> {
+        if !event.advance(&mut self.at) {
+            bail!("out-of-order event in prepared terminal replay");
+        }
+        self.cost += event.checkpoint_cost();
+        match event {
+            Event::Output { start, bytes } => {
+                self.grid.feed(start, &bytes, false);
+            }
+            Event::Resize { size, .. } => self.grid.resize(size),
+        }
+        if self.at == self.pin.from {
+            self.grid.pin_history(self.pin.allowance);
+        }
+        Ok(())
+    }
+}
 
 struct Participant {
     terminal: Terminal,
-    endpoint: Endpoint,
+    entry: Entry,
     writer: Writer,
     local: Arc<Mutex<Local>>,
     observation: Option<(Position, Instant)>,
+    logical: bool,
     verified: Position,
     exception: Option<RecoveryIssue>,
+    replay: Option<Replay>,
+    cold_pages: Vec<usize>,
+    frozen: bool,
+}
+
+impl Drop for Participant {
+    fn drop(&mut self) {
+        if self.frozen {
+            self.local.lock().unwrap().preparing_history = false;
+        }
+    }
 }
 
 impl Participant {
     fn rpc(&self, request: &Request) -> Result<Response> {
-        let mut wire = self.endpoint.connect(HOLDER_VERSION, PRIVATE)?;
+        let mut wire = self.entry.connect_holder()?;
         wire.send(request)?;
         Ok(wire.recv()?)
+    }
+
+    fn replay_through(&mut self, through: Position, deadline: Instant) -> Result<()> {
+        while let Some(from) = self
+            .replay
+            .as_ref()
+            .map(|replay| replay.at)
+            .filter(|at| !at.covers(through))
+        {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Response::Read { events, .. } = self.rpc(&Request::Read { from })? else {
+                bail!("Holder did not supply the prepared events");
+            };
+            if events.is_empty() {
+                bail!("Holder is missing prepared events");
+            }
+            let replay = self.replay.as_mut().unwrap();
+            for event in events {
+                replay.apply(event)?;
+                if replay.at.covers(through) || replay.grid.history_pin_usage().is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn status(&self, target: Uuid) -> Result<(Evidence, bool)> {
@@ -158,33 +232,65 @@ impl Runtime {
         };
         let target = preparation.target;
         let mut blockers = Vec::new();
+        let allowance = if cfg!(feature = "cold-test-hooks") {
+            std::env::var("LYREL_NEXT_HANDOVER_TEST_ALLOWANCE")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(HISTORY_ALLOWANCE)
+        } else {
+            HISTORY_ALLOWANCE
+        };
         for (id, handle) in handles {
             self.check_preparation()?;
-            let local = handle.lock().unwrap();
+            let mut local = handle.lock().unwrap();
             if matches!(
                 local.process,
                 Process::Exited { .. } | Process::HolderLost { .. }
             ) {
                 continue;
             }
-            let participant = Participant {
+            let mut participant = Participant {
                 terminal: id,
-                endpoint: local.entry.endpoint.clone(),
+                entry: local.entry.clone(),
                 writer: local.writer,
                 local: handle.clone(),
                 observation: None,
+                logical: local.logical_enabled(),
                 verified: local.position,
                 exception: accept.iter().find(|issue| issue.terminal == id).cloned(),
+                replay: None,
+                cold_pages: Vec::new(),
+                frozen: false,
             };
             let known_issue = local.recovery_issue.clone();
-            let checkpoint = participant
-                .exception
-                .is_none()
+            let exact = participant.exception.is_none();
+            if exact && participant.logical {
+                if local.begin_history_preparation().is_err() {
+                    drop(local);
+                    let evidence = participant.evidence().ok();
+                    blockers.push(participant.issue(
+                        RecoveryReason::HolderUnavailable,
+                        evidence.as_ref(),
+                        None,
+                    ));
+                    continue;
+                }
+                participant.frozen = true;
+                if let Some(cold) = &local.grid.cold {
+                    participant.cold_pages.extend(cold.readable_pages());
+                }
+            }
+            let logical = (exact && participant.logical)
+                .then(|| local.logical_checkpoint())
+                .flatten();
+            let checkpoint = (exact && !participant.logical)
                 .then(|| local.checkpoint())
                 .flatten();
-            let at = checkpoint
+            let at = logical
                 .as_ref()
-                .map_or(Position::INITIAL, |checkpoint| checkpoint.through);
+                .map(|(checkpoint, _)| checkpoint.through)
+                .or_else(|| checkpoint.as_ref().map(|checkpoint| checkpoint.through))
+                .unwrap_or(Position::INITIAL);
             drop(local);
             let evidence = participant.evidence();
             let Ok(evidence) = evidence else {
@@ -206,10 +312,20 @@ impl Runtime {
                     blockers.push(issue);
                     continue;
                 }
+                if participant.logical && logical.is_none() {
+                    blockers.push(participant.issue(
+                        RecoveryReason::CheckpointQuota,
+                        Some(&evidence),
+                        None,
+                    ));
+                    continue;
+                }
                 if !at.covers(evidence.first_kept) {
                     let missing = (at.next_needed < evidence.first_kept.next_needed)
                         .then_some(at.next_needed..evidence.first_kept.next_needed);
-                    let reason = if checkpoint.is_none() {
+                    let reason = if participant.logical {
+                        RecoveryReason::PinnedQuota
+                    } else if checkpoint.is_none() {
                         RecoveryReason::CheckpointQuota
                     } else if missing.is_some() {
                         RecoveryReason::MissingOutput
@@ -220,13 +336,39 @@ impl Runtime {
                     continue;
                 }
             }
+            let logical = logical.map(|(checkpoint, mut grid)| {
+                let pin = HistoryPreparation {
+                    terminal: id,
+                    from: participant.verified,
+                    through: participant.verified,
+                    allowance,
+                };
+                if checkpoint.through == pin.from {
+                    grid.pin_history(allowance);
+                }
+                participant.replay = Some(Replay {
+                    grid,
+                    at: checkpoint.through,
+                    pin,
+                    cost: checkpoint.state.len(),
+                });
+                checkpoint
+            });
             preparation.participants.push(participant);
             let participant = preparation.participants.last().unwrap();
-            let request = Request::PrepareTransfer {
-                writer: participant.writer,
-                target,
-                checkpoint,
-                allow_inexact: participant.exception.is_some(),
+            let request = match logical {
+                Some(checkpoint) => Request::PrepareLogical {
+                    writer: participant.writer,
+                    target,
+                    pin_from: checkpoint.through,
+                    checkpoint,
+                },
+                None => Request::PrepareTransfer {
+                    writer: participant.writer,
+                    target,
+                    checkpoint,
+                    allow_inexact: participant.exception.is_some(),
+                },
             };
             if !matches!(participant.rpc(&request), Ok(Response::Prepared)) {
                 blockers.push(participant.issue(
@@ -248,10 +390,22 @@ impl Runtime {
             bail!("an authorized terminal no longer has a viable original process");
         }
 
+        #[cfg(feature = "cold-test-hooks")]
+        if std::env::var_os("LYREL_NEXT_HANDOVER_TEST_WAIT").is_some() {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !self.root.join("group-fixture-continue").exists() {
+                self.check_preparation()?;
+                if Instant::now() >= deadline {
+                    bail!("group fixture did not release its barrier");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         let deadline = Instant::now() + PREPARE_TIMEOUT;
         loop {
             self.check_preparation()?;
             let mut waiting = false;
+            let mut total_cost = 0usize;
             for participant in &mut preparation.participants {
                 let Ok((evidence, saturated)) = participant.status(target) else {
                     blockers.push(participant.issue(RecoveryReason::HolderUnavailable, None, None));
@@ -265,11 +419,16 @@ impl Runtime {
                     ));
                 } else if participant.exception.is_none() {
                     let now = Instant::now();
-                    let (head, quiet_since) =
-                        participant.observation.get_or_insert((evidence.head, now));
-                    if *head != evidence.head {
-                        (*head, *quiet_since) = (evidence.head, now);
-                    }
+                    let quiet = if participant.logical {
+                        true
+                    } else {
+                        let (head, quiet_since) =
+                            participant.observation.get_or_insert((evidence.head, now));
+                        if *head != evidence.head {
+                            (*head, *quiet_since) = (evidence.head, now);
+                        }
+                        now.duration_since(*quiet_since) >= QUIET_WINDOW
+                    };
                     if let Ok(local) = participant.local.try_lock() {
                         if let Some(mut issue) = local.recovery_issue.clone() {
                             issue.retained = Some(range(&evidence));
@@ -279,10 +438,34 @@ impl Runtime {
                         }
                         participant.verified = local.position;
                     }
-                    let caught_up = participant.verified.covers(evidence.head);
-                    let reason = if saturated {
+                    let mut caught_up = participant.verified.covers(evidence.head);
+                    let mut history_saturated = false;
+                    if participant.replay.is_some() && !saturated && caught_up {
+                        if participant.replay_through(evidence.head, deadline).is_err() {
+                            blockers.push(participant.issue(
+                                RecoveryReason::MissingOutput,
+                                Some(&evidence),
+                                None,
+                            ));
+                            continue;
+                        }
+                    }
+                    if let Some(replay) = &mut participant.replay {
+                        let used = replay.grid.history_pin_usage();
+                        total_cost = total_cost
+                            .saturating_add(replay.cost)
+                            .saturating_add(used.unwrap_or(allowance));
+                        history_saturated = used.is_none() || total_cost > GROUP_ALLOWANCE;
+                        caught_up &=
+                            replay.at.covers(evidence.head) && replay.at.covers(replay.pin.from);
+                        if caught_up {
+                            history_saturated |= !replay.grid.history_pin_valid();
+                            replay.pin.through = replay.at;
+                        }
+                    }
+                    let reason = if saturated || history_saturated {
                         Some(RecoveryReason::PinnedQuota)
-                    } else if !caught_up || now.duration_since(*quiet_since) < QUIET_WINDOW {
+                    } else if !caught_up || !quiet {
                         waiting = true;
                         (Instant::now() >= deadline).then_some(RecoveryReason::TimedOut)
                     } else {
@@ -300,6 +483,33 @@ impl Runtime {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // The cold index stays fixed while preparation is active. Check the
+        // pages that were readable at its start before publishing a decision.
+        for participant in &preparation.participants {
+            if participant.cold_pages.is_empty() {
+                continue;
+            }
+            let local = participant.local.lock().unwrap();
+            let available = local.grid.cold.as_ref().is_some_and(|cold| {
+                participant
+                    .cold_pages
+                    .iter()
+                    .all(|&page| cold.page_readable(page))
+            });
+            drop(local);
+            if !available {
+                let evidence = participant.evidence().ok();
+                blockers.push(participant.issue(
+                    RecoveryReason::MissingOutput,
+                    evidence.as_ref(),
+                    None,
+                ));
+            }
+        }
+        if !blockers.is_empty() {
+            return Ok(self.blocked(blockers));
         }
 
         // Keep the current writer until outstanding saves finish. Once the
@@ -328,6 +538,11 @@ impl Runtime {
                 .map(|participant| participant.terminal)
                 .collect(),
             exceptions: accept,
+            history: preparation
+                .participants
+                .iter()
+                .filter_map(|participant| participant.replay.as_ref().map(|replay| replay.pin))
+                .collect(),
         };
         if let Err(error) = store::write(&self.root, TRANSFER_FILE, &decision) {
             if draining {
@@ -340,6 +555,9 @@ impl Runtime {
             return Err(error);
         }
         preparation.committed = true;
+        for participant in &mut preparation.participants {
+            participant.frozen = false;
+        }
         self.transferred.store(true, Release);
         Ok(ClientResponse::Transferred { target })
     }

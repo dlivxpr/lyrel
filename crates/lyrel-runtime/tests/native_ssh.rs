@@ -1015,3 +1015,123 @@ fn managed_save_reconciles_lost_confirmation_and_external_change_across_upgrades
     assert_remote(&mut current, &target, b"new writer");
     current.request(ClientRequest::Shutdown).unwrap();
 }
+
+#[test]
+#[ignore = "requires the isolated native SSH fixture and matching Next binaries"]
+fn managed_forwarded_images_stream_and_reconnect() {
+    use lyrel_client::{PushClient, PushNotice};
+    use lyrel_wire::terminal::{ImageRef, ResourceContent};
+
+    let remote_runtime = std::env::var("LYREL_TEST_SSH_NEXT_BIN").unwrap();
+    let home = std::env::var("LYREL_TEST_SSH_REMOTE_HOME").unwrap();
+    assert!(remote_runtime.starts_with("/home/fixture/") && home == "/home/fixture");
+    let dir = format!("{home}/image-stream-{}", uuid::Uuid::new_v4());
+    let state = format!("{dir}/next");
+    remote_shell(&format!(
+        "mkdir -m 700 '{dir}'; nohup '{remote_runtime}' '{state}' </dev/null >'{dir}/runtime.log' 2>&1 &"
+    ));
+    remote_shell(&format!(
+        "timeout 5 sh -c 'until test -s \"{state}/terminal-runtime-v2.json\"; do sleep .02; done'"
+    ));
+    let spec = ManagedSsh {
+        host: fixture(),
+        runtime: remote_runtime,
+        state,
+    };
+    let dial = || {
+        PushClient::prefer_managed(Path::new(env!("CARGO_BIN_EXE_lyrel-runtime")), &spec)
+            .unwrap()
+            .unwrap()
+    };
+    let mut controller = dial();
+    let job = r#"import base64, sys, tty
+tty.setraw(0)
+def image(value):
+    pixels = bytes([value, 0, 0, 255]) * 128**2
+    sys.stdout.write('\x1b[2J\x1b[2;1H\x1b_Ga=T,f=32,s=128,v=128,i=31,p=4,c=2,r=2,C=1,q=2;'+base64.b64encode(pixels).decode()+'\x1b\\\x1b[7;1Himage:'+str(value))
+    sys.stdout.flush()
+image(17)
+for line in sys.stdin:
+    if line.strip() == 'replace': image(71)
+    else:
+        sys.stdout.write('\x1b[8;1H' + line.strip())
+        sys.stdout.flush()
+"#;
+    let ClientResponse::Opened(terminal) = controller
+        .request(ClientRequest::Open(Launch {
+            argv: vec!["/usr/bin/python3".into(), "-c".into(), job.into()],
+            cwd: None,
+            size: SIZE,
+        }))
+        .unwrap()
+    else {
+        panic!("missing foreground")
+    };
+    controller.attach(terminal, SIZE, None).unwrap();
+    controller.request(ClientRequest::TakeControl).unwrap();
+    let await_ref = |client: &mut PushClient, marker| -> ImageRef {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match client.next(Duration::from_millis(100)).unwrap() {
+                Some(PushNotice::Display { .. }) => {
+                    client.acknowledge_display().unwrap();
+                    if client.text().contains(marker)
+                        && let Some(image) = client.resources().images.first()
+                    {
+                        return *image;
+                    }
+                }
+                Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing image from forwarded Runtime"
+            );
+        }
+    };
+    let check = |client: &mut PushClient, image, channel| {
+        assert!(client.start_image(image).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match client.next(Duration::from_millis(100)).unwrap() {
+                Some(PushNotice::Image {
+                    image: received,
+                    outcome,
+                }) => {
+                    assert_eq!(received, image);
+                    assert_eq!(
+                        outcome.unwrap(),
+                        ResourceContent::Pixels {
+                            width: 128,
+                            height: 128,
+                            channels: 4,
+                            bytes: [channel, 0, 0, 255].repeat(128 * 128)
+                        }
+                    );
+                    return;
+                }
+                Some(PushNotice::Display { .. }) => client.acknowledge_display().unwrap(),
+                Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
+                _ => {}
+            }
+            assert!(Instant::now() < deadline, "missing forwarded image payload");
+        }
+    };
+    let first = await_ref(&mut controller, "image:17");
+    controller.send_input(b"still-current\n".to_vec()).unwrap();
+    assert_eq!(await_ref(&mut controller, "still-current"), first);
+    #[cfg(target_os = "linux")]
+    assert!(controller.offer_mapping(first).unwrap().is_none());
+    check(&mut controller, first, 17);
+    controller.send_input(b"replace\n".to_vec()).unwrap();
+    let replacement = await_ref(&mut controller, "image:71");
+    assert_eq!(replacement.resource, first.resource);
+    assert_ne!(replacement.generation, first.generation);
+    drop(controller);
+    let mut reconnect = dial();
+    reconnect.attach(terminal, SIZE, None).unwrap();
+    assert_eq!(await_ref(&mut reconnect, "image:71"), replacement);
+    check(&mut reconnect, replacement, 71);
+    reconnect.request(ClientRequest::Shutdown).unwrap();
+}

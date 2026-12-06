@@ -1,0 +1,349 @@
+//! Public terminal dialect v2. The v1 and Holder wire types remain independent.
+use std::io;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::file::{Baseline, Target, Version as FileVersion};
+use crate::terminal::{
+    ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
+    Terminal, ViewportResources,
+};
+
+pub const VERSION: u16 = 2;
+pub const CONTROL: u32 = 0;
+pub const DISPLAY: u32 = 1;
+pub const EVENTS: u32 = 2;
+pub const BULK: u32 = 3;
+pub const FRAGMENT_BYTES: usize = 16 * 1024;
+pub const BULK_WINDOW: usize = 640 * 1024;
+pub const BULK_ACK_BYTES: usize = 8 * FRAGMENT_BYTES;
+pub const MAX_STREAMED_FILE: usize = 16 * 1024 * 1024;
+pub const RUNTIME_STAGING_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Command {
+    Attach {
+        terminal: Terminal,
+        viewport: Size,
+        resume: Option<EventCursor>,
+    },
+    Request(ClientRequest),
+    Pong(Uuid),
+    History(HistoryRequest),
+    StartSave {
+        id: Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: FileVersion,
+    },
+    FinishSave(Uuid),
+    ReadImage(crate::terminal::ImageRef),
+    ImageCredit {
+        received: usize,
+    },
+    OfferMapping {
+        image: crate::terminal::ImageRef,
+        proof: MapProof,
+    },
+    AcceptMapping(Uuid),
+    Unmap(Uuid),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Control {
+    Probe(Uuid),
+    Attached(Attachment),
+    Reply(ClientResponse),
+    History(HistoryPage),
+    SaveProgress {
+        id: Uuid,
+        received: u64,
+    },
+    SaveFinished {
+        id: Uuid,
+        response: ClientResponse,
+    },
+    Image {
+        image: crate::terminal::ImageRef,
+        result: Result<ImageHeader, String>,
+    },
+    Mapping(Option<MapOffer>),
+    MappingAccepted {
+        id: Uuid,
+        file: Option<MappedFile>,
+    },
+    MappingWithdrawn(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImageHeader {
+    pub width: usize,
+    pub height: usize,
+    pub channels: u8,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapProof {
+    pub pid: u32,
+    pub fd: i32,
+    pub nonce: Uuid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapOffer {
+    pub id: Uuid,
+    pub image: crate::terminal::ImageRef,
+    pub header: ImageHeader,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MappedFile {
+    pub pid: u32,
+    pub fd: i32,
+    pub device: u64,
+    pub inode: u64,
+}
+
+pub const HISTORY_ROWS: u16 = 64;
+pub const HISTORY_BYTES: u32 = 256 * 1024;
+pub const MIN_HISTORY_BYTES: u32 = 1024;
+
+/// A point in the public v2 history of the request's terminal generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct HistoryPoint {
+    pub anchor: u64,
+    pub grapheme: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct HistoryRequest {
+    pub terminal: Terminal,
+    /// Exclusive. None starts at the newest retained history.
+    pub before: Option<HistoryPoint>,
+    pub rows: u16,
+    /// Maximum JSON control payload bytes, excluding the envelope.
+    pub bytes: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub terminal: Terminal,
+    pub earliest: Option<HistoryPoint>,
+    pub truncated: Option<HistoryGap>,
+    /// Oldest to newest, including gaps in chronological order.
+    pub items: Vec<HistoryItem>,
+    /// None means there is no earlier page.
+    pub next: Option<HistoryPoint>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum HistoryItem {
+    Row(HistoryRow),
+    Gap(HistoryGap),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HistoryRow {
+    pub start: HistoryPoint,
+    pub end_grapheme: u64,
+    pub wrapped: bool,
+    pub runs: Vec<StyleRun>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryGap {
+    pub first: HistoryPoint,
+    pub end: HistoryPoint,
+    pub reason: HistoryLoss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryLoss {
+    Quota,
+    MissingPage,
+    DamagedPage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub client: Uuid,
+    /// Acknowledge consecutive events after this cursor.
+    pub cursor: EventCursor,
+    pub gap: Option<Gap>,
+    pub reliable_bytes: usize,
+    #[serde(default)]
+    pub logical_history: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gap {
+    pub requested: EventCursor,
+    pub process: Process,
+    pub controller: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCursor {
+    pub stream: Uuid,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Process(Process),
+    Controller(Option<Uuid>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub cursor: EventCursor,
+    pub change: Change,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum DisplayAck {
+    Applied(u64),
+    /// Drop the baseline and return credit through the latest received frame.
+    Resync(Option<u64>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Display {
+    pub screen: Screen,
+    pub base_rev: Option<u64>,
+    rows: Vec<PackedRow>,
+    resources: Option<ViewportResources>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PackedRow {
+    index: u16,
+    anchor: u64,
+    wrapped: bool,
+    runs: Vec<PackedRun>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PackedRun {
+    column: u16,
+    style: Style,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyperlink: Option<Hyperlink>,
+    text: String,
+    /// UTF-8 byte lengths in display-cell order. Zero denotes a wide continuation.
+    lengths: Vec<u32>,
+}
+
+impl From<Frame> for Display {
+    fn from(frame: Frame) -> Self {
+        Self {
+            screen: frame.screen,
+            base_rev: frame.base_rev,
+            rows: frame
+                .rows
+                .into_iter()
+                .map(|row| PackedRow {
+                    index: row.index,
+                    anchor: row.anchor,
+                    wrapped: row.wrapped,
+                    runs: row
+                        .runs
+                        .into_iter()
+                        .map(|run| {
+                            let mut text =
+                                String::with_capacity(run.cells.iter().map(String::len).sum());
+                            let lengths = run
+                                .cells
+                                .into_iter()
+                                .map(|cell| {
+                                    text.push_str(&cell);
+                                    cell.len() as u32
+                                })
+                                .collect();
+                            PackedRun {
+                                column: run.column,
+                                style: run.style,
+                                hyperlink: run.hyperlink,
+                                text,
+                                lengths,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+            resources: frame.resources,
+        }
+    }
+}
+
+impl TryFrom<Display> for Frame {
+    type Error = io::Error;
+
+    fn try_from(frame: Display) -> io::Result<Self> {
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "invalid packed viewport cells");
+        let mut rows = Vec::with_capacity(frame.rows.len());
+        for row in frame.rows {
+            let mut runs = Vec::with_capacity(row.runs.len());
+            for run in row.runs {
+                let mut remainder = run.text.as_str();
+                let mut cells = Vec::with_capacity(run.lengths.len());
+                for length in run.lengths {
+                    let (cell, rest) = remainder
+                        .split_at_checked(length as usize)
+                        .ok_or_else(invalid)?;
+                    cells.push(cell.to_owned());
+                    remainder = rest;
+                }
+                if !remainder.is_empty() {
+                    return Err(invalid());
+                }
+                runs.push(StyleRun {
+                    column: run.column,
+                    style: run.style,
+                    hyperlink: run.hyperlink,
+                    cells,
+                });
+            }
+            rows.push(Row {
+                index: row.index,
+                anchor: row.anchor,
+                wrapped: row.wrapped,
+                runs,
+            });
+        }
+        Ok(Self {
+            screen: frame.screen,
+            base_rev: frame.base_rev,
+            rows,
+            resources: frame.resources,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_history_cursor_keeps_v2_request_bytes() {
+        let json = br#"{"History":{"terminal":{"id":"00000000-0000-0000-0000-000000000001","generation":"00000000-0000-0000-0000-000000000002"},"before":{"anchor":31,"grapheme":73},"rows":64,"bytes":262144}}"#;
+        let command = serde_json::from_slice::<Command>(json).unwrap();
+        let Command::History(request) = command else {
+            panic!("expected a history request");
+        };
+        assert_eq!(
+            request.before,
+            Some(HistoryPoint {
+                anchor: 31,
+                grapheme: 73,
+            })
+        );
+        assert_eq!(
+            serde_json::to_vec(&Command::History(request)).unwrap(),
+            json
+        );
+    }
+}

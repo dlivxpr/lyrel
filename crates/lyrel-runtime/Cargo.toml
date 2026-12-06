@@ -5,17 +5,20 @@ edition.workspace = true
 publish = false
 
 [features]
-default = ["next-format-v2"]
+default = ["next-format-v2", "logical-handover"]
 next-format-v2 = []
+logical-handover = []
+cold-test-hooks = []
 
 [dependencies]
+aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 anyhow.workspace = true
+getrandom = "0.4.3"
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }
-rio-vt = { workspace = true, features = ["graphics"] }
-rio-graphics.workspace = true
+lyrel-vt = { path = "../lyrel-vt" }
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
@@ -33,6 +36,8 @@ libc = "0.2.191"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
+rio-vt = { workspace = true, features = ["graphics"] }
+rio-graphics.workspace = true
 lyrel-client = { path = "../lyrel-client" }
 
 [lints]

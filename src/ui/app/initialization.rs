@@ -206,8 +206,11 @@ impl LyrelApp {
             )
         };
         let sftp_panel = crate::ui::sftp::SftpPanelState::new(window, cx);
-        let editor =
-            cx.new(|cx| lyrel_workbench_editor::code_editor::EditorPanelState::new(window, cx));
+        let editor = cx.new(|cx| {
+            let mut editor = lyrel_workbench_editor::code_editor::EditorPanelState::new(window, cx);
+            editor.set_document_write_route(crate::ui::next_terminal::document_writer);
+            editor
+        });
         let editor_events = Self::watch_editor_panel(&editor, window, cx);
         let editor_observer = cx.observe(&editor, |_, _, cx| cx.notify());
         // The file tree is a standalone entity: it owns its caches, watcher,

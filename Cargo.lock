@@ -6468,8 +6468,10 @@ name = "lyrel-client"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "libc",
  "lyrel-transport",
  "lyrel-wire",
+ "memmap2",
  "serde_json",
  "uuid",
 ]
@@ -6714,13 +6716,16 @@ dependencies = [
 name = "lyrel-runtime"
 version = "0.5.6"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "libc",
  "lyrel-client",
  "lyrel-protocol",
  "lyrel-sftp",
  "lyrel-transport",
+ "lyrel-vt",
  "lyrel-wire",
  "rio-graphics",
  "rio-vt",
@@ -6833,6 +6838,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6870,6 +6876,18 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "lyrel-vt"
+version = "0.5.6"
+dependencies = [
+ "base64 0.22.1",
+ "bincode",
+ "lyrel-wire",
+ "rio-graphics",
+ "rio-vt",
+ "serde",
 ]
 
 [[package]]

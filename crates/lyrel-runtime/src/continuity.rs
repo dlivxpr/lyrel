@@ -172,8 +172,7 @@ impl Runtime {
         let frame = bare_frame(&mut view, connection, false, 0);
         let mut controller = connection.controller.lock().unwrap();
         if *controller == Some(id) {
-            *controller = None;
-            connection.state.lock().unwrap().revision += 1;
+            connection.set_controller(&mut controller, None);
         }
         Ok((view, frame))
     }
@@ -224,8 +223,7 @@ impl Runtime {
                 if !connection.running() {
                     bail!("bare SSH terminal is disconnected");
                 }
-                *controller = Some(id);
-                connection.state.lock().unwrap().revision += 1;
+                connection.set_controller(&mut controller, Some(id));
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -265,19 +263,22 @@ impl Runtime {
 
 fn bare_frame(view: &mut View, connection: &Bare, controlling: bool, base_rev: u64) -> Frame {
     let state = connection.state.lock().unwrap();
-    view.frame_from(
+    view.frame_from(state.frame_source(controlling), base_rev)
+}
+
+impl crate::bare::State {
+    pub(crate) fn frame_source(&self, controlling: bool) -> FrameSource<'_> {
         FrameSource {
-            grid: &state.grid,
-            process: &state.process,
+            grid: &self.grid,
+            process: &self.process,
             precision: &Precision::Exact,
             retained_output: None,
             holder_memory_lost: false,
             hibernated: false,
-            controlling: controlling && matches!(state.process, Process::SshConnected),
-            revision: state.revision,
-            geometry: state.geometry,
+            controlling: controlling && matches!(self.process, Process::SshConnected),
+            revision: self.revision,
+            geometry: self.geometry,
             resume_verified: false,
-        },
-        base_rev,
-    )
+        }
+    }
 }

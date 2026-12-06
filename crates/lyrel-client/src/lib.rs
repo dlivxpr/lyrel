@@ -1,7 +1,18 @@
 //! The independently built Next terminal client.
 
+#[cfg(target_os = "linux")]
+mod image_mapping;
+#[cfg(windows)]
+#[path = "image_mapping_windows.rs"]
+mod image_mapping;
+#[cfg(any(target_os = "linux", windows))]
+pub use image_mapping::ImageMapping;
 mod file_writer;
+mod history;
+mod push;
 pub use file_writer::FileWriter;
+pub use history::HistorySelection;
+pub use push::{PushClient, PushNotice};
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};
@@ -14,6 +25,49 @@ use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process,
     ResourceContent, ResourceId, Row, Screen, Size, Style, Terminal, ViewportResources,
 };
+
+/// A terminal connection using the negotiated public dialect.
+pub enum TerminalClient {
+    Legacy(Client),
+    Push(PushClient),
+}
+
+impl TerminalClient {
+    pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        match self {
+            Self::Legacy(client) => client.request(request),
+            Self::Push(client) => client.request(request),
+        }
+    }
+
+    pub fn screen(&self) -> Option<&Screen> {
+        match self {
+            Self::Legacy(client) => client.screen(),
+            Self::Push(client) => client.screen(),
+        }
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        match self {
+            Self::Legacy(client) => client.rows(),
+            Self::Push(client) => client.rows(),
+        }
+    }
+
+    pub fn resources(&self) -> &ViewportResources {
+        match self {
+            Self::Legacy(client) => client.resources(),
+            Self::Push(client) => client.resources(),
+        }
+    }
+
+    pub fn resource(&mut self, id: ResourceId) -> Result<ResourceContent> {
+        match self {
+            Self::Legacy(client) => client.resource(id),
+            Self::Push(client) => client.resource(id),
+        }
+    }
+}
 
 pub struct Client {
     wire: Wire,
@@ -46,7 +100,7 @@ fn dial(endpoint: &Endpoint) -> Result<Wire> {
         .context("Runtime endpoint unavailable, unauthenticated, or incompatible")
 }
 
-fn managed_tunnel(runtime: &Path, spec: &ManagedSsh) -> Result<(Wire, Tunnel)> {
+fn managed_endpoint(runtime: &Path, spec: &ManagedSsh, push: bool) -> Result<(Vec<u8>, Tunnel)> {
     let child = Command::new(runtime)
         .arg("--managed-ssh")
         .stdin(Stdio::piped())
@@ -59,7 +113,13 @@ fn managed_tunnel(runtime: &Path, spec: &ManagedSsh) -> Result<(Wire, Tunnel)> {
         .stdin
         .take()
         .context("missing managed SSH transport input")?;
-    serde_json::to_writer(&mut input, spec)?;
+    if push {
+        let mut request = serde_json::to_value(spec)?;
+        request["prefer_push"] = serde_json::Value::Bool(true);
+        serde_json::to_writer(&mut input, &request)?;
+    } else {
+        serde_json::to_writer(&mut input, spec)?;
+    }
     input.flush()?;
     drop(input);
     let mut output = BufReader::new(
@@ -71,9 +131,7 @@ fn managed_tunnel(runtime: &Path, spec: &ManagedSsh) -> Result<(Wire, Tunnel)> {
     );
     let mut line = Vec::new();
     output.read_until(b'\n', &mut line)?;
-    let endpoint: Endpoint = serde_json::from_slice(&line)
-        .context("managed Runtime endpoint unavailable or incompatible")?;
-    Ok((dial(&endpoint)?, tunnel))
+    Ok((line, tunnel))
 }
 
 impl Client {
@@ -91,7 +149,10 @@ impl Client {
     }
 
     pub fn connect_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Self> {
-        let (wire, tunnel) = managed_tunnel(runtime, spec)?;
+        let (advertisement, tunnel) = managed_endpoint(runtime, spec, false)?;
+        let endpoint = serde_json::from_slice(&advertisement)
+            .context("managed Runtime endpoint unavailable or incompatible")?;
+        let wire = dial(&endpoint)?;
         Ok(Self {
             wire,
             save_wire: None,
@@ -175,12 +236,7 @@ impl Client {
 
     pub fn attach(&mut self, terminal: Terminal, viewport: Size) -> Result<()> {
         if let Some(state) = &self.state {
-            let endpoint = match std::fs::read(state.join(DRAINING_ENDPOINT)) {
-                Ok(bytes) => Some(serde_json::from_slice::<DrainingEndpoint>(&bytes)?),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(endpoint) = endpoint.filter(|owner| owner.terminals.contains(&terminal)) {
+            if let Some(endpoint) = draining_endpoint(state, terminal)? {
                 self.wire = dial(&endpoint.endpoint)
                     .context("bare SSH terminal disconnected from its original Runtime")?;
                 self.draining = true;
@@ -235,23 +291,7 @@ impl Client {
         let ClientResponse::Frame(frame) = response else {
             bail!("expected a terminal viewport")
         };
-        if frame.base_rev.is_none() {
-            self.rows = frame.rows;
-        } else {
-            for row in frame.rows {
-                let Some(slot) = self.rows.get_mut(usize::from(row.index)) else {
-                    bail!("invalid viewport update row")
-                };
-                *slot = row;
-            }
-        }
-        if let Some(resources) = frame.resources {
-            self.resources = resources;
-        } else if frame.base_rev.is_none() {
-            self.resources = ViewportResources::default();
-        }
-        self.screen = Some(frame.screen);
-        Ok(())
+        apply_frame(&mut self.screen, &mut self.rows, &mut self.resources, frame)
     }
 
     pub fn screen(&self) -> Option<&Screen> {
@@ -282,15 +322,65 @@ impl Client {
     }
 }
 
+fn draining_endpoint(state: &Path, terminal: Terminal) -> Result<Option<DrainingEndpoint>> {
+    match std::fs::read(state.join(DRAINING_ENDPOINT)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice::<DrainingEndpoint>(&bytes)?)
+            .filter(|owner| owner.terminals.contains(&terminal))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn apply_frame(
+    screen: &mut Option<Screen>,
+    rows: &mut Vec<Row>,
+    resources: &mut ViewportResources,
+    frame: Frame,
+) -> Result<()> {
+    if frame.base_rev.is_none() {
+        *rows = frame.rows;
+    } else {
+        for row in frame.rows {
+            let slot = rows
+                .get_mut(usize::from(row.index))
+                .context("invalid viewport update row")?;
+            *slot = row;
+        }
+    }
+    if let Some(next) = frame.resources {
+        *resources = next;
+    } else if frame.base_rev.is_none() {
+        *resources = ViewportResources::default();
+    }
+    *screen = Some(frame.screen);
+    Ok(())
+}
+
 pub fn render(rows: &[Row], styled: bool) -> String {
     let mut output = String::new();
     for row in rows {
         for run in &row.runs {
             if styled {
                 render_style(&mut output, run.style);
+                if let Some(link) = &run.hyperlink {
+                    // OSC components received over the wire are data, never control sequences.
+                    let id = link
+                        .id
+                        .chars()
+                        .filter(|c| !c.is_control() && !matches!(c, ';' | ':'));
+                    let uri = link.uri.chars().filter(|c| !c.is_control());
+                    output.push_str("\x1b]8;id=");
+                    output.extend(id);
+                    output.push(';');
+                    output.extend(uri);
+                    output.push_str("\x1b\\");
+                }
             }
             for cell in &run.cells {
                 output.push_str(cell);
+            }
+            if styled && run.hyperlink.is_some() {
+                output.push_str("\x1b]8;;\x1b\\");
             }
         }
         if styled {

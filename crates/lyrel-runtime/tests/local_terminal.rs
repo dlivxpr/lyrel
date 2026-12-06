@@ -4,18 +4,35 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "recovery/push_transport.rs"]
+mod push_transport;
+
 #[path = "recovery/scenarios.rs"]
 mod recovery;
+
+#[path = "recovery/cold_history.rs"]
+mod cold_history;
+
+#[path = "recovery/streamed_save.rs"]
+mod streamed_save;
+
+#[cfg(target_os = "linux")]
+#[path = "recovery/image_transport.rs"]
+mod image_transport;
 
 struct Runtime(Child);
 
 impl Runtime {
     fn start(state: &Path) -> Self {
+        Self::start_with_event_bytes(state, 32768)
+    }
+
+    fn start_with_event_bytes(state: &Path, event_bytes: usize) -> Self {
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
                 .stdout(Stdio::null())
-                .env("LYREL_NEXT_EVENT_BYTES", "32768")
+                .env("LYREL_NEXT_EVENT_BYTES", event_bytes.to_string())
                 .spawn()
                 .unwrap(),
         )
@@ -92,6 +109,9 @@ fn command() -> Vec<String> {
     #[cfg(windows)]
     return ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"[Console]::WriteLine("original:$PID"); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine(('reply:{0}:{1}' -f $PID, $line)) }"#].map(str::to_owned).to_vec();
 }
+
+#[cfg(unix)]
+mod compact_grid;
 
 #[test]
 fn simultaneous_opens_start_two_independent_foreground_processes() {
@@ -182,7 +202,7 @@ fn explicit_hibernation_stops_original_and_wakes_with_saved_history() {
     let state = fixture_state();
     let mut source = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, command());
+    let terminal = open_disk(&mut client, command());
     client.attach(terminal, SIZE).unwrap();
     let Process::Running { pid } = client.screen().unwrap().process else {
         panic!("foreground not running");
@@ -258,7 +278,7 @@ fn restart_finishes_hibernation_when_the_original_holder_is_still_available() {
     let state = fixture_state();
     let mut source = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, command());
+    let terminal = open_disk(&mut client, command());
     client.attach(terminal, SIZE).unwrap();
     let Process::Running { pid } = client.screen().unwrap().process else {
         panic!("foreground not running");
@@ -334,6 +354,20 @@ fn open(client: &mut Client, argv: Vec<String>) -> lyrel_wire::terminal::Termina
         ClientResponse::Opened(terminal) => terminal,
         other => panic!("terminal did not open: {other:?}"),
     }
+}
+
+fn open_disk(client: &mut Client, argv: Vec<String>) -> lyrel_wire::terminal::Terminal {
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::OpenWithDiskHistory(Launch {
+            argv,
+            cwd: None,
+            size: SIZE,
+        }))
+        .unwrap()
+    else {
+        panic!("disk history terminal failed to open")
+    };
+    terminal
 }
 
 fn send(client: &mut Client, input: &str) {
@@ -842,6 +876,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         target,
         terminals: vec![terminal],
         exceptions: Vec::new(),
+        history: Vec::new(),
     };
     let file = std::fs::File::create(state.path().join(TRANSFER_FILE)).unwrap();
     serde_json::to_writer(&file, &decision).unwrap();
@@ -969,7 +1004,16 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
 #[test]
 fn bundled_conpty_drains_sustained_output_and_shuts_down() {
     let state = fixture_state();
-    let mut runtime = Runtime::start(state.path());
+    // The 2400-line flood is ~28 KB of terminal output, but the Holder charges
+    // every drain read an event overhead on top of the bytes, and under load
+    // ConPTY delivers the flood in many small reads. A retention near the raw
+    // byte count (the suite default of 32 KB) then evicts unread output before
+    // the Runtime's grid poller catches up; the resulting replay gap resets
+    // the grid, and the rebuilt history covers only the small retained tail,
+    // so `history.end` depends on poller timing. Keep the whole flood retained
+    // so the drain is deterministic and the assertion below cannot race the
+    // poller. Small-retention replay is exercised by the recovery tests.
+    let mut runtime = Runtime::start_with_event_bytes(state.path(), 1024 * 1024);
     let mut client = await_client(state.path());
     let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::TreatControlCAsInput = $true; [Console]::WriteLine("drain-done"); $key = [Console]::ReadKey($true); if (([int] $key.KeyChar) -ne 3) { exit 19 }; [Console]::WriteLine("cancel-observed"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
     client.attach(terminal, SIZE).unwrap();

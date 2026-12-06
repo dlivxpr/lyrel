@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{Endpoint, PUBLIC};
+use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC, PublicEndpoints};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost,
 };
@@ -127,8 +127,9 @@ pub(crate) async fn open_terminal(
 }
 
 pub(crate) fn endpoint(state: &Path) -> Result<()> {
-    let endpoint = Endpoint::runtime(state).context("managed Runtime unavailable")?;
-    serde_json::to_writer(io::stdout().lock(), &endpoint)?;
+    let advertisement =
+        std::fs::read(state.join(ENDPOINT)).context("managed Runtime unavailable")?;
+    io::stdout().lock().write_all(&advertisement)?;
     println!();
     Ok(())
 }
@@ -178,7 +179,15 @@ fn endpoint_command(runtime: &str, state: &str) -> String {
     }
 }
 
-pub(crate) fn managed(spec: ManagedSsh) -> Result<()> {
+#[derive(serde::Deserialize)]
+pub(crate) struct ManagedRoute {
+    #[serde(flatten)]
+    spec: ManagedSsh,
+    #[serde(default)]
+    prefer_push: bool,
+}
+
+pub(crate) fn managed(ManagedRoute { spec, prefer_push }: ManagedRoute) -> Result<()> {
     reactor()?.block_on(async {
         let session = connect(spec.host).await?;
         let mut lookup = session.channel_open_session().await?;
@@ -207,8 +216,13 @@ pub(crate) fn managed(spec: ManagedSsh) -> Result<()> {
         if code != Some(0) {
             bail!("managed Runtime endpoint is unavailable or incompatible");
         }
-        let mut endpoint: Endpoint = serde_json::from_slice(&output)
+        let mut endpoints: PublicEndpoints = serde_json::from_slice(&output)
             .context("incompatible managed Runtime endpoint record")?;
+        let endpoint = if prefer_push {
+            endpoints.push.as_mut().unwrap_or(&mut endpoints.legacy)
+        } else {
+            &mut endpoints.legacy
+        };
         if endpoint.address.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
             bail!("managed Runtime did not advertise a loopback endpoint");
         }
@@ -221,12 +235,17 @@ pub(crate) fn managed(spec: ManagedSsh) -> Result<()> {
         endpoint.address = listener.local_addr()?;
         {
             let mut out = io::stdout().lock();
-            serde_json::to_writer(&mut out, &endpoint)?;
+            if prefer_push {
+                serde_json::to_writer(&mut out, &endpoints)?;
+            } else {
+                serde_json::to_writer(&mut out, &endpoints.legacy)?;
+            }
             writeln!(out)?;
             out.flush()?;
         }
         let (mut client, _) =
             tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        client.set_nodelay(true)?;
         let mut stream = forwarded.into_stream();
         tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
         Ok(())
