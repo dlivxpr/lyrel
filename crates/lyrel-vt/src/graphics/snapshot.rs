@@ -98,7 +98,7 @@ impl Screen<'_> {
                 display_height: None,
                 transmit_time: rio_graphics::time::Instant::now(),
             };
-            if screen.data.insert(resource, (stamp, image)).is_some() {
+            if screen.data.insert(resource, (stamp, image.into())).is_some() {
                 return None;
             }
         }
