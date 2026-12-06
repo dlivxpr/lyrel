@@ -39,6 +39,16 @@ pub struct PublicEndpoints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push: Option<Endpoint>,
 }
+
+/// A v1 endpoint for adjacent rollback and a separately authenticated v2 endpoint.
+#[derive(Serialize, Deserialize)]
+pub struct HolderEndpoints {
+    #[serde(flatten)]
+    pub legacy: Endpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_v2: Option<Endpoint>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DrainingEndpoint {
     pub endpoint: Endpoint,

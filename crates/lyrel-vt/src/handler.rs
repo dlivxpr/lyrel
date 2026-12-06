@@ -147,6 +147,7 @@ impl Terminal {
 
 impl Handler for Terminal {
     fn input(&mut self, ch: char) {
+        self.preceding = Some(ch);
         let ch = self.screen.caret.charset[self.charset as usize].map(ch);
         if let Some(width) = rio_vt::codepoint_width::codepoint_width(u32::from(ch)) {
             self.put(ch, usize::from(width));

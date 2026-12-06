@@ -1,7 +1,10 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
+use bincode::Options;
+use lyrel_wire::holder::{ColdPage, HistoryPoint};
 use lyrel_wire::terminal::{Color, Hyperlink, Row, Style, StyleRun};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const DEFAULT_STYLE: Style = Style {
     fg: Color::Named(255),
@@ -28,7 +31,7 @@ const LINK_SHIFT: u32 = PAYLOAD_BITS + KEY_BITS;
 const KIND_SHIFT: u32 = LINK_SHIFT + KEY_BITS;
 const PAGE_CELLS: usize = 64 * 1024 / size_of::<Cell>();
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[repr(transparent)]
 pub(crate) struct Cell(u64);
 
@@ -80,7 +83,7 @@ impl Cell {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Dictionary {
     styles: Vec<Style>,
     links: Vec<Hyperlink>,
@@ -97,6 +100,17 @@ fn intern<T: Clone + Eq>(table: &mut Vec<T>, entry: &T) -> u64 {
 }
 
 impl Dictionary {
+    fn valid_cell(&self, cell: Cell) -> bool {
+        cell.0 >> KIND_SHIFT <= Kind::Padding as u64
+            && cell.style() <= self.styles.len()
+            && cell.link() <= self.links.len()
+            && if cell.payload() >= CLUSTER {
+                cell.payload() - CLUSTER < self.clusters.len() as u32
+            } else {
+                char::from_u32(cell.payload()).is_some()
+            }
+    }
+
     pub(crate) fn cell(
         &mut self,
         kind: Kind,
@@ -199,12 +213,13 @@ impl Dictionary {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Position {
     pub anchor: u64,
     pub grapheme: u64,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Line {
     pub(crate) cells: Vec<Cell>,
     pub(crate) dict: Dictionary,
@@ -213,6 +228,13 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    pub(crate) fn valid_checkpoint(&self, cols: usize, next_anchor: u64) -> bool {
+        self.cells.len() == cols
+            && self.position.anchor < next_anchor
+            && self.position.grapheme <= u64::MAX - cols as u64
+            && self.cells.iter().all(|cell| self.dict.valid_cell(*cell))
+    }
+
     pub(crate) fn new(cols: usize, position: Position, bg: Color) -> Self {
         let mut dict = Dictionary::default();
         let blank = dict.cell(Kind::Blank, '\0', blank_style(bg), None);
@@ -306,12 +328,14 @@ fn project(
     }
 }
 
+#[derive(Serialize, Deserialize)]
 struct StoredRow {
     position: Position,
     wrapped: bool,
     cells: Payload,
 }
 
+#[derive(Serialize, Deserialize)]
 enum Payload {
     Dense(Vec<Cell>),
     Packed(Box<[u8]>),
@@ -359,7 +383,11 @@ impl Payload {
         }
     }
 
-    fn visit(&self, mut visit: impl FnMut(Cell)) {
+    fn visit(&self, visit: impl FnMut(Cell)) {
+        assert!(self.decode(visit));
+    }
+
+    fn decode(&self, mut visit: impl FnMut(Cell)) -> bool {
         match self {
             Self::Dense(cells) => cells.iter().copied().for_each(visit),
             Self::Packed(bytes) => {
@@ -372,11 +400,20 @@ impl Payload {
                     } else {
                         let mut value = u64::from(first & 0x3f);
                         if first & 0x40 != 0 {
-                            for (i, byte) in bytes.by_ref().enumerate() {
-                                value |= u64::from(byte & 0x7f) << (6 + i * 7);
+                            let mut shift = 6;
+                            loop {
+                                let Some(byte) = bytes.next() else {
+                                    return false;
+                                };
+                                let part = u64::from(byte & 0x7f);
+                                if shift >= 64 || part > u64::MAX >> shift {
+                                    return false;
+                                }
+                                value |= part << shift;
                                 if byte & 0x80 == 0 {
                                     break;
                                 }
+                                shift += 7;
                             }
                         }
                         visit(Cell((value >> 3) | ((value & 7) << KIND_SHIFT)));
@@ -384,10 +421,11 @@ impl Payload {
                 }
             }
         }
+        true
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct HistoryPage {
     rows: Vec<StoredRow>,
     dict: Dictionary,
@@ -395,6 +433,27 @@ struct HistoryPage {
 }
 
 impl HistoryPage {
+    fn valid(&self, next_anchor: Option<u64>) -> bool {
+        let mut count = 0;
+        self.rows.len() <= PAGE_CELLS
+            && self.rows.iter().all(|row| {
+                let mut cells = 0;
+                let mut valid = true;
+                let decoded = row.cells.decode(|cell| {
+                    cells += 1;
+                    valid &= self.dict.valid_cell(cell);
+                });
+                count += cells;
+                decoded
+                    && valid
+                    && (1..=400).contains(&cells)
+                    && row.position.grapheme <= u64::MAX - cells as u64
+                    && next_anchor.is_none_or(|anchor| row.position.anchor < anchor)
+            })
+            && count == self.cells
+            && count <= PAGE_CELLS
+    }
+
     fn bytes(&self) -> usize {
         self.rows.capacity() * size_of::<StoredRow>()
             + self.dict.bytes()
@@ -416,12 +475,13 @@ impl HistoryPage {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryMemory {
     pub plain_bytes: usize,
     pub resident_bytes: usize,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct History {
     pages: VecDeque<(HistoryPage, HistoryMemory)>,
     open: HistoryPage,
@@ -431,6 +491,19 @@ pub(crate) struct History {
 }
 
 impl History {
+    pub(crate) fn valid_checkpoint(&self, next_anchor: u64) -> bool {
+        self.row_limit <= 2048
+            && self.len <= self.row_limit
+            && self.first.checked_add(self.len as u64).is_some()
+            && self.rows().count() == self.len
+            && self
+                .pages
+                .iter()
+                .map(|(page, _)| page)
+                .chain(std::iter::once(&self.open))
+                .all(|page| page.valid(Some(next_anchor)))
+    }
+
     pub(crate) fn new(row_limit: usize) -> Self {
         Self {
             pages: VecDeque::new(),
@@ -596,5 +669,84 @@ impl History {
                 )
             })
             .collect()
+    }
+}
+
+/// A compressed history page decoded from authenticated cold storage.
+pub struct ColdRows(HistoryPage);
+
+impl ColdRows {
+    pub fn decode(page: &ColdPage, plaintext: &[u8]) -> Option<Self> {
+        let rows: HistoryPage = crate::checkpoint::codec(1024 * 1024)
+            .deserialize(plaintext)
+            .ok()?;
+        (rows.valid(None)
+            && rows.bounds()? == (page.first, page.end)
+            && rows.rows.len() == usize::from(page.rows))
+        .then_some(Self(rows))
+    }
+
+    pub fn rows(&self) -> impl Iterator<Item = (HistoryPoint, Row)> + '_ {
+        self.0.rows.iter().enumerate().map(|(index, row)| {
+            let mut cells = Vec::new();
+            row.cells.visit(|cell| cells.push(cell));
+            let at = HistoryPoint {
+                anchor: row.position.anchor,
+                grapheme: row.position.grapheme,
+            };
+            (
+                at,
+                project(
+                    cells.into_iter(),
+                    &self.0.dict,
+                    index as u16,
+                    at.anchor,
+                    row.wrapped,
+                ),
+            )
+        })
+    }
+}
+
+impl HistoryPage {
+    fn bounds(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+        let first = self.rows.first()?.position;
+        let last = self.rows.last()?;
+        let end = if last.wrapped {
+            let mut width = 0;
+            last.cells.visit(|cell| {
+                width += u64::from(!matches!(cell.kind(), Kind::Tail | Kind::Padding));
+            });
+            HistoryPoint {
+                anchor: last.position.anchor,
+                grapheme: last.position.grapheme.checked_add(width)?,
+            }
+        } else {
+            HistoryPoint {
+                anchor: last.position.anchor.checked_add(1)?,
+                grapheme: 0,
+            }
+        };
+        Some((
+            HistoryPoint {
+                anchor: first.anchor,
+                grapheme: first.grapheme,
+            },
+            end,
+        ))
+    }
+}
+
+impl History {
+    pub(crate) fn encode_cold_page(
+        &self,
+        index: usize,
+    ) -> Option<(HistoryPoint, HistoryPoint, u16, Vec<u8>)> {
+        let page = &self.pages.get(index)?.0;
+        let (first, end) = page.bounds()?;
+        let bytes = crate::checkpoint::codec(1024 * 1024 - 16)
+            .serialize(page)
+            .ok()?;
+        Some((first, end, page.rows.len() as u16, bytes))
     }
 }

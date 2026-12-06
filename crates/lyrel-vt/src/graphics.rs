@@ -1,3 +1,5 @@
+pub(crate) mod snapshot;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -17,6 +19,7 @@ use crate::screen::Terminal;
 
 const CELL_WIDTH: usize = 8;
 const CELL_HEIGHT: usize = 16;
+pub(crate) const MAX_AUTO_ID_CHECKPOINT: u32 = 4096;
 
 #[derive(Default)]
 struct GraphicsScreen {
@@ -37,6 +40,7 @@ pub(crate) struct Images {
     pub(crate) last_id: u64,
     clock: u64,
     bytes: usize,
+    auto_ids: u32,
 }
 
 impl GraphicsScreen {
@@ -84,7 +88,14 @@ impl Images {
         self.inactive = GraphicsScreen::default();
     }
 
+    pub(crate) fn can_checkpoint(&self) -> bool {
+        self.sixel.is_none() && self.auto_ids <= MAX_AUTO_ID_CHECKPOINT
+    }
+
     pub(crate) fn store_kitty(&mut self, image: GraphicData) {
+        if let Some(index) = (image.id.get() as u32).checked_sub(0x8000_0000) {
+            self.auto_ids = self.auto_ids.max(index.saturating_add(1));
+        }
         self.store(ResourceId::Kitty(image.id.get() as u32), image);
     }
 

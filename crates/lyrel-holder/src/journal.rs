@@ -55,7 +55,7 @@ impl Journal {
                 start: start.next_needed,
                 bytes: data.to_vec(),
             },
-            data.len(),
+            data.len() + 64,
         );
     }
 
@@ -91,7 +91,7 @@ impl Journal {
         self.first = start;
         match removed {
             Event::Output { bytes, .. } => {
-                self.used -= bytes.len();
+                self.used -= bytes.len() + 64;
                 self.first.next_needed += bytes.len() as u64;
             }
             Event::Resize { serial, size, .. } => {
@@ -102,6 +102,36 @@ impl Journal {
         }
     }
 
+    fn locate(&self, from: Position) -> Option<(usize, usize)> {
+        if from == self.head {
+            return Some((self.records.len(), 0));
+        }
+        if !from.covers(self.first) || !self.head.covers(from) {
+            return None;
+        }
+        let next = self
+            .records
+            .partition_point(|(position, _)| from.covers(*position));
+        let index = next.checked_sub(1)?;
+        let (position, event) = &self.records[index];
+        if *position == from {
+            return Some((index, 0));
+        }
+        if let Event::Output { bytes, .. } = event
+            && position.last_resize == from.last_resize
+        {
+            let skip = from.next_needed - position.next_needed;
+            if skip < bytes.len() as u64 {
+                return Some((index, skip as usize));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn contains(&self, position: Position) -> bool {
+        self.locate(position).is_some()
+    }
+
     pub(crate) fn page(&self, from: Position) -> Vec<Event> {
         let from = if from.next_needed < self.first.next_needed
             || from.last_resize < self.first.last_resize
@@ -110,27 +140,19 @@ impl Journal {
         } else {
             from
         };
-        let mut start = 0;
-        let mut end = self.records.len();
-        while start < end {
-            let mid = start + (end - start) / 2;
-            let key = self.records[mid].0;
-            if key.next_needed < from.next_needed || key.last_resize < from.last_resize {
-                start = mid + 1;
-            } else {
-                end = mid;
-            }
-        }
+        let Some((start, mut skip)) = self.locate(from) else {
+            return Vec::new();
+        };
         let mut events = Vec::new();
         let mut cost = 0;
         for (_, event) in self.records.iter().skip(start) {
             let (record, size) = match event {
                 Event::Output { start, bytes } => (
                     Event::Output {
-                        start: *start,
-                        bytes: bytes.clone(),
+                        start: *start + skip as u64,
+                        bytes: bytes[skip..].to_vec(),
                     },
-                    bytes.len(),
+                    bytes.len() - skip,
                 ),
                 Event::Resize {
                     offset,
@@ -145,6 +167,7 @@ impl Journal {
                     RESIZE_COST,
                 ),
             };
+            skip = 0;
             events.push(record);
             cost += size;
             if cost >= MAX_PAGE {

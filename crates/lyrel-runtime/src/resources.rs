@@ -37,6 +37,10 @@ pub(crate) struct Kitty {
 }
 
 impl Resources {
+    pub(crate) fn at_cut(&self) -> bool {
+        matches!(self.scan, Scan::Ground) && self.multipart.is_none()
+    }
+
     pub(crate) fn advance(&mut self, byte: u8, atlas_id: u64) -> Option<Requirement> {
         match &mut self.scan {
             Scan::Ground if byte == 27 => self.scan = Scan::Escape,
@@ -63,7 +67,7 @@ impl Resources {
                 escape,
                 ..
             } => {
-                if (*escape && byte == b'\\') || (*kind == b']' && byte == 7) {
+                if (*escape && byte == b'\\') || (matches!(*kind, b']' | b'_') && byte == 7) {
                     let Scan::Body {
                         kind,
                         header,

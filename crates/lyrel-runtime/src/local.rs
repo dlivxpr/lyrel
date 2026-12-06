@@ -4,10 +4,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{Endpoint, PRIVATE, Wire};
+use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE, Wire};
 use lyrel_wire::holder::{
-    Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence, Position,
-    Request, Response, Writer,
+    Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence,
+    LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint, Position, RecoveryMaterial, Request, Response,
+    Writer,
 };
 use lyrel_wire::terminal::{
     HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
@@ -22,12 +23,23 @@ use crate::{grid::Grid, resume::Resume};
 pub(crate) struct Entry {
     pub(crate) terminal: Terminal,
     pub(crate) endpoint: Endpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) holder_v2: Option<Endpoint>,
     pub(crate) initial_size: Size,
     pub(crate) pid: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disk_history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) hibernated_from: Option<Terminal>,
+}
+
+impl Entry {
+    pub(crate) fn connect_holder(&self) -> std::io::Result<Wire> {
+        match &self.holder_v2 {
+            Some(endpoint) => endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE),
+            None => self.endpoint.connect(HOLDER_VERSION, PRIVATE),
+        }
+    }
 }
 
 /// Disk format revision 2 binds the replay prefix to the initial geometry.
@@ -74,6 +86,9 @@ pub(crate) struct Local {
     pub(crate) hibernated: bool,
     pub(crate) journal: crate::push::Journal,
     archive: Option<(usize, Vec<Event>)>,
+    logical: bool,
+    cut: lyrel_vt::SafeCut,
+    safe_checkpoint: Option<LogicalCheckpoint>,
     disk: Option<(PathBuf, Instant)>,
     dirty: bool,
     recovering_to: Option<Position>,
@@ -109,6 +124,7 @@ impl Local {
             launch,
             retained_bytes,
             state_dir: dir.to_owned(),
+            disk_history,
         };
         if let Err(error) = serde_json::to_writer(process.stdin.take().unwrap(), &boot) {
             let _ = process.kill();
@@ -122,7 +138,7 @@ impl Local {
             .spawn(move || {
                 let mut line = String::new();
                 let result = BufReader::new(stdout).read_line(&mut line).and_then(|_| {
-                    serde_json::from_str::<Result<Endpoint, String>>(&line)
+                    serde_json::from_str::<Result<HolderEndpoints, String>>(&line)
                         .map_err(std::io::Error::other)
                 });
                 let _ = tx.send(result);
@@ -148,7 +164,7 @@ impl Local {
                 let _ = process.wait();
             })
         {
-            if let Ok(mut wire) = endpoint.connect(HOLDER_VERSION, PRIVATE) {
+            if let Ok(mut wire) = endpoint.legacy.connect(HOLDER_VERSION, PRIVATE) {
                 let _ = wire.send(&Request::Close {
                     writer: Writer { owner, epoch: 1 },
                 });
@@ -158,7 +174,8 @@ impl Local {
         let mut local = Self::new(
             Entry {
                 terminal,
-                endpoint,
+                endpoint: endpoint.legacy,
+                holder_v2: endpoint.holder_v2,
                 initial_size,
                 pid: 0,
                 disk_history,
@@ -193,6 +210,9 @@ impl Local {
                 Instant::now(),
             )
         });
+        let logical = entry.holder_v2.is_some()
+            && (cfg!(feature = "logical-handover")
+                || std::env::var_os("LYREL_NEXT_LOGICAL_HANDOVER").is_some());
         Self {
             entry,
             writer: Writer { owner, epoch: 1 },
@@ -212,6 +232,9 @@ impl Local {
             hibernated: false,
             journal: crate::push::Journal::new(),
             archive: Some((0, Vec::new())),
+            logical,
+            cut: lyrel_vt::SafeCut::default(),
+            safe_checkpoint: None,
             disk,
             dirty: false,
             recovering_to: None,
@@ -242,7 +265,7 @@ impl Local {
 
     pub(crate) fn rpc(&mut self, request: Request) -> Result<Response> {
         if self.wire.is_none() {
-            self.wire = Some(self.entry.endpoint.connect(HOLDER_VERSION, PRIVATE)?);
+            self.wire = Some(self.entry.connect_holder()?);
         }
         let wire = self.wire.as_mut().unwrap();
         let result = wire.send(&request).and_then(|()| wire.recv::<Response>());
@@ -269,6 +292,54 @@ impl Local {
         })
     }
 
+    pub(crate) fn logical_enabled(&self) -> bool {
+        self.logical
+    }
+
+    pub(crate) fn logical_checkpoint(&self) -> Option<LogicalCheckpoint> {
+        let checkpoint = self
+            .cut
+            .ground()
+            .then(|| self.checkpoint_at(self.position))
+            .flatten()
+            .or_else(|| self.safe_checkpoint.clone())?;
+        Grid::from_checkpoint(&checkpoint.state)?;
+        Some(checkpoint)
+    }
+
+    fn checkpoint_at(&self, through: Position) -> Option<LogicalCheckpoint> {
+        let checkpoint = LogicalCheckpoint {
+            version: LOGICAL_CHECKPOINT_VERSION,
+            terminal: self.entry.terminal,
+            through,
+            state: self.grid.checkpoint()?.into_boxed_str(),
+        };
+        checkpoint
+            .valid_for(self.entry.terminal)
+            .then_some(checkpoint)
+    }
+
+    fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
+        if self.logical
+            && let Some(safe) = self.cut.advance(bytes)
+        {
+            if safe == bytes.len() {
+                self.safe_checkpoint = None;
+            } else if safe != 0 || self.safe_checkpoint.is_none() {
+                self.pending
+                    .extend(self.grid.feed(start, &bytes[..safe], reply));
+                self.safe_checkpoint = self.checkpoint_at(Position {
+                    next_needed: start + safe as u64,
+                    last_resize: self.position.last_resize,
+                });
+                self.pending
+                    .extend(self.grid.feed(start + safe as u64, &bytes[safe..], reply));
+                return;
+            }
+        }
+        self.pending.extend(self.grid.feed(start, bytes, reply));
+    }
+
     pub(crate) fn evidence(&mut self) -> Result<Evidence> {
         let Response::Read { evidence, .. } = self.rpc(Request::Read {
             from: Position {
@@ -291,6 +362,21 @@ impl Local {
         exception: Option<&RecoveryIssue>,
     ) -> Result<()> {
         let evidence = self.evidence()?;
+        let recovery = if self.entry.holder_v2.is_some() {
+            let Response::Recovery(recovery) = self.rpc(Request::ReadRecovery {
+                writer: self.writer,
+            })?
+            else {
+                bail!("unexpected Holder recovery material response");
+            };
+            recovery
+        } else {
+            RecoveryMaterial::default()
+        };
+        let RecoveryMaterial {
+            checkpoint: logical,
+            cold,
+        } = recovery;
         let Response::Checkpoint(memory) = self.rpc(Request::ReadCheckpoint {
             writer: self.writer,
         })?
@@ -307,17 +393,41 @@ impl Local {
             .flatten()?
             .into_replay(evidence.initial_size)
         });
-        if let Some(checkpoint) = [memory, disk]
+        let prefix = [memory, disk]
             .into_iter()
             .flatten()
-            .filter(|value: &Checkpoint| {
+            .filter(|value| {
                 value.valid_for(self.entry.terminal) && evidence.head.covers(value.through)
             })
-            .max_by_key(|value| (value.through.next_needed, value.through.last_resize))
-        {
+            .max_by_key(|value| (value.through.next_needed, value.through.last_resize));
+        let logical = logical.filter(|checkpoint| {
+            checkpoint.valid_for(self.entry.terminal)
+                && evidence.head.covers(checkpoint.through)
+                && (cold.is_some()
+                    || prefix
+                        .as_ref()
+                        .is_none_or(|value| checkpoint.through.covers(value.through)))
+        });
+        if let Some((checkpoint, grid)) = logical.and_then(|checkpoint| {
+            Some((
+                checkpoint.through,
+                Grid::from_checkpoint(&checkpoint.state)?,
+            ))
+        }) {
+            self.position = checkpoint;
+            self.grid = grid;
+            self.archive = None;
+            self.logical = true;
+        } else if let Some(checkpoint) = prefix {
             for event in checkpoint.events {
                 self.apply_event(event, false);
             }
+        }
+        if let Some(index) = cold {
+            let history = self.disk.as_ref().and_then(|(file, _)| {
+                crate::cold::ColdHistory::new(file.parent()?.to_owned(), self.entry.terminal, index)
+            });
+            self.grid.cold = history;
         }
         if let Some(issue) = exception {
             self.note_issue(issue.reason, issue.missing.clone());
@@ -374,7 +484,7 @@ impl Local {
                     bytes.len()
                 };
                 if skip > 0 {
-                    self.grid.feed(*start, &bytes[..skip], false);
+                    self.feed_output(*start, &bytes[..skip], false);
                 }
                 if skip < bytes.len() {
                     if let Some(resume) = &mut self.resume
@@ -387,8 +497,7 @@ impl Local {
                             resume.feed(&bytes[skip..], pid);
                         }
                     }
-                    self.pending
-                        .extend(self.grid.feed(*start + skip as u64, &bytes[skip..], true));
+                    self.feed_output(*start + skip as u64, &bytes[skip..], true);
                 }
                 if let Some(reason) = self.grid.missing {
                     self.note_issue(reason, None);
@@ -524,7 +633,7 @@ impl Local {
                     };
                     self.note_issue(reason, missing);
                     self.archive = None;
-                    self.grid = Grid::new(evidence.current_size);
+                    self.reset_grid(evidence.current_size);
                     self.pending.clear();
                     self.position = evidence.head;
                     break;
@@ -632,11 +741,19 @@ impl Local {
                 self.recovering_to = Some(e.head);
             }
             self.pending.clear();
-            self.grid = Grid::new(e.first_size.unwrap_or(e.current_size));
+            self.reset_grid(e.first_size.unwrap_or(e.current_size));
             self.position = e.first_kept;
             self.replay_end = Some(e.head.next_needed);
             self.rev += 1;
         }
+    }
+
+    fn reset_grid(&mut self, size: Size) {
+        let cold = self.grid.cold.take();
+        self.grid = Grid::new(size);
+        self.grid.cold = cold;
+        self.cut = lyrel_vt::SafeCut::default();
+        self.safe_checkpoint = None;
     }
 
     fn flush_replies(&mut self) -> Result<()> {

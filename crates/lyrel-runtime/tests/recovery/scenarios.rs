@@ -5,9 +5,120 @@ use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason, WriteOutcome};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 
 #[cfg(unix)]
+#[path = "holder_v2.rs"]
+mod holder_v2;
+#[cfg(unix)]
 #[path = "rollback.rs"]
 mod rollback;
 
+#[test]
+#[ignore = "requires independently built N and N+1 candidate packages"]
+fn adjacent_n1_to_n_reads_newer_artifact_and_claims_live_holder() {
+    let package = |name| std::path::PathBuf::from(std::env::var_os(name).unwrap());
+    let start_candidate = |package: &Path, state: &Path| {
+        Runtime(
+            Command::new(package.join(format!("lyrel-runtime{}", std::env::consts::EXE_SUFFIX)))
+                .arg(state)
+                .arg(package.join(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)))
+                .env("LYREL_NEXT_EVENT_BYTES", "8192")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    for planned in [false, true] {
+        let state = fixture_state();
+        let mut source = start_candidate(&package("LYREL_ROLLBACK_N1"), state.path());
+        let mut client = await_client(state.path());
+        let ClientResponse::Opened(terminal) = client
+            .request(ClientRequest::OpenWithDiskHistory(Launch {
+                argv: print_more(),
+                cwd: None,
+                size: SIZE,
+            }))
+            .unwrap()
+        else {
+            panic!("disk history terminal failed to open")
+        };
+        client.attach(terminal, SIZE).unwrap();
+        client.request(ClientRequest::TakeControl).unwrap();
+        send(&mut client, "small");
+        await_text(&mut client, "done:small");
+        let original = client.screen().unwrap().clone();
+        assert!(original.retained_output.unwrap().first > 0);
+        let rows = client.rows().to_vec();
+        let checkpoint = state
+            .path()
+            .join(format!("terminal-checkpoint-{}-v1.json", terminal.id));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let bytes = loop {
+            if let Ok(bytes) = std::fs::read(&checkpoint) {
+                let prefix: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(prefix["version"], 2);
+                if prefix["through"]["next_needed"].as_u64().unwrap()
+                    >= original.retained_output.unwrap().end
+                {
+                    break bytes;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "N+1 did not persist its complete prefix"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(dir) = std::env::var_os("LYREL_ROLLBACK_EVIDENCE") {
+            std::fs::write(
+                Path::new(&dir).join(format!("N+1-to-N-planned-{planned}.json")),
+                bytes,
+            )
+            .unwrap();
+        }
+        if planned {
+            assert!(matches!(
+                client.request(ClientRequest::Handover).unwrap(),
+                ClientResponse::Transferred { .. }
+            ));
+            source.wait();
+        } else {
+            stop(&mut source);
+        }
+        drop(client);
+        let mut target = start_candidate(&package("LYREL_ROLLBACK_N"), state.path());
+        let mut client = await_client(state.path());
+        client.attach(terminal, SIZE).unwrap();
+        let restored = client.screen().unwrap();
+        let Process::Running { pid } = original.process else {
+            panic!("no original process")
+        };
+        assert_eq!(restored.process, original.process);
+        assert_eq!(restored.precision, Precision::Exact);
+        assert_eq!(
+            (restored.cursor, restored.history),
+            (original.cursor, original.history)
+        );
+        let project = |mut rows: Vec<lyrel_wire::terminal::Row>| {
+            for row in &mut rows {
+                for cell in row.runs.iter_mut().flat_map(|run| &mut run.cells) {
+                    if cell == "\0" {
+                        cell.replace_range(.., " ");
+                    }
+                }
+            }
+            rows
+        };
+        assert_eq!(project(client.rows().to_vec()), project(rows));
+        client.request(ClientRequest::TakeControl).unwrap();
+        send(&mut client, "rollback");
+        await_text(&mut client, &format!("reply:{pid}:rollback"));
+        client.request(ClientRequest::Shutdown).unwrap();
+        target.wait();
+        println!(
+            "N+1 -> N format 2, native {}, original PID {pid}, exact cursor and history, fresh input, planned={planned}",
+            std::env::consts::OS
+        );
+    }
+}
 pub(super) struct RecoveryState(FixtureState);
 
 pub(super) fn fixture_state() -> RecoveryState {
@@ -887,9 +998,19 @@ fn complete_resource_fixture() {
 #[cfg(unix)]
 #[test]
 fn private_checkpoint_recovers_decoded_graphic_placement_and_glyph_blob() {
+    qualify_resource_checkpoint(false);
+    qualify_resource_checkpoint(true);
+}
+
+#[cfg(unix)]
+fn qualify_resource_checkpoint(logical: bool) {
     use lyrel_wire::terminal::{ResourceContent, ResourceId};
     let state = fixture_state();
-    let mut source = start(state.path(), 8192);
+    let mut source = if logical {
+        holder_v2::start_logical(state.path(), 8192)
+    } else {
+        start(state.path(), 8192)
+    };
     let mut client = await_client(state.path());
     let terminal = open(
         &mut client,

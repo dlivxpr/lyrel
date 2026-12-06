@@ -7,8 +7,10 @@ publish = false
 [features]
 default = ["next-format-v2"]
 next-format-v2 = []
+logical-handover = []
 
 [dependencies]
+aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 anyhow.workspace = true
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }

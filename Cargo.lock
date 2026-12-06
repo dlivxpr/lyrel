@@ -6716,6 +6716,7 @@ dependencies = [
 name = "lyrel-runtime"
 version = "0.5.6"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "base64 0.22.1",
  "libc",
@@ -6879,9 +6880,12 @@ dependencies = [
 name = "lyrel-vt"
 version = "0.5.6"
 dependencies = [
+ "base64 0.22.1",
+ "bincode",
  "lyrel-wire",
  "rio-graphics",
  "rio-vt",
+ "serde",
 ]
 
 [[package]]
