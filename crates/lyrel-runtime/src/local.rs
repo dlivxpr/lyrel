@@ -7,8 +7,8 @@ use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE, Wire};
 use lyrel_wire::holder::{
     Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence,
-    LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint, Position, RecoveryMaterial, Request, Response,
-    Writer,
+    HistoryPreparation, LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint, Position, RecoveryMaterial,
+    Request, Response, Writer,
 };
 use lyrel_wire::terminal::{
     HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
@@ -92,6 +92,9 @@ pub(crate) struct Local {
     cut: lyrel_vt::SafeCut,
     safe_checkpoint: Option<LogicalCheckpoint>,
     disk: Option<(PathBuf, Instant)>,
+    pub(crate) preparing_history: bool,
+    recovery_history: Option<HistoryPreparation>,
+    recovery_history_started: bool,
     cold_writer: Option<ColdWriter>,
     cold_pending: Option<ColdSwap>,
     next_cold_attempt: Instant,
@@ -247,6 +250,9 @@ impl Local {
             cold_writer: None,
             cold_pending: None,
             next_cold_attempt: Instant::now(),
+            preparing_history: false,
+            recovery_history: None,
+            recovery_history_started: false,
             dirty: false,
             recovering_to: None,
             wire: None,
@@ -307,15 +313,15 @@ impl Local {
         self.logical
     }
 
-    pub(crate) fn logical_checkpoint(&self) -> Option<LogicalCheckpoint> {
+    pub(crate) fn logical_checkpoint(&self) -> Option<(LogicalCheckpoint, Grid)> {
         let checkpoint = self
             .cut
             .ground()
             .then(|| self.checkpoint_at(self.position))
             .flatten()
             .or_else(|| self.safe_checkpoint.clone())?;
-        Grid::from_checkpoint(&checkpoint.state)?;
-        Some(checkpoint)
+        let grid = Grid::from_checkpoint(&checkpoint.state)?;
+        Some((checkpoint, grid))
     }
 
     fn checkpoint_at(&self, through: Position) -> Option<LogicalCheckpoint> {
@@ -371,6 +377,7 @@ impl Local {
         &mut self,
         visual: bool,
         exception: Option<&RecoveryIssue>,
+        history: Option<HistoryPreparation>,
     ) -> Result<()> {
         let evidence = self.evidence()?;
         let recovery = if self.entry.holder_v2.is_some() {
@@ -449,11 +456,17 @@ impl Local {
         } else if visual {
             self.replay_end = Some(evidence.rendered.unwrap_or(evidence.head).next_needed);
         }
+        self.recovery_history = history;
+        self.advance_recovery_history();
         self.recovering_to = Some(evidence.head);
         let result = self.catch_up();
         self.recovering_to = None;
         self.replay_end = None;
         result?;
+        if self.recovery_history.take().is_some() {
+            bail!("terminal handover could not restore its promised history");
+        }
+        self.recovery_history_started = false;
         if matches!(self.precision, Precision::Exact) {
             self.flush_replies()?;
         } else {
@@ -481,6 +494,23 @@ impl Local {
                 can_continue: matches!(self.process, Process::Running { .. }),
             });
             self.rev += 1;
+        }
+    }
+
+    fn advance_recovery_history(&mut self) {
+        let Some(history) = self.recovery_history else {
+            return;
+        };
+        if history.from == self.position {
+            self.grid.pin_history(history.allowance);
+            self.recovery_history_started = true;
+        }
+        if self.recovery_history_started
+            && history.through == self.position
+            && self.grid.history_pin_valid()
+        {
+            self.grid.finish_history_pin();
+            self.recovery_history = None;
         }
     }
 
@@ -526,6 +556,7 @@ impl Local {
                 self.position.last_resize = *serial;
             }
         }
+        self.advance_recovery_history();
         if let Some((cost, events)) = &mut self.archive {
             *cost += event.checkpoint_cost();
             if *cost <= CHECKPOINT_BYTES {

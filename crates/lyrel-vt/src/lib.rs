@@ -94,6 +94,22 @@ impl Grid {
         self.terminal.history.logical_rows(before)
     }
 
+    pub fn pin_history(&mut self, allowance: usize) {
+        self.terminal.history.pin(allowance);
+    }
+
+    pub fn history_pin_usage(&self) -> Option<usize> {
+        self.terminal.history.pin_usage()
+    }
+
+    pub fn history_pin_valid(&self) -> bool {
+        self.terminal.history.pin_valid()
+    }
+
+    pub fn finish_history_pin(&mut self) {
+        self.terminal.history.finish_pin();
+    }
+
     pub fn cold_ready(&mut self, idle: std::time::Duration) -> usize {
         self.terminal.history.ready_pages(idle)
     }

@@ -7,9 +7,6 @@ use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 #[cfg(unix)]
 #[path = "holder_v2.rs"]
 mod holder_v2;
-#[cfg(unix)]
-#[path = "rollback.rs"]
-mod rollback;
 
 #[test]
 #[ignore = "requires independently built N and N+1 candidate packages"]

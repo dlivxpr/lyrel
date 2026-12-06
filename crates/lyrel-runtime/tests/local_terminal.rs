@@ -872,6 +872,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         target,
         terminals: vec![terminal],
         exceptions: Vec::new(),
+        history: Vec::new(),
     };
     let file = std::fs::File::create(state.path().join(TRANSFER_FILE)).unwrap();
     serde_json::to_writer(&file, &decision).unwrap();

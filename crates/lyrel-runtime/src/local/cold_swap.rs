@@ -10,6 +10,9 @@ use crate::grid::Grid;
 
 impl Local {
     pub(super) fn swap_idle_history(&mut self) {
+        if self.preparing_history || self.grid.history_pin_usage() != Some(0) {
+            return;
+        }
         let now = Instant::now();
         if now < self.next_cold_attempt {
             return;
@@ -32,6 +35,15 @@ impl Local {
             );
             self.next_cold_attempt = now + Duration::from_secs(2);
         }
+    }
+
+    pub(crate) fn begin_history_preparation(&mut self) -> Result<()> {
+        self.commit_cold()?;
+        if self.cold_pending.is_some() {
+            bail!("cold history index commit is still being confirmed");
+        }
+        self.preparing_history = true;
+        Ok(())
     }
 
     fn stage_cold(&mut self, count: usize) -> Result<()> {

@@ -651,7 +651,13 @@ fn run() -> Result<()> {
                     source: decision.source,
                     target: decision.target,
                 })
-                .and_then(|()| terminal.recover(false, exception));
+                .and_then(|()| {
+                    let history = decision
+                        .history
+                        .iter()
+                        .find(|pin| pin.terminal == entry.terminal);
+                    terminal.recover(false, exception, history.copied())
+                });
             match recovered {
                 Ok(()) => claimed.push(entry.terminal),
                 Err(error) => {
@@ -665,7 +671,7 @@ fn run() -> Result<()> {
             })
             .is_ok()
         {
-            let recovered = terminal.recover(true, None).and_then(|()| {
+            let recovered = terminal.recover(true, None, None).and_then(|()| {
                 terminal
                     .rpc(Request::CaughtUp {
                         writer: terminal.writer,

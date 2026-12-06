@@ -261,6 +261,14 @@ pub enum Response {
 
 pub const TRANSFER_FILE: &str = "terminal-transfer-v1.json";
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct HistoryPreparation {
+    pub terminal: Terminal,
+    pub from: Position,
+    pub through: Position,
+    pub allowance: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Decision {
     pub version: u16,
@@ -269,4 +277,6 @@ pub struct Decision {
     pub terminals: Vec<Terminal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<RecoveryIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<HistoryPreparation>,
 }

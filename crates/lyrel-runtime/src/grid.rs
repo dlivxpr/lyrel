@@ -220,6 +220,22 @@ impl Grid {
         self.terminal.release_cold_prefix(pages);
     }
 
+    pub(crate) fn pin_history(&mut self, allowance: usize) {
+        self.terminal.pin_history(allowance);
+    }
+
+    pub(crate) fn history_pin_usage(&self) -> Option<usize> {
+        self.terminal.history_pin_usage()
+    }
+
+    pub(crate) fn history_pin_valid(&self) -> bool {
+        self.terminal.history_pin_valid()
+    }
+
+    pub(crate) fn finish_history_pin(&mut self) {
+        self.terminal.finish_history_pin();
+    }
+
     pub(crate) fn quota_losses(&self) -> Vec<HistorySpan> {
         let mut spans = self
             .cold

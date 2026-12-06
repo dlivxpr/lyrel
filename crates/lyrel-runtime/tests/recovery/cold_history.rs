@@ -5,7 +5,7 @@ use lyrel_client::{PushClient, PushNotice};
 use lyrel_wire::push::{Control, HISTORY_BYTES, HistoryItem, HistoryRequest};
 use lyrel_wire::push::{HistoryLoss, HistoryPoint};
 use lyrel_wire::terminal::Terminal;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 
 const WIDE: Size = Size { cols: 120, rows: 8 };
 const NARROW: Size = Size { cols: 80, rows: 8 };
@@ -32,8 +32,11 @@ fn foreground() {
     let mut out = std::io::stdout().lock();
     writeln!(out, "ready:{pid}\r").unwrap();
     out.flush().unwrap();
-    for input in std::io::stdin().lock().lines() {
-        match input.unwrap().as_str() {
+    let mut input = std::io::stdin().lock();
+    let mut line = String::new();
+    let mut replies = 0;
+    while input.read_line(&mut line).unwrap() != 0 {
+        match line.trim_end() {
             "line" => {
                 write!(out, "{}\r\n{}", long_line(), "\r\n".repeat(9)).unwrap();
                 write!(out, "line-done").unwrap();
@@ -59,6 +62,44 @@ fn foreground() {
                 }
                 write!(out, "\r\noutput-expired").unwrap();
             }
+            "prepare-quota" => {
+                for row in 0..2080 {
+                    write!(out, "promised-{row:04} {}\r\n", "0123456789".repeat(7)).unwrap();
+                }
+                write!(out, "quota-ready").unwrap();
+            }
+            command if command.starts_with("roll-") => {
+                let count = command[5..].parse::<usize>().unwrap();
+                for row in 0..count {
+                    write!(out, "rolling-{row:04} {}\r\n", "abcdef".repeat(10)).unwrap();
+                    if row % 12 == 0 {
+                        out.flush().unwrap();
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                }
+                write!(out, "roll-done").unwrap();
+            }
+            "flood" => {
+                let batch = b"\x1b[0m".repeat(4096);
+                for _ in 0..70 {
+                    out.write_all(&batch).unwrap();
+                    out.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(6));
+                }
+                write!(out, "\r\nflood-done").unwrap();
+            }
+            "split" => out.write_all(b"\r\nCUT:\xe4").unwrap(),
+            "complete" => out.write_all(b"\xb8\xad!\r\n").unwrap(),
+            "query" => {
+                out.write_all(b"\x1b[c").unwrap();
+                out.flush().unwrap();
+                let expected = *b"\x1b[?62;4;6;22;52c";
+                let mut reply = [0; 16];
+                input.read_exact(&mut reply).unwrap();
+                assert_eq!(reply, expected);
+                replies += 1;
+                write!(out, "\r\nreply:{replies}").unwrap();
+            }
             "fresh" => write!(out, "\r\nfresh:{pid}").unwrap(),
             "private" => {
                 write!(out, "\r\ntext-privacy-609-KVF4H9JD\r\n\x1b_Ga=T,f=32,s=8,v=1,i=609,q=2,C=1;aW1hZ2UtcHJpdmFjeS02MDktS1ZGNEg5SkQwMDAwMDA=\x1b\\\r\nprivacy-ready").unwrap();
@@ -79,6 +120,7 @@ fn foreground() {
             other => panic!("unknown fixture input {other:?}"),
         }
         out.flush().unwrap();
+        line.clear();
     }
 }
 
@@ -140,6 +182,8 @@ fn input(client: &mut PushClient, text: &str) {
         ClientResponse::Written(lyrel_wire::terminal::WriteOutcome::Applied),
     );
 }
+
+include!("group_history.rs");
 
 #[test]
 fn pulsed_history_pages_preserve_a_long_line_across_resize() {

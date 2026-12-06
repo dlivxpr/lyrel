@@ -338,6 +338,20 @@ struct StoredRow {
 }
 
 impl StoredRow {
+    fn extent(&self) -> u64 {
+        let mut end = self.position.grapheme;
+        let mut content = end;
+        self.cells.visit(|cell| {
+            if !matches!(cell.kind(), Kind::Padding | Kind::Tail) {
+                end += 1;
+                if self.wrapped || cell != Cell::default() {
+                    content = end;
+                }
+            }
+        });
+        content
+    }
+
     fn logical(&self, dict: &Dictionary, before: Option<HistoryPoint>) -> Option<HistoryRow> {
         let start = HistoryPoint::from(self.position);
         if before.is_some_and(|before| start >= before) {
@@ -541,6 +555,18 @@ pub(crate) struct History {
     row_limit: usize,
     #[serde(skip)]
     truncated: Option<(HistoryPoint, HistoryPoint)>,
+    #[serde(skip)]
+    pin: Option<HistoryPin>,
+}
+
+struct HistoryPin {
+    end: HistoryPoint,
+    allowance: usize,
+    promised: Vec<(HistoryPoint, u64)>,
+    used: usize,
+    pages: VecDeque<HistoryPage>,
+    saturated: bool,
+    preparing: bool,
 }
 
 pub(crate) struct HistoryPrefix(VecDeque<(HistoryPage, HistoryMemory)>, usize);
@@ -567,6 +593,7 @@ impl History {
             len: 0,
             row_limit,
             truncated: None,
+            pin: None,
         }
     }
 
@@ -574,11 +601,116 @@ impl History {
         self.row_limit
     }
 
+    pub(crate) fn pin(&mut self, allowance: usize) {
+        let last = self.open.bounds().or_else(|| self.pages.back()?.0.bounds());
+        if let Some((_, end)) = last {
+            let promised = self
+                .rows()
+                .map(|(row, _)| (row.position.into(), row.extent()))
+                .collect();
+            self.pin = Some(HistoryPin {
+                end,
+                allowance,
+                promised,
+                used: 0,
+                pages: VecDeque::new(),
+                saturated: false,
+                preparing: true,
+            });
+        }
+    }
+
+    pub(crate) fn pin_usage(&self) -> Option<usize> {
+        match &self.pin {
+            Some(pin) if pin.saturated => None,
+            Some(pin) => Some(pin.used),
+            None => Some(0),
+        }
+    }
+    pub(crate) fn pin_valid(&self) -> bool {
+        let Some(pin) = &self.pin else { return true };
+        if pin.saturated {
+            return false;
+        }
+        let mut actual = pin
+            .pages
+            .iter()
+            .flat_map(|page| &page.rows)
+            .chain(self.rows().map(|(row, _)| row))
+            .map(|row| (HistoryPoint::from(row.position), row.extent()))
+            .peekable();
+        for &(start, end) in &pin.promised {
+            while actual.peek().is_some_and(|(point, end)| {
+                point.anchor < start.anchor
+                    || point.anchor == start.anchor
+                        && *end <= start.grapheme
+                        && point.grapheme < start.grapheme
+            }) {
+                actual.next();
+            }
+            let mut covered = start.grapheme;
+            loop {
+                let Some(&(point, end_of_row)) = actual.peek() else {
+                    return false;
+                };
+                if point.anchor != start.anchor || point.grapheme > covered {
+                    return false;
+                }
+                covered = covered.max(end_of_row);
+                if covered >= end {
+                    break;
+                }
+                actual.next();
+            }
+        }
+        true
+    }
+
+    pub(crate) fn finish_pin(&mut self) {
+        if let Some(pin) = &mut self.pin {
+            pin.preparing = false;
+            pin.promised = Vec::new();
+        }
+    }
+
+    fn remove_page(&mut self, page: HistoryPage) {
+        let Some((first, end)) = page.bounds() else {
+            return;
+        };
+        if let Some(pin) = &mut self.pin {
+            if pin.preparing && first < pin.end && !pin.saturated {
+                let used = pin
+                    .used
+                    .saturating_add(size_of::<HistoryPage>() + page.bytes());
+                if used <= pin.allowance {
+                    pin.pages.push_back(page);
+                    pin.used = used;
+                    return;
+                }
+                pin.saturated = true;
+            } else if !pin.preparing {
+                let pin = self.pin.take().unwrap();
+                if let Some((first, _)) = pin.pages.front().and_then(HistoryPage::bounds) {
+                    self.truncated = Some((self.truncated.map_or(first, |range| range.0), end));
+                }
+            }
+        }
+        self.truncated = Some((self.truncated.map_or(first, |range| range.0), end));
+    }
+
     pub(crate) fn clear(&mut self) {
         self.first += self.len as u64;
         self.len = 0;
-        self.pages.clear();
-        self.open = HistoryPage::default();
+        if self.pin.is_none() {
+            self.pages.clear();
+            self.open = HistoryPage::default();
+            return;
+        }
+        while let Some((page, _)) = self.pages.pop_front() {
+            self.remove_page(page);
+        }
+        let page = std::mem::take(&mut self.open);
+        self.remove_page(page);
     }
 
     pub(crate) fn take_lines(&mut self) -> Vec<Line> {
@@ -624,11 +756,9 @@ impl History {
             .pages
             .pop_front()
             .map_or_else(|| std::mem::take(&mut self.open), |(page, _)| page);
-        if let Some((first, end)) = page.bounds() {
-            self.truncated = Some((self.truncated.map_or(first, |range| range.0), end));
-        }
         self.first += page.rows.len() as u64;
         self.len -= page.rows.len();
+        self.remove_page(page);
     }
 
     pub(crate) fn seal(&mut self) {
@@ -684,11 +814,20 @@ impl History {
                     .rev()
                     .flat_map(|(page, _)| page.rows.iter().rev().map(|row| (row, &page.dict))),
             )
+            .chain(self.pin.iter().flat_map(|pin| {
+                pin.pages
+                    .iter()
+                    .rev()
+                    .flat_map(|page| page.rows.iter().rev().map(|row| (row, &page.dict)))
+            }))
             .filter_map(move |(row, dict)| row.logical(dict, before))
     }
 
     pub(crate) fn first_point(&self) -> Option<HistoryPoint> {
-        self.rows().next().map(|(row, _)| row.position.into())
+        self.pin
+            .as_ref()
+            .and_then(|pin| pin.pages.front()?.bounds().map(|(first, _)| first))
+            .or_else(|| self.rows().next().map(|(row, _)| row.position.into()))
     }
 
     pub(crate) fn take_prefix(&mut self, count: usize) -> HistoryPrefix {
