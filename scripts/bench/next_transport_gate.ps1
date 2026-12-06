@@ -89,6 +89,9 @@ exec /usr/sbin/sshd -D -e -h /tmp/gate-host -o PasswordAuthentication=no -o KbdI
         throw 'Remote saved bytes failed digest verification'
     }
     $Actual
+    $Editor = docker exec --user fixture $Container sha256sum "$Remote/editor.bin"
+    if (!$Editor.StartsWith("$Expected ")) { throw 'Managed editor save failed digest verification' }
+    $Editor
     $Peaks = @($RuntimeLog | Select-String 'wire_connection_peak=(\d+) wire_runtime_peak=(\d+)')
     if ($Peaks.Count -lt 2) { throw 'Both Runtime connections must report wire queue peaks' }
     foreach ($Peak in $Peaks) {

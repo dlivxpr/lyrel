@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use lyrel_client::PushClient;
+use lyrel_core::host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline, local::LocalHost};
 use lyrel_wire::file::{Baseline, Host, Reply, Target, Version};
 use lyrel_wire::push::{BULK_WINDOW, FRAGMENT_BYTES, RUNTIME_STAGING_BYTES};
 use lyrel_wire::terminal::{ClientRequest, Launch, ManagedSsh, Row, Terminal};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::document::{Save, SaveOutcome};
+use super::document::{Save, SaveOutcome, document_writer, register_document_route};
 use super::{Command, INITIAL_SIZE, NextTerminal, Route};
 
 #[derive(Deserialize)]
@@ -119,6 +120,7 @@ pub(crate) fn run() -> Result<()> {
                         view.gate = Some(log.clone());
                         view
                     });
+                    register_document_route(fixture_host(), &view, window, cx);
                     view.update(cx, |_, cx| {
                         cx.spawn_in(window, async move |view, cx| {
                             let outcome = measure(view, cx, fixture, candidate, log).await;
@@ -283,7 +285,34 @@ async fn measure(
         increase <= 10.0 && summary[1].1 >= 40.0,
         "network release thresholds were not met"
     );
+    let writer = cx
+        .update(|window, cx| document_writer(fixture_host(), window, cx))?
+        .context("No managed editor write route for the attached terminal")?;
+    let path = PathBuf::from(format!("{}/editor.bin", fixture.target_dir));
+    let draft = fixture.draft;
+    timer
+        .spawn(smol::unblock(move || -> Result<()> {
+            let host = LocalHost::new();
+            let bytes = std::fs::read(&draft)?;
+            let expected = DocumentVersion::from_digest(candidate.len, candidate.sha256);
+            let saved = writer(host.as_ref(), &path, bytes, WriteBaseline::Missing)?;
+            ensure!(matches!(saved, DocumentWrite::Saved { version, .. } if version == expected));
+            let conflict = writer(
+                host.as_ref(),
+                &path,
+                b"would overwrite".to_vec(),
+                WriteBaseline::Missing,
+            )?;
+            ensure!(matches!(conflict, DocumentWrite::Conflict { .. }));
+            println!("managed_editor_route=conditional-save-and-conflict");
+            Ok(())
+        }))
+        .await?;
     Ok(())
+}
+
+fn fixture_host() -> HostId {
+    HostId::from_connection_key("next-transport-gate:loopback-fixture")
 }
 
 struct Observer {
