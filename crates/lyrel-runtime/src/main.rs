@@ -3,6 +3,7 @@ mod continuity;
 mod grid;
 mod group;
 mod local;
+mod push;
 mod resources;
 mod resume;
 mod saves;
@@ -20,7 +21,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bare::Bare;
 use local::Local;
-use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC};
+use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC, PUSH_ENDPOINT, PublicEndpoints};
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row,
@@ -34,6 +35,7 @@ struct Runtime {
     holder: PathBuf,
     limit: usize,
     retained_bytes: usize,
+    reliable_bytes: usize,
     catalog: Mutex<Catalog>,
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
@@ -356,8 +358,7 @@ impl Runtime {
                 if !matches!(terminal.process, Process::Running { .. }) {
                     bail!("original foreground process is unavailable")
                 }
-                terminal.controller = Some(id);
-                terminal.rev += 1;
+                terminal.set_controller(Some(id));
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -417,8 +418,7 @@ impl Runtime {
         if let Some(connection) = view.and_then(|view| self.bare_terminal(view.terminal)) {
             let mut controller = connection.controller.lock().unwrap();
             if *controller == Some(client) {
-                *controller = None;
-                connection.state.lock().unwrap().revision += 1;
+                connection.set_controller(&mut controller, None);
             }
             return;
         }
@@ -427,8 +427,7 @@ impl Runtime {
         {
             let mut terminal = handle.lock().unwrap();
             if terminal.controller == Some(client) {
-                terminal.controller = None;
-                terminal.rev += 1;
+                terminal.set_controller(None);
             }
         }
     }
@@ -436,24 +435,7 @@ impl Runtime {
 
 impl View {
     fn frame(&mut self, terminal: &Local, id: Uuid, requested: u64) -> Frame {
-        self.frame_from(
-            continuity::FrameSource {
-                grid: &terminal.grid,
-                process: &terminal.process,
-                precision: &terminal.precision,
-                retained_output: terminal.retained_output,
-                holder_memory_lost: terminal.holder_memory_lost,
-                hibernated: terminal.hibernated,
-                controlling: terminal.controller == Some(id),
-                revision: terminal.rev,
-                geometry: terminal.position.last_resize,
-                resume_verified: terminal
-                    .resume
-                    .as_ref()
-                    .is_some_and(|resume| resume.verified),
-            },
-            requested,
-        )
+        self.frame_from(terminal.frame_source(id), requested)
     }
 
     fn frame_from(&mut self, terminal: continuity::FrameSource<'_>, requested: u64) -> Frame {
@@ -516,6 +498,23 @@ impl View {
             base_rev,
             rows,
             resources,
+        }
+    }
+}
+
+impl Local {
+    fn frame_source(&self, id: Uuid) -> continuity::FrameSource<'_> {
+        continuity::FrameSource {
+            grid: &self.grid,
+            process: &self.process,
+            precision: &self.precision,
+            retained_output: self.retained_output,
+            holder_memory_lost: self.holder_memory_lost,
+            hibernated: self.hibernated,
+            controlling: self.controller == Some(id),
+            revision: self.rev,
+            geometry: self.position.last_resize,
+            resume_verified: self.resume.as_ref().is_some_and(|resume| resume.verified),
         }
     }
 }
@@ -588,6 +587,9 @@ fn run() -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let endpoint = Endpoint::new(listener.local_addr()?);
+    let push_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    push_listener.set_nonblocking(true)?;
+    let push_endpoint = Endpoint::new(push_listener.local_addr()?);
     let mut catalog = Catalog::load(&root)?;
     let decision = store::read::<Decision>(&root, TRANSFER_FILE)?;
     if let Some(decision) = &decision
@@ -683,6 +685,7 @@ fn run() -> Result<()> {
         holder,
         limit,
         retained_bytes,
+        reliable_bytes: env_limit("LYREL_NEXT_RELIABLE_BYTES", 4096, 512..=8192)?,
         endpoint: endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
@@ -701,11 +704,20 @@ fn run() -> Result<()> {
             track(terminal)?;
         }
     }
-    store::write(&runtime.root, ENDPOINT, &endpoint)?;
+    store::write(&runtime.root, PUSH_ENDPOINT, &push_endpoint)?;
+    store::write(
+        &runtime.root,
+        ENDPOINT,
+        &PublicEndpoints {
+            legacy: endpoint.clone(),
+            push: Some(push_endpoint.clone()),
+        },
+    )?;
     while !runtime.stopping.load(Ordering::Acquire) {
         if runtime.transferred.load(Ordering::Acquire) {
             if lock.is_some() {
                 std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+                std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
                 drop(lock.take());
                 runtime.terminals.lock().unwrap().clear();
             }
@@ -713,30 +725,44 @@ fn run() -> Result<()> {
                 break;
             }
         }
-        match listener.accept() {
-            Ok((stream, _)) if runtime.clients.load(Ordering::Acquire) < 32 => {
-                let shared = Arc::clone(&runtime);
+        let legacy = accept(&runtime, &listener, &endpoint, connection)?;
+        let push = accept(&runtime, &push_listener, &push_endpoint, push::connection)?;
+        if !legacy && !push {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    if lock.is_some() {
+        std::fs::remove_file(runtime.root.join(ENDPOINT))?;
+        std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
+    }
+    Ok(())
+}
+
+fn accept(
+    runtime: &Arc<Runtime>,
+    listener: &TcpListener,
+    endpoint: &Endpoint,
+    serve: fn(Arc<Runtime>, Endpoint, TcpStream),
+) -> Result<bool> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            if runtime.clients.load(Ordering::Acquire) < 32 {
+                let shared = Arc::clone(runtime);
                 let endpoint = endpoint.clone();
                 runtime.clients.fetch_add(1, Ordering::AcqRel);
                 if thread::Builder::new()
                     .name("terminal-client".into())
-                    .spawn(move || connection(shared, endpoint, stream))
+                    .spawn(move || serve(shared, endpoint, stream))
                     .is_err()
                 {
                     runtime.clients.fetch_sub(1, Ordering::AcqRel);
                 }
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5))
-            }
-            Err(error) => return Err(error.into()),
+            Ok(true)
         }
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    if lock.is_some() {
-        std::fs::remove_file(runtime.root.join(ENDPOINT))?;
-    }
-    Ok(())
 }
 
 // A Holder's private listener is never restarted for an existing terminal.

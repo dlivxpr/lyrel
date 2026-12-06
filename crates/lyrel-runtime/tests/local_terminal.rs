@@ -4,6 +4,9 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "recovery/push_transport.rs"]
+mod push_transport;
+
 #[path = "recovery/scenarios.rs"]
 mod recovery;
 
