@@ -10,6 +10,9 @@ mod push_transport;
 #[path = "recovery/scenarios.rs"]
 mod recovery;
 
+#[path = "recovery/cold_history.rs"]
+mod cold_history;
+
 #[path = "recovery/streamed_save.rs"]
 mod streamed_save;
 
@@ -195,7 +198,7 @@ fn explicit_hibernation_stops_original_and_wakes_with_saved_history() {
     let state = fixture_state();
     let mut source = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, command());
+    let terminal = open_disk(&mut client, command());
     client.attach(terminal, SIZE).unwrap();
     let Process::Running { pid } = client.screen().unwrap().process else {
         panic!("foreground not running");
@@ -271,7 +274,7 @@ fn restart_finishes_hibernation_when_the_original_holder_is_still_available() {
     let state = fixture_state();
     let mut source = Runtime::start(state.path());
     let mut client = await_client(state.path());
-    let terminal = open(&mut client, command());
+    let terminal = open_disk(&mut client, command());
     client.attach(terminal, SIZE).unwrap();
     let Process::Running { pid } = client.screen().unwrap().process else {
         panic!("foreground not running");
@@ -347,6 +350,20 @@ fn open(client: &mut Client, argv: Vec<String>) -> lyrel_wire::terminal::Termina
         ClientResponse::Opened(terminal) => terminal,
         other => panic!("terminal did not open: {other:?}"),
     }
+}
+
+fn open_disk(client: &mut Client, argv: Vec<String>) -> lyrel_wire::terminal::Terminal {
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::OpenWithDiskHistory(Launch {
+            argv,
+            cwd: None,
+            size: SIZE,
+        }))
+        .unwrap()
+    else {
+        panic!("disk history terminal failed to open")
+    };
+    terminal
 }
 
 fn send(client: &mut Client, input: &str) {

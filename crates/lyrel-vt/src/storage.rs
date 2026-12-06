@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 
 use bincode::Options;
 use lyrel_wire::holder::{ColdPage, HistoryPoint};
+use lyrel_wire::push::HistoryRow;
 use lyrel_wire::terminal::{Color, Hyperlink, Row, Style, StyleRun};
 use serde::{Deserialize, Serialize};
 
@@ -335,6 +337,53 @@ struct StoredRow {
     cells: Payload,
 }
 
+impl StoredRow {
+    fn logical(&self, dict: &Dictionary, before: Option<HistoryPoint>) -> Option<HistoryRow> {
+        let start = HistoryPoint::from(self.position);
+        if before.is_some_and(|before| start >= before) {
+            return None;
+        }
+        let max = before
+            .filter(|at| at.anchor == start.anchor)
+            .map_or(u64::MAX, |at| at.grapheme);
+        let mut cells = Vec::new();
+        let mut grapheme = start.grapheme;
+        self.cells.visit(|cell| match cell.kind() {
+            Kind::Padding => {}
+            Kind::Tail if grapheme <= max => cells.push(cell),
+            Kind::Tail => {}
+            _ => {
+                if grapheme < max {
+                    cells.push(cell);
+                }
+                grapheme += 1;
+            }
+        });
+        if !self.wrapped && max >= grapheme {
+            while cells.last() == Some(&Cell::default()) {
+                cells.pop();
+                grapheme -= 1;
+            }
+        }
+        let wrapped = self.wrapped || max < grapheme;
+        Some(HistoryRow {
+            start,
+            end_grapheme: grapheme.min(max),
+            wrapped,
+            runs: project(cells.into_iter(), dict, 0, start.anchor, wrapped).runs,
+        })
+    }
+}
+
+impl From<Position> for HistoryPoint {
+    fn from(position: Position) -> Self {
+        Self {
+            anchor: position.anchor,
+            grapheme: position.grapheme,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 enum Payload {
     Dense(Vec<Cell>),
@@ -430,6 +479,8 @@ struct HistoryPage {
     rows: Vec<StoredRow>,
     dict: Dictionary,
     cells: usize,
+    #[serde(skip)]
+    touched: Option<Instant>,
 }
 
 impl HistoryPage {
@@ -488,7 +539,11 @@ pub(crate) struct History {
     pub(crate) first: u64,
     pub(crate) len: usize,
     row_limit: usize,
+    #[serde(skip)]
+    truncated: Option<(HistoryPoint, HistoryPoint)>,
 }
+
+pub(crate) struct HistoryPrefix(VecDeque<(HistoryPage, HistoryMemory)>, usize);
 
 impl History {
     pub(crate) fn valid_checkpoint(&self, next_anchor: u64) -> bool {
@@ -511,6 +566,7 @@ impl History {
             first: 0,
             len: 0,
             row_limit,
+            truncated: None,
         }
     }
 
@@ -556,6 +612,7 @@ impl History {
             self.seal();
         }
         self.open.push(line);
+        self.open.touched = Some(Instant::now());
         self.len += 1;
         while self.len > self.row_limit {
             self.evict_oldest_page();
@@ -563,12 +620,15 @@ impl History {
     }
 
     fn evict_oldest_page(&mut self) {
-        let count = self.pages.pop_front().map_or_else(
-            || std::mem::take(&mut self.open).rows.len(),
-            |(page, _)| page.rows.len(),
-        );
-        self.first += count as u64;
-        self.len -= count;
+        let page = self
+            .pages
+            .pop_front()
+            .map_or_else(|| std::mem::take(&mut self.open), |(page, _)| page);
+        if let Some((first, end)) = page.bounds() {
+            self.truncated = Some((self.truncated.map_or(first, |range| range.0), end));
+        }
+        self.first += page.rows.len() as u64;
+        self.len -= page.rows.len();
     }
 
     pub(crate) fn seal(&mut self) {
@@ -603,6 +663,69 @@ impl History {
                 sum
             },
         )
+    }
+
+    pub(crate) fn truncated(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+        self.truncated
+    }
+
+    pub(crate) fn logical_rows(
+        &self,
+        before: Option<HistoryPoint>,
+    ) -> impl Iterator<Item = HistoryRow> + '_ {
+        self.open
+            .rows
+            .iter()
+            .rev()
+            .map(|row| (row, &self.open.dict))
+            .chain(
+                self.pages
+                    .iter()
+                    .rev()
+                    .flat_map(|(page, _)| page.rows.iter().rev().map(|row| (row, &page.dict))),
+            )
+            .filter_map(move |(row, dict)| row.logical(dict, before))
+    }
+
+    pub(crate) fn first_point(&self) -> Option<HistoryPoint> {
+        self.rows().next().map(|(row, _)| row.position.into())
+    }
+
+    pub(crate) fn take_prefix(&mut self, count: usize) -> HistoryPrefix {
+        let kept = self.pages.split_off(count);
+        let prefix = std::mem::replace(&mut self.pages, kept);
+        let rows: usize = prefix.iter().map(|(page, _)| page.rows.len()).sum();
+        self.len -= rows;
+        self.first += rows as u64;
+        HistoryPrefix(prefix, rows)
+    }
+
+    pub(crate) fn restore_prefix(&mut self, HistoryPrefix(prefix, rows): HistoryPrefix) {
+        self.first -= rows as u64;
+        self.len += rows;
+        let kept = std::mem::replace(&mut self.pages, prefix);
+        self.pages.extend(kept);
+    }
+
+    pub(crate) fn ready_pages(&mut self, idle: Duration) -> usize {
+        let now = Instant::now();
+        if !self.open.rows.is_empty()
+            && now.duration_since(*self.open.touched.get_or_insert(now)) >= idle
+        {
+            self.seal();
+        }
+        let mut ready = 0;
+        for (page, _) in &mut self.pages {
+            if now.duration_since(*page.touched.get_or_insert(now)) < idle {
+                break;
+            }
+            ready += 1;
+        }
+        ready
+    }
+
+    pub(crate) fn clear_truncation(&mut self) {
+        self.truncated = None;
     }
 
     fn rows(&self) -> impl Iterator<Item = (&StoredRow, &Dictionary)> {
@@ -705,6 +828,17 @@ impl ColdRows {
                 ),
             )
         })
+    }
+
+    pub fn logical_rows(
+        &self,
+        before: Option<HistoryPoint>,
+    ) -> impl Iterator<Item = HistoryRow> + '_ {
+        self.0
+            .rows
+            .iter()
+            .rev()
+            .filter_map(move |row| row.logical(&self.0.dict, before))
     }
 }
 

@@ -6,13 +6,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, render};
 use lyrel_wire::file::{self, BEST_EFFORT, Baseline, Host, Reply, Target, Version};
-use lyrel_wire::push::EventCursor;
+use lyrel_wire::push::{EventCursor, HISTORY_BYTES, HistoryItem, HistoryPoint, HistoryRequest};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Launch, ManagedSsh, Size, SshHost, Terminal,
 };
 
 const DEFAULT_SIZE: Size = Size { cols: 80, rows: 24 };
-const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | open-ssh HOST PORT USER IDENTITY KNOWN_HOSTS [PROGRAM ...] | attach TERMINAL_JSON [EVENT_CURSOR_JSON] | handover | handover-accept ISSUE_JSON [...] | handover-cancel | draining | disconnect-draining TERMINAL_JSON ... | shutdown\n       lyrel-client managed LOCAL_RUNTIME HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_RUNTIME REMOTE_STATE COMMAND\nIn an attached window: /take, /resize COLS ROWS, /history, /interrupt, /close, /quit";
+const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | open-ssh HOST PORT USER IDENTITY KNOWN_HOSTS [PROGRAM ...] | attach TERMINAL_JSON [EVENT_CURSOR_JSON] | handover | handover-accept ISSUE_JSON [...] | handover-cancel | draining | disconnect-draining TERMINAL_JSON ... | shutdown\n       lyrel-client managed LOCAL_RUNTIME HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_RUNTIME REMOTE_STATE COMMAND\nIn an attached window: /take, /resize COLS ROWS, /history, /search TEXT, /select, /interrupt, /close, /quit";
 const FILE_USAGE: &str = "  sftp-policy HOST PORT USER IDENTITY KNOWN_HOSTS on|off\n  file-read TARGET\n  file-save OP_ID BASELINE DRAFT_FILE TARGET\n  file-reconcile OP_ID TARGET\n  file-confirm OP_ID\n  TARGET: runtime REMOTE_PATH | sftp HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_PATH\n  BASELINE: path to the originally read file, --missing (Save As), or --overwrite (explicit overwrite)";
 const STREAMED_SAVE: &str = "  /save JSON_ARRAY  (operation UUID, baseline path or --missing/--overwrite, draft path, Runtime target path)";
 
@@ -329,6 +329,7 @@ fn attach(mut client: Attached) -> Result<()> {
     let styled = io::stdout().is_terminal();
     let mut painted = None;
     let mut before = client.screen().unwrap().history.end;
+    let mut history = HistoryNavigation::default();
     let input_interval = Duration::from_millis(if matches!(client, Attached::Push(_)) {
         8
     } else {
@@ -366,6 +367,10 @@ fn attach(mut client: Attached) -> Result<()> {
         }
         match input.recv_timeout(input_interval) {
             Ok(Ok(line)) => {
+                if history.command(&mut client, &line, styled) {
+                    io::stdout().flush()?;
+                    continue;
+                }
                 if let Some(request) = line.strip_prefix("/save ") {
                     if let Err(error) = attached_save(&mut client, request) {
                         eprintln!("{error:#}");
@@ -422,6 +427,104 @@ fn attach(mut client: Attached) -> Result<()> {
         }
         client.poll(Duration::from_millis(1))?;
     }
+}
+
+#[derive(Default)]
+struct HistoryNavigation {
+    before: Option<HistoryPoint>,
+    ended: bool,
+    selection: Option<lyrel_client::HistorySelection>,
+}
+
+impl HistoryNavigation {
+    fn command(&mut self, client: &mut Attached, line: &str, styled: bool) -> bool {
+        let search = line.strip_prefix("/search ");
+        if line != "/history" && line != "/select" && search.is_none() {
+            return false;
+        }
+        let Attached::Push(push) = client else {
+            return unsupported_history(line);
+        };
+        if !push.supports_logical_history() {
+            return unsupported_history(line);
+        }
+        let terminal = push.screen().unwrap().terminal;
+        let result = if line == "/history" {
+            self.page(push, terminal, styled)
+        } else if let Some(text) = search {
+            push.find_history(terminal, text).map(|selection| {
+                self.selection = selection;
+                if let Some(hit) = selection {
+                    println!(
+                        "History match {:?}..{:?}. Use /select to read it.",
+                        hit.first, hit.end
+                    );
+                } else {
+                    eprintln!("No match in readable terminal history");
+                }
+            })
+        } else if let Some(hit) = self.selection {
+            push.history_selection_text(hit)
+                .map(|text| println!("{text}"))
+        } else {
+            eprintln!("Use /search TEXT to select a history match");
+            Ok(())
+        };
+        if let Err(error) = result {
+            eprintln!("{error:#}");
+        }
+        true
+    }
+
+    fn page(&mut self, client: &mut PushClient, terminal: Terminal, styled: bool) -> Result<()> {
+        if self.ended {
+            eprintln!("End of terminal history");
+            return Ok(());
+        }
+        let page = client.history_page(HistoryRequest {
+            terminal,
+            before: self.before,
+            rows: 32,
+            bytes: HISTORY_BYTES,
+        })?;
+        if let Some(gap) = page.truncated {
+            eprintln!(
+                "History quota removed {:?}..{:?}. Earliest readable {:?}",
+                gap.first, gap.end, page.earliest
+            );
+        }
+        self.before = page.next;
+        self.ended = page.next.is_none();
+        for item in page.items {
+            match item {
+                HistoryItem::Row(row) => print!(
+                    "{}",
+                    render(
+                        &[lyrel_wire::terminal::Row {
+                            index: 0,
+                            anchor: row.start.anchor,
+                            wrapped: row.wrapped,
+                            runs: row.runs
+                        }],
+                        styled
+                    )
+                ),
+                HistoryItem::Gap(gap) => eprintln!(
+                    "History unavailable {:?}..{:?} ({:?})",
+                    gap.first, gap.end, gap.reason
+                ),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn unsupported_history(line: &str) -> bool {
+    if line == "/history" {
+        return false;
+    }
+    eprintln!("This Runtime does not support logical history search");
+    true
 }
 
 fn attached_save(client: &mut Attached, request: &str) -> Result<()> {

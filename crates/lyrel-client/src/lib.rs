@@ -5,8 +5,10 @@ mod image_mapping;
 #[cfg(target_os = "linux")]
 pub use image_mapping::ImageMapping;
 mod file_writer;
+mod history;
 mod push;
 pub use file_writer::FileWriter;
+pub use history::HistorySelection;
 pub use push::{PushClient, PushNotice};
 
 use std::fmt::Write as _;

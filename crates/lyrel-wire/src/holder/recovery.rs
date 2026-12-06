@@ -58,6 +58,15 @@ pub struct ColdIndex {
     /// Old committed keys are for reads only. A writer must reserve a fresh
     /// generation before generating a key and encrypting any page.
     pub keys: Vec<ColdKey>,
+    /// Quota losses known when this generation was committed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evicted: Vec<HistorySpan>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySpan {
+    pub first: HistoryPoint,
+    pub end: HistoryPoint,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +119,18 @@ impl ColdIndex {
             || self.terminal != terminal
             || self.generation == 0
             || self.pages.len() > MAX_PAGES
+            || self.evicted.len() > MAX_PAGES
+            || self
+                .evicted
+                .windows(2)
+                .any(|pair| pair[0].end > pair[1].first)
+            || self.evicted.iter().any(|span| {
+                span.first >= span.end
+                    || self
+                        .pages
+                        .iter()
+                        .any(|page| span.first < page.end && page.first < span.end)
+            })
             || self.keys.len() > self.pages.len()
             || self
                 .keys

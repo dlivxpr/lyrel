@@ -1,9 +1,15 @@
+use anyhow::{Result, bail};
+use lyrel_wire::holder::HistorySpan;
+use lyrel_wire::push::{
+    Control, HISTORY_BYTES, HISTORY_ROWS, HistoryGap, HistoryItem, HistoryLoss, HistoryPage,
+    HistoryPoint, HistoryRequest, HistoryRow, MIN_HISTORY_BYTES,
+};
 use lyrel_wire::terminal::{
     Cursor, HistoryRange, RecoveryReason, ResourceContent, ResourceId, Row, Size, TerminalModes,
     ViewportResources,
 };
 
-use crate::cold::ColdHistory;
+use crate::cold::{ColdHistory, EncodedPage, quota_spans};
 
 pub(crate) struct Grid {
     terminal: lyrel_vt::Grid,
@@ -30,12 +36,19 @@ impl Grid {
         if !self.scanner.at_cut() || self.missing.is_some() {
             return None;
         }
-        serde_json::to_string(&(
-            self.terminal.checkpoint()?,
-            self.scanner.revision,
-            &self.previous_history,
-        ))
-        .ok()
+        self.serialize_checkpoint(self.terminal.checkpoint()?)
+    }
+
+    pub(crate) fn checkpoint_after_swap(&mut self, pages: usize) -> Option<String> {
+        if !self.scanner.at_cut() || self.missing.is_some() {
+            return None;
+        }
+        let state = self.terminal.checkpoint_after_cold_swap(pages)?;
+        self.serialize_checkpoint(state)
+    }
+
+    fn serialize_checkpoint(&self, state: String) -> Option<String> {
+        serde_json::to_string(&(state, self.scanner.revision, &self.previous_history)).ok()
     }
 
     pub(crate) fn from_checkpoint(state: &str) -> Option<Self> {
@@ -193,6 +206,138 @@ impl Grid {
         rows
     }
 
+    pub(crate) fn cold_ready(&mut self, idle: std::time::Duration) -> usize {
+        self.terminal.cold_ready(idle)
+    }
+
+    pub(crate) fn encode_cold_pages(&self, count: usize) -> Vec<EncodedPage> {
+        (0..count)
+            .map_while(|index| self.terminal.encode_cold_page(index))
+            .collect()
+    }
+
+    pub(crate) fn release_cold_prefix(&mut self, pages: usize) {
+        self.terminal.release_cold_prefix(pages);
+    }
+
+    pub(crate) fn quota_losses(&self) -> Vec<HistorySpan> {
+        let mut spans = self
+            .cold
+            .as_ref()
+            .map_or_else(Vec::new, |cold| cold.evicted().to_vec());
+        if let Some((first, end)) = self.terminal.history_truncation() {
+            spans.push(HistorySpan { first, end });
+        }
+        quota_spans(spans)
+    }
+
+    pub(crate) fn logical_history(&self, request: HistoryRequest) -> Result<HistoryPage> {
+        let rows = usize::from(request.rows.min(HISTORY_ROWS));
+        let bytes = request.bytes.min(HISTORY_BYTES) as usize;
+        if rows == 0 || bytes < MIN_HISTORY_BYTES as usize {
+            bail!("history requires a nonzero row limit and at least {MIN_HISTORY_BYTES} bytes");
+        }
+        let earliest = self
+            .cold
+            .as_ref()
+            .and_then(ColdHistory::earliest)
+            .or_else(|| self.terminal.history_first_point());
+        let losses = self.quota_losses();
+        let prefix = losses.partition_point(|span| earliest.is_none_or(|first| span.end <= first));
+        let truncated = (prefix != 0).then(|| HistoryGap {
+            first: losses[0].first,
+            end: losses[prefix - 1].end,
+            reason: HistoryLoss::Quota,
+        });
+        let mut reply = Control::History(HistoryPage {
+            terminal: request.terminal,
+            earliest,
+            truncated,
+            items: Vec::new(),
+            // Reserve enough space for any real continuation.
+            next: Some(HistoryPoint {
+                anchor: u64::MAX,
+                grapheme: u64::MAX,
+            }),
+        });
+        let mut size = json_size(&reply)?;
+        let Control::History(page) = &mut reply else {
+            unreachable!()
+        };
+        let mut available = self
+            .terminal
+            .logical_history(request.before)
+            .map(HistoryItem::Row)
+            .chain(
+                self.cold
+                    .iter()
+                    .flat_map(|cold| cold.logical_rows(request.before, rows + 1)),
+            )
+            .peekable();
+        let mut lost = losses
+            .into_iter()
+            .skip(prefix)
+            .rev()
+            .filter(|span| request.before.is_none_or(|before| span.first < before))
+            .peekable();
+        let mut candidates = std::iter::from_fn(|| {
+            if let Some(span) = lost.peek()
+                && available
+                    .peek()
+                    .is_none_or(|item| span.first > history_start(item))
+            {
+                let span = lost.next().unwrap();
+                return Some(HistoryItem::Gap(HistoryGap {
+                    first: span.first,
+                    end: request
+                        .before
+                        .map_or(span.end, |before| before.min(span.end)),
+                    reason: HistoryLoss::Quota,
+                }));
+            }
+            available.next()
+        });
+        let mut more = false;
+        let mut oldest = None;
+        for mut item in &mut candidates {
+            if page.items.len() == rows {
+                more = true;
+                break;
+            }
+            let mut item_size = json_size(&item)? + usize::from(!page.items.is_empty());
+            if size + item_size > bytes {
+                more = true;
+                if !page.items.is_empty() {
+                    break;
+                }
+                while size + item_size > bytes {
+                    let HistoryItem::Row(row) = &mut item else {
+                        bail!("a history gap exceeds the requested byte limit");
+                    };
+                    if !drop_first_grapheme(row) {
+                        bail!("a history grapheme exceeds the requested byte limit");
+                    }
+                    item_size = json_size(&item)?;
+                }
+            }
+            oldest = Some(match &item {
+                HistoryItem::Row(row) => row.start,
+                HistoryItem::Gap(gap) => gap.first,
+            });
+            size += item_size;
+            page.items.push(item);
+            if more {
+                break;
+            }
+        }
+        page.items.reverse();
+        page.next = if more { oldest } else { None };
+        let Control::History(page) = reply else {
+            unreachable!()
+        };
+        Ok(page)
+    }
+
     pub(crate) fn hibernation_rows(&self) -> Vec<Row> {
         let available = self.history();
         let mut end = available.end;
@@ -221,4 +366,50 @@ impl Grid {
     pub(crate) fn modes(&self) -> TerminalModes {
         self.terminal.modes()
     }
+}
+
+fn history_start(item: &HistoryItem) -> HistoryPoint {
+    match item {
+        HistoryItem::Row(row) => row.start,
+        HistoryItem::Gap(gap) => gap.first,
+    }
+}
+
+fn json_size(value: &impl serde::Serialize) -> Result<usize> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Count(0);
+    serde_json::to_writer(&mut counter, value)?;
+    Ok(counter.0)
+}
+
+fn drop_first_grapheme(row: &mut HistoryRow) -> bool {
+    if row.start.grapheme + 1 >= row.end_grapheme {
+        return false;
+    }
+    row.start.grapheme += 1;
+    row.runs[0].cells.remove(0);
+    row.runs[0].column += 1;
+    loop {
+        let first = &mut row.runs[0];
+        match first.cells.first() {
+            None => {
+                row.runs.remove(0);
+            }
+            Some(cell) if cell.is_empty() => {
+                first.cells.remove(0);
+                first.column += 1;
+            }
+            _ => break,
+        }
+    }
+    true
 }
