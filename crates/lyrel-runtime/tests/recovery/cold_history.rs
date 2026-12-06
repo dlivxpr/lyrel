@@ -264,7 +264,16 @@ fn anchor_of(items: &[HistoryItem], needle: &str) -> HistoryPoint {
 #[test]
 fn ordinary_eviction_names_the_lost_prefix_and_earliest_readable_anchor() {
     let state = fixture_state();
-    let mut runtime = Runtime::start(state.path());
+    // Keep the entire fixture stream in the Holder journal, even if the PTY
+    // delivers small reads. An output gap would reset the Runtime's grid.
+    let mut runtime = Runtime(
+        Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
+            .arg(state.path())
+            .env("LYREL_NEXT_EVENT_BYTES", "4194304")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let (mut client, terminal, _) = open_fixture(state.path(), false);
     input(&mut client, "records\n");
     wait_visible(&mut client, |c| c.text().contains("records-done"));
@@ -275,6 +284,9 @@ fn ordinary_eviction_names_the_lost_prefix_and_earliest_readable_anchor() {
     };
     input(&mut client, "overflow\n");
     wait_visible(&mut client, |c| c.text().contains("overflow-done"));
+    let screen = client.screen().unwrap();
+    assert_eq!(screen.precision, lyrel_wire::terminal::Precision::Exact);
+    assert_eq!(screen.retained_output.unwrap().first, 0);
     let page = client
         .history_page(HistoryRequest {
             terminal,
