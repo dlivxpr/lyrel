@@ -13,6 +13,36 @@ pub enum PermissionScope {
     InjectPty,
 }
 
+impl PermissionScope {
+    pub const ALL: [Self; 4] = [
+        Self::ReadStatus,
+        Self::DeliverInbox,
+        Self::MutateWorkspace,
+        Self::InjectPty,
+    ];
+
+    pub const DEFAULT_MCP: [Self; 2] = [Self::ReadStatus, Self::DeliverInbox];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadStatus => "read_status",
+            Self::DeliverInbox => "deliver_inbox",
+            Self::MutateWorkspace => "mutate_workspace",
+            Self::InjectPty => "inject_pty",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim() {
+            "read_status" => Some(Self::ReadStatus),
+            "deliver_inbox" => Some(Self::DeliverInbox),
+            "mutate_workspace" => Some(Self::MutateWorkspace),
+            "inject_pty" => Some(Self::InjectPty),
+            _ => None,
+        }
+    }
+}
+
 /// Idempotency contract for a runtime RPC method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -484,6 +514,24 @@ methods! {
         result: json!({
             "type": "object",
             "required": ["snapshot", "events", "cursor", "timed_out"]
+        }),
+    },
+    "agent.list" => {
+        summary: "List unified lifecycle snapshots for all tracked Blocks in this runtime",
+        capabilities: ["v3", "agent", "wait"],
+        permissions: [PermissionScope::ReadStatus],
+        idempotency: Idempotency::ReadOnly,
+        params: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["block_id", "state", "task_gen", "source", "observed_at", "freshness", "cursor"]
+            }
         }),
     },
     "agent.resume_status" => {

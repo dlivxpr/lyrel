@@ -5,6 +5,7 @@ mod commands;
 mod exec;
 mod gui;
 mod keys;
+mod next;
 mod output;
 mod resolve;
 mod screen;

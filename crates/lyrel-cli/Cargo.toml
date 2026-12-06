@@ -23,6 +23,7 @@ lyrel-client = { path = "../lyrel-client" }
 
 anyhow.workspace = true
 serde_json.workspace = true
+uuid = { version = "1.28.0", features = ["v4", "serde"] }
 
 # The command grammar. Not in [workspace.dependencies] because this is its only
 # user, same as the GUI package's own single-user pins (regex, memchr, …).

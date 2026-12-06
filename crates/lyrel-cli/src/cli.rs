@@ -37,6 +37,14 @@ pub struct Cli {
     pub quiet: bool,
 
     #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        help = "Next runtime state directory (defaults to $LYREL_NEXT_STATE_DIR or config dir)"
+    )]
+    pub runtime_dir: Option<std::path::PathBuf>,
+
+    #[arg(
         value_name = "PATH",
         help = "Windows/macOS: launch or activate the GUI, opening a new tab at PATH if given"
     )]
@@ -66,13 +74,6 @@ pub enum LegacyCmd {
 
 #[derive(Debug, Args)]
 pub struct ApiArgs {
-    #[arg(
-        long,
-        global = true,
-        value_name = "DIR",
-        help = "Next runtime state directory (defaults to $LYREL_NEXT_STATE_DIR or config dir)"
-    )]
-    pub runtime_dir: Option<std::path::PathBuf>,
     #[command(subcommand)]
     pub command: ApiCmd,
 }
@@ -101,6 +102,163 @@ pub enum LayoutCmd {
         #[arg(value_name = "FILE")]
         file: std::path::PathBuf,
     },
+    #[command(about = "List Next runtime workspaces and their layout revisions")]
+    List,
+    #[command(about = "Show the authoritative Next v3 Block layout tree for a workspace")]
+    Show {
+        #[arg(value_name = "WORKSPACE_ID")]
+        workspace_id: String,
+    },
+    #[command(about = "Retrieve the stored op_id receipt for a workspace layout mutation")]
+    Receipt {
+        #[arg(value_name = "WORKSPACE_ID")]
+        workspace_id: String,
+        #[arg(value_name = "OP_ID")]
+        op_id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct InboxArgs {
+    #[command(subcommand)]
+    pub command: InboxCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum InboxCmd {
+    #[command(about = "Deliver a structured report to a target Block's bounded FIFO Inbox")]
+    Deliver {
+        #[arg(value_name = "BLOCK_ID")]
+        block_id: String,
+        #[arg(value_name = "BODY")]
+        body: String,
+        #[arg(long, value_name = "KIND")]
+        kind: Option<String>,
+        #[arg(long, value_name = "JSON")]
+        metadata: Option<String>,
+    },
+    #[command(
+        visible_alias = "ls",
+        about = "Read (peek or one-shot --consume) messages from a Block's Inbox"
+    )]
+    Read {
+        #[arg(value_name = "BLOCK_ID")]
+        block_id: Option<String>,
+        #[arg(long, help = "Atomically remove returned messages from the Inbox")]
+        consume: bool,
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    #[command(about = "Explicitly acknowledge and remove messages from a Block's Inbox")]
+    Ack {
+        #[arg(value_name = "BLOCK_ID")]
+        block_id: Option<String>,
+        #[arg(long = "id", value_name = "MSG_ID")]
+        ids: Vec<u64>,
+        #[arg(long, value_name = "MSG_ID")]
+        up_to: Option<u64>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct BlockArgs {
+    #[command(subcommand)]
+    pub command: BlockCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BlockCmd {
+    #[command(about = "List Next v3 workspaces or blocks in a workspace")]
+    List {
+        #[arg(long, value_name = "WORKSPACE_ID")]
+        ws: Option<String>,
+    },
+    #[command(about = "Atomically split an anchor Block (or create the root Block) with op_id idempotency")]
+    Split {
+        #[arg(value_name = "WORKSPACE_ID")]
+        workspace_id: String,
+        #[arg(long, value_name = "BLOCK_ID")]
+        anchor: Option<String>,
+        #[arg(long, value_name = "BLOCK_ID")]
+        block_id: Option<String>,
+        #[arg(long, value_name = "OP_ID")]
+        op_id: Option<String>,
+        #[arg(long, value_name = "REV")]
+        expected_rev: Option<u64>,
+        #[arg(long)]
+        horizontal: bool,
+        #[arg(long)]
+        vertical: bool,
+        #[arg(long)]
+        first: bool,
+        #[arg(long, value_name = "TERM_ID:GEN")]
+        terminal: Option<String>,
+        #[arg(long, value_name = "KIND")]
+        unknown_kind: Option<String>,
+        #[arg(long, value_name = "PAYLOAD")]
+        unknown_payload: Option<String>,
+    },
+    #[command(about = "Atomically move an existing Block relative to an anchor Block")]
+    Move {
+        #[arg(value_name = "WORKSPACE_ID")]
+        workspace_id: String,
+        #[arg(value_name = "BLOCK_ID")]
+        block_id: String,
+        #[arg(long, value_name = "ANCHOR_ID")]
+        anchor: String,
+        #[arg(long, value_name = "OP_ID")]
+        op_id: Option<String>,
+        #[arg(long, value_name = "REV")]
+        expected_rev: Option<u64>,
+        #[arg(long)]
+        horizontal: bool,
+        #[arg(long)]
+        vertical: bool,
+        #[arg(long)]
+        first: bool,
+    },
+    #[command(about = "Atomically close a Block leaf guarded by expected_layout_rev and op_id")]
+    Close {
+        #[arg(value_name = "WORKSPACE_ID")]
+        workspace_id: String,
+        #[arg(value_name = "BLOCK_ID")]
+        block_id: String,
+        #[arg(long, value_name = "OP_ID")]
+        op_id: Option<String>,
+        #[arg(long, value_name = "REV")]
+        expected_rev: Option<u64>,
+    },
+    #[command(subcommand, about = "Manage revocable scoped PTY injection authorization tokens")]
+    PtyToken(PtyTokenCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PtyTokenCmd {
+    #[command(about = "Grant a revocable scoped PTY injection token")]
+    Grant {
+        #[arg(long, value_name = "BLOCK_ID")]
+        block: Option<String>,
+        #[arg(long, value_name = "WORKSPACE_ID")]
+        ws: Option<String>,
+        #[arg(long, value_name = "SECS")]
+        ttl: Option<u64>,
+    },
+    #[command(about = "Revoke an issued PTY injection token")]
+    Revoke {
+        #[arg(value_name = "TOKEN_ID")]
+        token_id: String,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    #[arg(
+        long,
+        visible_alias = "allow",
+        value_name = "SCOPE,...",
+        help = "Comma-separated permission scopes (default: read_status,deliver_inbox; allowed: read_status,deliver_inbox,mutate_workspace,inject_pty)"
+    )]
+    pub scopes: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -114,7 +272,16 @@ pub enum Command {
     #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
     Api(ApiArgs),
 
-    #[command(about = "Validate declarative window shell layout files offline")]
+    #[command(about = "Run the four-permission stdio JSON-RPC 2.0 MCP server backed by Next runtime")]
+    Mcp(McpArgs),
+
+    #[command(about = "Deliver, read, and acknowledge per-Block Agent Inbox messages (Next v3)")]
+    Inbox(InboxArgs),
+
+    #[command(about = "Manage Next v3 host-owned workspace Blocks and PTY injection tokens")]
+    Block(BlockArgs),
+
+    #[command(about = "Validate declarative layouts offline or inspect live Next v3 workspace layouts")]
     Layout(LayoutArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]
@@ -360,6 +527,20 @@ pub struct ExecArgs {
     )]
     pub raw: bool,
 
+    #[arg(
+        long,
+        value_name = "SECRET",
+        help = "Next v3 revocable PTY injection authorization token secret"
+    )]
+    pub pty_token: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "UUID",
+        help = "Next v3 live controller confirmation ID for PTY injection"
+    )]
+    pub confirm_id: Option<String>,
+
     // Joined with spaces and handed to the pane's shell as one line, which is
     // what separates this from `run`: `lyrel exec %3 -- 'make && ls'` means the
     // shell's `&&`, where `run` would look for a program called `make && ls`.
@@ -473,6 +654,58 @@ pub struct SendArgs {
                 arrive as text rather than each running on its own"
     )]
     pub paste: bool,
+
+    #[arg(
+        long,
+        help = "Next v3: explicitly inject bytes into an interactive PTY (fail-closed unless authorized)"
+    )]
+    pub inject_pty: bool,
+
+    #[arg(
+        long,
+        help = "Next v3: submit after draft or PTY injection (enforces draft_wait & alt-screen guard)"
+    )]
+    pub submit: bool,
+
+    #[arg(
+        long,
+        help = "Next v3: deliver a structured draft to a sendable TSP surface or editable Block"
+    )]
+    pub draft: bool,
+
+    #[arg(
+        long,
+        value_name = "SECRET",
+        help = "Next v3: revocable scoped PTY injection authorization token secret"
+    )]
+    pub pty_token: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "UUID",
+        help = "Next v3: approved live controller confirmation ID"
+    )]
+    pub confirm_id: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "MS",
+        help = "Next v3: quiescence wait in milliseconds before --submit"
+    )]
+    pub draft_wait_ms: Option<u64>,
+
+    #[arg(
+        long,
+        help = "Next v3: explicitly allow --submit while the terminal is in alt-screen"
+    )]
+    pub allow_alt_screen: bool,
+
+    #[arg(
+        long,
+        value_name = "KIND",
+        help = "Next v3: optional Inbox message kind"
+    )]
+    pub kind: Option<String>,
 }
 
 /// One resting place a `wait` can end on. Three ontologies meet here, which is
@@ -586,6 +819,21 @@ pub struct WaitArgs {
         help = "Poll every this many milliseconds"
     )]
     pub interval: u64,
+
+    #[arg(
+        long,
+        value_name = "CURSOR",
+        help = "Next v3: atomic event cursor to resume from"
+    )]
+    pub since_cursor: Option<u64>,
+
+    #[arg(
+        long,
+        value_name = "EVENT,...",
+        value_delimiter = ',',
+        help = "Next v3: lifecycle event filter (any, process_exited, turn_completed, block_closed, terminal_hibernated)"
+    )]
+    pub filter: Vec<String>,
 }
 
 #[derive(Debug, Args)]

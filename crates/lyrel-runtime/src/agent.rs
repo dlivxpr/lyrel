@@ -869,6 +869,17 @@ impl AgentHub {
     /// Acquires the lifecycle lock once to capture the current snapshot + cursor
     /// and check/wait for subsequent matching events, so short-lived task exits
     /// never race past subscription setup.
+    pub(crate) fn list_snapshots(&self) -> Vec<BlockLifecycleSnapshot> {
+        let state = self.state.lock().unwrap();
+        let mut out: Vec<BlockLifecycleSnapshot> = state
+            .lifecycles
+            .values()
+            .map(BlockLifecycle::snapshot)
+            .collect();
+        out.sort_by_key(|snap| snap.block_id);
+        out
+    }
+
     pub(crate) fn wait(
         &self,
         block_id: BlockId,
@@ -1280,6 +1291,9 @@ pub(crate) fn handle_agent_request(
         } => Ok(AgentResponse::Wait(
             runtime.agent.wait(block_id, since_cursor, timeout_ms, &filter),
         )),
+        AgentRequest::ListAgents => Ok(AgentResponse::Agents {
+            agents: runtime.agent.list_snapshots(),
+        }),
         AgentRequest::ResumeStatus { terminal } => {
             let handle = runtime
                 .terminal(terminal)

@@ -13,7 +13,7 @@ use lyrel_wire::agent::{
 };
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
-use lyrel_wire::methods::{ApiCatalog, MethodDescriptor};
+use lyrel_wire::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
@@ -492,6 +492,30 @@ impl PushClient {
         }
     }
 
+    pub fn restrict_scopes(&mut self, scopes: &[PermissionScope]) -> Result<Vec<PermissionScope>> {
+        self.wire.send(
+            CONTROL,
+            &Command::RestrictScopes {
+                scopes: scopes.to_vec(),
+            },
+        )?;
+        match self.control()? {
+            Control::ScopesRestricted { scopes } => Ok(scopes),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected ScopesRestricted response")
+            }
+            _ => bail!("expected ScopesRestricted response"),
+        }
+    }
+
+    pub fn list_agents(&mut self) -> Result<Vec<BlockLifecycleSnapshot>> {
+        match self.agent_request(AgentRequest::ListAgents)? {
+            AgentResponse::Agents { agents } => Ok(agents),
+            _ => bail!("expected Agents response"),
+        }
+    }
+
     pub fn resume_status(&mut self, terminal: Terminal) -> Result<ResumeStatus> {
         match self.agent_request(AgentRequest::ResumeStatus { terminal })? {
             AgentResponse::ResumeStatus(status) => Ok(status),
@@ -524,7 +548,24 @@ impl PushClient {
     }
 
     pub fn prefer_managed(runtime: &Path, spec: &ManagedSsh) -> Result<Option<Self>> {
-        let (endpoints, tunnel) = managed_endpoint(runtime, spec, true)?;
+        Self::prefer_managed_with_options(runtime, spec, false, None)
+    }
+
+    pub fn prefer_managed_bootstrap(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        holder: Option<&str>,
+    ) -> Result<Option<Self>> {
+        Self::prefer_managed_with_options(runtime, spec, true, holder)
+    }
+
+    fn prefer_managed_with_options(
+        runtime: &Path,
+        spec: &ManagedSsh,
+        bootstrap: bool,
+        holder: Option<&str>,
+    ) -> Result<Option<Self>> {
+        let (endpoints, tunnel) = managed_endpoint(runtime, spec, true, bootstrap, holder)?;
         let endpoints: lyrel_transport::PublicEndpoints = serde_json::from_slice(&endpoints)
             .context("managed Runtime endpoint unavailable or incompatible")?;
         endpoints

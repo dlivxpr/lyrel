@@ -372,6 +372,7 @@ pub enum AgentRequest {
         #[serde(default)]
         filter: Vec<WaitFilter>,
     },
+    ListAgents,
     ResumeStatus {
         terminal: Terminal,
     },
@@ -413,5 +414,8 @@ pub enum AgentResponse {
     },
     HookRecorded(BlockLifecycleSnapshot),
     Wait(WaitResult),
+    Agents {
+        agents: Vec<BlockLifecycleSnapshot>,
+    },
     ResumeStatus(ResumeStatus),
 }
