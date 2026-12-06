@@ -28,6 +28,8 @@ pub struct SurfaceSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub listen: bool,
+    #[serde(default)]
+    pub sendable: bool,
     pub font: Font,
     pub anchor: u64,
     pub open: bool,
@@ -58,6 +60,8 @@ pub struct Surface {
     pub title: Option<String>,
     pub role: Option<String>,
     pub listen: bool,
+    #[serde(default)]
+    pub sendable: bool,
     pub closable: bool,
     pub font: Font,
     pub anchor: u64,
@@ -104,6 +108,7 @@ impl Surface {
             title: msg.title,
             role: msg.role,
             listen: msg.listen.unwrap_or(true),
+            sendable: msg.sendable.unwrap_or(false),
             closable: msg.closable.unwrap_or(false),
             font: msg.font.unwrap_or_default(),
             anchor,
@@ -145,6 +150,7 @@ impl Surface {
                 closable: Some(false),
                 adopt: None,
                 font: Some(Font::Sans),
+                sendable: Some(false),
             },
             fold_start,
         );
@@ -524,6 +530,7 @@ impl Surface {
             title: self.title.clone(),
             role: self.role.clone(),
             listen: self.listen,
+            sendable: self.sendable,
             font: self.font,
             anchor: self.anchor,
             open: self.open,

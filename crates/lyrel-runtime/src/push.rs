@@ -547,12 +547,32 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                     }
                     Command::Workspace(request) => {
                         reply = Some(
-                            match runtime.workspaces.lock().unwrap().handle(request) {
+                            match runtime
+                                .workspaces
+                                .lock()
+                                .unwrap()
+                                .handle(request, &runtime.agent)
+                            {
                                 Ok(response) => Control::Workspace(response),
                                 Err(error) => Control::Reply(Runtime::error(
                                     "WorkspaceOperationFailed",
                                     format!("{error:#}"),
                                 )),
+                            },
+                        );
+                    }
+                    Command::Agent(request) => {
+                        reply = Some(
+                            match crate::agent::handle_agent_request(
+                                runtime,
+                                id,
+                                view.as_ref(),
+                                request,
+                            ) {
+                                Ok(response) => Control::Agent(response),
+                                Err((code, message)) => {
+                                    Control::Reply(Runtime::error(code, message))
+                                }
                             },
                         );
                     }

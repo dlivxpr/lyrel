@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::agent::{
+    AgentRequest, AgentResponse, BlockActivityState, BlockLifecycleSnapshot, InboxSnapshot,
+    PtyTokenGrant, PtyTokenScope, ResumeStatus, SendMode, SendOutcome, SenderIdentity, WaitFilter,
+    WaitResult,
+};
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::methods::{ApiCatalog, MethodDescriptor};
@@ -19,7 +24,7 @@ use lyrel_wire::terminal::{
     Terminal, ViewportResources,
 };
 use lyrel_wire::workspace::{
-    OpReceipt, WorkspaceId, WorkspaceLayout, WorkspaceMutation, WorkspaceRequest,
+    BlockId, OpReceipt, WorkspaceId, WorkspaceLayout, WorkspaceMutation, WorkspaceRequest,
     WorkspaceResponse, WorkspaceSummary,
 };
 
@@ -304,6 +309,193 @@ impl PushClient {
         })? {
             WorkspaceResponse::ReceiptLookup { receipt } => Ok(receipt),
             _ => bail!("expected workspace receipt lookup"),
+        }
+    }
+
+    pub fn agent_request(&mut self, request: AgentRequest) -> Result<AgentResponse> {
+        self.wire.send(CONTROL, &Command::Agent(request))?;
+        match self.control()? {
+            Control::Agent(response) => Ok(response),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected agent response")
+            }
+            _ => bail!("expected agent response"),
+        }
+    }
+
+    pub fn inbox_deliver(
+        &mut self,
+        target_block: BlockId,
+        body: impl Into<String>,
+        kind: Option<String>,
+        metadata: Option<serde_json::Value>,
+    ) -> Result<(u64, u64, SenderIdentity)> {
+        match self.agent_request(AgentRequest::InboxDeliver {
+            target_block,
+            body: body.into(),
+            kind,
+            metadata,
+        })? {
+            AgentResponse::InboxDelivered {
+                message_id,
+                dropped_count,
+                sender,
+            } => Ok((message_id, dropped_count, sender)),
+            _ => bail!("expected InboxDelivered response"),
+        }
+    }
+
+    pub fn inbox_read(
+        &mut self,
+        block_id: BlockId,
+        consume: bool,
+        limit: Option<usize>,
+    ) -> Result<InboxSnapshot> {
+        match self.agent_request(AgentRequest::InboxRead {
+            block_id,
+            consume,
+            limit,
+        })? {
+            AgentResponse::Inbox(snapshot) => Ok(snapshot),
+            _ => bail!("expected Inbox response"),
+        }
+    }
+
+    pub fn inbox_ack(
+        &mut self,
+        block_id: BlockId,
+        message_ids: Vec<u64>,
+        up_to_id: Option<u64>,
+    ) -> Result<(usize, usize)> {
+        match self.agent_request(AgentRequest::InboxAck {
+            block_id,
+            message_ids,
+            up_to_id,
+        })? {
+            AgentResponse::InboxAcked { acked, remaining } => Ok((acked, remaining)),
+            _ => bail!("expected InboxAcked response"),
+        }
+    }
+
+    pub fn agent_send(
+        &mut self,
+        target_block: BlockId,
+        text: impl Into<String>,
+        mode: SendMode,
+    ) -> Result<SendOutcome> {
+        match self.agent_request(AgentRequest::Send {
+            target_block,
+            text: text.into(),
+            mode,
+        })? {
+            AgentResponse::Sent(outcome) => Ok(outcome),
+            _ => bail!("expected Sent response"),
+        }
+    }
+
+    pub fn grant_pty_token(
+        &mut self,
+        scope: PtyTokenScope,
+        ttl_secs: Option<u64>,
+    ) -> Result<PtyTokenGrant> {
+        match self.agent_request(AgentRequest::GrantPtyToken { scope, ttl_secs })? {
+            AgentResponse::PtyTokenGranted(grant) => Ok(grant),
+            _ => bail!("expected PtyTokenGranted response"),
+        }
+    }
+
+    pub fn revoke_pty_token(&mut self, token_id: uuid::Uuid) -> Result<bool> {
+        match self.agent_request(AgentRequest::RevokePtyToken { token_id })? {
+            AgentResponse::PtyTokenRevoked { revoked } => Ok(revoked),
+            _ => bail!("expected PtyTokenRevoked response"),
+        }
+    }
+
+    pub fn request_pty_confirm(
+        &mut self,
+        target_block: BlockId,
+        submit: bool,
+        preview: impl Into<String>,
+    ) -> Result<uuid::Uuid> {
+        match self.agent_request(AgentRequest::RequestPtyConfirm {
+            target_block,
+            submit,
+            preview: preview.into(),
+        })? {
+            AgentResponse::PtyConfirmRequested { confirm_id } => Ok(confirm_id),
+            _ => bail!("expected PtyConfirmRequested response"),
+        }
+    }
+
+    pub fn respond_pty_confirm(&mut self, confirm_id: uuid::Uuid, approved: bool) -> Result<bool> {
+        match self.agent_request(AgentRequest::RespondPtyConfirm {
+            confirm_id,
+            approved,
+        })? {
+            AgentResponse::PtyConfirmResponded { approved, .. } => Ok(approved),
+            _ => bail!("expected PtyConfirmResponded response"),
+        }
+    }
+
+    pub fn register_editable_draft(&mut self, block_id: BlockId) -> Result<()> {
+        match self.agent_request(AgentRequest::RegisterEditableDraft { block_id })? {
+            AgentResponse::EditableDraftRegistered { .. } => Ok(()),
+            _ => bail!("expected EditableDraftRegistered response"),
+        }
+    }
+
+    pub fn read_editable_draft(&mut self, block_id: BlockId) -> Result<(String, bool)> {
+        match self.agent_request(AgentRequest::ReadEditableDraft { block_id })? {
+            AgentResponse::EditableDraft {
+                text, submitted, ..
+            } => Ok((text, submitted)),
+            _ => bail!("expected EditableDraft response"),
+        }
+    }
+
+    pub fn report_hook(
+        &mut self,
+        block_id: BlockId,
+        state: BlockActivityState,
+        message: Option<String>,
+        exit_code: Option<i32>,
+        turn_completed: bool,
+    ) -> Result<BlockLifecycleSnapshot> {
+        match self.agent_request(AgentRequest::ReportHook {
+            block_id,
+            state,
+            message,
+            exit_code,
+            turn_completed,
+        })? {
+            AgentResponse::HookRecorded(snap) => Ok(snap),
+            _ => bail!("expected HookRecorded response"),
+        }
+    }
+
+    pub fn agent_wait(
+        &mut self,
+        block_id: BlockId,
+        since_cursor: Option<u64>,
+        timeout_ms: u64,
+        filter: Vec<WaitFilter>,
+    ) -> Result<WaitResult> {
+        match self.agent_request(AgentRequest::Wait {
+            block_id,
+            since_cursor,
+            timeout_ms,
+            filter,
+        })? {
+            AgentResponse::Wait(result) => Ok(result),
+            _ => bail!("expected Wait response"),
+        }
+    }
+
+    pub fn resume_status(&mut self, terminal: Terminal) -> Result<ResumeStatus> {
+        match self.agent_request(AgentRequest::ResumeStatus { terminal })? {
+            AgentResponse::ResumeStatus(status) => Ok(status),
+            _ => bail!("expected ResumeStatus response"),
         }
     }
 
