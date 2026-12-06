@@ -1,5 +1,9 @@
 //! The independently built Next terminal client.
 
+#[cfg(target_os = "linux")]
+mod image_mapping;
+#[cfg(target_os = "linux")]
+pub use image_mapping::ImageMapping;
 mod file_writer;
 mod push;
 pub use file_writer::FileWriter;

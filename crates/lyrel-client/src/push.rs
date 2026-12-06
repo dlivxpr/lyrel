@@ -10,16 +10,18 @@ use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, FRAGMENT_BYTES, MAX_STREAMED_FILE,
+    Event, EventCursor, FRAGMENT_BYTES, ImageHeader, MAX_STREAMED_FILE,
 };
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, Frame, ManagedSsh, Row, Screen, Size, Terminal,
-    ViewportResources,
+    ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
+    Terminal, ViewportResources,
 };
 
 use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
+const INPUT_WINDOW: usize = 256 * 1024;
+const INPUT_QUANTUM: usize = 4 * FRAGMENT_BYTES;
 
 pub enum PushNotice {
     Display {
@@ -32,6 +34,11 @@ pub enum PushNotice {
         outcome: Result<Reply>,
         peak_in_flight: usize,
     },
+    Image {
+        image: ImageRef,
+        outcome: Result<ResourceContent>,
+    },
+    MappingWithdrawn(uuid::Uuid),
 }
 
 enum Incoming {
@@ -39,6 +46,8 @@ enum Incoming {
     Display(Display),
     Event(Event),
     Input(ClientResponse),
+    Image(ImageRef, Result<ResourceContent>),
+    ImageProgress,
 }
 
 struct Upload {
@@ -50,6 +59,13 @@ struct Upload {
     peak: usize,
     finished: bool,
     next_fragment: Instant,
+}
+
+struct Download {
+    image: ImageRef,
+    header: Option<ImageHeader>,
+    pixels: Vec<u8>,
+    acknowledged: usize,
 }
 
 /// The renderer consumes notices on the same connection as its input.
@@ -66,7 +82,11 @@ pub struct PushClient {
     delivered_event: Option<EventCursor>,
     recovering: bool,
     input_requests: usize,
+    pending_input: VecDeque<Vec<u8>>,
+    pending_input_bytes: usize,
+    input_deficit: usize,
     upload: Option<Upload>,
+    download: Option<Download>,
     _tunnel: Option<Tunnel>,
     attachment_id: Option<uuid::Uuid>,
 }
@@ -126,7 +146,11 @@ impl PushClient {
             delivered_event: None,
             recovering: false,
             input_requests: 0,
+            pending_input: VecDeque::new(),
+            pending_input_bytes: 0,
+            input_deficit: 0,
             upload: None,
+            download: None,
             _tunnel: tunnel,
             attachment_id: None,
         })
@@ -166,6 +190,7 @@ impl PushClient {
     }
 
     pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        self.flush_input(usize::MAX)?;
         self.wire.send(CONTROL, &Command::Request(request))?;
         match self.control()? {
             Control::Reply(response) => check_response(response),
@@ -174,13 +199,34 @@ impl PushClient {
     }
 
     pub fn send_input(&mut self, bytes: Vec<u8>) -> Result<()> {
-        if self.input_requests >= 64 {
-            bail!("Too many unconfirmed terminal input requests");
+        if self.input_requests + self.pending_input.len() >= 64
+            || self.pending_input_bytes.saturating_add(bytes.len()) > INPUT_WINDOW
+        {
+            bail!("Terminal input queue is full");
         }
-        self.wire
-            .send(CONTROL, &Command::Request(ClientRequest::Input(bytes)))?;
-        self.input_requests += 1;
+        self.pending_input_bytes += bytes.len();
+        self.pending_input.push_back(bytes);
         Ok(())
+    }
+
+    fn flush_input(&mut self, mut deficit: usize) -> Result<usize> {
+        while let Some(bytes) = self.pending_input.front() {
+            let cost = bytes.len().max(1);
+            if deficit < cost {
+                break;
+            }
+            let bytes = self.pending_input.pop_front().unwrap();
+            deficit -= cost;
+            self.pending_input_bytes -= bytes.len();
+            self.wire
+                .send(CONTROL, &Command::Request(ClientRequest::Input(bytes)))?;
+            self.input_requests += 1;
+        }
+        Ok(if self.pending_input.is_empty() {
+            0
+        } else {
+            deficit
+        })
     }
 
     pub fn start_save(
@@ -290,16 +336,11 @@ impl PushClient {
 
     pub fn next(&mut self, timeout: Duration) -> Result<Option<PushNotice>> {
         let deadline = Instant::now() + timeout;
-        // The bulk class receives at most four fragments per turn. The owner
-        // polls interactive commands between turns, and each fragment is
-        // bounded by the advertised receiver window.
-        let mut pumped = false;
-        for _ in 0..4 {
-            if !self.send_bulk()? {
-                break;
-            }
-            pumped = true;
-        }
+        // Each round apportions bytes four to one between input and file data.
+        // Input can carry its remaining deficit into the next round. The bulk
+        // quantum equals one full fragment, so a ready fragment fits in one round.
+        self.input_deficit = self.flush_input(self.input_deficit + INPUT_QUANTUM)?;
+        let pumped = self.send_bulk()?;
         let deadline = if pumped {
             deadline.min(Instant::now() + Duration::from_millis(1))
         } else {
@@ -315,6 +356,10 @@ impl PushClient {
             };
             match incoming {
                 Incoming::Input(response) => return Ok(Some(PushNotice::Input(response))),
+                Incoming::Image(image, outcome) => {
+                    return Ok(Some(PushNotice::Image { image, outcome }));
+                }
+                Incoming::ImageProgress => continue,
                 Incoming::Event(event) => {
                     let previous = self.delivered_event.context("event before attachment")?;
                     if event.cursor.stream != previous.stream
@@ -350,6 +395,9 @@ impl PushClient {
                 }
                 Incoming::Control(Control::Probe(nonce)) => {
                     self.wire.send(CONTROL, &Command::Pong(nonce))?
+                }
+                Incoming::Control(Control::MappingWithdrawn(lease)) => {
+                    return Ok(Some(PushNotice::MappingWithdrawn(lease)));
                 }
                 Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
                     self.input_requests -= 1;
@@ -409,6 +457,64 @@ impl PushClient {
         &self.resources
     }
 
+    pub fn start_image(&mut self, image: ImageRef) -> Result<bool> {
+        if self.download.is_some() {
+            return Ok(false);
+        }
+        self.wire.send(CONTROL, &Command::ReadImage(image))?;
+        self.download = Some(Download {
+            image,
+            header: None,
+            pixels: Vec::new(),
+            acknowledged: 0,
+        });
+        Ok(true)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn offer_mapping(&mut self, image: ImageRef) -> Result<Option<lyrel_wire::push::MapOffer>> {
+        if self._tunnel.is_some() {
+            return Ok(None);
+        }
+        let (_challenge, proof) = crate::image_mapping::proof()?;
+        self.wire
+            .send(CONTROL, &Command::OfferMapping { image, proof })?;
+        match self.control()? {
+            Control::Mapping(offer) => Ok(offer),
+            _ => bail!("expected a terminal image mapping offer"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn accept_mapping(
+        &mut self,
+        offer: lyrel_wire::push::MapOffer,
+    ) -> Result<Option<crate::ImageMapping>> {
+        self.wire.send(CONTROL, &Command::AcceptMapping(offer.id))?;
+        match self.control()? {
+            Control::MappingAccepted { id, file } if id == offer.id => {
+                let Some(file) = file else {
+                    return Ok(None);
+                };
+                match crate::ImageMapping::open(offer, file) {
+                    Ok(mapping) => Ok(Some(mapping)),
+                    Err(error) => {
+                        self.wire.send(CONTROL, &Command::Unmap(id))?;
+                        Err(error)
+                    }
+                }
+            }
+            _ => bail!("expected terminal image mapping acceptance"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn release_mapping(&mut self, mapping: crate::ImageMapping) -> Result<()> {
+        let id = mapping.lease;
+        drop(mapping);
+        Ok(self.wire.send(CONTROL, &Command::Unmap(id))?)
+    }
+
     pub fn resource(
         &mut self,
         resource: lyrel_wire::terminal::ResourceId,
@@ -438,9 +544,76 @@ impl PushClient {
             return Ok(None);
         };
         Ok(Some(match channel {
-            CONTROL => Incoming::Control(decode_payload(payload)?),
+            CONTROL => match decode_payload(payload)? {
+                Control::Image { image, result } => {
+                    let download = self
+                        .download
+                        .as_mut()
+                        .filter(|download| download.image == image)
+                        .context("unsolicited terminal image")?;
+                    match result {
+                        Ok(header) => {
+                            if download.header.is_some()
+                                || !matches!(header.channels, 3 | 4)
+                                || header.bytes == 0
+                                || header.bytes > lyrel_wire::holder::CHECKPOINT_BYTES
+                                || header
+                                    .width
+                                    .checked_mul(header.height)
+                                    .and_then(|px| px.checked_mul(header.channels as usize))
+                                    != Some(header.bytes)
+                            {
+                                bail!("invalid image dimensions or length");
+                            }
+                            download.pixels = Vec::with_capacity(header.bytes);
+                            download.header = Some(header);
+                            Incoming::ImageProgress
+                        }
+                        Err(error) => {
+                            self.download = None;
+                            Incoming::Image(image, Err(anyhow::anyhow!(error)))
+                        }
+                    }
+                }
+                control => Incoming::Control(control),
+            },
             DISPLAY => Incoming::Display(decode_payload(payload)?),
             EVENTS => Incoming::Event(decode_payload(payload)?),
+            BULK => {
+                let download = self
+                    .download
+                    .as_mut()
+                    .context("unsolicited terminal image fragment")?;
+                let header = download
+                    .header
+                    .context("image fragment before its header")?;
+                if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
+                    bail!("invalid terminal image fragment length");
+                }
+                download.pixels.extend_from_slice(payload);
+                let received = download.pixels.len();
+                if received == header.bytes
+                    || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                {
+                    self.wire
+                        .send(CONTROL, &Command::ImageCredit { received })?;
+                    download.acknowledged = received;
+                }
+                if received == header.bytes {
+                    let download = self.download.take().unwrap();
+                    Incoming::Image(
+                        download.image,
+                        Ok(ResourceContent::Pixels {
+                            width: header.width,
+                            height: header.height,
+                            channels: header.channels,
+                            bytes: download.pixels,
+                        }),
+                    )
+                } else {
+                    Incoming::ImageProgress
+                }
+            }
             _ => bail!("unknown terminal channel {channel}"),
         }))
     }
@@ -448,9 +621,15 @@ impl PushClient {
     fn control(&mut self) -> Result<Control> {
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
         while let Some(incoming) = self.receive(deadline)? {
+            if matches!(incoming, Incoming::ImageProgress) {
+                continue;
+            }
             match incoming {
                 Incoming::Control(Control::Probe(nonce)) => {
                     self.wire.send(CONTROL, &Command::Pong(nonce))?
+                }
+                Incoming::Control(control @ Control::MappingWithdrawn(_)) => {
+                    self.notices.push_back(Incoming::Control(control));
                 }
                 Incoming::Control(Control::Reply(response)) if self.input_requests > 0 => {
                     self.input_requests -= 1;

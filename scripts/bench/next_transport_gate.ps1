@@ -56,6 +56,10 @@ exec /usr/sbin/sshd -D -e -h /tmp/gate-host -o PasswordAuthentication=no -o KbdI
     docker exec $Container chmod 755 "$Remote/lyrel-runtime" "$Remote/lyrel-holder"
     docker exec -d --user fixture -e LYREL_NEXT_TRANSFER_TRACE=1 $Container sh -ec "exec '$Remote/lyrel-runtime' '$Remote/state' '$Remote/lyrel-holder' >'$Remote/runtime.log' 2>&1"
     docker exec --user fixture $Container timeout 5 sh -ec "until test -s '$Remote/state/terminal-runtime-v2.json'; do sleep .05; done"
+    # One inbound and one outbound envelope per v2 client, with 32 admitted clients.
+    $ConnectionBudget = 2 * (8MB + 11)
+    $RuntimeBudget = 32 * $ConnectionBudget
+    "wire_connection_budget=$ConnectionBudget wire_runtime_budget=$RuntimeBudget"
     $Draft = Join-Path $Fixture 'draft.bin'
     $Bytes = [byte[]]::new(4MB)
     [Random]::new(610).NextBytes($Bytes)
@@ -76,7 +80,8 @@ exec /usr/sbin/sshd -D -e -h /tmp/gate-host -o PasswordAuthentication=no -o KbdI
     if (-not $Process.WaitForExit(45000)) { $Process.Kill(); throw 'Native gate timed out' }
     Get-Content (Join-Path $Fixture 'window.out')
     Get-Content (Join-Path $Fixture 'window.err')
-    docker exec $Container cat "$Remote/runtime.log"
+    $RuntimeLog = @(docker exec $Container cat "$Remote/runtime.log")
+    $RuntimeLog
     if ($Process.ExitCode -ne 0) { exit $Process.ExitCode }
     $Expected = (Get-FileHash $Draft -Algorithm SHA256).Hash.ToLowerInvariant()
     $Actual = @(docker exec --user fixture $Container sh -c "sha256sum '$Remote'/save-*.bin")
@@ -84,6 +89,14 @@ exec /usr/sbin/sshd -D -e -h /tmp/gate-host -o PasswordAuthentication=no -o KbdI
         throw 'Remote saved bytes failed digest verification'
     }
     $Actual
+    $Peaks = @($RuntimeLog | Select-String 'wire_connection_peak=(\d+) wire_runtime_peak=(\d+)')
+    if ($Peaks.Count -lt 2) { throw 'Both Runtime connections must report wire queue peaks' }
+    foreach ($Peak in $Peaks) {
+        $Match = $Peak.Matches[0]
+        if ([long]$Match.Groups[1].Value -gt $ConnectionBudget -or [long]$Match.Groups[2].Value -gt $RuntimeBudget) {
+            throw 'Runtime wire queue exceeded its budget'
+        }
+    }
 } finally {
     if ($Started) { docker rm -f $Container | Out-Null }
     $env:LYREL_CONFIG_DIR = $OldConfig

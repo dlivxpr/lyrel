@@ -37,6 +37,16 @@ pub enum Command {
         candidate: FileVersion,
     },
     FinishSave(Uuid),
+    ReadImage(crate::terminal::ImageRef),
+    ImageCredit {
+        received: usize,
+    },
+    OfferMapping {
+        image: crate::terminal::ImageRef,
+        proof: MapProof,
+    },
+    AcceptMapping(Uuid),
+    Unmap(Uuid),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -44,8 +54,54 @@ pub enum Control {
     Probe(Uuid),
     Attached(Attachment),
     Reply(ClientResponse),
-    SaveProgress { id: Uuid, received: u64 },
-    SaveFinished { id: Uuid, response: ClientResponse },
+    SaveProgress {
+        id: Uuid,
+        received: u64,
+    },
+    SaveFinished {
+        id: Uuid,
+        response: ClientResponse,
+    },
+    Image {
+        image: crate::terminal::ImageRef,
+        result: Result<ImageHeader, String>,
+    },
+    Mapping(Option<MapOffer>),
+    MappingAccepted {
+        id: Uuid,
+        file: Option<MappedFile>,
+    },
+    MappingWithdrawn(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImageHeader {
+    pub width: usize,
+    pub height: usize,
+    pub channels: u8,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapProof {
+    pub pid: u32,
+    pub fd: i32,
+    pub nonce: Uuid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapOffer {
+    pub id: Uuid,
+    pub image: crate::terminal::ImageRef,
+    pub header: ImageHeader,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MappedFile {
+    pub pid: u32,
+    pub fd: i32,
+    pub device: u64,
+    pub inode: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

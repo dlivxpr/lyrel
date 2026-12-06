@@ -6468,8 +6468,10 @@ name = "lyrel-client"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "libc",
  "lyrel-transport",
  "lyrel-wire",
+ "memmap2",
  "serde_json",
  "uuid",
 ]

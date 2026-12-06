@@ -1,7 +1,7 @@
 //! Authenticated loopback transport for Next terminals.
 mod mux;
 
-pub use mux::Mux;
+pub use mux::{CONNECTION_QUEUE_LIMIT, Mux, QueuePeak};
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};

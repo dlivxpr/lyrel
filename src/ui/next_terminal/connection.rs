@@ -265,7 +265,7 @@ fn serve(
     if let TerminalClient::Legacy(client) = &mut client {
         client.update()?;
     }
-    publish(&mut client, updates, &mut previous, &painted)?;
+    publish(&mut client, updates, &mut previous, &painted, None)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
     loop {
@@ -374,7 +374,7 @@ fn serve(
                         client.request(ClientRequest::TakeControl)?;
                         client.request(ClientRequest::Resize(size))?;
                         previous = None;
-                        publish(client, updates, &mut previous, &painted)?;
+                        publish(client, updates, &mut previous, &painted, None)?;
                     }
                     Ok(ClientResponse::History { rows, .. }) => {
                         updates.send_blocking(Event::History(rows))?
@@ -407,7 +407,7 @@ fn serve(
                 }
             } else if matches!(client, TerminalClient::Push(_)) || Instant::now() >= next_frame {
                 match update(client, updates, &mut resume, &painted) {
-                    Ok(()) => publish(client, updates, &mut previous, &painted)?,
+                    Ok(image) => publish(client, updates, &mut previous, &painted, image)?,
                     Err(error) => {
                         pending = None;
                         previous = None;
@@ -441,7 +441,7 @@ fn serve(
                 Ok(mut client) => {
                     updates.send_blocking(Event::Reconnected)?;
                     painted = Arc::default();
-                    publish(&mut client, updates, &mut previous, &painted)?;
+                    publish(&mut client, updates, &mut previous, &painted, None)?;
                     pending = Some(client);
                 }
                 Err(_) => {}
@@ -457,15 +457,22 @@ fn publish(
     updates: &Sender<Event>,
     previous: &mut Option<(u64, Arc<Graphics>)>,
     painted: &Arc<Painted>,
+    image: Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>,
 ) -> Result<()> {
     let Some(screen) = client
         .screen()
-        .filter(|screen| previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev))
+        .filter(|screen| {
+            image.is_some() || previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev)
+        })
         .cloned()
     else {
         return Ok(());
     };
-    let graphics = Graphics::read(client, previous.as_ref().map(|(_, graphics)| graphics));
+    let graphics = Graphics::read(
+        client,
+        previous.as_ref().map(|(_, graphics)| graphics),
+        image,
+    );
     *previous = Some((screen.rev, graphics.clone()));
     let painted = matches!(client, TerminalClient::Push(_)).then(|| painted.clone());
     updates.send_blocking(Event::Frame(
@@ -482,9 +489,12 @@ fn update(
     updates: &Sender<Event>,
     resume: &mut Option<EventCursor>,
     painted: &Painted,
-) -> Result<()> {
+) -> Result<Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>> {
     let client = match client {
-        TerminalClient::Legacy(client) => return client.update(),
+        TerminalClient::Legacy(client) => {
+            client.update()?;
+            return Ok(None);
+        }
         TerminalClient::Push(client) => client,
     };
     let revision = painted.take();
@@ -504,6 +514,10 @@ fn update(
                 _ => "The result of the terminal write is unknown. It was not retried.".into(),
             }))?
         }
+        Some(PushNotice::Image {
+            image,
+            outcome: Ok(content),
+        }) => return Ok(Some((image, content))),
         #[cfg(feature = "test-support")]
         Some(PushNotice::Save {
             id,
@@ -521,7 +535,7 @@ fn update(
         }) => updates.send_blocking(Event::Error(format!("{error:#}")))?,
         _ => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(in crate::ui) fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {

@@ -303,6 +303,10 @@ impl Attached {
                         }
                         PushNotice::Input(response) => show(response)?,
                         PushNotice::Save { outcome, .. } => show_file(outcome?)?,
+                        PushNotice::Image { outcome, .. } => {
+                            outcome?;
+                        }
+                        PushNotice::MappingWithdrawn(_) => {}
                     }
                 }
                 Ok(())

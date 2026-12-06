@@ -2,6 +2,9 @@ mod bare;
 mod continuity;
 mod grid;
 mod group;
+#[cfg(target_os = "linux")]
+mod image_mapping;
+mod image_transfer;
 mod local;
 mod push;
 mod resources;
@@ -31,6 +34,8 @@ use lyrel_wire::terminal::{
 use store::{CATALOG, Catalog};
 use uuid::Uuid;
 
+const MAX_CLIENTS: usize = 32;
+
 struct Runtime {
     root: PathBuf,
     holder: PathBuf,
@@ -43,6 +48,10 @@ struct Runtime {
     saves: Mutex<saves::Saves>,
     staged_bytes: AtomicUsize,
     staged_peak: AtomicUsize,
+    transport_peak: Arc<lyrel_transport::QueuePeak>,
+    image_bytes: AtomicUsize,
+    #[cfg(target_os = "linux")]
+    mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
     stopping: AtomicBool,
     clients: AtomicUsize,
@@ -694,6 +703,10 @@ fn run() -> Result<()> {
         saves: Mutex::new(saves),
         staged_bytes: AtomicUsize::new(0),
         staged_peak: AtomicUsize::new(0),
+        transport_peak: Arc::default(),
+        image_bytes: AtomicUsize::new(0),
+        #[cfg(target_os = "linux")]
+        mappings: Mutex::default(),
         catalog: Mutex::new(catalog),
         terminals: Mutex::new(terminals),
         stopping: AtomicBool::new(false),
@@ -751,7 +764,7 @@ fn accept(
 ) -> Result<bool> {
     match listener.accept() {
         Ok((stream, _)) => {
-            if runtime.clients.load(Ordering::Acquire) < 32 {
+            if runtime.clients.load(Ordering::Acquire) < MAX_CLIENTS {
                 let shared = Arc::clone(runtime);
                 let endpoint = endpoint.clone();
                 runtime.clients.fetch_add(1, Ordering::AcqRel);

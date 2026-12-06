@@ -94,9 +94,32 @@ impl Grid {
     pub fn resource(&self, id: ResourceId) -> Option<ResourceContent> {
         self.terminal.graphics.resource(id)
     }
+    pub fn image(&self, image: lyrel_wire::terminal::ImageRef) -> Option<ImagePixels> {
+        self.terminal.graphics.image(image).map(ImagePixels)
+    }
     pub fn resources(&self, size: Size, rows: &[Row]) -> ViewportResources {
         self.terminal
             .graphics
             .viewport(size, self.history().end, rows)
+    }
+}
+
+pub struct ImagePixels(std::sync::Arc<rio_graphics::GraphicData>);
+
+impl ImagePixels {
+    pub fn width(&self) -> usize {
+        self.0.width
+    }
+    pub fn height(&self) -> usize {
+        self.0.height
+    }
+    pub fn channels(&self) -> u8 {
+        match self.0.color_type {
+            rio_graphics::ColorType::Rgb => 3,
+            rio_graphics::ColorType::Rgba => 4,
+        }
+    }
+    pub fn pixels(&self) -> &[u8] {
+        &self.0.pixels
     }
 }
