@@ -25,8 +25,10 @@ impl ImageMapping {
 
     pub(crate) fn open(offer: MapOffer, descriptor: MappedFile) -> Result<Self> {
         let address = usize::try_from(descriptor.device)?;
-        ensure!(descriptor.pid == std::process::id() && descriptor.fd == -1 && address != 0,
-            "terminal image mapping does not belong to this client");
+        ensure!(
+            descriptor.pid == std::process::id() && descriptor.fd == -1 && address != 0,
+            "terminal image mapping does not belong to this client"
+        );
         let len = offer
             .header
             .bytes
@@ -34,11 +36,18 @@ impl ImageMapping {
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         let raw = address as RawHandle;
         let view = View::read(raw, len)?;
-        ensure!(view.matches_prefix(offer.id.as_bytes()), "terminal image mapping lease changed");
+        ensure!(
+            view.matches_prefix(offer.id.as_bytes()),
+            "terminal image mapping lease changed"
+        );
         // SAFETY: the private lease UUID identifies this fresh handle duplicated
         // into the receiving process. The view keeps its own section reference.
         drop(unsafe { OwnedHandle::from_raw_handle(raw) });
-        Ok(Self { lease: offer.id, header: offer.header, view })
+        Ok(Self {
+            lease: offer.id,
+            header: offer.header,
+            view,
+        })
     }
 }
 
@@ -46,5 +55,12 @@ pub(crate) fn proof() -> io::Result<(OwnedHandle, MapProof)> {
     let nonce = Uuid::new_v4();
     let challenge = windows_mapping::section(nonce.as_bytes(), &[])?;
     let fd = i32::try_from(challenge.as_raw_handle() as usize).map_err(io::Error::other)?;
-    Ok((challenge, MapProof { pid: std::process::id(), fd, nonce }))
+    Ok((
+        challenge,
+        MapProof {
+            pid: std::process::id(),
+            fd,
+            nonce,
+        },
+    ))
 }

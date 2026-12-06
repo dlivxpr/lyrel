@@ -90,7 +90,9 @@ fn image_follows_its_text_through_primary_reflow() {
     let wide = Size { cols: 12, rows: 8 };
     let narrow = Size { cols: 6, rows: 8 };
     let mut grid = Grid::new(wide, 1000);
-    grid.advance(b"abcdefghij\r\nab\x1b_Ga=T,f=32,s=1,v=1,i=31,c=1,r=1,C=1,q=2;EQAA/w==\x1b\\marker");
+    grid.advance(
+        b"abcdefghij\r\nab\x1b_Ga=T,f=32,s=1,v=1,i=31,c=1,r=1,C=1,q=2;EQAA/w==\x1b\\marker",
+    );
     let placement = |grid: &Grid, size| {
         let rows = grid.rows(size);
         let resources = grid.resources(size, &rows);

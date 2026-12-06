@@ -13,12 +13,17 @@ pub(super) struct Peer {
     handle: OwnedHandle,
 }
 
-pub(super) fn verified_peer(local: SocketAddr, remote: SocketAddr, proof: &MapProof) -> Option<Peer> {
+pub(super) fn verified_peer(
+    local: SocketAddr,
+    remote: SocketAddr,
+    proof: &MapProof,
+) -> Option<Peer> {
     if proof.pid == 0 || proof.fd <= 0 {
         return None;
     }
     let handle = windows_mapping::peer_process(proof.pid, remote, local)?;
-    let challenge = windows_mapping::read_peer_section(&handle, proof.fd as usize as RawHandle).ok()?;
+    let challenge =
+        windows_mapping::read_peer_section(&handle, proof.fd as usize as RawHandle).ok()?;
     let view = View::read(challenge.as_raw_handle(), 16).ok()?;
     view.matches_prefix(proof.nonce.as_bytes()).then_some(Peer {
         pid: proof.pid,

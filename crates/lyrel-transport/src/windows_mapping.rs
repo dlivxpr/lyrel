@@ -21,10 +21,20 @@ use windows_sys::Win32::System::Threading::{
 
 pub fn section(prefix: &[u8], data: &[u8]) -> io::Result<OwnedHandle> {
     let len = prefix.len() + data.len();
-    let size = u32::try_from(len).ok().filter(|&n| n != 0).ok_or(io::ErrorKind::InvalidInput)?;
+    let size = u32::try_from(len)
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or(io::ErrorKind::InvalidInput)?;
     // SAFETY: null name and attributes request a private, non-inheritable section.
     let raw = unsafe {
-        CreateFileMappingW(INVALID_HANDLE_VALUE, ptr::null(), PAGE_READWRITE, 0, size, ptr::null())
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            ptr::null(),
+            PAGE_READWRITE,
+            0,
+            size,
+            ptr::null(),
+        )
     };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
@@ -64,11 +74,12 @@ impl View {
     }
 
     pub fn matches_prefix(&self, prefix: &[u8]) -> bool {
-        prefix.len() <= self.len && prefix.iter().enumerate().all(|(index, &byte)| {
-            // SAFETY: this is an in-bounds read of external shared memory. The peer may
-            // still write its challenge, so do not borrow its bytes as a slice.
-            unsafe { self.address.Value.cast::<u8>().add(index).read_volatile() == byte }
-        })
+        prefix.len() <= self.len
+            && prefix.iter().enumerate().all(|(index, &byte)| {
+                // SAFETY: this is an in-bounds read of external shared memory. The peer may
+                // still write its challenge, so do not borrow its bytes as a slice.
+                unsafe { self.address.Value.cast::<u8>().add(index).read_volatile() == byte }
+            })
     }
 
     /// # Safety
@@ -115,8 +126,14 @@ fn owns_connection(pid: u32, client: SocketAddr, server: SocketAddr) -> bool {
         let mut size = (table.len() * size_of::<u32>()) as u32;
         // SAFETY: this aligned buffer is writable for exactly size bytes.
         let result = unsafe {
-            GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut size, 0, u32::from(AF_INET),
-                TCP_TABLE_OWNER_PID_CONNECTIONS, 0)
+            GetExtendedTcpTable(
+                table.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                u32::from(AF_INET),
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
         };
         if result == ERROR_INSUFFICIENT_BUFFER {
             table.resize((size as usize).div_ceil(size_of::<u32>()), 0);
@@ -126,14 +143,17 @@ fn owns_connection(pid: u32, client: SocketAddr, server: SocketAddr) -> bool {
             return false;
         }
         // MIB_TCPTABLE_OWNER_PID contains its row count followed by six DWORDs per row.
-        return table[1..].chunks_exact(6).take(table[0] as usize).any(|row| {
-            row[0] == MIB_TCP_STATE_ESTAB as u32
-                && row[1].to_ne_bytes() == client.ip().octets()
-                && u16::from_be(row[2] as u16) == client.port()
-                && row[3].to_ne_bytes() == server.ip().octets()
-                && u16::from_be(row[4] as u16) == server.port()
-                && row[5] == pid
-        });
+        return table[1..]
+            .chunks_exact(6)
+            .take(table[0] as usize)
+            .any(|row| {
+                row[0] == MIB_TCP_STATE_ESTAB as u32
+                    && row[1].to_ne_bytes() == client.ip().octets()
+                    && u16::from_be(row[2] as u16) == client.port()
+                    && row[3].to_ne_bytes() == server.ip().octets()
+                    && u16::from_be(row[4] as u16) == server.port()
+                    && row[5] == pid
+            });
     }
     false
 }

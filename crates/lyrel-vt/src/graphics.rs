@@ -87,7 +87,10 @@ impl Images {
         } else {
             &mut self.active
         };
-        screen.placements.values_mut().map(|(placement, _)| placement)
+        screen
+            .placements
+            .values_mut()
+            .map(|(placement, _)| placement)
     }
 
     pub(crate) fn clear_inactive(&mut self) {

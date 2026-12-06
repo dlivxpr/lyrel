@@ -69,17 +69,19 @@ impl Graphics {
                     .take_if(|(image, _)| *image == generation)
                     .and_then(|(_, data)| Image::from_content(data))
                     .map(Arc::new);
-                let image = new.or_else(|| {
-                    previous
-                        .filter(|old| old.generations.contains(&generation))
-                        .and_then(|old| old.images.get(&id).cloned())
-                }).or_else(|| {
-                    push.with_local_image(generation, Image::from_mapping)
-                        .ok()
-                        .flatten()
-                        .flatten()
-                        .map(Arc::new)
-                });
+                let image = new
+                    .or_else(|| {
+                        previous
+                            .filter(|old| old.generations.contains(&generation))
+                            .and_then(|old| old.images.get(&id).cloned())
+                    })
+                    .or_else(|| {
+                        push.with_local_image(generation, Image::from_mapping)
+                            .ok()
+                            .flatten()
+                            .flatten()
+                            .map(Arc::new)
+                    });
                 if image.is_none() {
                     let _ = push.start_image(generation);
                 }
