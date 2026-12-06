@@ -19,6 +19,7 @@ lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }
 lyrel-tsp = { path = "../lyrel-tsp" }
+lyrel-luau = { path = "../lyrel-luau" }
 lyrel-vt = { path = "../lyrel-vt" }
 serde.workspace = true
 serde_json.workspace = true

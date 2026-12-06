@@ -28,6 +28,32 @@ fn resolve_runtime_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 pub(super) fn execute(args: ApiArgs, machine: Option<&str>) -> Result<Outcome> {
+    if let ApiCmd::Export { out } = args.command {
+        let base_dir = out
+            .or_else(lyrel_protocol::core::config::config_dir_path)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "unable to determine config directory for runtime-api export; pass --out <DIR>"
+                )
+            })?;
+        let artifacts = lyrel_wire::runtime_api::write_runtime_api_dir(&base_dir)
+            .with_context(|| format!("exporting runtime-api into {}", base_dir.display()))?;
+        let human = format!(
+            "Exported read-only runtime-api to {}:\n  {}\n  {}\n  {}\n",
+            artifacts.dir.display(),
+            artifacts.openrpc_path.display(),
+            artifacts.layout_schema_path.display(),
+            artifacts.plugin_types_path.display(),
+        );
+        let json_value = json!({
+            "dir": artifacts.dir.display().to_string(),
+            "methods_openrpc": artifacts.openrpc_path.display().to_string(),
+            "layout_schema": artifacts.layout_schema_path.display().to_string(),
+            "plugin_types": artifacts.plugin_types_path.display().to_string(),
+            "readonly": true,
+        });
+        return report(human, json_value);
+    }
     if machine.is_some() {
         bail!("`lyrel api` targets a local Next runtime state directory (--runtime-dir)");
     }
@@ -35,6 +61,7 @@ pub(super) fn execute(args: ApiArgs, machine: Option<&str>) -> Result<Outcome> {
     let mut client = PushClient::connect(&state_dir)
         .with_context(|| format!("connecting to Next runtime at {}", state_dir.display()))?;
     match args.command {
+        ApiCmd::Export { .. } => unreachable!(),
         ApiCmd::List => {
             let catalog = client.api_list()?;
             let mut human = format!(

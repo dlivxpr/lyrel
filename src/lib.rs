@@ -928,6 +928,7 @@ pub fn run() {
         // file twice at launch would report the same failure twice.
         cx.set_global(config);
         crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
+        crate::ui::window_plugins::WindowPluginRuntime::install(cx);
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_core::host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
