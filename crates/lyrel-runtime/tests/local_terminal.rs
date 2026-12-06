@@ -24,11 +24,15 @@ struct Runtime(Child);
 
 impl Runtime {
     fn start(state: &Path) -> Self {
+        Self::start_with_event_bytes(state, 32768)
+    }
+
+    fn start_with_event_bytes(state: &Path, event_bytes: usize) -> Self {
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
                 .stdout(Stdio::null())
-                .env("LYREL_NEXT_EVENT_BYTES", "32768")
+                .env("LYREL_NEXT_EVENT_BYTES", event_bytes.to_string())
                 .spawn()
                 .unwrap(),
         )
@@ -1000,7 +1004,16 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
 #[test]
 fn bundled_conpty_drains_sustained_output_and_shuts_down() {
     let state = fixture_state();
-    let mut runtime = Runtime::start(state.path());
+    // The 2400-line flood is ~28 KB of terminal output, but the Holder charges
+    // every drain read an event overhead on top of the bytes, and under load
+    // ConPTY delivers the flood in many small reads. A retention near the raw
+    // byte count (the suite default of 32 KB) then evicts unread output before
+    // the Runtime's grid poller catches up; the resulting replay gap resets
+    // the grid, and the rebuilt history covers only the small retained tail,
+    // so `history.end` depends on poller timing. Keep the whole flood retained
+    // so the drain is deterministic and the assertion below cannot race the
+    // poller. Small-retention replay is exercised by the recovery tests.
+    let mut runtime = Runtime::start_with_event_bytes(state.path(), 1024 * 1024);
     let mut client = await_client(state.path());
     let terminal = open(&mut client, ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"for ($i=0; $i -lt 2400; $i++) { [Console]::WriteLine("drain-$i") }; [Console]::TreatControlCAsInput = $true; [Console]::WriteLine("drain-done"); $key = [Console]::ReadKey($true); if (([int] $key.KeyChar) -ne 3) { exit 19 }; [Console]::WriteLine("cancel-observed"); while ($null -ne [Console]::ReadLine()) {}"#].map(str::to_owned).to_vec());
     client.attach(terminal, SIZE).unwrap();
