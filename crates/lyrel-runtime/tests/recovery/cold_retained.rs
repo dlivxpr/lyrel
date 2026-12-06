@@ -94,10 +94,11 @@ fn production_cold_history_and_live_cut_roll_back_to_retained_n_plus_one() {
     let selection = current.find_history(terminal, HIT).unwrap().unwrap();
     assert_eq!(selection.first.grapheme, 1190);
     assert_eq!(current.history_selection_text(selection).unwrap(), HIT);
+    let first = lyrel_vt::Position::from(selection.first).into();
     assert!(
         cold.pages
             .iter()
-            .any(|page| page.first <= selection.first && selection.first < page.end)
+            .any(|page| (page.first..page.end).contains(&first))
     );
     let (mut wire, previous) = holder(state.path(), terminal);
     for client in [&mut current, &mut uninterrupted] {

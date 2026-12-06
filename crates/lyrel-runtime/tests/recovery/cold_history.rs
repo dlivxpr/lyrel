@@ -506,11 +506,12 @@ mod swap {
             let (writer, committed) = index(state.path(), terminal);
             assert_eq!(committed.is_none(), point == "after-page-write");
             if let Some(index) = &committed {
+                let stored = lyrel_vt::Position::from(before).into();
                 assert!(
                     index
                         .pages
                         .iter()
-                        .any(|page| (page.first..page.end).contains(&before))
+                        .any(|page| (page.first..page.end).contains(&stored))
                 );
                 println!(
                     "{point} Holder first retained byte {} is after selected output",
@@ -602,7 +603,9 @@ mod swap {
         let newer = anchor_of(&before, "log-0200-fixture");
         let index = until(Duration::from_secs(8), || index(state.path(), terminal).1);
         let page = &index.pages[1];
-        assert!(older < page.first && page.end <= newer);
+        let first = lyrel_vt::Position::from(page.first).into();
+        let end = lyrel_vt::Position::from(page.end).into();
+        assert!(older < first && end <= newer);
         let path = state.path().join(page.file_name());
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[7] ^= 0x80;
@@ -611,12 +614,12 @@ mod swap {
             let reply = client
                 .history_page(HistoryRequest {
                     terminal,
-                    before: Some(page.end),
+                    before: Some(end),
                     rows: 1,
                     bytes: HISTORY_BYTES,
                 })
                 .unwrap();
-            matches!(reply.items.as_slice(), [HistoryItem::Gap(gap)] if gap.first == page.first && gap.end == page.end).then_some(())
+            matches!(reply.items.as_slice(), [HistoryItem::Gap(gap)] if gap.first == first && gap.end == end).then_some(())
         });
         let after = walk(&mut client, terminal);
         let damaged = after
@@ -626,7 +629,7 @@ mod swap {
                 _ => None,
             })
             .expect("damaged page must be reported");
-        assert_eq!((damaged.first, damaged.end), (page.first, page.end));
+        assert_eq!((damaged.first, damaged.end), (first, end));
         assert_eq!(anchor_of(&after, "log-0020-fixture"), older);
         assert_eq!(anchor_of(&after, "log-0200-fixture"), newer);
         println!(
@@ -678,7 +681,8 @@ mod swap {
             .unwrap();
         let truncated = page.truncated.expect("expected rolling disk eviction");
         assert_eq!(truncated.reason, HistoryLoss::Quota);
-        assert_eq!(truncated.end, index.pages.first().unwrap().first);
+        let first = lyrel_vt::Position::from(index.pages.first().unwrap().first);
+        assert_eq!(truncated.end, first.into());
         assert_eq!(page.earliest, Some(truncated.end));
         assert!(
             client
