@@ -98,7 +98,22 @@ fn enable_raw_stdin() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn enable_raw_stdin() {
+    use std::os::unix::io::AsRawFd as _;
+    unsafe {
+        let fd = io::stdin().as_raw_fd();
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut termios) == 0 {
+            termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+            termios.c_cc[libc::VMIN] = 1;
+            termios.c_cc[libc::VTIME] = 0;
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &termios);
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn enable_raw_stdin() {}
 
 fn run_tsp_sendable() {

@@ -221,7 +221,10 @@ mod tests {
             }
         }
         assert!(matches!(req, Some(Requirement::Surface)));
-        assert_eq!(Requirement::Surface.missing(&grid, None), None);
+        assert_eq!(
+            Requirement::Surface.missing(&grid, None),
+            Some(RecoveryReason::MissingSurface)
+        );
         assert_eq!(
             Requirement::Surface.missing(&grid, Some(RecoveryReason::MissingSurface)),
             Some(RecoveryReason::MissingSurface)

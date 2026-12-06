@@ -376,10 +376,20 @@ impl AgentHub {
         state
             .block_to_terminal
             .insert(block_id, (workspace_id, terminal));
-        state
-            .lifecycles
-            .entry(block_id)
-            .or_insert_with(|| BlockLifecycle::new(block_id));
+        let pre_bound = (block_id != terminal.id)
+            .then(|| state.lifecycles.remove(&terminal.id))
+            .flatten();
+        state.lifecycles.entry(block_id).or_insert_with(|| {
+            if let Some(mut existing) = pre_bound {
+                existing.block_id = block_id;
+                for ev in &mut existing.events {
+                    ev.block_id = block_id;
+                }
+                existing
+            } else {
+                BlockLifecycle::new(block_id)
+            }
+        });
     }
 
     pub(crate) fn block_for_terminal(&self, terminal: Terminal) -> Option<BlockId> {
