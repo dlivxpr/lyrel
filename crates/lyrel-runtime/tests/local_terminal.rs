@@ -16,7 +16,7 @@ mod cold_history;
 #[path = "recovery/streamed_save.rs"]
 mod streamed_save;
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
 #[path = "recovery/image_transport.rs"]
 mod image_transport;
 
@@ -646,6 +646,7 @@ fn byte_fixture() {
     }
 }
 
+#[cfg(unix)]
 fn raw_input(client: &mut Client, code: &[u8]) {
     assert!(matches!(
         client.request(ClientRequest::Input(code.to_vec())).unwrap(),

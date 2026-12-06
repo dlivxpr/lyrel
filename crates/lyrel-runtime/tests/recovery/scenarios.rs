@@ -317,7 +317,7 @@ fn crash_restores_complete_evidence_and_resumes_original_job() {
 
 fn print_more() -> Vec<String> {
     #[cfg(unix)]
-    return ["/bin/sh", "-c", r#"stty -echo; while IFS= read -r line; do case "$line" in small) for i in 1 2 3 4 5 6; do yes '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -c 3000; sleep .04; done ;; *) printf 'reply:%s:%s\n' "$$" "$line" ;; esac; printf '\ndone:%s\n' "$line"; done"#].map(str::to_owned).to_vec();
+    return ["/bin/sh", "-c", r#"stty -echo; while IFS= read -r line; do case "$line" in small) for i in 1 2 3 4 5 6; do yes '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' | head -c 3000; sleep .15; done ;; *) printf 'reply:%s:%s\n' "$$" "$line" ;; esac; printf '\ndone:%s\n' "$line"; done"#].map(str::to_owned).to_vec();
     #[cfg(windows)]
     return ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"while ($null -ne ($line = [Console]::ReadLine())) { if ($line -eq 'small') { $block = ('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ' + "`r`n") * 100; for ($i=0; $i -lt 6; $i++) { [Console]::Write($block); Start-Sleep -Milliseconds 40 } } else { [Console]::WriteLine(('reply:{0}:{1}' -f $PID, $line)) }; [Console]::WriteLine("done:$line") }"#].map(str::to_owned).to_vec();
 }

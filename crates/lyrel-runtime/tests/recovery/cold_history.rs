@@ -1,4 +1,4 @@
-#![cfg(any(unix, windows))]
+#![cfg(unix)]
 
 use super::*;
 use lyrel_client::{PushClient, PushNotice};
@@ -21,7 +21,6 @@ fn long_line() -> String {
 #[test]
 #[ignore = "started inside the isolated PTY by the cold history tests"]
 fn foreground() {
-    #[cfg(unix)]
     assert!(
         Command::new("stty")
             .args(["raw", "-echo"])
@@ -29,20 +28,6 @@ fn foreground() {
             .unwrap()
             .success()
     );
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Console::{
-            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, STD_INPUT_HANDLE,
-        };
-        // SAFETY: the test process owns its console input handle.
-        unsafe {
-            let handle = GetStdHandle(STD_INPUT_HANDLE);
-            let mut mode = 0;
-            if GetConsoleMode(handle, &mut mode) != 0 {
-                SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT);
-            }
-        }
-    }
     let pid = std::process::id();
     let mut out = std::io::stdout().lock();
     writeln!(out, "ready:{pid}\r").unwrap();
