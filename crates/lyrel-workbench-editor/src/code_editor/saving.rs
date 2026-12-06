@@ -533,6 +533,9 @@ impl EditorPanelState {
         let host = file.host.clone();
         let target = save_as.clone().unwrap_or_else(|| file.path.clone());
         let directory = target.parent().map(Path::to_path_buf);
+        let writer = self
+            .document_write_route
+            .and_then(|route| route(host.id(), window, cx));
         HostOps::run_in(
             host,
             window,
@@ -544,7 +547,10 @@ impl EditorPanelState {
                         "the original file version is unavailable; reload or use Save As",
                     )
                 })?;
-                host.write_document(&target, &bytes, baseline)
+                match writer {
+                    Some(write) => write(host, &target, bytes, baseline),
+                    None => host.write_document(&target, &bytes, baseline),
+                }
             },
             move |editor, outcome, window, cx| {
                 let Some(file) = editor.buffers.get_mut(id) else {

@@ -129,6 +129,34 @@ impl Saves {
                 }
                 Ok(reconcile(pending, &target))
             }
+            Request::ReconcileStream {
+                id,
+                target,
+                baseline,
+                candidate,
+            } => {
+                validate(&target)?;
+                if target.host != Host::Runtime {
+                    bail!("streamed saves require a Runtime document");
+                }
+                let expected = Pending {
+                    target: target_key(&target)?,
+                    baseline,
+                    candidate,
+                };
+                if let Some(recorded) = self.pending.get(&id) {
+                    if recorded.target != expected.target
+                        || recorded.baseline != baseline
+                        || recorded.candidate != candidate
+                    {
+                        bail!("save operation ID was reused with different contents");
+                    }
+                    if self.active_streams.contains(&id) {
+                        return Ok(Reply::Unresolved);
+                    }
+                }
+                Ok(reconcile(&expected, &target))
+            }
             Request::Acknowledge { id } => {
                 if self.active_streams.contains(&id) {
                     return Ok(Reply::Unresolved);

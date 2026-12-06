@@ -1,6 +1,7 @@
 //! Native view for the Runtime's revisioned viewport. It never interprets PTY output.
 
 mod connection;
+mod document;
 mod graphics;
 mod grid;
 mod input;
@@ -8,6 +9,7 @@ mod input;
 pub(crate) mod transport_gate;
 
 pub(super) use self::connection::connect_local;
+pub(super) use self::document::{document_writer, register_document_route};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -180,16 +182,6 @@ impl NextTerminal {
             Event::Reliable(lyrel_wire::push::Change::Controller(controller), client) => {
                 if let Some((screen, _)) = &mut self.live {
                     screen.controlling = client.is_some() && client == controller;
-                }
-            }
-            #[cfg(feature = "test-support")]
-            Event::Save {
-                id,
-                outcome,
-                peak_in_flight,
-            } => {
-                if let Some(gate) = &self.gate {
-                    gate.lock().unwrap().save = Some((id, outcome, peak_in_flight));
                 }
             }
             Event::Closed => {

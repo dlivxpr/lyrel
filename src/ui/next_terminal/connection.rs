@@ -17,6 +17,7 @@ use lyrel_wire::terminal::{ResourceContent, ResourceId, ViewportResources};
 use smol::channel::{Receiver, Sender};
 
 use super::INITIAL_SIZE;
+use super::document::{Save, SaveOutcome, SaveReceipt};
 use super::graphics::Graphics;
 
 #[derive(Clone)]
@@ -191,25 +192,16 @@ pub(super) enum Command {
     Close,
     Hibernate(Launch),
     Wake,
-    #[cfg(feature = "test-support")]
-    Save {
-        id: uuid::Uuid,
-        target: lyrel_wire::file::Target,
-        baseline: lyrel_wire::file::Baseline,
-        candidate: lyrel_wire::file::Version,
-        source: std::fs::File,
+    Save(Save),
+    FileRequest {
+        request: lyrel_wire::file::Request,
+        done: Sender<Result<lyrel_wire::file::Reply>>,
     },
 }
 
 pub(super) enum Event {
     Frame(Screen, Arc<[Row]>, Arc<Graphics>, Option<Arc<Painted>>),
     Reliable(Change, Option<uuid::Uuid>),
-    #[cfg(feature = "test-support")]
-    Save {
-        id: uuid::Uuid,
-        outcome: Result<lyrel_wire::file::Reply>,
-        peak_in_flight: usize,
-    },
     History(Vec<Row>),
     Closed,
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
@@ -268,6 +260,7 @@ fn serve(
     publish(&mut client, updates, &mut previous, &painted, None)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
+    let mut save = None;
     loop {
         if commands.is_closed() && commands.is_empty() {
             break;
@@ -288,18 +281,51 @@ fn serve(
                 let closing = matches!(command, Command::Close);
                 let disconnecting = matches!(command, Command::DisconnectDraining(_));
                 let request = match command {
-                    #[cfg(feature = "test-support")]
-                    Command::Save {
-                        id,
-                        target,
-                        baseline,
-                        candidate,
-                        source,
-                    } => {
-                        let TerminalClient::Push(client) = client else {
-                            bail!("Streamed save requires a v2 endpoint");
-                        };
-                        client.start_save(id, target, baseline, candidate, source)?;
+                    Command::Save(request) => {
+                        if let TerminalClient::Push(client) = client {
+                            if save.is_some() {
+                                request.reject("A file transfer is already active");
+                            } else {
+                                let Save {
+                                    id,
+                                    target,
+                                    baseline,
+                                    candidate,
+                                    source,
+                                    done,
+                                } = request;
+                                match client.start_save(id, target, baseline, candidate, source) {
+                                    Ok(()) => save = Some((id, done)),
+                                    Err(error) => {
+                                        let _ = done.try_send(SaveOutcome::Unconfirmed(error));
+                                        replace = true;
+                                    }
+                                }
+                            }
+                        } else {
+                            request.reject("Streamed saves require a Next v2 endpoint");
+                        }
+                        if !replace {
+                            continue;
+                        }
+                        pending = None;
+                        previous = None;
+                        updates.send_blocking(Event::Disconnected(
+                            "The file transfer connection was lost".into(),
+                        ))?;
+                        continue;
+                    }
+                    Command::FileRequest { request, done } => {
+                        let reply =
+                            client
+                                .request(ClientRequest::File(request))
+                                .and_then(|response| match response {
+                                    ClientResponse::File(reply) => Ok(reply),
+                                    _ => {
+                                        bail!("The Runtime did not return a file operation receipt")
+                                    }
+                                });
+                        let _ = done.try_send(reply);
                         continue;
                     }
                     Command::Input(bytes) => ClientRequest::Input(bytes),
@@ -399,6 +425,7 @@ fn serve(
                 }
             }
             if replace {
+                save = None;
                 pending = None;
                 previous = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
@@ -406,9 +433,10 @@ fn serve(
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
             } else if matches!(client, TerminalClient::Push(_)) || Instant::now() >= next_frame {
-                match update(client, updates, &mut resume, &painted) {
+                match update(client, updates, &mut resume, &painted, &mut save) {
                     Ok(image) => publish(client, updates, &mut previous, &painted, image)?,
                     Err(error) => {
+                        save = None;
                         pending = None;
                         previous = None;
                         updates.send_blocking(Event::Disconnected(format!("{error:#}")))?;
@@ -422,8 +450,12 @@ fn serve(
                     Duration::from_millis(33)
                 };
         } else {
-            if let Some(Command::Resize(next)) = command {
-                size = next;
+            match command {
+                Some(Command::Resize(next)) => size = next,
+                Some(Command::Save(request)) => {
+                    request.reject("Reconnect the managed terminal before saving")
+                }
+                _ => {}
             }
             match route
                 .connect(false, Some(terminal), &mut managed)
@@ -489,6 +521,7 @@ fn update(
     updates: &Sender<Event>,
     resume: &mut Option<EventCursor>,
     painted: &Painted,
+    save: &mut Option<(uuid::Uuid, Sender<SaveOutcome>)>,
 ) -> Result<Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>> {
     let client = match client {
         TerminalClient::Legacy(client) => {
@@ -518,21 +551,25 @@ fn update(
             image,
             outcome: Ok(content),
         }) => return Ok(Some((image, content))),
-        #[cfg(feature = "test-support")]
         Some(PushNotice::Save {
             id,
             outcome,
-            peak_in_flight,
-        }) => updates.send_blocking(Event::Save {
-            id,
-            outcome,
-            peak_in_flight,
-        })?,
-        #[cfg(not(feature = "test-support"))]
-        Some(PushNotice::Save {
-            outcome: Err(error),
-            ..
-        }) => updates.send_blocking(Event::Error(format!("{error:#}")))?,
+            peak_in_flight: _peak_in_flight,
+        }) => {
+            let (expected, done) = save.take().context("No tracked file transfer")?;
+            if expected != id {
+                bail!("The Runtime returned the wrong file operation ID");
+            }
+            let outcome = match outcome {
+                Ok(reply) => SaveOutcome::Finished(SaveReceipt {
+                    reply,
+                    #[cfg(feature = "test-support")]
+                    peak_in_flight: _peak_in_flight,
+                }),
+                Err(error) => SaveOutcome::Unconfirmed(error),
+            };
+            let _ = done.try_send(outcome);
+        }
         _ => {}
     }
     Ok(None)

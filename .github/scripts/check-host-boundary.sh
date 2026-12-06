@@ -171,6 +171,9 @@ src/ui/next_terminal/connection.rs|std::fs::create_dir_all(&destination)
 src/ui/next_terminal/connection.rs|std::fs::read(conpty.join(name))
 src/ui/next_terminal/connection.rs|std::fs::write(destination.join(name), bytes)
 src/ui/next_terminal/connection.rs|std::fs::rename(staged.path(), &target)
+# The native transport gate reads only its disposable, local fixture manifest and draft.
+src/ui/next_terminal/transport_gate.rs|use std::fs::File;
+src/ui/next_terminal/transport_gate.rs|std::fs::read(&fixture.draft)
 
 # LSP fixtures are excluded through their actual cfg(test) module declaration.
 EOF

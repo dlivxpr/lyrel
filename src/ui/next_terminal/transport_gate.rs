@@ -13,6 +13,7 @@ use lyrel_wire::terminal::{ClientRequest, Launch, ManagedSsh, Row, Terminal};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use super::document::{Save, SaveOutcome};
 use super::{Command, INITIAL_SIZE, NextTerminal, Route};
 
 #[derive(Deserialize)]
@@ -26,7 +27,6 @@ struct Fixture {
 
 #[derive(Default)]
 pub(super) struct PaintLog {
-    pub(super) save: Option<(Uuid, Result<Reply>, usize)>,
     pending: BTreeMap<u32, Instant>,
     echo_ms: Vec<f64>,
     versions: BTreeSet<u64>,
@@ -179,35 +179,41 @@ async fn measure(
             let path = format!("{}/save-{id}.bin", fixture.target_dir);
             let begin = Instant::now();
             let first = log.lock().unwrap().versions.len();
-            if loaded {
+            let saving = if loaded {
                 let target = Target {
                     host: Host::Runtime,
                     path: path.clone(),
                 };
                 let source = File::open(&fixture.draft)?;
-                ensure!(
-                    view.update_in(cx, |view, _, cx| view.send(
-                        Command::Save {
-                            id,
-                            target,
-                            baseline: Baseline::Missing,
-                            candidate,
-                            source
-                        },
-                        cx
-                    ))?,
-                    "save command rejected"
-                );
-            }
+                Some(view.update_in(cx, |view, _, _| {
+                    Save::submit(
+                        &view.commands,
+                        id,
+                        target,
+                        Baseline::Missing,
+                        candidate,
+                        source,
+                    )
+                })??)
+            } else {
+                None
+            };
             let mut next = begin;
             loop {
                 let now = Instant::now();
-                if loaded && let Some((saved_id, outcome, peak)) = log.lock().unwrap().save.take() {
+                if let Some(saving) = &saving
+                    && let Ok(outcome) = saving.try_recv()
+                {
+                    let receipt = match outcome {
+                        SaveOutcome::Finished(receipt) => receipt,
+                        SaveOutcome::Rejected(error) => anyhow::bail!("{error}"),
+                        SaveOutcome::Unconfirmed(error) => return Err(error),
+                    };
                     ensure!(
-                        saved_id == id && outcome? == Reply::Saved(candidate),
+                        receipt.reply == Reply::Saved(candidate),
                         "save receipt did not match candidate"
                     );
-                    peaks = peaks.max(peak);
+                    peaks = peaks.max(receipt.peak_in_flight);
                     break;
                 }
                 if !loaded && now.duration_since(begin) >= Duration::from_millis(1500) {

@@ -754,6 +754,20 @@ pub enum EditorStatusCommand {
 
 impl gpui_kit::EventEmitter<EditorPanelEvent> for EditorPanelState {}
 
+pub type DocumentWriteRoute =
+    fn(lyrel_core::host::HostId, &Window, &gpui_kit::App) -> Option<DocumentWriter>;
+
+pub type DocumentWriter = std::sync::Arc<
+    dyn Fn(
+            &dyn lyrel_core::host::Host,
+            &std::path::Path,
+            Vec<u8>,
+            lyrel_core::host::WriteBaseline,
+        ) -> std::io::Result<lyrel_core::host::DocumentWrite>
+        + Send
+        + Sync,
+>;
+
 pub struct EditorPanelState {
     pub buffers: buffers::EditorBuffers,
     pub bar: Option<EditorBar>,
@@ -784,6 +798,7 @@ pub struct EditorPanelState {
     /// — and a tab switched to does not take it from its own terminal.
     pub had_focus: Option<TabId>,
     window: gpui_kit::AnyWindowHandle,
+    document_write_route: Option<DocumentWriteRoute>,
     auto_save_delay: std::time::Duration,
     /// Buffers with an open Save As path or overwrite prompt. The value
     /// records whether cancelling must restore a deferred Auto Save.
@@ -821,6 +836,7 @@ impl EditorPanelState {
             empty_focus: cx.focus_handle(),
             had_focus: None,
             window: window.window_handle(),
+            document_write_route: None,
             auto_save_delay: saving::AUTO_SAVE_DELAY,
             save_as_prompts: HashMap::new(),
             format_on_save_timeout: saving::FORMAT_ON_SAVE_TIMEOUT,
@@ -832,6 +848,10 @@ impl EditorPanelState {
             lsp_workspace_symbol_task: None,
             instant_nav_limits: crate::instant_nav::InstantNavLimits::default(),
         }
+    }
+
+    pub fn set_document_write_route(&mut self, route: DocumentWriteRoute) {
+        self.document_write_route = Some(route);
     }
 
     #[cfg(test)]

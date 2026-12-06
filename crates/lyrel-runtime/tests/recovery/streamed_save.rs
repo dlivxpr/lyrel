@@ -99,10 +99,14 @@ fn streamed_save_only_replaces_after_verification_and_reconciles_disconnects() {
     drop(wire);
     let reconcile = |legacy: &mut lyrel_client::Client, id| {
         legacy
-            .request(ClientRequest::File(lyrel_wire::file::Request::Reconcile {
-                id,
-                target: target.clone(),
-            }))
+            .request(ClientRequest::File(
+                lyrel_wire::file::Request::ReconcileStream {
+                    id,
+                    target: target.clone(),
+                    baseline,
+                    candidate: Version::of(&candidate),
+                },
+            ))
             .unwrap()
     };
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -161,6 +165,18 @@ fn streamed_save_only_replaces_after_verification_and_reconciles_disconnects() {
         .unwrap();
     assert_eq!(Version::of(&saved), Version::of(&candidate));
     drop(wire);
+    assert_eq!(
+        reconcile(&mut legacy, id),
+        ClientResponse::File(Reply::Saved(Version::of(&candidate)))
+    );
+    assert_eq!(
+        legacy
+            .request(ClientRequest::File(
+                lyrel_wire::file::Request::Acknowledge { id }
+            ))
+            .unwrap(),
+        ClientResponse::File(Reply::Acknowledged)
+    );
     assert_eq!(
         reconcile(&mut legacy, id),
         ClientResponse::File(Reply::Saved(Version::of(&candidate)))
