@@ -22,6 +22,7 @@ pub(crate) struct State {
     pub process: Process,
     pub revision: u64,
     pub geometry: u64,
+    pub journal: crate::push::Journal,
     offset: u64,
 }
 
@@ -45,6 +46,7 @@ impl Bare {
             process: Process::SshConnected,
             revision: 1,
             geometry: 0,
+            journal: crate::push::Journal::new(),
             offset: 0,
         }));
         let tracked = Arc::clone(&state);
@@ -111,8 +113,7 @@ impl Bare {
                 Err(error) => { let _ = ready.try_send(Err(error)); None }
             };
             let mut state = tracked.lock().unwrap();
-            state.process = Process::SshDisconnected { exit_code };
-            state.revision += 1;
+            state.set_process(Process::SshDisconnected { exit_code });
         })?;
         opened
             .recv_timeout(Duration::from_secs(10))
@@ -153,10 +154,33 @@ impl Bare {
         if self.running() && self.command(Command::Close)? != WriteOutcome::Applied {
             bail!("SSH disconnect outcome is unknown");
         }
-        *controller = None;
-        let mut state = self.state.lock().unwrap();
-        state.process = Process::SshDisconnected { exit_code: None };
-        state.revision += 1;
+        self.set_controller(controller, None);
+        self.state
+            .lock()
+            .unwrap()
+            .set_process(Process::SshDisconnected { exit_code: None });
         Ok(())
+    }
+
+    pub fn set_controller(&self, current: &mut Option<Uuid>, next: Option<Uuid>) {
+        if *current != next {
+            *current = next;
+            let mut state = self.state.lock().unwrap();
+            state
+                .journal
+                .push(lyrel_wire::push::Change::Controller(next));
+            state.revision += 1;
+        }
+    }
+}
+
+impl State {
+    fn set_process(&mut self, process: Process) {
+        if self.process != process {
+            self.process = process;
+            self.revision += 1;
+            self.journal
+                .push(lyrel_wire::push::Change::Process(self.process.clone()));
+        }
     }
 }

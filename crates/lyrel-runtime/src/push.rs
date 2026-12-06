@@ -1,0 +1,450 @@
+use std::collections::VecDeque;
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use lyrel_transport::{Endpoint, Mux};
+use lyrel_wire::frame::{HEADER_LEN, decode_payload};
+use lyrel_wire::push::{
+    Attachment, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event,
+    EventCursor, Gap,
+};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, Size};
+use uuid::Uuid;
+
+use crate::{Runtime, View, continuity::FrameSource};
+
+const RETAINED_BYTES: u64 = 16 * 1024;
+const POLL: Duration = Duration::from_millis(4);
+
+struct Entry {
+    sequence: u64,
+    end: u64,
+    payload: Vec<u8>,
+}
+
+impl Entry {
+    fn start(&self) -> u64 {
+        self.end - (self.payload.len() + HEADER_LEN) as u64
+    }
+}
+
+pub(crate) struct Journal {
+    head: EventCursor,
+    bytes: u64,
+    entries: VecDeque<Entry>,
+}
+
+impl Journal {
+    pub(crate) fn new() -> Self {
+        Self {
+            head: EventCursor {
+                stream: Uuid::new_v4(),
+                sequence: 0,
+            },
+            bytes: 0,
+            entries: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, change: Change) {
+        self.head.sequence += 1;
+        let payload = serde_json::to_vec(&Event {
+            cursor: self.head,
+            change,
+        })
+        .expect("terminal state events serialize");
+        self.bytes += (payload.len() + HEADER_LEN) as u64;
+        self.entries.push_back(Entry {
+            sequence: self.head.sequence,
+            end: self.bytes,
+            payload,
+        });
+        while self
+            .entries
+            .front()
+            .is_some_and(|first| self.bytes - first.start() > RETAINED_BYTES)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn entry(&self, sequence: u64) -> Option<&Entry> {
+        let first = self.entries.front()?;
+        let offset = usize::try_from(sequence.checked_sub(first.sequence)?).ok()?;
+        self.entries.get(offset)
+    }
+
+    fn position(&self, cursor: EventCursor) -> Option<u64> {
+        if cursor.stream != self.head.stream {
+            return None;
+        }
+        if cursor == self.head {
+            return Some(self.bytes);
+        }
+        if let Some(first) = self.entries.front()
+            && first.sequence - 1 == cursor.sequence
+        {
+            return Some(first.start());
+        }
+        self.entry(cursor.sequence).map(|entry| entry.end)
+    }
+}
+
+struct Delivery {
+    confirmed: EventCursor,
+    confirmed_bytes: u64,
+    sent: u64,
+    sent_bytes: u64,
+    replay_end: u64,
+    limit: u64,
+}
+
+impl Delivery {
+    fn acknowledge(&mut self, cursor: EventCursor, journal: &Journal) -> Result<()> {
+        if cursor == self.confirmed {
+            return Ok(());
+        }
+        if cursor.stream != self.confirmed.stream
+            || cursor.sequence != self.confirmed.sequence + 1
+            || cursor.sequence > self.sent
+        {
+            bail!("noncontinuous reliable event acknowledgement");
+        }
+        self.confirmed_bytes = journal
+            .position(cursor)
+            .context("reliable event cursor expired")?;
+        self.confirmed = cursor;
+        Ok(())
+    }
+
+    fn pending_bytes(&self, live_end: u64, sent_end: u64) -> u64 {
+        // Pre-existing replay is pulled from the shared journal as credit permits.
+        // Live arrivals count from the cut even when the socket has stopped writing.
+        let live = live_end - self.confirmed_bytes.max(self.replay_end);
+        let replay = sent_end
+            .min(self.replay_end)
+            .saturating_sub(self.confirmed_bytes);
+        live + replay
+    }
+
+    fn check(&self, journal: &Journal) -> Result<()> {
+        if self.pending_bytes(journal.bytes, self.sent_bytes) >= self.limit
+            || journal.position(self.confirmed).is_none()
+        {
+            bail!("terminal reliable event subscription exhausted its byte limit");
+        }
+        Ok(())
+    }
+
+    fn send_next(&mut self, journal: &Journal, wire: &mut Mux) -> Result<bool> {
+        if let Some(event) = journal.entry(self.sent + 1)
+            && self.pending_bytes(journal.bytes, event.end) < self.limit
+        {
+            wire.queue_bytes(EVENTS, &event.payload)?;
+            self.sent = event.sequence;
+            self.sent_bytes = event.end;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+#[derive(Default)]
+struct Displays {
+    in_flight: VecDeque<u64>,
+    credits: Option<usize>,
+    geometry: Option<(u64, Size)>,
+    last_acked: u64,
+}
+
+impl Displays {
+    fn observe_rtt(&mut self, elapsed: Duration) {
+        self.credits = Some(match elapsed.as_millis() {
+            0..=24 => 1,
+            25..=49 => 2,
+            50..=74 => 3,
+            _ => 4,
+        });
+    }
+
+    fn acknowledge(&mut self, revision: u64) -> Result<()> {
+        if revision <= self.last_acked {
+            return Ok(());
+        }
+        let index = self
+            .in_flight
+            .iter()
+            .position(|rev| *rev == revision)
+            .context("unknown display revision")?;
+        self.in_flight.drain(..=index);
+        self.last_acked = revision;
+        Ok(())
+    }
+
+    fn project(&self, view: &mut View, source: FrameSource<'_>) -> Option<Frame> {
+        if self.in_flight.len() >= self.credits.unwrap_or(1) {
+            return None;
+        }
+        let geometry = (source.geometry, source.grid.size);
+        let base = view
+            .previous
+            .as_ref()
+            .and_then(|(revision, source_rev, _)| {
+                (self.geometry == Some(geometry)).then_some((*revision, *source_rev))
+            });
+        if base.is_some_and(|(_, source_rev)| source_rev == source.revision) {
+            return None;
+        }
+        Some(view.frame_from(source, base.map_or(0, |(revision, _)| revision)))
+    }
+
+    fn send(&mut self, frame: Frame, wire: &mut Mux) -> Result<()> {
+        self.geometry = Some((frame.screen.geometry_rev, frame.screen.size));
+        self.in_flight.push_back(frame.screen.rev);
+        wire.queue(DISPLAY, &Display::from(frame))?;
+        Ok(())
+    }
+}
+
+fn with_source<T>(
+    runtime: &Runtime,
+    terminal: lyrel_wire::terminal::Terminal,
+    id: Uuid,
+    read: impl FnOnce(FrameSource<'_>, &Journal, Option<Uuid>) -> Result<T>,
+) -> Result<T> {
+    if let Some(bare) = runtime.bare_terminal(terminal) {
+        let controller = bare.controller.lock().unwrap();
+        let state = bare.state.lock().unwrap();
+        return read(
+            state.frame_source(*controller == Some(id)),
+            &state.journal,
+            *controller,
+        );
+    }
+    let handle = runtime.terminal(terminal)?;
+    let local = handle.lock().unwrap();
+    read(local.frame_source(id), &local.journal, local.controller)
+}
+
+pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
+    let id = Uuid::new_v4();
+    let mut view = None;
+    let _ = endpoint
+        .accept_push(stream)
+        .map_err(Into::into)
+        .and_then(|mut wire| serve(&runtime, id, &mut view, &mut wire));
+    runtime.release(id, view.as_ref());
+    runtime.clients.fetch_sub(1, Ordering::AcqRel);
+}
+
+fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
+    let mut delivery = None::<Delivery>;
+    let mut displays = Displays::default();
+    let mut initial = None;
+    let mut reply = None;
+    let mut operation = None;
+    let mut probe = None;
+    let mut display_first = false;
+    loop {
+        let mut progressed = false;
+        if reply.is_none()
+            && operation.is_none()
+            && let Some((channel, payload)) = wire.receive()?
+        {
+            progressed = true;
+            match channel {
+                CONTROL => match decode_payload(payload)? {
+                    Command::Attach {
+                        terminal,
+                        viewport,
+                        resume,
+                    } if view.is_none() => {
+                        let (response, active) = Operation::run(
+                            runtime,
+                            id,
+                            view,
+                            ClientRequest::Attach { terminal, viewport },
+                        );
+                        operation = Some(active);
+                        if let ClientResponse::Frame(frame) = response {
+                            let attached = view.as_mut().unwrap();
+                            let (info, confirmed_bytes, replay_end, frame) = with_source(
+                                runtime,
+                                attached.terminal,
+                                id,
+                                |source, journal, controller| {
+                                    let resumed = resume.and_then(|cursor| {
+                                        journal.position(cursor).map(|offset| (cursor, offset))
+                                    });
+                                    let (cursor, confirmed_bytes) =
+                                        resumed.unwrap_or((journal.head, journal.bytes));
+                                    let gap =
+                                        resume.filter(|_| resumed.is_none()).map(|requested| Gap {
+                                            requested,
+                                            process: source.process.clone(),
+                                            controller,
+                                        });
+                                    let frame = if attached.previous.as_ref().is_some_and(
+                                        |(_, revision, _)| *revision == source.revision,
+                                    ) {
+                                        frame
+                                    } else {
+                                        attached.frame_from(source, 0)
+                                    };
+                                    Ok((
+                                        Attachment {
+                                            client: id,
+                                            cursor,
+                                            gap,
+                                            reliable_bytes: runtime.reliable_bytes,
+                                        },
+                                        confirmed_bytes,
+                                        journal.bytes,
+                                        frame,
+                                    ))
+                                },
+                            )?;
+                            delivery = Some(Delivery {
+                                confirmed: info.cursor,
+                                confirmed_bytes,
+                                sent: info.cursor.sequence,
+                                sent_bytes: confirmed_bytes,
+                                replay_end,
+                                limit: info.reliable_bytes as u64,
+                            });
+                            initial = Some(frame);
+                            let nonce = Uuid::new_v4();
+                            probe = Some((nonce, None));
+                            reply = Some(Control::Attached(info));
+                        } else {
+                            reply = Some(Control::Reply(response));
+                        }
+                    }
+                    Command::Pong(nonce) => {
+                        if let Some((expected, Some(started))) = probe.take()
+                            && nonce == expected
+                        {
+                            displays.observe_rtt(Instant::now().duration_since(started));
+                        }
+                    }
+                    Command::Request(request)
+                        if !matches!(
+                            request,
+                            ClientRequest::Attach { .. } | ClientRequest::Update { .. }
+                        ) =>
+                    {
+                        let (response, active) = Operation::run(runtime, id, view, request);
+                        operation = Some(active);
+                        reply = Some(Control::Reply(response));
+                    }
+                    _ => bail!("invalid v2 terminal control request"),
+                },
+                DISPLAY if view.is_some() => match decode_payload(payload)? {
+                    DisplayAck::Applied(revision) => displays.acknowledge(revision)?,
+                    DisplayAck::Resync(revision) => {
+                        if let Some(revision) = revision {
+                            displays.acknowledge(revision)?;
+                        }
+                        if initial.is_none() {
+                            view.as_mut().unwrap().previous = None;
+                        }
+                    }
+                },
+                EVENTS if let Some((view, delivery)) = view.as_ref().zip(delivery.as_mut()) => {
+                    let cursor = decode_payload(payload)?;
+                    with_source(runtime, view.terminal, id, |_, journal, _| {
+                        delivery.acknowledge(cursor, journal)
+                    })?;
+                }
+                _ => bail!("invalid v2 terminal channel"),
+            }
+        }
+        if !runtime.transferred.load(Ordering::Acquire)
+            && !operation.as_ref().is_some_and(|active| active.shutdown)
+            && let Some((view, delivery)) = view.as_ref().zip(delivery.as_ref())
+        {
+            with_source(runtime, view.terminal, id, |_, journal, _| {
+                delivery.check(journal)
+            })?;
+        }
+        if wire.flush()? {
+            if let Some((nonce, started @ None)) = probe.as_mut() {
+                wire.queue(CONTROL, &Control::Probe(*nonce))?;
+                *started = Some(Instant::now());
+                continue;
+            }
+            if let Some(response) = reply.take() {
+                wire.queue(CONTROL, &response)?;
+                continue;
+            }
+            drop(operation.take());
+            if let Some(frame) = initial.take() {
+                displays.send(frame, wire)?;
+                continue;
+            }
+            if runtime.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some((view, delivery)) = view.as_mut().zip(delivery.as_mut()) {
+                let (frame, event) =
+                    with_source(runtime, view.terminal, id, |source, journal, _| {
+                        if display_first {
+                            let frame = displays.project(view, source);
+                            let event = frame.is_none() && delivery.send_next(journal, wire)?;
+                            Ok((frame, event))
+                        } else if delivery.send_next(journal, wire)? {
+                            Ok((None, true))
+                        } else {
+                            Ok((displays.project(view, source), false))
+                        }
+                    })?;
+                if let Some(frame) = frame {
+                    displays.send(frame, wire)?;
+                    display_first = false;
+                    continue;
+                }
+                if event {
+                    display_first = true;
+                    continue;
+                }
+            }
+        }
+        if !progressed {
+            std::thread::sleep(POLL);
+        }
+    }
+}
+
+struct Operation<'a> {
+    runtime: &'a Runtime,
+    shutdown: bool,
+}
+
+impl<'a> Operation<'a> {
+    fn run(
+        runtime: &'a Runtime,
+        id: Uuid,
+        view: &mut Option<View>,
+        request: ClientRequest,
+    ) -> (ClientResponse, Self) {
+        runtime.operations.fetch_add(1, Ordering::AcqRel);
+        let shutdown = matches!(request, ClientRequest::Shutdown);
+        let response = runtime.handle(id, view, request).unwrap_or_else(|error| {
+            Runtime::error("TerminalOperationFailed", format!("{error:#}"))
+        });
+        let shutdown = shutdown && matches!(response, ClientResponse::Done);
+        (response, Self { runtime, shutdown })
+    }
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        if self.shutdown {
+            self.runtime.stopping.store(true, Ordering::Release);
+        }
+        self.runtime.operations.fetch_sub(1, Ordering::AcqRel);
+    }
+}

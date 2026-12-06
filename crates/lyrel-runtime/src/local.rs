@@ -72,6 +72,7 @@ pub(crate) struct Local {
     pub(crate) holder_memory_lost: bool,
     pub(crate) recovery_issue: Option<RecoveryIssue>,
     pub(crate) hibernated: bool,
+    pub(crate) journal: crate::push::Journal,
     archive: Option<(usize, Vec<Event>)>,
     disk: Option<(PathBuf, Instant)>,
     dirty: bool,
@@ -209,6 +210,7 @@ impl Local {
             holder_memory_lost: true,
             recovery_issue: None,
             hibernated: false,
+            journal: crate::push::Journal::new(),
             archive: Some((0, Vec::new())),
             disk,
             dirty: false,
@@ -589,11 +591,26 @@ impl Local {
         }
     }
 
-    fn mark_evidence(&mut self, e: &Evidence) {
-        if self.process != e.process {
-            self.process = e.process.clone();
+    pub(crate) fn set_controller(&mut self, controller: Option<Uuid>) {
+        if self.controller != controller {
+            self.controller = controller;
             self.rev += 1;
+            self.journal
+                .push(lyrel_wire::push::Change::Controller(controller));
         }
+    }
+
+    fn set_process(&mut self, process: Process) {
+        if self.process != process {
+            self.process = process;
+            self.rev += 1;
+            self.journal
+                .push(lyrel_wire::push::Change::Process(self.process.clone()));
+        }
+    }
+
+    fn mark_evidence(&mut self, e: &Evidence) {
+        self.set_process(e.process.clone());
         if self.position.next_needed < e.first_kept.next_needed
             || self.position.last_resize < e.first_kept.last_resize
         {
@@ -648,10 +665,9 @@ impl Local {
             return;
         }
         if !matches!(self.process, Process::HolderLost { .. }) {
-            self.process = Process::HolderLost {
+            self.set_process(Process::HolderLost {
                 last_pid: self.entry.pid,
-            };
-            self.rev += 1;
+            });
         }
     }
 
@@ -660,11 +676,11 @@ impl Local {
         self.hibernated = true;
         self.holder_memory_lost = false;
         self.retained_output = None;
-        self.controller = None;
-        self.process = Process::Exited {
+        self.set_controller(None);
+        self.set_process(Process::Exited {
             pid: self.entry.pid,
             code: 0,
-        };
+        });
         self.rev += 1;
     }
 

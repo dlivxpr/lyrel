@@ -1,4 +1,8 @@
 //! Authenticated loopback transport for Next terminals.
+mod mux;
+
+pub use mux::Mux;
+
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::Path;
@@ -16,6 +20,7 @@ use uuid::Uuid;
 pub use frame::{PRIVATE, PUBLIC};
 
 pub const ENDPOINT: &str = "terminal-runtime-v1.json";
+pub const PUSH_ENDPOINT: &str = "terminal-runtime-v2.json";
 pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -25,6 +30,15 @@ pub struct Endpoint {
     pub key: [Uuid; 2],
 }
 
+/// A v1 advertisement with an optional, separately authenticated v2 address.
+/// Older launchers can deserialize it as an ordinary Endpoint.
+#[derive(Serialize, Deserialize)]
+pub struct PublicEndpoints {
+    #[serde(flatten)]
+    pub legacy: Endpoint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push: Option<Endpoint>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DrainingEndpoint {
     pub endpoint: Endpoint,
@@ -43,6 +57,21 @@ impl Endpoint {
 
     pub fn runtime(state: &Path) -> io::Result<Self> {
         serde_json::from_slice(&std::fs::read(state.join(ENDPOINT))?).map_err(io::Error::other)
+    }
+
+    pub fn push_runtime(state: &Path) -> io::Result<Self> {
+        serde_json::from_slice(&std::fs::read(state.join(PUSH_ENDPOINT))?).map_err(io::Error::other)
+    }
+
+    pub fn connect_push(&self) -> io::Result<Mux> {
+        let wire = self.connect(lyrel_wire::push::VERSION, PUBLIC)?;
+        Ok(Mux::new(wire.stream))
+    }
+
+    pub fn accept_push(&self, stream: TcpStream) -> io::Result<Mux> {
+        let wire = self.accept(stream, lyrel_wire::push::VERSION, PUBLIC)?;
+        wire.stream.set_nonblocking(true)?;
+        Ok(Mux::new(wire.stream))
     }
 
     pub fn connect(&self, version: u16, dialect: u8) -> io::Result<Wire> {

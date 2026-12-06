@@ -1,0 +1,184 @@
+//! Public terminal dialect v2. The v1 and Holder wire types remain independent.
+use std::io;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::terminal::{
+    ClientRequest, ClientResponse, Frame, Process, Row, Screen, Size, Style, StyleRun, Terminal,
+    ViewportResources,
+};
+
+pub const VERSION: u16 = 2;
+pub const CONTROL: u32 = 0;
+pub const DISPLAY: u32 = 1;
+pub const EVENTS: u32 = 2;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Command {
+    Attach {
+        terminal: Terminal,
+        viewport: Size,
+        resume: Option<EventCursor>,
+    },
+    Request(ClientRequest),
+    Pong(Uuid),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Control {
+    Probe(Uuid),
+    Attached(Attachment),
+    Reply(ClientResponse),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub client: Uuid,
+    /// Acknowledge consecutive events after this cursor.
+    pub cursor: EventCursor,
+    pub gap: Option<Gap>,
+    pub reliable_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gap {
+    pub requested: EventCursor,
+    pub process: Process,
+    pub controller: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCursor {
+    pub stream: Uuid,
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Change {
+    Process(Process),
+    Controller(Option<Uuid>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub cursor: EventCursor,
+    pub change: Change,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum DisplayAck {
+    Applied(u64),
+    /// Drop the baseline and return credit through the latest received frame.
+    Resync(Option<u64>),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Display {
+    pub screen: Screen,
+    pub base_rev: Option<u64>,
+    rows: Vec<PackedRow>,
+    resources: Option<ViewportResources>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PackedRow {
+    index: u16,
+    anchor: u64,
+    wrapped: bool,
+    runs: Vec<PackedRun>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PackedRun {
+    column: u16,
+    style: Style,
+    text: String,
+    /// UTF-8 byte lengths in display-cell order. Zero denotes a wide continuation.
+    lengths: Vec<u32>,
+}
+
+impl From<Frame> for Display {
+    fn from(frame: Frame) -> Self {
+        Self {
+            screen: frame.screen,
+            base_rev: frame.base_rev,
+            rows: frame
+                .rows
+                .into_iter()
+                .map(|row| PackedRow {
+                    index: row.index,
+                    anchor: row.anchor,
+                    wrapped: row.wrapped,
+                    runs: row
+                        .runs
+                        .into_iter()
+                        .map(|run| {
+                            let mut text =
+                                String::with_capacity(run.cells.iter().map(String::len).sum());
+                            let lengths = run
+                                .cells
+                                .into_iter()
+                                .map(|cell| {
+                                    text.push_str(&cell);
+                                    cell.len() as u32
+                                })
+                                .collect();
+                            PackedRun {
+                                column: run.column,
+                                style: run.style,
+                                text,
+                                lengths,
+                            }
+                        })
+                        .collect(),
+                })
+                .collect(),
+            resources: frame.resources,
+        }
+    }
+}
+
+impl TryFrom<Display> for Frame {
+    type Error = io::Error;
+
+    fn try_from(frame: Display) -> io::Result<Self> {
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "invalid packed viewport cells");
+        let mut rows = Vec::with_capacity(frame.rows.len());
+        for row in frame.rows {
+            let mut runs = Vec::with_capacity(row.runs.len());
+            for run in row.runs {
+                let mut remainder = run.text.as_str();
+                let mut cells = Vec::with_capacity(run.lengths.len());
+                for length in run.lengths {
+                    let (cell, rest) = remainder
+                        .split_at_checked(length as usize)
+                        .ok_or_else(invalid)?;
+                    cells.push(cell.to_owned());
+                    remainder = rest;
+                }
+                if !remainder.is_empty() {
+                    return Err(invalid());
+                }
+                runs.push(StyleRun {
+                    column: run.column,
+                    style: run.style,
+                    cells,
+                });
+            }
+            rows.push(Row {
+                index: row.index,
+                anchor: row.anchor,
+                wrapped: row.wrapped,
+                runs,
+            });
+        }
+        Ok(Self {
+            screen: frame.screen,
+            base_rev: frame.base_rev,
+            rows,
+            resources: frame.resources,
+        })
+    }
+}

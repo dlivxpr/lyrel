@@ -4,14 +4,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_client::{Client, render};
+use lyrel_client::{Client, PushClient, PushNotice, render};
 use lyrel_wire::file::{self, BEST_EFFORT, Baseline, Host, Reply, Target, Version};
+use lyrel_wire::push::EventCursor;
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Launch, ManagedSsh, Size, SshHost, Terminal,
 };
 
 const DEFAULT_SIZE: Size = Size { cols: 80, rows: 24 };
-const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | open-ssh HOST PORT USER IDENTITY KNOWN_HOSTS [PROGRAM ...] | attach TERMINAL_JSON | handover | handover-accept ISSUE_JSON [...] | handover-cancel | draining | disconnect-draining TERMINAL_JSON ... | shutdown\n       lyrel-client managed LOCAL_RUNTIME HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_RUNTIME REMOTE_STATE COMMAND\nIn an attached window: /take, /resize COLS ROWS, /history, /interrupt, /close, /quit";
+const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | open-ssh HOST PORT USER IDENTITY KNOWN_HOSTS [PROGRAM ...] | attach TERMINAL_JSON [EVENT_CURSOR_JSON] | handover | handover-accept ISSUE_JSON [...] | handover-cancel | draining | disconnect-draining TERMINAL_JSON ... | shutdown\n       lyrel-client managed LOCAL_RUNTIME HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_RUNTIME REMOTE_STATE COMMAND\nIn an attached window: /take, /resize COLS ROWS, /history, /interrupt, /close, /quit";
 const FILE_USAGE: &str = "  sftp-policy HOST PORT USER IDENTITY KNOWN_HOSTS on|off\n  file-read TARGET\n  file-save OP_ID BASELINE DRAFT_FILE TARGET\n  file-reconcile OP_ID TARGET\n  file-confirm OP_ID\n  TARGET: runtime REMOTE_PATH | sftp HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_PATH\n  BASELINE: path to the originally read file, --missing (Save As), or --overwrite (explicit overwrite)";
 
 fn main() -> Result<()> {
@@ -22,18 +23,65 @@ fn main() -> Result<()> {
         println!("{FILE_USAGE}");
         return Ok(());
     }
-    let mut client = if state == "managed" {
+    let managed = if state == "managed" {
         let runtime = args.next().context(USAGE)?;
         let spec = ManagedSsh {
             host: ssh_host(&mut args)?,
             runtime: args.next().context(USAGE)?,
             state: args.next().context(USAGE)?,
         };
-        Client::connect_managed(Path::new(&runtime), &spec)?
+        Some((runtime, spec))
     } else {
-        Client::connect(Path::new(&state))?
+        None
     };
     let action = args.next();
+    let legacy = || match &managed {
+        Some((runtime, spec)) => Client::connect_managed(Path::new(runtime), spec),
+        None => Client::connect(Path::new(&state)),
+    };
+    if action.as_deref() == Some("attach") {
+        let terminal = serde_json::from_str::<Terminal>(
+            &args
+                .next()
+                .context("missing TERMINAL_JSON from list or open")?,
+        )?;
+        let resume = args
+            .next()
+            .map(|cursor| serde_json::from_str::<EventCursor>(&cursor))
+            .transpose()?;
+        let push = match &managed {
+            Some((runtime, spec)) => PushClient::prefer_managed(Path::new(runtime), spec)?,
+            None => PushClient::prefer_local(Path::new(&state), terminal)?,
+        };
+        let view = if let Some(mut client) = push {
+            let subscription = client.attach(terminal, DEFAULT_SIZE, resume)?;
+            if let Some(gap) = subscription.gap {
+                eprintln!(
+                    "Event history expired after {:?}. Process {:?}. Controller {:?}.",
+                    gap.requested, gap.process, gap.controller
+                );
+            }
+            show_cursor(subscription.cursor)?;
+            let mut view = Attached::Push(client);
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            while view.screen().is_none() {
+                view.poll(Duration::from_millis(100))?;
+                if std::time::Instant::now() >= deadline {
+                    bail!("initial terminal viewport timed out");
+                }
+            }
+            view
+        } else {
+            if resume.is_some() {
+                bail!("event replay requires a v2 terminal endpoint");
+            }
+            let mut client = legacy()?;
+            client.attach(terminal, DEFAULT_SIZE)?;
+            Attached::Legacy(client)
+        };
+        return attach(view);
+    }
+    let mut client = legacy()?;
     match action.as_deref() {
         Some("list") => show(client.request(ClientRequest::List)?)?,
         Some("open" | "open-with-disk-history") => {
@@ -131,15 +179,6 @@ fn main() -> Result<()> {
             let id = args.next().context(FILE_USAGE)?.parse()?;
             show(client.request(ClientRequest::File(file::Request::Acknowledge { id }))?)?;
         }
-        Some("attach") => {
-            let terminal = serde_json::from_str::<Terminal>(
-                &args
-                    .next()
-                    .context("missing TERMINAL_JSON from list or open")?,
-            )?;
-            client.attach(terminal, DEFAULT_SIZE)?;
-            attach(client)?;
-        }
         _ => bail!("{USAGE}"),
     }
     Ok(())
@@ -216,7 +255,59 @@ fn show(response: ClientResponse) -> Result<()> {
     Ok(())
 }
 
-fn attach(mut client: Client) -> Result<()> {
+fn show_cursor(cursor: EventCursor) -> Result<()> {
+    eprintln!("Event cursor {}", serde_json::to_string(&cursor)?);
+    Ok(())
+}
+
+enum Attached {
+    Legacy(Client),
+    Push(PushClient),
+}
+
+impl Attached {
+    fn screen(&self) -> Option<&lyrel_wire::terminal::Screen> {
+        match self {
+            Self::Legacy(client) => client.screen(),
+            Self::Push(client) => client.screen(),
+        }
+    }
+
+    fn rows(&self) -> &[lyrel_wire::terminal::Row] {
+        match self {
+            Self::Legacy(client) => client.rows(),
+            Self::Push(client) => client.rows(),
+        }
+    }
+
+    fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        match self {
+            Self::Legacy(client) => client.request(request),
+            Self::Push(client) => client.request(request),
+        }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<()> {
+        match self {
+            Self::Legacy(client) => client.update(),
+            Self::Push(client) => {
+                while let Some(notice) = client.next(timeout)? {
+                    match notice {
+                        PushNotice::Display { .. } => break,
+                        PushNotice::Event(event) => {
+                            eprintln!("Terminal event {:?}", event.change);
+                            client.acknowledge_event(event.cursor)?;
+                            show_cursor(event.cursor)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn attach(mut client: Attached) -> Result<()> {
     let (send, input) = mpsc::sync_channel(8);
     std::thread::Builder::new()
         .name("terminal-client-input".into())
@@ -230,6 +321,11 @@ fn attach(mut client: Client) -> Result<()> {
     let styled = io::stdout().is_terminal();
     let mut painted = None;
     let mut before = client.screen().unwrap().history.end;
+    let input_interval = Duration::from_millis(if matches!(client, Attached::Push(_)) {
+        8
+    } else {
+        32
+    });
     loop {
         let screen = client.screen().unwrap();
         if painted != Some(screen.rev) {
@@ -256,8 +352,11 @@ fn attach(mut client: Client) -> Result<()> {
             }
             io::stdout().flush()?;
             painted = Some(screen.rev);
+            if let Attached::Push(client) = &mut client {
+                client.acknowledge_display()?;
+            }
         }
-        match input.recv_timeout(Duration::from_millis(32)) {
+        match input.recv_timeout(input_interval) {
             Ok(Ok(line)) => {
                 let request = match line.as_str() {
                     "/quit" => return Ok(()),
@@ -307,6 +406,6 @@ fn attach(mut client: Client) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-        client.update()?;
+        client.poll(Duration::from_millis(1))?;
     }
 }
