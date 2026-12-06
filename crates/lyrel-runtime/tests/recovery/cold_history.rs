@@ -77,7 +77,11 @@ fn foreground() {
                         std::thread::sleep(Duration::from_millis(2));
                     }
                 }
-                write!(out, "roll-done").unwrap();
+                for frame in 0..120 {
+                    write!(out, "\rroll-done:{frame:03}").unwrap();
+                    out.flush().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             "flood" => {
                 let batch = b"\x1b[0m".repeat(4096);
@@ -684,6 +688,74 @@ mod swap {
         );
         client.request(ClientRequest::Shutdown).unwrap();
         runtime.wait();
+    }
+
+    #[test]
+    fn startup_preserves_unenumerated_cold_pages_during_drain() {
+        use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint};
+
+        let state = super::super::recovery::fixture_state();
+        let mut source = start(state.path(), None, false, false);
+        let (mut client, terminal, pid) = open_fixture(state.path(), true);
+        input(&mut client, "line\n");
+        wait_visible(&mut client, |client| client.text().contains("line-done"));
+        let cold = until(Duration::from_secs(8), || index(state.path(), terminal).1);
+        let selection = client.find_history(terminal, HIT).unwrap().unwrap();
+        let endpoint = Endpoint::runtime(state.path()).unwrap();
+        source.0.kill().unwrap();
+        source.0.wait().unwrap();
+        let catalog = state.path().join("terminal-catalog-v1.json");
+        let original = std::fs::read(&catalog).unwrap();
+        let mut active: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        active["entries"] = serde_json::json!([]);
+        std::fs::write(&catalog, serde_json::to_vec(&active).unwrap()).unwrap();
+        let draining = state.path().join(DRAINING_ENDPOINT);
+        std::fs::write(
+            &draining,
+            serde_json::to_vec(&DrainingEndpoint {
+                endpoint,
+                terminals: vec![terminal],
+                connections: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // The successor cannot enumerate the predecessor's drain catalogue.
+        let mut successor = start(state.path(), None, false, false);
+        await_client(state.path());
+        let bytes: u32 = cold
+            .pages
+            .iter()
+            .map(|page| {
+                let actual = std::fs::metadata(state.path().join(page.file_name()))
+                    .unwrap()
+                    .len();
+                assert_eq!(actual, u64::from(page.ciphertext_len));
+                page.ciphertext_len
+            })
+            .sum();
+        successor.0.kill().unwrap();
+        successor.0.wait().unwrap();
+        std::fs::remove_file(draining).unwrap();
+        std::fs::write(catalog, original).unwrap();
+
+        let mut resumed = start(state.path(), None, false, false);
+        let mut client = connect(state.path(), terminal);
+        assert_eq!(client.screen().unwrap().process, Process::Running { pid });
+        assert_eq!(client.history_selection_text(selection).unwrap(), HIT);
+        client.request(ClientRequest::TakeControl).unwrap();
+        input(&mut client, "fresh\n");
+        wait_visible(&mut client, |client| {
+            client.text().contains(&format!("fresh:{pid}"))
+        });
+        println!(
+            "draining cold pages={}, ciphertext_bytes={bytes}, original PID={pid}, selection={:?}",
+            cold.pages.len(),
+            selection.first
+        );
+        client.request(ClientRequest::Shutdown).unwrap();
+        resumed.wait();
     }
 
     include!("cold_retained.rs");

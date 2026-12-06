@@ -167,21 +167,26 @@ impl Drop for RecoveryState {
 }
 
 fn start(state: &Path, retained: usize) -> Runtime {
+    start_with_dialect(state, retained, None)
+}
+
+fn start_with_dialect(state: &Path, retained: usize, logical: Option<&str>) -> Runtime {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(state.with_file_name("runtime.log"))
         .unwrap();
-    Runtime(
-        Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
-            .arg(state)
-            .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
-            .env("LYREL_RECOVERY_FIXTURE_DIR", state.parent().unwrap())
-            .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .unwrap(),
-    )
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
+    command
+        .arg(state)
+        .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
+        .env("LYREL_RECOVERY_FIXTURE_DIR", state.parent().unwrap())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    if let Some(logical) = logical {
+        command.env("LYREL_NEXT_LOGICAL_HANDOVER", logical);
+    }
+    Runtime(command.spawn().unwrap())
 }
 
 fn catalog(state: &Path) -> serde_json::Value {
@@ -786,7 +791,8 @@ fn incomplete_group_releases_pins_and_preserves_both_writer_epochs() {
         ("slow", 32768, RecoveryReason::TimedOut),
     ] {
         let state = fixture_state();
-        let mut source = start(state.path(), capacity);
+        // The slow producer deliberately exercises the v1 quiet-window requirement.
+        let mut source = start_with_dialect(state.path(), capacity, Some("0"));
         let mut first = await_client(state.path());
         let mut second = await_client(state.path());
         let (quiet, quiet_pid) = foreground(&mut first);
@@ -849,7 +855,8 @@ fn interrupted_group_finishes_the_recorded_decision_with_the_same_epochs() {
     use lyrel_wire::holder::Decision;
     for (partial, reduced) in [(false, false), (true, false), (true, true)] {
         let state = fixture_state();
-        let mut source = start(state.path(), 32768);
+        // A continuously changing but exact v2 terminal can prepare without an exception.
+        let mut source = start_with_dialect(state.path(), 32768, reduced.then_some("0"));
         let mut first = await_client(state.path());
         let mut second = await_client(state.path());
         let (one, pid_one) = foreground(&mut first);
