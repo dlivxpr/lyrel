@@ -84,6 +84,7 @@ pub mod settings;
 pub mod settings_window;
 pub mod sftp;
 pub mod sftp_host;
+pub(crate) mod shell_layout;
 pub mod ssh_connect;
 pub mod ssh_prompt;
 pub(crate) mod status_bar;

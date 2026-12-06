@@ -290,6 +290,10 @@ fn apply_config_dir_arg(args: &[std::ffi::OsString]) {
     }
 }
 
+pub(crate) fn safe_mode_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == std::ffi::OsStr::new("--safe-mode"))
+}
+
 fn open_path_from(
     mut args: impl Iterator<Item = std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
@@ -701,6 +705,11 @@ pub fn run() {
         isolate_updated_legacy_config();
     }
     apply_config_dir_arg(&args);
+    // Parsed before reading any user layout (`~/.config/lyrel/layouts/*.json`)
+    // or plugin (`~/.config/lyrel/plugins/`): Safe Mode mounts the compiled-in
+    // default layout, shows a persistent recovery banner, writes only to
+    // `recovery-state.json`, and never mutates user config.
+    let safe_mode = safe_mode_from(args.iter().cloned());
 
     let daemon = args
         .iter()
@@ -918,6 +927,7 @@ pub fn run() {
         // The load above is reused rather than re-read: reading the same
         // file twice at launch would report the same failure twice.
         cx.set_global(config);
+        crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_core::host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
@@ -1395,6 +1405,21 @@ mod argument_tests {
 
         let equals = config_dir_from([OsString::from("--config-dir=C:\\cfg")].into_iter());
         assert_eq!(equals, Some(PathBuf::from("C:\\cfg")));
+    }
+
+    #[test]
+    fn safe_mode_flag_detected_before_loading_user_config() {
+        assert!(super::safe_mode_from(
+            ["--config-dir", "/cfg", "--safe-mode"]
+                .into_iter()
+                .map(OsString::from),
+        ));
+        assert!(!super::safe_mode_from(
+            ["--config-dir", "/cfg", "--open-path", "/work"]
+                .into_iter()
+                .map(OsString::from),
+        ));
+        assert!(!super::safe_mode_from(std::iter::empty()));
     }
 
     #[cfg(windows)]
