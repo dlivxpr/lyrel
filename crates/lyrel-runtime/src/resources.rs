@@ -172,7 +172,10 @@ impl Requirement {
         surface_issue: Option<RecoveryReason>,
     ) -> Option<RecoveryReason> {
         match self {
-            Self::Surface => surface_issue,
+            // `ESC _ tsp;...` sequences are intercepted by `StreamSplitter` and verified
+            // via `tsp_integrity_issue()`; any remaining `ESC _ t...` APC that reaches
+            // `resources.rs` is an unsupported non-TSP surface protocol.
+            Self::Surface => surface_issue.or(Some(RecoveryReason::MissingSurface)),
             Self::Glyph(cp) => (!cp.is_some_and(|cp| terminal.has_glyph(cp)))
                 .then_some(RecoveryReason::MissingBlob),
             Self::Atlas(before) => {

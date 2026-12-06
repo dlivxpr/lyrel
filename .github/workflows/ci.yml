@@ -359,6 +359,7 @@ jobs:
             feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
           fi
           "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --lib --bins --tests --no-run
+          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
 
       # Windows PR 也需要非测试 updater 二进制供 CRT 门禁使用；与 fixture
       # 一起选择同一 workspace 和 features。生产构建路径已检查独立 updater。
@@ -482,6 +483,7 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a pkg_args <<< "${{ needs.preflight.outputs.linux_packages }}"
+          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
             --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support \
             --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(cli_e2e)'

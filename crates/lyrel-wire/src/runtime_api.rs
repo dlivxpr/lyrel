@@ -143,6 +143,18 @@ pub fn write_runtime_api_dir(config_dir: &Path) -> io::Result<RuntimeApiArtifact
 }
 
 fn write_readonly_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Ok(existing) = fs::read(path) {
+        if existing == bytes {
+            if let Ok(meta) = fs::metadata(path) {
+                if !meta.permissions().readonly() {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(true);
+                    let _ = fs::set_permissions(path, perms);
+                }
+            }
+            return Ok(());
+        }
+    }
     if path.exists() {
         let mut perms = fs::metadata(path)?.permissions();
         if perms.readonly() {

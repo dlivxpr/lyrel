@@ -444,8 +444,7 @@ impl Local {
                 || !self.program_status.is_empty()
                 || !self.splitter.is_ground()
                 || self.tsp.has_open_chunk()
-                || self.agent.has_inbox_for_terminal(self.entry.terminal)
-                || (!self.entry.disk_history && self.archive.is_none()))
+                || self.agent.has_inbox_for_terminal(self.entry.terminal))
     }
 
     pub(crate) fn memory_handover_payload(
