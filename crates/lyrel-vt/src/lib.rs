@@ -9,6 +9,7 @@ mod storage;
 use lyrel_wire::terminal::{
     Cursor, HistoryRange, ResourceContent, ResourceId, Row, Size, TerminalModes, ViewportResources,
 };
+use lyrel_wire::{holder::HistoryPoint, push::HistoryRow};
 use rio_vt::performer::handler::Processor;
 
 pub use checkpoint::SafeCut;
@@ -76,6 +77,30 @@ impl Grid {
     }
     pub fn history_memory(&self) -> HistoryMemory {
         self.terminal.history.memory()
+    }
+
+    pub fn history_truncation(&self) -> Option<(HistoryPoint, HistoryPoint)> {
+        self.terminal.history.truncated()
+    }
+
+    pub fn history_first_point(&self) -> Option<HistoryPoint> {
+        self.terminal.history.first_point()
+    }
+
+    pub fn logical_history(
+        &self,
+        before: Option<HistoryPoint>,
+    ) -> impl Iterator<Item = HistoryRow> + '_ {
+        self.terminal.history.logical_rows(before)
+    }
+
+    pub fn cold_ready(&mut self, idle: std::time::Duration) -> usize {
+        self.terminal.history.ready_pages(idle)
+    }
+
+    pub fn release_cold_prefix(&mut self, pages: usize) {
+        self.terminal.history.take_prefix(pages);
+        self.terminal.history.clear_truncation();
     }
 
     pub fn encode_cold_page(

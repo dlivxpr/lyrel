@@ -300,6 +300,7 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                                             cursor,
                                             gap,
                                             reliable_bytes: runtime.reliable_bytes,
+                                            logical_history: true,
                                         },
                                         confirmed_bytes,
                                         journal.bytes,
@@ -339,6 +340,24 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                         let (response, active) = Operation::run(runtime, id, view, request);
                         operation = Some(active);
                         reply = Some(Control::Reply(response));
+                    }
+                    Command::History(request) => {
+                        let page = (|| {
+                            let view = view.as_ref().context("attach to a terminal first")?;
+                            if view.terminal != request.terminal {
+                                bail!("history cursor belongs to a different terminal generation");
+                            }
+                            with_source(runtime, view.terminal, id, |source, _, _| {
+                                source.grid.logical_history(request)
+                            })
+                        })();
+                        reply = Some(match page {
+                            Ok(page) => Control::History(page),
+                            Err(error) => Control::Reply(Runtime::error(
+                                "HistoryUnavailable",
+                                format!("{error:#}"),
+                            )),
+                        });
                     }
                     _ => bail!("invalid v2 terminal control request"),
                 },

@@ -7,7 +7,8 @@ use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::push::{
-    Attachment, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event, EventCursor,
+    Attachment, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event,
+    EventCursor, HistoryPage, HistoryRequest,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ManagedSsh, Row, Screen, Size, Terminal,
@@ -42,6 +43,7 @@ pub struct PushClient {
     confirmed_event: Option<EventCursor>,
     delivered_event: Option<EventCursor>,
     recovering: bool,
+    logical_history: bool,
     _tunnel: Option<Tunnel>,
 }
 
@@ -95,6 +97,7 @@ impl PushClient {
             confirmed_event: None,
             delivered_event: None,
             recovering: false,
+            logical_history: false,
             _tunnel: tunnel,
         })
     }
@@ -117,13 +120,14 @@ impl PushClient {
             Control::Attached(info) => {
                 self.confirmed_event = Some(info.cursor);
                 self.delivered_event = Some(info.cursor);
+                self.logical_history = info.logical_history;
                 Ok(info)
             }
             Control::Reply(response) => {
                 check_response(response)?;
                 bail!("expected a terminal subscription")
             }
-            Control::Probe(_) => unreachable!("probe consumed while awaiting control reply"),
+            _ => bail!("expected a terminal subscription"),
         }
     }
 
@@ -132,6 +136,25 @@ impl PushClient {
         match self.control()? {
             Control::Reply(response) => check_response(response),
             _ => bail!("expected a terminal operation reply"),
+        }
+    }
+
+    pub fn supports_logical_history(&self) -> bool {
+        self.logical_history
+    }
+
+    pub fn history_page(&mut self, request: HistoryRequest) -> Result<HistoryPage> {
+        if !self.logical_history {
+            bail!("this Runtime does not support logical history");
+        }
+        self.wire.send(CONTROL, &Command::History(request))?;
+        match self.control()? {
+            Control::History(page) if page.terminal == request.terminal => Ok(page),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected a history page")
+            }
+            _ => bail!("expected a history page for the attached terminal"),
         }
     }
 

@@ -5,13 +5,15 @@ edition.workspace = true
 publish = false
 
 [features]
-default = ["next-format-v2"]
+default = ["next-format-v2", "logical-handover"]
 next-format-v2 = []
 logical-handover = []
+cold-test-hooks = []
 
 [dependencies]
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 anyhow.workspace = true
+getrandom = "0.4.3"
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-protocol = { path = "../lyrel-protocol" }

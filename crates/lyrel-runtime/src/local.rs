@@ -17,6 +17,8 @@ use lyrel_wire::terminal::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod cold_swap;
+use crate::cold::{ColdSwap, ColdWriter};
 use crate::{grid::Grid, resume::Resume};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,6 +92,9 @@ pub(crate) struct Local {
     cut: lyrel_vt::SafeCut,
     safe_checkpoint: Option<LogicalCheckpoint>,
     disk: Option<(PathBuf, Instant)>,
+    cold_writer: Option<ColdWriter>,
+    cold_pending: Option<ColdSwap>,
+    next_cold_attempt: Instant,
     dirty: bool,
     recovering_to: Option<Position>,
     wire: Option<Wire>,
@@ -211,8 +216,11 @@ impl Local {
             )
         });
         let logical = entry.holder_v2.is_some()
-            && (cfg!(feature = "logical-handover")
-                || std::env::var_os("LYREL_NEXT_LOGICAL_HANDOVER").is_some());
+            && match std::env::var("LYREL_NEXT_LOGICAL_HANDOVER").as_deref() {
+                Ok("0") => false,
+                Ok(_) => true,
+                Err(_) => cfg!(feature = "logical-handover"),
+            };
         Self {
             entry,
             writer: Writer { owner, epoch: 1 },
@@ -236,6 +244,9 @@ impl Local {
             cut: lyrel_vt::SafeCut::default(),
             safe_checkpoint: None,
             disk,
+            cold_writer: None,
+            cold_pending: None,
+            next_cold_attempt: Instant::now(),
             dirty: false,
             recovering_to: None,
             wire: None,
@@ -530,6 +541,9 @@ impl Local {
         let Some((path, last)) = self.disk.as_ref() else {
             return;
         };
+        if self.logical && self.entry.holder_v2.is_some() {
+            return;
+        }
         if !self.dirty || last.elapsed() < Duration::from_millis(250) {
             return;
         }
@@ -581,6 +595,12 @@ impl Local {
     pub(crate) fn sync(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
+        }
+        if self.cold_pending.is_some() {
+            self.commit_cold()?;
+            if self.cold_pending.is_some() {
+                return Ok(());
+            }
         }
         if self.recovering_to.is_none() {
             self.flush_replies()?;
@@ -673,6 +693,7 @@ impl Local {
         }
         if self.recovering_to.is_none() {
             self.report_rendered()?;
+            self.swap_idle_history();
         }
         self.persist_checkpoint();
         Ok(())

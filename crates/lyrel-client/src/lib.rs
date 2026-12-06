@@ -1,8 +1,10 @@
 //! The independently built Next terminal client.
 
 mod file_writer;
+mod history;
 mod push;
 pub use file_writer::FileWriter;
+pub use history::HistorySelection;
 pub use push::{PushClient, PushNotice};
 
 use std::fmt::Write as _;

@@ -325,6 +325,7 @@ fn compatible_reader_uses_committed_encrypted_history_and_rejects_stale_material
         terminal,
         generation: 1,
         pages: vec![page],
+        evicted: Vec::new(),
         keys: vec![ColdKey {
             key,
             generation: key_generation,

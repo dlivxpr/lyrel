@@ -21,6 +21,15 @@ impl Grid {
         Some(STANDARD.encode(bytes))
     }
 
+    /// Encode the operational state as it will be after an index commit. The
+    /// resident prefix remains available until the Holder confirms that commit.
+    pub fn checkpoint_after_cold_swap(&mut self, pages: usize) -> Option<String> {
+        let prefix = self.terminal.history.take_prefix(pages);
+        let checkpoint = self.checkpoint();
+        self.terminal.history.restore_prefix(prefix);
+        checkpoint
+    }
+
     pub fn restore(state: &str) -> Option<Self> {
         if state.len() > LOGICAL_STATE_BYTES {
             return None;

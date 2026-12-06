@@ -4,6 +4,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::holder::HistoryPoint;
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
@@ -23,6 +24,7 @@ pub enum Command {
     },
     Request(ClientRequest),
     Pong(Uuid),
+    History(HistoryRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,6 +32,60 @@ pub enum Control {
     Probe(Uuid),
     Attached(Attachment),
     Reply(ClientResponse),
+    History(HistoryPage),
+}
+
+pub const HISTORY_ROWS: u16 = 64;
+pub const HISTORY_BYTES: u32 = 256 * 1024;
+pub const MIN_HISTORY_BYTES: u32 = 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct HistoryRequest {
+    pub terminal: Terminal,
+    /// Exclusive. None starts at the newest retained history.
+    pub before: Option<HistoryPoint>,
+    pub rows: u16,
+    /// Maximum JSON control payload bytes, excluding the envelope.
+    pub bytes: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HistoryPage {
+    pub terminal: Terminal,
+    pub earliest: Option<HistoryPoint>,
+    pub truncated: Option<HistoryGap>,
+    /// Oldest to newest, including gaps in chronological order.
+    pub items: Vec<HistoryItem>,
+    /// None means there is no earlier page.
+    pub next: Option<HistoryPoint>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum HistoryItem {
+    Row(HistoryRow),
+    Gap(HistoryGap),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HistoryRow {
+    pub start: HistoryPoint,
+    pub end_grapheme: u64,
+    pub wrapped: bool,
+    pub runs: Vec<StyleRun>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryGap {
+    pub first: HistoryPoint,
+    pub end: HistoryPoint,
+    pub reason: HistoryLoss,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryLoss {
+    Quota,
+    MissingPage,
+    DamagedPage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +95,8 @@ pub struct Attachment {
     pub cursor: EventCursor,
     pub gap: Option<Gap>,
     pub reliable_bytes: usize,
+    #[serde(default)]
+    pub logical_history: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

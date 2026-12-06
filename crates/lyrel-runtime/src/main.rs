@@ -387,6 +387,12 @@ impl Runtime {
                 let _preparation = self.preparing.try_read().map_err(|_| {
                     anyhow::anyhow!("cancel the group transfer before hibernating a participant")
                 })?;
+                if !terminal.entry.disk_history {
+                    return Ok(Self::error(
+                        "MemoryOnlyHistory",
+                        "hibernation requires disk history",
+                    ));
+                }
                 terminal.sync()?;
                 let record = HibernateRecord {
                     launch,
@@ -673,6 +679,33 @@ fn run() -> Result<()> {
     }
     if decision.is_some() && !pending_claim {
         std::fs::remove_file(root.join(TRANSFER_FILE))?;
+    }
+    // The state lock excludes another cold writer. If a surviving Holder could
+    // still reference pages we could not enumerate, leave all files alone.
+    if !root.join(lyrel_transport::DRAINING_ENDPOINT).exists()
+        && terminals.values().all(|handle| {
+            let terminal = handle.lock().unwrap();
+            !terminal.entry.disk_history || (!terminal.holder_memory_lost && !terminal.hibernated)
+        })
+    {
+        let mut committed = std::collections::HashSet::new();
+        for handle in terminals.values() {
+            if let Some(history) = &handle.lock().unwrap().grid.cold {
+                committed.extend(history.filenames());
+            }
+        }
+        for file in std::fs::read_dir(&root)?.flatten() {
+            let name = file.file_name();
+            if let Some(name) = name.to_str()
+                && name
+                    .strip_prefix("terminal-cold-")
+                    .and_then(|name| name.strip_suffix("-v1.page"))
+                    .is_some_and(|id| Uuid::parse_str(id).is_ok())
+                && !committed.contains(name)
+            {
+                let _ = std::fs::remove_file(file.path());
+            }
+        }
     }
     let limit = env_limit("LYREL_NEXT_HOLDER_LIMIT", 32, 1..=128)?;
     let retained_bytes = env_limit(

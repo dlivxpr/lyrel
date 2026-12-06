@@ -6,7 +6,7 @@ use crate::terminal::{Launch, Process, RecoveryIssue, Size, Terminal, WriteOutco
 
 mod recovery;
 pub use recovery::{
-    COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, HistoryPoint,
+    COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, HistoryPoint, HistorySpan,
     LOGICAL_CHECKPOINT_VERSION, LOGICAL_STATE_BYTES, LogicalCheckpoint, RecoveryMaterial,
 };
 
