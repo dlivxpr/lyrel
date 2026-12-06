@@ -288,9 +288,25 @@ pub fn render(rows: &[Row], styled: bool) -> String {
         for run in &row.runs {
             if styled {
                 render_style(&mut output, run.style);
+                if let Some(link) = &run.hyperlink {
+                    // OSC components received over the wire are data, never control sequences.
+                    let id = link
+                        .id
+                        .chars()
+                        .filter(|c| !c.is_control() && !matches!(c, ';' | ':'));
+                    let uri = link.uri.chars().filter(|c| !c.is_control());
+                    output.push_str("\x1b]8;id=");
+                    output.extend(id);
+                    output.push(';');
+                    output.extend(uri);
+                    output.push_str("\x1b\\");
+                }
             }
             for cell in &run.cells {
                 output.push_str(cell);
+            }
+            if styled && run.hyperlink.is_some() {
+                output.push_str("\x1b]8;;\x1b\\");
             }
         }
         if styled {

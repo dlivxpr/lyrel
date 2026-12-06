@@ -6721,6 +6721,7 @@ dependencies = [
  "lyrel-protocol",
  "lyrel-sftp",
  "lyrel-transport",
+ "lyrel-vt",
  "lyrel-wire",
  "rio-graphics",
  "rio-vt",
@@ -6870,6 +6871,15 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
  "winresource",
+]
+
+[[package]]
+name = "lyrel-vt"
+version = "0.5.6"
+dependencies = [
+ "lyrel-wire",
+ "rio-graphics",
+ "rio-vt",
 ]
 
 [[package]]

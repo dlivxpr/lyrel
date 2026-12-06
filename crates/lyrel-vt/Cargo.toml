@@ -1,0 +1,13 @@
+[package]
+name = "lyrel-vt"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+lyrel-wire = { path = "../lyrel-wire" }
+rio-vt = { workspace = true, features = ["graphics"] }
+rio-graphics.workspace = true
+
+[lints]
+workspace = true
