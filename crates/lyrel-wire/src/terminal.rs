@@ -271,6 +271,12 @@ pub struct Placement {
     pub z: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ImageRef {
+    pub resource: ResourceId,
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewportResources {
     /// Connection-local content revision. Older Runtimes omit it.
@@ -279,6 +285,8 @@ pub struct ViewportResources {
     pub placements: Vec<Placement>,
     /// Unicode codepoints with application-supplied glyph data.
     pub glyphs: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13,6 +13,13 @@ mod recovery;
 #[path = "recovery/cold_history.rs"]
 mod cold_history;
 
+#[path = "recovery/streamed_save.rs"]
+mod streamed_save;
+
+#[cfg(target_os = "linux")]
+#[path = "recovery/image_transport.rs"]
+mod image_transport;
+
 struct Runtime(Child);
 
 impl Runtime {

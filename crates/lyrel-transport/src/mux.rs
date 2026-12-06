@@ -1,10 +1,53 @@
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lyrel_wire::{frame, push};
 use serde::Serialize;
 
+pub const CONNECTION_QUEUE_LIMIT: usize = 2 * (frame::HEADER_LEN + frame::MAX_FRAME);
+
+#[derive(Default)]
+pub struct QueuePeak {
+    current: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl QueuePeak {
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::Acquire)
+    }
+}
+
+struct QueueSample {
+    runtime: Arc<QueuePeak>,
+    current: usize,
+    peak: usize,
+}
+
+impl QueueSample {
+    fn record(&mut self, current: usize) {
+        if current > self.current {
+            let added = current - self.current;
+            let total = self.runtime.current.fetch_add(added, Ordering::AcqRel) + added;
+            self.runtime.peak.fetch_max(total, Ordering::AcqRel);
+        } else if current < self.current {
+            self.runtime
+                .current
+                .fetch_sub(self.current - current, Ordering::AcqRel);
+        }
+        self.current = current;
+        self.peak = self.peak.max(current);
+    }
+}
+
+impl Drop for QueueSample {
+    fn drop(&mut self) {
+        self.record(0);
+    }
+}
 /// One authenticated v2 byte stream. Partial reads and writes stay owned by
 /// this connection. The writer holds at most one frame, including its envelope.
 pub struct Mux {
@@ -15,6 +58,8 @@ pub struct Mux {
     input_read: usize,
     output: Vec<u8>,
     output_written: usize,
+    input_queued: usize,
+    sample: Option<QueueSample>,
 }
 
 impl Mux {
@@ -27,7 +72,31 @@ impl Mux {
             input_read: 0,
             output: Vec::new(),
             output_written: 0,
+            input_queued: 0,
+            sample: None,
         }
+    }
+
+    pub fn track_queues(&mut self, runtime: Arc<QueuePeak>) {
+        self.sample = Some(QueueSample {
+            runtime,
+            current: 0,
+            peak: 0,
+        });
+    }
+
+    pub fn queue_peak(&self) -> usize {
+        self.sample.as_ref().map_or(0, |sample| sample.peak)
+    }
+
+    fn sample_queues(&mut self) {
+        if let Some(sample) = &mut self.sample {
+            sample.record(self.input_queued + self.output.len() - self.output_written);
+        }
+    }
+
+    pub fn socket_addresses(&self) -> io::Result<(std::net::SocketAddr, std::net::SocketAddr)> {
+        Ok((self.stream.local_addr()?, self.stream.peer_addr()?))
     }
 
     pub fn read_timeout(&self, timeout: Duration) -> io::Result<()> {
@@ -36,17 +105,32 @@ impl Mux {
 
     pub fn receive(&mut self) -> io::Result<Option<(u32, &[u8])>> {
         if self.header_read < self.header.len() {
+            self.input_queued = self.header_read;
+            self.sample_queues();
             if !read_part(&mut self.stream, &mut self.header, &mut self.header_read)? {
+                self.input_queued = self.header_read;
+                self.sample_queues();
                 return Ok(None);
             }
             let mut envelope = self.header;
             envelope[6..10].fill(0);
             let size = frame::decode_header(envelope, push::VERSION, frame::PUBLIC)?;
+            let channel = u32::from_le_bytes(self.header[6..10].try_into().unwrap());
+            if channel == push::BULK && size > push::FRAGMENT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "oversize bulk fragment",
+                ));
+            }
             self.input.resize(size, 0);
         }
         if !read_part(&mut self.stream, &mut self.input, &mut self.input_read)? {
+            self.input_queued = frame::HEADER_LEN + self.input_read;
+            self.sample_queues();
             return Ok(None);
         }
+        self.input_queued = frame::HEADER_LEN + self.input_read;
+        self.sample_queues();
         let channel = u32::from_le_bytes(self.header[6..10].try_into().unwrap());
         self.header_read = 0;
         self.input_read = 0;
@@ -81,7 +165,12 @@ impl Mux {
     }
 
     pub fn queue_bytes(&mut self, channel: u32, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > frame::MAX_FRAME {
+        let limit = if channel == push::BULK {
+            push::FRAGMENT_BYTES
+        } else {
+            frame::MAX_FRAME
+        };
+        if payload.len() > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "oversize Next frame",
@@ -111,6 +200,7 @@ impl Mux {
         )?;
         header[6..10].copy_from_slice(&channel.to_le_bytes());
         self.output[..frame::HEADER_LEN].copy_from_slice(&header);
+        self.sample_queues();
         Ok(())
     }
 
@@ -118,7 +208,10 @@ impl Mux {
         while self.output_written < self.output.len() {
             match self.stream.write(&self.output[self.output_written..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(written) => self.output_written += written,
+                Ok(written) => {
+                    self.output_written += written;
+                    self.sample_queues();
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) => return Err(error),

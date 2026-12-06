@@ -14,6 +14,7 @@ use lyrel_wire::terminal::{
 const DEFAULT_SIZE: Size = Size { cols: 80, rows: 24 };
 const USAGE: &str = "Usage: lyrel-client STATE_DIR list | open PROGRAM [ARG ...] | open-with-disk-history PROGRAM [ARG ...] | open-ssh HOST PORT USER IDENTITY KNOWN_HOSTS [PROGRAM ...] | attach TERMINAL_JSON [EVENT_CURSOR_JSON] | handover | handover-accept ISSUE_JSON [...] | handover-cancel | draining | disconnect-draining TERMINAL_JSON ... | shutdown\n       lyrel-client managed LOCAL_RUNTIME HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_RUNTIME REMOTE_STATE COMMAND\nIn an attached window: /take, /resize COLS ROWS, /history, /search TEXT, /select, /interrupt, /close, /quit";
 const FILE_USAGE: &str = "  sftp-policy HOST PORT USER IDENTITY KNOWN_HOSTS on|off\n  file-read TARGET\n  file-save OP_ID BASELINE DRAFT_FILE TARGET\n  file-reconcile OP_ID TARGET\n  file-confirm OP_ID\n  TARGET: runtime REMOTE_PATH | sftp HOST PORT USER IDENTITY KNOWN_HOSTS REMOTE_PATH\n  BASELINE: path to the originally read file, --missing (Save As), or --overwrite (explicit overwrite)";
+const STREAMED_SAVE: &str = "  /save JSON_ARRAY  (operation UUID, baseline path or --missing/--overwrite, draft path, Runtime target path)";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -21,6 +22,7 @@ fn main() -> Result<()> {
     if matches!(state.as_str(), "-h" | "--help") {
         println!("{USAGE}");
         println!("{FILE_USAGE}");
+        println!("{STREAMED_SAVE}");
         return Ok(());
     }
     let managed = if state == "managed" {
@@ -299,6 +301,12 @@ impl Attached {
                             client.acknowledge_event(event.cursor)?;
                             show_cursor(event.cursor)?;
                         }
+                        PushNotice::Input(response) => show(response)?,
+                        PushNotice::Save { outcome, .. } => show_file(outcome?)?,
+                        PushNotice::Image { outcome, .. } => {
+                            outcome?;
+                        }
+                        PushNotice::MappingWithdrawn(_) => {}
                     }
                 }
                 Ok(())
@@ -361,6 +369,12 @@ fn attach(mut client: Attached) -> Result<()> {
             Ok(Ok(line)) => {
                 if history.command(&mut client, &line, styled) {
                     io::stdout().flush()?;
+                    continue;
+                }
+                if let Some(request) = line.strip_prefix("/save ") {
+                    if let Err(error) = attached_save(&mut client, request) {
+                        eprintln!("{error:#}");
+                    }
                     continue;
                 }
                 let request = match line.as_str() {
@@ -511,4 +525,36 @@ fn unsupported_history(line: &str) -> bool {
     }
     eprintln!("This Runtime does not support logical history search");
     true
+}
+
+fn attached_save(client: &mut Attached, request: &str) -> Result<()> {
+    let Attached::Push(client) = client else {
+        bail!("Streamed save requires a v2 endpoint");
+    };
+    let [id, baseline, draft, path]: [String; 4] =
+        serde_json::from_str(request).context(STREAMED_SAVE)?;
+    let id = id.parse()?;
+    let baseline = match baseline.as_str() {
+        "--overwrite" => Baseline::Overwrite,
+        "--missing" => Baseline::Missing,
+        path => Baseline::Version(Version::of(&std::fs::read(path)?)),
+    };
+    let mut source = std::fs::File::open(draft)?;
+    let mut bytes = Vec::new();
+    use std::io::{Read, Seek};
+    (&mut source)
+        .take(lyrel_wire::push::MAX_STREAMED_FILE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let version = Version::of(&bytes);
+    source.rewind()?;
+    client.start_save(
+        id,
+        Target {
+            host: Host::Runtime,
+            path,
+        },
+        baseline,
+        version,
+        source,
+    )
 }

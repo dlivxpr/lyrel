@@ -122,6 +122,7 @@ fn compact_foreground_preserves_styled_cells_links_graphics_and_queries() {
             }
             Some(PushNotice::Event(event)) => observer.acknowledge_event(event.cursor).unwrap(),
             None => panic!("the pushed viewport never showed the foreground"),
+            Some(_) => panic!("unexpected terminal operation"),
         }
     }
     assert_eq!(observer.rows(), client.rows());

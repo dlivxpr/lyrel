@@ -1,16 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use lyrel_client::Client;
+use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_core::daemon::{protocol::NativeSshSpec, router::RouteHeader};
+use lyrel_wire::push::{Change, EventCursor};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, Row, Screen, Size,
     SshHost, Terminal, WriteOutcome,
 };
+use lyrel_wire::terminal::{ResourceContent, ResourceId, ViewportResources};
 use smol::channel::{Receiver, Sender};
 
 use super::INITIAL_SIZE;
@@ -27,6 +30,11 @@ pub(crate) enum Route {
         spec: Box<NativeSshSpec>,
         host: SshHost,
     },
+    #[cfg(feature = "test-support")]
+    Fixture {
+        runtime: PathBuf,
+        managed: ManagedSsh,
+    },
 }
 
 impl Route {
@@ -34,12 +42,28 @@ impl Route {
         cfg!(windows) && matches!(self, Self::Local)
     }
 
-    fn connect(&self, after_transfer: bool, managed: &mut Option<ManagedSsh>) -> Result<Client> {
+    fn connect(
+        &self,
+        after_transfer: bool,
+        terminal: Option<Terminal>,
+        managed: &mut Option<ManagedSsh>,
+    ) -> Result<TerminalClient> {
         let state = lyrel_core::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
         match self {
-            Self::Local | Self::Bare { .. } => connect_local(&state, after_transfer),
+            #[cfg(feature = "test-support")]
+            Self::Fixture { runtime, managed } => PushClient::prefer_managed(runtime, managed)?
+                .map(TerminalClient::Push)
+                .context("Fixture requires a v2 endpoint"),
+            Self::Local | Self::Bare { .. } => {
+                let legacy = connect_local(&state, after_transfer)?;
+                let push = match terminal {
+                    Some(terminal) => PushClient::prefer_local(&state, terminal)?,
+                    None => PushClient::prefer_current(&state)?,
+                };
+                Ok(push.map_or(TerminalClient::Legacy(legacy), TerminalClient::Push))
+            }
             Self::Managed { spec, host } => {
                 if after_transfer || managed.is_none() {
                     crate::daemon::spawn::ensure_running()
@@ -57,7 +81,12 @@ impl Route {
                     });
                 }
                 let (runtime, _) = helpers(&state)?;
-                Client::connect_managed(&runtime, managed.as_ref().unwrap())
+                let spec = managed.as_ref().unwrap();
+                if let Some(client) = PushClient::prefer_managed(&runtime, spec)? {
+                    return Ok(TerminalClient::Push(client));
+                }
+                Client::connect_managed(&runtime, spec)
+                    .map(TerminalClient::Legacy)
                     .context("Connecting to the managed Next terminal Runtime")
             }
         }
@@ -70,7 +99,79 @@ impl Route {
                 launch,
             },
             Self::Local | Self::Managed { .. } => ClientRequest::Open(launch),
+            #[cfg(feature = "test-support")]
+            Self::Fixture { .. } => ClientRequest::Open(launch),
         }
+    }
+}
+
+pub(super) enum TerminalClient {
+    Legacy(Client),
+    Push(PushClient),
+}
+
+impl TerminalClient {
+    fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
+        match self {
+            Self::Legacy(client) => client.request(request),
+            Self::Push(client) => client.request(request),
+        }
+    }
+
+    fn attach(
+        &mut self,
+        terminal: Terminal,
+        size: Size,
+        resume: &mut Option<EventCursor>,
+    ) -> Result<()> {
+        match self {
+            Self::Legacy(client) => client.attach(terminal, size),
+            Self::Push(client) => {
+                *resume = Some(client.attach(terminal, size, *resume)?.cursor);
+                Ok(())
+            }
+        }
+    }
+
+    fn screen(&self) -> Option<&Screen> {
+        match self {
+            Self::Legacy(client) => client.screen(),
+            Self::Push(client) => client.screen(),
+        }
+    }
+
+    fn rows(&self) -> &[Row] {
+        match self {
+            Self::Legacy(client) => client.rows(),
+            Self::Push(client) => client.rows(),
+        }
+    }
+
+    pub(super) fn resources(&self) -> &ViewportResources {
+        match self {
+            Self::Legacy(client) => client.resources(),
+            Self::Push(client) => client.resources(),
+        }
+    }
+
+    pub(super) fn resource(&mut self, id: ResourceId) -> Result<ResourceContent> {
+        match self {
+            Self::Legacy(client) => client.resource(id),
+            Self::Push(client) => client.resource(id),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Painted(AtomicU64);
+
+impl Painted {
+    pub(super) fn record(&self, revision: u64) {
+        self.0.fetch_max(revision, Ordering::Release);
+    }
+
+    fn take(&self) -> u64 {
+        self.0.swap(0, Ordering::AcqRel)
     }
 }
 
@@ -90,10 +191,25 @@ pub(super) enum Command {
     Close,
     Hibernate(Launch),
     Wake,
+    #[cfg(feature = "test-support")]
+    Save {
+        id: uuid::Uuid,
+        target: lyrel_wire::file::Target,
+        baseline: lyrel_wire::file::Baseline,
+        candidate: lyrel_wire::file::Version,
+        source: std::fs::File,
+    },
 }
 
 pub(super) enum Event {
-    Frame(Screen, Arc<[Row]>, Arc<Graphics>),
+    Frame(Screen, Arc<[Row]>, Arc<Graphics>, Option<Arc<Painted>>),
+    Reliable(Change, Option<uuid::Uuid>),
+    #[cfg(feature = "test-support")]
+    Save {
+        id: uuid::Uuid,
+        outcome: Result<lyrel_wire::file::Reply>,
+        peak_in_flight: usize,
+    },
     History(Vec<Row>),
     Closed,
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
@@ -126,8 +242,12 @@ fn serve(
     updates: &Sender<Event>,
 ) -> Result<()> {
     let mut managed = None;
-    let mut client = route.connect(false, &mut managed)?;
-    let (terminal, fresh) = match entry {
+    let requested = match &entry {
+        Entry::Attach(terminal) => Some(*terminal),
+        Entry::Open(_) => None,
+    };
+    let mut client = route.connect(false, requested, &mut managed)?;
+    let (mut terminal, fresh) = match entry {
         Entry::Open(launch) => match client.request(route.open(launch))? {
             ClientResponse::Opened(terminal) => (terminal, true),
             _ => bail!("The Runtime did not return the new terminal identity"),
@@ -135,13 +255,17 @@ fn serve(
         Entry::Attach(terminal) => (terminal, false),
     };
     let mut size = INITIAL_SIZE;
-    client.attach(terminal, size)?;
+    let mut resume = None;
+    client.attach(terminal, size, &mut resume)?;
     if fresh {
         client.request(ClientRequest::TakeControl)?;
-        client.update()?;
     }
     let mut previous = None;
-    publish(&mut client, updates, &mut previous)?;
+    let mut painted = Arc::<Painted>::default();
+    if let TerminalClient::Legacy(client) = &mut client {
+        client.update()?;
+    }
+    publish(&mut client, updates, &mut previous, &painted, None)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
     loop {
@@ -164,6 +288,20 @@ fn serve(
                 let closing = matches!(command, Command::Close);
                 let disconnecting = matches!(command, Command::DisconnectDraining(_));
                 let request = match command {
+                    #[cfg(feature = "test-support")]
+                    Command::Save {
+                        id,
+                        target,
+                        baseline,
+                        candidate,
+                        source,
+                    } => {
+                        let TerminalClient::Push(client) = client else {
+                            bail!("Streamed save requires a v2 endpoint");
+                        };
+                        client.start_save(id, target, baseline, candidate, source)?;
+                        continue;
+                    }
                     Command::Input(bytes) => ClientRequest::Input(bytes),
                     Command::Run(mut line) => {
                         line.push('\r');
@@ -201,16 +339,26 @@ fn serve(
                 {
                     // This view can be attached directly to the draining Runtime.
                     // Handover and disconnection decisions belong to the current one.
-                    route.connect(false, &mut managed).and_then(|mut current| {
-                        let response = current.request(request)?;
-                        if disconnecting && response == ClientResponse::Done {
-                            current.request(ClientRequest::Handover)
-                        } else {
-                            Ok(response)
-                        }
-                    })
+                    route
+                        .connect(false, None, &mut managed)
+                        .and_then(|mut current| {
+                            let response = current.request(request)?;
+                            if disconnecting && response == ClientResponse::Done {
+                                current.request(ClientRequest::Handover)
+                            } else {
+                                Ok(response)
+                            }
+                        })
                 } else {
-                    client.request(request)
+                    match (request, &mut *client) {
+                        (ClientRequest::Input(bytes), TerminalClient::Push(push)) => {
+                            if let Err(error) = push.send_input(bytes) {
+                                updates.send_blocking(Event::Error(format!("{error:#}")))?;
+                            }
+                            continue;
+                        }
+                        (request, client) => client.request(request),
+                    }
                 };
                 match response {
                     Ok(ClientResponse::Done) if closing => {
@@ -218,12 +366,15 @@ fn serve(
                         return Ok(());
                     }
                     Ok(ClientResponse::Opened(replacement)) => {
-                        client.attach(replacement, size)?;
+                        terminal = replacement;
+                        *client = route.connect(false, Some(terminal), &mut managed)?;
+                        painted = Arc::default();
+                        resume = None;
+                        client.attach(terminal, size, &mut resume)?;
                         client.request(ClientRequest::TakeControl)?;
                         client.request(ClientRequest::Resize(size))?;
-                        client.update()?;
                         previous = None;
-                        publish(client, updates, &mut previous)?;
+                        publish(client, updates, &mut previous, &painted, None)?;
                     }
                     Ok(ClientResponse::History { rows, .. }) => {
                         updates.send_blocking(Event::History(rows))?
@@ -251,12 +402,12 @@ fn serve(
                 pending = None;
                 previous = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
-                if let Err(error) = route.connect(true, &mut managed) {
+                if let Err(error) = route.connect(true, None, &mut managed) {
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
-            } else if Instant::now() >= next_frame {
-                match client.update() {
-                    Ok(()) => publish(client, updates, &mut previous)?,
+            } else if matches!(client, TerminalClient::Push(_)) || Instant::now() >= next_frame {
+                match update(client, updates, &mut resume, &painted) {
+                    Ok(image) => publish(client, updates, &mut previous, &painted, image)?,
                     Err(error) => {
                         pending = None;
                         previous = None;
@@ -264,27 +415,33 @@ fn serve(
                     }
                 }
             }
-            next_frame = Instant::now() + Duration::from_millis(33);
+            next_frame = Instant::now()
+                + if matches!(pending, Some(TerminalClient::Push(_))) {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(33)
+                };
         } else {
             if let Some(Command::Resize(next)) = command {
                 size = next;
             }
             match route
-                .connect(false, &mut managed)
+                .connect(false, Some(terminal), &mut managed)
                 .or_else(|error| {
                     if matches!(route, Route::Managed { .. }) {
-                        route.connect(true, &mut managed)
+                        route.connect(true, Some(terminal), &mut managed)
                     } else {
                         Err(error)
                     }
                 })
                 .and_then(|mut client| {
-                    client.attach(terminal, size)?;
+                    client.attach(terminal, size, &mut resume)?;
                     Ok(client)
                 }) {
                 Ok(mut client) => {
                     updates.send_blocking(Event::Reconnected)?;
-                    publish(&mut client, updates, &mut previous)?;
+                    painted = Arc::default();
+                    publish(&mut client, updates, &mut previous, &painted, None)?;
                     pending = Some(client);
                 }
                 Err(_) => {}
@@ -296,21 +453,89 @@ fn serve(
 }
 
 fn publish(
-    client: &mut Client,
+    client: &mut TerminalClient,
     updates: &Sender<Event>,
     previous: &mut Option<(u64, Arc<Graphics>)>,
+    painted: &Arc<Painted>,
+    image: Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>,
 ) -> Result<()> {
     let Some(screen) = client
         .screen()
-        .filter(|screen| previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev))
+        .filter(|screen| {
+            image.is_some() || previous.as_ref().is_none_or(|(rev, _)| *rev != screen.rev)
+        })
         .cloned()
     else {
         return Ok(());
     };
-    let graphics = Graphics::read(client, previous.as_ref().map(|(_, graphics)| graphics));
+    let graphics = Graphics::read(
+        client,
+        previous.as_ref().map(|(_, graphics)| graphics),
+        image,
+    );
     *previous = Some((screen.rev, graphics.clone()));
-    updates.send_blocking(Event::Frame(screen, Arc::from(client.rows()), graphics))?;
+    let painted = matches!(client, TerminalClient::Push(_)).then(|| painted.clone());
+    updates.send_blocking(Event::Frame(
+        screen,
+        Arc::from(client.rows()),
+        graphics,
+        painted,
+    ))?;
     Ok(())
+}
+
+fn update(
+    client: &mut TerminalClient,
+    updates: &Sender<Event>,
+    resume: &mut Option<EventCursor>,
+    painted: &Painted,
+) -> Result<Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>> {
+    let client = match client {
+        TerminalClient::Legacy(client) => {
+            client.update()?;
+            return Ok(None);
+        }
+        TerminalClient::Push(client) => client,
+    };
+    let revision = painted.take();
+    if revision != 0 {
+        client.acknowledge_painted(revision)?;
+    }
+    match client.next(Duration::from_millis(2))? {
+        Some(PushNotice::Event(event)) => {
+            updates.send_blocking(Event::Reliable(event.change, client.attachment_id()))?;
+            client.acknowledge_event(event.cursor)?;
+            *resume = Some(event.cursor);
+        }
+        Some(PushNotice::Input(ClientResponse::Written(WriteOutcome::Applied))) => {}
+        Some(PushNotice::Input(response)) => {
+            updates.send_blocking(Event::Error(match response {
+                ClientResponse::Error { message, .. } => message,
+                _ => "The result of the terminal write is unknown. It was not retried.".into(),
+            }))?
+        }
+        Some(PushNotice::Image {
+            image,
+            outcome: Ok(content),
+        }) => return Ok(Some((image, content))),
+        #[cfg(feature = "test-support")]
+        Some(PushNotice::Save {
+            id,
+            outcome,
+            peak_in_flight,
+        }) => updates.send_blocking(Event::Save {
+            id,
+            outcome,
+            peak_in_flight,
+        })?,
+        #[cfg(not(feature = "test-support"))]
+        Some(PushNotice::Save {
+            outcome: Err(error),
+            ..
+        }) => updates.send_blocking(Event::Error(format!("{error:#}")))?,
+        _ => {}
+    }
+    Ok(None)
 }
 
 pub(in crate::ui) fn connect_local(state: &Path, after_transfer: bool) -> Result<Client> {

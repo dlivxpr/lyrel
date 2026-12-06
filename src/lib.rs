@@ -2,6 +2,12 @@ mod core;
 mod daemon;
 mod ui;
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn run_next_transport_gate() -> anyhow::Result<()> {
+    ui::next_terminal::transport_gate::run()
+}
+
 #[cfg(test)]
 pub use lyrel_test_support::native_ssh as native_ssh_graphics_fixture;
 

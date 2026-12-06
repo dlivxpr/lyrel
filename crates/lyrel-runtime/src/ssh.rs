@@ -245,6 +245,7 @@ pub(crate) fn managed(ManagedRoute { spec, prefer_push }: ManagedRoute) -> Resul
         }
         let (mut client, _) =
             tokio::time::timeout(Duration::from_secs(5), listener.accept()).await??;
+        client.set_nodelay(true)?;
         let mut stream = forwarded.into_stream();
         tokio::io::copy_bidirectional(&mut client, &mut stream).await?;
         Ok(())

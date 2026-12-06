@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::connection::TerminalClient;
 use gpui_kit::{App, Bounds, Corners, Pixels, RenderImage, Size, Window, point, px, size};
-use lyrel_client::Client;
 use lyrel_terminal::glyph::GlyphView;
-use lyrel_wire::terminal::{Placement, ResourceContent, ResourceId};
+use lyrel_wire::terminal::{ImageRef, Placement, ResourceContent, ResourceId};
 use rio_graphics::glyph::glyf_decode;
 use rio_graphics::glyph_layout::{GlyphAlignH, GlyphAlignV, GlyphLayout, GlyphSize};
 use smallvec::SmallVec;
@@ -22,15 +22,21 @@ pub(super) struct Graphics {
     placements: Vec<Placement>,
     images: BTreeMap<ResourceId, Arc<Image>>,
     glyphs: BTreeMap<u32, Arc<GlyphView>>,
+    generations: Vec<ImageRef>,
 }
 
 impl Graphics {
-    pub(super) fn read(client: &mut Client, previous: Option<&Arc<Self>>) -> Arc<Self> {
+    pub(super) fn read(
+        client: &mut TerminalClient,
+        previous: Option<&Arc<Self>>,
+        mut completed: Option<(ImageRef, ResourceContent)>,
+    ) -> Arc<Self> {
         let resources = client.resources();
         let revision = resources.revision;
         let reuse = previous.filter(|old| revision.is_some() && old.revision == revision);
         if let Some(old) = reuse.filter(|old| {
             old.placements == resources.placements
+                && old.generations == resources.images
                 && old
                     .placements
                     .iter()
@@ -45,15 +51,40 @@ impl Graphics {
         }
         let placements = resources.placements.clone();
         let visible_glyphs = resources.glyphs.clone();
+        let generations = resources.images.clone();
         let mut images = BTreeMap::new();
         for placement in &placements {
-            if let std::collections::btree_map::Entry::Vacant(slot) =
-                images.entry(placement.graphic)
-                && let Some(image) = reuse
-                    .and_then(|old| old.images.get(&placement.graphic).cloned())
-                    .or_else(|| Image::read(client, placement.graphic).map(Arc::new))
+            let id = placement.graphic;
+            if images.contains_key(&id) {
+                continue;
+            }
+            let generation = generations
+                .iter()
+                .find(|image| image.resource == id)
+                .copied();
+            let image = if let Some(generation) = generation
+                && let TerminalClient::Push(push) = client
             {
-                slot.insert(image);
+                let new = completed
+                    .take_if(|(image, _)| *image == generation)
+                    .and_then(|(_, data)| Image::from_content(data))
+                    .map(Arc::new);
+                let image = new.or_else(|| {
+                    previous
+                        .filter(|old| old.generations.contains(&generation))
+                        .and_then(|old| old.images.get(&id).cloned())
+                });
+                if image.is_none() {
+                    let _ = push.start_image(generation);
+                }
+                image
+            } else {
+                reuse
+                    .and_then(|old| old.images.get(&id).cloned())
+                    .or_else(|| Image::read(client, id).map(Arc::new))
+            };
+            if let Some(image) = image {
+                images.insert(id, image);
             }
         }
         let glyphs = visible_glyphs
@@ -70,6 +101,7 @@ impl Graphics {
             placements,
             images,
             glyphs,
+            generations,
         })
     }
 
@@ -162,13 +194,17 @@ impl Graphics {
 }
 
 impl Image {
-    fn read(client: &mut Client, id: ResourceId) -> Option<Self> {
+    fn read(client: &mut TerminalClient, id: ResourceId) -> Option<Self> {
+        Self::from_content(client.resource(id).ok()?)
+    }
+
+    fn from_content(content: ResourceContent) -> Option<Self> {
         let ResourceContent::Pixels {
             width,
             height,
             channels,
             mut bytes,
-        } = client.resource(id).ok()?
+        } = content
         else {
             return None;
         };
@@ -203,7 +239,7 @@ impl Image {
     }
 }
 
-fn registered_glyph(client: &mut Client, cp: u32) -> Option<GlyphView> {
+fn registered_glyph(client: &mut TerminalClient, cp: u32) -> Option<GlyphView> {
     let ResourceContent::Glyph {
         units_per_em,
         width,

@@ -41,7 +41,7 @@ pub mod machine_mirror;
 pub(crate) mod motion;
 #[cfg(test)]
 mod navigation_consumer_tests;
-mod next_terminal;
+pub(crate) mod next_terminal;
 pub mod notice;
 pub(crate) mod notification_history;
 pub(crate) mod palette;

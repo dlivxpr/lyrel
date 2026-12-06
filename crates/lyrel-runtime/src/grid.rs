@@ -129,6 +129,13 @@ impl Grid {
         self.terminal.resource(id)
     }
 
+    pub(crate) fn image(
+        &self,
+        image: lyrel_wire::terminal::ImageRef,
+    ) -> Option<lyrel_vt::ImagePixels> {
+        self.terminal.image(image)
+    }
+
     pub(crate) fn history(&self) -> HistoryRange {
         let live = self.terminal.history();
         let (prefix, origin) = self.history_prefix();

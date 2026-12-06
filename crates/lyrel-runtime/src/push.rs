@@ -2,22 +2,25 @@ use std::collections::VecDeque;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::push::{
-    Attachment, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS, Event,
-    EventCursor, Gap,
+    Attachment, BULK, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
+    Event, EventCursor, Gap,
 };
-use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, Size};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
 use uuid::Uuid;
 
+use crate::image_transfer::Download;
+use crate::streamed_save::Upload;
 use crate::{Runtime, View, continuity::FrameSource};
 
 const RETAINED_BYTES: u64 = 16 * 1024;
-const POLL: Duration = Duration::from_millis(4);
+const POLL: Duration = Duration::from_millis(1);
 
 struct Entry {
     sequence: u64,
@@ -158,6 +161,7 @@ struct Displays {
     credits: Option<usize>,
     geometry: Option<(u64, Size)>,
     last_acked: u64,
+    images: Vec<ImageRef>,
 }
 
 impl Displays {
@@ -201,9 +205,12 @@ impl Displays {
         Some(view.frame_from(source, base.map_or(0, |(revision, _)| revision)))
     }
 
-    fn send(&mut self, frame: Frame, wire: &mut Mux) -> Result<()> {
+    fn send(&mut self, mut frame: Frame, wire: &mut Mux) -> Result<()> {
         self.geometry = Some((frame.screen.geometry_rev, frame.screen.size));
         self.in_flight.push_back(frame.screen.rev);
+        if let Some(resources) = &mut frame.resources {
+            self.images.clone_from(&resources.images);
+        }
         wire.queue(DISPLAY, &Display::from(frame))?;
         Ok(())
     }
@@ -235,12 +242,25 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
     let _ = endpoint
         .accept_push(stream)
         .map_err(Into::into)
-        .and_then(|mut wire| serve(&runtime, id, &mut view, &mut wire));
+        .and_then(|mut wire| {
+            wire.track_queues(runtime.transport_peak.clone());
+            let result = serve(&runtime, id, &mut view, &mut wire);
+            if std::env::var_os("LYREL_NEXT_TRANSFER_TRACE").is_some() {
+                let connection_peak = wire.queue_peak();
+                let runtime_peak = runtime.transport_peak.peak();
+                eprintln!(
+                    "wire_connection_peak={connection_peak} wire_runtime_peak={runtime_peak}"
+                );
+            }
+            result
+        });
+    #[cfg(target_os = "linux")]
+    runtime.mappings.lock().unwrap().retire(id);
     runtime.release(id, view.as_ref());
     runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
-fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
+fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let mut delivery = None::<Delivery>;
     let mut displays = Displays::default();
     let mut initial = None;
@@ -248,6 +268,12 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
     let mut operation = None;
     let mut probe = None;
     let mut display_first = false;
+    let mut upload = None::<Upload>;
+    let mut committing = None::<(Uuid, Receiver<ClientResponse>)>;
+    let mut download = None::<Download<'_>>;
+    let mut bulk_due = false;
+    #[cfg(target_os = "linux")]
+    let mut next_lease_check = Instant::now();
     loop {
         let mut progressed = false;
         if reply.is_none()
@@ -331,6 +357,123 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                             displays.observe_rtt(Instant::now().duration_since(started));
                         }
                     }
+                    Command::StartSave {
+                        id,
+                        target,
+                        baseline,
+                        candidate,
+                    } if upload.is_none() && committing.is_none() => {
+                        reply = Some(
+                            match Upload::start(runtime, id, target, baseline, candidate) {
+                                Ok(started) => {
+                                    upload = Some(started);
+                                    Control::SaveProgress { id, received: 0 }
+                                }
+                                Err(error) => Control::SaveFinished {
+                                    id,
+                                    response: Runtime::error(
+                                        "StreamedSaveFailed",
+                                        format!("{error:#}"),
+                                    ),
+                                },
+                            },
+                        );
+                    }
+                    Command::FinishSave(id)
+                        if upload.as_ref().is_some_and(|upload| upload.id == id) =>
+                    {
+                        match upload.take().unwrap().finish() {
+                            Ok(completion) => committing = Some((id, completion)),
+                            Err(error) => {
+                                reply = Some(Control::SaveFinished {
+                                    id,
+                                    response: Runtime::error(
+                                        "StreamedSaveFailed",
+                                        format!("{error:#}"),
+                                    ),
+                                })
+                            }
+                        }
+                    }
+                    Command::ReadImage(image) => {
+                        let requested = (|| {
+                            let view = view
+                                .as_ref()
+                                .context("attach to a terminal before reading images")?;
+                            anyhow::ensure!(
+                                download.is_none(),
+                                "an image transfer is already active"
+                            );
+                            anyhow::ensure!(
+                                displays.images.contains(&image),
+                                "image is outside the attached viewport"
+                            );
+                            let data = with_source(runtime, view.terminal, id, |source, _, _| {
+                                source
+                                    .grid
+                                    .image(image)
+                                    .context("image generation is no longer available")
+                            })?;
+                            let transfer = Download::new(runtime, data)?;
+                            let header = transfer.header();
+                            download = Some(transfer);
+                            Ok::<_, anyhow::Error>(header)
+                        })();
+                        reply = Some(Control::Image {
+                            image,
+                            result: requested.map_err(|error| error.to_string()),
+                        });
+                    }
+                    Command::ImageCredit { received } => {
+                        if download
+                            .as_mut()
+                            .context("no image transfer")?
+                            .acknowledge(received)?
+                        {
+                            download = None;
+                        }
+                    }
+                    Command::OfferMapping { image, proof } => {
+                        #[cfg(target_os = "linux")]
+                        let offer = (|| {
+                            let view = view.as_ref()?;
+                            if !displays.images.contains(&image) {
+                                return None;
+                            }
+                            let (local, remote) = wire.socket_addresses().ok()?;
+                            let data = with_source(runtime, view.terminal, id, |source, _, _| {
+                                source
+                                    .grid
+                                    .image(image)
+                                    .context("image generation is no longer available")
+                            })
+                            .ok()?;
+                            runtime
+                                .mappings
+                                .lock()
+                                .unwrap()
+                                .offer(id, local, remote, proof, image, &data)
+                        })();
+                        #[cfg(not(target_os = "linux"))]
+                        let offer = {
+                            let _ = (image, proof);
+                            None
+                        };
+                        reply = Some(Control::Mapping(offer));
+                    }
+                    Command::AcceptMapping(lease) => {
+                        #[cfg(target_os = "linux")]
+                        let file = runtime.mappings.lock().unwrap().accept(id, lease);
+                        #[cfg(not(target_os = "linux"))]
+                        let file = None;
+                        reply = Some(Control::MappingAccepted { id: lease, file });
+                    }
+                    Command::Unmap(lease) => {
+                        #[cfg(target_os = "linux")]
+                        runtime.mappings.lock().unwrap().release(id, lease);
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = lease;
+                    }
                     Command::Request(request)
                         if !matches!(
                             request,
@@ -378,6 +521,15 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                         delivery.acknowledge(cursor, journal)
                     })?;
                 }
+                BULK if upload.is_some() => {
+                    let upload = upload.as_mut().unwrap();
+                    if let Some(received) = upload.receive(payload)? {
+                        reply = Some(Control::SaveProgress {
+                            id: upload.id,
+                            received,
+                        });
+                    }
+                }
                 _ => bail!("invalid v2 terminal channel"),
             }
         }
@@ -400,12 +552,45 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                 continue;
             }
             drop(operation.take());
+            #[cfg(target_os = "linux")]
+            if Instant::now() >= next_lease_check {
+                next_lease_check = Instant::now() + Duration::from_millis(25);
+                if let Some(lease) = runtime.mappings.lock().unwrap().reap(id) {
+                    if let Some(view) = view.as_mut() {
+                        view.previous = None;
+                    }
+                    wire.queue(CONTROL, &Control::MappingWithdrawn(lease))?;
+                    continue;
+                }
+            }
+            if let Some((id, completion)) = &committing {
+                let response = match completion.try_recv() {
+                    Ok(response) => Some(response),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(Runtime::error(
+                        "StreamedSaveFailed",
+                        "Save worker stopped before recording its result",
+                    )),
+                };
+                if let Some(response) = response {
+                    wire.queue(CONTROL, &Control::SaveFinished { id: *id, response })?;
+                    committing = None;
+                    continue;
+                }
+            }
             if let Some(frame) = initial.take() {
                 displays.send(frame, wire)?;
                 continue;
             }
             if runtime.stopping.load(Ordering::Acquire) {
                 return Ok(());
+            }
+            if bulk_due
+                && let Some(download) = download.as_mut()
+                && download.queue(wire)?
+            {
+                bulk_due = false;
+                continue;
             }
             if let Some((view, delivery)) = view.as_mut().zip(delivery.as_mut()) {
                 let (frame, event) =
@@ -423,12 +608,19 @@ fn serve(runtime: &Runtime, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -
                 if let Some(frame) = frame {
                     displays.send(frame, wire)?;
                     display_first = false;
+                    bulk_due = true;
                     continue;
                 }
                 if event {
                     display_first = true;
+                    bulk_due = true;
                     continue;
                 }
+            }
+            if let Some(download) = download.as_mut()
+                && download.queue(wire)?
+            {
+                continue;
             }
         }
         if !progressed {

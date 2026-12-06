@@ -1,11 +1,12 @@
 pub(crate) mod snapshot;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use lyrel_wire::holder::CHECKPOINT_BYTES;
 use lyrel_wire::terminal::{
-    GlyphColors, GlyphLayout, Placement, ResourceContent, ResourceId, Row, Size, TerminalModes,
-    ViewportResources,
+    GlyphColors, GlyphLayout, ImageRef, Placement, ResourceContent, ResourceId, Row, Size,
+    TerminalModes, ViewportResources,
 };
 use rio_graphics::glyph::glyph_registry::{GlyphRegistry, StoredPayload};
 use rio_graphics::{ColorType, GraphicData, atlas_image_key};
@@ -22,7 +23,7 @@ pub(crate) const MAX_AUTO_ID_CHECKPOINT: u32 = 4096;
 
 #[derive(Default)]
 struct GraphicsScreen {
-    data: BTreeMap<ResourceId, (u64, GraphicData)>,
+    data: BTreeMap<ResourceId, (u64, Arc<GraphicData>)>,
     placements: BTreeMap<(ResourceId, u32), (Placement, Option<[u32; 2]>)>,
     virtual_placements: BTreeSet<(ResourceId, u32)>,
     internal_placement: u32,
@@ -132,7 +133,7 @@ impl Images {
         }
         self.clock += 1;
         self.bytes += len;
-        self.active.data.insert(id, (self.clock, image));
+        self.active.data.insert(id, (self.clock, Arc::new(image)));
         true
     }
 
@@ -151,6 +152,11 @@ impl Images {
     pub(crate) fn has_kitty_placement(&self, image: u32, placement: u32) -> bool {
         let key = (ResourceId::Kitty(image), placement);
         self.active.placements.contains_key(&key) || self.active.virtual_placements.contains(&key)
+    }
+
+    pub(crate) fn image(&self, image: ImageRef) -> Option<Arc<GraphicData>> {
+        let (generation, data) = self.active.data.get(&image.resource)?;
+        (*generation == image.generation).then(|| data.clone())
     }
 
     pub(crate) fn resource(&self, id: ResourceId) -> Option<ResourceContent> {
@@ -214,6 +220,18 @@ impl Images {
             .cloned()
             .collect();
         placements.sort_by_key(|p| (p.z, p.row, p.column, p.graphic, p.id));
+        let images = placements
+            .iter()
+            .filter_map(|placement| {
+                let (generation, _) = self.active.data.get(&placement.graphic)?;
+                Some(ImageRef {
+                    resource: placement.graphic,
+                    generation: *generation,
+                })
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let glyphs = self.glyphs.as_ref().map_or_else(Vec::new, |registry| {
             rows.iter()
                 .flat_map(|row| &row.runs)
@@ -229,6 +247,7 @@ impl Images {
             placements,
             glyphs,
             revision: None,
+            images,
         }
     }
 

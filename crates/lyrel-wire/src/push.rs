@@ -4,6 +4,7 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::file::{Baseline, Target, Version as FileVersion};
 pub use crate::holder::HistoryPoint;
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
@@ -14,6 +15,12 @@ pub const VERSION: u16 = 2;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
+pub const BULK: u32 = 3;
+pub const FRAGMENT_BYTES: usize = 16 * 1024;
+pub const BULK_WINDOW: usize = 640 * 1024;
+pub const BULK_ACK_BYTES: usize = 8 * FRAGMENT_BYTES;
+pub const MAX_STREAMED_FILE: usize = 16 * 1024 * 1024;
+pub const RUNTIME_STAGING_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
@@ -25,6 +32,23 @@ pub enum Command {
     Request(ClientRequest),
     Pong(Uuid),
     History(HistoryRequest),
+    StartSave {
+        id: Uuid,
+        target: Target,
+        baseline: Baseline,
+        candidate: FileVersion,
+    },
+    FinishSave(Uuid),
+    ReadImage(crate::terminal::ImageRef),
+    ImageCredit {
+        received: usize,
+    },
+    OfferMapping {
+        image: crate::terminal::ImageRef,
+        proof: MapProof,
+    },
+    AcceptMapping(Uuid),
+    Unmap(Uuid),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +57,54 @@ pub enum Control {
     Attached(Attachment),
     Reply(ClientResponse),
     History(HistoryPage),
+    SaveProgress {
+        id: Uuid,
+        received: u64,
+    },
+    SaveFinished {
+        id: Uuid,
+        response: ClientResponse,
+    },
+    Image {
+        image: crate::terminal::ImageRef,
+        result: Result<ImageHeader, String>,
+    },
+    Mapping(Option<MapOffer>),
+    MappingAccepted {
+        id: Uuid,
+        file: Option<MappedFile>,
+    },
+    MappingWithdrawn(Uuid),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImageHeader {
+    pub width: usize,
+    pub height: usize,
+    pub channels: u8,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapProof {
+    pub pid: u32,
+    pub fd: i32,
+    pub nonce: Uuid,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MapOffer {
+    pub id: Uuid,
+    pub image: crate::terminal::ImageRef,
+    pub header: ImageHeader,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MappedFile {
+    pub pid: u32,
+    pub fd: i32,
+    pub device: u64,
+    pub inode: u64,
 }
 
 pub const HISTORY_ROWS: u16 = 64;
