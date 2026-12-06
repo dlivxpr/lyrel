@@ -15,6 +15,7 @@ mod dispatch_tests;
 mod execution;
 mod forward;
 mod launch;
+mod layout;
 mod legacy;
 mod pane;
 mod preview;
@@ -59,6 +60,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         Some(Command::Ls) => workspace::ws_ls(backend),
         Some(Command::Legacy(args)) => legacy::execute(args, machine.as_deref()),
         Some(Command::Api(args)) => api::execute(args, machine.as_deref()),
+        Some(Command::Layout(args)) => layout::execute(args),
         Some(Command::Ws(cmd)) => workspace::execute(cmd, &command_ctx, backend),
         Some(Command::New { path, open }) => {
             workspace::new_workspace(path, open, machine.as_deref(), backend)

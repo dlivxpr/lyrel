@@ -88,6 +88,21 @@ pub enum ApiCmd {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct LayoutArgs {
+    #[command(subcommand)]
+    pub command: LayoutCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum LayoutCmd {
+    #[command(about = "Validate a declarative shell layout JSON file offline")]
+    Check {
+        #[arg(value_name = "FILE")]
+        file: std::path::PathBuf,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
@@ -98,6 +113,9 @@ pub enum Command {
 
     #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
     Api(ApiArgs),
+
+    #[command(about = "Validate declarative window shell layout files offline")]
+    Layout(LayoutArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]
     Run(RunArgs),

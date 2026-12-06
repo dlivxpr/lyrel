@@ -166,8 +166,50 @@ impl LyrelApp {
         let doc_seam_px = self.sample_document_boundary_width(doc_slide, window, cx);
         self.title_bridge_note_slide_offset(doc_slide, doc_seam_px, window, cx);
         self.advance_title_bridge(window, cx);
-        let sidebar = (self.sidebar_open(cx) || left_slide.is_some())
-            .then(|| self.tab_sidebar(window, cx).into_any_element());
+        let shell_layout = cx
+            .try_global::<crate::ui::shell_layout::ShellLayoutRuntime>()
+            .map(|rt| rt.active_layout().clone())
+            .unwrap_or_else(lyrel_wire::layout::ShellLayout::builtin_default);
+        let sidebar_region = shell_layout.region(lyrel_wire::layout::ShellRegionId::Sidebar);
+        let canvas_region = shell_layout.region(lyrel_wire::layout::ShellRegionId::Canvas);
+        let right_panel_region = shell_layout.region(lyrel_wire::layout::ShellRegionId::RightPanel);
+        let titlebar_region = shell_layout.region(lyrel_wire::layout::ShellRegionId::Titlebar);
+        let show_sidebar_native =
+            sidebar_region.mounts_native(lyrel_wire::layout::NativeComponentId::Sidebar);
+        let show_right_native =
+            right_panel_region.mounts_native(lyrel_wire::layout::NativeComponentId::RightPanel);
+        let show_titlebar_native =
+            titlebar_region.mounts_native(lyrel_wire::layout::NativeComponentId::Titlebar);
+
+        let sidebar = (show_sidebar_native && (self.sidebar_open(cx) || left_slide.is_some()))
+            .then(|| {
+                let mut container = div()
+                    .id("shell-region-sidebar")
+                    .test_support()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "shell-region-sidebar".into())
+                    })
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0();
+                if let Some(size) = sidebar_region.size.as_ref() {
+                    if let Some(w) = size.px {
+                        let clamped = crate::ui::shell_layout::apply_region_size_width(Some(size), w);
+                        container = container.w(px(clamped));
+                    }
+                    if let Some(min_w) = size.min_px {
+                        container = container.min_w(px(min_w));
+                    }
+                    if let Some(max_w) = size.max_px {
+                        container = container.max_w(px(max_w));
+                    }
+                }
+                container
+                    .child(self.tab_sidebar(window, cx))
+                    .children(Self::render_reserved_plugin_slots(sidebar_region, cx))
+                    .into_any_element()
+            });
         let ssh_leaf = self
             .tabs
             .get(self.tabs.active_index())
@@ -379,9 +421,42 @@ impl LyrelApp {
             }
         };
 
-        let right_panel = match right_slide {
-            Some(_) => Some(self.render_right_panel_for_slide(window, cx)),
-            None => self.render_right_panel(window, cx),
+        let right_panel = if show_right_native {
+            let native_right = match right_slide {
+                Some(_) => Some(self.render_right_panel_for_slide(window, cx)),
+                None => self.render_right_panel(window, cx),
+            };
+            native_right.map(|panel| {
+                let mut container = div()
+                    .id("shell-region-right-panel")
+                    .test_support()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "shell-region-right-panel".into())
+                    })
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0();
+                if let Some(size) = right_panel_region.size.as_ref() {
+                    if let Some(w) = size.px {
+                        let clamped =
+                            crate::ui::shell_layout::apply_region_size_width(Some(size), w);
+                        container = container.w(px(clamped));
+                    }
+                    if let Some(min_w) = size.min_px {
+                        container = container.min_w(px(min_w));
+                    }
+                    if let Some(max_w) = size.max_px {
+                        container = container.max_w(px(max_w));
+                    }
+                }
+                container
+                    .child(panel)
+                    .children(Self::render_reserved_plugin_slots(right_panel_region, cx))
+                    .into_any_element()
+            })
+        } else {
+            None
         };
         let can_split = self
             .tabs
@@ -527,12 +602,36 @@ impl LyrelApp {
                 .when_some(document_column, |this, column| this.child(column))
                 .into_any_element()
         };
+        let canvas_el = div()
+            .id("shell-region-canvas")
+            .test_support()
+            .when(cfg!(test), |el| {
+                el.debug_selector(|| "shell-region-canvas".into())
+            })
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(workspace_body)
+            .children(Self::render_reserved_plugin_slots(canvas_region, cx))
+            .into_any_element();
+
         let bottom_row = if boundary_sliding {
             // A boundary slide pins the content at its final width — the width
             // the PTY was told on the toggle frame — and paints each panel as
             // an edge-anchored clip whose width is the travelling seam.
-            let left_final = self.sidebar_final_px(window, cx);
-            let right_final = self.right_panel_final_px(window, cx);
+            let left_final = if show_sidebar_native {
+                self.sidebar_final_px(window, cx)
+            } else {
+                0.
+            };
+            let right_final = if show_right_native {
+                self.right_panel_final_px(window, cx)
+            } else {
+                0.
+            };
             let content_w =
                 (window.viewport_size().width.as_f32() - left_final - right_final).max(0.);
             let content = div()
@@ -543,7 +642,7 @@ impl LyrelApp {
                 .w(px(content_w))
                 .flex()
                 .flex_row()
-                .child(workspace_body);
+                .child(canvas_el);
             div()
                 .flex_1()
                 .min_h_0()
@@ -569,16 +668,50 @@ impl LyrelApp {
                     ))
                 })
         } else {
-            div()
+            let mut row = div()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .flex()
-                .flex_row()
-                .when_some(sidebar, |this, sidebar| this.child(sidebar))
-                .child(workspace_body)
-                .when_some(right_panel, |this, panel| this.child(panel))
+                .flex_row();
+            let mut sidebar_opt = sidebar;
+            let mut canvas_opt = Some(canvas_el);
+            let mut right_opt = right_panel;
+            for region_id in shell_layout.workspace_region_order() {
+                match region_id {
+                    lyrel_wire::layout::ShellRegionId::Sidebar => {
+                        if let Some(el) = sidebar_opt.take() {
+                            row = row.child(el);
+                        }
+                    }
+                    lyrel_wire::layout::ShellRegionId::Canvas => {
+                        if let Some(el) = canvas_opt.take() {
+                            row = row.child(el);
+                        }
+                    }
+                    lyrel_wire::layout::ShellRegionId::RightPanel => {
+                        if let Some(el) = right_opt.take() {
+                            row = row.child(el);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            row
         };
+        let titlebar_el = show_titlebar_native.then(|| {
+            div()
+                .id("shell-region-titlebar")
+                .test_support()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "shell-region-titlebar".into())
+                })
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(top_chrome)
+                .children(Self::render_reserved_plugin_slots(titlebar_region, cx))
+        });
         div()
             .flex_1()
             .min_h_0()
@@ -605,10 +738,126 @@ impl LyrelApp {
                     }
                 }),
             )
-            .child(top_chrome)
+            .when_some(titlebar_el, |this, el| this.child(el))
             .child(self.pane_drag_capture(cx))
             .child(bottom_row)
             .into_any_element()
+    }
+}
+
+impl LyrelApp {
+    /// Reserved mount containers for declarative plugin panel slots
+    /// (`plugin:<plugin_id>:<panel_id>`). M3b (`#620`) attaches live
+    /// `window.luau` panel views into these slots without rewriting native
+    /// GPUI component internals.
+    fn render_reserved_plugin_slots(
+        region: &lyrel_wire::layout::RegionLayout,
+        cx: &Context<Self>,
+    ) -> Vec<gpui_kit::AnyElement> {
+        region
+            .visible_plugin_slots()
+            .into_iter()
+            .map(|(slot, plugin_id, panel_id)| {
+                let selector = format!("plugin-slot-{}", slot.id);
+                let mut el = div()
+                    .id(gpui_kit::SharedString::from(selector.clone()))
+                    .test_support()
+                    .when(cfg!(test), move |d| {
+                        let sel = selector.clone();
+                        d.debug_selector(move || sel.clone())
+                    })
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{plugin_id}:{panel_id}"));
+                if let Some(size) = slot.size.as_ref() {
+                    if let Some(w) = size.px {
+                        let clamped =
+                            crate::ui::shell_layout::apply_region_size_width(Some(size), w);
+                        el = el.w(px(clamped));
+                    }
+                    if let Some(min_w) = size.min_px {
+                        el = el.min_w(px(min_w));
+                    }
+                    if let Some(max_w) = size.max_px {
+                        el = el.max_w(px(max_w));
+                    }
+                }
+                el.into_any_element()
+            })
+            .collect()
+    }
+
+    fn render_safe_mode_banner(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let trigger = cx
+            .try_global::<crate::ui::shell_layout::ShellLayoutRuntime>()
+            .and_then(|rt| rt.safe_mode_trigger())?;
+        let theme = cx.theme();
+        Some(
+            div()
+                .id("safe-mode-recovery-banner")
+                .test_support()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "safe-mode-recovery-banner".into())
+                })
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .bg(theme.warning)
+                .text_color(theme.background)
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child(trigger.banner_summary())
+                .into_any_element(),
+        )
+    }
+
+    fn render_layout_fallback_banner(&self, cx: &Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let rt = cx.try_global::<crate::ui::shell_layout::ShellLayoutRuntime>()?;
+        if rt.is_safe_mode() || rt.fallback_diagnostics().is_empty() {
+            return None;
+        }
+        let first = &rt.fallback_diagnostics()[0];
+        let source = rt
+            .fallback_source()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "layouts/*.json".to_owned());
+        let theme = cx.theme();
+        Some(
+            div()
+                .id("layout-fallback-banner")
+                .test_support()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "layout-fallback-banner".into())
+                })
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .bg(theme.danger)
+                .text_color(theme.background)
+                .text_xs()
+                .child(format!(
+                    "Invalid layout {source} — fell back to default layout ([{}] {}: {})",
+                    first.code, first.path, first.message
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// Unrebindable `Ctrl+Alt+Shift+Esc` escape hatch handler: hot-switches to
+    /// the compiled-in default layout, invokes registered window-VM teardown
+    /// hooks, writes `recovery-state.json`, and keeps all attached terminals
+    /// running without disconnecting.
+    pub(crate) fn trigger_escape_hatch(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<crate::ui::shell_layout::ShellLayoutRuntime>() {
+            cx.set_global(crate::ui::shell_layout::ShellLayoutRuntime::builtin_for_tests());
+        }
+        cx.global_mut::<crate::ui::shell_layout::ShellLayoutRuntime>()
+            .trigger_escape_hatch();
+        cx.notify();
     }
 }
 
@@ -775,7 +1024,33 @@ impl LyrelApp {
         }
         let detach_caret = self.detach_caret(window, cx);
         let main_layout = self.render_work_area(window, cx);
-        let status_bar = self.render_status_bar(window, cx);
+        let shell_layout = cx
+            .try_global::<crate::ui::shell_layout::ShellLayoutRuntime>()
+            .map(|rt| rt.active_layout().clone())
+            .unwrap_or_else(lyrel_wire::layout::ShellLayout::builtin_default);
+        let titlebar_order = shell_layout
+            .region(lyrel_wire::layout::ShellRegionId::Titlebar)
+            .order;
+        let statusbar_region = shell_layout.region(lyrel_wire::layout::ShellRegionId::Statusbar);
+        let statusbar_order = statusbar_region.order;
+        let show_statusbar_native =
+            statusbar_region.mounts_native(lyrel_wire::layout::NativeComponentId::Statusbar);
+        let status_bar = show_statusbar_native.then(|| {
+            div()
+                .id("shell-region-statusbar")
+                .test_support()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "shell-region-statusbar".into())
+                })
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.render_status_bar(window, cx))
+                .children(Self::render_reserved_plugin_slots(statusbar_region, cx))
+                .into_any_element()
+        });
+        let safe_mode_banner = self.render_safe_mode_banner(cx);
+        let fallback_banner = self.render_layout_fallback_banner(cx);
         // Ordinary toasts sit at the content area's lower-right edge while a
         // web page is visible: clear of the WebView and above the global
         // status bar. This never hides the page (#403).
@@ -812,6 +1087,11 @@ impl LyrelApp {
             })
             .capture_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if crate::ui::shell_layout::is_escape_hatch_keystroke(&event.keystroke) {
+                        this.trigger_escape_hatch(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.key == "escape"
                         && let Some(tab_id) = this.active_browser_detail().map(str::to_string)
                         && this
@@ -834,43 +1114,50 @@ impl LyrelApp {
                     }))
             });
         let root = Self::bind_window_actions(root, cx);
+        let workbench_content = div()
+            .id("workbench-content")
+            .test_support()
+            .flex()
+            .flex_col()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(main_layout)
+            .when_some(detach_caret, |this, caret| this.child(caret))
+            .children(self.render_pane_ghost_layer(window, cx))
+            .when_some(self.render_title_bridge_layer(window, cx), |this, el| {
+                this.child(el)
+            })
+            .when_some(settings_overlay, |this, overlay| this.child(overlay))
+            .when_some(self.render_worktree_prompt_overlay(cx), |this, el| {
+                this.child(el)
+            })
+            .when_some(
+                self.render_worktree_removal_overlay(window, cx),
+                |this, el| this.child(el),
+            )
+            .when_some(self.render_ssh_prompt_overlay(window, cx), |this, el| {
+                this.child(el)
+            })
+            .children(self.render_switcher(window, cx))
+            .when_some(self.search.view(), |this, search| this.child(search))
+            .when_some(self.render_remote_dir_browser_overlay(cx), |this, el| {
+                this.child(el)
+            });
+
         let root = root
             .children(bg_image)
-            .child(
-                div()
-                    .id("workbench-content")
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(main_layout)
-                    .when_some(detach_caret, |this, caret| this.child(caret))
-                    .children(self.render_pane_ghost_layer(window, cx))
-                    .when_some(self.render_title_bridge_layer(window, cx), |this, el| {
-                        this.child(el)
-                    })
-                    .when_some(settings_overlay, |this, overlay| this.child(overlay))
-                    .when_some(self.render_worktree_prompt_overlay(cx), |this, el| {
-                        this.child(el)
-                    })
-                    .when_some(
-                        self.render_worktree_removal_overlay(window, cx),
-                        |this, el| this.child(el),
-                    )
-                    .when_some(self.render_ssh_prompt_overlay(window, cx), |this, el| {
-                        this.child(el)
-                    })
-                    .children(self.render_switcher(window, cx))
-                    .when_some(self.search.view(), |this, search| this.child(search))
-                    .when_some(self.render_remote_dir_browser_overlay(cx), |this, el| {
-                        this.child(el)
-                    }),
-            )
-            .child(status_bar);
+            .when_some(safe_mode_banner, |this, banner| this.child(banner))
+            .when_some(fallback_banner, |this, banner| this.child(banner));
+        let root = if statusbar_order < titlebar_order {
+            root.when_some(status_bar, |this, bar| this.child(bar))
+                .child(workbench_content)
+        } else {
+            root.child(workbench_content)
+                .when_some(status_bar, |this, bar| this.child(bar))
+        };
         let root = Self::with_editor_text_commands(root, cx);
 
         if let Some(start) = prof {
@@ -982,5 +1269,344 @@ mod displayed_gpui_tests {
                 "a closed pane's flag does not outlive it"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod shell_layout_gpui_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui_kit::TestAppContext;
+
+    use crate::ui::app::test_window::harness_with_tabs;
+    use crate::ui::shell_layout::{
+        LAYOUTS_DIR_NAME, RECOVERY_STATE_FILE, RecoveryState, RecoveryTrigger, ShellLayoutRuntime,
+    };
+
+    const CUSTOM_RIGHT_SIDEBAR_LAYOUT: &str = r#"{
+        "schema_version": 1,
+        "name": "custom-right-sidebar",
+        "regions": {
+            "titlebar": {
+                "visible": true,
+                "order": 0,
+                "slots": [
+                    { "id": "tb", "component": "native.titlebar", "visible": true, "order": 0 }
+                ]
+            },
+            "sidebar": {
+                "visible": true,
+                "order": 2,
+                "size": { "px": 260, "min_px": 180, "max_px": 400 },
+                "slots": [
+                    { "id": "sb", "component": "native.sidebar", "visible": true, "order": 0 },
+                    { "id": "sb-plugin", "component": "plugin:inbox-viewer:sidebar-list", "visible": true, "order": 1 }
+                ]
+            },
+            "canvas": {
+                "visible": true,
+                "order": 0,
+                "slots": [
+                    { "id": "cv", "component": "native.canvas", "visible": true, "order": 0 }
+                ]
+            },
+            "right_panel": {
+                "visible": false,
+                "order": 1,
+                "slots": [
+                    { "id": "rp", "component": "native.right_panel", "visible": true, "order": 0 }
+                ]
+            },
+            "statusbar": {
+                "visible": false,
+                "order": 2,
+                "slots": [
+                    { "id": "st", "component": "native.statusbar", "visible": true, "order": 0 }
+                ]
+            }
+        }
+    }"#;
+
+    #[gpui_kit::test]
+    fn custom_layout_mounts_reordered_regions_visibility_sizing_and_plugin_slots(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layouts_dir = dir.path().join(LAYOUTS_DIR_NAME);
+        std::fs::create_dir_all(&layouts_dir).expect("create layouts dir");
+        std::fs::write(layouts_dir.join("default.json"), CUSTOM_RIGHT_SIDEBAR_LAYOUT)
+            .expect("write custom layout");
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.update(|_window, cx| {
+            ShellLayoutRuntime::install_for_dir(cx, dir.path().to_path_buf(), false);
+        });
+        app.update(&mut vcx, |app, cx| {
+            app.sidebar_collapsed = false;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("shell-region-titlebar").is_some(),
+            "titlebar should be mounted"
+        );
+        assert!(
+            vcx.debug_bounds("shell-region-statusbar").is_none(),
+            "statusbar hidden by custom layout should not be mounted"
+        );
+        assert!(
+            vcx.debug_bounds("safe-mode-recovery-banner").is_none(),
+            "safe mode banner must not appear on normal custom layout"
+        );
+        assert!(
+            vcx.debug_bounds("layout-fallback-banner").is_none(),
+            "fallback banner must not appear on valid layout"
+        );
+        assert!(
+            vcx.debug_bounds("plugin-slot-sb-plugin").is_some(),
+            "reserved plugin panel slot should be mounted inside sidebar"
+        );
+
+        let sidebar_bounds = vcx
+            .debug_bounds("shell-region-sidebar")
+            .expect("sidebar bounds");
+        let canvas_bounds = vcx
+            .debug_bounds("shell-region-canvas")
+            .expect("canvas bounds");
+        assert!(
+            sidebar_bounds.origin.x > canvas_bounds.origin.x,
+            "sidebar (order 2) should render to the right of canvas (order 0): sidebar={sidebar_bounds:?}, canvas={canvas_bounds:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn invalid_layout_falls_back_cleanly_to_default_with_diagnostics(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let layouts_dir = dir.path().join(LAYOUTS_DIR_NAME);
+        std::fs::create_dir_all(&layouts_dir).expect("create layouts dir");
+        std::fs::write(
+            layouts_dir.join("default.json"),
+            r#"{
+                "schema_version": 1,
+                "name": "broken",
+                "regions": {
+                    "mystery": { "visible": true, "slots": [] },
+                    "canvas": { "visible": false, "slots": [] }
+                }
+            }"#,
+        )
+        .expect("write invalid layout");
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.update(|_window, cx| {
+            ShellLayoutRuntime::install_for_dir(cx, dir.path().to_path_buf(), false);
+        });
+        app.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("shell-region-statusbar").is_some(),
+            "fallback default layout must mount statusbar"
+        );
+        assert!(
+            vcx.debug_bounds("shell-region-canvas").is_some(),
+            "fallback default layout must mount canvas"
+        );
+        assert!(
+            vcx.debug_bounds("layout-fallback-banner").is_some(),
+            "invalid layout should display fallback diagnostic banner"
+        );
+
+        vcx.update(|_window, cx| {
+            let rt = cx.global::<ShellLayoutRuntime>();
+            assert_eq!(rt.active_layout().name, "default");
+            let codes: Vec<&str> = rt
+                .fallback_diagnostics()
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect();
+            assert!(codes.contains(&"E_UNKNOWN_REGION"), "codes: {codes:?}");
+            assert!(codes.contains(&"E_CANVAS_HIDDEN"), "codes: {codes:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn safe_mode_skips_user_layouts_and_plugins_shows_banner_and_writes_recovery_state_only(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.json");
+        let sentinel_config = "{\"font_size\": 17}\n";
+        std::fs::write(&config_path, sentinel_config).expect("write sentinel config");
+
+        let layouts_dir = dir.path().join(LAYOUTS_DIR_NAME);
+        std::fs::create_dir_all(&layouts_dir).expect("create layouts dir");
+        let layout_path = layouts_dir.join("default.json");
+        std::fs::write(&layout_path, CUSTOM_RIGHT_SIDEBAR_LAYOUT).expect("write custom layout");
+
+        let plugins_dir = dir.path().join("plugins").join("bad-plugin");
+        std::fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+        std::fs::write(plugins_dir.join("plugin.toml"), "name = \"bad\"\n")
+            .expect("write plugin manifest");
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
+        vcx.update(|_window, cx| {
+            ShellLayoutRuntime::install_for_dir(cx, dir.path().to_path_buf(), true);
+        });
+        app.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+
+        assert!(
+            vcx.debug_bounds("safe-mode-recovery-banner").is_some(),
+            "Safe Mode must show persistent recovery banner"
+        );
+        assert!(
+            vcx.debug_bounds("shell-region-statusbar").is_some(),
+            "Safe Mode must mount compiled-in default layout (including statusbar)"
+        );
+        assert!(
+            vcx.debug_bounds("plugin-slot-sb-plugin").is_none(),
+            "Safe Mode must not mount user layout plugin slots"
+        );
+
+        vcx.update(|_window, cx| {
+            let rt = cx.global::<ShellLayoutRuntime>();
+            assert!(rt.is_safe_mode());
+            assert!(rt.safe_mode_boot());
+            assert!(!rt.user_layouts_loaded());
+            assert!(!rt.allow_user_plugins());
+            assert!(rt.fallback_diagnostics().is_empty());
+            assert_eq!(rt.active_layout().name, "default");
+        });
+
+        let recovery_raw =
+            std::fs::read_to_string(dir.path().join(RECOVERY_STATE_FILE)).expect("recovery state");
+        let recovery: RecoveryState =
+            serde_json::from_str(&recovery_raw).expect("parse recovery-state.json");
+        assert!(recovery.safe_mode);
+        assert_eq!(recovery.trigger, RecoveryTrigger::CliSafeMode);
+        assert_eq!(recovery.active_layout, "default");
+        assert!(!recovery.user_config_modified);
+
+        // User config and layout files must remain byte-for-byte untouched.
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            sentinel_config
+        );
+        assert_eq!(
+            std::fs::read_to_string(&layout_path).unwrap(),
+            CUSTOM_RIGHT_SIDEBAR_LAYOUT
+        );
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_alt_shift_escape_hot_switches_to_default_invokes_hook_and_keeps_terminals_alive(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.json");
+        let sentinel_config = "{\"font_size\": 15}\n";
+        std::fs::write(&config_path, sentinel_config).expect("write sentinel config");
+
+        let layouts_dir = dir.path().join(LAYOUTS_DIR_NAME);
+        std::fs::create_dir_all(&layouts_dir).expect("create layouts dir");
+        let layout_path = layouts_dir.join("default.json");
+        std::fs::write(&layout_path, CUSTOM_RIGHT_SIDEBAR_LAYOUT).expect("write custom layout");
+
+        let (app, mut vcx, _streams) = harness_with_tabs(cx, 2);
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls_clone = Arc::clone(&hook_calls);
+
+        vcx.update(|_window, cx| {
+            ShellLayoutRuntime::install_for_dir(cx, dir.path().to_path_buf(), false);
+            cx.global_mut::<ShellLayoutRuntime>()
+                .register_escape_hook(Arc::new(move |trigger| {
+                    assert_eq!(trigger, RecoveryTrigger::HotkeyEscapeHatch);
+                    hook_calls_clone.fetch_add(1, Ordering::SeqCst);
+                }));
+        });
+
+        let before_pane_ids = app.update(&mut vcx, |app, cx| {
+            app.sidebar_collapsed = false;
+            cx.notify();
+            vec![
+                app.tabs[0].pane.first_leaf().unwrap().entity_id(),
+                app.tabs[1].pane.first_leaf().unwrap().entity_id(),
+            ]
+        });
+        vcx.run_until_parked();
+
+        // Pre-condition: custom layout active (statusbar hidden, sidebar on right).
+        assert!(vcx.debug_bounds("shell-region-statusbar").is_none());
+        assert!(vcx.debug_bounds("safe-mode-recovery-banner").is_none());
+        let before_sidebar = vcx.debug_bounds("shell-region-sidebar").unwrap();
+        let before_canvas = vcx.debug_bounds("shell-region-canvas").unwrap();
+        assert!(before_sidebar.origin.x > before_canvas.origin.x);
+
+        // Fire unrebindable root escape hatch chord through the live window!
+        vcx.simulate_keystrokes("ctrl-alt-shift-escape");
+        vcx.run_until_parked();
+
+        // Post-condition 1: immediate hot-switch to compiled-in default layout + banner.
+        assert!(
+            vcx.debug_bounds("safe-mode-recovery-banner").is_some(),
+            "escape hatch must display persistent recovery banner"
+        );
+        assert!(
+            vcx.debug_bounds("shell-region-statusbar").is_some(),
+            "escape hatch must restore compiled-in default statusbar"
+        );
+        let after_sidebar = vcx.debug_bounds("shell-region-sidebar").unwrap();
+        let after_canvas = vcx.debug_bounds("shell-region-canvas").unwrap();
+        assert!(
+            after_sidebar.origin.x < after_canvas.origin.x,
+            "default layout must restore sidebar to left of canvas: sidebar={after_sidebar:?}, canvas={after_canvas:?}"
+        );
+
+        // Post-condition 2: window-VM teardown hook invoked and user plugins blocked.
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        vcx.update(|_window, cx| {
+            let rt = cx.global::<ShellLayoutRuntime>();
+            assert!(rt.is_safe_mode());
+            assert!(!rt.allow_user_plugins());
+            assert_eq!(rt.active_layout().name, "default");
+        });
+
+        // Post-condition 3: recovery-state.json recorded, user config untouched.
+        let recovery_raw =
+            std::fs::read_to_string(dir.path().join(RECOVERY_STATE_FILE)).expect("recovery state");
+        let recovery: RecoveryState =
+            serde_json::from_str(&recovery_raw).expect("parse recovery-state.json");
+        assert!(recovery.safe_mode);
+        assert_eq!(recovery.trigger, RecoveryTrigger::HotkeyEscapeHatch);
+        assert_eq!(recovery.active_layout, "default");
+        assert_eq!(
+            recovery.previous_layout.as_deref(),
+            Some("custom-right-sidebar")
+        );
+        assert!(!recovery.user_config_modified);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            sentinel_config
+        );
+        assert_eq!(
+            std::fs::read_to_string(&layout_path).unwrap(),
+            CUSTOM_RIGHT_SIDEBAR_LAYOUT
+        );
+
+        // Post-condition 4: all attached terminal tabs remain running and intact.
+        let after_pane_ids = app.read_with(&vcx, |app, _| {
+            assert_eq!(app.tabs.len(), 2);
+            vec![
+                app.tabs[0].pane.first_leaf().unwrap().entity_id(),
+                app.tabs[1].pane.first_leaf().unwrap().entity_id(),
+            ]
+        });
+        assert_eq!(
+            before_pane_ids, after_pane_ids,
+            "attached terminals must stay running without disconnecting"
+        );
     }
 }
