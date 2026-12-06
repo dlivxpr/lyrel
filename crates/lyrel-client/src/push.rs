@@ -48,6 +48,18 @@ pub enum PushNotice {
     Surface(SurfaceFrame),
 }
 
+enum BulkKind {
+    SurfaceSnapshot { seq: u64 },
+    Blob { mime: Option<String> },
+}
+
+struct BytesDownload {
+    kind: BulkKind,
+    total_bytes: usize,
+    data: Vec<u8>,
+    acknowledged: usize,
+}
+
 enum Incoming {
     Control(Control),
     Display(Display),
@@ -56,6 +68,7 @@ enum Incoming {
     Input(ClientResponse),
     Image(ImageRef, Result<ResourceContent>),
     ImageProgress,
+    BulkDone(BulkKind, Vec<u8>),
 }
 
 struct Upload {
@@ -96,6 +109,7 @@ pub struct PushClient {
     input_deficit: usize,
     upload: Option<Upload>,
     download: Option<Download>,
+    bytes_download: Option<BytesDownload>,
     _tunnel: Option<Tunnel>,
     attachment_id: Option<uuid::Uuid>,
 }
@@ -119,6 +133,102 @@ impl PushClient {
 
     pub fn send_surface(&mut self, frame: &SurfaceFrame) -> Result<()> {
         Ok(self.wire.send(SURFACE, frame)?)
+    }
+
+    pub fn send_surface_paint_ack(&mut self, surface_id: String, seq: u64) -> Result<()> {
+        self.send_surface(&SurfaceFrame::PaintAck { surface_id, seq })
+    }
+
+    pub fn send_surface_event(
+        &mut self,
+        surface_id: String,
+        event: serde_json::Value,
+    ) -> Result<()> {
+        self.send_surface(&SurfaceFrame::Event { surface_id, event })
+    }
+
+    pub fn set_surface_visibility(&mut self, visible: bool) -> Result<()> {
+        self.send_surface(&SurfaceFrame::Visibility { visible })
+    }
+
+    /// Streams a surface recovery snapshot (up to 64 MiB) over 16 KiB `BULK` fragments.
+    pub fn read_surface_snapshot(&mut self, surface_id: String) -> Result<(u64, Vec<u8>)> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire
+            .send(CONTROL, &Command::ReadSurfaceSnapshot { surface_id: surface_id.clone() })?;
+        let header = match self.control()? {
+            Control::SurfaceSnapshot {
+                surface_id: got,
+                result,
+            } if got == surface_id => result.map_err(anyhow::Error::msg)?,
+            _ => bail!("expected surface snapshot header"),
+        };
+        if header.bytes == 0 {
+            return Ok((header.seq, Vec::new()));
+        }
+        if header.bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
+            bail!("surface snapshot exceeds 64 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::SurfaceSnapshot { seq: header.seq },
+            total_bytes: header.bytes,
+            data: Vec::with_capacity(header.bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::SurfaceSnapshot { seq, .. }, data) => {
+                    return Ok((seq, data));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("surface snapshot bulk transfer timed out")
+    }
+
+    /// Streams a TSP Blob (up to 16 MiB) over 16 KiB `BULK` fragments.
+    pub fn read_blob(&mut self, blob_id: String) -> Result<(Option<String>, Vec<u8>)> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire
+            .send(CONTROL, &Command::ReadBlob { blob_id: blob_id.clone() })?;
+        let header = match self.control()? {
+            Control::Blob {
+                blob_id: got,
+                result,
+            } if got == blob_id => result.map_err(anyhow::Error::msg)?,
+            _ => bail!("expected blob header"),
+        };
+        if header.bytes == 0 {
+            return Ok((header.mime, Vec::new()));
+        }
+        if header.bytes > lyrel_wire::push::MAX_STREAMED_FILE {
+            bail!("blob exceeds 16 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::Blob { mime: header.mime },
+            total_bytes: header.bytes,
+            data: Vec::with_capacity(header.bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::Blob { mime, .. }, data) => {
+                    return Ok((mime, data));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("blob bulk transfer timed out")
     }
 
     pub fn api_list(&mut self) -> Result<ApiCatalog> {
@@ -257,6 +367,7 @@ impl PushClient {
             input_deficit: 0,
             upload: None,
             download: None,
+            bytes_download: None,
             _tunnel: tunnel,
             attachment_id: None,
         }
@@ -486,6 +597,7 @@ impl PushClient {
                     return Ok(Some(PushNotice::Image { image, outcome }));
                 }
                 Incoming::ImageProgress => continue,
+                Incoming::BulkDone(_, _) => continue,
                 Incoming::Event(event) => {
                     let previous = self.delivered_event.context("event before attachment")?;
                     if event.cursor.stream != previous.stream
@@ -737,38 +849,59 @@ impl PushClient {
             EVENTS => Incoming::Event(decode_payload(payload)?),
             SURFACE => Incoming::Surface(decode_payload(payload)?),
             BULK => {
-                let download = self
-                    .download
-                    .as_mut()
-                    .context("unsolicited terminal image fragment")?;
-                let header = download
-                    .header
-                    .context("image fragment before its header")?;
-                if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
-                    bail!("invalid terminal image fragment length");
-                }
-                download.pixels.extend_from_slice(payload);
-                let received = download.pixels.len();
-                if received == header.bytes
-                    || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
-                {
-                    self.wire
-                        .send(CONTROL, &Command::ImageCredit { received })?;
-                    download.acknowledged = received;
-                }
-                if received == header.bytes {
-                    let download = self.download.take().unwrap();
-                    Incoming::Image(
-                        download.image,
-                        Ok(ResourceContent::Pixels {
-                            width: header.width,
-                            height: header.height,
-                            channels: header.channels,
-                            bytes: download.pixels,
-                        }),
-                    )
+                if let Some(dl) = self.bytes_download.as_mut() {
+                    if payload.is_empty() || dl.data.len() + payload.len() > dl.total_bytes {
+                        bail!("invalid bulk fragment length");
+                    }
+                    dl.data.extend_from_slice(payload);
+                    let received = dl.data.len();
+                    if received == dl.total_bytes
+                        || received - dl.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                    {
+                        self.wire
+                            .send(CONTROL, &Command::BulkCredit { received })?;
+                        dl.acknowledged = received;
+                    }
+                    if received == dl.total_bytes {
+                        let done = self.bytes_download.take().unwrap();
+                        Incoming::BulkDone(done.kind, done.data)
+                    } else {
+                        Incoming::ImageProgress
+                    }
                 } else {
-                    Incoming::ImageProgress
+                    let download = self
+                        .download
+                        .as_mut()
+                        .context("unsolicited terminal image fragment")?;
+                    let header = download
+                        .header
+                        .context("image fragment before its header")?;
+                    if payload.is_empty() || download.pixels.len() + payload.len() > header.bytes {
+                        bail!("invalid terminal image fragment length");
+                    }
+                    download.pixels.extend_from_slice(payload);
+                    let received = download.pixels.len();
+                    if received == header.bytes
+                        || received - download.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
+                    {
+                        self.wire
+                            .send(CONTROL, &Command::ImageCredit { received })?;
+                        download.acknowledged = received;
+                    }
+                    if received == header.bytes {
+                        let download = self.download.take().unwrap();
+                        Incoming::Image(
+                            download.image,
+                            Ok(ResourceContent::Pixels {
+                                width: header.width,
+                                height: header.height,
+                                channels: header.channels,
+                                bytes: download.pixels,
+                            }),
+                        )
+                    } else {
+                        Incoming::ImageProgress
+                    }
                 }
             }
             _ => bail!("unknown terminal channel {channel}"),

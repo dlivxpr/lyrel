@@ -1,6 +1,8 @@
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -87,6 +89,11 @@ pub(crate) struct Local {
     pub(crate) recovery_issue: Option<RecoveryIssue>,
     pub(crate) hibernated: bool,
     pub(crate) journal: crate::push::Journal,
+    pub(crate) tsp: lyrel_tsp::TspEngine,
+    pub(crate) surface_journal: VecDeque<(u64, lyrel_tsp::SurfaceUpdate)>,
+    pub(crate) surface_seq: u64,
+    splitter: crate::splitter::StreamSplitter,
+    tsp_enabled: bool,
     archive: Option<(usize, Vec<Event>)>,
     logical: bool,
     cut: lyrel_vt::SafeCut,
@@ -117,6 +124,7 @@ impl Local {
         launch: Launch,
         retained_bytes: usize,
         disk_history: bool,
+        tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     ) -> Result<Self> {
         let terminal = Terminal {
             id: Uuid::new_v4(),
@@ -191,6 +199,7 @@ impl Local {
             },
             dir,
             owner,
+            tsp_budget,
         );
         if let Err(error) = local
             .adopt(Request::Owner { owner })
@@ -209,7 +218,12 @@ impl Local {
         Ok(local)
     }
 
-    pub(crate) fn new(entry: Entry, dir: &Path, owner: Uuid) -> Self {
+    pub(crate) fn new(
+        entry: Entry,
+        dir: &Path,
+        owner: Uuid,
+        tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
+    ) -> Self {
         let size = entry.initial_size;
         let pid = entry.pid;
         let disk = entry.disk_history.then(|| {
@@ -224,6 +238,14 @@ impl Local {
                 Ok(_) => true,
                 Err(_) => cfg!(feature = "logical-handover"),
             };
+        let tsp_enabled = std::env::var("LYREL_TSP_DISABLED").as_deref() != Ok("1");
+        let mut limits = lyrel_tsp::Limits::default();
+        if let Ok(val) = std::env::var("LYREL_TSP_SETTLED_BYTES")
+            && let Ok(parsed) = val.parse::<usize>()
+        {
+            limits.settled_bytes = parsed;
+        }
+        let framing = lyrel_tsp::ReverseFraming::for_local_platform();
         Self {
             entry,
             writer: Writer { owner, epoch: 1 },
@@ -242,6 +264,11 @@ impl Local {
             recovery_issue: None,
             hibernated: false,
             journal: crate::push::Journal::new(),
+            tsp: lyrel_tsp::TspEngine::with_limits(framing, limits, tsp_budget),
+            surface_journal: VecDeque::new(),
+            surface_seq: 0,
+            splitter: crate::splitter::StreamSplitter::default(),
+            tsp_enabled,
             archive: Some((0, Vec::new())),
             logical,
             cut: lyrel_vt::SafeCut::default(),
@@ -314,9 +341,8 @@ impl Local {
     }
 
     pub(crate) fn logical_checkpoint(&self) -> Option<(LogicalCheckpoint, Grid)> {
-        let checkpoint = self
-            .cut
-            .ground()
+        let parser_safe = self.splitter.is_ground() && !self.tsp.has_open_chunk();
+        let checkpoint = (parser_safe && self.cut.ground())
             .then(|| self.checkpoint_at(self.position))
             .flatten()
             .or_else(|| self.safe_checkpoint.clone())?;
@@ -336,25 +362,77 @@ impl Local {
             .then_some(checkpoint)
     }
 
-    fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
+    fn feed_vt_chunk(&mut self, start: u64, bytes: &[u8], reply: bool) {
         if self.logical
             && let Some(safe) = self.cut.advance(bytes)
         {
             if safe == bytes.len() {
-                self.safe_checkpoint = None;
+                if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
+                    self.safe_checkpoint = None;
+                }
             } else if safe != 0 || self.safe_checkpoint.is_none() {
                 self.pending
                     .extend(self.grid.feed(start, &bytes[..safe], reply));
-                self.safe_checkpoint = self.checkpoint_at(Position {
-                    next_needed: start + safe as u64,
-                    last_resize: self.position.last_resize,
-                });
+                if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
+                    self.safe_checkpoint = self.checkpoint_at(Position {
+                        next_needed: start + safe as u64,
+                        last_resize: self.position.last_resize,
+                    });
+                }
                 self.pending
                     .extend(self.grid.feed(start + safe as u64, &bytes[safe..], reply));
                 return;
             }
         }
         self.pending.extend(self.grid.feed(start, bytes, reply));
+    }
+
+    fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
+        if !self.tsp_enabled {
+            self.feed_vt_chunk(start, bytes, reply);
+            return;
+        }
+        let segments = self.splitter.feed(start, bytes);
+        for segment in segments {
+            match segment {
+                crate::splitter::Segment::VtBytes {
+                    start: seg_start,
+                    bytes: seg_bytes,
+                } => {
+                    self.feed_vt_chunk(seg_start, &seg_bytes, reply);
+                }
+                crate::splitter::Segment::TspApc { end, content } => {
+                    let anchor = self.grid.cursor_anchor();
+                    let cols = u32::from(self.grid.size.cols);
+                    let outcome = self.tsp.handle_apc(&content, anchor, cols, Instant::now());
+                    if reply {
+                        if let Some(sync_reply) = outcome.sync_reply {
+                            self.pending.push((end, sync_reply));
+                        }
+                        for ev in outcome.events {
+                            self.pending.push((end, ev));
+                        }
+                    }
+                    for update in outcome.updates {
+                        self.surface_seq += 1;
+                        self.surface_journal.push_back((self.surface_seq, update));
+                        while self.surface_journal.len() > 256 {
+                            self.surface_journal.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn write_pty_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        for chunk in bytes.chunks(16 * 1024) {
+            self.rpc(Request::Input {
+                writer: self.writer,
+                bytes: chunk.to_vec(),
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn evidence(&mut self) -> Result<Evidence> {

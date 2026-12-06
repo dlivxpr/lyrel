@@ -7,6 +7,7 @@ mod grid;
 mod input;
 #[cfg(feature = "test-support")]
 pub(crate) mod transport_gate;
+mod tsp;
 
 pub(super) use self::connection::connect_local;
 pub(super) use self::document::{document_writer, register_document_route};
@@ -58,6 +59,7 @@ pub struct NextTerminal {
     #[cfg(feature = "test-support")]
     gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
+    tsp: tsp::TspSurfaceStore,
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
@@ -114,6 +116,7 @@ impl NextTerminal {
             #[cfg(feature = "test-support")]
             gate: None,
             graphics: Arc::default(),
+            tsp: tsp::TspSurfaceStore::default(),
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
@@ -127,6 +130,11 @@ impl NextTerminal {
 
     pub(crate) fn focus(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_surface_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.send(Command::SurfaceVisibility(visible), cx);
     }
 
     pub(crate) fn identity(&self) -> Option<Terminal> {
@@ -183,6 +191,12 @@ impl NextTerminal {
                 if let Some((screen, _)) = &mut self.live {
                     screen.controlling = client.is_some() && client == controller;
                 }
+            }
+            Event::Surface(frame) => {
+                self.tsp.apply_frame(frame);
+            }
+            Event::SurfaceSnapshot(bytes) => {
+                self.tsp.apply_snapshot_bytes(&bytes);
             }
             Event::Closed => {
                 self.closed = true;
@@ -444,6 +458,10 @@ impl Render for NextTerminal {
             .filter(|_| !viewing_history)
             .zip(self.painted.as_ref())
             .map(|(screen, painted)| (screen.rev, painted.clone()));
+        let surface_paint_receipt = (!viewing_history)
+            .then(|| self.painted.clone())
+            .flatten()
+            .map(|painted| (self.tsp.paintable_seqs(), painted));
         #[cfg(feature = "test-support")]
         let gate = self.gate.clone();
         let grid = grid::canvas(
@@ -476,6 +494,9 @@ impl Render for NextTerminal {
                 }
                 if let Some((revision, painted)) = paint_receipt {
                     painted.record(revision);
+                }
+                if let Some((seqs, painted)) = surface_paint_receipt {
+                    painted.record_surfaces(&seqs);
                 }
             },
         );
@@ -623,7 +644,23 @@ impl Render for NextTerminal {
             .when_some(self.error.clone(), |view, error| {
                 view.child(div().px_2().text_sm().text_color(theme.danger).child(error))
             })
-            .child(grid)
+            .when(!self.tsp.is_empty(), |view| {
+                let commands = self.commands.clone();
+                let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
+                    let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
+                });
+                view.child(tsp::render_tsp_surfaces(&self.tsp, controlling, sink, cx))
+            })
+            .child(if self.tsp.has_active_screen() {
+                // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.
+                div()
+                    .h(gpui_kit::px(0.0))
+                    .overflow_hidden()
+                    .child(grid)
+                    .into_any_element()
+            } else {
+                grid.into_any_element()
+            })
     }
 }
 

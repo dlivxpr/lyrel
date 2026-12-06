@@ -59,6 +59,15 @@ pub enum Command {
         method: String,
     },
     Workspace(WorkspaceRequest),
+    ReadSurfaceSnapshot {
+        surface_id: String,
+    },
+    ReadBlob {
+        blob_id: String,
+    },
+    BulkCredit {
+        received: usize,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -88,6 +97,27 @@ pub enum Control {
     ApiList(ApiCatalog),
     ApiDescribe(Option<MethodDescriptor>),
     Workspace(WorkspaceResponse),
+    SurfaceSnapshot {
+        surface_id: String,
+        result: Result<SurfaceSnapshotHeader, String>,
+    },
+    Blob {
+        blob_id: String,
+        result: Result<BlobHeader, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SurfaceSnapshotHeader {
+    pub seq: u64,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub bytes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -231,6 +261,14 @@ pub enum SurfaceFrame {
     Event {
         surface_id: String,
         event: serde_json::Value,
+    },
+    Visibility {
+        visible: bool,
+    },
+    SnapshotAvailable {
+        surface_id: String,
+        seq: u64,
+        bytes: usize,
     },
 }
 
