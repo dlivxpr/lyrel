@@ -43,9 +43,15 @@ pub struct SurfaceSnapshot {
     pub dock: Vec<WireNode>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub layer: Vec<WireNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_id: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Surface {
     pub id: String,
     pub mode: Mode,
@@ -64,6 +70,12 @@ pub struct Surface {
     pub acked_seq: u64,
     pub focused: Option<String>,
     pub sheets: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens_id: Option<String>,
     pub(crate) nodes: HashMap<String, SurfaceNode>,
     pub(crate) parent: HashMap<String, String>,
     pub(crate) estimated_bytes: usize,
@@ -104,11 +116,54 @@ impl Surface {
             acked_seq: 0,
             focused: None,
             sheets: BTreeMap::new(),
+            fold_start: None,
+            fold_end: None,
+            lens_id: None,
             nodes,
             parent: HashMap::new(),
             estimated_bytes: 256,
             settled_order: 0,
         }
+    }
+
+    /// Creates an internal settled `flow` surface backed by a Command Lens fold range.
+    pub fn from_lens(
+        id: String,
+        lens_id: String,
+        title: String,
+        fold_start: u64,
+        fold_end: u64,
+        main_nodes: Vec<WireNode>,
+    ) -> Self {
+        let mut surface = Self::open(
+            OpenMsg {
+                id,
+                mode: Some(Mode::Flow),
+                title: Some(title),
+                role: Some("command-lens".into()),
+                listen: Some(false),
+                closable: Some(false),
+                adopt: None,
+                font: Some(Font::Sans),
+            },
+            fold_start,
+        );
+        surface.open = false;
+        surface.keep = true;
+        surface.settled = true;
+        surface.seq = 1;
+        surface.fold_start = Some(fold_start);
+        surface.fold_end = Some(fold_end);
+        surface.lens_id = Some(lens_id);
+        for node in main_nodes {
+            surface.insert_subtree(Region::Main.as_str(), None, node);
+        }
+        surface.recompute_size();
+        surface
+    }
+
+    pub fn nodes(&self) -> &HashMap<String, SurfaceNode> {
+        &self.nodes
     }
 
     pub fn active_node_count(&self) -> usize {
@@ -480,6 +535,9 @@ impl Surface {
             main: self.export_region(Region::Main),
             dock: self.export_region(Region::Dock),
             layer: self.export_region(Region::Layer),
+            fold_start: self.fold_start,
+            fold_end: self.fold_end,
+            lens_id: self.lens_id.clone(),
         }
     }
 

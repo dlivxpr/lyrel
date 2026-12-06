@@ -6,10 +6,13 @@
 //! three modes (`inline`, `screen`, `flow`) and three regions (`main`, `dock`,
 //! `layer`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, button::Button};
+use gpui_kit::component::{
+    ActiveTheme as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+};
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _,
     SharedString, Styled as _, div, prelude::FluentBuilder as _,
@@ -66,6 +69,12 @@ pub(crate) struct RenderedSurface {
     pub(crate) dock: Vec<RenderedNode>,
     #[serde(default)]
     pub(crate) layer: Vec<RenderedNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fold_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) fold_end: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lens_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -75,6 +84,7 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TspSurfaceStore {
     surfaces: BTreeMap<String, RenderedSurface>,
+    unfolded_lenses: HashSet<String>,
 }
 
 impl TspSurfaceStore {
@@ -84,6 +94,63 @@ impl TspSurfaceStore {
 
     pub(crate) fn surfaces(&self) -> &BTreeMap<String, RenderedSurface> {
         &self.surfaces
+    }
+
+    /// Toggles "View raw terminal output" for a Command Lens surface.
+    pub(crate) fn toggle_lens_raw(&mut self, surface_id: &str) {
+        if !self.unfolded_lenses.remove(surface_id) {
+            self.unfolded_lenses.insert(surface_id.to_owned());
+        }
+    }
+
+    pub(crate) fn is_lens_folded(&self, surface_id: &str) -> bool {
+        self.surfaces.get(surface_id).is_some_and(|s| {
+            s.lens_id.is_some()
+                && s.fold_start.is_some()
+                && s.fold_end.is_some()
+                && !s.tombstone
+                && !self.unfolded_lenses.contains(surface_id)
+        })
+    }
+
+    /// Projects the authoritative `lyrel-vt` rows with active Command Lens folds applied.
+    ///
+    /// - When a Command Lens is folded, its underlying `[fold_start..=fold_end]` logical-line
+    ///   range is hidden so there are zero duplicate lines.
+    /// - Toggling "View raw terminal output" or entering `alt_screen` instantaneously returns
+    ///   the complete underlying rows with zero data loss and zero duplicate lines.
+    pub(crate) fn visible_rows(
+        &self,
+        raw_rows: &Arc<[lyrel_wire::terminal::Row]>,
+        alt_screen: bool,
+    ) -> Arc<[lyrel_wire::terminal::Row]> {
+        if alt_screen {
+            return raw_rows.clone();
+        }
+        let folded_ranges: Vec<(u64, u64)> = self
+            .surfaces
+            .values()
+            .filter(|s| self.is_lens_folded(&s.id))
+            .filter_map(|s| Some((s.fold_start?, s.fold_end?)))
+            .collect();
+        if folded_ranges.is_empty() {
+            return raw_rows.clone();
+        }
+        let filtered: Vec<lyrel_wire::terminal::Row> = raw_rows
+            .iter()
+            .filter(|row| {
+                !folded_ranges
+                    .iter()
+                    .any(|&(start, end)| row.anchor >= start && row.anchor <= end)
+            })
+            .cloned()
+            .enumerate()
+            .map(|(idx, mut row)| {
+                row.index = idx as u16;
+                row
+            })
+            .collect();
+        filtered.into()
     }
 
     pub(crate) fn has_active_screen(&self) -> bool {
@@ -354,6 +421,7 @@ fn remove_node(list: &mut Vec<RenderedNode>, id: &str) {
 }
 
 pub(crate) type SurfaceEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
+pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 
 /// Renders all active TSP surfaces (`inline`, `screen`, `flow`) with their
 /// `main`, `dock`, and `layer` regions. Interactive controls emit events ONLY
@@ -362,6 +430,7 @@ pub(crate) fn render_tsp_surfaces(
     store: &TspSurfaceStore,
     controlling: bool,
     on_event: SurfaceEventSink,
+    on_toggle_raw: Option<LensToggleSink>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -377,10 +446,15 @@ pub(crate) fn render_tsp_surfaces(
         if surface.suspended {
             continue;
         }
+        let is_lens = surface.lens_id.is_some() && surface.fold_start.is_some();
+        let folded = store.is_lens_folded(&surface.id);
         container = container.child(render_single_surface(
             surface,
             controlling,
+            is_lens,
+            folded,
             on_event.clone(),
+            on_toggle_raw.clone(),
             theme,
             cx,
         ));
@@ -388,10 +462,14 @@ pub(crate) fn render_tsp_surfaces(
     container.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_surface(
     surface: &RenderedSurface,
     controlling: bool,
+    is_lens: bool,
+    folded: bool,
     on_event: SurfaceEventSink,
+    on_toggle_raw: Option<LensToggleSink>,
     theme: &gpui_kit::component::Theme,
     cx: &App,
 ) -> AnyElement {
@@ -444,7 +522,36 @@ fn render_single_surface(
         .bg(theme.background)
         .when(surface.mode == SurfaceMode::Screen, |el| el.flex_1());
 
-    if let Some(title) = &surface.title {
+    if surface.title.is_some() || is_lens {
+        let title_text = surface
+            .title
+            .clone()
+            .unwrap_or_else(|| surface.id.clone());
+        let mut header_right = div().flex().items_center().gap_2().child(format!(
+            "{mode_label} · #{}",
+            surface.anchor
+        ));
+        if is_lens {
+            let sf_id = surface.id.clone();
+            let toggle_label = if folded {
+                "View raw terminal output"
+            } else {
+                "Show Command Lens"
+            };
+            let mut btn = Button::new(ElementId::Name(SharedString::from(format!(
+                "lens-toggle-raw-{}",
+                surface.id
+            ))))
+            .ghost()
+            .xsmall()
+            .label(toggle_label);
+            if let Some(toggle_sink) = on_toggle_raw {
+                btn = btn.on_click(move |_, _, cx| {
+                    toggle_sink(sf_id.clone(), cx);
+                });
+            }
+            header_right = header_right.child(btn);
+        }
         card = card.child(
             div()
                 .flex()
@@ -452,9 +559,14 @@ fn render_single_surface(
                 .justify_between()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(title.clone())
-                .child(format!("{mode_label} · #{}", surface.anchor)),
+                .child(title_text)
+                .child(header_right),
         );
+    }
+
+    if is_lens && !folded {
+        // Unfolded to raw terminal rows: keep only the compact header bar to re-fold.
+        return card.into_any_element();
     }
 
     // Region 1: `main`
@@ -729,7 +841,7 @@ mod gpui_tests {
             let paintable = self.store.paintable_seqs();
             let painted = self.painted.clone();
             painted.lock().unwrap().extend(paintable);
-            render_tsp_surfaces(&self.store, self.controlling, sink, cx)
+            render_tsp_surfaces(&self.store, self.controlling, sink, None, cx)
         }
     }
 
@@ -823,5 +935,89 @@ mod gpui_tests {
         assert!(acks.contains(&("s-inline".into(), 1)));
         assert!(acks.contains(&("s-screen".into(), 1)));
         assert!(!acks.iter().any(|(id, _)| id == "s-flow"));
+    }
+
+    #[gpui_kit::test]
+    fn command_lens_folds_logical_range_and_unfolds_zero_copy_on_toggle_or_alt_screen(
+        cx: &mut TestAppContext,
+    ) {
+        use lyrel_wire::terminal::{Color, Row, Style, StyleRun};
+
+        let mut store = TspSurfaceStore::default();
+        store.apply_frame(SurfaceFrame::Ops {
+            surface_id: "lens:1".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": {
+                    "id": "lens:1",
+                    "mode": "flow",
+                    "title": "git status (main)",
+                    "role": "command-lens",
+                    "listen": false,
+                    "anchor": 2,
+                    "open": false,
+                    "settled": true,
+                    "seq": 1,
+                    "fold_start": 2,
+                    "fold_end": 5,
+                    "lens_id": "builtin.git_status",
+                    "main": [
+                        {"id": "git-header", "k": "badge", "p": {"text": "branch: main"}}
+                    ]
+                }
+            }),
+        });
+
+        let raw_rows: Arc<[Row]> = (0u64..8)
+            .map(|anchor| Row {
+                index: anchor as u16,
+                anchor,
+                wrapped: false,
+                runs: vec![StyleRun {
+                    column: 0,
+                    style: Style {
+                        fg: Color::Named(7),
+                        bg: Color::Named(0),
+                        flags: 0,
+                    },
+                    hyperlink: None,
+                    cells: vec![format!("line-{anchor}")],
+                }],
+            })
+            .collect::<Vec<_>>()
+            .into();
+
+        // 1. Folded on main screen: logical lines 2..=5 are hidden (zero duplicate lines).
+        assert!(store.is_lens_folded("lens:1"));
+        let folded_rows = store.visible_rows(&raw_rows, false);
+        let folded_anchors: Vec<u64> = folded_rows.iter().map(|r| r.anchor).collect();
+        assert_eq!(folded_anchors, vec![0, 1, 6, 7]);
+
+        // 2. Render in a real GPUI window.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let painted = Arc::new(Mutex::new(Vec::new()));
+        cx.update(|cx| gpui_kit::component::init(cx));
+        let _window = cx.add_window(|_, _| SurfaceHarness {
+            store: store.clone(),
+            controlling: true,
+            events,
+            painted,
+        });
+        cx.run_until_parked();
+
+        // 3. Toggle "View raw terminal output": instant zero-copy unfold restores all 8 rows!
+        store.toggle_lens_raw("lens:1");
+        assert!(!store.is_lens_folded("lens:1"));
+        let raw_restored = store.visible_rows(&raw_rows, false);
+        let restored_anchors: Vec<u64> = raw_restored.iter().map(|r| r.anchor).collect();
+        assert_eq!(restored_anchors, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // 4. Re-fold, then enter alt-screen mid-command: instant zero-copy unfold restores all 8 rows!
+        store.toggle_lens_raw("lens:1");
+        assert!(store.is_lens_folded("lens:1"));
+        let alt_rows = store.visible_rows(&raw_rows, true);
+        let alt_anchors: Vec<u64> = alt_rows.iter().map(|r| r.anchor).collect();
+        assert_eq!(alt_anchors, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }

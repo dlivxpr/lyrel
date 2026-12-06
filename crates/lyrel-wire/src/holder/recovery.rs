@@ -9,8 +9,23 @@ use crate::terminal::Terminal;
 /// Persisted logical checkpoint, independent of the Holder protocol version.
 pub const LOGICAL_CHECKPOINT_VERSION: u16 = 3;
 pub const LOGICAL_STATE_BYTES: usize = 3 * 1024 * 1024;
+pub const MEMORY_STATE_VERSION: u16 = 1;
+/// Default per-terminal memory handover budget for `disk_history = false` (72 MiB:
+/// covers up to 64 MiB in-memory TSP surfaces + 4 MiB Agent Inbox + grid/overhead).
+pub const MEMORY_HANDOVER_BUDGET_BYTES: usize = 72 * 1024 * 1024;
+/// Raw byte size per chunked Holder memory-state transfer RPC (1 MiB raw -> ~1.33 MiB Base64).
+pub const MEMORY_HANDOVER_CHUNK_BYTES: usize = 1024 * 1024;
 pub const COLD_INDEX_VERSION: u16 = 1;
 pub const COLD_PAGE_VERSION: u16 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryStateMeta {
+    pub version: u16,
+    pub terminal: Terminal,
+    pub through: Position,
+    pub total_bytes: usize,
+    pub sha256: String,
+}
 const MAX_PAGES: usize = 2048;
 const MAX_PAGE_BYTES: u32 = 1024 * 1024;
 

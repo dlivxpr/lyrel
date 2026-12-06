@@ -60,6 +60,7 @@ pub struct NextTerminal {
     gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
     tsp: tsp::TspSurfaceStore,
+    program_status: Option<lyrel_wire::push::ProgramStatusSnapshot>,
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
@@ -117,6 +118,7 @@ impl NextTerminal {
             gate: None,
             graphics: Arc::default(),
             tsp: tsp::TspSurfaceStore::default(),
+            program_status: None,
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
@@ -192,6 +194,10 @@ impl NextTerminal {
                     screen.controlling = client.is_some() && client == controller;
                 }
             }
+            Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
+                self.program_status = Some(status);
+            }
+            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
             }
@@ -442,12 +448,15 @@ impl Render for NextTerminal {
         } else {
             t(L10nKey::PaneReadOnlyObserver).to_string()
         };
+        let alt_screen = screen.is_some_and(|s| s.modes.contains(TerminalModes::ALT_SCREEN));
         let rows = if viewing_history {
             self.history.clone()
         } else {
-            self.live
+            let raw = self
+                .live
                 .as_ref()
-                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone())
+                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone());
+            self.tsp.visible_rows(&raw, alt_screen)
         };
         let cursor = (!viewing_history)
             .then(|| screen.map(|screen| screen.cursor))
@@ -649,7 +658,20 @@ impl Render for NextTerminal {
                 let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
                     let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
                 });
-                view.child(tsp::render_tsp_surfaces(&self.tsp, controlling, sink, cx))
+                let entity = cx.entity().downgrade();
+                let toggle_raw: tsp::LensToggleSink = Arc::new(move |surface_id, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.tsp.toggle_lens_raw(&surface_id);
+                        cx.notify();
+                    });
+                });
+                view.child(tsp::render_tsp_surfaces(
+                    &self.tsp,
+                    controlling,
+                    sink,
+                    Some(toggle_raw),
+                    cx,
+                ))
             })
             .child(if self.tsp.has_active_screen() {
                 // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.

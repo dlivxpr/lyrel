@@ -33,6 +33,10 @@ impl Grid {
         }
     }
 
+    pub(crate) fn at_cut(&self) -> bool {
+        self.scanner.at_cut()
+    }
+
     pub(crate) fn checkpoint(&self) -> Option<String> {
         if !self.scanner.at_cut() || self.missing.is_some() {
             return None;
