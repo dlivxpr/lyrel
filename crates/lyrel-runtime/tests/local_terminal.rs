@@ -99,6 +99,9 @@ fn command() -> Vec<String> {
     return ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command", r#"[Console]::WriteLine("original:$PID"); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine(('reply:{0}:{1}' -f $PID, $line)) }"#].map(str::to_owned).to_vec();
 }
 
+#[cfg(unix)]
+mod compact_grid;
+
 #[test]
 fn simultaneous_opens_start_two_independent_foreground_processes() {
     let state = recovery::fixture_state();

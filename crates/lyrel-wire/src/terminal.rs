@@ -138,9 +138,17 @@ pub struct Style {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hyperlink {
+    pub id: String,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StyleRun {
     pub column: u16,
     pub style: Style,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlink: Option<Hyperlink>,
     /// A cell per entry; wide-cell continuation has empty text.
     pub cells: Vec<String>,
 }
@@ -203,6 +211,10 @@ impl TerminalModes {
 
     pub fn insert(&mut self, mode: Self) {
         self.0 |= mode.0;
+    }
+
+    pub fn remove(&mut self, mode: Self) {
+        self.0 &= !mode.0;
     }
 }
 
@@ -410,5 +422,34 @@ mod mode_tests {
         assert!(modes.contains(TerminalModes::SIXEL_CURSOR_TO_THE_RIGHT));
         assert!(!modes.contains(TerminalModes::APP_KEYPAD));
         assert_eq!(serde_json::to_string(&modes).unwrap(), json);
+    }
+}
+
+#[cfg(test)]
+mod style_run_tests {
+    use super::{Hyperlink, StyleRun};
+
+    #[test]
+    fn version_one_runs_decode_with_or_without_hyperlinks() {
+        let legacy = serde_json::json!({
+            "column": 5,
+            "style": { "fg": { "Named": 1 }, "bg": { "Indexed": 2 }, "flags": 0 },
+            "cells": [" ", "中", ""],
+        });
+        let mut run: StyleRun = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(run.cells, [" ", "中", ""]);
+        assert!(run.hyperlink.is_none());
+        assert_eq!(serde_json::to_value(&run).unwrap(), legacy);
+        run.hyperlink = Some(Hyperlink {
+            id: "doc".into(),
+            uri: "https://example.test/guide".into(),
+        });
+        let mut projection = serde_json::to_value(&run).unwrap();
+        assert_eq!(
+            serde_json::from_value::<StyleRun>(projection.clone()).unwrap(),
+            run
+        );
+        projection.as_object_mut().unwrap().remove("hyperlink");
+        assert_eq!(projection, legacy);
     }
 }

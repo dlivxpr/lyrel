@@ -1,8 +1,5 @@
-//! Inspect applied resource commands at their terminators. Rio owns decoding
-//! and placement. This scanner checks that the referenced state actually exists.
+//! Check that applied resource commands produced the required terminal state.
 use lyrel_wire::terminal::RecoveryReason;
-use rio_vt::crosswords::Crosswords;
-use rio_vt::event::EventListener;
 
 #[derive(Default)]
 pub(crate) struct Resources {
@@ -165,37 +162,27 @@ impl Resources {
 }
 
 impl Requirement {
-    pub(crate) fn missing(
-        self,
-        terminal: &Crosswords<impl EventListener>,
-    ) -> Option<RecoveryReason> {
-        let graphics = &terminal.graphics;
+    pub(crate) fn missing(self, terminal: &lyrel_vt::Grid) -> Option<RecoveryReason> {
         match self {
             Self::Surface => Some(RecoveryReason::MissingSurface),
-            Self::Glyph(cp) => (!cp.is_some_and(|cp| {
-                terminal
-                    .glyph_registry
-                    .as_ref()
-                    .is_some_and(|registry| registry.contains(cp))
-            }))
-            .then_some(RecoveryReason::MissingBlob),
+            Self::Glyph(cp) => (!cp.is_some_and(|cp| terminal.has_glyph(cp)))
+                .then_some(RecoveryReason::MissingBlob),
             Self::Atlas(before) => {
-                (graphics.last_id <= before).then_some(RecoveryReason::MissingGraphic)
+                (terminal.last_atlas_id() <= before).then_some(RecoveryReason::MissingGraphic)
             }
             Self::Kitty(command) => {
                 let id = command.image_id.or_else(|| {
                     command
                         .image_number
-                        .and_then(|number| graphics.kitty_image_numbers.get(&number).copied())
+                        .and_then(|number| terminal.kitty_by_number(number))
                 });
                 if let Some(id) = id {
-                    if !graphics.kitty_images.contains_key(&id) {
+                    if !terminal.has_kitty(id) {
                         return Some(RecoveryReason::MissingGraphic);
                     }
                     if command.show
                         && let Some(place) = command.placement
-                        && !graphics.kitty_placements.contains_key(&(id, place))
-                        && !graphics.kitty_virtual_placements.contains_key(&(id, place))
+                        && !terminal.has_kitty_placement(id, place)
                     {
                         return Some(RecoveryReason::MissingSurface);
                     }
