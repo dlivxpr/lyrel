@@ -224,12 +224,12 @@ pub(crate) fn bootstrap_command(runtime: &str, state: &str, holder: Option<&str>
         let preamble = posix_runtime_preamble(runtime, state);
         let holder_arg = holder.map(|h| format!(" {}", quote(h))).unwrap_or_default();
         format!(
-            "{preamble}; test -x \"$RT\" && nohup \"$RT\" \"$ST\"{holder_arg} </dev/null >/dev/null 2>&1 &"
+            "{preamble}; if test -x \"$RT\"; then nohup \"$RT\" \"$ST\"{holder_arg} </dev/null >/dev/null 2>&1 & else exit 1; fi"
         )
     } else {
         let holder_arg = holder.map(|h| format!(" {}", quote(h))).unwrap_or_default();
         format!(
-            "test -x {} && nohup {} {}{} </dev/null >/dev/null 2>&1 &",
+            "if test -x {}; then nohup {} {}{} </dev/null >/dev/null 2>&1 & else exit 1; fi",
             quote(runtime),
             quote(runtime),
             quote(state),

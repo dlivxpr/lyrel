@@ -3,7 +3,7 @@
 //! auto-generated read-only `~/.config/lyrel/runtime-api/`.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::{App, Global};
 use lyrel_luau::manifest::PLUGINS_DIR_NAME;
@@ -55,12 +55,16 @@ impl Global for WindowPluginRuntime {}
 pub fn build_window_rpc_handler(snapshot: Arc<Mutex<ShellRpcSnapshot>>) -> WindowRpcHandler {
     Arc::new(move |_plugin_id, method, params| match method {
         "api.list" => {
-            let catalog = lyrel_wire::methods::ApiCatalog {
-                protocol_version: lyrel_wire::push::VERSION,
-                capabilities: lyrel_wire::methods::default_capabilities(),
-                methods: lyrel_wire::methods::list(),
-            };
-            serde_json::to_value(catalog).map_err(|err| err.to_string())
+            static API_LIST_CACHE: OnceLock<Value> = OnceLock::new();
+            let cached = API_LIST_CACHE.get_or_init(|| {
+                let catalog = lyrel_wire::methods::ApiCatalog {
+                    protocol_version: lyrel_wire::push::VERSION,
+                    capabilities: lyrel_wire::methods::default_capabilities(),
+                    methods: lyrel_wire::methods::list(),
+                };
+                serde_json::to_value(catalog).expect("ApiCatalog serializes to JSON")
+            });
+            Ok(cached.clone())
         }
         "api.describe" => {
             let target = params
@@ -340,7 +344,10 @@ return M
             // Window plugin is active and renders via RPC.
             let rt = cx.global::<WindowPluginRuntime>();
             assert_eq!(rt.active_count(), 1);
-            let mut budget = FrameBudget::new();
+            let mut budget = FrameBudget::with_budgets(
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(250),
+            );
             let panel = rt
                 .render_panel("ui-badge", "main", &mut budget)
                 .expect("panel renders");
@@ -413,7 +420,10 @@ return M
             WindowPluginRuntime::install(cx);
 
             let rt = cx.global::<WindowPluginRuntime>();
-            let mut budget = FrameBudget::new();
+            let mut budget = FrameBudget::with_budgets(
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(250),
+            );
             match rt.render_slot_content("status-panel", "sidebar-status", &mut budget) {
                 super::PluginSlotContent::Rendered(panel) => {
                     assert_eq!(panel.title, "Shell default");

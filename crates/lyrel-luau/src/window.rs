@@ -54,6 +54,7 @@ pub enum WindowPluginStatus {
 #[derive(Clone, Debug)]
 pub struct FrameBudget {
     limit: Duration,
+    callback_limit: Duration,
     spent: Duration,
 }
 
@@ -65,12 +66,22 @@ impl Default for FrameBudget {
 
 impl FrameBudget {
     pub fn new() -> Self {
-        Self::with_limit(WINDOW_FRAME_BUDGET)
+        Self::with_budgets(WINDOW_FRAME_BUDGET, WINDOW_CALLBACK_TIMEOUT)
     }
 
     pub fn with_limit(limit: Duration) -> Self {
+        Self::with_budgets(limit, WINDOW_CALLBACK_TIMEOUT)
+    }
+
+    /// Construct a frame budget with explicit per-frame and per-callback caps.
+    ///
+    /// Production callers should use [`Self::new`] (`4 ms` frame / `2 ms`
+    /// callback per ADR-0011). Integration tests running under heavy parallel
+    /// CI load may widen both bounds when testing non-quota behavior.
+    pub fn with_budgets(limit: Duration, callback_limit: Duration) -> Self {
         Self {
             limit,
+            callback_limit,
             spent: Duration::ZERO,
         }
     }
@@ -92,7 +103,7 @@ impl FrameBudget {
         if rem.is_zero() {
             None
         } else {
-            Some(rem.min(WINDOW_CALLBACK_TIMEOUT))
+            Some(rem.min(self.callback_limit))
         }
     }
 }

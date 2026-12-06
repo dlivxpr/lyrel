@@ -823,7 +823,12 @@ fn safe_draft_delivery_to_tsp_sendable_and_native_editable_draft() {
 fn write_resume_rules(dir: &Path, exe: &Path, allowed_dir: &Path) -> PathBuf {
     let rules_path = dir.join("resume-rules.toml");
     let prog = exe.file_name().unwrap().to_string_lossy();
-    let allowed = allowed_dir.to_string_lossy().replace('\\', "\\\\");
+    #[cfg(not(windows))]
+    let resolved_dir =
+        std::fs::canonicalize(allowed_dir).unwrap_or_else(|_| allowed_dir.to_path_buf());
+    #[cfg(windows)]
+    let resolved_dir = allowed_dir.to_path_buf();
+    let allowed = resolved_dir.to_string_lossy().replace('\\', "\\\\");
     let content = format!(
         "version = 1\n\n[[rule]]\nprogram = \"{prog}\"\nallowed_dirs = [\"{allowed}\"]\ndefault_arg_action = \"keep\"\n"
     );
