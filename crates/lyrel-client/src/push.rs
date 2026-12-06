@@ -8,14 +8,19 @@ use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
+use lyrel_wire::methods::{ApiCatalog, MethodDescriptor};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
-    MAX_STREAMED_FILE,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION_V2,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
     Terminal, ViewportResources,
+};
+use lyrel_wire::workspace::{
+    OpReceipt, WorkspaceId, WorkspaceLayout, WorkspaceMutation, WorkspaceRequest,
+    WorkspaceResponse, WorkspaceSummary,
 };
 
 use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
@@ -40,12 +45,14 @@ pub enum PushNotice {
         outcome: Result<ResourceContent>,
     },
     MappingWithdrawn(uuid::Uuid),
+    Surface(SurfaceFrame),
 }
 
 enum Incoming {
     Control(Control),
     Display(Display),
     Event(Event),
+    Surface(SurfaceFrame),
     Input(ClientResponse),
     Image(ImageRef, Result<ResourceContent>),
     ImageProgress,
@@ -98,6 +105,98 @@ impl PushClient {
         Self::dial(&Endpoint::push_runtime(state)?, None)
     }
 
+    pub fn connect_v2(state: &Path) -> Result<Self> {
+        let endpoint = Endpoint::push_runtime(state)?;
+        let wire = endpoint
+            .connect_push_version(VERSION_V2)
+            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+        Ok(Self::from_wire(wire, None))
+    }
+
+    pub fn protocol_version(&self) -> u16 {
+        self.wire.version()
+    }
+
+    pub fn send_surface(&mut self, frame: &SurfaceFrame) -> Result<()> {
+        Ok(self.wire.send(SURFACE, frame)?)
+    }
+
+    pub fn api_list(&mut self) -> Result<ApiCatalog> {
+        self.wire.send(CONTROL, &Command::ApiList)?;
+        match self.control()? {
+            Control::ApiList(catalog) => Ok(catalog),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected runtime API catalog")
+            }
+            _ => bail!("expected runtime API catalog"),
+        }
+    }
+
+    pub fn api_describe(&mut self, method: impl Into<String>) -> Result<Option<MethodDescriptor>> {
+        self.wire.send(
+            CONTROL,
+            &Command::ApiDescribe {
+                method: method.into(),
+            },
+        )?;
+        match self.control()? {
+            Control::ApiDescribe(descriptor) => Ok(descriptor),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected runtime method descriptor")
+            }
+            _ => bail!("expected runtime method descriptor"),
+        }
+    }
+
+    pub fn workspace_request(&mut self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
+        self.wire.send(CONTROL, &Command::Workspace(request))?;
+        match self.control()? {
+            Control::Workspace(response) => Ok(response),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected workspace response")
+            }
+            _ => bail!("expected workspace response"),
+        }
+    }
+
+    pub fn list_workspaces(&mut self) -> Result<Vec<WorkspaceSummary>> {
+        match self.workspace_request(WorkspaceRequest::List)? {
+            WorkspaceResponse::Listed { workspaces } => Ok(workspaces),
+            _ => bail!("expected workspace list"),
+        }
+    }
+
+    pub fn workspace_snapshot(&mut self, workspace_id: WorkspaceId) -> Result<WorkspaceLayout> {
+        match self.workspace_request(WorkspaceRequest::Snapshot { workspace_id })? {
+            WorkspaceResponse::Snapshot { layout } => Ok(layout),
+            _ => bail!("expected workspace snapshot"),
+        }
+    }
+
+    pub fn mutate_workspace(&mut self, mutation: WorkspaceMutation) -> Result<OpReceipt> {
+        match self.workspace_request(WorkspaceRequest::Mutate { mutation })? {
+            WorkspaceResponse::Receipt { receipt } => Ok(receipt),
+            _ => bail!("expected workspace receipt"),
+        }
+    }
+
+    pub fn workspace_receipt(
+        &mut self,
+        workspace_id: WorkspaceId,
+        op_id: uuid::Uuid,
+    ) -> Result<Option<OpReceipt>> {
+        match self.workspace_request(WorkspaceRequest::GetReceipt {
+            workspace_id,
+            op_id,
+        })? {
+            WorkspaceResponse::ReceiptLookup { receipt } => Ok(receipt),
+            _ => bail!("expected workspace receipt lookup"),
+        }
+    }
+
     pub fn prefer_local(state: &Path, terminal: Terminal) -> Result<Option<Self>> {
         if draining_endpoint(state, terminal)?.is_some() {
             return Ok(None);
@@ -136,8 +235,12 @@ impl PushClient {
     fn dial(endpoint: &Endpoint, tunnel: Option<Tunnel>) -> Result<Self> {
         let wire = endpoint
             .connect_push()
-            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
-        Ok(Self {
+            .context("Next Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+        Ok(Self::from_wire(wire, tunnel))
+    }
+
+    fn from_wire(wire: Mux, tunnel: Option<Tunnel>) -> Self {
+        Self {
             wire,
             notices: VecDeque::new(),
             screen: None,
@@ -156,7 +259,7 @@ impl PushClient {
             download: None,
             _tunnel: tunnel,
             attachment_id: None,
-        })
+        }
     }
 
     pub fn attach(
@@ -393,6 +496,7 @@ impl PushClient {
                     self.delivered_event = Some(event.cursor);
                     return Ok(Some(PushNotice::Event(event)));
                 }
+                Incoming::Surface(surface) => return Ok(Some(PushNotice::Surface(surface))),
                 Incoming::Display(display) => {
                     let base_revision = display.base_rev;
                     let revision = display.screen.rev;
@@ -631,6 +735,7 @@ impl PushClient {
             },
             DISPLAY => Incoming::Display(decode_payload(payload)?),
             EVENTS => Incoming::Event(decode_payload(payload)?),
+            SURFACE => Incoming::Surface(decode_payload(payload)?),
             BULK => {
                 let download = self
                     .download

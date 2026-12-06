@@ -14,6 +14,7 @@ mod saves;
 mod ssh;
 mod store;
 mod streamed_save;
+mod workspace;
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -47,6 +48,7 @@ struct Runtime {
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
+    workspaces: Mutex<workspace::Workspaces>,
     staged_bytes: AtomicUsize,
     staged_peak: AtomicUsize,
     transport_peak: Arc<lyrel_transport::QueuePeak>,
@@ -732,6 +734,7 @@ fn run() -> Result<()> {
         8192..=64 * 1024 * 1024,
     )?;
     let saves = saves::Saves::load(&root)?;
+    let workspaces = workspace::Workspaces::load(&root)?;
     let runtime = Arc::new(Runtime {
         root,
         holder,
@@ -741,6 +744,7 @@ fn run() -> Result<()> {
         endpoint: endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
+        workspaces: Mutex::new(workspaces),
         staged_bytes: AtomicUsize::new(0),
         staged_peak: AtomicUsize::new(0),
         transport_peak: Arc::default(),

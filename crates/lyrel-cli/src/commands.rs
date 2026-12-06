@@ -6,6 +6,7 @@ use crate::backend::Backend;
 use crate::cli::{Cli, Command};
 
 mod agents;
+mod api;
 mod capture;
 mod cp;
 mod diagnostics;
@@ -57,6 +58,7 @@ pub fn execute(cli: Cli, ctx: &Context, backend: &mut dyn Backend) -> Result<Out
         None => launch::execute(cli.path, machine.as_deref(), backend),
         Some(Command::Ls) => workspace::ws_ls(backend),
         Some(Command::Legacy(args)) => legacy::execute(args, machine.as_deref()),
+        Some(Command::Api(args)) => api::execute(args, machine.as_deref()),
         Some(Command::Ws(cmd)) => workspace::execute(cmd, &command_ctx, backend),
         Some(Command::New { path, open }) => {
             workspace::new_workspace(path, open, machine.as_deref(), backend)

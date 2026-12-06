@@ -1,20 +1,26 @@
-//! Public terminal dialect v2. The v1 and Holder wire types remain independent.
+//! Public terminal dialect v3 (with v2 fallback for adjacent-version rollback).
+//! The v1 and Holder wire types remain independent.
 use std::io;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::file::{Baseline, Target, Version as FileVersion};
+use crate::methods::{ApiCatalog, MethodDescriptor};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
 };
+use crate::workspace::{WorkspaceRequest, WorkspaceResponse};
 
-pub const VERSION: u16 = 2;
+pub const VERSION_V2: u16 = 2;
+pub const VERSION: u16 = 3;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
 pub const BULK: u32 = 3;
+pub const SURFACE: u32 = 4;
+pub const SURFACE_MAX_BYTES: usize = 64 * 1024;
 pub const FRAGMENT_BYTES: usize = 16 * 1024;
 pub const BULK_WINDOW: usize = 640 * 1024;
 pub const BULK_ACK_BYTES: usize = 8 * FRAGMENT_BYTES;
@@ -48,6 +54,11 @@ pub enum Command {
     },
     AcceptMapping(Uuid),
     Unmap(Uuid),
+    ApiList,
+    ApiDescribe {
+        method: String,
+    },
+    Workspace(WorkspaceRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -74,6 +85,9 @@ pub enum Control {
         file: Option<MappedFile>,
     },
     MappingWithdrawn(Uuid),
+    ApiList(ApiCatalog),
+    ApiDescribe(Option<MethodDescriptor>),
+    Workspace(WorkspaceResponse),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -200,6 +214,24 @@ pub enum Change {
 pub struct Event {
     pub cursor: EventCursor,
     pub change: Change,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SurfaceFrame {
+    Ops {
+        surface_id: String,
+        seq: u64,
+        payload: serde_json::Value,
+    },
+    PaintAck {
+        surface_id: String,
+        seq: u64,
+    },
+    Event {
+        surface_id: String,
+        event: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

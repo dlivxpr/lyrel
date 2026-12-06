@@ -64,6 +64,30 @@ pub enum LegacyCmd {
     TakeControl { pane: u64, line: String },
 }
 
+#[derive(Debug, Args)]
+pub struct ApiArgs {
+    #[arg(
+        long,
+        global = true,
+        value_name = "DIR",
+        help = "Next runtime state directory (defaults to $LYREL_NEXT_STATE_DIR or config dir)"
+    )]
+    pub runtime_dir: Option<std::path::PathBuf>,
+    #[command(subcommand)]
+    pub command: ApiCmd,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApiCmd {
+    #[command(about = "List live Next runtime methods, capabilities, permissions, and idempotency")]
+    List,
+    #[command(about = "Describe a single Next runtime method schema")]
+    Describe {
+        #[arg(value_name = "METHOD")]
+        method: String,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
@@ -71,6 +95,9 @@ pub enum Command {
 
     #[command(about = "Observe an existing v0.5.x terminal without starting a server")]
     Legacy(LegacyArgs),
+
+    #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
+    Api(ApiArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]
     Run(RunArgs),

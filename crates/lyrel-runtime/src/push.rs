@@ -10,7 +10,7 @@ use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::push::{
     Attachment, BULK, CONTROL, Change, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, Gap,
+    Event, EventCursor, Gap, SURFACE, SurfaceFrame, VERSION as PUSH_V3,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
 use uuid::Uuid;
@@ -261,6 +261,7 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
 }
 
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
+    let protocol_version = wire.version();
     let mut delivery = None::<Delivery>;
     let mut displays = Displays::default();
     let mut initial = None;
@@ -474,6 +475,27 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         #[cfg(not(any(target_os = "linux", windows)))]
                         let _ = lease;
                     }
+                    Command::ApiList => {
+                        reply = Some(Control::ApiList(lyrel_wire::methods::ApiCatalog {
+                            protocol_version,
+                            capabilities: lyrel_wire::methods::default_capabilities(),
+                            methods: lyrel_wire::methods::list(),
+                        }));
+                    }
+                    Command::ApiDescribe { method } => {
+                        reply = Some(Control::ApiDescribe(lyrel_wire::methods::describe(&method)));
+                    }
+                    Command::Workspace(request) => {
+                        reply = Some(
+                            match runtime.workspaces.lock().unwrap().handle(request) {
+                                Ok(response) => Control::Workspace(response),
+                                Err(error) => Control::Reply(Runtime::error(
+                                    "WorkspaceOperationFailed",
+                                    format!("{error:#}"),
+                                )),
+                            },
+                        );
+                    }
                     Command::Request(request)
                         if !matches!(
                             request,
@@ -530,7 +552,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         });
                     }
                 }
-                _ => bail!("invalid v2 terminal channel"),
+                SURFACE if protocol_version >= PUSH_V3 => {
+                    let _surface: SurfaceFrame = decode_payload(payload)?;
+                }
+                _ => bail!("invalid terminal push channel"),
             }
         }
         if !runtime.transferred.load(Ordering::Acquire)
