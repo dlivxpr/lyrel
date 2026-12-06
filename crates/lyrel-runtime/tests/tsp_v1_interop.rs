@@ -151,7 +151,8 @@ fn single_buffer_hello_and_da1_orders_hello_first_and_captures_pre_apc_flow_anch
 }
 
 #[test]
-fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_back_when_disabled() {
+fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_back_when_disabled()
+{
     // Part 1: TSP enabled -> unmodified tern-sdk connects, gets zero-trust kinds, round-trips blobs.
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state-enabled");
@@ -164,12 +165,21 @@ fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_b
         .unwrap();
 
     let result = wait_for_json(&out, Duration::from_secs(8));
-    assert_eq!(result["connected"], true, "tern-sdk failed to connect: {result}");
+    assert_eq!(
+        result["connected"], true,
+        "tern-sdk failed to connect: {result}"
+    );
     assert_eq!(result["term"], "lyrel");
     assert_eq!(result["has_web"], false, "web must not be advertised");
     assert_eq!(result["has_media"], false, "media must not be advertised");
-    assert_eq!(result["has_ast_diff"], false, "lyrel.ast_diff deferred to M4");
-    assert_eq!(result["has_markdown"], false, "lyrel.markdown deferred to M4");
+    assert_eq!(
+        result["has_ast_diff"], false,
+        "lyrel.ast_diff deferred to M4"
+    );
+    assert_eq!(
+        result["has_markdown"], false,
+        "lyrel.markdown deferred to M4"
+    );
     let blob_id = result["blob_id"].as_str().unwrap();
     assert_eq!(result["blobs_have"], json!([blob_id]));
     // Close terminals before shutdown so holders exit cleanly.
@@ -254,9 +264,7 @@ fn large_surface_snapshot_and_blob_transfer_over_16kib_bulk_without_oversize_err
     assert_eq!(snap["mode"], "screen");
 
     // Fetch 96 KiB Blob over BULK = 3 (16 KiB fragments)
-    let (mime, blob_bytes) = client
-        .read_blob(blob_id)
-        .expect("bulk read 96 KiB blob");
+    let (mime, blob_bytes) = client.read_blob(blob_id).expect("bulk read 96 KiB blob");
     assert_eq!(mime.as_deref(), Some("application/octet-stream"));
     assert_eq!(blob_bytes.len(), 96 * 1024);
 
@@ -298,8 +306,14 @@ fn settled_flow_eviction_leaves_tombstone_at_anchor_without_corrupting_terminal_
         .read_surface_snapshot("flow-1".into())
         .expect("read evicted flow-1 tombstone");
     let snap1: Value = serde_json::from_slice(&snap1_bytes).unwrap();
-    assert_eq!(snap1["tombstone"], true, "flow-1 should be evicted to tombstone: {snap1}");
-    assert_eq!(snap1["anchor"], 1, "flow-1 logical line anchor must remain intact");
+    assert_eq!(
+        snap1["tombstone"], true,
+        "flow-1 should be evicted to tombstone: {snap1}"
+    );
+    assert_eq!(
+        snap1["anchor"], 1,
+        "flow-1 logical line anchor must remain intact"
+    );
     assert!(snap1["main"].as_array().map_or(true, Vec::is_empty));
 
     let (_, snap2_bytes) = client
@@ -393,7 +407,10 @@ fn controller_only_interaction_events_and_c1_escaped_osc877_reach_tern_sdk() {
 
     let result = wait_for_json(&out, Duration::from_secs(8));
     assert_eq!(result["connected"], true);
-    assert_eq!(result["clicked"], true, "controller click did not reach tern-sdk: {result}");
+    assert_eq!(
+        result["clicked"], true,
+        "controller click did not reach tern-sdk: {result}"
+    );
     assert_eq!(
         result["received_c1_text"].as_str(),
         Some(c1_note.as_str()),

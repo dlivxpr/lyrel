@@ -57,7 +57,11 @@ fn run_handshake(out_path: &PathBuf) {
         Ok(Some(mut session)) => {
             let caps = session.caps().clone();
             let sf = session
-                .open(SurfaceOptions::new(Mode::Inline).id("demo-inline").title("Demo"))
+                .open(
+                    SurfaceOptions::new(Mode::Inline)
+                        .id("demo-inline")
+                        .title("Demo"),
+                )
                 .expect("open inline");
             let doc = ui::col()
                 .child(ui::text("Hello from unmodified tern-sdk"))
@@ -171,7 +175,11 @@ fn run_large_snapshot(out_path: &PathBuf) {
         return;
     };
     let sf = session
-        .open(SurfaceOptions::new(Mode::Screen).id("big-screen").title("Big"))
+        .open(
+            SurfaceOptions::new(Mode::Screen)
+                .id("big-screen")
+                .title("Big"),
+        )
         .expect("open screen");
     // Build a >96 KiB surface tree (exceeds SURFACE_MAX_BYTES = 64 KiB)
     let chunk = "X".repeat(2048);
@@ -232,7 +240,11 @@ fn run_ack_and_events(out_path: &PathBuf) {
         return;
     };
     let sf = session
-        .open(SurfaceOptions::new(Mode::Inline).id("ack-inline").title("AckTest"))
+        .open(
+            SurfaceOptions::new(Mode::Inline)
+                .id("ack-inline")
+                .title("AckTest"),
+        )
         .expect("open");
     session
         .render(sf, ui::html::button("Trigger").on_click(Msg::Go))
@@ -281,7 +293,11 @@ fn run_ack_pause(out_path: &PathBuf) {
         return;
     };
     let sf = session
-        .open(SurfaceOptions::new(Mode::Inline).id("pause-sf").title("PauseTest"))
+        .open(
+            SurfaceOptions::new(Mode::Inline)
+                .id("pause-sf")
+                .title("PauseTest"),
+        )
         .expect("open");
     // Credits = 2: frames 1 and 2 send immediately; frame 3 waits for ack of frame 1/2!
     session.render(sf, ui::text("frame-1")).expect("f1");

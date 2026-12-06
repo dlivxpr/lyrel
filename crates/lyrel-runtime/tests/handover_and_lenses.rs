@@ -1,4 +1,4 @@
-﻿//! Seam 1 end-to-end tests for M3a #616:
+//! Seam 1 end-to-end tests for M3a #616:
 //! - Holder memory-state handover (`disk_history = false`) > 2.25 MiB (zero disk writes, `screen = "exact"`)
 //! - Per-terminal memory handover budget overflow clean abort while old runtime keeps serving
 //! - Mid-chunk TSP handover freeze/replay & real surface/blob integrity verification
@@ -102,7 +102,10 @@ fn spawn_fixture(client: &mut PushClient, marker: Option<&Path>) -> Terminal {
     let launch = Launch {
         argv,
         cwd: None,
-        size: Size { cols: 100, rows: 30 },
+        size: Size {
+            cols: 100,
+            rows: 30,
+        },
     };
     let ClientResponse::Opened(terminal) = client
         .request(ClientRequest::Open(launch))
@@ -159,7 +162,14 @@ fn memory_only_handover_transfers_surface_over_2_25_mib_without_disk_writes() {
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = spawn_fixture(&mut client, None);
     client
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     client.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut client, "FIXTURE_READY", Duration::from_secs(8));
@@ -186,7 +196,14 @@ fn memory_only_handover_transfers_surface_over_2_25_mib_without_disk_writes() {
     let target = TestRuntime::start(&state, &[]);
     let mut client2 = PushClient::connect(&state).unwrap();
     client2
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     wait_for_text(&mut client2, "BIG_SURFACE_READY", Duration::from_secs(8));
     let screen = client2.screen().expect("screen after handover");
@@ -223,7 +240,14 @@ fn memory_handover_budget_overflow_cleanly_aborts_and_keeps_old_runtime_serving(
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = spawn_fixture(&mut client, None);
     client
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     client.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut client, "FIXTURE_READY", Duration::from_secs(8));
@@ -268,7 +292,14 @@ fn mid_chunk_tsp_handover_freezes_before_open_apc_and_replays_tail_losslessly() 
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = spawn_fixture(&mut client, Some(&marker));
     client
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     client.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut client, "FIXTURE_READY", Duration::from_secs(8));
@@ -280,7 +311,10 @@ fn mid_chunk_tsp_handover_freezes_before_open_apc_and_replays_tail_losslessly() 
     wait_for_text(&mut client, "CHUNK_PRE_READY", Duration::from_secs(8));
     let marker_deadline = Instant::now() + Duration::from_secs(5);
     while !marker.exists() {
-        assert!(Instant::now() < marker_deadline, "chunk1 marker not written");
+        assert!(
+            Instant::now() < marker_deadline,
+            "chunk1 marker not written"
+        );
         std::thread::sleep(Duration::from_millis(15));
     }
     // Give the runtime a moment to ingest chunk 1 into TspEngine's open chunk buffer.
@@ -299,7 +333,14 @@ fn mid_chunk_tsp_handover_freezes_before_open_apc_and_replays_tail_losslessly() 
     let target = TestRuntime::start(&state, &[]);
     let mut client2 = PushClient::connect(&state).unwrap();
     client2
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     client2.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut client2, "CHUNK_PRE_READY", Duration::from_secs(8));
@@ -342,13 +383,29 @@ fn osc7501_program_status_parsed_and_projected_cleanly_per_terminal_instance() {
 
     let mut c1 = PushClient::connect(&state).unwrap();
     let t1 = spawn_fixture(&mut c1, None);
-    c1.attach(t1, Size { cols: 100, rows: 30 }, None).unwrap();
+    c1.attach(
+        t1,
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        None,
+    )
+    .unwrap();
     c1.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut c1, "FIXTURE_READY", Duration::from_secs(8));
 
     let mut c2 = PushClient::connect(&state).unwrap();
     let t2 = spawn_fixture(&mut c2, None);
-    c2.attach(t2, Size { cols: 100, rows: 30 }, None).unwrap();
+    c2.attach(
+        t2,
+        Size {
+            cols: 100,
+            rows: 30,
+        },
+        None,
+    )
+    .unwrap();
     c2.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut c2, "FIXTURE_READY", Duration::from_secs(8));
 
@@ -426,7 +483,14 @@ fn osc133_command_lenses_match_simple_commands_and_leave_piped_or_alt_screen_raw
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = spawn_fixture(&mut client, None);
     client
-        .attach(terminal, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            terminal,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .unwrap();
     client.request(ClientRequest::TakeControl).unwrap();
     wait_for_text(&mut client, "FIXTURE_READY", Duration::from_secs(8));
@@ -499,9 +563,7 @@ fn osc133_command_lenses_match_simple_commands_and_leave_piped_or_alt_screen_raw
         b"osc133 json cat health.json > out.json\r".as_slice(),
         b"osc133 alt_screen_mid git status\r".as_slice(),
     ] {
-        client
-            .request(ClientRequest::Input(cmd.to_vec()))
-            .unwrap();
+        client.request(ClientRequest::Input(cmd.to_vec())).unwrap();
         std::thread::sleep(Duration::from_millis(120));
         while let Some(notice) = client.next(Duration::from_millis(20)).unwrap() {
             match notice {

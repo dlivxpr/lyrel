@@ -20,7 +20,10 @@ fn runtime_api_generates_read_only_schemas_and_luau_types_without_touching_user_
     let api_dir = config_dir.path().join(RUNTIME_API_DIR_NAME);
     assert_eq!(artifacts.dir, api_dir);
     assert_eq!(artifacts.openrpc_path, api_dir.join(METHODS_OPENRPC_FILE));
-    assert_eq!(artifacts.layout_schema_path, api_dir.join(LAYOUT_SCHEMA_FILE));
+    assert_eq!(
+        artifacts.layout_schema_path,
+        api_dir.join(LAYOUT_SCHEMA_FILE)
+    );
     assert_eq!(artifacts.plugin_types_path, api_dir.join(PLUGIN_TYPES_FILE));
 
     // All three files exist and are marked read-only.

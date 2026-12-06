@@ -138,10 +138,7 @@ impl NativeComponentId {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ComponentMount {
     Native(NativeComponentId),
-    Plugin {
-        plugin_id: String,
-        panel_id: String,
-    },
+    Plugin { plugin_id: String, panel_id: String },
 }
 
 impl ComponentMount {
@@ -514,7 +511,10 @@ pub fn validate_layout_value(value: &Value) -> (Option<ShellLayout>, LayoutValid
     };
 
     for key in root.keys() {
-        if !matches!(key.as_str(), "schema_version" | "name" | "regions" | "$schema") {
+        if !matches!(
+            key.as_str(),
+            "schema_version" | "name" | "regions" | "$schema"
+        ) {
             push_error(
                 &mut diagnostics,
                 "E_UNKNOWN_FIELD",
@@ -544,9 +544,7 @@ pub fn validate_layout_value(value: &Value) -> (Option<ShellLayout>, LayoutValid
                     &mut diagnostics,
                     "E_SCHEMA_VERSION",
                     "/schema_version",
-                    format!(
-                        "schema_version must be integer {SHELL_LAYOUT_SCHEMA_VERSION}"
-                    ),
+                    format!("schema_version must be integer {SHELL_LAYOUT_SCHEMA_VERSION}"),
                 );
                 None
             }
@@ -727,47 +725,49 @@ pub fn validate_layout_value(value: &Value) -> (Option<ShellLayout>, LayoutValid
                                     }
                                 };
 
-                                let component =
-                                    match slot_obj.get("component").and_then(Value::as_str) {
-                                        Some(raw_comp) => {
-                                            match ComponentMount::parse(raw_comp) {
-                                                Some(ComponentMount::Native(native)) => {
-                                                    if native.owning_region() != region_id {
-                                                        push_error(
-                                                            &mut diagnostics,
-                                                            "E_WRONG_REGION_COMPONENT",
-                                                            format!("{slot_path}/component"),
-                                                            format!(
-                                                                "native component `{raw_comp}` belongs to region `{}`, not `{region_id}`",
-                                                                native.owning_region()
-                                                            ),
-                                                        );
-                                                    }
-                                                }
-                                                Some(ComponentMount::Plugin { .. }) => {}
-                                                None => {
+                                let component = match slot_obj
+                                    .get("component")
+                                    .and_then(Value::as_str)
+                                {
+                                    Some(raw_comp) => {
+                                        match ComponentMount::parse(raw_comp) {
+                                            Some(ComponentMount::Native(native)) => {
+                                                if native.owning_region() != region_id {
                                                     push_error(
                                                         &mut diagnostics,
-                                                        "E_UNKNOWN_COMPONENT",
+                                                        "E_WRONG_REGION_COMPONENT",
                                                         format!("{slot_path}/component"),
                                                         format!(
-                                                            "unknown component `{raw_comp}`; expected one of native.titlebar, native.sidebar, native.canvas, native.right_panel, native.statusbar, or plugin:<plugin_id>:<panel_id>"
+                                                            "native component `{raw_comp}` belongs to region `{}`, not `{region_id}`",
+                                                            native.owning_region()
                                                         ),
                                                     );
                                                 }
                                             }
-                                            raw_comp.to_owned()
+                                            Some(ComponentMount::Plugin { .. }) => {}
+                                            None => {
+                                                push_error(
+                                                    &mut diagnostics,
+                                                    "E_UNKNOWN_COMPONENT",
+                                                    format!("{slot_path}/component"),
+                                                    format!(
+                                                        "unknown component `{raw_comp}`; expected one of native.titlebar, native.sidebar, native.canvas, native.right_panel, native.statusbar, or plugin:<plugin_id>:<panel_id>"
+                                                    ),
+                                                );
+                                            }
                                         }
-                                        None => {
-                                            push_error(
-                                                &mut diagnostics,
-                                                "E_UNKNOWN_COMPONENT",
-                                                format!("{slot_path}/component"),
-                                                "slot component must be a string",
-                                            );
-                                            String::new()
-                                        }
-                                    };
+                                        raw_comp.to_owned()
+                                    }
+                                    None => {
+                                        push_error(
+                                            &mut diagnostics,
+                                            "E_UNKNOWN_COMPONENT",
+                                            format!("{slot_path}/component"),
+                                            "slot component must be a string",
+                                        );
+                                        String::new()
+                                    }
+                                };
 
                                 let visible = match slot_obj.get("visible") {
                                     None => true,

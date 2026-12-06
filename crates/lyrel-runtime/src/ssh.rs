@@ -222,16 +222,12 @@ pub(crate) fn bootstrap_command(runtime: &str, state: &str, holder: Option<&str>
         encode_powershell_command(&script)
     } else if runtime.is_empty() || state.is_empty() {
         let preamble = posix_runtime_preamble(runtime, state);
-        let holder_arg = holder
-            .map(|h| format!(" {}", quote(h)))
-            .unwrap_or_default();
+        let holder_arg = holder.map(|h| format!(" {}", quote(h))).unwrap_or_default();
         format!(
             "{preamble}; test -x \"$RT\" && nohup \"$RT\" \"$ST\"{holder_arg} </dev/null >/dev/null 2>&1 &"
         )
     } else {
-        let holder_arg = holder
-            .map(|h| format!(" {}", quote(h)))
-            .unwrap_or_default();
+        let holder_arg = holder.map(|h| format!(" {}", quote(h))).unwrap_or_default();
         format!(
             "test -x {} && nohup {} {}{} </dev/null >/dev/null 2>&1 &",
             quote(runtime),

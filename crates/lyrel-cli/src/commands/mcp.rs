@@ -195,7 +195,9 @@ fn handle_tool_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
-    let Some(required_scopes) = lyrel_wire::methods::required_scopes_for_call(name, Some(&arguments)) else {
+    let Some(required_scopes) =
+        lyrel_wire::methods::required_scopes_for_call(name, Some(&arguments))
+    else {
         return json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -278,7 +280,8 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             other => bail!("unexpected terminal.list response: {other:?}"),
         },
         "terminal.open" => {
-            let launch: Launch = serde_json::from_value(args).context("invalid terminal.open params")?;
+            let launch: Launch =
+                serde_json::from_value(args).context("invalid terminal.open params")?;
             match client.request(ClientRequest::Open(launch))? {
                 ClientResponse::Opened(term) => Ok(serde_json::to_value(term)?),
                 other => bail!("unexpected terminal.open response: {other:?}"),
@@ -287,7 +290,9 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
         "workspace.list" => Ok(serde_json::to_value(client.list_workspaces()?)?),
         "workspace.snapshot" => {
             let workspace_id = req_uuid(&args, "workspace_id")?;
-            Ok(serde_json::to_value(client.workspace_snapshot(workspace_id)?)?)
+            Ok(serde_json::to_value(
+                client.workspace_snapshot(workspace_id)?,
+            )?)
         }
         "workspace.split_block" => {
             let workspace_id = req_uuid(&args, "workspace_id")?;
@@ -295,16 +300,11 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             let expected_layout_rev = req_u64(&args, "expected_layout_rev")?;
             let anchor = opt_uuid(&args, "anchor")?;
             let new_block_id = req_uuid(&args, "new_block_id")?;
-            let block: Block = serde_json::from_value(
-                args.get("block").cloned().context("missing 'block'")?,
-            )?;
-            let axis: Axis = serde_json::from_value(
-                args.get("axis").cloned().context("missing 'axis'")?,
-            )?;
-            let first = args
-                .get("first")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let block: Block =
+                serde_json::from_value(args.get("block").cloned().context("missing 'block'")?)?;
+            let axis: Axis =
+                serde_json::from_value(args.get("axis").cloned().context("missing 'axis'")?)?;
+            let first = args.get("first").and_then(Value::as_bool).unwrap_or(false);
             let receipt = client.mutate_workspace(WorkspaceMutation {
                 workspace_id,
                 op_id,
@@ -325,13 +325,9 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             let expected_layout_rev = req_u64(&args, "expected_layout_rev")?;
             let block_id = req_uuid(&args, "block_id")?;
             let anchor = req_uuid(&args, "anchor")?;
-            let axis: Axis = serde_json::from_value(
-                args.get("axis").cloned().context("missing 'axis'")?,
-            )?;
-            let first = args
-                .get("first")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let axis: Axis =
+                serde_json::from_value(args.get("axis").cloned().context("missing 'axis'")?)?;
+            let first = args.get("first").and_then(Value::as_bool).unwrap_or(false);
             let receipt = client.mutate_workspace(WorkspaceMutation {
                 workspace_id,
                 op_id,
@@ -361,7 +357,9 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
         "workspace.receipt" => {
             let workspace_id = req_uuid(&args, "workspace_id")?;
             let op_id = req_uuid(&args, "op_id")?;
-            Ok(serde_json::to_value(client.workspace_receipt(workspace_id, op_id)?)?)
+            Ok(serde_json::to_value(
+                client.workspace_receipt(workspace_id, op_id)?,
+            )?)
         }
         "inbox.deliver" => {
             let target_block = req_uuid(&args, "target_block")?;
@@ -386,7 +384,9 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
                 .get("limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize);
-            Ok(serde_json::to_value(client.inbox_read(block_id, consume, limit)?)?)
+            Ok(serde_json::to_value(
+                client.inbox_read(block_id, consume, limit)?,
+            )?)
         }
         "inbox.ack" => {
             let block_id = req_uuid(&args, "block_id")?;
@@ -406,14 +406,19 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
                 Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
                 _ => SendMode::default(),
             };
-            Ok(serde_json::to_value(client.agent_send(target_block, text, mode)?)?)
+            Ok(serde_json::to_value(client.agent_send(
+                target_block,
+                text,
+                mode,
+            )?)?)
         }
         "agent.pty_token.grant" => {
-            let scope: PtyTokenScope = serde_json::from_value(
-                args.get("scope").cloned().context("missing 'scope'")?,
-            )?;
+            let scope: PtyTokenScope =
+                serde_json::from_value(args.get("scope").cloned().context("missing 'scope'")?)?;
             let ttl_secs = args.get("ttl_secs").and_then(Value::as_u64);
-            Ok(serde_json::to_value(client.grant_pty_token(scope, ttl_secs)?)?)
+            Ok(serde_json::to_value(
+                client.grant_pty_token(scope, ttl_secs)?,
+            )?)
         }
         "agent.pty_token.revoke" => {
             let token_id = req_uuid(&args, "token_id")?;
@@ -431,9 +436,8 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
         }
         "agent.hook" => {
             let block_id = req_uuid(&args, "block_id")?;
-            let state: BlockActivityState = serde_json::from_value(
-                args.get("state").cloned().context("missing 'state'")?,
-            )?;
+            let state: BlockActivityState =
+                serde_json::from_value(args.get("state").cloned().context("missing 'state'")?)?;
             let message = args
                 .get("message")
                 .and_then(Value::as_str)
@@ -457,10 +461,7 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
         "agent.wait" => {
             let block_id = req_uuid(&args, "block_id")?;
             let since_cursor = args.get("since_cursor").and_then(Value::as_u64);
-            let timeout_ms = args
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0);
             let filter: Vec<WaitFilter> = match args.get("filter") {
                 Some(v) if !v.is_null() => serde_json::from_value(v.clone())?,
                 _ => Vec::new(),
@@ -475,7 +476,9 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
         "agent.list" => Ok(serde_json::to_value(client.list_agents()?)?),
         "agent.resume_status" => {
             let terminal: Terminal = serde_json::from_value(
-                args.get("terminal").cloned().context("missing 'terminal'")?,
+                args.get("terminal")
+                    .cloned()
+                    .context("missing 'terminal'")?,
             )?;
             Ok(serde_json::to_value(client.resume_status(terminal)?)?)
         }

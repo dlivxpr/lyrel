@@ -2,9 +2,7 @@ use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lyrel_luau::window::{
-    FrameBudget, WindowPluginHost, WindowPluginStatus, WindowRpcHandler,
-};
+use lyrel_luau::window::{FrameBudget, WindowPluginHost, WindowPluginStatus, WindowRpcHandler};
 use serde_json::{Value, json};
 
 #[test]
@@ -68,7 +66,10 @@ return M
     });
 
     let mut host = WindowPluginHost::load_from_dir(plugins_dir.path(), Some(rpc));
-    assert_eq!(host.status("status-badge"), Some(WindowPluginStatus::Active));
+    assert_eq!(
+        host.status("status-badge"),
+        Some(WindowPluginStatus::Active)
+    );
 
     let mut budget = FrameBudget::new();
     let no_io = host
@@ -83,7 +84,12 @@ return M
     assert_eq!(panel.body, "blocks=7");
 
     let err = host
-        .call_json("status-badge", "call_forbidden_rpc", Value::Null, &mut budget)
+        .call_json(
+            "status-badge",
+            "call_forbidden_rpc",
+            Value::Null,
+            &mut budget,
+        )
         .expect_err("undeclared RPC method must be denied fail-closed");
     assert!(
         err.to_string().contains("denied"),

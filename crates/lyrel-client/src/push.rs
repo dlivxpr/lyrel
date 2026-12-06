@@ -161,8 +161,12 @@ impl PushClient {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire
-            .send(CONTROL, &Command::ReadSurfaceSnapshot { surface_id: surface_id.clone() })?;
+        self.wire.send(
+            CONTROL,
+            &Command::ReadSurfaceSnapshot {
+                surface_id: surface_id.clone(),
+            },
+        )?;
         let header = match self.control()? {
             Control::SurfaceSnapshot {
                 surface_id: got,
@@ -201,8 +205,12 @@ impl PushClient {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire
-            .send(CONTROL, &Command::ReadBlob { blob_id: blob_id.clone() })?;
+        self.wire.send(
+            CONTROL,
+            &Command::ReadBlob {
+                blob_id: blob_id.clone(),
+            },
+        )?;
         let header = match self.control()? {
             Control::Blob {
                 blob_id: got,
@@ -1103,8 +1111,7 @@ impl PushClient {
                     if received == dl.total_bytes
                         || received - dl.acknowledged >= lyrel_wire::push::BULK_ACK_BYTES
                     {
-                        self.wire
-                            .send(CONTROL, &Command::BulkCredit { received })?;
+                        self.wire.send(CONTROL, &Command::BulkCredit { received })?;
                         dl.acknowledged = received;
                     }
                     if received == dl.total_bytes {

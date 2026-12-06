@@ -105,7 +105,14 @@ pub fn create_sandboxed_vm(
     // Explicitly strip any host-ambient globals if present.
     let globals = lua.globals();
     for forbidden in [
-        "io", "os", "package", "debug", "dofile", "loadfile", "require", "collectgarbage",
+        "io",
+        "os",
+        "package",
+        "debug",
+        "dofile",
+        "loadfile",
+        "require",
+        "collectgarbage",
     ] {
         let _ = globals.set(forbidden, Value::Nil);
     }

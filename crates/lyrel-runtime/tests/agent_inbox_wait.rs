@@ -23,9 +23,7 @@ use lyrel_wire::agent::{
 };
 use lyrel_wire::push::Change;
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Process, Size, Terminal};
-use lyrel_wire::workspace::{
-    Axis, Block, ReceiptOutcome, WorkspaceMutation, WorkspaceOp,
-};
+use lyrel_wire::workspace::{Axis, Block, ReceiptOutcome, WorkspaceMutation, WorkspaceOp};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -36,7 +34,9 @@ struct TestRuntime {
 impl TestRuntime {
     fn start(state: &Path, envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
-        cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::inherit());
+        cmd.arg(state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -128,7 +128,10 @@ fn open_fixture(
     let launch = Launch {
         argv,
         cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
-        size: Size { cols: 100, rows: 30 },
+        size: Size {
+            cols: 100,
+            rows: 30,
+        },
     };
     let req = if disk_history {
         ClientRequest::OpenWithDiskHistory(launch)
@@ -190,10 +193,7 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
     let sandbox = TempDir::new().expect("tempdir");
     let state = sandbox.path().join("state");
     let spoofed_block = Uuid::new_v4();
-    let runtime = TestRuntime::start(
-        &state,
-        &[("LYREL_BLOCK_ID", &spoofed_block.to_string())],
-    );
+    let runtime = TestRuntime::start(&state, &[("LYREL_BLOCK_ID", &spoofed_block.to_string())]);
 
     let mut sender_client = PushClient::connect(&state).expect("connect sender");
     let mut target_client = PushClient::connect(&state).expect("connect target");
@@ -204,7 +204,14 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
     let sender_block = Uuid::new_v4();
     let target_block = Uuid::new_v4();
 
-    let rev = bind_block(&mut sender_client, ws_id, 0, None, sender_block, sender_term);
+    let rev = bind_block(
+        &mut sender_client,
+        ws_id,
+        0,
+        None,
+        sender_block,
+        sender_term,
+    );
     let rev = bind_block(
         &mut sender_client,
         ws_id,
@@ -215,17 +222,36 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
     );
 
     let sender_attach = sender_client
-        .attach(sender_term, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            sender_term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("attach sender");
     target_client
-        .attach(target_term, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            target_term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("attach target");
     wait_for_text(&mut sender_client, "FIXTURE_READY", Duration::from_secs(5));
     wait_for_text(&mut target_client, "FIXTURE_READY", Duration::from_secs(5));
 
     // 1. Authenticated sender identity (cannot be spoofed via $LYREL_BLOCK_ID).
     let (msg1_id, dropped, sender_ident) = sender_client
-        .inbox_deliver(target_block, "<lyrel>report-1</lyrel>", Some("report".into()), None)
+        .inbox_deliver(
+            target_block,
+            "<lyrel>report-1</lyrel>",
+            Some("report".into()),
+            None,
+        )
         .expect("deliver report 1");
     assert_eq!(msg1_id, 1);
     assert_eq!(dropped, 0);
@@ -303,10 +329,20 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
         .inbox_read(target_block, true, None)
         .expect("drain");
     sender_client
-        .inbox_deliver(target_block, "survive-handover-1", Some("handover".into()), None)
+        .inbox_deliver(
+            target_block,
+            "survive-handover-1",
+            Some("handover".into()),
+            None,
+        )
         .expect("deliver handover 1");
     sender_client
-        .inbox_deliver(target_block, "survive-handover-2", Some("handover".into()), None)
+        .inbox_deliver(
+            target_block,
+            "survive-handover-2",
+            Some("handover".into()),
+            None,
+        )
         .expect("deliver handover 2");
 
     // Trigger planned handover via Holder chunked memory transfer.
@@ -375,10 +411,12 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
         )
         .expect("wait block_closed");
     assert!(!post_close.timed_out);
-    assert!(post_close
-        .events
-        .iter()
-        .any(|e| matches!(e.kind, LifecycleEventKind::BlockClosed { .. })));
+    assert!(
+        post_close
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, LifecycleEventKind::BlockClosed { .. }))
+    );
 
     runtime2.shutdown(&state);
 }
@@ -403,13 +441,27 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
     bind_block(&mut controller, ws_b, 0, None, block_b, term_b);
 
     controller
-        .attach(term_a, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            term_a,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("controller attach");
     controller
         .request(ClientRequest::TakeControl)
         .expect("take control");
     observer
-        .attach(term_a, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            term_a,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("observer attach");
     wait_for_text(&mut controller, "FIXTURE_READY", Duration::from_secs(5));
 
@@ -427,7 +479,12 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
         },
     );
     assert!(denied.is_err(), "plain PTY injection must fail closed");
-    assert!(denied.unwrap_err().to_string().contains("PtyInjectionDenied"));
+    assert!(
+        denied
+            .unwrap_err()
+            .to_string()
+            .contains("PtyInjectionDenied")
+    );
 
     // 2. Scoped revocable tokens (Block-scoped, Workspace-scoped, and Revocation).
     let block_tok = controller
@@ -467,9 +524,11 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
     wait_for_text(&mut controller, "LINE:HELLO_TOKEN", Duration::from_secs(5));
 
     // Revoke token -> fails closed immediately.
-    assert!(controller
-        .revoke_pty_token(block_tok.token_id)
-        .expect("revoke token"));
+    assert!(
+        controller
+            .revoke_pty_token(block_tok.token_id)
+            .expect("revoke token")
+    );
     let after_revoke = agent.agent_send(
         block_a,
         "AFTER_REVOKE",
@@ -488,20 +547,22 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
     let ws_tok = controller
         .grant_pty_token(PtyTokenScope::Workspace { workspace_id: ws_a }, Some(60))
         .expect("grant ws token");
-    assert!(agent
-        .agent_send(
-            block_b,
-            "WRONG_WS",
-            SendMode::InjectPty {
-                submit: false,
-                token: Some(ws_tok.secret.clone()),
-                confirm_id: None,
-                draft_wait_ms: None,
-                draft_wait_timeout_ms: None,
-                allow_alt_screen: false,
-            },
-        )
-        .is_err());
+    assert!(
+        agent
+            .agent_send(
+                block_b,
+                "WRONG_WS",
+                SendMode::InjectPty {
+                    submit: false,
+                    token: Some(ws_tok.secret.clone()),
+                    confirm_id: None,
+                    draft_wait_ms: None,
+                    draft_wait_timeout_ms: None,
+                    allow_alt_screen: false,
+                },
+            )
+            .is_err()
+    );
 
     // 3. Live interactive controller window confirmation.
     let confirm_id = agent
@@ -532,7 +593,10 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
             }
         }
     }
-    assert!(got_confirm_event, "controller must receive PtyConfirmRequest");
+    assert!(
+        got_confirm_event,
+        "controller must receive PtyConfirmRequest"
+    );
 
     // Read-only observer CANNOT approve.
     assert!(
@@ -540,9 +604,11 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
         "observer must not approve PTY injection"
     );
     // Controller approves.
-    assert!(controller
-        .respond_pty_confirm(confirm_id, true)
-        .expect("controller approve"));
+    assert!(
+        controller
+            .respond_pty_confirm(confirm_id, true)
+            .expect("controller approve")
+    );
 
     let confirmed_inject = agent
         .agent_send(
@@ -558,24 +624,33 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
             },
         )
         .expect("confirmed inject");
-    assert_eq!(confirmed_inject, SendOutcome::PtyInjected { submitted: true });
-    wait_for_text(&mut controller, "LINE:LIVE_CONFIRM_CMD", Duration::from_secs(5));
+    assert_eq!(
+        confirmed_inject,
+        SendOutcome::PtyInjected { submitted: true }
+    );
+    wait_for_text(
+        &mut controller,
+        "LINE:LIVE_CONFIRM_CMD",
+        Duration::from_secs(5),
+    );
 
     // Confirm is one-shot; reusing fails closed.
-    assert!(agent
-        .agent_send(
-            block_a,
-            "REUSE_CONFIRM",
-            SendMode::InjectPty {
-                submit: true,
-                token: None,
-                confirm_id: Some(confirm_id),
-                draft_wait_ms: Some(50),
-                draft_wait_timeout_ms: Some(500),
-                allow_alt_screen: false,
-            },
-        )
-        .is_err());
+    assert!(
+        agent
+            .agent_send(
+                block_a,
+                "REUSE_CONFIRM",
+                SendMode::InjectPty {
+                    submit: true,
+                    token: None,
+                    confirm_id: Some(confirm_id),
+                    draft_wait_ms: Some(50),
+                    draft_wait_timeout_ms: Some(500),
+                    allow_alt_screen: false,
+                },
+            )
+            .is_err()
+    );
 
     // 4. draft_wait output quiescence: fails while streaming busy output, succeeds once quiet.
     controller
@@ -598,7 +673,12 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
         busy_err.is_err(),
         "--submit must fail closed if output never reaches draft_wait quiescence"
     );
-    assert!(busy_err.unwrap_err().to_string().contains("OutputNotQuiescent"));
+    assert!(
+        busy_err
+            .unwrap_err()
+            .to_string()
+            .contains("OutputNotQuiescent")
+    );
     wait_for_text(&mut controller, "BUSY_DONE", Duration::from_secs(5));
 
     // Once quiet, --submit succeeds.
@@ -637,7 +717,10 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
             allow_alt_screen: false,
         },
     );
-    assert!(alt_err.is_err(), "--submit must reject alt-screen by default");
+    assert!(
+        alt_err.is_err(),
+        "--submit must reject alt-screen by default"
+    );
     assert!(alt_err.unwrap_err().to_string().contains("AltScreenActive"));
 
     // Explicit override succeeds.
@@ -656,7 +739,11 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
         )
         .expect("alt-screen override");
     assert_eq!(alt_override, SendOutcome::PtyInjected { submitted: true });
-    wait_for_text(&mut controller, "LINE:ALT_OVERRIDE_OK", Duration::from_secs(5));
+    wait_for_text(
+        &mut controller,
+        "LINE:ALT_OVERRIDE_OK",
+        Duration::from_secs(5),
+    );
 
     runtime.shutdown(&state);
 }
@@ -676,7 +763,14 @@ fn safe_draft_delivery_to_tsp_sendable_and_native_editable_draft() {
     bind_block(&mut client, ws_id, 0, None, tsp_block, tsp_term);
 
     client
-        .attach(tsp_term, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            tsp_term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("attach tsp term");
     wait_for_text(&mut client, "TSP_SENDABLE_READY", Duration::from_secs(5));
 
@@ -748,10 +842,7 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
         let rules_path = write_resume_rules(sandbox.path(), &exe, work_dir.path());
         let rules_str = rules_path.to_string_lossy().into_owned();
 
-        let runtime1 = TestRuntime::start(
-            &state,
-            &[("LYREL_RESUME_RULES_PATH", &rules_str)],
-        );
+        let runtime1 = TestRuntime::start(&state, &[("LYREL_RESUME_RULES_PATH", &rules_str)]);
         let mut client1 = PushClient::connect(&state).expect("connect runtime1");
         let marker_str = marker.to_string_lossy().into_owned();
         let term = open_fixture(
@@ -761,7 +852,14 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
             false,
         );
         client1
-            .attach(term, Size { cols: 100, rows: 30 }, None)
+            .attach(
+                term,
+                Size {
+                    cols: 100,
+                    rows: 30,
+                },
+                None,
+            )
             .expect("attach");
         let expected_banner = if mode == "--emit-osc7577-lyrel" {
             "OSC7577_LYREL_SENT"
@@ -787,10 +885,7 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
         // 1. Live-Holder skip: kill runtime1 while lyrel-holder is STILL ALIVE, start runtime2.
         runtime1.kill_immediately();
         let _ = std::fs::remove_file(state.join("terminal-runtime-v2.json"));
-        let runtime2 = TestRuntime::start(
-            &state,
-            &[("LYREL_RESUME_RULES_PATH", &rules_str)],
-        );
+        let runtime2 = TestRuntime::start(&state, &[("LYREL_RESUME_RULES_PATH", &rules_str)]);
         let mut client2 = PushClient::connect(&state).expect("connect runtime2");
         let live_status = client2.resume_status(term).expect("resume_status live");
         assert_eq!(
@@ -806,7 +901,14 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
         // 2. Cold recovery: shut down Holder (via Close) or kill runtime2 after closing Holder,
         //    actually let's close the terminal's Holder so it's HolderLost on next cold start!
         client2
-            .attach(term, Size { cols: 100, rows: 30 }, None)
+            .attach(
+                term,
+                Size {
+                    cols: 100,
+                    rows: 30,
+                },
+                None,
+            )
             .expect("attach runtime2");
         client2
             .request(ClientRequest::TakeControl)
@@ -817,10 +919,7 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
         let _ = std::fs::remove_file(state.join("terminal-runtime-v2.json"));
 
         // Start runtime3 for cold recovery: Holder is gone -> authorize_execute runs!
-        let runtime3 = TestRuntime::start(
-            &state,
-            &[("LYREL_RESUME_RULES_PATH", &rules_str)],
-        );
+        let runtime3 = TestRuntime::start(&state, &[("LYREL_RESUME_RULES_PATH", &rules_str)]);
         let mut client3 = PushClient::connect(&state).expect("connect runtime3");
         let cold_status = client3.resume_status(term).expect("resume_status cold");
         assert!(
@@ -861,12 +960,7 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     // Even if the process already exited before we call wait, atomic wait returns
     // the Exited snapshot / ProcessExited event without racing!
     let wait_short = client
-        .agent_wait(
-            short_block,
-            Some(0),
-            5000,
-            vec![WaitFilter::ProcessExited],
-        )
+        .agent_wait(short_block, Some(0), 5000, vec![WaitFilter::ProcessExited])
         .expect("wait short exit");
     assert!(
         wait_short.snapshot.state == BlockActivityState::Exited
@@ -880,9 +974,23 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     // 2. Signal precedence: osc7501 > hook > osc133.
     let lc_term = open_fixture(&mut client, &[], None, false);
     let lc_block = Uuid::new_v4();
-    let _rev = bind_block(&mut client, ws_id, rev, Some(short_block), lc_block, lc_term);
+    let _rev = bind_block(
+        &mut client,
+        ws_id,
+        rev,
+        Some(short_block),
+        lc_block,
+        lc_term,
+    );
     client
-        .attach(lc_term, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            lc_term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("attach lc_term");
     client
         .request(ClientRequest::TakeControl)
@@ -956,13 +1064,17 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
             ..
         }
     )));
-    assert!(!w_done
-        .events
-        .iter()
-        .any(|e| matches!(e.kind, LifecycleEventKind::ProcessExited { .. })));
+    assert!(
+        !w_done
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, LifecycleEventKind::ProcessExited { .. }))
+    );
 
     // 3. Disconnect / HolderLost reports Freshness::Unknown.
-    client.request(ClientRequest::Close).expect("close holder -> HolderLost");
+    client
+        .request(ClientRequest::Close)
+        .expect("close holder -> HolderLost");
     let after_lost = client.agent_wait(lc_block, None, 0, vec![]).unwrap();
     assert_eq!(
         after_lost.snapshot.freshness,
@@ -975,29 +1087,44 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     let hib_term = open_fixture(&mut hib_client, &[], None, true);
     let hib_block = hib_term.id;
     hib_client
-        .attach(hib_term, Size { cols: 100, rows: 30 }, None)
+        .attach(
+            hib_term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
         .expect("attach hib");
     hib_client
         .request(ClientRequest::TakeControl)
         .expect("take control hib");
     wait_for_text(&mut hib_client, "FIXTURE_READY", Duration::from_secs(5));
-    let c_before_hib = hib_client.agent_wait(hib_block, None, 0, vec![]).unwrap().cursor;
+    let c_before_hib = hib_client
+        .agent_wait(hib_block, None, 0, vec![])
+        .unwrap()
+        .cursor;
     let exe = fixture_binary_path();
     hib_client
         .request(ClientRequest::Hibernate(Launch {
             argv: vec![exe.to_string_lossy().into_owned()],
             cwd: None,
-            size: Size { cols: 100, rows: 30 },
+            size: Size {
+                cols: 100,
+                rows: 30,
+            },
         }))
         .expect("hibernate");
     let w_hib = hib_client
         .agent_wait(hib_block, Some(c_before_hib), 2000, vec![])
         .unwrap();
     assert_eq!(w_hib.snapshot.state, BlockActivityState::Hibernated);
-    assert!(w_hib
-        .events
-        .iter()
-        .any(|e| matches!(e.kind, LifecycleEventKind::TerminalHibernated)));
+    assert!(
+        w_hib
+            .events
+            .iter()
+            .any(|e| matches!(e.kind, LifecycleEventKind::TerminalHibernated))
+    );
     assert!(
         !w_hib
             .events

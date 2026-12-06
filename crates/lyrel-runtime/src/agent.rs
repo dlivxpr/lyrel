@@ -109,8 +109,7 @@ impl BlockInbox {
         let id_set: HashSet<u64> = message_ids.iter().copied().collect();
         let before = self.messages.len();
         self.messages.retain(|msg| {
-            let remove =
-                id_set.contains(&msg.id) || up_to_id.is_some_and(|bound| msg.id <= bound);
+            let remove = id_set.contains(&msg.id) || up_to_id.is_some_and(|bound| msg.id <= bound);
             if remove {
                 self.total_bytes = self.total_bytes.saturating_sub(msg.byte_len);
             }
@@ -219,7 +218,9 @@ impl BlockLifecycle {
     fn resolve_signal_state(&mut self) {
         if matches!(
             self.state,
-            BlockActivityState::Closed | BlockActivityState::Hibernated | BlockActivityState::Exited
+            BlockActivityState::Closed
+                | BlockActivityState::Hibernated
+                | BlockActivityState::Exited
         ) {
             return;
         }
@@ -300,9 +301,7 @@ impl BlockLifecycle {
         self.events
             .iter()
             .filter(|ev| ev.cursor > since_cursor)
-            .filter(|ev| {
-                filter.is_empty() || filter.iter().any(|f| f.matches(&ev.kind))
-            })
+            .filter(|ev| filter.is_empty() || filter.iter().any(|f| f.matches(&ev.kind)))
             .cloned()
             .collect()
     }
@@ -391,7 +390,10 @@ impl AgentHub {
             .map(|(_, block_id)| *block_id)
     }
 
-    pub(crate) fn terminal_for_block(&self, block_id: BlockId) -> Option<(Option<WorkspaceId>, Terminal)> {
+    pub(crate) fn terminal_for_block(
+        &self,
+        block_id: BlockId,
+    ) -> Option<(Option<WorkspaceId>, Terminal)> {
         let state = self.state.lock().unwrap();
         state
             .block_to_terminal
@@ -500,15 +502,24 @@ impl AgentHub {
         ttl_secs: Option<u64>,
     ) -> PtyTokenGrant {
         let token_id = Uuid::new_v4();
-        let secret = format!("pty_{}_{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
-        let expires_at = ttl_secs.map(|secs| unix_now_ms().saturating_add(secs.saturating_mul(1000)));
+        let secret = format!(
+            "pty_{}_{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        );
+        let expires_at =
+            ttl_secs.map(|secs| unix_now_ms().saturating_add(secs.saturating_mul(1000)));
         let stored = StoredPtyToken {
             secret: secret.clone(),
             scope,
             expires_at,
             revoked: false,
         };
-        self.state.lock().unwrap().pty_tokens.insert(token_id, stored);
+        self.state
+            .lock()
+            .unwrap()
+            .pty_tokens
+            .insert(token_id, stored);
         PtyTokenGrant {
             token_id,
             secret,
@@ -550,7 +561,11 @@ impl AgentHub {
             .map(|c| c.target_block)
     }
 
-    pub(crate) fn respond_pty_confirm(&self, confirm_id: Uuid, approved: bool) -> Result<bool, &'static str> {
+    pub(crate) fn respond_pty_confirm(
+        &self,
+        confirm_id: Uuid,
+        approved: bool,
+    ) -> Result<bool, &'static str> {
         let mut state = self.state.lock().unwrap();
         let confirm = state
             .pty_confirms
@@ -606,7 +621,9 @@ impl AgentHub {
             return Err("PTY injection confirmation was not approved by the controller window");
         }
 
-        Err("PTY injection denied by default (fail-closed): provide a scoped token or live controller confirmation")
+        Err(
+            "PTY injection denied by default (fail-closed): provide a scoped token or live controller confirmation",
+        )
     }
 
     pub(crate) fn register_editable_draft(&self, block_id: BlockId) {
@@ -644,7 +661,11 @@ impl AgentHub {
 
     // --- Unified Per-Block Lifecycle & Atomic Wait ---
 
-    pub(crate) fn on_block_closed(&self, block_id: BlockId, reason: String) -> Option<LifecycleEvent> {
+    pub(crate) fn on_block_closed(
+        &self,
+        block_id: BlockId,
+        reason: String,
+    ) -> Option<LifecycleEvent> {
         let mut state = self.state.lock().unwrap();
         // Automatically clear Inbox on block_closed.
         state.inboxes.remove(&block_id);
@@ -660,7 +681,10 @@ impl AgentHub {
         lc.source = SignalSource::Runtime;
         lc.observed_at = unix_now_ms();
         lc.freshness = Freshness::Fresh;
-        let ev = lc.push_event(SignalSource::Runtime, LifecycleEventKind::BlockClosed { reason });
+        let ev = lc.push_event(
+            SignalSource::Runtime,
+            LifecycleEventKind::BlockClosed { reason },
+        );
         self.wait_cv.notify_all();
         Some(ev)
     }
@@ -859,7 +883,10 @@ impl AgentHub {
         lc.source = SignalSource::Runtime;
         lc.observed_at = unix_now_ms();
         lc.freshness = Freshness::Fresh;
-        let ev = lc.push_event(SignalSource::Runtime, LifecycleEventKind::TerminalHibernated);
+        let ev = lc.push_event(
+            SignalSource::Runtime,
+            LifecycleEventKind::TerminalHibernated,
+        );
         self.wait_cv.notify_all();
         ev
     }
@@ -960,9 +987,7 @@ fn estimate_message_bytes(body: &str, kind: Option<&str>, metadata: Option<&Valu
     let meta_len = metadata
         .and_then(|v| serde_json::to_vec(v).ok())
         .map_or(0, |v| v.len());
-    body.len()
-        .saturating_add(kind_len)
-        .saturating_add(meta_len)
+    body.len().saturating_add(kind_len).saturating_add(meta_len)
 }
 
 fn unix_now_ms() -> u64 {
@@ -993,19 +1018,21 @@ pub(crate) fn handle_agent_request(
         block_id: attached_block,
     };
 
-    let resolve_block_terminal =
-        |block_id: BlockId| -> (Option<WorkspaceId>, Option<std::sync::Arc<Mutex<crate::local::Local>>>) {
-            if let Some((ws, term)) = runtime.agent.terminal_for_block(block_id) {
-                return (ws, runtime.terminal(term).ok());
-            }
-            let ws = runtime.agent.workspace_for_block(block_id);
-            let terminals = runtime.terminals.lock().unwrap();
-            let fallback = terminals
-                .iter()
-                .find(|(t, _)| t.id == block_id)
-                .map(|(_, h)| h.clone());
-            (ws, fallback)
-        };
+    let resolve_block_terminal = |block_id: BlockId| -> (
+        Option<WorkspaceId>,
+        Option<std::sync::Arc<Mutex<crate::local::Local>>>,
+    ) {
+        if let Some((ws, term)) = runtime.agent.terminal_for_block(block_id) {
+            return (ws, runtime.terminal(term).ok());
+        }
+        let ws = runtime.agent.workspace_for_block(block_id);
+        let terminals = runtime.terminals.lock().unwrap();
+        let fallback = terminals
+            .iter()
+            .find(|(t, _)| t.id == block_id)
+            .map(|(_, h)| h.clone());
+        (ws, fallback)
+    };
 
     match request {
         AgentRequest::InboxDeliver {
@@ -1218,10 +1245,7 @@ pub(crate) fn handle_agent_request(
             approved,
         } => {
             let Some(target_block) = runtime.agent.confirm_target_block(confirm_id) else {
-                return Err((
-                    "UnknownConfirm",
-                    "unknown PTY confirmation request".into(),
-                ));
+                return Err(("UnknownConfirm", "unknown PTY confirmation request".into()));
             };
             let (_, handle) = resolve_block_terminal(target_block);
             let Some(handle) = handle else {
@@ -1288,9 +1312,12 @@ pub(crate) fn handle_agent_request(
             since_cursor,
             timeout_ms,
             filter,
-        } => Ok(AgentResponse::Wait(
-            runtime.agent.wait(block_id, since_cursor, timeout_ms, &filter),
-        )),
+        } => Ok(AgentResponse::Wait(runtime.agent.wait(
+            block_id,
+            since_cursor,
+            timeout_ms,
+            &filter,
+        ))),
         AgentRequest::ListAgents => Ok(AgentResponse::Agents {
             agents: runtime.agent.list_snapshots(),
         }),

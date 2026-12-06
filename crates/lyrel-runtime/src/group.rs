@@ -403,8 +403,8 @@ impl Runtime {
                         let mut chunk_ok = true;
                         while offset < bytes.len() {
                             let end = (offset + MEMORY_HANDOVER_CHUNK_BYTES).min(bytes.len());
-                            let data =
-                                base64::engine::general_purpose::STANDARD.encode(&bytes[offset..end]);
+                            let data = base64::engine::general_purpose::STANDARD
+                                .encode(&bytes[offset..end]);
                             if !matches!(
                                 participant.rpc(&Request::PrepareMemoryChunk {
                                     writer: participant.writer,

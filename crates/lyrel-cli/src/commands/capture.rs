@@ -16,8 +16,7 @@ pub(super) fn capture(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(mut client) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
     {
         let target_str = match args.target.as_deref() {
             Some(t) => t.to_owned(),

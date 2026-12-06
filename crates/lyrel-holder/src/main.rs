@@ -350,12 +350,12 @@ impl Holder {
                 offset,
                 data,
             } if version == VERSION_V2 && writer == self.writer => {
-                let Some(staging) = self
-                    .memory_staging
-                    .as_mut()
-                    .filter(|s| s.target == target)
+                let Some(staging) = self.memory_staging.as_mut().filter(|s| s.target == target)
                 else {
-                    return Self::error("InvalidMemoryStaging", "no active memory handover staging");
+                    return Self::error(
+                        "InvalidMemoryStaging",
+                        "no active memory handover staging",
+                    );
                 };
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&data) else {
                     self.memory_staging = None;
@@ -378,7 +378,10 @@ impl Holder {
                 if version == VERSION_V2 && writer == self.writer =>
             {
                 let Some(staging) = self.memory_staging.take() else {
-                    return Self::error("InvalidMemoryStaging", "no active memory handover staging");
+                    return Self::error(
+                        "InvalidMemoryStaging",
+                        "no active memory handover staging",
+                    );
                 };
                 if staging.target != target || staging.data.len() != staging.total_bytes {
                     return Self::error(
@@ -388,10 +391,7 @@ impl Holder {
                 }
                 let digest = sha256_hex(&staging.data);
                 if digest != staging.sha256 {
-                    return Self::error(
-                        "CorruptMemoryState",
-                        "memory handover checksum mismatch",
-                    );
+                    return Self::error("CorruptMemoryState", "memory handover checksum mismatch");
                 }
                 let state = MemoryState {
                     meta: MemoryStateMeta {
@@ -405,7 +405,9 @@ impl Holder {
                 };
                 self.prepare_memory(target, state)
             }
-            Request::ReadMemoryInfo { writer } if version == VERSION_V2 && writer == self.writer => {
+            Request::ReadMemoryInfo { writer }
+                if version == VERSION_V2 && writer == self.writer =>
+            {
                 let state = self
                     .transfer
                     .as_ref()

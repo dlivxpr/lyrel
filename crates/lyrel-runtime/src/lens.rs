@@ -231,7 +231,12 @@ pub fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn node(id: impl Into<String>, kind: impl Into<String>, props: Value, children: Vec<WireNode>) -> WireNode {
+fn node(
+    id: impl Into<String>,
+    kind: impl Into<String>,
+    props: Value,
+    children: Vec<WireNode>,
+) -> WireNode {
     let p = match props {
         Value::Object(map) => map,
         _ => Map::new(),
@@ -331,10 +336,20 @@ impl CommandLens for GitStatusLens {
 
         let mut header_children = Vec::new();
         if let Some(ref b) = branch {
-            header_children.push(node("git-branch", "badge", json!({ "text": format!("branch: {b}") }), vec![]));
+            header_children.push(node(
+                "git-branch",
+                "badge",
+                json!({ "text": format!("branch: {b}") }),
+                vec![],
+            ));
         }
         if staged.is_empty() && modified.is_empty() && untracked.is_empty() {
-            header_children.push(node("git-clean", "badge", json!({ "text": "clean" }), vec![]));
+            header_children.push(node(
+                "git-clean",
+                "badge",
+                json!({ "text": "clean" }),
+                vec![],
+            ));
         } else {
             if !staged.is_empty() {
                 header_children.push(node(
@@ -382,7 +397,10 @@ impl CommandLens for GitStatusLens {
 
         Some(LensCard {
             lens_id: self.id().to_owned(),
-            title: format!("git status{}", branch.map_or(String::new(), |b| format!(" ({b})"))),
+            title: format!(
+                "git status{}",
+                branch.map_or(String::new(), |b| format!(" ({b})"))
+            ),
             nodes,
         })
     }
@@ -450,13 +468,33 @@ impl CommandLens for CargoTestLens {
             json!({}),
             vec![
                 node("cargo-status", "badge", json!({ "text": overall }), vec![]),
-                node("cargo-passed", "badge", json!({ "text": format!("{passed} passed") }), vec![]),
-                node("cargo-failed", "badge", json!({ "text": format!("{failed} failed") }), vec![]),
-                node("cargo-ignored", "badge", json!({ "text": format!("{ignored} ignored") }), vec![]),
+                node(
+                    "cargo-passed",
+                    "badge",
+                    json!({ "text": format!("{passed} passed") }),
+                    vec![],
+                ),
+                node(
+                    "cargo-failed",
+                    "badge",
+                    json!({ "text": format!("{failed} failed") }),
+                    vec![],
+                ),
+                node(
+                    "cargo-ignored",
+                    "badge",
+                    json!({ "text": format!("{ignored} ignored") }),
+                    vec![],
+                ),
             ],
         )];
         if let Some(summary) = summary_line {
-            nodes.push(node("cargo-result-line", "text", json!({ "text": summary }), vec![]));
+            nodes.push(node(
+                "cargo-result-line",
+                "text",
+                json!({ "text": summary }),
+                vec![],
+            ));
         }
         for (idx, (name, status)) in items.iter().take(40).enumerate() {
             nodes.push(node(

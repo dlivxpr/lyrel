@@ -195,7 +195,8 @@ impl LyrelApp {
                     .flex_shrink_0();
                 if let Some(size) = sidebar_region.size.as_ref() {
                     if let Some(w) = size.px {
-                        let clamped = crate::ui::shell_layout::apply_region_size_width(Some(size), w);
+                        let clamped =
+                            crate::ui::shell_layout::apply_region_size_width(Some(size), w);
                         container = container.w(px(clamped));
                     }
                     if let Some(min_w) = size.min_px {
@@ -668,12 +669,7 @@ impl LyrelApp {
                     ))
                 })
         } else {
-            let mut row = div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .flex()
-                .flex_row();
+            let mut row = div().flex_1().min_h_0().min_w_0().flex().flex_row();
             let mut sidebar_opt = sidebar;
             let mut canvas_opt = Some(canvas_el);
             let mut right_opt = right_panel;
@@ -1371,8 +1367,11 @@ mod shell_layout_gpui_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let layouts_dir = dir.path().join(LAYOUTS_DIR_NAME);
         std::fs::create_dir_all(&layouts_dir).expect("create layouts dir");
-        std::fs::write(layouts_dir.join("default.json"), CUSTOM_RIGHT_SIDEBAR_LAYOUT)
-            .expect("write custom layout");
+        std::fs::write(
+            layouts_dir.join("default.json"),
+            CUSTOM_RIGHT_SIDEBAR_LAYOUT,
+        )
+        .expect("write custom layout");
 
         let (app, mut vcx, _streams) = harness_with_tabs(cx, 1);
         vcx.update(|_window, cx| {

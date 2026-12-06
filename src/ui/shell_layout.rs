@@ -93,8 +93,8 @@ impl ShellLayoutRuntime {
     /// Must be called after `apply_config_dir_arg` and before reading any
     /// user layout or plugin.
     pub fn install(cx: &mut App, safe_mode_boot: bool) {
-        let config_dir = lyrel_core::core::config::config_dir_path()
-            .unwrap_or_else(|| PathBuf::from("."));
+        let config_dir =
+            lyrel_core::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
         let runtime = Self::load_for_dir(config_dir, safe_mode_boot);
         cx.set_global(runtime);
     }
@@ -197,7 +197,7 @@ impl ShellLayoutRuntime {
                         config_dir,
                         safe_mode_boot: false,
                         active_layout: ShellLayout::builtin_default(),
-                            safe_mode_trigger: None,
+                        safe_mode_trigger: None,
                         fallback_diagnostics: report.diagnostics,
                         fallback_source: Some(candidate),
                         user_layouts_loaded: false,
@@ -437,7 +437,11 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
             let raw = std::fs::read_to_string(&as_path)?;
             let (parsed, report) = validate_layout_str(&raw);
             let layout = parsed.ok_or_else(|| {
-                anyhow::anyhow!("invalid layout {}: {:?}", as_path.display(), report.diagnostics)
+                anyhow::anyhow!(
+                    "invalid layout {}: {:?}",
+                    as_path.display(),
+                    report.diagnostics
+                )
             })?;
             (layout, as_path.display().to_string())
         } else if spec == "default" {
@@ -488,7 +492,9 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
             safe_mode: opts.safe_mode,
         },
     ));
-    let rpc = Some(crate::ui::window_plugins::build_window_rpc_handler(snapshot));
+    let rpc = Some(crate::ui::window_plugins::build_window_rpc_handler(
+        snapshot,
+    ));
     let plugins_dir = config_dir.join(PLUGINS_DIR_NAME);
     let mut plugin_host = if !opts.safe_mode && plugins_dir.is_dir() {
         WindowPluginHost::load_from_dir(&plugins_dir, rpc)
@@ -527,47 +533,49 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
             }
         }
     };
-    let draw_slots = |buf: &mut [u8],
-                      x: u32,
-                      y: u32,
-                      w: u32,
-                      h: u32,
-                      slots: &[LayoutSlot],
-                      horizontal: bool| {
-        let visible: Vec<_> = slots.iter().filter(|s| s.visible).collect();
-        if visible.is_empty() || w < 8 || h < 6 {
-            return;
-        }
-        let gap = 6u32;
-        let count = visible.len() as u32;
-        for (idx, slot) in visible.iter().enumerate() {
-            let color = match slot.parsed_component() {
-                Some(ComponentMount::Plugin { .. }) => {
-                    if plugin_rendered_ok.contains(&slot.id) {
-                        [0x3E, 0x8E, 0x62, 0xFF] // live rendered window.luau plugin
-                    } else {
-                        [0x7C, 0x4D, 0x99, 0xFF] // reserved/unavailable plugin slot
+    let draw_slots =
+        |buf: &mut [u8], x: u32, y: u32, w: u32, h: u32, slots: &[LayoutSlot], horizontal: bool| {
+            let visible: Vec<_> = slots.iter().filter(|s| s.visible).collect();
+            if visible.is_empty() || w < 8 || h < 6 {
+                return;
+            }
+            let gap = 6u32;
+            let count = visible.len() as u32;
+            for (idx, slot) in visible.iter().enumerate() {
+                let color = match slot.parsed_component() {
+                    Some(ComponentMount::Plugin { .. }) => {
+                        if plugin_rendered_ok.contains(&slot.id) {
+                            [0x3E, 0x8E, 0x62, 0xFF] // live rendered window.luau plugin
+                        } else {
+                            [0x7C, 0x4D, 0x99, 0xFF] // reserved/unavailable plugin slot
+                        }
+                    }
+                    _ => [0x2B, 0x5B, 0x84, 0xFF],
+                };
+                if horizontal {
+                    let slot_w = (w.saturating_sub(gap * (count - 1))) / count;
+                    let sx = x + (idx as u32) * (slot_w + gap);
+                    fill_rect(buf, sx, y, slot_w.max(4), h, color);
+                } else {
+                    let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
+                        .min(48)
+                        .max(8);
+                    let sy = y + (idx as u32) * (slot_h + gap);
+                    if sy + slot_h <= y + h {
+                        fill_rect(buf, x, sy, w, slot_h, color);
                     }
                 }
-                _ => [0x2B, 0x5B, 0x84, 0xFF],
-            };
-            if horizontal {
-                let slot_w = (w.saturating_sub(gap * (count - 1))) / count;
-                let sx = x + (idx as u32) * (slot_w + gap);
-                fill_rect(buf, sx, y, slot_w.max(4), h, color);
-            } else {
-                let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
-                    .min(48)
-                    .max(8);
-                let sy = y + (idx as u32) * (slot_h + gap);
-                if sy + slot_h <= y + h {
-                    fill_rect(buf, x, sy, w, slot_h, color);
-                }
             }
-        }
-    };
+        };
 
-    fill_rect(&mut rgba, 0, 0, opts.width, opts.height, [0x14, 0x16, 0x1B, 0xFF]);
+    fill_rect(
+        &mut rgba,
+        0,
+        0,
+        opts.width,
+        opts.height,
+        [0x14, 0x16, 0x1B, 0xFF],
+    );
 
     let title = layout.region(ShellRegionId::Titlebar);
     let title_h = if title.visible {
@@ -585,13 +593,43 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
     let body_h = opts.height.saturating_sub(title_h + status_h);
 
     if title_h > 0 {
-        fill_rect(&mut rgba, 0, 0, opts.width, title_h, [0x1C, 0x20, 0x28, 0xFF]);
-        draw_slots(&mut rgba, 12, 8, opts.width.saturating_sub(24), title_h.saturating_sub(16), &title.slots, true);
+        fill_rect(
+            &mut rgba,
+            0,
+            0,
+            opts.width,
+            title_h,
+            [0x1C, 0x20, 0x28, 0xFF],
+        );
+        draw_slots(
+            &mut rgba,
+            12,
+            8,
+            opts.width.saturating_sub(24),
+            title_h.saturating_sub(16),
+            &title.slots,
+            true,
+        );
     }
     if status_h > 0 {
         let sy = opts.height.saturating_sub(status_h);
-        fill_rect(&mut rgba, 0, sy, opts.width, status_h, [0x18, 0x1C, 0x24, 0xFF]);
-        draw_slots(&mut rgba, 8, sy + 4, opts.width.saturating_sub(16), status_h.saturating_sub(8), &status.slots, true);
+        fill_rect(
+            &mut rgba,
+            0,
+            sy,
+            opts.width,
+            status_h,
+            [0x18, 0x1C, 0x24, 0xFF],
+        );
+        draw_slots(
+            &mut rgba,
+            8,
+            sy + 4,
+            opts.width.saturating_sub(16),
+            status_h.saturating_sub(8),
+            &status.slots,
+            true,
+        );
     }
 
     let sidebar = layout.region(ShellRegionId::Sidebar);
@@ -609,18 +647,63 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
     let canvas_w = opts.width.saturating_sub(sidebar_w + right_w);
 
     if sidebar_w > 0 {
-        fill_rect(&mut rgba, 0, body_y, sidebar_w, body_h, [0x18, 0x1B, 0x22, 0xFF]);
-        draw_slots(&mut rgba, 10, body_y + 10, sidebar_w.saturating_sub(20), body_h.saturating_sub(20), &sidebar.slots, false);
+        fill_rect(
+            &mut rgba,
+            0,
+            body_y,
+            sidebar_w,
+            body_h,
+            [0x18, 0x1B, 0x22, 0xFF],
+        );
+        draw_slots(
+            &mut rgba,
+            10,
+            body_y + 10,
+            sidebar_w.saturating_sub(20),
+            body_h.saturating_sub(20),
+            &sidebar.slots,
+            false,
+        );
     }
     if canvas_w > 0 {
-        fill_rect(&mut rgba, sidebar_w, body_y, canvas_w, body_h, [0x11, 0x13, 0x18, 0xFF]);
+        fill_rect(
+            &mut rgba,
+            sidebar_w,
+            body_y,
+            canvas_w,
+            body_h,
+            [0x11, 0x13, 0x18, 0xFF],
+        );
         let canvas = layout.region(ShellRegionId::Canvas);
-        draw_slots(&mut rgba, sidebar_w + 16, body_y + 16, canvas_w.saturating_sub(32), body_h.saturating_sub(32), &canvas.slots, false);
+        draw_slots(
+            &mut rgba,
+            sidebar_w + 16,
+            body_y + 16,
+            canvas_w.saturating_sub(32),
+            body_h.saturating_sub(32),
+            &canvas.slots,
+            false,
+        );
     }
     if right_w > 0 {
         let rx = sidebar_w + canvas_w;
-        fill_rect(&mut rgba, rx, body_y, right_w, body_h, [0x19, 0x1D, 0x25, 0xFF]);
-        draw_slots(&mut rgba, rx + 10, body_y + 10, right_w.saturating_sub(20), body_h.saturating_sub(20), &right.slots, false);
+        fill_rect(
+            &mut rgba,
+            rx,
+            body_y,
+            right_w,
+            body_h,
+            [0x19, 0x1D, 0x25, 0xFF],
+        );
+        draw_slots(
+            &mut rgba,
+            rx + 10,
+            body_y + 10,
+            right_w.saturating_sub(20),
+            body_h.saturating_sub(20),
+            &right.slots,
+            false,
+        );
     }
 
     if let Some(parent) = opts.out.parent()
@@ -657,13 +740,17 @@ mod offscreen_shot_tests {
         std::fs::create_dir_all(&layouts_dir).unwrap();
         let mut custom = ShellLayout::builtin_default();
         custom.name = "shot-with-plugin".to_owned();
-        custom.regions.sidebar.slots.push(lyrel_wire::layout::LayoutSlot {
-            id: "badge-slot".to_owned(),
-            component: "plugin:shot-badge:main".to_owned(),
-            order: 10,
-            visible: true,
-            size: None,
-        });
+        custom
+            .regions
+            .sidebar
+            .slots
+            .push(lyrel_wire::layout::LayoutSlot {
+                id: "badge-slot".to_owned(),
+                component: "plugin:shot-badge:main".to_owned(),
+                order: 10,
+                visible: true,
+                size: None,
+            });
         std::fs::write(
             layouts_dir.join("default.json"),
             serde_json::to_string_pretty(&custom).unwrap(),

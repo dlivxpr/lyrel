@@ -87,14 +87,7 @@ pub const SAFE_KINDS: &[&str] = &[
 
 /// Terminal features advertised in `hello` reply.
 pub const TERMINAL_FEATURES: &[&str] = &[
-    "blobs",
-    "settle",
-    "adopt",
-    "dock",
-    "flow",
-    "font",
-    "scroll",
-    "send",
+    "blobs", "settle", "adopt", "dock", "flow", "font", "scroll", "send",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,13 +233,14 @@ fn parse_param(segment: &[u8]) -> Option<(&str, &str)> {
         || !key
             .iter()
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        || !val
-            .iter()
-            .all(|&b| (0x21..=0x7e).contains(&b) && b != b';')
+        || !val.iter().all(|&b| (0x21..=0x7e).contains(&b) && b != b';')
     {
         return None;
     }
-    Some((std::str::from_utf8(key).ok()?, std::str::from_utf8(val).ok()?))
+    Some((
+        std::str::from_utf8(key).ok()?,
+        std::str::from_utf8(val).ok()?,
+    ))
 }
 
 pub fn blob_sha256_hex(data: &[u8]) -> String {

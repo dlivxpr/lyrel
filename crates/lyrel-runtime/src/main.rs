@@ -1015,7 +1015,10 @@ fn maybe_write_runtime_api() {
         .or_else(lyrel_protocol::core::config::config_dir_path);
     if let Some(dir) = config_dir {
         if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&dir) {
-            eprintln!("warning: failed to update runtime-api in {}: {err}", dir.display());
+            eprintln!(
+                "warning: failed to update runtime-api in {}: {err}",
+                dir.display()
+            );
         }
     }
 }

@@ -42,11 +42,7 @@ pub(crate) enum Segment {
         event: Osc133Event,
     },
     /// Raw `OSC 7501` program status payload (bytes after `ESC ] 7501;` and before ST/BEL).
-    Osc7501 {
-        start: u64,
-        end: u64,
-        body: Vec<u8>,
-    },
+    Osc7501 { start: u64, end: u64, body: Vec<u8> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,16 +92,17 @@ impl StreamSplitter {
         let mut vt_start: Option<u64> = None;
         let mut vt_buf: Vec<u8> = Vec::new();
 
-        let flush_vt = |out: &mut Vec<Segment>, vt_start: &mut Option<u64>, vt_buf: &mut Vec<u8>| {
-            if !vt_buf.is_empty() {
-                out.push(Segment::VtBytes {
-                    start: vt_start.take().unwrap_or(0),
-                    bytes: std::mem::take(vt_buf),
-                });
-            } else {
-                *vt_start = None;
-            }
-        };
+        let flush_vt =
+            |out: &mut Vec<Segment>, vt_start: &mut Option<u64>, vt_buf: &mut Vec<u8>| {
+                if !vt_buf.is_empty() {
+                    out.push(Segment::VtBytes {
+                        start: vt_start.take().unwrap_or(0),
+                        bytes: std::mem::take(vt_buf),
+                    });
+                } else {
+                    *vt_start = None;
+                }
+            };
 
         let mut i = 0;
         while i < bytes.len() {
@@ -131,9 +128,9 @@ impl StreamSplitter {
                     buf,
                 } => {
                     let next_len = buf.len() + 1;
-                    let matches_any = [TSP_PREFIX, OSC133_PREFIX, OSC7501_PREFIX]
-                        .iter()
-                        .any(|p| p.len() >= next_len && p[..buf.len()] == buf[..] && p[buf.len()] == b);
+                    let matches_any = [TSP_PREFIX, OSC133_PREFIX, OSC7501_PREFIX].iter().any(|p| {
+                        p.len() >= next_len && p[..buf.len()] == buf[..] && p[buf.len()] == b
+                    });
                     if matches_any {
                         buf.push(b);
                         i += 1;
@@ -310,7 +307,8 @@ mod tests {
     #[test]
     fn splits_single_buffer_hello_followed_by_da1_and_newlines() {
         let mut splitter = StreamSplitter::default();
-        let input = b"line1\r\nline2\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\\x1b[c\r\nline3\r\n";
+        let input =
+            b"line1\r\nline2\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\\x1b[c\r\nline3\r\n";
         let segments = splitter.feed(100, input);
         assert!(splitter.is_ground());
         assert_eq!(segments.len(), 3);
@@ -322,7 +320,8 @@ mod tests {
             }
         );
         let apc_start = 100 + b"line1\r\nline2".len() as u64;
-        let apc_end = 100 + b"line1\r\nline2\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\".len() as u64;
+        let apc_end =
+            100 + b"line1\r\nline2\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\".len() as u64;
         assert_eq!(
             segments[1],
             Segment::TspApc {

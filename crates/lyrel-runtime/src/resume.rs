@@ -60,13 +60,9 @@ pub(crate) fn evaluate_cold_resume(
         Ok(text) => ResumeTrustConfig::parse_toml(&text),
         Err(_) => Err(ResumeRefusal::NoTrustRules),
     };
-    let outcome = authorize_execute(
-        record,
-        config_result.as_ref(),
-        host_id,
-        None,
-        |dir| dir.is_dir(),
-    );
+    let outcome = authorize_execute(record, config_result.as_ref(), host_id, None, |dir| {
+        dir.is_dir()
+    });
     // One-shot auto-attempt invariant: mark attempted immediately on disk.
     if !record.attempted {
         record.attempted = true;
@@ -217,7 +213,9 @@ impl Resume {
                 return None;
             }
         }
-        let timestamp = fields.get("time").and_then(|time| time.parse::<u64>().ok())?;
+        let timestamp = fields
+            .get("time")
+            .and_then(|time| time.parse::<u64>().ok())?;
         if fields.get("pid").and_then(|id| id.parse::<u32>().ok()) != Some(pid)
             || self.last.is_some_and(|prev| timestamp <= prev)
             || now.abs_diff(timestamp) > 60

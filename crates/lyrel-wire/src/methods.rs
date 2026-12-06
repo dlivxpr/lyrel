@@ -661,9 +661,8 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
                     SendMode::Inbox { .. } | SendMode::Draft { .. } => {
                         required_scopes("agent.send").and_then(|s| s.first().copied())
                     }
-                    SendMode::InjectPty { .. } => {
-                        required_scopes("agent.pty_confirm.respond").and_then(|s| s.first().copied())
-                    }
+                    SendMode::InjectPty { .. } => required_scopes("agent.pty_confirm.respond")
+                        .and_then(|s| s.first().copied()),
                 };
             }
             AgentRequest::GrantPtyToken { .. } => "agent.pty_token.grant",
@@ -768,7 +767,11 @@ mod tests {
         assert!(all.len() >= 8);
         let mut names = std::collections::HashSet::new();
         for method in &all {
-            assert!(names.insert(method.name.clone()), "duplicate method {}", method.name);
+            assert!(
+                names.insert(method.name.clone()),
+                "duplicate method {}",
+                method.name
+            );
             assert!(!method.capabilities.is_empty());
             assert!(!method.permissions.is_empty());
         }

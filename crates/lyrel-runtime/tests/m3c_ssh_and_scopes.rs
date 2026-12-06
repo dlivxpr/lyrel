@@ -79,7 +79,13 @@ fn runtime_enforces_four_way_permission_scopes_monotonically() {
         })
         .unwrap();
     admin
-        .report_hook(block_id, BlockActivityState::Working, Some("busy".into()), None, false)
+        .report_hook(
+            block_id,
+            BlockActivityState::Working,
+            Some("busy".into()),
+            None,
+            false,
+        )
         .unwrap();
 
     // Restricted client mimics default `lyrel mcp` scopes: read_status + deliver_inbox.
@@ -402,7 +408,12 @@ fn independent_managed_ssh_bootstrap_starts_remote_runtime_without_legacy_server
         .expect("managed SSH bootstrap should negotiate PushClient v3");
     assert_eq!(client.protocol_version(), lyrel_wire::push::VERSION);
     let catalog = client.api_list().unwrap();
-    assert!(catalog.methods.iter().any(|m| m.name == "workspace.split_block"));
+    assert!(
+        catalog
+            .methods
+            .iter()
+            .any(|m| m.name == "workspace.split_block")
+    );
 
     // 3. Verify workspace mutation + inbox work over the bootstrapped SSH tunnel.
     let ws_id = Uuid::new_v4();

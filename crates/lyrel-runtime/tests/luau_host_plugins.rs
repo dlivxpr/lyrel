@@ -18,7 +18,9 @@ struct TestRuntime {
 impl TestRuntime {
     fn start(state: &Path, envs: &[(&str, &str)]) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
-        cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::inherit());
+        cmd.arg(state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit());
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -131,7 +133,11 @@ return M
 
     // 1. Verify read-only runtime-api/ was auto-generated inside LYREL_CONFIG_DIR.
     let api_dir = cfg_dir.path().join("runtime-api");
-    for file in ["methods.openrpc.json", "layout.schema.json", "plugin.d.luau"] {
+    for file in [
+        "methods.openrpc.json",
+        "layout.schema.json",
+        "plugin.d.luau",
+    ] {
         let p = api_dir.join(file);
         assert!(p.is_file(), "expected {} to be generated", p.display());
         assert!(
@@ -143,7 +149,8 @@ return M
 
     // 2. Verify a real v3 PushClient can query the cross-client reconstructible
     //    Host Block emitted by `host.luau` (`lyrel.emit_block`).
-    let mut rpc_client = PushClient::connect(&state_dir).expect("connect push client for host blocks");
+    let mut rpc_client =
+        PushClient::connect(&state_dir).expect("connect push client for host blocks");
     let host_blocks = rpc_client
         .list_host_blocks()
         .expect("list_host_blocks over v3");
@@ -162,7 +169,10 @@ return M
         let launch = Launch {
             argv: vec![exe.to_string_lossy().into_owned()],
             cwd: None,
-            size: Size { cols: 100, rows: 30 },
+            size: Size {
+                cols: 100,
+                rows: 30,
+            },
         };
         let ClientResponse::Opened(term) = client
             .request(ClientRequest::Open(launch))
@@ -171,16 +181,21 @@ return M
             panic!("expected Opened");
         };
         client
-            .attach(term, Size { cols: 100, rows: 30 }, None)
+            .attach(
+                term,
+                Size {
+                    cols: 100,
+                    rows: 30,
+                },
+                None,
+            )
             .expect("attach");
         let _ = client.send_input(b"custom-lint\n".to_vec());
 
         // Pump briefly to verify runtime stays healthy and responsive.
         let deadline = Instant::now() + Duration::from_millis(250);
         while Instant::now() < deadline {
-            if let Ok(Some(PushNotice::Display { .. })) =
-                client.next(Duration::from_millis(20))
-            {
+            if let Ok(Some(PushNotice::Display { .. })) = client.next(Duration::from_millis(20)) {
                 break;
             }
         }

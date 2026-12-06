@@ -27,11 +27,7 @@ pub(crate) fn resolve_runtime_dir(
     }
     if let Some(cfg) = config_dir {
         let base = PathBuf::from(cfg);
-        for candidate in [
-            base.join("next"),
-            base.join("next-terminal"),
-            base.clone(),
-        ] {
+        for candidate in [base.join("next"), base.join("next-terminal"), base.clone()] {
             if candidate.join(PUSH_ENDPOINT_FILE).exists() {
                 return Some(candidate);
             }
@@ -42,11 +38,7 @@ pub(crate) fn resolve_runtime_dir(
         return None;
     }
     if let Some(base) = lyrel_protocol::core::config::config_dir_path() {
-        for candidate in [
-            base.join("next"),
-            base.join("next-terminal"),
-            base.clone(),
-        ] {
+        for candidate in [base.join("next"), base.join("next-terminal"), base.clone()] {
             if candidate.join(PUSH_ENDPOINT_FILE).exists() {
                 return Some(candidate);
             }
@@ -154,8 +146,7 @@ pub(crate) fn maybe_connect(
 /// Parses a `BlockId` from an explicit CLI argument or `$LYREL_BLOCK_ID`.
 pub(crate) fn resolve_block_id(explicit: Option<&str>) -> Result<BlockId> {
     if let Some(raw) = explicit {
-        return Uuid::parse_str(raw.trim())
-            .with_context(|| format!("invalid Block UUID '{raw}'"));
+        return Uuid::parse_str(raw.trim()).with_context(|| format!("invalid Block UUID '{raw}'"));
     }
     if let Ok(env_id) = std::env::var("LYREL_BLOCK_ID")
         && !env_id.trim().is_empty()
@@ -226,7 +217,9 @@ pub(crate) fn render_rows_plain(rows: &[Row]) -> String {
             }
         }
         let trimmed = line.trim_end().to_owned();
-        if row.wrapped && let Some(prev) = lines.last_mut() {
+        if row.wrapped
+            && let Some(prev) = lines.last_mut()
+        {
             prev.push_str(&trimmed);
         } else {
             lines.push(trimmed);
@@ -249,7 +242,10 @@ pub(crate) fn capture_terminal_text(
     terminal: Terminal,
     scrollback: bool,
 ) -> Result<String> {
-    let viewport = Size { cols: 120, rows: 40 };
+    let viewport = Size {
+        cols: 120,
+        rows: 40,
+    };
     let _ = client.attach(terminal, viewport, None)?;
     // Wait for the initial Display frame pushed right after `Control::Attached`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -310,9 +306,7 @@ pub(crate) fn split_runtime_error(err: &anyhow::Error) -> (String, String) {
     let full = format!("{err:#}");
     if let Some((code, msg)) = full.split_once(": ")
         && !code.is_empty()
-        && code
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     {
         return (code.to_owned(), msg.to_owned());
     }

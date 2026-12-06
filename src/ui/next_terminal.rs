@@ -713,63 +713,66 @@ impl Render for NextTerminal {
             .when_some(self.error.clone(), |view, error| {
                 view.child(div().px_2().text_sm().text_color(theme.danger).child(error))
             })
-            .when(controlling && !self.pending_pty_confirms.is_empty(), |view| {
-                let mut stack = div()
-                    .id("next-pty-confirm-banner")
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(theme.warning)
-                    .bg(theme.secondary);
-                for req in self.pending_pty_confirms.clone() {
-                    let id_approve = format!("next-pty-confirm-approve-{}", req.confirm_id);
-                    let id_deny = format!("next-pty-confirm-deny-{}", req.confirm_id);
-                    let confirm_id = req.confirm_id;
-                    let submit_tag = if req.submit { " [Enter]" } else { "" };
-                    let summary = format!(
-                        "PTY injection request from {}{}: {}",
-                        req.sender_label, submit_tag, req.preview
-                    );
-                    stack = stack.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(summary)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(gpui_kit::SharedString::from(id_approve))
-                                            .primary()
-                                            .xsmall()
-                                            .label(message("Approve", "批准"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.respond_pty_confirm(confirm_id, true, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(gpui_kit::SharedString::from(id_deny))
-                                            .danger()
-                                            .xsmall()
-                                            .label(message("Deny", "拒绝"))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.respond_pty_confirm(confirm_id, false, cx);
-                                            })),
-                                    ),
-                            ),
-                    );
-                }
-                view.child(stack)
-            })
+            .when(
+                controlling && !self.pending_pty_confirms.is_empty(),
+                |view| {
+                    let mut stack = div()
+                        .id("next-pty-confirm-banner")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.warning)
+                        .bg(theme.secondary);
+                    for req in self.pending_pty_confirms.clone() {
+                        let id_approve = format!("next-pty-confirm-approve-{}", req.confirm_id);
+                        let id_deny = format!("next-pty-confirm-deny-{}", req.confirm_id);
+                        let confirm_id = req.confirm_id;
+                        let submit_tag = if req.submit { " [Enter]" } else { "" };
+                        let summary = format!(
+                            "PTY injection request from {}{}: {}",
+                            req.sender_label, submit_tag, req.preview
+                        );
+                        stack = stack.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(summary)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(id_approve))
+                                                .primary()
+                                                .xsmall()
+                                                .label(message("Approve", "批准"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.respond_pty_confirm(confirm_id, true, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(gpui_kit::SharedString::from(id_deny))
+                                                .danger()
+                                                .xsmall()
+                                                .label(message("Deny", "拒绝"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.respond_pty_confirm(confirm_id, false, cx);
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                    view.child(stack)
+                },
+            )
             .when(!self.tsp.is_empty(), |view| {
                 let commands = self.commands.clone();
                 let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {

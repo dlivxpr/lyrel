@@ -54,7 +54,12 @@ pub(super) fn execute(
                 let perms: Vec<String> = method
                     .permissions
                     .iter()
-                    .map(|p| serde_json::to_string(p).unwrap_or_default().trim_matches('"').to_owned())
+                    .map(|p| {
+                        serde_json::to_string(p)
+                            .unwrap_or_default()
+                            .trim_matches('"')
+                            .to_owned()
+                    })
                     .collect();
                 let idem = serde_json::to_string(&method.idempotency)
                     .unwrap_or_default()

@@ -111,8 +111,8 @@ impl WindowPluginRuntime {
                 },
             )
         } else {
-            let dir = lyrel_core::core::config::config_dir_path()
-                .unwrap_or_else(|| PathBuf::from("."));
+            let dir =
+                lyrel_core::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
             (dir, true, ShellRpcSnapshot::default())
         };
 
@@ -323,7 +323,11 @@ return M
 
             // Auto-generated read-only runtime-api/ exists without mutating user config.
             let api_dir = cfg.path().join("runtime-api");
-            for name in ["methods.openrpc.json", "layout.schema.json", "plugin.d.luau"] {
+            for name in [
+                "methods.openrpc.json",
+                "layout.schema.json",
+                "plugin.d.luau",
+            ] {
                 let p = api_dir.join(name);
                 assert!(p.is_file(), "expected {}", p.display());
                 assert!(fs::metadata(&p).unwrap().permissions().readonly());
@@ -455,12 +459,7 @@ return M
             ShellLayoutRuntime::install_for_dir(cx, cfg.path().to_path_buf(), true);
             let allow = cx.global::<ShellLayoutRuntime>().allow_user_plugins();
             assert!(!allow, "--safe-mode must disable user plugins");
-            WindowPluginRuntime::install_with_options(
-                cx,
-                cfg.path().to_path_buf(),
-                allow,
-                None,
-            );
+            WindowPluginRuntime::install_with_options(cx, cfg.path().to_path_buf(), allow, None);
             let rt = cx.global::<WindowPluginRuntime>();
             assert_eq!(rt.active_count(), 0);
             assert_eq!(rt.status("ui-badge"), None);

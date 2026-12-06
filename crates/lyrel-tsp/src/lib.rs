@@ -22,7 +22,9 @@ pub use budget::{
     BLOB_CAP_BYTES, CHUNK_STAGING_MAX_BYTES, CHUNK_TIMEOUT, DEFAULT_GLOBAL_BUDGET_BYTES,
     GlobalBudget, Limits, MAX_ACTIVE_NODES, SETTLED_BUDGET_BYTES,
 };
-pub use framing::{ReverseFraming, encode_event, encode_reply, encode_reverse, escape_c1_for_osc877};
+pub use framing::{
+    ReverseFraming, encode_event, encode_reply, encode_reverse, escape_c1_for_osc877,
+};
 pub use protocol::{
     CloseMsg, DEFAULT_APC_LIMIT, DEFAULT_CREDITS, Font, FrameMsg, MAX_BLOB_BYTES, Mode, OpenMsg,
     PROTOCOL_VERSION, ParsedApc, Region, SAFE_KINDS, SheetMsg, TERMINAL_FEATURES, WireNode,
@@ -463,8 +465,10 @@ impl TspEngine {
         // Chunk reassembly (`c=<id>`, optional `m=1`).
         if let Some(chunk_id) = parsed.param("c") {
             let more = parsed.param("m") == Some("1");
-            let entry = self.chunks.entry(chunk_id.to_owned()).or_insert_with(|| {
-                ChunkBuffer {
+            let entry = self
+                .chunks
+                .entry(chunk_id.to_owned())
+                .or_insert_with(|| ChunkBuffer {
                     verb: parsed.verb.to_owned(),
                     params: parsed
                         .params
@@ -474,8 +478,7 @@ impl TspEngine {
                         .collect(),
                     body: Vec::new(),
                     started: now,
-                }
-            });
+                });
             if entry.body.len().saturating_add(parsed.body.len()) > self.limits.chunk_staging_bytes
             {
                 self.chunks.remove(chunk_id);
@@ -908,7 +911,10 @@ mod tests {
         assert!(kinds.contains(&"col"));
         assert!(kinds.contains(&"card"));
         assert!(kinds.contains(&"button"));
-        assert!(!kinds.contains(&"web"), "web must be excluded by zero-trust");
+        assert!(
+            !kinds.contains(&"web"),
+            "web must be excluded by zero-trust"
+        );
         assert!(
             !kinds.contains(&"media"),
             "media must be excluded by zero-trust"
@@ -946,11 +952,8 @@ mod tests {
         let mut limits = Limits::default();
         limits.chunk_staging_bytes = 64;
         limits.chunk_timeout = Duration::from_millis(50);
-        let mut engine = TspEngine::with_limits(
-            ReverseFraming::Apc,
-            limits,
-            GlobalBudget::default_shared(),
-        );
+        let mut engine =
+            TspEngine::with_limits(ReverseFraming::Apc, limits, GlobalBudget::default_shared());
         let t0 = Instant::now();
         let o1 = engine.handle_apc(br#"o;c=1;m=1;{"id":"s1","#, 7, 80, t0);
         assert!(o1.updates.is_empty());
@@ -986,13 +989,15 @@ mod tests {
     fn evicting_settled_flow_surface_leaves_tombstone_at_anchor() {
         let mut limits = Limits::default();
         limits.settled_bytes = 1024;
-        let mut engine = TspEngine::with_limits(
-            ReverseFraming::Apc,
-            limits,
-            GlobalBudget::default_shared(),
-        );
+        let mut engine =
+            TspEngine::with_limits(ReverseFraming::Apc, limits, GlobalBudget::default_shared());
         let now = Instant::now();
-        engine.handle_apc(br#"o;{"id":"f1","mode":"flow","title":"first"}"#, 10, 80, now);
+        engine.handle_apc(
+            br#"o;{"id":"f1","mode":"flow","title":"first"}"#,
+            10,
+            80,
+            now,
+        );
         let big_text = "A".repeat(400);
         let frame1 = format!(
             r#"f;{{"sf":"f1","s":1,"ops":[["add","n1","main",null,{{"id":"n1","k":"text","p":{{"text":"{big_text}"}}}}]]}}"#
@@ -1000,14 +1005,24 @@ mod tests {
         engine.handle_apc(frame1.as_bytes(), 10, 80, now);
         engine.handle_apc(br#"x;{"id":"f1","keep":true}"#, 10, 80, now);
 
-        engine.handle_apc(br#"o;{"id":"f2","mode":"flow","title":"second"}"#, 25, 80, now);
+        engine.handle_apc(
+            br#"o;{"id":"f2","mode":"flow","title":"second"}"#,
+            25,
+            80,
+            now,
+        );
         let frame2 = format!(
             r#"f;{{"sf":"f2","s":1,"ops":[["add","n2","main",null,{{"id":"n2","k":"text","p":{{"text":"{big_text}"}}}}]]}}"#
         );
         engine.handle_apc(frame2.as_bytes(), 25, 80, now);
         let close2 = engine.handle_apc(br#"x;{"id":"f2","keep":true}"#, 25, 80, now);
 
-        assert!(close2.updates.iter().any(|u| u.surface_id == "f1" && u.payload["op"] == "tombstone"));
+        assert!(
+            close2
+                .updates
+                .iter()
+                .any(|u| u.surface_id == "f1" && u.payload["op"] == "tombstone")
+        );
         let f1 = engine.surface("f1").unwrap();
         assert!(f1.tombstone);
         assert_eq!(f1.anchor, 10);
@@ -1031,19 +1046,31 @@ mod tests {
         let observer = Uuid::from_u128(2);
 
         // No visible windows -> ack paused
-        assert!(engine.record_paint(controller, Some(controller), "s1", 1).is_none());
+        assert!(
+            engine
+                .record_paint(controller, Some(controller), "s1", 1)
+                .is_none()
+        );
 
         // Both visible -> observer paint ignored in favor of controller
         engine.set_window_visibility(controller, true);
         engine.set_window_visibility(observer, true);
-        assert!(engine.record_paint(observer, Some(controller), "s1", 1).is_none());
+        assert!(
+            engine
+                .record_paint(observer, Some(controller), "s1", 1)
+                .is_none()
+        );
         let ack = engine
             .record_paint(controller, Some(controller), "s1", 1)
             .expect("controller ack");
         assert!(std::str::from_utf8(&ack).unwrap().contains(r#""ev":"ack""#));
 
         // Duplicate ack for same seq is deduplicated
-        assert!(engine.record_paint(controller, Some(controller), "s1", 1).is_none());
+        assert!(
+            engine
+                .record_paint(controller, Some(controller), "s1", 1)
+                .is_none()
+        );
 
         // Next frame: controller hidden -> visible observer fallback emits ack
         engine.handle_apc(br#"f;{"sf":"s1","s":2,"ops":[]}"#, 1, 80, now);
@@ -1054,11 +1081,23 @@ mod tests {
         assert!(std::str::from_utf8(&ack2).unwrap().contains(r#""s":2"#));
 
         // Read-only observer cannot submit interaction events
-        assert!(engine
-            .encode_interaction_event(false, "s1", json!({"ev":"action","id":"b1","act":"click"}))
-            .is_err());
-        assert!(engine
-            .encode_interaction_event(true, "s1", json!({"ev":"action","id":"b1","act":"click"}))
-            .is_ok());
+        assert!(
+            engine
+                .encode_interaction_event(
+                    false,
+                    "s1",
+                    json!({"ev":"action","id":"b1","act":"click"})
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .encode_interaction_event(
+                    true,
+                    "s1",
+                    json!({"ev":"action","id":"b1","act":"click"})
+                )
+                .is_ok()
+        );
     }
 }

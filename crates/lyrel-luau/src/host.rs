@@ -182,7 +182,10 @@ impl HostPluginPool {
         let source = match std::fs::read_to_string(&script_path) {
             Ok(src) => src,
             Err(err) => {
-                self.insert_quarantined(plugin.manifest, format!("failed to read host script: {err}"));
+                self.insert_quarantined(
+                    plugin.manifest,
+                    format!("failed to read host script: {err}"),
+                );
                 return;
             }
         };
@@ -233,7 +236,10 @@ impl HostPluginPool {
                     tx: Mutex::new(is_active.then_some(tx)),
                     join: Mutex::new(Some(handle)),
                 });
-                self.workers.lock().unwrap().insert(plugin_id.clone(), worker);
+                self.workers
+                    .lock()
+                    .unwrap()
+                    .insert(plugin_id.clone(), worker);
                 if is_active {
                     self.enforce_global_memory_cap(&plugin_id);
                 }
@@ -455,7 +461,9 @@ impl HostPluginPool {
     fn enforce_global_memory_cap(&self, offender_id: &str) {
         let workers: Vec<(String, Arc<HostWorkerHandle>)> = {
             let map = self.workers.lock().unwrap();
-            map.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect()
+            map.iter()
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
         };
         let mut total = 0usize;
         for (_, worker) in &workers {
@@ -464,7 +472,10 @@ impl HostPluginPool {
             }
             if let Some(tx) = worker.tx.lock().unwrap().clone() {
                 let (reply_tx, reply_rx) = mpsc::channel();
-                if tx.send(WorkerCommand::MemoryUsage { reply: reply_tx }).is_ok() {
+                if tx
+                    .send(WorkerCommand::MemoryUsage { reply: reply_tx })
+                    .is_ok()
+                {
                     if let Ok(bytes) = reply_rx.recv_timeout(Duration::from_millis(20)) {
                         total = total.saturating_add(bytes);
                     }
@@ -606,9 +617,8 @@ fn run_host_worker(
                     match val {
                         Value::Nil => Ok(None),
                         Value::Table(tbl) => {
-                            let title: String = tbl
-                                .get("title")
-                                .unwrap_or_else(|_| lens_id.clone());
+                            let title: String =
+                                tbl.get("title").unwrap_or_else(|_| lens_id.clone());
                             let summary: String = tbl.get("summary").unwrap_or_default();
                             let mut lines = Vec::new();
                             if let Ok(lines_tbl) = tbl.get::<Table>("lines") {
@@ -658,7 +668,8 @@ fn install_host_api(
         let emit_block = lua.create_function(move |_, spec: Table| {
             if !allowed {
                 return Err(LuaError::RuntimeError(
-                    "capability denied: capabilities.host_blocks is false in plugin.toml".to_owned(),
+                    "capability denied: capabilities.host_blocks is false in plugin.toml"
+                        .to_owned(),
                 ));
             }
             let kind: String = spec.get("kind")?;

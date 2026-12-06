@@ -26,7 +26,13 @@ fn emit_osc7577_lyrel(marker: &str) {
         .into_owned();
     let token = PaneResumeToken::from_secret(secret);
     let argv = vec![exe, "--marker".into(), marker.to_owned()];
-    let seq = format_osc_7577_set(&token, std::process::id(), unix_now_secs(), Some(&cwd), &argv);
+    let seq = format_osc_7577_set(
+        &token,
+        std::process::id(),
+        unix_now_secs(),
+        Some(&cwd),
+        &argv,
+    );
     let mut out = io::stdout().lock();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.write_all(b"OSC7577_LYREL_SENT\r\n");
@@ -85,8 +91,8 @@ fn enable_raw_stdin() {
         let handle = GetStdHandle(STD_INPUT_HANDLE);
         let mut mode: u32 = 0;
         if GetConsoleMode(handle, &mut mode) != 0 {
-            let new_mode = (mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
-                | ENABLE_VIRTUAL_TERMINAL_INPUT;
+            let new_mode =
+                (mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT)) | ENABLE_VIRTUAL_TERMINAL_INPUT;
             let _ = SetConsoleMode(handle, new_mode);
         }
     }
@@ -216,10 +222,7 @@ fn main() {
             run_tsp_sendable();
         }
         Some("--short-exit") => {
-            let code = args
-                .get(1)
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
+            let code = args.get(1).and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
             let mut out = io::stdout().lock();
             let _ = out.write_all(b"SHORT_EXIT_START\r\n");
             let _ = out.flush();

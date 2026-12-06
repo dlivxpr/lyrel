@@ -92,7 +92,13 @@ pub fn check_plugin_dir(dir: &Path) -> PluginCheckReport {
     }
 
     if has_host_script {
-        validate_script(&host_path, &host_name, ScriptHalf::Host, &manifest, &mut diagnostics);
+        validate_script(
+            &host_path,
+            &host_name,
+            ScriptHalf::Host,
+            &manifest,
+            &mut diagnostics,
+        );
     }
     if has_window_script {
         validate_script(
@@ -186,8 +192,14 @@ fn validate_script(
     match half {
         ScriptHalf::Window => {
             let forbidden_tokens = [
-                ("lyrel.fs", "window.luau must not access direct filesystem APIs"),
-                ("lyrel.net", "window.luau must not access direct network APIs"),
+                (
+                    "lyrel.fs",
+                    "window.luau must not access direct filesystem APIs",
+                ),
+                (
+                    "lyrel.net",
+                    "window.luau must not access direct network APIs",
+                ),
                 ("lyrel.process", "window.luau must not spawn processes"),
                 ("io.", "window.luau has no direct Lua io library"),
                 ("os.execute", "window.luau has no direct Lua os.execute"),
@@ -511,9 +523,7 @@ fn lint_strict_mode(source: &str, rel_name: &str, diagnostics: &mut Vec<PluginDi
                         severity: DiagnosticSeverity::Error,
                         file: rel_name.to_owned(),
                         line: Some(line_no),
-                        message: format!(
-                            "call to undeclared global `{ident}` under `--!strict`"
-                        ),
+                        message: format!("call to undeclared global `{ident}` under `--!strict`"),
                     });
                 }
                 continue;
@@ -546,11 +556,7 @@ fn lint_strict_mode(source: &str, rel_name: &str, diagnostics: &mut Vec<PluginDi
     }
 }
 
-fn run_optional_luau_analyze(
-    path: &Path,
-    rel_name: &str,
-    diagnostics: &mut Vec<PluginDiagnostic>,
-) {
+fn run_optional_luau_analyze(path: &Path, rel_name: &str, diagnostics: &mut Vec<PluginDiagnostic>) {
     let Ok(output) = Command::new("luau-analyze").arg(path).output() else {
         // `luau-analyze` is optional; built-in offline strict lints already ran.
         return;

@@ -31,8 +31,7 @@ pub(super) fn run(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(mut client) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
     {
         return run_next_v3(args, json_mode, &mut client);
     }
@@ -44,7 +43,10 @@ fn run_next_v3(
     json_mode: bool,
     client: &mut lyrel_client::PushClient,
 ) -> Result<Outcome> {
-    let size = Size { cols: 120, rows: 40 };
+    let size = Size {
+        cols: 120,
+        rows: 40,
+    };
     let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(Launch {
         argv: args.cmd,
         cwd: args.cwd,
@@ -102,7 +104,11 @@ fn run_next_v3(
         Some(c) => (c, true),
         None => (1, false),
     };
-    let human = if json_mode { String::new() } else { output.clone() };
+    let human = if json_mode {
+        String::new()
+    } else {
+        output.clone()
+    };
     Ok(Outcome::Exit(
         code,
         Report {
@@ -212,8 +218,7 @@ pub(super) fn exec(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(mut client) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
     {
         return exec_next_v3(args, &mut client);
     }
@@ -227,7 +232,9 @@ fn exec_next_v3(args: ExecArgs, client: &mut lyrel_client::PushClient) -> Result
     let confirm_id = args
         .confirm_id
         .as_deref()
-        .map(|raw| Uuid::parse_str(raw.trim()).with_context(|| format!("invalid --confirm-id '{raw}'")))
+        .map(|raw| {
+            Uuid::parse_str(raw.trim()).with_context(|| format!("invalid --confirm-id '{raw}'"))
+        })
         .transpose()?;
 
     // Baseline cursor before submitting command line.

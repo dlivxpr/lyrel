@@ -146,7 +146,10 @@ fn validator_catches_schema_region_component_size_and_duplicate_slot_errors() {
     assert!(codes.contains(&"E_EMPTY_NAME"), "codes: {codes:?}");
     assert!(codes.contains(&"E_UNKNOWN_REGION"), "codes: {codes:?}");
     assert!(codes.contains(&"E_CANVAS_HIDDEN"), "codes: {codes:?}");
-    assert!(codes.contains(&"E_WRONG_REGION_COMPONENT"), "codes: {codes:?}");
+    assert!(
+        codes.contains(&"E_WRONG_REGION_COMPONENT"),
+        "codes: {codes:?}"
+    );
     assert!(codes.contains(&"E_UNKNOWN_COMPONENT"), "codes: {codes:?}");
     assert!(codes.contains(&"E_DUPLICATE_SLOT_ID"), "codes: {codes:?}");
     assert!(codes.contains(&"E_INVALID_SIZE"), "codes: {codes:?}");

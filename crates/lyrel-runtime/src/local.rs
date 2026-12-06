@@ -546,12 +546,8 @@ impl Local {
                     self.safe_checkpoint = None;
                 }
             } else if safe != 0 || self.safe_checkpoint.is_none() {
-                self.pending.extend(self.grid.feed(
-                    start,
-                    &bytes[..safe],
-                    reply,
-                    surface_issue,
-                ));
+                self.pending
+                    .extend(self.grid.feed(start, &bytes[..safe], reply, surface_issue));
                 if self.splitter.is_ground() && !self.tsp.has_open_chunk() {
                     self.safe_checkpoint = self.checkpoint_at(Position {
                         next_needed: start + safe as u64,
@@ -606,109 +602,105 @@ impl Local {
                                 let room = crate::lens::MAX_LENS_CAPTURE_BYTES
                                     .saturating_sub(output.len());
                                 if room > 0 {
-                                    output.extend_from_slice(
-                                        &seg_bytes[..seg_bytes.len().min(room)],
-                                    );
+                                    output
+                                        .extend_from_slice(&seg_bytes[..seg_bytes.len().min(room)]);
                                 }
                             }
                         }
                         CommandPhase::Idle => {}
                     }
                 }
-                crate::splitter::Segment::Osc133 { event, .. } => {
-                    match event {
-                        crate::splitter::Osc133Event::PromptStart => {
-                            self.command_phase = CommandPhase::Idle;
+                crate::splitter::Segment::Osc133 { event, .. } => match event {
+                    crate::splitter::Osc133Event::PromptStart => {
+                        self.command_phase = CommandPhase::Idle;
+                    }
+                    crate::splitter::Osc133Event::CommandStart { cmdline } => {
+                        self.command_phase = CommandPhase::PromptInput {
+                            buf: Vec::new(),
+                            explicit_cmdline: cmdline,
+                        };
+                    }
+                    crate::splitter::Osc133Event::CommandExecuted { cmdline } => {
+                        let prev = std::mem::take(&mut self.command_phase);
+                        let resolved = cmdline.or_else(|| match prev {
+                            CommandPhase::PromptInput {
+                                buf,
+                                explicit_cmdline,
+                            } => explicit_cmdline.or_else(|| {
+                                let text = String::from_utf8_lossy(&buf);
+                                let clean = crate::lens::strip_ansi(&text);
+                                let trimmed = clean.trim();
+                                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                            }),
+                            _ => None,
+                        });
+                        let start_anchor = self.grid.cursor_anchor();
+                        let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
+                        self.command_phase = CommandPhase::Executing {
+                            cmdline: resolved.unwrap_or_default(),
+                            start_anchor,
+                            output: Vec::new(),
+                            aborted_interactive: in_alt,
+                        };
+                        for ev in self.agent.observe_osc133_running(self.entry.terminal) {
+                            self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
                         }
-                        crate::splitter::Osc133Event::CommandStart { cmdline } => {
-                            self.command_phase = CommandPhase::PromptInput {
-                                buf: Vec::new(),
-                                explicit_cmdline: cmdline,
-                            };
-                        }
-                        crate::splitter::Osc133Event::CommandExecuted { cmdline } => {
-                            let prev = std::mem::take(&mut self.command_phase);
-                            let resolved = cmdline.or_else(|| match prev {
-                                CommandPhase::PromptInput {
-                                    buf,
-                                    explicit_cmdline,
-                                } => explicit_cmdline.or_else(|| {
-                                    let text = String::from_utf8_lossy(&buf);
-                                    let clean = crate::lens::strip_ansi(&text);
-                                    let trimmed = clean.trim();
-                                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
-                                }),
-                                _ => None,
-                            });
-                            let start_anchor = self.grid.cursor_anchor();
-                            let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
-                            self.command_phase = CommandPhase::Executing {
-                                cmdline: resolved.unwrap_or_default(),
-                                start_anchor,
-                                output: Vec::new(),
-                                aborted_interactive: in_alt,
-                            };
-                            for ev in self.agent.observe_osc133_running(self.entry.terminal) {
+                    }
+                    crate::splitter::Osc133Event::CommandFinished { exit_code } => {
+                        let prev = std::mem::take(&mut self.command_phase);
+                        if let CommandPhase::Executing {
+                            cmdline,
+                            start_anchor,
+                            output,
+                            aborted_interactive,
+                        } = prev
+                        {
+                            let end_anchor = self.grid.cursor_anchor().max(start_anchor);
+                            self.journal.push(lyrel_wire::push::Change::CommandBoundary(
+                                lyrel_wire::push::CommandBoundary {
+                                    start_anchor,
+                                    end_anchor,
+                                    cmdline: cmdline.clone(),
+                                    exit_code,
+                                },
+                            ));
+                            for ev in self
+                                .agent
+                                .observe_osc133_finished(self.entry.terminal, exit_code)
+                            {
                                 self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
                             }
-                        }
-                        crate::splitter::Osc133Event::CommandFinished { exit_code } => {
-                            let prev = std::mem::take(&mut self.command_phase);
-                            if let CommandPhase::Executing {
-                                cmdline,
-                                start_anchor,
-                                output,
-                                aborted_interactive,
-                            } = prev
-                            {
-                                let end_anchor = self.grid.cursor_anchor().max(start_anchor);
-                                self.journal.push(lyrel_wire::push::Change::CommandBoundary(
-                                    lyrel_wire::push::CommandBoundary {
-                                        start_anchor,
-                                        end_anchor,
-                                        cmdline: cmdline.clone(),
-                                        exit_code,
-                                    },
-                                ));
-                                for ev in self
-                                    .agent
-                                    .observe_osc133_finished(self.entry.terminal, exit_code)
-                                {
-                                    self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
-                                }
-                                let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
-                                if !aborted_interactive && !in_alt && !cmdline.is_empty() {
-                                    let text = String::from_utf8_lossy(&output);
-                                    let ctx = crate::lens::CommandContext {
-                                        cmdline: &cmdline,
-                                        output: &text,
-                                        exit_code,
-                                        start_anchor,
-                                        end_anchor,
-                                    };
-                                    self.lens_seq += 1;
-                                    let surface_id = format!("lens:{}", self.lens_seq);
-                                    let surface = self
-                                        .lens_registry
-                                        .read()
-                                        .unwrap()
-                                        .build_flow_surface(surface_id, &ctx);
-                                    if let Some(surface) = surface {
-                                        let updates = self.tsp.install_lens_surface(surface);
-                                        for update in updates {
-                                            self.surface_seq += 1;
-                                            self.surface_journal
-                                                .push_back((self.surface_seq, update));
-                                            while self.surface_journal.len() > 256 {
-                                                self.surface_journal.pop_front();
-                                            }
+                            let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
+                            if !aborted_interactive && !in_alt && !cmdline.is_empty() {
+                                let text = String::from_utf8_lossy(&output);
+                                let ctx = crate::lens::CommandContext {
+                                    cmdline: &cmdline,
+                                    output: &text,
+                                    exit_code,
+                                    start_anchor,
+                                    end_anchor,
+                                };
+                                self.lens_seq += 1;
+                                let surface_id = format!("lens:{}", self.lens_seq);
+                                let surface = self
+                                    .lens_registry
+                                    .read()
+                                    .unwrap()
+                                    .build_flow_surface(surface_id, &ctx);
+                                if let Some(surface) = surface {
+                                    let updates = self.tsp.install_lens_surface(surface);
+                                    for update in updates {
+                                        self.surface_seq += 1;
+                                        self.surface_journal.push_back((self.surface_seq, update));
+                                        while self.surface_journal.len() > 256 {
+                                            self.surface_journal.pop_front();
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
+                },
                 crate::splitter::Segment::Osc7501 { end, body, .. } => {
                     match self.program_status.handle_osc7501(&body) {
                         crate::program_status::Osc7501Outcome::Ignored => {}
@@ -718,9 +710,8 @@ impl Local {
                             }
                         }
                         crate::program_status::Osc7501Outcome::Updated(snapshot) => {
-                            let lc_events = self
-                                .agent
-                                .observe_osc7501(self.entry.terminal, &snapshot);
+                            let lc_events =
+                                self.agent.observe_osc7501(self.entry.terminal, &snapshot);
                             self.journal
                                 .push(lyrel_wire::push::Change::ProgramStatus(snapshot));
                             for ev in lc_events {
@@ -1416,7 +1407,9 @@ impl Local {
 }
 
 fn contains_alt_screen_enter(bytes: &[u8]) -> bool {
-    bytes.windows(8).any(|w| w == b"\x1b[?1049h" || w == b"\x1b[?1047h")
+    bytes
+        .windows(8)
+        .any(|w| w == b"\x1b[?1049h" || w == b"\x1b[?1047h")
         || bytes.windows(6).any(|w| w == b"\x1b[?47h")
 }
 

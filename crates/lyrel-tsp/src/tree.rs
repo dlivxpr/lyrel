@@ -225,7 +225,9 @@ impl Surface {
         op: &Value,
         remaining_active_nodes: &mut usize,
     ) -> Result<(), String> {
-        let arr = op.as_array().ok_or_else(|| "op must be a JSON array".to_owned())?;
+        let arr = op
+            .as_array()
+            .ok_or_else(|| "op must be a JSON array".to_owned())?;
         let tag = arr
             .first()
             .and_then(Value::as_str)

@@ -3,9 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use lyrel_wire::agent::PtyTokenScope;
-use lyrel_wire::workspace::{
-    Axis, Block, UnknownBlock, WorkspaceMutation, WorkspaceOp,
-};
+use lyrel_wire::workspace::{Axis, Block, UnknownBlock, WorkspaceMutation, WorkspaceOp};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -66,7 +64,9 @@ pub(super) fn execute(
                 .with_context(|| format!("invalid workspace UUID '{workspace_id}'"))?;
             let anchor = anchor
                 .as_deref()
-                .map(|s| Uuid::parse_str(s.trim()).with_context(|| format!("invalid anchor UUID '{s}'")))
+                .map(|s| {
+                    Uuid::parse_str(s.trim()).with_context(|| format!("invalid anchor UUID '{s}'"))
+                })
                 .transpose()?;
             let new_block_id = match block_id {
                 Some(s) => Uuid::parse_str(s.trim())
@@ -207,7 +207,10 @@ pub(super) fn execute(
                 };
                 let grant = client.grant_pty_token(scope, ttl)?;
                 report(
-                    format!("granted PTY token {} secret={}\n", grant.token_id, grant.secret),
+                    format!(
+                        "granted PTY token {} secret={}\n",
+                        grant.token_id, grant.secret
+                    ),
                     serde_json::to_value(&grant)?,
                 )
             }

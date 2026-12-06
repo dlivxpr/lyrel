@@ -160,7 +160,9 @@ fn v2_client_connects_to_v3_server_and_cannot_use_surface() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-    client.send(CONTROL, &serde_json::json!({"ping": 1})).unwrap();
+    client
+        .send(CONTROL, &serde_json::json!({"ping": 1}))
+        .unwrap();
     client.read_timeout(Duration::from_secs(3)).unwrap();
     let reply = loop {
         if let Some((ch, bytes)) = client.receive().unwrap() {
@@ -180,12 +182,19 @@ fn v3_client_falls_back_cleanly_to_v2_only_server() {
     let server = thread::spawn(move || {
         // First connection attempt is v3 -> v2-only server rejects it.
         let (stream1, _) = listener.accept().unwrap();
-        assert!(server_endpoint.accept_push_version(stream1, VERSION_V2).is_err());
+        assert!(
+            server_endpoint
+                .accept_push_version(stream1, VERSION_V2)
+                .is_err()
+        );
         // Second connection attempt is v2 fallback -> v2-only server accepts it.
         let (stream2, _) = listener.accept().unwrap();
-        let mut mux = server_endpoint.accept_push_version(stream2, VERSION_V2).unwrap();
+        let mut mux = server_endpoint
+            .accept_push_version(stream2, VERSION_V2)
+            .unwrap();
         assert_eq!(mux.version(), VERSION_V2);
-        mux.send(CONTROL, &serde_json::json!({"rollback": "v2"})).unwrap();
+        mux.send(CONTROL, &serde_json::json!({"rollback": "v2"}))
+            .unwrap();
     });
 
     let mut client = endpoint.connect_push().unwrap();

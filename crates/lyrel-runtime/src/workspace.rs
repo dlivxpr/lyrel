@@ -267,11 +267,10 @@ impl Workspaces {
                 mutation.operation,
             ) {
                 Ok(()) => {
-                    stored.layout.layout_rev = stored
-                        .layout
-                        .layout_rev
-                        .checked_add(1)
-                        .ok_or_else(|| anyhow::anyhow!("workspace layout revision exhausted"))?;
+                    stored.layout.layout_rev =
+                        stored.layout.layout_rev.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!("workspace layout revision exhausted")
+                        })?;
                     ReceiptOutcome::Applied
                 }
                 Err(reason) => ReceiptOutcome::Invalid { reason },

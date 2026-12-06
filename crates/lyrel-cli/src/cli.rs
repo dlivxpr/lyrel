@@ -87,7 +87,9 @@ pub enum ApiCmd {
         #[arg(value_name = "METHOD")]
         method: String,
     },
-    #[command(about = "Export read-only runtime-api/ (methods.openrpc.json, layout.schema.json, plugin.d.luau)")]
+    #[command(
+        about = "Export read-only runtime-api/ (methods.openrpc.json, layout.schema.json, plugin.d.luau)"
+    )]
     Export {
         #[arg(
             long,
@@ -106,7 +108,9 @@ pub struct PluginArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PluginCmd {
-    #[command(about = "Validate a plugin directory (plugin.toml and --!strict Luau scripts) offline")]
+    #[command(
+        about = "Validate a plugin directory (plugin.toml and --!strict Luau scripts) offline"
+    )]
     Check {
         #[arg(value_name = "DIR")]
         dir: std::path::PathBuf,
@@ -224,7 +228,9 @@ pub enum BlockCmd {
         #[arg(long, value_name = "WORKSPACE_ID")]
         ws: Option<String>,
     },
-    #[command(about = "Atomically split an anchor Block (or create the root Block) with op_id idempotency")]
+    #[command(
+        about = "Atomically split an anchor Block (or create the root Block) with op_id idempotency"
+    )]
     Split {
         #[arg(value_name = "WORKSPACE_ID")]
         workspace_id: String,
@@ -279,7 +285,10 @@ pub enum BlockCmd {
         #[arg(long, value_name = "REV")]
         expected_rev: Option<u64>,
     },
-    #[command(subcommand, about = "Manage revocable scoped PTY injection authorization tokens")]
+    #[command(
+        subcommand,
+        about = "Manage revocable scoped PTY injection authorization tokens"
+    )]
     PtyToken(PtyTokenCmd),
 }
 
@@ -323,7 +332,9 @@ pub enum Command {
     #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
     Api(ApiArgs),
 
-    #[command(about = "Run the four-permission stdio JSON-RPC 2.0 MCP server backed by Next runtime")]
+    #[command(
+        about = "Run the four-permission stdio JSON-RPC 2.0 MCP server backed by Next runtime"
+    )]
     Mcp(McpArgs),
 
     #[command(about = "Deliver, read, and acknowledge per-Block Agent Inbox messages (Next v3)")]
@@ -332,13 +343,17 @@ pub enum Command {
     #[command(about = "Manage Next v3 host-owned workspace Blocks and PTY injection tokens")]
     Block(BlockArgs),
 
-    #[command(about = "Validate declarative layouts offline or inspect live Next v3 workspace layouts")]
+    #[command(
+        about = "Validate declarative layouts offline or inspect live Next v3 workspace layouts"
+    )]
     Layout(LayoutArgs),
 
     #[command(about = "Validate Dual-Half Luau plugins offline")]
     Plugin(PluginArgs),
 
-    #[command(about = "Capture a deterministic offscreen PNG screenshot of a declarative workbench layout")]
+    #[command(
+        about = "Capture a deterministic offscreen PNG screenshot of a declarative workbench layout"
+    )]
     Shot(ShotArgs),
 
     #[command(about = "Start a pane running a command, stream it, pass through the exit code")]

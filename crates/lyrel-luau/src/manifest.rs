@@ -184,7 +184,10 @@ pub fn parse_manifest(raw: &str) -> Result<PluginManifest, Vec<PluginDiagnostic>
             "capabilities.process_exec",
             &manifest.capabilities.process_exec,
         ),
-        ("capabilities.rpc_methods", &manifest.capabilities.rpc_methods),
+        (
+            "capabilities.rpc_methods",
+            &manifest.capabilities.rpc_methods,
+        ),
     ] {
         for entry in entries {
             if entry.trim().is_empty() {
@@ -281,9 +284,9 @@ pub fn load_discovered_plugin(dir: &Path) -> Result<DiscoveredPlugin, Vec<Plugin
 fn is_valid_plugin_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
         && !id.starts_with('.')
 }
 

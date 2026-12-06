@@ -92,7 +92,11 @@ fn cli_api_export_writes_readonly_runtime_api_and_shot_renders_deterministic_png
         .expect("run lyrel api export");
     assert!(export_out.status.success());
     let api_dir = dir.path().join("runtime-api");
-    for name in ["methods.openrpc.json", "layout.schema.json", "plugin.d.luau"] {
+    for name in [
+        "methods.openrpc.json",
+        "layout.schema.json",
+        "plugin.d.luau",
+    ] {
         let p = api_dir.join(name);
         assert!(p.is_file(), "missing {}", p.display());
         assert!(fs::metadata(&p).unwrap().permissions().readonly());
@@ -105,14 +109,7 @@ fn cli_api_export_writes_readonly_runtime_api_and_shot_renders_deterministic_png
     for target in [&shot1, &shot2] {
         let out = Command::new(lyrel_bin())
             .args([
-                "--json",
-                "shot",
-                "--layout",
-                "default",
-                "--width",
-                "640",
-                "--height",
-                "360",
+                "--json", "shot", "--layout", "default", "--width", "640", "--height", "360",
                 "--out",
             ])
             .arg(target)

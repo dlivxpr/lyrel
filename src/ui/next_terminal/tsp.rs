@@ -216,13 +216,13 @@ impl TspSurfaceStore {
                 }
             }
             "frame" => {
-                let surface = self
-                    .surfaces
-                    .entry(surface_id.clone())
-                    .or_insert_with(|| RenderedSurface {
-                        id: surface_id.clone(),
-                        ..Default::default()
-                    });
+                let surface =
+                    self.surfaces
+                        .entry(surface_id.clone())
+                        .or_insert_with(|| RenderedSurface {
+                            id: surface_id.clone(),
+                            ..Default::default()
+                        });
                 surface.seq = surface.seq.max(seq);
                 if let Some(listen) = payload.get("listen").and_then(Value::as_bool) {
                     surface.listen = listen;
@@ -379,11 +379,7 @@ fn insert_into_tree(
     false
 }
 
-fn update_node(
-    list: &mut [RenderedNode],
-    id: &str,
-    mut f: impl FnMut(&mut RenderedNode),
-) -> bool {
+fn update_node(list: &mut [RenderedNode], id: &str, mut f: impl FnMut(&mut RenderedNode)) -> bool {
     for item in list {
         if item.id == id {
             f(item);
@@ -523,14 +519,12 @@ fn render_single_surface(
         .when(surface.mode == SurfaceMode::Screen, |el| el.flex_1());
 
     if surface.title.is_some() || is_lens {
-        let title_text = surface
-            .title
-            .clone()
-            .unwrap_or_else(|| surface.id.clone());
-        let mut header_right = div().flex().items_center().gap_2().child(format!(
-            "{mode_label} · #{}",
-            surface.anchor
-        ));
+        let title_text = surface.title.clone().unwrap_or_else(|| surface.id.clone());
+        let mut header_right = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(format!("{mode_label} · #{}", surface.anchor));
         if is_lens {
             let sf_id = surface.id.clone();
             let toggle_label = if folded {

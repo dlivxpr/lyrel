@@ -262,7 +262,15 @@ fn cli_core_commands_operate_end_to_end_against_next_v3_runtime() {
     // 7. Grant a revocable PTY token via `lyrel block pty-token grant`, then `--inject-pty --submit` succeeds!
     let token_grant = run_cli_json(
         &rt.state,
-        &["block", "pty-token", "grant", "--block", block_id, "--ttl", "60"],
+        &[
+            "block",
+            "pty-token",
+            "grant",
+            "--block",
+            block_id,
+            "--ttl",
+            "60",
+        ],
     );
     let secret = token_grant["secret"].as_str().unwrap().to_owned();
 
@@ -416,10 +424,7 @@ fn lyrel_mcp_enforces_four_way_permissions_default_filtering_and_explicit_scope_
 
     let tools_resp = default_mcp.call(2, "tools/list", json!({}));
     let tools = tools_resp["result"]["tools"].as_array().unwrap();
-    let tool_names: Vec<&str> = tools
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
 
     // Default scopes MUST expose read_status & deliver_inbox tools:
     assert!(tool_names.contains(&"api.list"));

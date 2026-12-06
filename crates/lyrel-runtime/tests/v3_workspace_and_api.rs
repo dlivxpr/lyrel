@@ -141,7 +141,10 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
         .unwrap()
         .expect("workspace.split_block descriptor");
     assert_eq!(split_desc.idempotency, Idempotency::OpId);
-    assert_eq!(split_desc.permissions, vec![PermissionScope::MutateWorkspace]);
+    assert_eq!(
+        split_desc.permissions,
+        vec![PermissionScope::MutateWorkspace]
+    );
     assert!(v3.api_describe("does.not.exist").unwrap().is_none());
 
     drop(v2);
@@ -497,8 +500,7 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
 
     // Restart the remote host's runtime to prove durable host-owned authority.
     remote_runtime.shutdown(remote_state.path());
-    let remote_runtime_restarted =
-        TestRuntime::start(remote_state.path(), Some("remote-devbox-1"));
+    let remote_runtime_restarted = TestRuntime::start(remote_state.path(), Some("remote-devbox-1"));
 
     // Device 2 connects to the remote host and observes exact layout + receipts.
     let mut device_2 = PushClient::connect(remote_state.path()).unwrap();
@@ -519,7 +521,10 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
             ..
         })
     ));
-    assert_eq!(roamed.root.as_ref().unwrap().block_ids(), vec![block_a, block_b]);
+    assert_eq!(
+        roamed.root.as_ref().unwrap().block_ids(),
+        vec![block_a, block_b]
+    );
     assert_eq!(
         device_2.workspace_receipt(remote_ws, op_a).unwrap(),
         Some(ra)

@@ -37,8 +37,7 @@ pub(super) fn wait(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(mut client) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
     {
         return wait_next_v3(args, &mut client);
     }

@@ -18,8 +18,7 @@ pub(super) fn send(
     ctx: &Context,
     backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    if let Some(mut client) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
+    if let Some(mut client) = next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())?
     {
         return send_next_v3(args, &mut client);
     }
@@ -62,10 +61,16 @@ fn send_next_v3(args: SendArgs, client: &mut lyrel_client::PushClient) -> Result
     let confirm_id = args
         .confirm_id
         .as_deref()
-        .map(|raw| Uuid::parse_str(raw.trim()).with_context(|| format!("invalid --confirm-id '{raw}'")))
+        .map(|raw| {
+            Uuid::parse_str(raw.trim()).with_context(|| format!("invalid --confirm-id '{raw}'"))
+        })
         .transpose()?;
 
-    let mode = if args.inject_pty || args.pty_token.is_some() || confirm_id.is_some() || (submit && !args.draft) {
+    let mode = if args.inject_pty
+        || args.pty_token.is_some()
+        || confirm_id.is_some()
+        || (submit && !args.draft)
+    {
         SendMode::InjectPty {
             submit,
             token: args.pty_token.clone(),

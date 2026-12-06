@@ -33,7 +33,9 @@ pub(super) fn execute(
             let (message_id, dropped_count, sender) =
                 client.inbox_deliver(block_id, body, kind, metadata_val)?;
             report(
-                format!("delivered message #{message_id} to {block_id} (dropped: {dropped_count})\n"),
+                format!(
+                    "delivered message #{message_id} to {block_id} (dropped: {dropped_count})\n"
+                ),
                 json!({
                     "block_id": block_id,
                     "message_id": message_id,

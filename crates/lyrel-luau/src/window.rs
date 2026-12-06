@@ -297,7 +297,10 @@ impl WindowPluginHost {
             .get_mut(plugin_id)
             .ok_or_else(|| anyhow!("unknown window plugin {plugin_id:?}"))?;
         if !matches!(entry.status, WindowPluginStatus::Active) {
-            bail!("window plugin {plugin_id:?} is not active ({:?})", entry.status);
+            bail!(
+                "window plugin {plugin_id:?} is not active ({:?})",
+                entry.status
+            );
         }
 
         let start = Instant::now();
@@ -440,8 +443,7 @@ fn install_window_api(
                 "window RPC channel is not connected".to_owned(),
             ));
         };
-        let reply = handler(&plugin_id, &method, params_json)
-            .map_err(LuaError::RuntimeError)?;
+        let reply = handler(&plugin_id, &method, params_json).map_err(LuaError::RuntimeError)?;
         lua.to_value(&reply)
     })?;
 

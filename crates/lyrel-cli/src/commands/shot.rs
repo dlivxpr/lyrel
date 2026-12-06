@@ -122,7 +122,11 @@ fn load_validated_layout(path: &Path) -> Result<(ShellLayout, String)> {
         .with_context(|| format!("reading layout {}", path.display()))?;
     let (parsed, report) = validate_layout_str(&raw);
     let layout = parsed.ok_or_else(|| {
-        anyhow::anyhow!("invalid layout {}: {:?}", path.display(), report.diagnostics)
+        anyhow::anyhow!(
+            "invalid layout {}: {:?}",
+            path.display(),
+            report.diagnostics
+        )
     })?;
     Ok((layout, path.display().to_string()))
 }
@@ -147,7 +151,9 @@ fn resolve_layout(name: Option<&str>, config_dir: Option<&Path>) -> Result<(Shel
             return Ok((ShellLayout::builtin_default(), "builtin:default".to_owned()));
         }
         let dir = base_dir.ok_or_else(|| {
-            anyhow::anyhow!("unable to locate config directory for layout {spec:?}; pass --config-dir")
+            anyhow::anyhow!(
+                "unable to locate config directory for layout {spec:?}; pass --config-dir"
+            )
         })?;
         let candidate = dir.join("layouts").join(format!("{spec}.json"));
         return load_validated_layout(&candidate);
@@ -243,14 +249,30 @@ fn render_shell_layout_rgba(layout: &ShellLayout, width: u32, height: u32) -> Ve
     if title_h > 0 {
         fb.fill_rect(0, 0, width, title_h, [0x1C, 0x20, 0x28, 0xFF]);
         fb.stroke_rect(0, 0, width, title_h, border);
-        draw_slot_pills(&mut fb, 12, 8, width.saturating_sub(24), title_h.saturating_sub(16), &title_spec.slots, true);
+        draw_slot_pills(
+            &mut fb,
+            12,
+            8,
+            width.saturating_sub(24),
+            title_h.saturating_sub(16),
+            &title_spec.slots,
+            true,
+        );
     }
 
     if status_h > 0 {
         let sy = height.saturating_sub(status_h);
         fb.fill_rect(0, sy, width, status_h, [0x18, 0x1C, 0x24, 0xFF]);
         fb.stroke_rect(0, sy, width, status_h, border);
-        draw_slot_pills(&mut fb, 8, sy + 4, width.saturating_sub(16), status_h.saturating_sub(8), &status_spec.slots, true);
+        draw_slot_pills(
+            &mut fb,
+            8,
+            sy + 4,
+            width.saturating_sub(16),
+            status_h.saturating_sub(8),
+            &status_spec.slots,
+            true,
+        );
     }
 
     let sidebar_spec = layout.region(ShellRegionId::Sidebar);
@@ -272,21 +294,51 @@ fn render_shell_layout_rgba(layout: &ShellLayout, width: u32, height: u32) -> Ve
     if sidebar_w > 0 {
         fb.fill_rect(0, body_y, sidebar_w, body_h, [0x18, 0x1B, 0x22, 0xFF]);
         fb.stroke_rect(0, body_y, sidebar_w, body_h, border);
-        draw_slot_pills(&mut fb, 10, body_y + 10, sidebar_w.saturating_sub(20), body_h.saturating_sub(20), &sidebar_spec.slots, false);
+        draw_slot_pills(
+            &mut fb,
+            10,
+            body_y + 10,
+            sidebar_w.saturating_sub(20),
+            body_h.saturating_sub(20),
+            &sidebar_spec.slots,
+            false,
+        );
     }
 
     if canvas_w > 0 {
-        fb.fill_rect(sidebar_w, body_y, canvas_w, body_h, [0x11, 0x13, 0x18, 0xFF]);
+        fb.fill_rect(
+            sidebar_w,
+            body_y,
+            canvas_w,
+            body_h,
+            [0x11, 0x13, 0x18, 0xFF],
+        );
         fb.stroke_rect(sidebar_w, body_y, canvas_w, body_h, border);
         let canvas_spec = layout.region(ShellRegionId::Canvas);
-        draw_slot_pills(&mut fb, sidebar_w + 16, body_y + 16, canvas_w.saturating_sub(32), body_h.saturating_sub(32), &canvas_spec.slots, false);
+        draw_slot_pills(
+            &mut fb,
+            sidebar_w + 16,
+            body_y + 16,
+            canvas_w.saturating_sub(32),
+            body_h.saturating_sub(32),
+            &canvas_spec.slots,
+            false,
+        );
     }
 
     if right_w > 0 {
         let rx = sidebar_w + canvas_w;
         fb.fill_rect(rx, body_y, right_w, body_h, [0x19, 0x1D, 0x25, 0xFF]);
         fb.stroke_rect(rx, body_y, right_w, body_h, border);
-        draw_slot_pills(&mut fb, rx + 10, body_y + 10, right_w.saturating_sub(20), body_h.saturating_sub(20), &right_spec.slots, false);
+        draw_slot_pills(
+            &mut fb,
+            rx + 10,
+            body_y + 10,
+            right_w.saturating_sub(20),
+            body_h.saturating_sub(20),
+            &right_spec.slots,
+            false,
+        );
     }
 
     fb.rgba
@@ -319,7 +371,9 @@ fn draw_slot_pills(
             fb.fill_rect(sx, y, slot_w.max(4), h, color);
             fb.stroke_rect(sx, y, slot_w.max(4), h, border);
         } else {
-            let slot_h = ((h.saturating_sub(gap * (count - 1))) / count).min(48).max(8);
+            let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
+                .min(48)
+                .max(8);
             let sy = y + (idx as u32) * (slot_h + gap);
             if sy + slot_h <= y + h {
                 fb.fill_rect(x, sy, w, slot_h, color);
