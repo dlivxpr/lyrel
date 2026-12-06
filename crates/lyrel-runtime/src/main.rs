@@ -1,3 +1,4 @@
+mod agent;
 mod bare;
 mod cold;
 mod continuity;
@@ -52,6 +53,8 @@ struct Runtime {
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
     workspaces: Mutex<workspace::Workspaces>,
+    agent: Arc<agent::AgentHub>,
+    host_id: String,
     staged_bytes: AtomicUsize,
     staged_peak: AtomicUsize,
     transport_peak: Arc<lyrel_transport::QueuePeak>,
@@ -148,6 +151,8 @@ impl Runtime {
             disk_history,
             self.tsp_budget.clone(),
             self.lens_registry.clone(),
+            self.host_id.clone(),
+            self.agent.clone(),
         )?;
         let id = terminal.entry.terminal;
         if let Some((source, record)) = hibernated {
@@ -642,6 +647,10 @@ fn run() -> Result<()> {
     ))));
     let lens_registry = Arc::new(RwLock::new(initial_lenses));
     maybe_write_runtime_api();
+    let workspaces = workspace::Workspaces::load(&root)?;
+    let host_id = workspaces.host_id().to_owned();
+    let agent = Arc::new(agent::AgentHub::new());
+    workspaces.sync_bindings(&agent);
     for entry in &catalog.entries {
         let mut terminal = Local::new(
             entry.clone(),
@@ -649,6 +658,8 @@ fn run() -> Result<()> {
             owner,
             tsp_budget.clone(),
             lens_registry.clone(),
+            host_id.clone(),
+            agent.clone(),
         );
         if let Some(source) = entry.hibernated_from
             && let Some(record) = load_hibernation(&root, source)?
@@ -708,6 +719,51 @@ fn run() -> Result<()> {
                 report_unavailable(entry.terminal, &error);
             }
         }
+        if let Some(mut stored) = resume::load_stored(&root, entry.terminal) {
+            if matches!(terminal.process, Process::Running { .. }) {
+                // Strictly skip resume execution whenever lyrel-holder has adopted the live process.
+                terminal.resume_decision = lyrel_wire::agent::ResumeDecision::SkippedLiveHolder;
+                terminal.cold_stored_resume = Some(stored);
+            } else if matches!(terminal.process, Process::HolderLost { .. }) {
+                match resume::evaluate_cold_resume(&root, entry.terminal, &host_id, &mut stored) {
+                    Ok(exec) => {
+                        let spawn_res = std::process::Command::new(&exec.argv[0])
+                            .args(&exec.argv[1..])
+                            .current_dir(&exec.cwd)
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
+                        match spawn_res {
+                            Ok(mut child) => {
+                                let _ = std::thread::Builder::new()
+                                    .name("resume-reaper".into())
+                                    .spawn(move || {
+                                        let _ = child.wait();
+                                    });
+                                terminal.resume_decision =
+                                    lyrel_wire::agent::ResumeDecision::Executed {
+                                        argv: exec.argv,
+                                        cwd: exec.cwd.to_string_lossy().into_owned(),
+                                    };
+                            }
+                            Err(err) => {
+                                terminal.resume_decision =
+                                    lyrel_wire::agent::ResumeDecision::Refused {
+                                        reason: format!("launch failed: {err}"),
+                                    };
+                            }
+                        }
+                    }
+                    Err(refusal) => {
+                        terminal.resume_decision = lyrel_wire::agent::ResumeDecision::Refused {
+                            reason: refusal.to_string(),
+                        };
+                    }
+                }
+                terminal.cold_stored_resume = Some(stored);
+            }
+        }
         terminals.insert(entry.terminal, Arc::new(Mutex::new(terminal)));
     }
     catalog.owner = owner;
@@ -757,7 +813,6 @@ fn run() -> Result<()> {
         8192..=64 * 1024 * 1024,
     )?;
     let saves = saves::Saves::load(&root)?;
-    let workspaces = workspace::Workspaces::load(&root)?;
     let runtime = Arc::new(Runtime {
         root,
         holder,
@@ -768,6 +823,8 @@ fn run() -> Result<()> {
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
         workspaces: Mutex::new(workspaces),
+        agent,
+        host_id,
         staged_bytes: AtomicUsize::new(0),
         staged_peak: AtomicUsize::new(0),
         transport_peak: Arc::default(),

@@ -120,6 +120,12 @@ pub(crate) struct Local {
     pub(crate) position: Position,
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
+    pub(crate) resume_decision: lyrel_wire::agent::ResumeDecision,
+    pub(crate) cold_stored_resume: Option<lyrel_protocol::core::program_resume::StoredResumeRecord>,
+    pub(crate) last_output_at: Instant,
+    state_dir: PathBuf,
+    host_id: String,
+    agent: Arc<crate::agent::AgentHub>,
     pub(crate) retained_output: Option<HistoryRange>,
     pub(crate) holder_memory_lost: bool,
     pub(crate) recovery_issue: Option<RecoveryIssue>,
@@ -168,6 +174,8 @@ impl Local {
         disk_history: bool,
         tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
         lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
+        host_id: String,
+        agent: Arc<crate::agent::AgentHub>,
     ) -> Result<Self> {
         let terminal = Terminal {
             id: Uuid::new_v4(),
@@ -249,6 +257,8 @@ impl Local {
             owner,
             tsp_budget,
             lens_registry,
+            host_id,
+            agent,
         );
         if let Err(error) = local
             .adopt(Request::Owner { owner })
@@ -273,6 +283,8 @@ impl Local {
         owner: Uuid,
         tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
         lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
+        host_id: String,
+        agent: Arc<crate::agent::AgentHub>,
     ) -> Self {
         let size = entry.initial_size;
         let pid = entry.pid;
@@ -313,6 +325,12 @@ impl Local {
             position: Position::INITIAL,
             rev: 1,
             resume: None,
+            resume_decision: lyrel_wire::agent::ResumeDecision::None,
+            cold_stored_resume: None,
+            last_output_at: Instant::now() - Duration::from_secs(60),
+            state_dir: dir.to_path_buf(),
+            host_id,
+            agent,
             retained_output: None,
             holder_memory_lost: true,
             recovery_issue: None,
@@ -363,7 +381,14 @@ impl Local {
         self.writer = writer;
         self.holder_memory_lost = false;
         self.precision = Precision::Exact;
-        self.resume = Some(Resume::new(resume_token, rex_token));
+        self.resume = Some(Resume::new(
+            resume_token,
+            rex_token,
+            self.state_dir.clone(),
+            self.entry.terminal,
+            self.host_id.clone(),
+            true,
+        ));
         Ok(())
     }
 
@@ -419,6 +444,7 @@ impl Local {
                 || !self.program_status.is_empty()
                 || !self.splitter.is_ground()
                 || self.tsp.has_open_chunk()
+                || self.agent.has_inbox_for_terminal(self.entry.terminal)
                 || (!self.entry.disk_history && self.archive.is_none()))
     }
 
@@ -460,7 +486,7 @@ impl Local {
             grid_checkpoint,
             tsp,
             program_status,
-            inbox_payload: None,
+            inbox_payload: self.agent.export_inbox_for_terminal(self.entry.terminal),
         };
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return Err(RecoveryReason::CheckpointQuota);
@@ -612,6 +638,9 @@ impl Local {
                                 output: Vec::new(),
                                 aborted_interactive: in_alt,
                             };
+                            for ev in self.agent.observe_osc133_running(self.entry.terminal) {
+                                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                            }
                         }
                         crate::splitter::Osc133Event::CommandFinished { exit_code } => {
                             let prev = std::mem::take(&mut self.command_phase);
@@ -631,6 +660,12 @@ impl Local {
                                         exit_code,
                                     },
                                 ));
+                                for ev in self
+                                    .agent
+                                    .observe_osc133_finished(self.entry.terminal, exit_code)
+                                {
+                                    self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                                }
                                 let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
                                 if !aborted_interactive && !in_alt && !cmdline.is_empty() {
                                     let text = String::from_utf8_lossy(&output);
@@ -673,8 +708,14 @@ impl Local {
                             }
                         }
                         crate::program_status::Osc7501Outcome::Updated(snapshot) => {
+                            let lc_events = self
+                                .agent
+                                .observe_osc7501(self.entry.terminal, &snapshot);
                             self.journal
                                 .push(lyrel_wire::push::Change::ProgramStatus(snapshot));
+                            for ev in lc_events {
+                                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+                            }
                         }
                     }
                 }
@@ -855,6 +896,9 @@ impl Local {
             self.position = through;
             self.grid = grid;
             self.program_status = payload.program_status;
+            if let Some(inbox_bytes) = &payload.inbox_payload {
+                self.agent.restore_inbox_payload(inbox_bytes);
+            }
             if let Err(err) = self.tsp.restore_state(payload.tsp) {
                 let reason = match err {
                     lyrel_tsp::TspIntegrityError::MissingSurface => RecoveryReason::MissingSurface,
@@ -958,6 +1002,9 @@ impl Local {
     fn apply_event(&mut self, event: Event, live: bool) {
         match &event {
             Event::Output { start, bytes } => {
+                if live && !bytes.is_empty() {
+                    self.last_output_at = Instant::now();
+                }
                 let skip = if live {
                     self.replay_end.map_or(0, |end| {
                         end.saturating_sub(*start).min(bytes.len() as u64) as usize
@@ -1223,6 +1270,12 @@ impl Local {
             self.rev += 1;
             self.journal
                 .push(lyrel_wire::push::Change::Process(self.process.clone()));
+            if let Some(ev) =
+                self.agent
+                    .observe_process(self.entry.terminal, &self.process, self.hibernated)
+            {
+                self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
+            }
         }
     }
 
@@ -1306,6 +1359,8 @@ impl Local {
             pid: self.entry.pid,
             code: 0,
         });
+        let ev = self.agent.observe_hibernated(self.entry.terminal);
+        self.journal.push(lyrel_wire::push::Change::Lifecycle(ev));
         self.rev += 1;
     }
 

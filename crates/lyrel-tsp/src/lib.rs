@@ -322,6 +322,52 @@ impl TspEngine {
         self.program_features.iter().any(|f| f == "send")
     }
 
+    /// Returns the active sendable surface ID when the program negotiated
+    /// `features: ["send"]` and opened a live surface with `sendable: true`.
+    pub fn sendable_surface_id(&self) -> Option<&str> {
+        if !self.program_supports_send() {
+            return None;
+        }
+        if let Some(live_id) = self.live_surface_id.as_deref()
+            && let Some(surface) = self.surfaces.get(live_id)
+            && surface.open
+            && surface.sendable
+            && !surface.tombstone
+        {
+            return Some(surface.id.as_str());
+        }
+        self.surfaces
+            .values()
+            .find(|s| s.open && s.sendable && !s.tombstone)
+            .map(|s| s.id.as_str())
+    }
+
+    /// Encodes a structured TSP `send` draft event for a `sendable: true` surface
+    /// without requiring raw PTY injection authorization.
+    pub fn encode_send_draft(
+        &self,
+        surface_id: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<Vec<u8>, &'static str> {
+        if !self.program_supports_send() {
+            return Err("TSP program did not negotiate features: [\"send\"]");
+        }
+        let surface = self.surfaces.get(surface_id).ok_or("unknown surface")?;
+        if !surface.open || !surface.sendable || surface.tombstone {
+            return Err("TSP surface is not sendable");
+        }
+        Ok(encode_event(
+            self.framing,
+            &json!({
+                "ev": "send",
+                "sf": surface_id,
+                "text": text,
+                "submit": submit,
+            }),
+        ))
+    }
+
     /// Updates visibility for an attached window. When all windows are detached
     /// or hidden, `record_paint` will not emit `ev: ack`.
     pub fn set_window_visibility(&mut self, window: Uuid, visible: bool) {
@@ -572,6 +618,9 @@ impl TspEngine {
             }
             if let Some(font) = msg.font {
                 existing.font = font;
+            }
+            if let Some(sendable) = msg.sendable {
+                existing.sendable = sendable;
             }
             self.live_surface_id = Some(id.clone());
             self.revision += 1;

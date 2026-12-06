@@ -168,6 +168,8 @@ pub struct OpenMsg {
     pub closable: Option<bool>,
     #[serde(default)]
     pub font: Option<Font>,
+    #[serde(default)]
+    pub sendable: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

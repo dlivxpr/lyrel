@@ -115,7 +115,26 @@ impl Workspaces {
         })
     }
 
-    pub(crate) fn handle(&mut self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
+    pub(crate) fn host_id(&self) -> &str {
+        &self.host_id
+    }
+
+    /// Populates `AgentHub` with all persisted `Block::Terminal` bindings.
+    pub(crate) fn sync_bindings(&self, agent: &crate::agent::AgentHub) {
+        for (workspace_id, stored) in &self.entries {
+            for (block_id, block) in &stored.layout.blocks {
+                if let lyrel_wire::workspace::Block::Terminal { terminal } = block {
+                    agent.bind_terminal_block(*workspace_id, *block_id, *terminal);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle(
+        &mut self,
+        request: WorkspaceRequest,
+        agent: &crate::agent::AgentHub,
+    ) -> Result<WorkspaceResponse> {
         match request {
             WorkspaceRequest::List => Ok(WorkspaceResponse::Listed {
                 workspaces: self.list(),
@@ -123,9 +142,27 @@ impl Workspaces {
             WorkspaceRequest::Snapshot { workspace_id } => Ok(WorkspaceResponse::Snapshot {
                 layout: self.snapshot(workspace_id),
             }),
-            WorkspaceRequest::Mutate { mutation } => Ok(WorkspaceResponse::Receipt {
-                receipt: self.mutate(mutation)?,
-            }),
+            WorkspaceRequest::Mutate { mutation } => {
+                let workspace_id = mutation.workspace_id;
+                let op = mutation.operation.clone();
+                let receipt = self.mutate(mutation)?;
+                if receipt.outcome == ReceiptOutcome::Applied {
+                    match op {
+                        WorkspaceOp::SplitBlock {
+                            new_block_id,
+                            block: lyrel_wire::workspace::Block::Terminal { terminal },
+                            ..
+                        } => {
+                            agent.bind_terminal_block(workspace_id, new_block_id, terminal);
+                        }
+                        WorkspaceOp::CloseBlockLeaf { block_id } => {
+                            agent.on_block_closed(block_id, "workspace block closed".into());
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(WorkspaceResponse::Receipt { receipt })
+            }
             WorkspaceRequest::GetReceipt {
                 workspace_id,
                 op_id,

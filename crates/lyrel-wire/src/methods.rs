@@ -310,6 +310,199 @@ methods! {
             }
         }),
     },
+    "inbox.deliver" => {
+        summary: "Deliver a structured report to a target Block's bounded FIFO Inbox with authenticated sender identity",
+        capabilities: ["v3", "agent", "inbox"],
+        permissions: [PermissionScope::DeliverInbox],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["target_block", "body"],
+            "properties": {
+                "target_block": { "type": "string", "format": "uuid" },
+                "body": { "type": "string" },
+                "kind": { "type": ["string", "null"] },
+                "metadata": { "type": ["object", "null"] }
+            },
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["message_id", "dropped_count", "sender"]
+        }),
+    },
+    "inbox.read" => {
+        summary: "Read (peek or one-shot consume) messages from a Block's Inbox",
+        capabilities: ["v3", "agent", "inbox"],
+        permissions: [PermissionScope::ReadStatus],
+        idempotency: Idempotency::ReadOnly,
+        params: json!({
+            "type": "object",
+            "required": ["block_id"],
+            "properties": {
+                "block_id": { "type": "string", "format": "uuid" },
+                "consume": { "type": "boolean" },
+                "limit": { "type": ["integer", "null"], "minimum": 1 }
+            },
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["block_id", "messages", "dropped_count", "total_bytes"]
+        }),
+    },
+    "inbox.ack" => {
+        summary: "Explicitly acknowledge and remove messages from a Block's Inbox",
+        capabilities: ["v3", "agent", "inbox"],
+        permissions: [PermissionScope::DeliverInbox],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["block_id"],
+            "properties": {
+                "block_id": { "type": "string", "format": "uuid" },
+                "message_ids": { "type": "array", "items": { "type": "integer" } },
+                "up_to_id": { "type": ["integer", "null"] }
+            },
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["acked", "remaining"]
+        }),
+    },
+    "agent.send" => {
+        summary: "Deliver a report to Inbox (default), safe TSP/editable draft, or fail-closed authorized PTY injection",
+        capabilities: ["v3", "agent", "inbox"],
+        permissions: [PermissionScope::DeliverInbox],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["target_block", "text"],
+            "properties": {
+                "target_block": { "type": "string", "format": "uuid" },
+                "text": { "type": "string" },
+                "mode": { "type": "object" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["outcome"]
+        }),
+    },
+    "agent.pty_token.grant" => {
+        summary: "Grant a revocable scoped PTY injection authorization token (Block or Workspace, optional TTL)",
+        capabilities: ["v3", "agent", "pty-auth"],
+        permissions: [PermissionScope::InjectPty],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["scope"],
+            "properties": {
+                "scope": { "type": "object" },
+                "ttl_secs": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["token_id", "secret", "scope"]
+        }),
+    },
+    "agent.pty_token.revoke" => {
+        summary: "Revoke a previously issued PTY injection authorization token",
+        capabilities: ["v3", "agent", "pty-auth"],
+        permissions: [PermissionScope::InjectPty],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["token_id"],
+            "properties": {
+                "token_id": { "type": "string", "format": "uuid" }
+            },
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["revoked"]
+        }),
+    },
+    "agent.pty_confirm.respond" => {
+        summary: "Controller window response approving or denying a live PTY injection confirmation",
+        capabilities: ["v3", "agent", "pty-auth"],
+        permissions: [PermissionScope::InjectPty],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["confirm_id", "approved"],
+            "properties": {
+                "confirm_id": { "type": "string", "format": "uuid" },
+                "approved": { "type": "boolean" }
+            },
+            "additionalProperties": false
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["confirm_id", "approved"]
+        }),
+    },
+    "agent.hook" => {
+        summary: "Report an agent hook lifecycle update (precedence: osc7501 > hook > osc133)",
+        capabilities: ["v3", "agent", "wait"],
+        permissions: [PermissionScope::DeliverInbox],
+        idempotency: Idempotency::None,
+        params: json!({
+            "type": "object",
+            "required": ["block_id", "state"],
+            "properties": {
+                "block_id": { "type": "string", "format": "uuid" },
+                "state": { "type": "string" },
+                "message": { "type": ["string", "null"] },
+                "exit_code": { "type": ["integer", "null"] },
+                "turn_completed": { "type": "boolean" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["block_id", "state", "task_gen", "source", "observed_at", "freshness", "cursor"]
+        }),
+    },
+    "agent.wait" => {
+        summary: "Atomically return a Block's lifecycle state snapshot plus subsequent event cursor",
+        capabilities: ["v3", "agent", "wait"],
+        permissions: [PermissionScope::ReadStatus],
+        idempotency: Idempotency::ReadOnly,
+        params: json!({
+            "type": "object",
+            "required": ["block_id"],
+            "properties": {
+                "block_id": { "type": "string", "format": "uuid" },
+                "since_cursor": { "type": ["integer", "null"] },
+                "timeout_ms": { "type": "integer", "minimum": 0 },
+                "filter": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["snapshot", "events", "cursor", "timed_out"]
+        }),
+    },
+    "agent.resume_status" => {
+        summary: "Inspect verified dual-stack OSC 7577 resume record and live-Holder skip decision for a terminal",
+        capabilities: ["v3", "agent", "resume"],
+        permissions: [PermissionScope::ReadStatus],
+        idempotency: Idempotency::ReadOnly,
+        params: json!({
+            "type": "object",
+            "required": ["terminal"],
+            "properties": {
+                "terminal": { "type": "object", "required": ["id", "generation"] }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["terminal", "verified", "decision"]
+        }),
+    },
 }
 
 pub fn list() -> Vec<MethodDescriptor> {
@@ -331,6 +524,11 @@ pub fn default_capabilities() -> Vec<String> {
         "api".into(),
         "terminal".into(),
         "workspace".into(),
+        "agent".into(),
+        "inbox".into(),
+        "wait".into(),
+        "pty-auth".into(),
+        "resume".into(),
     ]
 }
 

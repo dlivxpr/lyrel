@@ -5,13 +5,14 @@ use std::io;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
 use crate::methods::{ApiCatalog, MethodDescriptor};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
 };
-use crate::workspace::{WorkspaceRequest, WorkspaceResponse};
+use crate::workspace::{BlockId, WorkspaceRequest, WorkspaceResponse};
 
 pub const VERSION_V2: u16 = 2;
 pub const VERSION: u16 = 3;
@@ -68,6 +69,7 @@ pub enum Command {
     BulkCredit {
         received: usize,
     },
+    Agent(AgentRequest),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,6 +107,7 @@ pub enum Control {
         blob_id: String,
         result: Result<BlobHeader, String>,
     },
+    Agent(AgentResponse),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,6 +296,14 @@ pub enum Change {
     Controller(Option<Uuid>),
     ProgramStatus(ProgramStatusSnapshot),
     CommandBoundary(CommandBoundary),
+    Lifecycle(LifecycleEvent),
+    PtyConfirmRequest {
+        confirm_id: Uuid,
+        target_block: BlockId,
+        sender: SenderIdentity,
+        submit: bool,
+        preview: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
