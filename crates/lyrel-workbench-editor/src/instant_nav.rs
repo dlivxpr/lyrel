@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Rope, RopeExt as _};
-use lyrel_core::host::{ContentLimits, ContentQuery, SharedHost};
+use lyrel_host::{ContentLimits, ContentQuery, SharedHost};
 
 use crate::code_editor::language_for_path;
 use crate::lsp::Found;

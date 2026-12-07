@@ -33,7 +33,7 @@ pub struct SplitEditor {
 // here with the value types it reads and writes.
 
 use gpui_kit::{App, Global};
-use lyrel_core::core::machine::TabId;
+use lyrel_foundation::core::machine::TabId;
 use std::collections::HashMap;
 
 const FILE: &str = "editor-sessions.json";
@@ -89,7 +89,7 @@ fn load() -> Doc {
     if test_guarded() {
         return Doc::default();
     }
-    let Some(path) = lyrel_core::core::config::config_path(FILE) else {
+    let Some(path) = lyrel_foundation::core::config::config_path(FILE) else {
         return Doc::default();
     };
     match std::fs::read(&path) {
@@ -170,10 +170,10 @@ fn schedule_write(cx: &mut App) {
         };
         cx.background_executor()
             .spawn(async move {
-                let Some(path) = lyrel_core::core::config::config_path(FILE) else {
+                let Some(path) = lyrel_foundation::core::config::config_path(FILE) else {
                     return;
                 };
-                if let Err(e) = lyrel_core::core::config::write_atomic(&path, &json) {
+                if let Err(e) = lyrel_foundation::core::config::write_atomic(&path, &json) {
                     log::warn!("editor sessions: could not write {}: {e}", path.display());
                 }
             })

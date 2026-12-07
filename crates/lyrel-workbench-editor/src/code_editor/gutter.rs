@@ -288,22 +288,22 @@ struct Fetched {
     bytes: Option<Vec<u8>>,
 }
 
-fn fetch_base(h: &dyn lyrel_core::host::Host, path: &Path) -> Fetched {
+fn fetch_base(h: &dyn lyrel_host::Host, path: &Path) -> Fetched {
     let none = Fetched {
         root: None,
         bytes: None,
     };
     let sep = h.separator();
     let (Some(dir), Some(name)) = (
-        lyrel_core::host::path::parent(path, sep),
-        lyrel_core::host::path::file_name(path, sep),
+        lyrel_host::path::parent(path, sep),
+        lyrel_host::path::file_name(path, sep),
     ) else {
         return none;
     };
     let Some(root) = h.repo_root(&dir).ok().flatten() else {
         return none;
     };
-    let root = lyrel_core::core::path_spelling::spelling_on_buf(h.id(), root);
+    let root = lyrel_foundation::core::path_spelling::spelling_on_buf(h.id(), root);
     // `:./name` is the index entry of `name` relative to the cwd. It fails for
     // an untracked file and for one mid-merge (no stage 0), and both mean "no
     // markers".
@@ -1278,7 +1278,7 @@ mod tests {
         std::fs::create_dir_all(root.join("sub")).unwrap();
         // The temp dir as the editor will see paths under it: through the
         // local host's `canonicalize`, the call `load_file` makes.
-        let root = lyrel_core::host::local::LocalHost::new()
+        let root = lyrel_host::local::LocalHost::new()
             .canonicalize(&root)
             .unwrap();
         git(&root, &["init", "--quiet"]);
@@ -1302,7 +1302,7 @@ mod tests {
         std::fs::write(&file, "three\n").unwrap();
         std::fs::write(root.join("new.txt"), "new\n").unwrap();
 
-        let host = lyrel_core::host::local::LocalHost::new();
+        let host = lyrel_host::local::LocalHost::new();
         let fetched = fetch_base(&*host, &file);
         assert_eq!(fetched.root.as_deref(), Some(root.as_path()));
         assert_eq!(fetched.bytes.as_deref(), Some(&b"two\n"[..]));
@@ -1323,7 +1323,7 @@ mod tests {
 
     #[test]
     fn fetch_base_uses_host_separator_for_windows_remote_paths() {
-        use lyrel_core::host::{
+        use lyrel_host::{
             ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output,
             SearchHit, ShellInventory, WatchSub,
         };
@@ -1344,7 +1344,7 @@ mod tests {
                 '\\'
             }
             fn is_absolute(&self, p: &Path) -> bool {
-                lyrel_core::host::path::is_absolute(p, '\\')
+                lyrel_host::path::is_absolute(p, '\\')
             }
             fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
                 unimplemented!()

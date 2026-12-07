@@ -16,8 +16,8 @@
 use super::markdown::images::Bitmap;
 use super::*;
 use gpui_kit::{App, Context, SharedString};
-use lyrel_core::host::transfer::SEGMENT_BYTES;
-use lyrel_core::host::{Host, HostId, MTime, Meta};
+use lyrel_host::transfer::SEGMENT_BYTES;
+use lyrel_host::{Host, HostId, MTime, Meta};
 use lyrel_document::epub::BookText;
 use lyrel_document::epub::{
     Bookmark, CancelToken, Chapter, EpubBook, EpubError, ImageMode, Limits, ReaderPrefs,
@@ -903,8 +903,8 @@ fn placeholder_bitmap(cx: &mut App) -> Bitmap {
 /// target for a remotely owned book.
 fn record_path(host: u64, path: &Path) -> Option<PathBuf> {
     let key = format!("{host}:{}", path.to_string_lossy());
-    let name = format!("{:016x}.json", lyrel_core::host::fnv1a64(key.as_bytes()));
-    lyrel_core::core::config::config_path("reader-state").map(|dir| dir.join(name))
+    let name = format!("{:016x}.json", lyrel_host::fnv1a64(key.as_bytes()));
+    lyrel_foundation::core::config::config_path("reader-state").map(|dir| dir.join(name))
 }
 
 fn read_record(host: HostId, path: &Path, fingerprint: &str) -> ReaderRecord {
@@ -969,7 +969,7 @@ fn save_record(path: &Path, record: &ReaderRecord) -> std::io::Result<()> {
     };
     std::fs::create_dir_all(parent)?;
     let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
-    lyrel_core::core::config::write_atomic_private(path, &bytes)
+    lyrel_foundation::core::config::write_atomic_private(path, &bytes)
 }
 
 /// Tests use this to prove a reopened document restores its state.

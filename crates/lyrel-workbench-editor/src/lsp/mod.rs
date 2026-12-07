@@ -46,11 +46,11 @@ use gpui_kit::{
     Subscription, WeakEntity,
 };
 use lsp_types::{ServerCapabilities, TextDocumentSyncKind, Uri};
-use lyrel_core::core::config::Config as CoreConfig;
-use lyrel_core::core::lsp::{
+use lyrel_foundation::core::config::Config as CoreConfig;
+use lyrel_foundation::core::lsp::{
     LspActivationMode, LspLanguageConfig, LspServerConfig, SemanticTokensMode,
 };
-use lyrel_core::host::{HostId, SharedHost, StdioProcessSpec};
+use lyrel_host::{HostId, SharedHost, StdioProcessSpec};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
 use serde_json::{Value, json};
@@ -141,7 +141,7 @@ impl ServerKey {
 /// Default persistence key for `Config::lsp_workspace_opt_in` when no custom
 /// host key string is supplied.
 pub fn default_host_key(host: HostId) -> String {
-    lyrel_core::core::config::lsp_host_key(host)
+    lyrel_foundation::core::config::lsp_host_key(host)
 }
 
 /// Capability selector used for multi-server routing and aggregation.
@@ -737,7 +737,7 @@ enum SpawnOutcome {
     Failed(String),
     Started {
         label: String,
-        handle: lyrel_core::host::StdioProcessHandle,
+        handle: lyrel_host::StdioProcessHandle,
     },
 }
 

@@ -22,11 +22,11 @@ test-support = ["lyrel-ui-base/test-guards"]
 # line compiles only on Windows/macOS. On Linux this crate is an empty rlib
 # so headless workspace builds are unaffected.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
 # Host value types and local-host helpers only: the Markdown image proxy
 # resolver is injected by the desktop shell (`ImageProxyResolver`), so this
 # crate links none of the installer's `remote-install` machinery.
-lyrel-core = { path = "../lyrel-core" }
+lyrel-host = { path = "../lyrel-host" }
 # The shared GPUI desktop foundation: config global, actions, HostOps,
 # HostRegistry, i18n, notifications, presets and the shared dialog chrome.
 lyrel-ui-base = { path = "../lyrel-ui-base" }

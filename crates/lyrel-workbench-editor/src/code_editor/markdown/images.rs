@@ -3,7 +3,7 @@ use super::super::*;
 use super::links::{self, Target};
 use gpui_kit::component::{WindowExt as _, button::Button};
 use gpui_kit::{AnyWindowHandle, App, ClipboardEntry, EntityId, Global, RenderImage, WeakEntity};
-use lyrel_core::host::Host;
+use lyrel_host::Host;
 use lyrel_document::CancelToken;
 use lyrel_document::image::MAX_PIXELS;
 use lyrel_markdown_editor::{
@@ -457,7 +457,7 @@ impl ImageHost {
             move |h| -> io::Result<Arc<RenderImage>> {
                 let bytes = match target {
                     Resource::File(path) => {
-                        let mut report = |update: lyrel_core::host::read::ReadProgress| {
+                        let mut report = |update: lyrel_host::read::ReadProgress| {
                             let _ = progress_tx.send_blocking((update.read, update.total));
                         };
                         read_bytes(h, &path, MAX_BYTES, &worker_cancel, &mut report)?.1
@@ -927,12 +927,12 @@ pub fn read_bytes(
     path: &std::path::Path,
     budget: u64,
     cancel: &CancelToken,
-    mut progress: impl FnMut(lyrel_core::host::read::ReadProgress),
-) -> io::Result<(lyrel_core::host::Meta, Vec<u8>)> {
+    mut progress: impl FnMut(lyrel_host::read::ReadProgress),
+) -> io::Result<(lyrel_host::Meta, Vec<u8>)> {
     // The document task owns cancellation; the Host transfer checks the same
     // flag, so superseding or closing the consumer stops the segment read.
-    let transfer = lyrel_core::host::transfer::CancelToken::from_flag(cancel.shared_flag());
-    match lyrel_core::host::read::read_file_segmented(host, path, budget, &transfer, &mut progress)
+    let transfer = lyrel_host::transfer::CancelToken::from_flag(cancel.shared_flag());
+    match lyrel_host::read::read_file_segmented(host, path, budget, &transfer, &mut progress)
     {
         Ok(outcome) => Ok((outcome.meta, outcome.bytes)),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
@@ -945,7 +945,7 @@ pub fn read_bytes(
                 path.display()
             );
             let bytes = host.read_file(path, budget)?;
-            progress(lyrel_core::host::read::ReadProgress {
+            progress(lyrel_host::read::ReadProgress {
                 read: bytes.len() as u64,
                 total: bytes.len() as u64,
             });
@@ -1243,7 +1243,7 @@ fn store(host: &dyn Host, document: &Path, input: Import) -> io::Result<Vec<Stri
     let inputs = match input {
         Import::Bytes(bytes) => vec![bytes],
         Import::Paths(paths) => {
-            let local = lyrel_core::host::local::LocalHost::new();
+            let local = lyrel_host::local::LocalHost::new();
             paths
                 .into_iter()
                 .map(|path| local.read_file(&path, MAX_BYTES))

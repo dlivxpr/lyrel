@@ -509,7 +509,7 @@ fn public_github_install_is_immediately_browsable_with_cli_compatible_project_pr
             scan,
         },
     };
-    use lyrel_protocol::host::local::LocalHost;
+    use lyrel_host::local::LocalHost;
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("home");
     let project = temp.path().join("project");

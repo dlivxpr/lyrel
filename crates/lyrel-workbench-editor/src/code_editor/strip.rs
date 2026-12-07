@@ -26,7 +26,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, SharedString, Subscription, Window};
 
 use super::{BufferId, EditorPanelState, OpenFile, StripNav, TabCode};
-use lyrel_core::core::machine::TabId;
+use lyrel_foundation::core::machine::TabId;
 use lyrel_ui_base::host_ops::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
 

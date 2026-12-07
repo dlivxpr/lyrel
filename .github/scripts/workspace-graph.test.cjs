@@ -20,6 +20,7 @@ function graph() {
       { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-client'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-foundation', dependencies: [] },
+      { name: 'lyrel-host', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), workspaceDep('lyrel-sftp')] },
       { name: 'lyrel-protocol', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-conpty', dependencies: [] },
       { name: 'lyrel-wire', dependencies: [] },
@@ -33,13 +34,13 @@ function graph() {
       { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-foundation'), dep('russh-sftp')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
-      { name: 'lyrel-insights', dependencies: [dep('lyrel-protocol')] },
+      { name: 'lyrel-insights', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-host')] },
       { name: 'lyrel-updater', dependencies: [] },
       { name: 'lyrel-markdown-editor', dependencies: [dep('lyrel-document')] },
       { name: 'lyrel-test-support', dependencies: [] },
       { name: 'lyrel-ui-base', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-terminal', dependencies: [dep('lyrel-ui-base')] },
-      { name: 'lyrel-workbench-editor', dependencies: [dep('lyrel-ui-base'), dep('lyrel-document'), dep('lyrel-core')] },
+      { name: 'lyrel-workbench-editor', dependencies: [dep('lyrel-ui-base'), dep('lyrel-document'), workspaceDep('lyrel-foundation'), workspaceDep('lyrel-host')] },
     ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
@@ -48,6 +49,7 @@ function graph() {
       ['lyrel-core', new Set(['lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
       ['lyrel-protocol', new Set(['lyrel-foundation'])],
       ['lyrel-foundation', new Set()],
+      ['lyrel-host', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-sftp', 'rusqlite'])],
       ['lyrel-wire', new Set()],
       ['lyrel-transport', new Set(['lyrel-wire', 'hmac'])],
       ['lyrel-client', new Set(['lyrel-transport', 'lyrel-wire', 'hmac'])],
@@ -60,9 +62,10 @@ function graph() {
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-foundation', 'lsp-types'])],
       ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
-      ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'wry'])],
+      ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'lyrel-foundation', 'lyrel-host', 'wry'])],
+      ['lyrel-insights', new Set(['lyrel-foundation', 'lyrel-host'])],
     ]),
-    headless: new Set(['lyrel-foundation', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
+    headless: new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
   };
 }
 
@@ -232,15 +235,15 @@ test('keeps installer-only archive machinery out of the workbench editor graph',
   assert.ok(violations.some(line => /lyrel-workbench-editor reaches async_zip/.test(line)), violations);
 });
 
-test('rejects the editor re-enabling the remote-install feature on lyrel-core', () => {
+test('rejects the editor re-enabling the remote-install feature on lyrel-host', () => {
   const input = graph();
   const editor = input.packages.find(pkg => pkg.name === 'lyrel-workbench-editor');
-  editor.dependencies.find(dependency => dependency.name === 'lyrel-core').features = ['remote-install'];
+  editor.dependencies.find(dependency => dependency.name === 'lyrel-host').features = ['remote-install'];
   assert.deepEqual(check(input), [
-    'lyrel-workbench-editor must not enable the remote-install feature on lyrel-core',
+    'lyrel-workbench-editor must not enable the remote-install feature on lyrel-host',
   ]);
   // Without the feature the declaration is fine again.
-  delete editor.dependencies.find(dependency => dependency.name === 'lyrel-core').features;
+  delete editor.dependencies.find(dependency => dependency.name === 'lyrel-host').features;
   assert.deepEqual(check(input), []);
 });
 
@@ -327,5 +330,23 @@ test('forbids lyrel-runtime, lyrel-sftp, and lyrel-ui-base from depending on lyr
     'lyrel-ui-base reaches lyrel-core through normal dependencies',
   ]) {
     assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('forbids lyrel-host, lyrel-workbench-editor, and lyrel-insights from reaching L1 kernel or legacy crates', () => {
+  const input = graph();
+  for (const target of ['lyrel-host', 'lyrel-workbench-editor', 'lyrel-insights']) {
+    for (const denied of ['lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp', 'lyrel-core', 'lyrel-protocol', 'lyrel-server']) {
+      input.normal.get(target).add(denied);
+    }
+  }
+  input.packages.find(pkg => pkg.name === 'lyrel-host').dependencies.push(dep('gpui', 'dev'));
+  const violations = check(input);
+  assert.ok(violations.includes('lyrel-host declares a dependency on GPUI framework gpui'));
+  for (const target of ['lyrel-host', 'lyrel-workbench-editor', 'lyrel-insights']) {
+    for (const denied of ['lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp', 'lyrel-core', 'lyrel-protocol', 'lyrel-server']) {
+      const expected = `${target} reaches ${denied} through normal dependencies`;
+      assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+    }
   }
 });

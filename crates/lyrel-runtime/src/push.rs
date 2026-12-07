@@ -724,6 +724,27 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 bytes_download = None;
                             }
                         }
+                        Command::Host { op, params } => {
+                            if download.is_some() || bytes_download.is_some() {
+                                reply = Some(Control::Host {
+                                    result: Err(lyrel_wire::push::HostRpcError {
+                                        kind: "Other".into(),
+                                        message: "a bulk transfer is already active".into(),
+                                    }),
+                                    bulk_bytes: None,
+                                });
+                            } else {
+                                let (result, bulk) =
+                                    runtime.host_rpc.dispatch(&op, params, &allowed_scopes);
+                                let bulk_bytes = bulk.as_ref().map(Vec::len);
+                                if let Some(data) = bulk
+                                    && !data.is_empty()
+                                {
+                                    bytes_download = Some(BytesDownload::new(data));
+                                }
+                                reply = Some(Control::Host { result, bulk_bytes });
+                            }
+                        }
                         Command::Request(request)
                             if !matches!(
                                 request,

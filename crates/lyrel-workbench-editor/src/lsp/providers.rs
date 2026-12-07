@@ -28,8 +28,8 @@ use lsp_types::{
     SemanticTokensOptions, SemanticTokensRangeResult, SemanticTokensResult,
     SemanticTokensServerCapabilities,
 };
-use lyrel_core::core::lsp::SemanticTokensMode;
-use lyrel_core::host::HostId;
+use lyrel_foundation::core::lsp::SemanticTokensMode;
+use lyrel_host::HostId;
 use lyrel_ui_base::syntax_palette::SYNTAX_SLOTS;
 
 use super::convert::{self, Encoding};

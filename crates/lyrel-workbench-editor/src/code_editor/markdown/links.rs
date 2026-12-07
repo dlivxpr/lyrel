@@ -7,7 +7,7 @@
 //! presentation's tab/group and opening a file destination is shell work
 //! (`ui::app::editor_links`).
 use super::super::*;
-use lyrel_core::host::Host;
+use lyrel_host::Host;
 use std::io;
 
 pub enum Target {
@@ -17,7 +17,7 @@ pub enum Target {
 }
 
 pub fn parent(host: &dyn Host, path: &Path) -> io::Result<PathBuf> {
-    lyrel_core::host::path::parent(path, host.separator()).ok_or_else(|| {
+    lyrel_host::path::parent(path, host.separator()).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             t(L10nKey::MarkdownLinkSaveFirst),
@@ -72,7 +72,7 @@ pub fn resolve(host: &dyn Host, document: Option<&Path>, raw: &str) -> Result<Ta
     } else {
         let document = document.ok_or(L10nKey::MarkdownLinkSaveFirst)?;
         let dir = parent(host, document).map_err(|_| L10nKey::MarkdownLinkInvalidDestination)?;
-        lyrel_core::host::path::resolve_relative(&dir, &path, host.separator())
+        lyrel_host::path::resolve_relative(&dir, &path, host.separator())
     };
     Ok(Target::File(path, anchor.map(decode).transpose()?))
 }
@@ -162,7 +162,7 @@ pub fn locate_anchor(host: &dyn Host, path: &Path, anchor: &str) -> io::Result<P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_core::host::{
+    use lyrel_host::{
         ContentLimits, ContentQuery, ContentResults, Entry, Meta, Output, SearchHit,
         ShellInventory, WatchSub,
     };
@@ -179,7 +179,7 @@ mod tests {
             '\\'
         }
         fn is_absolute(&self, p: &Path) -> bool {
-            lyrel_core::host::path::is_absolute(p, '\\')
+            lyrel_host::path::is_absolute(p, '\\')
         }
         fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
             unimplemented!()

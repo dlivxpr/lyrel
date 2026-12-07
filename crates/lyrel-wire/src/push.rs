@@ -93,6 +93,18 @@ pub enum Command {
     UnsubscribeWorkspace {
         workspace_id: WorkspaceId,
     },
+    /// v4 host RPC (file/dir/search/content_search/sqlite/git/run/session operations).
+    Host {
+        op: String,
+        params: serde_json::Value,
+    },
+}
+
+/// Structured host RPC error preserving `std::io::ErrorKind` across the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRpcError {
+    pub kind: String,
+    pub message: String,
 }
 
 /// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
@@ -162,6 +174,13 @@ pub enum Control {
     /// v4 acknowledgement of workspace event unsubscription.
     WorkspaceUnsubscribed {
         workspace_id: WorkspaceId,
+    },
+    /// v4 host RPC reply; when `bulk_bytes` is `Some(n)`, `n` payload bytes
+    /// follow immediately over 16 KiB `BULK` fragments with `BulkCredit` flow control.
+    Host {
+        result: Result<serde_json::Value, HostRpcError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bulk_bytes: Option<usize>,
     },
 }
 

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::Position;
 use gpui_kit::{App, Context, Window};
-use lyrel_core::core::machine::TabId;
+use lyrel_foundation::core::machine::TabId;
 use smallvec::{SmallVec, smallvec};
 
 use super::outline::{self, Outline};
@@ -1028,7 +1028,7 @@ impl EditorPanelState {
 /// A path as the breadcrumbs spell it: from inside the project root it is in,
 /// with the root's own name first, or whole when it is in none.
 pub fn path_segments(path: &Path, roots: &[PathBuf]) -> Vec<String> {
-    let sep = lyrel_core::host::path::detect_separator(&path.to_string_lossy());
+    let sep = lyrel_host::path::detect_separator(&path.to_string_lossy());
     path_segments_for_sep(path, roots, sep)
 }
 
@@ -1037,10 +1037,10 @@ pub fn path_segments(path: &Path, roots: &[PathBuf]) -> Vec<String> {
 pub fn path_segments_for_sep(path: &Path, roots: &[PathBuf], sep: char) -> Vec<String> {
     if let Some((root, rel)) = roots
         .iter()
-        .find_map(|r| lyrel_core::host::path::strip_prefix_slash(path, r, sep).map(|rel| (r, rel)))
+        .find_map(|r| lyrel_host::path::strip_prefix_slash(path, r, sep).map(|rel| (r, rel)))
     {
         let mut out = Vec::new();
-        if let Some(name) = lyrel_core::host::path::file_name(root, sep) {
+        if let Some(name) = lyrel_host::path::file_name(root, sep) {
             out.push(name);
         }
         out.extend(
@@ -1050,7 +1050,7 @@ pub fn path_segments_for_sep(path: &Path, roots: &[PathBuf], sep: char) -> Vec<S
         );
         return out;
     }
-    lyrel_core::host::path::segments(path, sep)
+    lyrel_host::path::segments(path, sep)
 }
 
 #[cfg(test)]

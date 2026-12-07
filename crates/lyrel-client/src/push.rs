@@ -16,7 +16,7 @@ use lyrel_wire::frame::decode_payload;
 use lyrel_wire::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
+    Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
     MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, VERSION_V3, WORKSPACE_EVENTS,
     WorkspaceEvent,
 };
@@ -58,6 +58,7 @@ pub enum PushNotice {
 enum BulkKind {
     SurfaceSnapshot { seq: u64 },
     Blob { mime: Option<String> },
+    HostPayload,
 }
 
 struct BytesDownload {
@@ -269,6 +270,97 @@ impl PushClient {
         }
         self.bytes_download = None;
         bail!("blob bulk transfer timed out")
+    }
+
+    /// Executes a v4 Host RPC over `CONTROL` and, when the reply declares a
+    /// `bulk_bytes` payload, streams those bytes over 16 KiB `BULK` fragments
+    /// with `BulkCredit` flow control.
+    pub fn host_rpc(
+        &mut self,
+        op: impl Into<String>,
+        params: serde_json::Value,
+    ) -> Result<Result<(serde_json::Value, Option<Vec<u8>>), HostRpcError>> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::Host {
+                op: op.into(),
+                params,
+            },
+        )?;
+        let (result, bulk_bytes) = match self.control()? {
+            Control::Host { result, bulk_bytes } => (result, bulk_bytes),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected host RPC reply")
+            }
+            _ => bail!("expected host RPC reply"),
+        };
+        let value = match result {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(err)),
+        };
+        let Some(total_bytes) = bulk_bytes else {
+            return Ok(Ok((value, None)));
+        };
+        if total_bytes == 0 {
+            return Ok(Ok((value, Some(Vec::new()))));
+        }
+        if total_bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
+            bail!("host RPC bulk payload exceeds 64 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::HostPayload,
+            total_bytes,
+            data: Vec::with_capacity(total_bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::HostPayload, data) => {
+                    return Ok(Ok((value, Some(data))));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("host RPC bulk transfer timed out")
+    }
+
+    /// Streams a conditional document save over 16 KiB `BULK` fragments and
+    /// waits for the Runtime commit reply.
+    pub fn save_document_streamed(
+        &mut self,
+        target: Target,
+        baseline: Baseline,
+        bytes: Vec<u8>,
+    ) -> Result<Reply> {
+        let id = uuid::Uuid::new_v4();
+        let candidate = Version::of(&bytes);
+        self.start_save(id, target, baseline, candidate, std::io::Cursor::new(bytes))?;
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))? {
+                if let PushNotice::Save {
+                    id: got, outcome, ..
+                } = notice
+                    && got == id
+                {
+                    let reply = outcome?;
+                    let _ = self.request(ClientRequest::File(
+                        lyrel_wire::file::Request::Acknowledge { id },
+                    ));
+                    return Ok(reply);
+                }
+            }
+        }
+        bail!("streamed document save timed out")
     }
 
     pub fn api_list(&mut self) -> Result<ApiCatalog> {

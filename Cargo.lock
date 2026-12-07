@@ -6718,6 +6718,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "lyrel-host"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "async_zip",
+ "base64 0.23.1",
+ "core-foundation 0.10.1",
+ "libc",
+ "log",
+ "lyrel-client",
+ "lyrel-conpty",
+ "lyrel-foundation",
+ "lyrel-host",
+ "lyrel-sftp",
+ "lyrel-transport",
+ "lyrel-wire",
+ "rusqlite 0.43.0",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "smol",
+ "sysinfo 0.40.4",
+ "tempfile",
+ "tokio",
+ "ureq",
+ "uuid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "lyrel-insights"
 version = "0.5.6"
 dependencies = [
@@ -6730,8 +6762,8 @@ dependencies = [
  "icu_collator",
  "libc",
  "log",
- "lyrel-core",
- "lyrel-protocol",
+ "lyrel-foundation",
+ "lyrel-host",
  "percent-encoding",
  "regex",
  "rusqlite 0.43.0",
@@ -6821,6 +6853,7 @@ dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.3",
  "libc",
+ "log",
  "lyrel-client",
  "lyrel-foundation",
  "lyrel-luau",
@@ -6831,6 +6864,7 @@ dependencies = [
  "lyrel-wire",
  "rio-graphics",
  "rio-vt",
+ "rusqlite 0.43.0",
  "russh",
  "serde",
  "serde_json",
@@ -7027,10 +7061,10 @@ dependencies = [
  "image",
  "log",
  "lsp-types",
- "lyrel-core",
  "lyrel-document",
+ "lyrel-foundation",
+ "lyrel-host",
  "lyrel-markdown-editor",
- "lyrel-protocol",
  "lyrel-ui-base",
  "merman",
  "notify",

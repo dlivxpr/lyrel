@@ -17,7 +17,7 @@ use gpui_kit::{
     Anchor, AnyElement, Context, Entity, EntityId, EntityInputHandler as _, Focusable as _,
     PromptLevel, SharedString, Subscription, Window, div, px, rems,
 };
-use lyrel_core::core::machine::TabId;
+use lyrel_foundation::core::machine::TabId;
 
 use crate::editor_session::TabEditor;
 use lyrel_document::text::{EditorConfig, Indent, LineEnding, TextFormat};
@@ -195,7 +195,7 @@ impl Fingerprint {
 pub enum DiskConflict {
     /// Something else wrote the file while the buffer had edits of its own.
     /// Keep Mine accepts only the version that was observed.
-    Changed(Option<MTime>, Option<lyrel_core::host::DocumentVersion>),
+    Changed(Option<MTime>, Option<lyrel_host::DocumentVersion>),
     /// The file is gone. The buffer is all that is left of it.
     Deleted,
 }
@@ -266,7 +266,7 @@ pub struct OpenFile {
     pub config: EditorConfig,
     pub indent: Indent,
     pub disk_mtime: Option<MTime>,
-    disk_version: Option<lyrel_core::host::DocumentVersion>,
+    disk_version: Option<lyrel_host::DocumentVersion>,
     draft: Option<draft::DraftView>,
     parked: bool,
     pub saving: bool,
@@ -652,7 +652,7 @@ pub enum EditorPanelEvent {
     /// An asynchronous open landed; the shell validates the tab/group and
     /// places the buffer, or ignores a stale target.
     OpenCompleted {
-        workspace: lyrel_core::core::session::WorkspaceId,
+        workspace: lyrel_foundation::core::session::WorkspaceId,
         window_host: HostId,
         tab: TabId,
         group: Option<split::GroupId>,
@@ -663,7 +663,7 @@ pub enum EditorPanelEvent {
     /// A tab's recorded files finished restoring; the shell merges them into
     /// the tab's groups and takes the focus when nothing else did.
     TabRestored {
-        workspace: lyrel_core::core::session::WorkspaceId,
+        workspace: lyrel_foundation::core::session::WorkspaceId,
         window_host: HostId,
         tab: TabId,
         open: Vec<(PathBuf, BufferId, bool)>,
@@ -755,15 +755,15 @@ pub enum EditorStatusCommand {
 impl gpui_kit::EventEmitter<EditorPanelEvent> for EditorPanelState {}
 
 pub type DocumentWriteRoute =
-    fn(lyrel_core::host::HostId, &Window, &gpui_kit::App) -> Option<DocumentWriter>;
+    fn(lyrel_host::HostId, &Window, &gpui_kit::App) -> Option<DocumentWriter>;
 
 pub type DocumentWriter = std::sync::Arc<
     dyn Fn(
-            &dyn lyrel_core::host::Host,
+            &dyn lyrel_host::Host,
             &std::path::Path,
             Vec<u8>,
-            lyrel_core::host::WriteBaseline,
-        ) -> std::io::Result<lyrel_core::host::DocumentWrite>
+            lyrel_host::WriteBaseline,
+        ) -> std::io::Result<lyrel_host::DocumentWrite>
         + Send
         + Sync,
 >;
@@ -1666,7 +1666,7 @@ impl EditorPanelState {
         path: &Path,
         cursor: Option<Position>,
         origin: Option<(BufferId, u64)>,
-        workspace: lyrel_core::core::session::WorkspaceId,
+        workspace: lyrel_foundation::core::session::WorkspaceId,
         tab: TabId,
         group: Option<split::GroupId>,
         window_host: HostId,
@@ -2362,7 +2362,7 @@ impl EditorPanelState {
         host: SharedHost,
         tab: TabId,
         has_files: bool,
-        workspace: lyrel_core::core::session::WorkspaceId,
+        workspace: lyrel_foundation::core::session::WorkspaceId,
         window_host: HostId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3873,7 +3873,7 @@ mod tests {
             }
         }
 
-        let host: SharedHost = lyrel_core::host::local::new();
+        let host: SharedHost = lyrel_host::local::new();
         let window = cx.add_window(|window, cx| {
             let panel = cx.new(|cx| {
                 let mut panel = EditorPanelState::new(window, cx);
@@ -4143,7 +4143,7 @@ mod tests {
             cx.set_global(lyrel_ui_base::config::Config::default());
         });
 
-        let host: SharedHost = lyrel_core::host::local::new();
+        let host: SharedHost = lyrel_host::local::new();
         let tab = TabId::new();
         let mut panel_entity = None;
         let mut input_entity = None;

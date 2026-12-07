@@ -4,6 +4,7 @@ mod cold;
 mod continuity;
 mod grid;
 mod group;
+mod host_rpc;
 #[cfg(any(target_os = "linux", windows))]
 mod image_mapping;
 mod image_transfer;
@@ -15,6 +16,7 @@ mod resources;
 mod resume;
 mod saves;
 mod splitter;
+mod sqlite;
 mod ssh;
 mod store;
 mod streamed_save;
@@ -63,6 +65,7 @@ struct Runtime {
     tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
     host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
+    host_rpc: host_rpc::HostRpcService,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -871,6 +874,7 @@ fn run() -> Result<()> {
         disclosed: Mutex::new(Vec::new()),
         clients: AtomicUsize::new(0),
         operations: AtomicUsize::new(0),
+        host_rpc: host_rpc::HostRpcService::new(),
     });
     for terminal in runtime.terminals.lock().unwrap().values() {
         if !matches!(terminal.lock().unwrap().process, Process::HolderLost { .. }) {

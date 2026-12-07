@@ -12,7 +12,7 @@ const contentDiff = 'lyrel-content-diff';
 // with the other desktop-only packages.
 const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, contentDiff];
 const workspaceMembers = new Set([
-  'lyrel-foundation', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
+  'lyrel-foundation', 'lyrel-host', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
   'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau',
   'lyrel-conpty', 'lyrel-sftp',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
@@ -20,7 +20,7 @@ const workspaceMembers = new Set([
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
-const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'lyrel-host', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
 const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
 const cliAllowedDirectWorkspaceDeps = new Set(['lyrel-protocol', 'lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-luau']);
 const cliAllowedTransitiveWorkspaceDeps = new Set(['lyrel-protocol', 'lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport', 'lyrel-luau']);
@@ -32,6 +32,7 @@ const forbidden = {
   'lyrel-core': [],
   'lyrel-protocol': [contentDiff],
   'lyrel-foundation': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', terminal, 'lyrel-client', contentDiff, 'rio-vt'],
+  'lyrel-host': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', terminal, contentDiff, 'rio-vt'],
   'lyrel-wire': ['lyrel-foundation', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty', 'hmac'],
   'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty'],
   'lyrel-client': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-conpty', 'rio-vt', 'portable-pty'],
@@ -46,7 +47,8 @@ const forbidden = {
   [terminal]: ['lyrel', editor, ...editorEngines],
   // The Markdown image proxy resolver is injected by the desktop shell, so
   // the workbench links none of the installer's archive machinery.
-  [editor]: ['lyrel', terminal, 'async_zip'],
+  [editor]: [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel', terminal, 'async_zip'],
+  'lyrel-insights': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel', terminal, editor, 'async_zip'],
 };
 const shellEngines = [
   'rusqlite', 'rusty-leveldb', 'aes-gcm', ...editorEngines, 'lsp-types', 'tree-sitter',
@@ -91,7 +93,7 @@ function graphViolations(packages, normal, headless) {
   }
   for (const name of guiFreeRoots) {
     for (const dep of byName.get(name).dependencies) {
-      if (gpuiFrameworks.has(dep.name) && (dep.kind === null || name === 'lyrel-core' || name === 'lyrel-protocol' || name === 'lyrel-foundation')) {
+      if (gpuiFrameworks.has(dep.name) && (dep.kind === null || name === 'lyrel-core' || name === 'lyrel-protocol' || name === 'lyrel-foundation' || name === 'lyrel-host')) {
         violations.push(`${name} declares a dependency on GPUI framework ${dep.name}`);
       }
     }
@@ -123,11 +125,11 @@ function graphViolations(packages, normal, headless) {
     if (byName.get(from).dependencies.some(dep => dep.name === to)) violations.push(`${from} declares a direct dependency on ${to}`);
   }
   // The workbench editor gets its Markdown image proxy resolver injected by
-  // the desktop shell; enabling lyrel-core's installer feature would compile
+  // the desktop shell; enabling lyrel-host's installer feature would compile
   // the downloader back into the editor's dependency graph.
   for (const dependency of byName.get(editor).dependencies) {
-    if (dependency.name === 'lyrel-core' && dependency.features?.includes('remote-install')) {
-      violations.push(`${editor} must not enable the remote-install feature on lyrel-core`);
+    if ((dependency.name === 'lyrel-host' || dependency.name === 'lyrel-core') && dependency.features?.includes('remote-install')) {
+      violations.push(`${editor} must not enable the remote-install feature on ${dependency.name}`);
     }
   }
   for (const [name, denied] of Object.entries(forbidden)) {

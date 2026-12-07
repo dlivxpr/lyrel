@@ -11,12 +11,12 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use lyrel_core::core::config::Config;
-use lyrel_core::core::lsp::{
+use lyrel_foundation::core::config::Config;
+use lyrel_foundation::core::lsp::{
     BUILTIN_LSP_PRESETS, BuiltinLspPreset, LspServerConfig, builtin_lsp_preset,
     default_primary_server_for_language,
 };
-use lyrel_core::host::{Host, HostId};
+use lyrel_host::{Host, HostId};
 
 /// Markers every server falls back on when its own are nowhere to be found.
 const FALLBACK_MARKERS: &[&str] = &[".git", ".hg", ".jj"];
@@ -457,10 +457,10 @@ fn has_marker_on_host(host: &dyn Host, dir: &Path, marker: &str, separator: char
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_core::core::lsp::LspLanguageConfig;
+    use lyrel_foundation::core::lsp::LspLanguageConfig;
 
-    fn local_host() -> lyrel_core::host::SharedHost {
-        lyrel_core::host::local::new()
+    fn local_host() -> lyrel_host::SharedHost {
+        lyrel_host::local::new()
     }
 
     fn tree(files: &[&str]) -> tempfile::TempDir {
@@ -667,7 +667,7 @@ mod tests {
 
     #[test]
     fn effective_server_spec_for_host_resolves_local_remote_and_per_host_overrides() {
-        use lyrel_core::core::config::{LspServerHostOverride, lsp_host_key};
+        use lyrel_foundation::core::config::{LspServerHostOverride, lsp_host_key};
 
         let mut cfg = Config::default();
         cfg.lsp_servers.insert(
