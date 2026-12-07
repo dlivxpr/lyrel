@@ -1,293 +1,297 @@
+//! `pane` / `split` subcommands converged onto Next v4 `block` / `layout` semantics.
+
+use std::collections::HashSet;
+use std::path::Path;
+
 use anyhow::{Result, bail};
-use lyrel_protocol::core::machine::{Axis, Machine, PaneSeed};
-use lyrel_protocol::core::session::WorkspaceId;
-use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
-use serde_json::{Value, json};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use lyrel_wire::workspace::{Axis, Block, WorkspaceMutation, WorkspaceOp};
+use serde_json::json;
+use uuid::Uuid;
 
-use super::target::fetch_machine;
-use super::{Outcome, Report, report};
-use crate::address::{self, Context};
-use crate::backend::Backend;
+use super::{Outcome, report};
+use crate::address::Context;
 use crate::cli::{PaneCmd, SplitArgs};
-use crate::{output, resolve};
+use crate::next;
+use crate::output;
 
-pub(super) fn execute(cmd: PaneCmd, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
-    match cmd {
-        PaneCmd::Split(args) => pane_split(args, ctx, backend),
-        PaneCmd::Ls { ws, all } => pane_ls(ws.as_deref(), all, backend),
-        PaneCmd::Close { targets, orphans } => pane_close(&targets, orphans, ctx, backend),
-    }
-}
-
-pub(super) fn pane_split(
-    args: SplitArgs,
+pub(super) fn execute(
+    cmd: PaneCmd,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
     ctx: &Context,
-    backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    let pane = address::pane_or_context(args.target.as_deref(), ctx)?;
-    let machine = fetch_machine(backend)?;
-    let workspace = resolve::workspace_of_pane(&machine, pane)?.id;
-    let cwd = machine
-        .panes
-        .iter()
-        .find(|p| p.id == pane)
-        .and_then(|p| p.cwd.clone());
-    let axis = if args.horizontal {
-        Axis::Horizontal
-    } else {
-        Axis::Vertical
-    };
-    let new = backend.spawn_shell(workspace, cwd.clone())?;
-    backend.control(ControlRequest::PaneSplit {
-        workspace,
-        pane,
-        axis,
-        ratio: args.ratio,
-        new: PaneSeed {
-            pane: new,
-            cwd,
-            ssh_spec: None,
-            agent: None,
-            shell: None,
-        },
-        first: false,
-        focus: args.focus,
-    })?;
-    report(
-        format!("%{new}"),
-        json!({
-            "pane": new,
-            "pane_id": format!("%{new}"),
-            "focus": args.focus,
-        }),
-    )
-}
-
-pub(super) fn hang_up_removed_panes(
-    request: &str,
-    reply: ReplyOk,
-    backend: &mut dyn Backend,
-) -> Result<()> {
-    let panes = match reply {
-        ReplyOk::Panes(panes) => panes,
-        other => bail!("the server answered {request} with {other:?}"),
-    };
-    let mut failures = Vec::new();
-    for pane in panes {
-        if let Err(error) = backend.kill_pane(pane) {
-            failures.push(format!("%{pane}: {error:#}"));
+    match cmd {
+        PaneCmd::Ls { ws, all } => pane_ls(ws.as_deref(), all, runtime_dir, machine, ctx),
+        PaneCmd::Split(args) => pane_split(args, runtime_dir, machine, ctx),
+        PaneCmd::Close { targets, orphans } => {
+            pane_close(targets, orphans, runtime_dir, machine, ctx)
         }
     }
-    if !failures.is_empty() {
-        bail!(
-            "failed to hang up {} pane(s) removed by {request}: {}",
-            failures.len(),
-            failures.join("; ")
-        );
-    }
-    Ok(())
 }
 
-fn pane_ls(explicit: Option<&str>, all: bool, backend: &mut dyn Backend) -> Result<Outcome> {
+fn pane_ls(
+    ws: Option<&str>,
+    all: bool,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+) -> Result<Outcome> {
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if all {
-        return pane_ls_all(backend);
-    }
-    let machine = fetch_machine(backend)?;
-    let only = match explicit {
-        Some(s) => Some(resolve::workspace(&machine, &address::parse_workspace(s))?.id),
-        None => None,
-    };
-    let mut panes = Vec::new();
-    for ws in &machine.workspaces {
-        if only.is_some_and(|id| id != ws.id) {
-            continue;
+        let terminals = match client.request(ClientRequest::List)? {
+            ClientResponse::Listed(list) => list,
+            _ => Vec::new(),
+        };
+        let mut rows = Vec::with_capacity(terminals.len());
+        for t in &terminals {
+            rows.push(vec![t.id.to_string(), t.generation.to_string()]);
         }
-        for tab in &ws.tabs {
-            for pane in tab.root.pane_ids() {
-                let record = machine.panes.iter().find(|p| p.id == pane);
-                panes.push(json!({
-                    "pane": pane,
-                    "workspace": ws.id.to_string(),
-                    "tab": tab.id.to_string(),
-                    "cwd": record.and_then(|r| r.cwd.clone()),
-                    "live": record.map(|r| r.live),
-                    "hibernated": tab.hibernated,
+        let human = if rows.is_empty() {
+            "no active terminals".to_string()
+        } else {
+            output::table(&rows)
+        };
+        return report(human, json!({ "panes": terminals }));
+    }
+
+    let ws_ids = if ws.is_some() || ctx.ws.is_some() {
+        vec![next::resolve_workspace_id(
+            &mut client,
+            ws,
+            ctx.ws.as_deref(),
+        )?]
+    } else {
+        client
+            .list_workspaces()?
+            .into_iter()
+            .map(|w| w.workspace_id)
+            .collect()
+    };
+
+    let mut rows = Vec::new();
+    let mut entries = Vec::new();
+    for ws_id in ws_ids {
+        let layout = client.workspace_snapshot(ws_id)?;
+        for (block_id, block) in &layout.blocks {
+            if let Block::Terminal { terminal } = block {
+                rows.push(vec![
+                    block_id.to_string(),
+                    ws_id.to_string(),
+                    format!("{}:{}", terminal.id, terminal.generation),
+                ]);
+                entries.push(json!({
+                    "block_id": block_id,
+                    "workspace_id": ws_id,
+                    "terminal": terminal,
                 }));
             }
         }
     }
+    let human = if rows.is_empty() {
+        "no terminal blocks".to_string()
+    } else {
+        output::table(&rows)
+    };
+    report(human, json!({ "panes": entries }))
+}
+
+pub(super) fn pane_split(
+    args: SplitArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+) -> Result<Outcome> {
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let anchor = args
+        .target
+        .as_deref()
+        .and_then(|s| Uuid::parse_str(s.trim().trim_start_matches('%')).ok())
+        .or_else(|| next::resolve_block_id(None).ok());
+
+    let (ws_id, expected_rev) = if let Some(anchor_id) = anchor {
+        let mut found = None;
+        for ws in client.list_workspaces()? {
+            let layout = client.workspace_snapshot(ws.workspace_id)?;
+            if layout.blocks.contains_key(&anchor_id) {
+                found = Some((ws.workspace_id, layout.layout_rev));
+                break;
+            }
+        }
+        match found {
+            Some(pair) => pair,
+            None => bail!("anchor block {anchor_id} not found in any workspace"),
+        }
+    } else {
+        let ws_id = next::resolve_workspace_id(&mut client, None, ctx.ws.as_deref())
+            .unwrap_or_else(|_| Uuid::new_v4());
+        let rev = client
+            .workspace_snapshot(ws_id)
+            .map(|l| l.layout_rev)
+            .unwrap_or(0);
+        (ws_id, rev)
+    };
+
+    let launch = Launch {
+        argv: default_shell_argv(),
+        cwd: None,
+        size: Size {
+            cols: 120,
+            rows: 40,
+        },
+    };
+    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(launch))? else {
+        bail!("unexpected response opening terminal for split");
+    };
+    let axis = if args.vertical {
+        Axis::Vertical
+    } else {
+        Axis::Horizontal
+    };
+    let new_block_id = Uuid::new_v4();
+    let receipt = client.mutate_workspace(WorkspaceMutation {
+        workspace_id: ws_id,
+        op_id: Uuid::new_v4(),
+        expected_layout_rev: expected_rev,
+        operation: WorkspaceOp::SplitBlock {
+            anchor,
+            new_block_id,
+            block: Block::Terminal { terminal },
+            axis,
+            first: false,
+        },
+    })?;
     report(
-        output::pane_table(&machine, only),
-        json!({ "panes": panes }),
+        format!("split workspace {ws_id} with new block {new_block_id}"),
+        json!({
+            "workspace_id": ws_id,
+            "block_id": new_block_id,
+            "anchor": anchor,
+            "axis": if args.vertical { "vertical" } else { "horizontal" },
+            "terminal": terminal,
+            "receipt": receipt,
+        }),
     )
 }
 
-/// The registry's own list, annotated with the workspace holding each pane.
-/// Panes with no holder are the ones every tree-walking listing misses: an
-/// interrupted `lyrel run` leaves its pane running with nothing referencing it,
-/// and until it shows up here there is no way to find or stop it.
-fn pane_ls_all(backend: &mut dyn Backend) -> Result<Outcome> {
-    let machine = fetch_machine(backend)?;
-    let running = backend.list_panes()?;
-    let held: Vec<(u64, WorkspaceId)> = machine
-        .workspaces
-        .iter()
-        .flat_map(|ws| ws.tabs.iter().map(move |tab| (ws.id, tab)))
-        .flat_map(|(id, tab)| tab.root.pane_ids().into_iter().map(move |pane| (pane, id)))
-        .collect();
-    let holder = |pane: u64| held.iter().find(|(p, _)| *p == pane).map(|(_, ws)| *ws);
-
-    let panes: Vec<Value> = running
-        .iter()
-        .map(|info| {
-            json!({
-                "pane": info.pane_id,
-                "workspace": holder(info.pane_id).map(|ws| ws.to_string()),
-                "orphan": holder(info.pane_id).is_none(),
-                "owner": info.owner,
-                "title": info.title,
-                "cwd": info.cwd,
-                "live": info.alive,
-            })
-        })
-        .collect();
-    let orphans = running
-        .iter()
-        .filter(|info| holder(info.pane_id).is_none())
-        .count();
-    let mut human = output::registry_table(&running, &|pane| holder(pane).map(|ws| ws.to_string()));
-    if orphans > 0 {
-        human.push_str(&format!(
-            "\n{orphans} pane(s) held by no workspace — `lyrel tab new --pane %<id>` puts one \
-             back in a tab, `lyrel pane close %<id>` stops one, `lyrel pane close --orphans` \
-             stops all of them\n"
-        ));
-    }
-    report(human, json!({ "panes": panes, "orphans": orphans }))
-}
-
 fn pane_close(
-    targets: &[String],
+    targets: Vec<String>,
     orphans: bool,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
     ctx: &Context,
-    backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    // One tree read for the whole batch: it resolves the orphan set and then
-    // every pane's owning workspace.
-    let machine = fetch_machine(backend)?;
-    let panes = if orphans {
-        let found = orphan_panes(&machine, backend)?;
-        if found.is_empty() {
-            return report("no orphan panes\n", json!({ "closed": [] }));
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    if orphans {
+        let mut referenced = HashSet::new();
+        for ws in client.list_workspaces()? {
+            if let Ok(layout) = client.workspace_snapshot(ws.workspace_id) {
+                for block in layout.blocks.values() {
+                    if let Block::Terminal { terminal } = block {
+                        referenced.insert(terminal.id);
+                    }
+                }
+            }
         }
-        found
-    } else if targets.is_empty() {
-        vec![address::pane_or_context(None, ctx)?]
+        let terminals = match client.request(ClientRequest::List)? {
+            ClientResponse::Listed(list) => list,
+            _ => Vec::new(),
+        };
+        let mut closed = Vec::new();
+        for term in terminals {
+            if !referenced.contains(&term.id) {
+                if client
+                    .attach(
+                        term,
+                        Size {
+                            cols: 80,
+                            rows: 24,
+                        },
+                        None,
+                    )
+                    .is_ok()
+                {
+                    let _ = client.request(ClientRequest::Close);
+                }
+                closed.push(term);
+            }
+        }
+        return report(
+            format!("closed {} orphan terminal(s)", closed.len()),
+            json!({ "closed": closed }),
+        );
+    }
+
+    let targets = if targets.is_empty() {
+        vec![next::resolve_block_id(None)?.to_string()]
     } else {
         targets
-            .iter()
-            .map(|t| address::pane_or_context(Some(t), ctx))
-            .collect::<Result<Vec<_>>>()?
     };
-
-    // Every pane is attempted even if an earlier one fails — a reaper that
-    // stops at the first error leaves the rest of the leak in place, which is
-    // the state the caller was trying to fix.
-    let mut closed = Vec::new();
-    let mut failures = Vec::new();
-    // The running-pane registry, read lazily on the first direct kill: the
-    // direct path is fire-and-forget (the daemon never says whether it knew
-    // the pane), so the registry is the only way `%99` can fail instead of
-    // reporting `{"closed":[99]}` for a pane that never existed (#588).
-    let mut running: Option<Vec<u64>> = None;
-    for pane in panes {
-        let outcome = match resolve::workspace_of_pane(&machine, pane) {
-            Ok(ws) => {
-                let workspace = ws.id;
-                match backend.control(ControlRequest::PaneClose { workspace, pane }) {
-                    Ok(reply) => hang_up_removed_panes("PaneClose", reply, backend),
-                    Err(e) => Err(e),
+    let mut closed_ids = Vec::new();
+    for raw in &targets {
+        let trimmed = raw.trim().trim_start_matches('%');
+        if let Ok(block_id) = Uuid::parse_str(trimmed) {
+            for ws in client.list_workspaces()? {
+                let layout = client.workspace_snapshot(ws.workspace_id)?;
+                if let Some(block) = layout.blocks.get(&block_id) {
+                    if let Block::Terminal { terminal } = block {
+                        if client
+                            .attach(
+                                *terminal,
+                                Size {
+                                    cols: 80,
+                                    rows: 24,
+                                },
+                                None,
+                            )
+                            .is_ok()
+                        {
+                            let _ = client.request(ClientRequest::Close);
+                        }
+                    }
+                    let _ = client.mutate_workspace(WorkspaceMutation {
+                        workspace_id: ws.workspace_id,
+                        op_id: Uuid::new_v4(),
+                        expected_layout_rev: layout.layout_rev,
+                        operation: WorkspaceOp::CloseBlockLeaf { block_id },
+                    })?;
+                    closed_ids.push(block_id.to_string());
+                    break;
                 }
             }
-            // No workspace holds it, so PaneClose has nothing to route through.
-            // Hang it up directly instead of refusing — this is exactly the
-            // orphan `pane ls --all` points the user at.
-            Err(_) => {
-                if running.is_none() {
-                    running = Some(
-                        backend
-                            .list_panes()?
-                            .iter()
-                            .map(|info| info.pane_id)
-                            .collect(),
-                    );
-                }
-                if running.as_ref().is_some_and(|ids| ids.contains(&pane)) {
-                    // A pane that exits between the listing and the kill is
-                    // gone either way, which is what closing it wanted.
-                    backend.kill_pane(pane)
-                } else {
-                    Err(anyhow::anyhow!("no such pane"))
-                }
+        } else if let Ok(terminal) = next::resolve_terminal(&mut client, trimmed) {
+            if client
+                .attach(
+                    terminal,
+                    Size {
+                        cols: 80,
+                        rows: 24,
+                    },
+                    None,
+                )
+                .is_ok()
+            {
+                let _ = client.request(ClientRequest::Close);
             }
-        };
-        match outcome {
-            Ok(()) => closed.push(pane),
-            Err(e) => failures.push(format!("%{pane}: {e:#}")),
+            closed_ids.push(format!("{}:{}", terminal.id, terminal.generation));
+        } else {
+            bail!("unknown pane/block target '{raw}'");
         }
     }
+    report(
+        format!("closed {} pane(s)", closed_ids.len()),
+        json!({ "closed": closed_ids }),
+    )
+}
 
-    if !failures.is_empty() {
-        // Structured even here, for the reason `wait` is: the caller was
-        // cleaning up, and what they need next is which panes are still theirs
-        // to deal with — an anyhow error would leave `--json` holding prose.
-        // The complaint goes to stderr all the same, so `-q` still reports it
-        // and the exit code is not the only thing that says so.
-        eprintln!(
-            "lyrel: closed {} pane(s); {} could not be closed — {}",
-            closed.len(),
-            failures.len(),
-            failures.join("; ")
-        );
-        return Ok(Outcome::Exit(
-            1,
-            Report {
-                human: String::new(),
-                json: json!({ "closed": closed, "failed": failures }),
-            },
-        ));
+fn default_shell_argv() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["cmd.exe".to_string()]
     }
-    let human = match closed.as_slice() {
-        // The single-pane case is the overwhelming one and has always been
-        // silent on success; only a batch is worth narrating.
-        [_] => String::new(),
-        many => format!(
-            "closed {} panes: {}\n",
-            many.len(),
-            many.iter()
-                .map(|p| format!("%{p}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ),
-    };
-    report(human, json!({ "closed": closed }))
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        vec![shell]
+    }
 }
-
-/// The panes the daemon is running that no workspace's tab tree references.
-fn orphan_panes(machine: &Machine, backend: &mut dyn Backend) -> Result<Vec<u64>> {
-    let held: Vec<u64> = machine
-        .workspaces
-        .iter()
-        .flat_map(|ws| ws.tabs.iter())
-        .flat_map(|tab| tab.root.pane_ids())
-        .collect();
-    Ok(backend
-        .list_panes()?
-        .iter()
-        .map(|info| info.pane_id)
-        .filter(|pane| !held.contains(pane))
-        .collect())
-}
-
-#[cfg(test)]
-mod tests;

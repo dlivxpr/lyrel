@@ -1,18 +1,13 @@
 mod address;
-mod backend;
 mod cli;
 mod commands;
-mod exec;
 mod gui;
 mod keys;
 mod next;
+mod next_host;
 mod output;
-mod resolve;
-mod screen;
 mod server;
 mod stdio;
-#[cfg(test)]
-mod testbed;
 
 use clap::Parser;
 
@@ -23,13 +18,8 @@ fn main() -> std::process::ExitCode {
     let json = cli.json;
     let quiet = cli.quiet;
     let ctx = address::Context::from_env();
-    let mut backend = backend::RealBackend::new(cli.machine.clone());
-    match commands::execute(cli, &ctx, &mut backend) {
-        // `run` stands in for the command it launched, so its exit code is
-        // ours. The report rides along anyway: --json must not go silent just
-        // because the verb also carries an exit code.
+    match commands::execute(cli, &ctx) {
         Ok(commands::Outcome::Exit(code, report)) => {
-            // No flush needed before the exit below: `stdio::out` already did.
             emit(report, json, quiet);
             std::process::exit(code)
         }
@@ -37,8 +27,6 @@ fn main() -> std::process::ExitCode {
             emit(report, json, quiet);
             std::process::ExitCode::SUCCESS
         }
-        // --quiet suppresses output on success, not the reason for a failure:
-        // swallowing this leaves a bare exit code and nothing to debug.
         Err(e) => {
             eprintln!("lyrel: {e:#}");
             std::process::ExitCode::FAILURE

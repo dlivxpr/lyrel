@@ -134,7 +134,7 @@ fn load_validated_layout(path: &Path) -> Result<(ShellLayout, String)> {
 fn resolve_layout(name: Option<&str>, config_dir: Option<&Path>) -> Result<(ShellLayout, String)> {
     let base_dir = config_dir
         .map(Path::to_path_buf)
-        .or_else(lyrel_protocol::core::config::config_dir_path);
+        .or_else(lyrel_foundation::core::config::config_dir_path);
 
     if let Some(spec) = name {
         let as_path = PathBuf::from(spec);

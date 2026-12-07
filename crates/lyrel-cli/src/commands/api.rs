@@ -16,7 +16,7 @@ pub(super) fn execute(
 ) -> Result<Outcome> {
     if let ApiCmd::Export { out } = args.command {
         let base_dir = out
-            .or_else(lyrel_protocol::core::config::config_dir_path)
+            .or_else(lyrel_foundation::core::config::config_dir_path)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "unable to determine config directory for runtime-api export; pass --out <DIR>"

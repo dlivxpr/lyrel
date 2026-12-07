@@ -732,6 +732,12 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             }
             _ => "api.list",
         },
+        Command::SubscribeAppEvents | Command::UnsubscribeAppEvents | Command::RuntimeStatus => {
+            "api.list"
+        }
+        Command::GuiOpen { .. } | Command::BrowserOpen { .. } | Command::Preview { .. } => {
+            "terminal.open"
+        }
     };
     required_scopes(method_name).and_then(|scopes| scopes.first().copied())
 }
@@ -743,6 +749,7 @@ pub fn default_capabilities() -> Vec<String> {
         "v3".into(),
         "hello".into(),
         "workspace-events".into(),
+        "app-callbacks".into(),
         "geometry-rev-pointer".into(),
         "host-rpc".into(),
         "surface-v3".into(),

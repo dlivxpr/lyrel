@@ -580,3 +580,73 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
     local_runtime.shutdown(local_state.path());
     remote_runtime_restarted.shutdown(remote_state.path());
 }
+
+#[test]
+fn v4_app_callbacks_and_runtime_status_route_through_runtime() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::WorkspaceEvent;
+
+    let state = fixture_state();
+    let runtime = TestRuntime::start(state.path(), Some("app-cb-host"));
+
+    let mut caller = PushClient::connect(state.path()).unwrap();
+    let status = caller.runtime_status().unwrap();
+    assert_eq!(status.host_id, "app-cb-host");
+    assert_eq!(status.app_subscribers, 0);
+
+    // Without any subscribed desktop client, callbacks report delivered = false.
+    assert!(!caller.gui_open(Some("/tmp/proj".into()), None, None).unwrap());
+    assert!(!caller.browser_open(None, None, "http://localhost:3000").unwrap());
+    assert!(!caller.preview(None, None, "http://localhost:5173", None).unwrap());
+
+    // Subscribe a desktop app receiver on a second connection.
+    let mut desktop = PushClient::connect(state.path()).unwrap();
+    desktop.subscribe_app_events().unwrap();
+    assert_eq!(caller.runtime_status().unwrap().app_subscribers, 1);
+
+    let ws = Uuid::new_v4();
+    let block = Uuid::new_v4();
+    assert!(caller.gui_open(Some("/tmp/proj".into()), Some(ws), None).unwrap());
+    assert!(caller.browser_open(Some(ws), Some(block), "http://localhost:3000/cb").unwrap());
+    assert!(caller.preview(Some(ws), Some(block), "http://localhost:5173", None).unwrap());
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received.len() < 3 && Instant::now() < deadline {
+        if let Some(PushNotice::WorkspaceEvent(ev)) = desktop.next(Duration::from_millis(100)).unwrap() {
+            received.push(ev);
+        }
+    }
+    assert_eq!(received.len(), 3);
+    assert!(matches!(
+        &received[0],
+        WorkspaceEvent::GuiOpen { path: Some(p), workspace: Some(w), .. }
+            if p == "/tmp/proj" && *w == ws
+    ));
+    assert!(matches!(
+        &received[1],
+        WorkspaceEvent::BrowserOpen { workspace: Some(w), block: Some(b), url }
+            if *w == ws && *b == block && url == "http://localhost:3000/cb"
+    ));
+    assert!(matches!(
+        &received[2],
+        WorkspaceEvent::Preview { workspace: Some(w), block: Some(b), url, file: None }
+            if *w == ws && *b == block && url == "http://localhost:5173"
+    ));
+
+    // Read-only connection cannot trigger GuiOpen / BrowserOpen.
+    let mut ro = PushClient::connect(state.path()).unwrap();
+    ro.restrict_scopes(&[PermissionScope::ReadStatus]).unwrap();
+    assert!(ro.gui_open(None, None, None).is_err());
+    assert!(ro.browser_open(None, None, "http://localhost:3000").is_err());
+    assert_eq!(ro.runtime_status().unwrap().app_subscribers, 1);
+
+    // Unsubscribing drops subscriber count back to 0.
+    desktop.unsubscribe_app_events().unwrap();
+    assert!(!caller.gui_open(None, None, None).unwrap());
+
+    drop(ro);
+    drop(desktop);
+    drop(caller);
+    runtime.shutdown(state.path());
+}

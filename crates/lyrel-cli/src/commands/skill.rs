@@ -1,28 +1,30 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use lyrel_protocol::core::agent_hooks::HookAgent;
-use lyrel_protocol::core::lyrel_skill::{
+use lyrel_foundation::core::agent_hooks::HookAgent;
+use lyrel_foundation::core::lyrel_skill::{
     self, LyrelSkillStatus, LyrelSkillTarget, RemoveOptions, SetupOptions,
 };
-use lyrel_protocol::host::Host;
+use lyrel_foundation::host::Host;
 use serde_json::{Value, json};
 
-use crate::backend::Backend;
 use crate::cli::{
     SkillCmd, SkillRemoveArgs, SkillSetupArgs, SkillShowArgs, SkillStatusArgs, SkillTargetArgs,
 };
 use crate::commands::{Outcome, report};
+use crate::next;
 
-#[cfg(test)]
-mod tests;
-
-pub fn execute(cmd: SkillCmd, backend: &mut dyn Backend) -> Result<Outcome> {
+pub fn execute(
+    cmd: SkillCmd,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
     match cmd {
         SkillCmd::Show(args) => show(args),
-        SkillCmd::Status(args) => status(args, backend),
-        SkillCmd::Setup(args) => setup(args, backend),
-        SkillCmd::Remove(args) => remove(args, backend),
+        SkillCmd::Status(args) => status(args, runtime_dir, machine, config_dir),
+        SkillCmd::Setup(args) => setup(args, runtime_dir, machine, config_dir),
+        SkillCmd::Remove(args) => remove(args, runtime_dir, machine, config_dir),
     }
 }
 
@@ -110,8 +112,13 @@ fn format_status_line(st: &LyrelSkillStatus) -> String {
     line
 }
 
-fn status(args: SkillStatusArgs, backend: &mut dyn Backend) -> Result<Outcome> {
-    let host = backend.host()?;
+fn status(
+    args: SkillStatusArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
+    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
     if args.all {
         let mut targets = vec![LyrelSkillTarget::Shared];
         for agent in HookAgent::ALL {
@@ -142,8 +149,13 @@ fn status(args: SkillStatusArgs, backend: &mut dyn Backend) -> Result<Outcome> {
     report(format_status_line(&st), status_json(&st))
 }
 
-fn setup(args: SkillSetupArgs, backend: &mut dyn Backend) -> Result<Outcome> {
-    let host = backend.host()?;
+fn setup(
+    args: SkillSetupArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
+    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
     let target = resolve_target(&args.target, host.as_ref())?;
     let outcome = lyrel_skill::setup(
         host.as_ref(),
@@ -177,8 +189,13 @@ fn setup(args: SkillSetupArgs, backend: &mut dyn Backend) -> Result<Outcome> {
     )
 }
 
-fn remove(args: SkillRemoveArgs, backend: &mut dyn Backend) -> Result<Outcome> {
-    let host = backend.host()?;
+fn remove(
+    args: SkillRemoveArgs,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
+    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
     let target = resolve_target(&args.target, host.as_ref())?;
     let outcome = lyrel_skill::remove(
         host.as_ref(),

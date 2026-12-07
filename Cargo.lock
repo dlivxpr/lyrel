@@ -6499,16 +6499,14 @@ name = "lyrel-cli"
 version = "0.5.6"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "libc",
  "lyrel-client",
- "lyrel-core",
  "lyrel-foundation",
  "lyrel-luau",
- "lyrel-protocol",
- "lyrel-test-support",
  "lyrel-wire",
- "rio-vt",
+ "serde",
  "serde_json",
  "tempfile",
  "uuid",
