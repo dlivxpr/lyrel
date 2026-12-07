@@ -198,7 +198,10 @@ fn v4_hello_capabilities_unknown_command_error_and_v3_coexistence() {
     assert_eq!(raw_v3.version(), VERSION_V3);
     assert!(
         raw_v3
-            .send(WORKSPACE_EVENTS, &serde_json::json!({ "kind": "layout_updated" }))
+            .send(
+                WORKSPACE_EVENTS,
+                &serde_json::json!({ "kind": "layout_updated" })
+            )
             .is_err()
     );
     // Raw v3 connection CAN still send on SURFACE = 4.
@@ -280,7 +283,10 @@ fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_even
     // Wait for live push of rev 1 on the zero-terminal subscriber.
     let deadline = Instant::now() + Duration::from_secs(5);
     let rev1 = loop {
-        assert!(Instant::now() < deadline, "timed out waiting for workspace rev 1");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for workspace rev 1"
+        );
         if let Some(PushNotice::WorkspaceEvent(WorkspaceEvent::LayoutUpdated { layout })) =
             sub.next(Duration::from_millis(50)).unwrap()
         {
@@ -307,7 +313,10 @@ fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_even
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let rev2 = loop {
-        assert!(Instant::now() < deadline, "timed out waiting for workspace rev 2");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for workspace rev 2"
+        );
         if let Some(PushNotice::WorkspaceEvent(WorkspaceEvent::LayoutUpdated { layout })) =
             sub.next(Duration::from_millis(50)).unwrap()
         {
@@ -402,7 +411,10 @@ fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_even
     let mut last_v3_seq = v3_att.cursor.sequence;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !got_v3_controller {
-        assert!(Instant::now() < deadline, "timed out waiting for v3 controller event");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for v3 controller event"
+        );
         match v3_term.next(Duration::from_millis(50)).unwrap() {
             Some(PushNotice::Event(ev)) => {
                 assert_eq!(ev.cursor.sequence, last_v3_seq + 1);
@@ -441,7 +453,9 @@ where
         assert!(
             Instant::now() < deadline,
             "timed out waiting for screen predicate; screen={:?}, text={:?}",
-            client.screen().map(|s| (s.rev, s.geometry_rev, s.controlling)),
+            client
+                .screen()
+                .map(|s| (s.rev, s.geometry_rev, s.controlling)),
             client.text()
         );
         match client.next(Duration::from_millis(50)).unwrap() {
@@ -521,7 +535,10 @@ fn take_control_and_resize_increment_geometry_rev_and_drop_stale_pointer_input()
 
     // 3. Resize atomically increments geometry_rev.
     client_a
-        .request(ClientRequest::Resize(Size { cols: 100, rows: 30 }))
+        .request(ClientRequest::Resize(Size {
+            cols: 100,
+            rows: 30,
+        }))
         .unwrap();
     let rev2 = wait_for_screen(&mut client_a, Duration::from_secs(5), |c| {
         c.screen().is_some_and(|s| s.geometry_rev > rev1)

@@ -1,9 +1,9 @@
 use super::*;
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
 use lyrel_wire::holder::VERSION_V2;
-use lyrel_wire::terminal::{RecoveryReason, WriteOutcome};
+use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
+use lyrel_wire::terminal::{RecoveryReason, WriteOutcome};
 
 #[cfg(unix)]
 #[path = "holder_v2.rs"]

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use lyrel_client::PushClient;
@@ -15,7 +15,6 @@ use lyrel_foundation::host::{
     HostId, HostRead, HostWrite, Meta, Output, SearchHit, SharedHost, ShellInventory, WatchSub,
     WriteBaseline, path as host_path,
 };
-use lyrel_wire::push::HostRpcError;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -82,30 +81,12 @@ fn call_raw(
 ) -> io::Result<(Value, Option<Vec<u8>>)> {
     match client.host_rpc(op, params) {
         Ok(Ok(pair)) => Ok(pair),
-        Ok(Err(rpc_err)) => Err(rpc_error_to_io(rpc_err)),
-        Err(err) => Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("{err:#}"))),
+        Ok(Err(rpc_err)) => Err(rpc_err.into_io()),
+        Err(err) => Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            format!("{err:#}"),
+        )),
     }
-}
-
-fn rpc_error_to_io(err: HostRpcError) -> io::Error {
-    let kind = match err.kind.as_str() {
-        "NotFound" => io::ErrorKind::NotFound,
-        "PermissionDenied" => io::ErrorKind::PermissionDenied,
-        "AlreadyExists" => io::ErrorKind::AlreadyExists,
-        "InvalidInput" => io::ErrorKind::InvalidInput,
-        "InvalidData" => io::ErrorKind::InvalidData,
-        "Unsupported" => io::ErrorKind::Unsupported,
-        "TimedOut" => io::ErrorKind::TimedOut,
-        "BrokenPipe" => io::ErrorKind::BrokenPipe,
-        "UnexpectedEof" => io::ErrorKind::UnexpectedEof,
-        "Interrupted" => io::ErrorKind::Interrupted,
-        "FileTooLarge" => io::ErrorKind::FileTooLarge,
-        "DirectoryNotEmpty" => io::ErrorKind::DirectoryNotEmpty,
-        "NotADirectory" => io::ErrorKind::NotADirectory,
-        "IsADirectory" => io::ErrorKind::IsADirectory,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, err.message)
 }
 
 fn path_str(p: &Path) -> io::Result<String> {
@@ -285,8 +266,7 @@ impl Host for NextRpcHost {
     }
 
     fn repo_root(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        let opt: Option<String> =
-            self.rpc_json("repo_root", json!({ "path": path_str(path)? }))?;
+        let opt: Option<String> = self.rpc_json("repo_root", json!({ "path": path_str(path)? }))?;
         Ok(opt.map(PathBuf::from))
     }
 

@@ -425,12 +425,12 @@ fn serialize_unknown_envelope<S, T>(
 ) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
-    T: Serialize,
+    T: Serialize + serde::de::DeserializeOwned,
 {
     let owned;
     let payload_str = match raw_payload {
-        Some(exact) => exact,
-        None => {
+        Some(exact) if raw_payload_matches(exact, value) => exact,
+        _ => {
             owned = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
             owned.as_str()
         }
@@ -440,6 +440,19 @@ where
     map.serialize_entry("kind", kind)?;
     map.serialize_entry("raw_payload", payload_str)?;
     map.end()
+}
+
+fn raw_payload_matches<T: Serialize + serde::de::DeserializeOwned>(exact: &str, value: &T) -> bool {
+    let Ok(baseline) = serde_json::from_str::<T>(exact) else {
+        return false;
+    };
+    let Ok(baseline_val) = serde_json::to_value(&baseline) else {
+        return false;
+    };
+    let Ok(current_val) = serde_json::to_value(value) else {
+        return false;
+    };
+    baseline_val == current_val
 }
 
 impl Serialize for Block {
@@ -862,7 +875,8 @@ mod tests {
 
     #[test]
     fn unmodified_m4_block_preserves_exact_raw_payload_bytes() {
-        let non_canonical = r#"{"z_future":99,"path":"src/lib.rs","a_extra":{"nested":true},"staged":true}"#;
+        let non_canonical =
+            r#"{"z_future":99,"path":"src/lib.rs","a_extra":{"nested":true},"staged":true}"#;
         let wire_json = json!({
             "type": "unknown",
             "kind": BLOCK_KIND_DIFF,
@@ -884,7 +898,7 @@ mod tests {
         assert_eq!(reencoded, wire_json);
 
         // Mutating a field clears preserved raw_payload and re-encodes updated value.
-        let mut mutated = block;
+        let mut mutated = block.clone();
         if let Block::Diff(diff) = &mut mutated {
             diff.set_path("src/other.rs");
             assert_eq!(diff.raw_payload(), None);
@@ -898,6 +912,27 @@ mod tests {
                 .unwrap()
                 .contains("src/other.rs")
         );
+
+        // Direct pub-field mutation without calling `set_*` or `mark_modified()` must
+        // never silently emit stale `raw_payload` bytes.
+        let mut direct_mut = block;
+        if let Block::Diff(diff) = &mut direct_mut {
+            diff.path = "src/direct_mutation.rs".into();
+            diff.staged = false;
+        }
+        let direct_json = serde_json::to_value(&direct_mut).expect("re-encode directly mutated");
+        let direct_payload = direct_json["raw_payload"].as_str().unwrap();
+        assert!(
+            direct_payload.contains("src/direct_mutation.rs"),
+            "direct field mutation must invalidate stale raw_payload, got: {direct_payload}"
+        );
+        let reparsed: Block = serde_json::from_value(direct_json).expect("reparse mutated block");
+        if let Block::Diff(diff) = reparsed {
+            assert_eq!(diff.path, "src/direct_mutation.rs");
+            assert!(!diff.staged);
+        } else {
+            panic!("expected Diff block");
+        }
     }
 
     #[test]
@@ -908,7 +943,8 @@ mod tests {
             "kind": "future.canvas",
             "raw_payload": "{\"nodes\":[1,2]}",
         });
-        let decoded: Block = serde_json::from_value(future_kind.clone()).expect("decode future kind");
+        let decoded: Block =
+            serde_json::from_value(future_kind.clone()).expect("decode future kind");
         assert_eq!(
             decoded,
             Block::Unknown(UnknownBlock {
@@ -923,7 +959,8 @@ mod tests {
             "type": "future_v2_block",
             "custom": "value",
         });
-        let decoded_tag: Block = serde_json::from_value(future_tag).expect("decode future type tag");
+        let decoded_tag: Block =
+            serde_json::from_value(future_tag).expect("decode future type tag");
         match decoded_tag {
             Block::Unknown(u) => {
                 assert_eq!(u.kind, "future_v2_block");
@@ -938,7 +975,8 @@ mod tests {
             "kind": BLOCK_KIND_CODE,
             "raw_payload": "not-json-at-all",
         });
-        let decoded_bad: Block = serde_json::from_value(malformed.clone()).expect("fallback decode");
+        let decoded_bad: Block =
+            serde_json::from_value(malformed.clone()).expect("fallback decode");
         assert_eq!(
             decoded_bad,
             Block::Unknown(UnknownBlock {

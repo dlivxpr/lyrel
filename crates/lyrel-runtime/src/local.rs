@@ -120,7 +120,8 @@ pub(crate) struct Local {
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
     pub(crate) resume_decision: lyrel_wire::agent::ResumeDecision,
-    pub(crate) cold_stored_resume: Option<lyrel_foundation::core::program_resume::StoredResumeRecord>,
+    pub(crate) cold_stored_resume:
+        Option<lyrel_foundation::core::program_resume::StoredResumeRecord>,
     pub(crate) last_output_at: Instant,
     state_dir: PathBuf,
     host_id: String,

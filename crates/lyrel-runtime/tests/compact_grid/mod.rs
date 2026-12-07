@@ -4,9 +4,7 @@ use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{Event, Position, Request, Response, VERSION_V2};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Color, Launch, ResourceId, Size};
-use lyrel_wire::terminal::{
-    Cursor, Placement, ResourceContent, Row, Style, Terminal,
-};
+use lyrel_wire::terminal::{Cursor, Placement, ResourceContent, Row, Style, Terminal};
 use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::AnsiColor;
 use rio_vt::crosswords::Crosswords;

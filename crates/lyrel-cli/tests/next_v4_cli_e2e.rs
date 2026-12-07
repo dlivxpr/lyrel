@@ -267,13 +267,23 @@ fn cp_remote_m_targeting_preview_forward_launch_skill_and_worktree_run_end_to_en
     assert_eq!(setup["action"], "installed");
     let status = run_json(
         &local_rt.state,
-        &["skill", "status", "--project", project_dir.to_str().unwrap()],
+        &[
+            "skill",
+            "status",
+            "--project",
+            project_dir.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(status["status"], "installed");
     let removed = run_json(
         &local_rt.state,
-        &["skill", "remove", "--project", project_dir.to_str().unwrap()],
+        &[
+            "skill",
+            "remove",
+            "--project",
+            project_dir.to_str().unwrap(),
+        ],
         &[],
     );
     assert_eq!(removed["action"], "removed");

@@ -47,11 +47,7 @@ pub(crate) fn sample_local() -> io::Result<HostMetrics> {
             system,
             gpu: gpu::GpuSampler::open(),
             network: network::Sampler::new(now),
-            snapshot: HostMetrics::new(
-                hostname,
-                crate::host_instance(),
-                MetricsState::Waiting,
-            ),
+            snapshot: HostMetrics::new(hostname, crate::host_instance(), MetricsState::Waiting),
             refreshed: now,
         });
     }

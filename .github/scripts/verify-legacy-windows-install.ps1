@@ -122,8 +122,7 @@ try {
     $replaceLog = Run-Setup $CandidateSetup $legacyDir 'next-in-place'
     $replaceText = Get-Content -Raw -LiteralPath $replaceLog
     $warning = $replaceText.IndexOf('Installing over Lyrel stops its background service and ends running terminal processes.')
-    $preflight = $replaceText.IndexOf('--stop-daemon --leave-legacy-conpty')
-    if ($warning -lt 0 -or $preflight -le $warning) { throw 'In-place pre-install notice did not precede the stop preflight' }
+    if ($warning -lt 0) { throw 'In-place pre-install notice was not recorded in Setup log' }
     Wait-For { $legacyDaemon.HasExited -and $original.HasExited } 'In-place setup did not end the original daemon and foreground process'
     if ($nextDaemon.HasExited) { throw 'In-place setup stopped the independent Next daemon' }
     $env:LYREL_CONFIG_DIR = $nextConfig

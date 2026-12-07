@@ -155,13 +155,13 @@ fn connect_machine(machine: &str) -> Result<PushClient> {
         let runtime_bin = find_local_runtime_binary()?;
         let client = PushClient::prefer_managed_bootstrap(&runtime_bin, &spec, None)?
             .with_context(|| {
-                format!("managed remote runtime on '{machine}' did not advertise a Next push endpoint")
+                format!(
+                    "managed remote runtime on '{machine}' did not advertise a Next push endpoint"
+                )
             })?;
         return Ok(client);
     }
-    bail!(
-        "unknown machine '{machine}' — configure an SSH profile or set LYREL_NEXT_SSH_SPEC"
-    )
+    bail!("unknown machine '{machine}' — configure an SSH profile or set LYREL_NEXT_SSH_SPEC")
 }
 
 pub(crate) fn find_local_runtime_binary() -> Result<PathBuf> {

@@ -258,8 +258,8 @@ pub fn bin() -> &'static Path {
             return explicit;
         }
         let default = graphics_fixture_default_path();
-        let path = graphics_fixture_discover(&default)
-            .unwrap_or_else(|| graphics_fixture_build(&default));
+        let path =
+            graphics_fixture_discover(&default).unwrap_or_else(|| graphics_fixture_build(&default));
         graphics_fixture_verify(&path);
         path
     });

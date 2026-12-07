@@ -634,14 +634,77 @@ pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 /// Client-side mirror of `lyrel-tsp::protocol::SAFE_KINDS` (ADR-0010/0012/0013).
 /// Excludes `web` and `media`; `lyrel-app` never links L1 `lyrel-tsp`.
 pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
-    "col", "row", "card", "section", "rule", "spacer", "text", "md", "code", "diff", "ansi",
-    "rows", "kv", "stats", "table", "tree", "json", "badge", "kbd", "icon", "image", "list",
-    "item", "tabs", "picker", "spinner", "shimmer", "elapsed", "rate", "progress", "meter",
-    "chart", "effort", "editor", "input", "button", "status", "seg", "toast", "overlay", "tool",
-    "agent", "checklist", "block", "select", "switch", "slider", "field", "otp", "buttons",
-    "avatar", "avatars", "breadcrumb", "pager", "empty", "skeleton", "menu", "menubar", "nav",
-    "split", "scroll", "carousel", "message", "attachment", "trace", "stacktrace", "suggestions",
-    "questions", "el", "lyrel.ast_diff", "lyrel.markdown",
+    "col",
+    "row",
+    "card",
+    "section",
+    "rule",
+    "spacer",
+    "text",
+    "md",
+    "code",
+    "diff",
+    "ansi",
+    "rows",
+    "kv",
+    "stats",
+    "table",
+    "tree",
+    "json",
+    "badge",
+    "kbd",
+    "icon",
+    "image",
+    "list",
+    "item",
+    "tabs",
+    "picker",
+    "spinner",
+    "shimmer",
+    "elapsed",
+    "rate",
+    "progress",
+    "meter",
+    "chart",
+    "effort",
+    "editor",
+    "input",
+    "button",
+    "status",
+    "seg",
+    "toast",
+    "overlay",
+    "tool",
+    "agent",
+    "checklist",
+    "block",
+    "select",
+    "switch",
+    "slider",
+    "field",
+    "otp",
+    "buttons",
+    "avatar",
+    "avatars",
+    "breadcrumb",
+    "pager",
+    "empty",
+    "skeleton",
+    "menu",
+    "menubar",
+    "nav",
+    "split",
+    "scroll",
+    "carousel",
+    "message",
+    "attachment",
+    "trace",
+    "stacktrace",
+    "suggestions",
+    "questions",
+    "el",
+    "lyrel.ast_diff",
+    "lyrel.markdown",
 ];
 
 pub(crate) fn is_safe_tsp_kind(kind: &str) -> bool {
@@ -1037,12 +1100,7 @@ pub(crate) fn parse_ast_diff_request(
     })
 }
 
-fn render_node(
-    surface_id: &str,
-    node: &RenderedNode,
-    ctx: &RenderCtx<'_>,
-    cx: &App,
-) -> AnyElement {
+fn render_node(surface_id: &str, node: &RenderedNode, ctx: &RenderCtx<'_>, cx: &App) -> AnyElement {
     let theme = ctx.theme;
     let controlling = ctx.controlling;
     let on_event = ctx.on_event.clone();
@@ -1204,15 +1262,40 @@ fn render_node(
     }
 }
 
+/// Computes a client-side AST diff summary for `lyrel.ast_diff` using
+/// `lyrel-content-diff` (keeping `lyrel-runtime` free of `lyrel-content-diff`
+/// per ADR-0012).
+pub(crate) fn compute_ast_diff_summary(
+    path: &str,
+    old_text: Option<&str>,
+    new_text: Option<&str>,
+) -> Option<String> {
+    let (Some(old), Some(new), Some(lang)) = (
+        old_text,
+        new_text,
+        lyrel_content_diff::language_for_path(path),
+    ) else {
+        return None;
+    };
+    match lyrel_content_diff::structured_diff(
+        lang,
+        old,
+        new,
+        lyrel_content_diff::PaintingPreset::default(),
+    ) {
+        Ok(diff) => Some(format!(
+            "AST diff ({lang}) · {} structural change(s)",
+            diff.operations.len()
+        )),
+        Err(_) => Some(format!("Line diff ({lang})")),
+    }
+}
+
 /// Computes AST-aware structural diff summary on the client via `lyrel-content-diff`
 /// (keeping `lyrel-runtime` free of `lyrel-content-diff` per ADR-0012) and renders
 /// the Patch Approval Card with `CONTROL`-channel approval, Bare SSH degradation,
 /// Draft Conflict interception, and Secondary Confirmation prompts.
-fn render_ast_diff_card(
-    surface_id: &str,
-    node: &RenderedNode,
-    ctx: &RenderCtx<'_>,
-) -> AnyElement {
+fn render_ast_diff_card(surface_id: &str, node: &RenderedNode, ctx: &RenderCtx<'_>) -> AnyElement {
     let theme = ctx.theme;
     let elem_id = ElementId::Name(SharedString::from(format!(
         "tsp-ast-diff-{surface_id}-{}",
@@ -1228,26 +1311,7 @@ fn render_ast_diff_card(
     let diff_text = node.p.get("diff").and_then(Value::as_str);
 
     // Client-side AST diff computation using `lyrel-content-diff`.
-    let ast_summary = if let (Some(old), Some(new), Some(lang)) = (
-        old_text,
-        new_text,
-        lyrel_content_diff::language_for_path(path),
-    ) {
-        match lyrel_content_diff::structured_diff(
-            old,
-            new,
-            lang,
-            lyrel_content_diff::PaintingPreset::default(),
-        ) {
-            Ok(diff) => Some(format!(
-                "AST diff ({lang}) · {} structural change(s)",
-                diff.operations.len()
-            )),
-            Err(_) => Some(format!("Line diff ({lang})")),
-        }
-    } else {
-        None
-    };
+    let ast_summary = compute_ast_diff_summary(path, old_text, new_text);
 
     let mut card = div()
         .id(elem_id)
@@ -1345,15 +1409,10 @@ fn render_ast_diff_card(
                     .rounded_sm()
                     .border_1()
                     .border_color(theme.warning)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.warning)
-                            .child(format!(
-                                "Unsaved Document Draft detected for: {}",
-                                dirty_paths.join(", ")
-                            )),
-                    );
+                    .child(div().text_xs().text_color(theme.warning).child(format!(
+                        "Unsaved Document Draft detected for: {}",
+                        dirty_paths.join(", ")
+                    )));
                 if let Some(sink) = ctx.on_patch_action.clone() {
                     let sink_cancel = sink.clone();
                     let sf_c = sf.clone();
@@ -1418,15 +1477,10 @@ fn render_ast_diff_card(
                     .rounded_sm()
                     .border_1()
                     .border_color(theme.danger)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.danger)
-                            .child(format!(
-                                "Secondary confirmation required: {}",
-                                summary.join(", ")
-                            )),
-                    );
+                    .child(div().text_xs().text_color(theme.danger).child(format!(
+                        "Secondary confirmation required: {}",
+                        summary.join(", ")
+                    )));
                 if let Some(sink) = ctx.on_patch_action.clone() {
                     let sink_cancel = sink.clone();
                     let sf_c = sf.clone();
@@ -1713,8 +1767,7 @@ mod gpui_tests {
         let mut store = TspSurfaceStore::default();
         let old_src = "fn greet() {\n    println!(\"old\");\n}\n";
         let new_src = "fn greet() {\n    println!(\"new\");\n}\n";
-        let diff_str =
-            "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n";
+        let diff_str = "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n";
         let baseline = PatchBaseline::of_bytes(Some(old_src.as_bytes())).as_fingerprint();
 
         store.apply_frame(SurfaceFrame::Ops {
@@ -1787,9 +1840,8 @@ mod gpui_tests {
         ));
 
         // 4. Unsaved client Document Draft on `(HostId, DocumentKey)` intercepts before dispatch!
-        let dirty_checker: DraftConflictChecker = Arc::new(|host, path| {
-            host == Some("local") && path == "src/lib.rs"
-        });
+        let dirty_checker: DraftConflictChecker =
+            Arc::new(|host, path| host == Some("local") && path == "src/lib.rs");
         let intercepted =
             store.begin_patch_approval(req.clone(), false, true, Some(&dirty_checker));
         assert_eq!(
@@ -1834,6 +1886,39 @@ mod gpui_tests {
         assert!(
             events.lock().unwrap().is_empty(),
             "Patch Approval Card must never emit raw SURFACE channel events"
+        );
+    }
+
+    #[test]
+    fn ast_diff_summary_computes_real_structural_changes_for_rust_and_js() {
+        let rust_summary = compute_ast_diff_summary(
+            "src/lib.rs",
+            Some("pub fn add(a: i32, b: i32) -> i32 { a + b }\n"),
+            Some("pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n"),
+        )
+        .expect("Rust AST diff summary");
+        assert!(
+            rust_summary.starts_with("AST diff (rust) · "),
+            "expected structured AST diff for Rust, got: {rust_summary}"
+        );
+        assert!(
+            !rust_summary.contains("· 0 structural"),
+            "expected non-zero structural changes for Rust edit, got: {rust_summary}"
+        );
+
+        let js_summary = compute_ast_diff_summary(
+            "src/app.js",
+            Some("export function greet(name) { return 'hi ' + name; }\n"),
+            Some("export function greet(name) { return `hello ${name}`; }\n"),
+        )
+        .expect("JS AST diff summary");
+        assert!(
+            js_summary.starts_with("AST diff (javascript) · "),
+            "expected structured AST diff for JS, got: {js_summary}"
+        );
+        assert!(
+            !js_summary.contains("· 0 structural"),
+            "expected non-zero structural changes for JS edit, got: {js_summary}"
         );
     }
 }

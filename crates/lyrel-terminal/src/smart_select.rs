@@ -123,10 +123,7 @@ pub fn pair_range(chars: &[char], idx: usize) -> Option<(usize, usize)> {
 }
 
 pub fn cjk_word_range(text: &str, char_idx: usize) -> Option<(usize, usize)> {
-    let byte_offset = text
-        .char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)?;
+    let byte_offset = text.char_indices().nth(char_idx).map(|(b, _)| b)?;
     let (start_b, end_b) = cjk_word_bounds(text, byte_offset)?;
     let start_c = text[..start_b].chars().count();
     let end_c = text[..end_b].chars().count();
@@ -209,8 +206,7 @@ fn cjk_word_bounds(text: &str, byte_offset: usize) -> Option<(usize, usize)> {
             let range = CFStringTokenizerGetCurrentTokenRange(tokenizer);
             if target_utf16 >= range.location && target_utf16 < range.location + range.length {
                 let start_byte = utf16_offset_to_byte(text, range.location as usize);
-                let end_byte =
-                    utf16_offset_to_byte(text, (range.location + range.length) as usize);
+                let end_byte = utf16_offset_to_byte(text, (range.location + range.length) as usize);
                 found = Some((start_byte, end_byte));
                 break;
             }
@@ -257,7 +253,9 @@ pub fn smart_word_range(line: &str, byte_offset: usize) -> Option<(usize, usize)
     if ch.is_whitespace() {
         let start = line[..byte_offset]
             .rfind(|c: char| !c.is_whitespace())
-            .map_or(0, |i| i + line[i..].chars().next().map_or(1, char::len_utf8));
+            .map_or(0, |i| {
+                i + line[i..].chars().next().map_or(1, char::len_utf8)
+            });
         let end = line[byte_offset..]
             .find(|c: char| !c.is_whitespace())
             .map_or(line.len(), |rel| byte_offset + rel);
@@ -276,7 +274,9 @@ pub fn smart_word_range(line: &str, byte_offset: usize) -> Option<(usize, usize)
     if is_word(ch) {
         let start = line[..byte_offset]
             .rfind(|c: char| !is_word(c))
-            .map_or(0, |i| i + line[i..].chars().next().map_or(1, char::len_utf8));
+            .map_or(0, |i| {
+                i + line[i..].chars().next().map_or(1, char::len_utf8)
+            });
         let end = line[byte_offset..]
             .find(|c: char| !is_word(c))
             .map_or(line.len(), |rel| byte_offset + rel);

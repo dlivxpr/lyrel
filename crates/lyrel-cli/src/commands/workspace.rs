@@ -202,14 +202,7 @@ fn ws_stop(
     for block in layout.blocks.values() {
         if let Block::Terminal { terminal } = block
             && client
-                .attach(
-                    *terminal,
-                    Size {
-                        cols: 80,
-                        rows: 24,
-                    },
-                    None,
-                )
+                .attach(*terminal, Size { cols: 80, rows: 24 }, None)
                 .is_ok()
             && client.request(ClientRequest::Close).is_ok()
         {
@@ -235,14 +228,7 @@ fn ws_rm(
     for block_id in &block_ids {
         if let Some(Block::Terminal { terminal }) = layout.blocks.get(block_id) {
             if client
-                .attach(
-                    *terminal,
-                    Size {
-                        cols: 80,
-                        rows: 24,
-                    },
-                    None,
-                )
+                .attach(*terminal, Size { cols: 80, rows: 24 }, None)
                 .is_ok()
             {
                 let _ = client.request(ClientRequest::Close);
@@ -259,7 +245,10 @@ fn ws_rm(
         layout.layout_rev = receipt.layout_rev;
     }
     report(
-        format!("removed {} block(s) from workspace {ws_id}", block_ids.len()),
+        format!(
+            "removed {} block(s) from workspace {ws_id}",
+            block_ids.len()
+        ),
         json!({ "workspace_id": ws_id, "removed_blocks": block_ids }),
     )
 }

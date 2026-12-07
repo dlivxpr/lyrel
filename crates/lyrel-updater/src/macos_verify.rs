@@ -62,7 +62,9 @@ pub(crate) fn parse_signing_identity(
 
 /// Verifies that the staged macOS `.app` bundle contains `lyrel-app`,
 /// `lyrel-updater`, `lyrel-runtime`, and `lyrel-holder` under `Contents/MacOS`.
-pub(crate) fn verify_bundle_layout(replacement: &Path) -> Result<Vec<(&'static str, PathBuf)>, String> {
+pub(crate) fn verify_bundle_layout(
+    replacement: &Path,
+) -> Result<Vec<(&'static str, PathBuf)>, String> {
     let executable = replacement.join("Contents/MacOS/lyrel-app");
     let updater = replacement.join("Contents/MacOS/lyrel-updater");
     if !replacement.is_dir() || !executable.is_file() || !updater.is_file() {
@@ -192,19 +194,36 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
 
         let missing_runtime = root.path().join("missing-runtime.app");
-        write_bundle_binaries(&missing_runtime, &["lyrel-app", "lyrel-updater", "lyrel-holder"]);
+        write_bundle_binaries(
+            &missing_runtime,
+            &["lyrel-app", "lyrel-updater", "lyrel-holder"],
+        );
         let err = verify_bundle_layout(&missing_runtime).unwrap_err();
-        assert!(err.contains("missing lyrel-runtime under Contents/MacOS"), "{err}");
+        assert!(
+            err.contains("missing lyrel-runtime under Contents/MacOS"),
+            "{err}"
+        );
 
         let missing_holder = root.path().join("missing-holder.app");
-        write_bundle_binaries(&missing_holder, &["lyrel-app", "lyrel-updater", "lyrel-runtime"]);
+        write_bundle_binaries(
+            &missing_holder,
+            &["lyrel-app", "lyrel-updater", "lyrel-runtime"],
+        );
         let err = verify_bundle_layout(&missing_holder).unwrap_err();
-        assert!(err.contains("missing lyrel-holder under Contents/MacOS"), "{err}");
+        assert!(
+            err.contains("missing lyrel-holder under Contents/MacOS"),
+            "{err}"
+        );
 
         let complete = root.path().join("complete.app");
         write_bundle_binaries(
             &complete,
-            &["lyrel-app", "lyrel-updater", "lyrel-runtime", "lyrel-holder"],
+            &[
+                "lyrel-app",
+                "lyrel-updater",
+                "lyrel-runtime",
+                "lyrel-holder",
+            ],
         );
         let helpers = verify_bundle_layout(&complete).unwrap();
         assert_eq!(helpers.len(), 2);
@@ -219,7 +238,12 @@ mod tests {
         let replacement = root.path().join("replacement.app");
         write_bundle_binaries(
             &replacement,
-            &["lyrel-app", "lyrel-updater", "lyrel-runtime", "lyrel-holder"],
+            &[
+                "lyrel-app",
+                "lyrel-updater",
+                "lyrel-runtime",
+                "lyrel-holder",
+            ],
         );
         let helpers = verify_bundle_layout(&replacement).unwrap();
 
@@ -253,7 +277,12 @@ mod tests {
         let replacement = root.path().join("replacement.app");
         write_bundle_binaries(
             &replacement,
-            &["lyrel-app", "lyrel-updater", "lyrel-runtime", "lyrel-holder"],
+            &[
+                "lyrel-app",
+                "lyrel-updater",
+                "lyrel-runtime",
+                "lyrel-holder",
+            ],
         );
         let helpers = verify_bundle_layout(&replacement).unwrap();
 

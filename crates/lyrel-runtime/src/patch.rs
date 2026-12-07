@@ -13,7 +13,7 @@
 //! - Rejects bare SSH terminals and read-only observers; emits runtime-signed trusted
 //!   `lyrel.patch_result` events back to the terminal process.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -38,6 +38,9 @@ const MAX_RECORDED_PATCHES: usize = 4096;
 pub(crate) struct PatchHistory {
     /// Consumed approvals keyed by `"{surface_id}\0{node_id}\0{normalized_patch_sha256}"`.
     consumed: HashMap<String, ConsumedPatch>,
+    /// FIFO insertion order of keys in `consumed` for oldest-entry eviction.
+    #[serde(default)]
+    order: VecDeque<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -48,11 +51,70 @@ struct ConsumedPatch {
 
 impl PatchHistory {
     pub(crate) fn load(state: &Path) -> Result<Self> {
-        Ok(store::read(state, PATCH_STORE)?.unwrap_or_default())
+        let mut history: Self = store::read(state, PATCH_STORE)?.unwrap_or_default();
+        if history.order.is_empty() && !history.consumed.is_empty() {
+            history.order.extend(history.consumed.keys().cloned());
+        }
+        Ok(history)
     }
 
     fn key(surface_id: &str, node_id: &str, normalized_hash: &str) -> String {
         format!("{surface_id}\0{node_id}\0{normalized_hash}")
+    }
+
+    fn record_with_limit(&mut self, key: String, entry: ConsumedPatch, limit: usize) {
+        if limit == 0 {
+            self.consumed.clear();
+            self.order.clear();
+            return;
+        }
+        if !self.consumed.contains_key(&key) {
+            while self.consumed.len() >= limit {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.consumed.remove(&oldest);
+                } else if let Some(any_key) = self.consumed.keys().next().cloned() {
+                    self.consumed.remove(&any_key);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.consumed.insert(key, entry);
+    }
+}
+
+struct PatchResultBuilder {
+    op_id: Uuid,
+    surface_id: String,
+    node_id: String,
+    patch_sha256: String,
+}
+
+impl PatchResultBuilder {
+    fn build(
+        &self,
+        status: PatchApplyStatus,
+        message: impl Into<String>,
+        files: Vec<PatchFileResult>,
+        sensitive_reasons: Vec<SensitivePathWarning>,
+    ) -> PatchApplyResult {
+        PatchApplyResult {
+            status,
+            op_id: self.op_id,
+            surface_id: self.surface_id.clone(),
+            node_id: self.node_id.clone(),
+            patch_sha256: self.patch_sha256.clone(),
+            idempotent_replay: false,
+            files,
+            sensitive_reasons,
+            message: message.into(),
+            trusted_event_delivered: false,
+        }
+    }
+
+    fn simple(&self, status: PatchApplyStatus, message: impl Into<String>) -> PatchApplyResult {
+        self.build(status, message, Vec::new(), Vec::new())
     }
 }
 
@@ -70,57 +132,37 @@ impl Runtime {
     ) -> Result<PatchApplyResult> {
         let target_terminal = req.terminal.or(attached_terminal);
         let normalized_hash = normalize_patch_sha256(&req.patch_sha256);
+        let res = PatchResultBuilder {
+            op_id: req.op_id,
+            surface_id: req.surface_id.clone(),
+            node_id: req.node_id.clone(),
+            patch_sha256: normalized_hash.clone(),
+        };
 
         // 1. Bare SSH degradation: no remote `lyrel-runtime`, always read-only review.
         if let Some(term) = target_terminal {
             if self.bare.lock().unwrap().contains_key(&term) {
-                return Ok(PatchApplyResult {
-                    status: PatchApplyStatus::BareSshReadOnly,
-                    op_id: req.op_id,
-                    surface_id: req.surface_id,
-                    node_id: req.node_id,
-                    patch_sha256: normalized_hash,
-                    idempotent_replay: false,
-                    files: Vec::new(),
-                    sensitive_reasons: Vec::new(),
-                    message: "bare SSH terminals degrade Patch Approval Cards to read-only review"
-                        .into(),
-                    trusted_event_delivered: false,
-                });
+                return Ok(res.simple(
+                    PatchApplyStatus::BareSshReadOnly,
+                    "bare SSH terminals degrade Patch Approval Cards to read-only review",
+                ));
             }
             // 2. Controller & surface replay/tombstone check on local terminals.
             if let Ok(handle) = self.terminal(term) {
                 let local = handle.lock().unwrap();
                 if local.controller != Some(client_id) {
-                    return Ok(PatchApplyResult {
-                        status: PatchApplyStatus::ReadOnlyRejected,
-                        op_id: req.op_id,
-                        surface_id: req.surface_id,
-                        node_id: req.node_id,
-                        patch_sha256: normalized_hash,
-                        idempotent_replay: false,
-                        files: Vec::new(),
-                        sensitive_reasons: Vec::new(),
-                        message: "read-only observers cannot approve Patch Approval Cards".into(),
-                        trusted_event_delivered: false,
-                    });
+                    return Ok(res.simple(
+                        PatchApplyStatus::ReadOnlyRejected,
+                        "read-only observers cannot approve Patch Approval Cards",
+                    ));
                 }
                 if let Some(surface) = local.tsp.surface(&req.surface_id)
                     && (surface.tombstone || !surface.listen)
                 {
-                    return Ok(PatchApplyResult {
-                        status: PatchApplyStatus::ReadOnlyRejected,
-                        op_id: req.op_id,
-                        surface_id: req.surface_id,
-                        node_id: req.node_id,
-                        patch_sha256: normalized_hash,
-                        idempotent_replay: false,
-                        files: Vec::new(),
-                        sensitive_reasons: Vec::new(),
-                        message: "history replay or closed surface cannot trigger patch approval"
-                            .into(),
-                        trusted_event_delivered: false,
-                    });
+                    return Ok(res.simple(
+                        PatchApplyStatus::ReadOnlyRejected,
+                        "history replay or closed surface cannot trigger patch approval",
+                    ));
                 }
             }
         }
@@ -141,60 +183,35 @@ impl Runtime {
                     replayed.idempotent_replay = true;
                     return Ok(replayed);
                 }
-                return Ok(PatchApplyResult {
-                    status: PatchApplyStatus::AlreadyConsumed,
-                    op_id: req.op_id,
-                    surface_id: req.surface_id,
-                    node_id: req.node_id,
-                    patch_sha256: normalized_hash,
-                    idempotent_replay: false,
-                    files: existing.result.files.clone(),
-                    sensitive_reasons: Vec::new(),
-                    message: "patch approval card was already consumed by a previous operation"
-                        .into(),
-                    trusted_event_delivered: false,
-                });
+                return Ok(res.build(
+                    PatchApplyStatus::AlreadyConsumed,
+                    "patch approval card was already consumed by a previous operation",
+                    existing.result.files.clone(),
+                    Vec::new(),
+                ));
             }
         }
 
         // 4. Reject empty file list.
         if req.files.is_empty() {
-            return Ok(PatchApplyResult {
-                status: PatchApplyStatus::Error,
-                op_id: req.op_id,
-                surface_id: req.surface_id,
-                node_id: req.node_id,
-                patch_sha256: normalized_hash,
-                idempotent_replay: false,
-                files: Vec::new(),
-                sensitive_reasons: Vec::new(),
-                message: "patch request contains no file edits".into(),
-                trusted_event_delivered: false,
-            });
+            return Ok(res.simple(
+                PatchApplyStatus::Error,
+                "patch request contains no file edits",
+            ));
         }
 
         // 5. Verify normalized `patch_sha256`.
         let actual_patch_hash = compute_patch_sha256(&req.files);
         if actual_patch_hash != normalized_hash {
-            let mut result = PatchApplyResult {
-                status: PatchApplyStatus::HashMismatch,
-                op_id: req.op_id,
-                surface_id: req.surface_id,
-                node_id: req.node_id,
-                patch_sha256: normalized_hash,
-                idempotent_replay: false,
-                files: Vec::new(),
-                sensitive_reasons: Vec::new(),
-                message: format!(
+            let mut result = res.simple(
+                PatchApplyStatus::HashMismatch,
+                format!(
                     "patch_sha256 mismatch: expected {}, computed {}",
                     req.patch_sha256, actual_patch_hash
                 ),
-                trusted_event_delivered: false,
-            };
-            result.trusted_event_delivered = self.deliver_trusted_patch_event(
-                target_terminal,
-                &result,
             );
+            result.trusted_event_delivered =
+                self.deliver_trusted_patch_event(target_terminal, &result);
             return Ok(result);
         }
 
@@ -219,18 +236,7 @@ impl Runtime {
 
         for file in &req.files {
             if file.path.is_empty() || file.path.contains('\0') {
-                return Ok(PatchApplyResult {
-                    status: PatchApplyStatus::Error,
-                    op_id: req.op_id,
-                    surface_id: req.surface_id,
-                    node_id: req.node_id,
-                    patch_sha256: normalized_hash,
-                    idempotent_replay: false,
-                    files: Vec::new(),
-                    sensitive_reasons: Vec::new(),
-                    message: "invalid empty or NUL target path".into(),
-                    trusted_event_delivered: false,
-                });
+                return Ok(res.simple(PatchApplyStatus::Error, "invalid empty or NUL target path"));
             }
             let raw_path = Path::new(&file.path);
             let joined = if raw_path.is_absolute() {
@@ -252,18 +258,12 @@ impl Runtime {
         }
 
         if !sensitive_reasons.is_empty() && !req.confirmed_sensitive {
-            return Ok(PatchApplyResult {
-                status: PatchApplyStatus::ConfirmationRequired,
-                op_id: req.op_id,
-                surface_id: req.surface_id,
-                node_id: req.node_id,
-                patch_sha256: normalized_hash,
-                idempotent_replay: false,
-                files: Vec::new(),
+            return Ok(res.build(
+                PatchApplyStatus::ConfirmationRequired,
+                "target path requires explicit secondary confirmation",
+                Vec::new(),
                 sensitive_reasons,
-                message: "target path requires explicit secondary confirmation".into(),
-                trusted_event_delivered: false,
-            });
+            ));
         }
 
         // 7. Pre-validate ALL files (Baseline Fingerprint + pure-Rust zero-fuzz applier)
@@ -281,44 +281,30 @@ impl Runtime {
                 Ok(bytes) => Some(bytes),
                 Err(err) if err.kind() == ErrorKind::NotFound => None,
                 Err(err) => {
-                    return Ok(PatchApplyResult {
-                        status: PatchApplyStatus::Error,
-                        op_id: req.op_id,
-                        surface_id: req.surface_id,
-                        node_id: req.node_id,
-                        patch_sha256: normalized_hash,
-                        idempotent_replay: false,
-                        files: Vec::new(),
-                        sensitive_reasons: Vec::new(),
-                        message: format!("failed to read {}: {err}", file.path),
-                        trusted_event_delivered: false,
-                    });
+                    return Ok(res.simple(
+                        PatchApplyStatus::Error,
+                        format!("failed to read {}: {err}", file.path),
+                    ));
                 }
             };
 
             let actual_baseline = PatchBaseline::of_bytes(existing_bytes.as_deref());
             if !file.baseline.matches(&actual_baseline) {
-                let mut result = PatchApplyResult {
-                    status: PatchApplyStatus::Stale,
-                    op_id: req.op_id,
-                    surface_id: req.surface_id,
-                    node_id: req.node_id,
-                    patch_sha256: normalized_hash,
-                    idempotent_replay: false,
-                    files: vec![PatchFileResult {
-                        path: file.path.clone(),
-                        previous_fingerprint: actual_baseline.as_fingerprint(),
-                        new_fingerprint: None,
-                    }],
-                    sensitive_reasons: Vec::new(),
-                    message: format!(
+                let mut result = res.build(
+                    PatchApplyStatus::Stale,
+                    format!(
                         "baseline fingerprint mismatch for {}: expected {}, found {}",
                         file.path,
                         file.baseline.as_fingerprint(),
                         actual_baseline.as_fingerprint()
                     ),
-                    trusted_event_delivered: false,
-                };
+                    vec![PatchFileResult {
+                        path: file.path.clone(),
+                        previous_fingerprint: actual_baseline.as_fingerprint(),
+                        new_fingerprint: None,
+                    }],
+                    Vec::new(),
+                );
                 result.trusted_event_delivered =
                     self.deliver_trusted_patch_event(target_terminal, &result);
                 return Ok(result);
@@ -327,39 +313,25 @@ impl Runtime {
             let new_bytes = match apply_edit_zero_fuzz(existing_bytes.as_deref(), &file.edit) {
                 Ok(bytes) => bytes,
                 Err(ApplierError::FuzzRejected(reason)) => {
-                    let mut result = PatchApplyResult {
-                        status: PatchApplyStatus::FuzzRejected,
-                        op_id: req.op_id,
-                        surface_id: req.surface_id,
-                        node_id: req.node_id,
-                        patch_sha256: normalized_hash,
-                        idempotent_replay: false,
-                        files: vec![PatchFileResult {
+                    let mut result = res.build(
+                        PatchApplyStatus::FuzzRejected,
+                        format!("zero-fuzz applier rejected {}: {reason}", file.path),
+                        vec![PatchFileResult {
                             path: file.path.clone(),
                             previous_fingerprint: actual_baseline.as_fingerprint(),
                             new_fingerprint: None,
                         }],
-                        sensitive_reasons: Vec::new(),
-                        message: format!("zero-fuzz applier rejected {}: {reason}", file.path),
-                        trusted_event_delivered: false,
-                    };
+                        Vec::new(),
+                    );
                     result.trusted_event_delivered =
                         self.deliver_trusted_patch_event(target_terminal, &result);
                     return Ok(result);
                 }
                 Err(ApplierError::Malformed(reason)) => {
-                    return Ok(PatchApplyResult {
-                        status: PatchApplyStatus::Error,
-                        op_id: req.op_id,
-                        surface_id: req.surface_id,
-                        node_id: req.node_id,
-                        patch_sha256: normalized_hash,
-                        idempotent_replay: false,
-                        files: Vec::new(),
-                        sensitive_reasons: Vec::new(),
-                        message: format!("malformed patch for {}: {reason}", file.path),
-                        trusted_event_delivered: false,
-                    });
+                    return Ok(res.simple(
+                        PatchApplyStatus::Error,
+                        format!("malformed patch for {}: {reason}", file.path),
+                    ));
                 }
             };
 
@@ -375,18 +347,12 @@ impl Runtime {
         let mut file_results = Vec::with_capacity(prepared.len());
         for item in prepared {
             if let Err(err) = atomic_write_file(&item.disk_path, &item.new_bytes) {
-                return Ok(PatchApplyResult {
-                    status: PatchApplyStatus::Error,
-                    op_id: req.op_id,
-                    surface_id: req.surface_id,
-                    node_id: req.node_id,
-                    patch_sha256: normalized_hash,
-                    idempotent_replay: false,
-                    files: file_results,
-                    sensitive_reasons: Vec::new(),
-                    message: format!("atomic write failed for {}: {err}", item.display_path),
-                    trusted_event_delivered: false,
-                });
+                return Ok(res.build(
+                    PatchApplyStatus::Error,
+                    format!("atomic write failed for {}: {err}", item.display_path),
+                    file_results,
+                    Vec::new(),
+                ));
             }
             let new_fp = PatchBaseline::of_bytes(Some(&item.new_bytes)).as_fingerprint();
             file_results.push(PatchFileResult {
@@ -396,35 +362,26 @@ impl Runtime {
             });
         }
 
-        let mut result = PatchApplyResult {
-            status: PatchApplyStatus::Applied,
-            op_id: req.op_id,
-            surface_id: req.surface_id,
-            node_id: req.node_id,
-            patch_sha256: normalized_hash,
-            idempotent_replay: false,
-            files: file_results,
+        let mut result = res.build(
+            PatchApplyStatus::Applied,
+            "patch applied atomically",
+            file_results,
             sensitive_reasons,
-            message: "patch applied atomically".into(),
-            trusted_event_delivered: false,
-        };
+        );
 
         // 9. Deliver runtime-signed trusted event back to the terminal process.
-        result.trusted_event_delivered =
-            self.deliver_trusted_patch_event(target_terminal, &result);
+        result.trusted_event_delivered = self.deliver_trusted_patch_event(target_terminal, &result);
 
-        // 10. Persist single-use idempotency record.
+        // 10. Persist single-use idempotency record (evicting oldest entry at capacity).
         {
             let mut history = self.patches.lock().unwrap();
-            if history.consumed.len() >= MAX_RECORDED_PATCHES {
-                history.consumed.clear();
-            }
-            history.consumed.insert(
+            history.record_with_limit(
                 idempotency_key,
                 ConsumedPatch {
                     op_id: req.op_id,
                     result: result.clone(),
                 },
+                MAX_RECORDED_PATCHES,
             );
             let _ = store::write(&self.root, PATCH_STORE, &*history);
         }
@@ -708,17 +665,10 @@ fn apply_unified_diff_zero_fuzz(
     let orig_lines: Vec<&str> = if orig_text.is_empty() {
         Vec::new()
     } else {
-        orig_text
+        let trimmed = orig_text.strip_suffix('\n').unwrap_or(orig_text);
+        trimmed
             .split('\n')
-            .enumerate()
-            .filter_map(|(idx, line)| {
-                if orig_had_trailing_nl && idx == orig_text.split('\n').count() - 1 && line.is_empty()
-                {
-                    None
-                } else {
-                    Some(line.strip_suffix('\r').unwrap_or(line))
-                }
-            })
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .collect()
     };
 
@@ -861,4 +811,49 @@ fn apply_unified_diff_zero_fuzz(
         result.push_str(line_ending);
     }
     Ok(result.into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_consumed(op_id: Uuid, node: &str) -> ConsumedPatch {
+        ConsumedPatch {
+            op_id,
+            result: PatchApplyResult {
+                status: PatchApplyStatus::Applied,
+                op_id,
+                surface_id: "sf-1".into(),
+                node_id: node.into(),
+                patch_sha256: "sha256:00".into(),
+                idempotent_replay: false,
+                files: Vec::new(),
+                sensitive_reasons: Vec::new(),
+                message: "ok".into(),
+                trusted_event_delivered: true,
+            },
+        }
+    }
+
+    #[test]
+    fn patch_history_evicts_oldest_instead_of_clearing_all() {
+        let mut history = PatchHistory::default();
+        let k1 = PatchHistory::key("sf", "n1", "h1");
+        let k2 = PatchHistory::key("sf", "n2", "h2");
+        let k3 = PatchHistory::key("sf", "n3", "h3");
+        let k4 = PatchHistory::key("sf", "n4", "h4");
+
+        history.record_with_limit(k1.clone(), dummy_consumed(Uuid::new_v4(), "n1"), 3);
+        history.record_with_limit(k2.clone(), dummy_consumed(Uuid::new_v4(), "n2"), 3);
+        history.record_with_limit(k3.clone(), dummy_consumed(Uuid::new_v4(), "n3"), 3);
+        assert_eq!(history.consumed.len(), 3);
+
+        // At capacity 3, inserting a 4th entry evicts ONLY k1 while preserving k2 & k3.
+        history.record_with_limit(k4.clone(), dummy_consumed(Uuid::new_v4(), "n4"), 3);
+        assert_eq!(history.consumed.len(), 3);
+        assert!(!history.consumed.contains_key(&k1));
+        assert!(history.consumed.contains_key(&k2));
+        assert!(history.consumed.contains_key(&k3));
+        assert!(history.consumed.contains_key(&k4));
+    }
 }

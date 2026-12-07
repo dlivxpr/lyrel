@@ -23,7 +23,9 @@ pub(super) fn execute(
         ServerCmd::Status => status(runtime_dir, machine, config_dir),
         ServerCmd::Start => {
             if let Some(m) = machine {
-                bail!("`lyrel server start` manages the local runtime; remote '{m}' auto-starts on connect");
+                bail!(
+                    "`lyrel server start` manages the local runtime; remote '{m}' auto-starts on connect"
+                );
             }
             crate::server::start(runtime_dir, config_dir)
         }
@@ -153,10 +155,9 @@ pub(super) fn events(
                         format!("gui_open path={}", path.as_deref().unwrap_or("<activate>"))
                     }
                     WorkspaceEvent::BrowserOpen { url, .. } => format!("browser_open {url}"),
-                    WorkspaceEvent::Preview { url, file, .. } => format!(
-                        "preview {}",
-                        file.as_deref().unwrap_or(url.as_str())
-                    ),
+                    WorkspaceEvent::Preview { url, file, .. } => {
+                        format!("preview {}", file.as_deref().unwrap_or(url.as_str()))
+                    }
                 };
                 stdio::line(&summary);
             }
@@ -196,7 +197,10 @@ pub(super) fn machine(
             let mut client = next::connect_required(runtime_dir, Some(&name), config_dir)?;
             let st = client.runtime_status()?;
             report(
-                format!("connected to '{name}' (host_id {}, pid {})", st.host_id, st.pid),
+                format!(
+                    "connected to '{name}' (host_id {}, pid {})",
+                    st.host_id, st.pid
+                ),
                 json!({
                     "machine": name,
                     "connected": true,

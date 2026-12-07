@@ -139,7 +139,8 @@ impl Runtime {
         let mut wire = self
             .drain_wire(&record)?
             .context("draining Runtime already disconnected")?;
-        let response = Self::drain_request(&mut wire, ClientRequest::DisconnectDraining { terminals })?;
+        let response =
+            Self::drain_request(&mut wire, ClientRequest::DisconnectDraining { terminals })?;
         if response == ClientResponse::Done {
             // The old owner confirmed that it closed every approved session.
             // Retire its descriptor before the caller starts the next handover.
@@ -279,12 +280,10 @@ impl Runtime {
             ClientRequest::Input(_)
             | ClientRequest::PointerInput { .. }
             | ClientRequest::Interrupt
-            | ClientRequest::Close => {
-                Ok(Self::error(
-                    "ReadOnly",
-                    "take control before sending terminal input, signals, or closing the terminal",
-                ))
-            }
+            | ClientRequest::Close => Ok(Self::error(
+                "ReadOnly",
+                "take control before sending terminal input, signals, or closing the terminal",
+            )),
             ClientRequest::Hibernate(_) => bail!("bare SSH terminals cannot hibernate"),
             _ => unreachable!("terminal operations only"),
         }

@@ -170,11 +170,7 @@ pub(crate) fn sample_local() -> io::Result<LyrelUsage> {
         let sampler = Sampler::for_pid(std::process::id())?;
         *shared = Some(Cached {
             sampler,
-            snapshot: LyrelUsage::new(
-                hostname,
-                crate::host_instance(),
-                LyrelUsageState::Waiting,
-            ),
+            snapshot: LyrelUsage::new(hostname, crate::host_instance(), LyrelUsageState::Waiting),
             refreshed: now,
         });
     }
@@ -286,10 +282,7 @@ mod tests {
     #[test]
     fn the_daemon_snapshot_is_stamped_with_host_and_instance() {
         let usage = sample_local().unwrap();
-        assert_eq!(
-            usage.instance(),
-            crate::host_instance()
-        );
+        assert_eq!(usage.instance(), crate::host_instance());
         assert!(!usage.hostname().is_empty());
         // Repeated asks share the sampler and stay one stamped answer.
         assert_eq!(usage, sample_local().unwrap());

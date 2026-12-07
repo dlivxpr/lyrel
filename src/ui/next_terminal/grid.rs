@@ -10,13 +10,19 @@ use lyrel_wire::terminal::{Color, Cursor, Row, Size};
 
 use super::graphics::Graphics;
 
+pub(super) struct GridMetrics {
+    pub(super) size: Size,
+    pub(super) origin: gpui_kit::Point<Pixels>,
+    pub(super) cell: gpui_kit::Size<Pixels>,
+}
+
 pub(super) fn canvas(
     rows: Arc<[Row]>,
     cursor: Option<Cursor>,
     graphics: Option<(Arc<Graphics>, i64)>,
     font_size: f32,
     cx: &App,
-    resize: impl FnOnce(Size, Option<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
+    resize: impl FnOnce(GridMetrics, Option<Bounds<Pixels>>, &mut Window, &mut App) + 'static,
     painted: impl FnOnce(&[Row]) + 'static,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -53,9 +59,13 @@ pub(super) fn canvas(
                 size: cell,
             });
             resize(
-                Size {
-                    cols: ((bounds.size.width / cell.width).floor() as u16).clamp(2, 400),
-                    rows: ((bounds.size.height / cell.height).floor() as u16).clamp(1, 200),
+                GridMetrics {
+                    size: Size {
+                        cols: ((bounds.size.width / cell.width).floor() as u16).clamp(2, 400),
+                        rows: ((bounds.size.height / cell.height).floor() as u16).clamp(1, 200),
+                    },
+                    origin: bounds.origin,
+                    cell,
                 },
                 caret,
                 window,

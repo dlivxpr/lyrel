@@ -123,9 +123,7 @@ pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
             "Next runtime planned handover blocked by {} issue(s)",
             blockers.len()
         )),
-        Ok(other) => Err(format!(
-            "unexpected Next runtime handover reply: {other:?}"
-        )),
+        Ok(other) => Err(format!("unexpected Next runtime handover reply: {other:?}")),
         Err(error) => Err(format!("requesting Next runtime handover: {error}")),
     }
 }

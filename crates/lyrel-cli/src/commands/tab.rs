@@ -27,7 +27,15 @@ pub(super) fn execute(
             cwd,
             pane,
             focus,
-        } => tab_new(ws.as_deref(), cwd, pane.as_deref(), focus, runtime_dir, machine, ctx),
+        } => tab_new(
+            ws.as_deref(),
+            cwd,
+            pane.as_deref(),
+            focus,
+            runtime_dir,
+            machine,
+            ctx,
+        ),
         TabCmd::Close { tab } => tab_close(&tab, runtime_dir, machine, ctx),
         TabCmd::Rename { tab, name } => tab_rename(&tab, &name, runtime_dir, machine, ctx),
         TabCmd::Move { tab, index } => tab_move(&tab, index, runtime_dir, machine, ctx),
@@ -184,7 +192,9 @@ fn tab_move(
     _ctx: &Context,
 ) -> Result<Outcome> {
     report(
-        format!("tab {tab} move to index {index} acknowledged (use `lyrel block move` for layout tree moves)"),
+        format!(
+            "tab {tab} move to index {index} acknowledged (use `lyrel block move` for layout tree moves)"
+        ),
         json!({ "tab": tab, "index": index }),
     )
 }

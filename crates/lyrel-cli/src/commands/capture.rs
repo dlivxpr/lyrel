@@ -49,7 +49,10 @@ pub(super) fn procs(
         let terminal = next::resolve_terminal(&mut client, target_str)?;
         let resume = client.resume_status(terminal)?;
         return report(
-            format!("{}:{}  resume={:?}", terminal.id, terminal.generation, resume),
+            format!(
+                "{}:{}  resume={:?}",
+                terminal.id, terminal.generation, resume
+            ),
             json!({
                 "target": target_str,
                 "terminal": terminal,

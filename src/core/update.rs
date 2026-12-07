@@ -2155,8 +2155,7 @@ fn prepare_update(
 ) -> Result<PreparedUpdate> {
     // Runs off the main thread, so the `Config` global is out of reach.
     let cfg = Config::load();
-    let fetcher =
-        lyrel_host::install::download::HttpsFetcher::new(cfg.http_proxy.as_deref());
+    let fetcher = lyrel_host::install::download::HttpsFetcher::new(cfg.http_proxy.as_deref());
     // Fetched without progress: a few hundred bytes next to a 30 MB package.
     let checksums = fetcher
         .get(&asset.checksums_url)
@@ -3833,5 +3832,4 @@ mod tests {
         assert!(install_all.contains(&"Install and restart"));
         assert!(install_all.contains(&"安装并重启"));
     }
-
 }

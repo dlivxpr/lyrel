@@ -143,7 +143,11 @@ impl LocalProcessRemoteOps {
     fn new(home_dir: &Path) -> Self {
         let sftp = if cfg!(windows) {
             let s = home_dir.to_string_lossy().replace('\\', "/");
-            if s.starts_with('/') { s } else { format!("/{s}") }
+            if s.starts_with('/') {
+                s
+            } else {
+                format!("/{s}")
+            }
         } else {
             home_dir.to_string_lossy().into_owned()
         };
@@ -366,7 +370,10 @@ fn remote_next_bootstrap_unpacks_conpty_launches_runtime_and_serves_next_remote_
 
     let probe_file = fake_home.path().join("bootstrapped.txt");
     host.write_file(&probe_file, b"bootstrapped-ok").unwrap();
-    assert_eq!(host.read_file(&probe_file, 1024).unwrap(), b"bootstrapped-ok");
+    assert_eq!(
+        host.read_file(&probe_file, 1024).unwrap(),
+        b"bootstrapped-ok"
+    );
 
     // Re-running ensure() is idempotent (already installed & running)
     let second = deployer.ensure(&fetcher).expect("idempotent ensure");

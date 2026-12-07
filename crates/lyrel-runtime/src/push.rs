@@ -366,7 +366,9 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         Err(error) if protocol_version >= PUSH_V4 => {
                             reply = Some(Control::Error {
                                 code: "UnknownCommand".into(),
-                                message: format!("unrecognized or invalid control command: {error}"),
+                                message: format!(
+                                    "unrecognized or invalid control command: {error}"
+                                ),
                             });
                             continue;
                         }
@@ -844,7 +846,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             if download.is_some() || bytes_download.is_some() {
                                 reply = Some(Control::Host {
                                     result: Err(lyrel_wire::push::HostRpcError {
-                                        kind: "Other".into(),
+                                        kind: lyrel_wire::push::HostRpcErrorKind::Other,
                                         message: "a bulk transfer is already active".into(),
                                     }),
                                     bulk_bytes: None,

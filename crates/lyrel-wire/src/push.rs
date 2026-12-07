@@ -151,11 +151,89 @@ pub struct RuntimeStatusInfo {
     pub app_subscribers: usize,
 }
 
+/// Wire-safe classification of `std::io::ErrorKind` for `Command::Host` RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostRpcErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    InvalidInput,
+    InvalidData,
+    Unsupported,
+    TimedOut,
+    BrokenPipe,
+    UnexpectedEof,
+    Interrupted,
+    FileTooLarge,
+    DirectoryNotEmpty,
+    NotADirectory,
+    IsADirectory,
+    #[serde(other)]
+    Other,
+}
+
+impl From<std::io::ErrorKind> for HostRpcErrorKind {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            std::io::ErrorKind::InvalidInput => Self::InvalidInput,
+            std::io::ErrorKind::InvalidData => Self::InvalidData,
+            std::io::ErrorKind::Unsupported => Self::Unsupported,
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            std::io::ErrorKind::BrokenPipe => Self::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::Interrupted => Self::Interrupted,
+            std::io::ErrorKind::FileTooLarge => Self::FileTooLarge,
+            std::io::ErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            std::io::ErrorKind::IsADirectory => Self::IsADirectory,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<HostRpcErrorKind> for std::io::ErrorKind {
+    fn from(kind: HostRpcErrorKind) -> Self {
+        match kind {
+            HostRpcErrorKind::NotFound => Self::NotFound,
+            HostRpcErrorKind::PermissionDenied => Self::PermissionDenied,
+            HostRpcErrorKind::AlreadyExists => Self::AlreadyExists,
+            HostRpcErrorKind::InvalidInput => Self::InvalidInput,
+            HostRpcErrorKind::InvalidData => Self::InvalidData,
+            HostRpcErrorKind::Unsupported => Self::Unsupported,
+            HostRpcErrorKind::TimedOut => Self::TimedOut,
+            HostRpcErrorKind::BrokenPipe => Self::BrokenPipe,
+            HostRpcErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            HostRpcErrorKind::Interrupted => Self::Interrupted,
+            HostRpcErrorKind::FileTooLarge => Self::FileTooLarge,
+            HostRpcErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
+            HostRpcErrorKind::NotADirectory => Self::NotADirectory,
+            HostRpcErrorKind::IsADirectory => Self::IsADirectory,
+            HostRpcErrorKind::Other => Self::Other,
+        }
+    }
+}
+
 /// Structured host RPC error preserving `std::io::ErrorKind` across the wire.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostRpcError {
-    pub kind: String,
+    pub kind: HostRpcErrorKind,
     pub message: String,
+}
+
+impl HostRpcError {
+    pub fn from_io(err: &std::io::Error) -> Self {
+        Self {
+            kind: HostRpcErrorKind::from(err.kind()),
+            message: err.to_string(),
+        }
+    }
+
+    pub fn into_io(self) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::from(self.kind), self.message)
+    }
 }
 
 /// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.

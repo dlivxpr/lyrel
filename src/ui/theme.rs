@@ -5,10 +5,10 @@ use gpui_kit::{
     WindowBackgroundAppearance, linear_color_stop, linear_gradient, rgb,
 };
 
-use lyrel_foundation::core::config::WindowBackdrop;
 use crate::ui::keymap::{
     ClearScrollback, CopyText, CutText, PasteText, RedoEdit, SelectAll, UndoEdit,
 };
+use lyrel_foundation::core::config::WindowBackdrop;
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
@@ -219,7 +219,11 @@ fn window_menu_items(cx: &App) -> Vec<MenuItem> {
         };
         let Some(action) = slot_action(i) else { break };
         let name = t(L10nKey::WindowUntitled).to_string();
-        let label = if *open { name } else { format!("{name} (closed)") };
+        let label = if *open {
+            name
+        } else {
+            format!("{name} (closed)")
+        };
         items.push(MenuItem::Action {
             name: label.into(),
             action,
@@ -1065,5 +1069,4 @@ mod tests {
             assert_eq!(effective_preset_id(cx), Config::default().theme_preset);
         });
     }
-
 }

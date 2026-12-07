@@ -1113,11 +1113,9 @@ fn statistics_pi_real_ssh_host_reads_official_persisted_history() {
         &std::env::var("LYREL_PI_SSH_EXPECTED").expect("official usage-totals oracle required"),
     )
     .unwrap();
-    let host = NextRemoteHost::connect_runtime(
-        HostId::from_connection_key("pi-isolated-ssh"),
-        &state_dir,
-    )
-    .unwrap();
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("pi-isolated-ssh"), &state_dir)
+            .unwrap();
     let launch = HashMap::from([(
         "pi".into(),
         format!(

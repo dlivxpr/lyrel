@@ -32,9 +32,7 @@ pub(super) fn preview(
 
     let delivered = client.preview(workspace, block, req_url, req_file)?;
     if !delivered {
-        bail!(
-            "no lyrel window is attached to show the preview — open a desktop window and retry"
-        );
+        bail!("no lyrel window is attached to show the preview — open a desktop window and retry");
     }
 
     let payload = match target {

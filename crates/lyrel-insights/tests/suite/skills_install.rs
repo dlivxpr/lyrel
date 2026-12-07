@@ -1,3 +1,4 @@
+use lyrel_host::{Host, local::LocalHost};
 use lyrel_insights::skills::{
     catalog::{GitHubSource, PreparedSkill, SkillCandidate, SkillFile},
     install::{
@@ -5,7 +6,6 @@ use lyrel_insights::skills::{
         preview_install,
     },
 };
-use lyrel_host::{Host, local::LocalHost};
 use std::{fs, path::Path};
 
 const NOW: &str = "2026-10-19T08:00:00.000Z";
@@ -410,11 +410,7 @@ impl Host for WriteFailure {
     fn is_absolute(&self, p: &Path) -> bool {
         self.inner.is_absolute(p)
     }
-    fn read_dir(
-        &self,
-        p: &Path,
-        root: Option<&Path>,
-    ) -> std::io::Result<Vec<lyrel_host::Entry>> {
+    fn read_dir(&self, p: &Path, root: Option<&Path>) -> std::io::Result<Vec<lyrel_host::Entry>> {
         self.inner.read_dir(p, root)
     }
     fn stat(&self, p: &Path) -> std::io::Result<lyrel_host::Meta> {
@@ -978,11 +974,7 @@ impl Host for PathHost {
     fn is_connected(&self) -> bool {
         !self.disconnected.load(std::sync::atomic::Ordering::SeqCst)
     }
-    fn read_dir(
-        &self,
-        path: &Path,
-        _: Option<&Path>,
-    ) -> std::io::Result<Vec<lyrel_host::Entry>> {
+    fn read_dir(&self, path: &Path, _: Option<&Path>) -> std::io::Result<Vec<lyrel_host::Entry>> {
         self.connected()?;
         self.inner.read_dir(&self.local(path), None)
     }

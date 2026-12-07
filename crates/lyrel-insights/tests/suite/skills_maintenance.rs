@@ -1,4 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use lyrel_host::{self as host, Host, SharedHost, local::LocalHost};
 use lyrel_insights::github::{ApiError, Reply, Transport};
 use lyrel_insights::skills::{
     ScanRequest, SkillInstallation,
@@ -9,7 +10,6 @@ use lyrel_insights::skills::{
     },
     scan,
 };
-use lyrel_host::{self as host, Host, SharedHost, local::LocalHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,

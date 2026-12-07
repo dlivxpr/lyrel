@@ -5493,7 +5493,9 @@ fn remote_lsp_root_discovery_excludes_remote_home_with_git_marker(cx: &mut TestA
 
 #[gpui_kit::test]
 fn remote_lsp_launch_uses_remote_override_instead_of_local_windows_path(cx: &mut TestAppContext) {
-    use lyrel_foundation::core::config::{LspActivationMode, LspServerConfig, LspServerHostOverride};
+    use lyrel_foundation::core::config::{
+        LspActivationMode, LspServerConfig, LspServerHostOverride,
+    };
 
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(|cx| {

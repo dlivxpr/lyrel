@@ -263,9 +263,9 @@ begin
     Result := 'The ConPTY runtime at "' + RuntimeDir + '" is incomplete or damaged. Close Lyrel and remove this version directory before retrying.';
     exit;
   end;
-  ; Versioned Next helpers (server\next\<version>\lyrel-{runtime,holder}.exe)
-  ; live in generation-isolated directories excluded from CloseApplications so
-  ; live Holders survive upgrades without image-lock conflicts.
+  // Versioned Next helpers (server\next\<version>\lyrel-{runtime,holder}.exe)
+  // live in generation-isolated directories excluded from CloseApplications so
+  // live Holders survive upgrades without image-lock conflicts.
 end;
 
 (* Take {app} back out of the user's PATH.

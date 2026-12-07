@@ -5,11 +5,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(test)]
+use crate::macos_verify::designated_requirement;
 use crate::macos_verify::{
     SigningIdentity, parse_signing_identity, verify_bundle_layout, verify_signatures_with,
 };
-#[cfg(test)]
-use crate::macos_verify::designated_requirement;
 use crate::{log_line, next_path, next_pid, next_string, reject_extra, report_outcome};
 
 const PARENT_POLL: Duration = Duration::from_millis(100);
@@ -790,9 +790,9 @@ mod tests {
             &manifest,
             format!(
                 "{}  lyrel.zip\n",
-                lyrel_foundation::checksums::hex(
-                    &lyrel_foundation::checksums::sha256(b"published bytes")
-                )
+                lyrel_foundation::checksums::hex(&lyrel_foundation::checksums::sha256(
+                    b"published bytes"
+                ))
             ),
         )
         .unwrap();

@@ -22,12 +22,7 @@ pub(super) fn agents(
             let _ = writeln!(
                 human,
                 "{}  state={:?}  task_gen={}  source={:?}  freshness={:?}  cursor={}",
-                snap.block_id,
-                snap.state,
-                snap.task_gen,
-                snap.source,
-                snap.freshness,
-                snap.cursor
+                snap.block_id, snap.state, snap.task_gen, snap.source, snap.freshness, snap.cursor
             );
         }
     }

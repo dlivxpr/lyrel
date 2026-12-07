@@ -155,6 +155,10 @@ pub(super) enum Entry {
 
 pub(super) enum Command {
     Input(Vec<u8>),
+    PointerInput {
+        geometry_rev: u64,
+        bytes: Vec<u8>,
+    },
     Run(String),
     Resize(Size),
     History(u64, u16),
@@ -357,6 +361,13 @@ fn serve(
                         continue;
                     }
                     Command::Input(bytes) => ClientRequest::Input(bytes),
+                    Command::PointerInput {
+                        geometry_rev,
+                        bytes,
+                    } => ClientRequest::PointerInput {
+                        geometry_rev,
+                        bytes,
+                    },
                     Command::Run(mut line) => {
                         line.push('\r');
                         ClientRequest::Input(line.into_bytes())

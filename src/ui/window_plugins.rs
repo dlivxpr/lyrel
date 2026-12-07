@@ -115,8 +115,8 @@ impl WindowPluginRuntime {
                 },
             )
         } else {
-            let dir =
-                lyrel_foundation::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
+            let dir = lyrel_foundation::core::config::config_dir_path()
+                .unwrap_or_else(|| PathBuf::from("."));
             (dir, true, ShellRpcSnapshot::default())
         };
 

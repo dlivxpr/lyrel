@@ -307,7 +307,8 @@ impl Workspaces {
                 }));
         }
 
-        let is_optimistic_block_update = matches!(mutation.operation, WorkspaceOp::UpdateBlock { .. });
+        let is_optimistic_block_update =
+            matches!(mutation.operation, WorkspaceOp::UpdateBlock { .. });
         let outcome = if !is_optimistic_block_update
             && mutation.expected_layout_rev != stored.layout.layout_rev
         {

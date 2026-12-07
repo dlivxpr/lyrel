@@ -114,9 +114,9 @@ test('rejects a transitive daemon dependency in the CLI', () => {
   assert.ok(violations.some(line => /lyrel-cli.*tokio/.test(line)), violations);
 });
 
-test('keeps content diff and its document decoders out of Host and CLI consumers', () => {
+test('keeps content diff and its document decoders out of Host, Runtime, and CLI consumers', () => {
   const input = graph();
-  for (const consumer of ['lyrel-cli', 'lyrel-host', 'lyrel-foundation']) {
+  for (const consumer of ['lyrel-cli', 'lyrel-host', 'lyrel-foundation', 'lyrel-runtime']) {
     input.normal.get(consumer).add('lyrel-content-diff');
   }
   input.normal.get('lyrel-content-diff').add('gpui-kit');
@@ -124,6 +124,7 @@ test('keeps content diff and its document decoders out of Host and CLI consumers
     'lyrel-cli reaches lyrel-content-diff through normal dependencies',
     'lyrel-foundation reaches lyrel-content-diff through normal dependencies',
     'lyrel-host reaches lyrel-content-diff through normal dependencies',
+    'lyrel-runtime reaches lyrel-content-diff through normal dependencies',
     'lyrel-content-diff reaches gpui-kit through normal dependencies',
   ]);
 });

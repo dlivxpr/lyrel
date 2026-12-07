@@ -118,7 +118,7 @@ fn wait_for_surface(client: &mut PushClient, surface_id: &str, timeout: Duration
 
 #[test]
 fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patch_rpc_delivers_trusted_result()
-{
+ {
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state");
     let workspace = sandbox.path().join("workspace");
@@ -266,7 +266,8 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
 }
 
 #[test]
-fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batch_and_idempotency() {
+fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batch_and_idempotency()
+{
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state");
     // Pure non-Git directory (no `.git` folder) to prove zero external `git` dependency.
@@ -479,7 +480,11 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
         (".git/hooks/pre-commit", None, SensitiveReason::GitInternal),
         (".gitmodules", None, SensitiveReason::SubmoduleConfig),
         (".vscode/tasks.json", None, SensitiveReason::VscodeTasks),
-        ("normal.txt", Some("other-host-id"), SensitiveReason::CrossHost),
+        (
+            "normal.txt",
+            Some("other-host-id"),
+            SensitiveReason::CrossHost,
+        ),
     ];
 
     for (idx, (rel_path, target_host, expected_reason)) in cases.iter().enumerate() {

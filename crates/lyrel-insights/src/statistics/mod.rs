@@ -37,8 +37,7 @@ pub struct Source {
     #[serde(skip)]
     opencode_request: Option<Box<lyrel_host::session_operations::SessionOperation>>,
     #[serde(skip)]
-    hermes_request:
-        Option<std::sync::Arc<lyrel_host::session_operations::SessionOperation>>,
+    hermes_request: Option<std::sync::Arc<lyrel_host::session_operations::SessionOperation>>,
     #[serde(default)]
     max_depth: Option<u8>,
     #[serde(default)]

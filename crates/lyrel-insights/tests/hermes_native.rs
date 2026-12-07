@@ -7,9 +7,7 @@ use std::path::{Path, PathBuf};
 
 use lyrel_foundation::core::cli_agent::CLIAgent;
 use lyrel_host::local::LocalHost;
-use lyrel_host::session_operations::{
-    SessionOperation, SessionOperationKind, SessionScope,
-};
+use lyrel_host::session_operations::{SessionOperation, SessionOperationKind, SessionScope};
 use lyrel_host::{Host, HostId, NextRemoteHost};
 use lyrel_insights::statistics::{self, DateWindow, Source, StatisticsCache};
 

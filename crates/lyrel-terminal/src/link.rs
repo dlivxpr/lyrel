@@ -19,9 +19,7 @@ pub struct HoveredLink {
 
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"https?://[^\s<>"'()\[\]{}]+"#).expect("valid hyperlink regex")
-    })
+    RE.get_or_init(|| Regex::new(r#"https?://[^\s<>"'()\[\]{}]+"#).expect("valid hyperlink regex"))
 }
 
 /// Detects an OSC 8 hyperlink or plain URL under `(row_idx, col)`.
@@ -99,7 +97,10 @@ mod tests {
                 },
                 StyleRun {
                     column: 5,
-                    cells: "https://example.com".chars().map(|c| c.to_string()).collect(),
+                    cells: "https://example.com"
+                        .chars()
+                        .map(|c| c.to_string())
+                        .collect(),
                     style: plain_style(),
                     hyperlink: None,
                 },

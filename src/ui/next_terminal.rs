@@ -69,6 +69,12 @@ pub struct NextTerminal {
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
+    grid_origin: gpui_kit::Point<gpui_kit::Pixels>,
+    cell_size: gpui_kit::Size<gpui_kit::Pixels>,
+    selection: Option<lyrel_terminal::smart_select::SelectionSpan>,
+    hovered_link: Option<lyrel_terminal::link::HoveredLink>,
+    search_query: String,
+    search_open: bool,
     font_size: f32,
     error: Option<String>,
     marked_text: String,
@@ -129,6 +135,12 @@ impl NextTerminal {
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
+            grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
+            selection: None,
+            hovered_link: None,
+            search_query: String::new(),
+            search_open: false,
             font_size,
             error,
             marked_text: String::new(),
@@ -137,7 +149,6 @@ impl NextTerminal {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_draft_conflict_checker(&mut self, checker: tsp::DraftConflictChecker) {
         self.draft_checker = Some(checker);
     }
@@ -219,7 +230,6 @@ impl NextTerminal {
         self.identity
     }
 
-    #[allow(dead_code)]
     pub(crate) fn smart_select_at(
         &self,
         row: usize,
@@ -229,7 +239,6 @@ impl NextTerminal {
         lyrel_terminal::smart_select::select_word_in_row(rows, row, col)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn search_matches(
         &self,
         query: &str,
@@ -241,7 +250,6 @@ impl NextTerminal {
         lyrel_terminal::search::find_matches(rows, query, case_sensitive)
     }
 
-    #[allow(dead_code)]
     pub(crate) fn hovered_link_at(
         &self,
         row: usize,
@@ -249,6 +257,61 @@ impl NextTerminal {
     ) -> Option<lyrel_terminal::link::HoveredLink> {
         let (_, rows) = self.live.as_ref()?;
         lyrel_terminal::link::link_at(rows, row, col)
+    }
+
+    fn cell_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<(usize, usize)> {
+        if self.cell_size.width <= gpui_kit::px(0.) || self.cell_size.height <= gpui_kit::px(0.) {
+            return None;
+        }
+        let dx = position.x - self.grid_origin.x;
+        let dy = position.y - self.grid_origin.y;
+        if dx < gpui_kit::px(0.) || dy < gpui_kit::px(0.) {
+            return None;
+        }
+        let col = (dx / self.cell_size.width).floor().max(0.0) as usize;
+        let row = (dy / self.cell_size.height).floor().max(0.0) as usize;
+        Some((row, col))
+    }
+
+    fn mouse_reporting_active(&self) -> Option<(u64, TerminalModes)> {
+        if !self.controller() {
+            return None;
+        }
+        let (screen, _) = self.live.as_ref()?;
+        let modes = screen.modes;
+        let active = modes.contains(TerminalModes::MOUSE_REPORT_CLICK)
+            || modes.contains(TerminalModes::MOUSE_DRAG)
+            || modes.contains(TerminalModes::MOUSE_MOTION)
+            || modes.contains(TerminalModes::MOUSE_REPORT_X10);
+        active.then_some((screen.geometry_rev, modes))
+    }
+
+    fn send_pointer_sgr(
+        &mut self,
+        geometry_rev: u64,
+        button_code: u8,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        press: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((row, col)) = self.cell_at(position) else {
+            return;
+        };
+        let suffix = if press { 'M' } else { 'm' };
+        let bytes = format!("\x1b[<{button_code};{};{}{suffix}", col + 1, row + 1).into_bytes();
+        self.send(
+            Command::PointerInput {
+                geometry_rev,
+                bytes,
+            },
+            cx,
+        );
+    }
+
+    fn update_grid_metrics(&mut self, metrics: grid::GridMetrics) {
+        self.grid_origin = metrics.origin;
+        self.cell_size = metrics.cell;
+        self.resize(metrics.size);
     }
 
     pub(crate) fn launch_source(&self) -> (&Route, Option<&Launch>) {
@@ -626,7 +689,7 @@ impl Render for NextTerminal {
                 .map(|screen| (self.graphics.clone(), screen.history.end as i64)),
             self.font_size,
             cx,
-            move |size, caret, window, cx| {
+            move |metrics, caret, window, cx| {
                 if controlling && focus.is_focused(window) {
                     window.handle_input(
                         &focus,
@@ -638,7 +701,7 @@ impl Render for NextTerminal {
                     );
                 }
                 window.defer(cx, move |_, cx| {
-                    let _ = owner.update(cx, |view, _| view.resize(size));
+                    let _ = owner.update(cx, |view, _| view.update_grid_metrics(metrics));
                 });
             },
             move |_rows| {
@@ -666,7 +729,55 @@ impl Render for NextTerminal {
             .bg(theme.background)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                        this.send_pointer_sgr(geometry_rev, 0, event.position, true, cx);
+                        return;
+                    }
+                    if event.click_count >= 2
+                        && let Some((row, col)) = this.cell_at(event.position)
+                    {
+                        this.selection = this.smart_select_at(row, col);
+                        cx.notify();
+                    } else if this.selection.is_some() {
+                        this.selection = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseUpEvent, _, cx| {
+                    if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                        this.send_pointer_sgr(geometry_rev, 0, event.position, false, cx);
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    if let Some((geometry_rev, modes)) = this.mouse_reporting_active() {
+                        let report = modes.contains(TerminalModes::MOUSE_MOTION)
+                            || (modes.contains(TerminalModes::MOUSE_DRAG)
+                                && event.pressed_button == Some(MouseButton::Left));
+                        if report {
+                            let code = if event.pressed_button == Some(MouseButton::Left) {
+                                32
+                            } else {
+                                35
+                            };
+                            this.send_pointer_sgr(geometry_rev, code, event.position, true, cx);
+                        }
+                        return;
+                    }
+                    let next = this
+                        .cell_at(event.position)
+                        .and_then(|(row, col)| this.hovered_link_at(row, col));
+                    if this.hovered_link != next {
+                        this.hovered_link = next;
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -703,12 +814,31 @@ impl Render for NextTerminal {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteText, _, cx| {
-                if this.controller()
-                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                {
-                    let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
-                        screen.modes.contains(TerminalModes::BRACKETED_PASTE)
-                    });
+                if !this.controller() {
+                    return;
+                }
+                let Some(item) = cx.read_from_clipboard() else {
+                    return;
+                };
+                let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
+                    screen.modes.contains(TerminalModes::BRACKETED_PASTE)
+                });
+                let text = if let Some(text) = item.text() {
+                    Some(text)
+                } else {
+                    item.entries().iter().find_map(|entry| match entry {
+                        gpui_kit::ClipboardEntry::Image(img) => {
+                            lyrel_terminal::clipboard::stage_clipboard_image(
+                                img.bytes(),
+                                img.format(),
+                            )
+                            .ok()
+                            .map(|path| path.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(text) = text {
                     let bytes = if bracketed {
                         format!("\x1b[200~{text}\x1b[201~")
                     } else {
@@ -719,6 +849,11 @@ impl Render for NextTerminal {
             }))
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(gpui_kit::px(this.font_size));
+                if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                    let button = if delta.y > gpui_kit::px(0.) { 64 } else { 65 };
+                    this.send_pointer_sgr(geometry_rev, button, event.position, true, cx);
+                    return;
+                }
                 if delta.y > gpui_kit::px(0.) {
                     this.read_history(cx);
                 } else if delta.y < gpui_kit::px(0.) && !this.history.is_empty() {
@@ -793,6 +928,32 @@ impl Render for NextTerminal {
                                     cx.notify();
                                 })),
                         )
+                    })
+                    .child(
+                        Button::new("next-search-toggle")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.search_open {
+                                format!(
+                                    "Find ({})",
+                                    self.search_matches(&self.search_query, false).len()
+                                )
+                            } else {
+                                "Find".into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_open = !this.search_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(self.hovered_link.as_ref(), |bar, link| {
+                        bar.child(div().text_color(theme.info).child(link.target.clone()))
+                    })
+                    .when_some(self.selection.as_ref(), |bar, span| {
+                        bar.child(div().text_color(theme.muted_foreground).child(format!(
+                            "Sel {}:{}..{}",
+                            span.row, span.start_col, span.end_col
+                        )))
                     }),
             )
             .when_some(self.error.clone(), |view, error| {
@@ -997,6 +1158,12 @@ mod tests {
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
+            grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
+            selection: None,
+            hovered_link: None,
+            search_query: String::new(),
+            search_open: false,
             font_size: 13.0,
             error: None,
             marked_text: String::new(),

@@ -284,13 +284,13 @@ impl ServerBinarySource for ReleaseDownload<'_> {
         on_progress: &dyn Fn(u64, Option<u64>),
     ) -> Result<LoadedBinary, InstallError> {
         let manifest_url = asset::download_url(version, asset::CHECKSUMS_ASSET);
-        let manifest_bytes = self
-            .fetch
-            .get(&manifest_url)
-            .map_err(|reason| InstallError::Download {
-                url: manifest_url.clone(),
-                reason,
-            })?;
+        let manifest_bytes =
+            self.fetch
+                .get(&manifest_url)
+                .map_err(|reason| InstallError::Download {
+                    url: manifest_url.clone(),
+                    reason,
+                })?;
         let manifest = String::from_utf8(manifest_bytes).map_err(|e| InstallError::Download {
             url: manifest_url,
             reason: e.to_string(),
@@ -416,9 +416,7 @@ impl<'a> NextDeployer<'a> {
                 })?;
             }
             if platform == RemotePlatform::Unix {
-                self.ops
-                    .chmod(&root, DIR_MODE)
-                    .map_err(io::Error::other)?;
+                self.ops.chmod(&root, DIR_MODE).map_err(io::Error::other)?;
             }
             self.stage(platform, &release, names, files)?;
             installed_fresh = true;
@@ -482,8 +480,7 @@ impl<'a> NextDeployer<'a> {
                     reason: error.to_string(),
                 })?;
             let loaded = self.bundled.load(&self.version, package)?;
-            checksums::verify(&checked, package, &loaded.bytes)
-                .map_err(InstallError::Checksum)?;
+            checksums::verify(&checked, package, &loaded.bytes).map_err(InstallError::Checksum)?;
             return Ok(loaded);
         }
         ReleaseDownload { fetch }.load_with_progress(&self.version, package, &|done, total| {

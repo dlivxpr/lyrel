@@ -138,11 +138,7 @@ pub(crate) fn parse_probe(stdout: &str) -> Option<String> {
 pub(crate) fn protocol_command(exe: &str) -> String {
     powershell(
         "protocol",
-        &format!(
-            "& {} {}\nexit $LASTEXITCODE\n",
-            native(exe),
-            "--protocol"
-        ),
+        &format!("& {} {}\nexit $LASTEXITCODE\n", native(exe), "--protocol"),
     )
 }
 

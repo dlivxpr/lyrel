@@ -2017,10 +2017,7 @@ enum Reloaded {
 }
 
 /// Reads, sizes, decodes and configures a file, on the host's own thread.
-fn load_file(
-    h: &dyn lyrel_host::Host,
-    requested: PathBuf,
-) -> Result<Loaded, EditorOpenError> {
+fn load_file(h: &dyn lyrel_host::Host, requested: PathBuf) -> Result<Loaded, EditorOpenError> {
     let path = h.canonicalize(&requested).unwrap_or(requested);
     let claimed = ImageFormat::from_extension(&path);
     let claimed_pdf = is_pdf_path(&path);
@@ -2147,11 +2144,7 @@ fn close_unclaimed_batch(host: &SharedHost, loaded: &[(PathBuf, Result<Loaded, E
 /// is not read or copied here: only the bounded metadata and page requests
 /// that follow cross the transport. An open failure is carried into the
 /// document so the reader can see the reason and retry.
-fn load_sqlite(
-    h: &dyn lyrel_host::Host,
-    path: PathBuf,
-    meta: lyrel_host::Meta,
-) -> LoadedSqlite {
+fn load_sqlite(h: &dyn lyrel_host::Host, path: PathBuf, meta: lyrel_host::Meta) -> LoadedSqlite {
     let cancel = SqliteCancel::new();
     let opened = h.sqlite_open(&path, &cancel);
     LoadedSqlite {

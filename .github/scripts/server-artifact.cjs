@@ -61,8 +61,8 @@ function verifyArtifact({ target, directory, destination, identity, contract }) 
         const output = checkPath(destination);
         fs.mkdirSync(path.dirname(output), { recursive: true });
         // Write the exact bytes just verified, rather than rereading a mutable source pathname.
-        const fd = fs.openSync(output, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o644);
-        try { requireValue(fs.fstatSync(fd).isFile(), 'destination is not a regular file'); fs.writeFileSync(fd, bytes); fs.fchmodSync(fd, 0o644); }
+        const fd = fs.openSync(output, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | (fs.constants.O_NOFOLLOW || 0), 0o755);
+        try { requireValue(fs.fstatSync(fd).isFile(), 'destination is not a regular file'); fs.writeFileSync(fd, bytes); fs.fchmodSync(fd, 0o755); }
         finally { fs.closeSync(fd); }
         return { reused: true };
     } catch (error) { return { reused: false, reason: error.message }; }

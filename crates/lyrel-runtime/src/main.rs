@@ -59,7 +59,8 @@ struct Runtime {
     workspaces: Mutex<workspace::Workspaces>,
     workspace_seq: std::sync::atomic::AtomicU64,
     started_at: std::time::Instant,
-    app_event_subscribers: Mutex<HashMap<Uuid, std::sync::mpsc::Sender<lyrel_wire::push::WorkspaceEvent>>>,
+    app_event_subscribers:
+        Mutex<HashMap<Uuid, std::sync::mpsc::Sender<lyrel_wire::push::WorkspaceEvent>>>,
     agent: Arc<agent::AgentHub>,
     host_id: String,
     staged_bytes: AtomicUsize,

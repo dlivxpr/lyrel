@@ -1379,11 +1379,7 @@ mod tests {
         let root = super::super::test_path("/tmp/lyrel-popup-test");
         let path = root.join("lib.rs");
         let host = lyrel_host::local::new();
-        let key = ServerKey::new(
-            lyrel_host::HostId::LOCAL,
-            "rust-analyzer",
-            root.clone(),
-        );
+        let key = ServerKey::new(lyrel_host::HostId::LOCAL, "rust-analyzer", root.clone());
         let cfg = lyrel_foundation::core::config::Config::default();
         let spec = super::super::servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
         let buffer = crate::code_editor::BufferId::new();

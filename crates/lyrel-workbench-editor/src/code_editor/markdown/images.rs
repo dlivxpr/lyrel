@@ -3,9 +3,9 @@ use super::super::*;
 use super::links::{self, Target};
 use gpui_kit::component::{WindowExt as _, button::Button};
 use gpui_kit::{AnyWindowHandle, App, ClipboardEntry, EntityId, Global, RenderImage, WeakEntity};
-use lyrel_host::Host;
 use lyrel_document::CancelToken;
 use lyrel_document::image::MAX_PIXELS;
+use lyrel_host::Host;
 use lyrel_markdown_editor::{
     Document, DocumentEvent, EditorEvent as NativeEvent, EditorState as MarkdownEditor,
 };
@@ -932,8 +932,7 @@ pub fn read_bytes(
     // The document task owns cancellation; the Host transfer checks the same
     // flag, so superseding or closing the consumer stops the segment read.
     let transfer = lyrel_host::transfer::CancelToken::from_flag(cancel.shared_flag());
-    match lyrel_host::read::read_file_segmented(host, path, budget, &transfer, &mut progress)
-    {
+    match lyrel_host::read::read_file_segmented(host, path, budget, &transfer, &mut progress) {
         Ok(outcome) => Ok((outcome.meta, outcome.bytes)),
         Err(error) if error.kind() == io::ErrorKind::Unsupported => {
             let meta = host.stat(path)?;

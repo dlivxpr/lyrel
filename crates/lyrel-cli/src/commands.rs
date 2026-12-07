@@ -218,15 +218,11 @@ pub fn execute(cli: Cli, ctx: &Context) -> Result<Outcome> {
             machine.as_deref(),
             &command_ctx,
         ),
-        Some(Command::Machine(cmd)) => server::machine(
-            cmd,
-            runtime_dir.as_deref(),
-            ctx.config_dir.as_deref(),
-        ),
-        Some(Command::Doctor) => diagnostics::doctor(
-            ctx,
-            runtime_dir.as_deref(),
-            machine.as_deref(),
-        ),
+        Some(Command::Machine(cmd)) => {
+            server::machine(cmd, runtime_dir.as_deref(), ctx.config_dir.as_deref())
+        }
+        Some(Command::Doctor) => {
+            diagnostics::doctor(ctx, runtime_dir.as_deref(), machine.as_deref())
+        }
     }
 }

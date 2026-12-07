@@ -16,13 +16,13 @@
 use super::markdown::images::Bitmap;
 use super::*;
 use gpui_kit::{App, Context, SharedString};
-use lyrel_host::transfer::SEGMENT_BYTES;
-use lyrel_host::{Host, HostId, MTime, Meta};
 use lyrel_document::epub::BookText;
 use lyrel_document::epub::{
     Bookmark, CancelToken, Chapter, EpubBook, EpubError, ImageMode, Limits, ReaderPrefs,
     ReaderRecord, ReadingPosition, TocEntry, locate, validate_record,
 };
+use lyrel_host::transfer::SEGMENT_BYTES;
+use lyrel_host::{Host, HostId, MTime, Meta};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;

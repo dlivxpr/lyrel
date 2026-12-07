@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -14,7 +14,7 @@ use lyrel_foundation::host::local::LocalHost;
 use lyrel_foundation::host::sqlite::{SqliteCancel, SqliteCellRead, SqliteQuery};
 use lyrel_foundation::host::{ContentLimits, ContentQuery, SharedHost};
 use lyrel_wire::methods::PermissionScope;
-use lyrel_wire::push::HostRpcError;
+use lyrel_wire::push::{HostRpcError, HostRpcErrorKind};
 use serde_json::{Value, json};
 
 use crate::sqlite::SqliteService;
@@ -53,7 +53,7 @@ impl HostRpcService {
         if !allowed_scopes.contains(&required) {
             return (
                 Err(HostRpcError {
-                    kind: "PermissionDenied".into(),
+                    kind: HostRpcErrorKind::PermissionDenied,
                     message: format!("host op `{op}` requires {required:?} scope"),
                 }),
                 None,
@@ -61,7 +61,7 @@ impl HostRpcService {
         }
         match self.dispatch_inner(op, params) {
             Ok((val, bulk)) => (Ok(val), bulk),
-            Err(err) => (Err(io_to_rpc_error(&err)), None),
+            Err(err) => (Err(HostRpcError::from_io(&err)), None),
         }
     }
 
@@ -171,10 +171,7 @@ impl HostRpcService {
             "repo_root" => {
                 let path = req_path(&params, "path")?;
                 let root = h.repo_root(&path)?;
-                Ok((
-                    json!(root.map(|p| p.to_string_lossy().into_owned())),
-                    None,
-                ))
+                Ok((json!(root.map(|p| p.to_string_lossy().into_owned())), None))
             }
             "git" => {
                 let cwd = req_path(&params, "cwd")?;
@@ -280,10 +277,7 @@ fn req_path(params: &Value, field: &str) -> io::Result<PathBuf> {
 }
 
 fn opt_path(params: &Value, field: &str) -> Option<PathBuf> {
-    params
-        .get(field)
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
+    params.get(field).and_then(Value::as_str).map(PathBuf::from)
 }
 
 fn from_field<T: serde::de::DeserializeOwned>(params: &Value, field: &str) -> io::Result<T> {
@@ -291,8 +285,7 @@ fn from_field<T: serde::de::DeserializeOwned>(params: &Value, field: &str) -> io
         .get(field)
         .cloned()
         .ok_or_else(|| invalid_input(format!("missing field `{field}`")))?;
-    serde_json::from_value(val)
-        .map_err(|e| invalid_input(format!("invalid field `{field}`: {e}")))
+    serde_json::from_value(val).map_err(|e| invalid_input(format!("invalid field `{field}`: {e}")))
 }
 
 fn to_json<T: serde::Serialize>(val: &T) -> io::Result<Value> {
@@ -302,30 +295,3 @@ fn to_json<T: serde::Serialize>(val: &T) -> io::Result<Value> {
 fn invalid_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
-
-pub(crate) fn io_to_rpc_error(err: &io::Error) -> HostRpcError {
-    let kind = match err.kind() {
-        io::ErrorKind::NotFound => "NotFound",
-        io::ErrorKind::PermissionDenied => "PermissionDenied",
-        io::ErrorKind::AlreadyExists => "AlreadyExists",
-        io::ErrorKind::InvalidInput => "InvalidInput",
-        io::ErrorKind::InvalidData => "InvalidData",
-        io::ErrorKind::Unsupported => "Unsupported",
-        io::ErrorKind::TimedOut => "TimedOut",
-        io::ErrorKind::BrokenPipe => "BrokenPipe",
-        io::ErrorKind::UnexpectedEof => "UnexpectedEof",
-        io::ErrorKind::Interrupted => "Interrupted",
-        io::ErrorKind::FileTooLarge => "FileTooLarge",
-        io::ErrorKind::DirectoryNotEmpty => "DirectoryNotEmpty",
-        io::ErrorKind::NotADirectory => "NotADirectory",
-        io::ErrorKind::IsADirectory => "IsADirectory",
-        _ => "Other",
-    };
-    HostRpcError {
-        kind: kind.into(),
-        message: err.to_string(),
-    }
-}
-
-#[allow(dead_code)]
-fn _assert_path_used(_: &Path) {}

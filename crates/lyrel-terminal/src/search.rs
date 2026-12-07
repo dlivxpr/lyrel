@@ -42,9 +42,7 @@ impl TerminalSearch {
         if self.matches.is_empty() {
             return None;
         }
-        let next = self
-            .active
-            .map_or(0, |idx| (idx + 1) % self.matches.len());
+        let next = self.active.map_or(0, |idx| (idx + 1) % self.matches.len());
         self.active = Some(next);
         self.matches.get(next).copied()
     }

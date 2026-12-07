@@ -432,28 +432,20 @@ impl TspEngine {
         &self,
         is_controller: bool,
         surface_id: &str,
-        mut event: Value,
+        event: Value,
     ) -> Result<Vec<u8>, &'static str> {
         if !is_controller {
             return Err("read-only observers cannot submit interactive TSP events");
         }
-        let surface = self.surfaces.get(surface_id).ok_or("unknown surface")?;
-        if !surface.listen || surface.tombstone {
-            return Err("surface is not listening for events");
-        }
-        let Some(obj) = event.as_object_mut() else {
-            return Err("TSP event must be a JSON object");
-        };
-        if obj
-            .get("ev")
+        if event
+            .as_object()
+            .and_then(|obj| obj.get("ev"))
             .and_then(Value::as_str)
             .is_some_and(|ev| ev.starts_with("lyrel."))
         {
             return Err("client cannot submit reserved lyrel.* TSP events");
         }
-        obj.entry("sf".to_owned())
-            .or_insert_with(|| Value::String(surface_id.to_owned()));
-        Ok(encode_event(self.framing, &event))
+        self.encode_trusted_event(surface_id, event)
     }
 
     /// Encodes a runtime-signed trusted event (including `lyrel.*` reserved events
@@ -1145,11 +1137,8 @@ mod tests {
             "client-submitted lyrel.* reserved event must be rejected"
         );
 
-        let forged_upper = engine.encode_interaction_event(
-            true,
-            "s1",
-            json!({"ev": "lyrel.anything"}),
-        );
+        let forged_upper =
+            engine.encode_interaction_event(true, "s1", json!({"ev": "lyrel.anything"}));
         assert!(forged_upper.is_err());
 
         // Runtime-signed trusted encoder emits `lyrel.patch_result` cleanly.

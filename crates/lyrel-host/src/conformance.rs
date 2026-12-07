@@ -524,9 +524,7 @@ pub fn open_read_segments_reassemble_one_version(h: &dyn Host, sb: &dyn Sandbox)
     assert_eq!(reader.meta().len, body.len() as u64);
     let mut got = Vec::new();
     loop {
-        let segment = reader
-            .read_segment(crate::transfer::SEGMENT_BYTES)
-            .unwrap();
+        let segment = reader.read_segment(crate::transfer::SEGMENT_BYTES).unwrap();
         if segment.is_empty() {
             break;
         }

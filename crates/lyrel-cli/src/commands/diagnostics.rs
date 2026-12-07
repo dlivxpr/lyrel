@@ -86,7 +86,10 @@ pub(super) fn doctor(
             });
         }
         Err(err) => {
-            rows.push(vec!["runtime".to_string(), format!("UNREACHABLE ({err:#})")]);
+            rows.push(vec![
+                "runtime".to_string(),
+                format!("UNREACHABLE ({err:#})"),
+            ]);
             runtime_json = json!({
                 "reachable": false,
                 "error": format!("{err:#}"),

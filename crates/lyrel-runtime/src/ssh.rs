@@ -7,9 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, PUSH_ENDPOINT};
 use lyrel_wire::push::{CONTROL, Command, Control};
-use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost,
-};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost};
 use russh::{Channel, ChannelMsg, client, keys};
 use tokio::net::TcpListener;
 

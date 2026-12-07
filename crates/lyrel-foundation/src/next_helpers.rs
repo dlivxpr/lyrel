@@ -43,6 +43,36 @@ fn bin_name(base: &str) -> String {
     format!("{base}{}", std::env::consts::EXE_SUFFIX)
 }
 
+fn resolve_in_next_root<T>(
+    install_dir: &Path,
+    preferred_version: Option<&str>,
+    mut probe: impl FnMut(&Path) -> Option<T>,
+) -> Option<T> {
+    let root = next_helpers_root(install_dir);
+    if !root.is_dir() {
+        return None;
+    }
+
+    if let Some(version) = preferred_version.filter(|v| !v.is_empty()) {
+        let dir = root.join(version);
+        if is_plain_dir(&dir)
+            && let Some(found) = probe(&dir)
+        {
+            return Some(found);
+        }
+    }
+
+    let mut candidates = versioned_subdirs(&root);
+    candidates.sort_by(|a, b| compare_version_names(&b.0, &a.0));
+    for (_, dir) in candidates {
+        if let Some(found) = probe(&dir) {
+            return Some(found);
+        }
+    }
+
+    probe(&root)
+}
+
 /// Resolves `(lyrel-runtime, lyrel-holder)` under `<install_dir>/server/next/`.
 ///
 /// Resolution order:
@@ -55,77 +85,23 @@ pub fn resolve_helpers(
     install_dir: &Path,
     preferred_version: Option<&str>,
 ) -> Option<(PathBuf, PathBuf)> {
-    let root = next_helpers_root(install_dir);
-    if !root.is_dir() {
-        return None;
-    }
     let runtime_name = bin_name(RUNTIME_BIN);
     let holder_name = bin_name(HOLDER_BIN);
-
-    if let Some(version) = preferred_version.filter(|v| !v.is_empty()) {
-        let dir = root.join(version);
-        if is_plain_dir(&dir) {
-            let runtime = dir.join(&runtime_name);
-            let holder = dir.join(&holder_name);
-            if runtime.is_file() && holder.is_file() {
-                return Some((runtime, holder));
-            }
-        }
-    }
-
-    let mut candidates = versioned_subdirs(&root);
-    candidates.sort_by(|a, b| compare_version_names(&b.0, &a.0));
-    for (_, dir) in candidates {
+    resolve_in_next_root(install_dir, preferred_version, |dir| {
         let runtime = dir.join(&runtime_name);
         let holder = dir.join(&holder_name);
-        if runtime.is_file() && holder.is_file() {
-            return Some((runtime, holder));
-        }
-    }
-
-    let flat_runtime = root.join(&runtime_name);
-    let flat_holder = root.join(&holder_name);
-    if flat_runtime.is_file() && flat_holder.is_file() {
-        return Some((flat_runtime, flat_holder));
-    }
-
-    None
+        (runtime.is_file() && holder.is_file()).then_some((runtime, holder))
+    })
 }
 
 /// Resolves `lyrel-runtime` under `<install_dir>/server/next/`, preferring
 /// `preferred_version`, then the highest versioned directory, then legacy flat.
 pub fn resolve_runtime(install_dir: &Path, preferred_version: Option<&str>) -> Option<PathBuf> {
-    let root = next_helpers_root(install_dir);
-    if !root.is_dir() {
-        return None;
-    }
     let runtime_name = bin_name(RUNTIME_BIN);
-
-    if let Some(version) = preferred_version.filter(|v| !v.is_empty()) {
-        let dir = root.join(version);
-        if is_plain_dir(&dir) {
-            let runtime = dir.join(&runtime_name);
-            if runtime.is_file() {
-                return Some(runtime);
-            }
-        }
-    }
-
-    let mut candidates = versioned_subdirs(&root);
-    candidates.sort_by(|a, b| compare_version_names(&b.0, &a.0));
-    for (_, dir) in candidates {
+    resolve_in_next_root(install_dir, preferred_version, |dir| {
         let runtime = dir.join(&runtime_name);
-        if runtime.is_file() {
-            return Some(runtime);
-        }
-    }
-
-    let flat_runtime = root.join(&runtime_name);
-    if flat_runtime.is_file() {
-        return Some(flat_runtime);
-    }
-
-    None
+        runtime.is_file().then_some(runtime)
+    })
 }
 
 /// Best-effort startup cleanup of retired `<install_dir>/server/next/<old-version>/`
@@ -251,8 +227,14 @@ mod tests {
         write_helper_pair(&next_helpers_root(root.path()));
 
         let (rt, holder) = resolve_helpers(root.path(), Some("0.5.6")).unwrap();
-        assert_eq!(rt, versioned_dir(root.path(), "0.5.6").join(bin_name(RUNTIME_BIN)));
-        assert_eq!(holder, versioned_dir(root.path(), "0.5.6").join(bin_name(HOLDER_BIN)));
+        assert_eq!(
+            rt,
+            versioned_dir(root.path(), "0.5.6").join(bin_name(RUNTIME_BIN))
+        );
+        assert_eq!(
+            holder,
+            versioned_dir(root.path(), "0.5.6").join(bin_name(HOLDER_BIN))
+        );
 
         // Without preferred version, picks highest semver (0.5.10 > 0.5.6).
         let (rt_latest, _) = resolve_helpers(root.path(), None).unwrap();
@@ -272,8 +254,14 @@ mod tests {
         write_helper_pair(&next_helpers_root(root.path()));
 
         let (rt, holder) = resolve_helpers(root.path(), Some("0.6.0")).unwrap();
-        assert_eq!(rt, next_helpers_root(root.path()).join(bin_name(RUNTIME_BIN)));
-        assert_eq!(holder, next_helpers_root(root.path()).join(bin_name(HOLDER_BIN)));
+        assert_eq!(
+            rt,
+            next_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
+        );
+        assert_eq!(
+            holder,
+            next_helpers_root(root.path()).join(bin_name(HOLDER_BIN))
+        );
         assert_eq!(
             resolve_runtime(root.path(), Some("0.6.0")).unwrap(),
             next_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
@@ -289,8 +277,14 @@ mod tests {
         write_helper_pair(&versioned_dir(root.path(), "0.5.6"));
 
         let (rt, holder) = resolve_helpers(root.path(), Some("0.6.0")).unwrap();
-        assert_eq!(rt, versioned_dir(root.path(), "0.5.6").join(bin_name(RUNTIME_BIN)));
-        assert_eq!(holder, versioned_dir(root.path(), "0.5.6").join(bin_name(HOLDER_BIN)));
+        assert_eq!(
+            rt,
+            versioned_dir(root.path(), "0.5.6").join(bin_name(RUNTIME_BIN))
+        );
+        assert_eq!(
+            holder,
+            versioned_dir(root.path(), "0.5.6").join(bin_name(HOLDER_BIN))
+        );
     }
 
     #[test]

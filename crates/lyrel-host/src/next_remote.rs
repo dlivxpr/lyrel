@@ -14,16 +14,16 @@ use base64::Engine as _;
 use lyrel_client::PushClient;
 use lyrel_foundation::core::agent_history::PastSession;
 use lyrel_foundation::host::sqlite::{
-    SqliteCancel, SqliteCellRead, SqliteColumns, SqliteOpened, SqlitePage, SqliteQuery,
-    SqliteValue,
+    SqliteCancel, SqliteCellRead, SqliteColumns, SqliteOpened, SqlitePage, SqliteQuery, SqliteValue,
 };
 use lyrel_foundation::host::{
     ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host,
     HostId, Meta, Output, SearchHit, ShellInventory, WatchSub, WriteBaseline, guard_off_ui,
     path as host_path,
 };
-use lyrel_wire::file::{Baseline as WireBaseline, Host as WireHost, Reply as FileReply, Target, Version as WireVersion};
-use lyrel_wire::push::HostRpcError;
+use lyrel_wire::file::{
+    Baseline as WireBaseline, Host as WireHost, Reply as FileReply, Target, Version as WireVersion,
+};
 use lyrel_wire::terminal::ManagedSsh;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -68,11 +68,7 @@ impl NextRemoteHost {
     }
 
     /// Connects to a managed SSH `lyrel-runtime` over a multiplexed SSH tunnel.
-    pub fn connect_managed(
-        id: HostId,
-        runtime_bin: &Path,
-        spec: &ManagedSsh,
-    ) -> io::Result<Self> {
+    pub fn connect_managed(id: HostId, runtime_bin: &Path, spec: &ManagedSsh) -> io::Result<Self> {
         let client = PushClient::prefer_managed(runtime_bin, spec)
             .map_err(anyhow_to_io)?
             .ok_or_else(|| {
@@ -147,7 +143,7 @@ fn call_raw(
 ) -> io::Result<(Value, Option<Vec<u8>>)> {
     match client.host_rpc(op, params) {
         Ok(Ok(pair)) => Ok(pair),
-        Ok(Err(rpc_err)) => Err(rpc_error_to_io(rpc_err)),
+        Ok(Err(rpc_err)) => Err(rpc_err.into_io()),
         Err(err) => Err(anyhow_to_io(err)),
     }
 }
@@ -158,27 +154,6 @@ fn anyhow_to_io(err: anyhow::Error) -> io::Error {
     } else {
         io::Error::other(err.to_string())
     }
-}
-
-fn rpc_error_to_io(err: HostRpcError) -> io::Error {
-    let kind = match err.kind.as_str() {
-        "NotFound" => io::ErrorKind::NotFound,
-        "PermissionDenied" => io::ErrorKind::PermissionDenied,
-        "AlreadyExists" => io::ErrorKind::AlreadyExists,
-        "InvalidInput" => io::ErrorKind::InvalidInput,
-        "InvalidData" => io::ErrorKind::InvalidData,
-        "Unsupported" => io::ErrorKind::Unsupported,
-        "TimedOut" => io::ErrorKind::TimedOut,
-        "BrokenPipe" => io::ErrorKind::BrokenPipe,
-        "UnexpectedEof" => io::ErrorKind::UnexpectedEof,
-        "Interrupted" => io::ErrorKind::Interrupted,
-        "FileTooLarge" => io::ErrorKind::FileTooLarge,
-        "DirectoryNotEmpty" => io::ErrorKind::DirectoryNotEmpty,
-        "NotADirectory" => io::ErrorKind::NotADirectory,
-        "IsADirectory" => io::ErrorKind::IsADirectory,
-        _ => io::ErrorKind::Other,
-    };
-    io::Error::new(kind, err.message)
 }
 
 fn to_wire_baseline(baseline: WriteBaseline) -> WireBaseline {
@@ -315,26 +290,18 @@ impl Host for NextRemoteHost {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let _: Value = self.rpc_json(
-            "rename",
-            json!({ "from": pstr(from), "to": pstr(to) }),
-        )?;
+        let _: Value = self.rpc_json("rename", json!({ "from": pstr(from), "to": pstr(to) }))?;
         Ok(())
     }
 
     fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
-        let _: Value = self.rpc_json(
-            "remove",
-            json!({ "path": pstr(p), "recursive": recursive }),
-        )?;
+        let _: Value =
+            self.rpc_json("remove", json!({ "path": pstr(p), "recursive": recursive }))?;
         Ok(())
     }
 
     fn copy_path(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let _: Value = self.rpc_json(
-            "copy_path",
-            json!({ "from": pstr(from), "to": pstr(to) }),
-        )?;
+        let _: Value = self.rpc_json("copy_path", json!({ "from": pstr(from), "to": pstr(to) }))?;
         Ok(())
     }
 
@@ -408,10 +375,7 @@ impl Host for NextRemoteHost {
                 "max_bytes": max_bytes,
             }),
         )?;
-        let present = val
-            .get("present")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let present = val.get("present").and_then(Value::as_bool).unwrap_or(false);
         if present {
             Ok(Some(bulk.unwrap_or_default()))
         } else {
@@ -456,10 +420,7 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json(
-            "sqlite_columns",
-            json!({ "view": view, "table": table }),
-        )
+        self.rpc_json("sqlite_columns", json!({ "view": view, "table": table }))
     }
 
     fn sqlite_count(
@@ -471,10 +432,7 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json(
-            "sqlite_count",
-            json!({ "view": view, "query": query }),
-        )
+        self.rpc_json("sqlite_count", json!({ "view": view, "query": query }))
     }
 
     fn sqlite_page(
@@ -486,10 +444,7 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json(
-            "sqlite_page",
-            json!({ "view": view, "query": query }),
-        )
+        self.rpc_json("sqlite_page", json!({ "view": view, "query": query }))
     }
 
     fn sqlite_value(

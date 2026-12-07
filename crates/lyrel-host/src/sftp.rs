@@ -344,9 +344,7 @@ impl RusshSftpTransport {
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     ) -> io::Result<Self> {
         let raw = RawSftpSession::new(stream);
-        runtime
-            .block_on(raw.init())
-            .map_err(map_sftp_err)?;
+        runtime.block_on(raw.init()).map_err(map_sftp_err)?;
         Ok(Self {
             key: key.into(),
             runtime,

@@ -219,14 +219,7 @@ fn worktree_rm(
             for term in &terminals {
                 if let Ok(mut conn) = next::connect_required(runtime_dir, machine, config_dir)
                     && conn
-                        .attach(
-                            *term,
-                            Size {
-                                cols: 80,
-                                rows: 24,
-                            },
-                            None,
-                        )
+                        .attach(*term, Size { cols: 80, rows: 24 }, None)
                         .is_ok()
                 {
                     let _ = conn.request(ClientRequest::TakeControl);

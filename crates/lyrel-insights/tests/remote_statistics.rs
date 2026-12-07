@@ -6,8 +6,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lyrel_foundation::core::cli_agent::CLIAgent;
 use lyrel_host::session_operations::{
@@ -275,7 +275,9 @@ fn hermes_statistics_keeps_known_undated_fields_and_cached_values_on_failure() {
         Some(Box::new(move |_| {
             let attempt = calls.fetch_add(1, Ordering::Relaxed);
             if attempt == 0 {
-                Ok(serde_json::json!({"projects":[{"previewSessions":[{"id":"known","source":"cli","input_tokens":9,"actual_cost_usd":1.25}]}],"scoped_session_ids":["known"]}))
+                Ok(
+                    serde_json::json!({"projects":[{"previewSessions":[{"id":"known","source":"cli","input_tokens":9,"actual_cost_usd":1.25}]}],"scoped_session_ids":["known"]}),
+                )
             } else if attempt == 1 {
                 Err(SessionOperationError {
                     kind: SessionErrorKind::Command,

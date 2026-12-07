@@ -201,14 +201,7 @@ fn pane_close(
         for term in terminals {
             if !referenced.contains(&term.id) {
                 if client
-                    .attach(
-                        term,
-                        Size {
-                            cols: 80,
-                            rows: 24,
-                        },
-                        None,
-                    )
+                    .attach(term, Size { cols: 80, rows: 24 }, None)
                     .is_ok()
                 {
                     let _ = client.request(ClientRequest::Close);
@@ -236,14 +229,7 @@ fn pane_close(
                 if let Some(block) = layout.blocks.get(&block_id) {
                     if let Block::Terminal { terminal } = block {
                         if client
-                            .attach(
-                                *terminal,
-                                Size {
-                                    cols: 80,
-                                    rows: 24,
-                                },
-                                None,
-                            )
+                            .attach(*terminal, Size { cols: 80, rows: 24 }, None)
                             .is_ok()
                         {
                             let _ = client.request(ClientRequest::Close);
@@ -261,14 +247,7 @@ fn pane_close(
             }
         } else if let Ok(terminal) = next::resolve_terminal(&mut client, trimmed) {
             if client
-                .attach(
-                    terminal,
-                    Size {
-                        cols: 80,
-                        rows: 24,
-                    },
-                    None,
-                )
+                .attach(terminal, Size { cols: 80, rows: 24 }, None)
                 .is_ok()
             {
                 let _ = client.request(ClientRequest::Close);

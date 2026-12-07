@@ -39,9 +39,7 @@ fn sibling_bin(name: &str) -> PathBuf {
             return candidate;
         }
     }
-    panic!(
-        "expected {name} binary (build with `-p lyrel-runtime -p lyrel-holder` first)"
-    );
+    panic!("expected {name} binary (build with `-p lyrel-runtime -p lyrel-holder` first)");
 }
 
 struct LiveRuntime {
@@ -104,8 +102,9 @@ impl Drop for LiveRuntime {
 fn next_remote_host_file_read_write_bulk_and_conditional_save() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
-    let host = NextRemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
-        .expect("connect NextRemoteHost");
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
+            .expect("connect NextRemoteHost");
 
     // 1. Small write_file + read_file + stat + read_dir
     let file = work.path().join("hello.txt");
@@ -174,8 +173,9 @@ fn next_remote_host_file_read_write_bulk_and_conditional_save() {
 fn next_remote_host_content_search() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
-    let host = NextRemoteHost::connect_runtime(HostId::from_connection_key("test-search"), rt.state_dir())
-        .expect("connect NextRemoteHost");
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-search"), rt.state_dir())
+            .expect("connect NextRemoteHost");
 
     host.create_dir(&work.path().join("src"), false).unwrap();
     host.write_file(
@@ -194,7 +194,11 @@ fn next_remote_host_content_search() {
         ..ContentQuery::default()
     };
     let results = host
-        .search_content(&[work.path().to_path_buf()], &query, &ContentLimits::default())
+        .search_content(
+            &[work.path().to_path_buf()],
+            &query,
+            &ContentLimits::default(),
+        )
         .expect("search_content");
     assert_eq!(results.hits.len(), 1);
     assert!(results.hits[0].path.ends_with("alpha.rs"));
@@ -215,8 +219,9 @@ fn next_remote_host_sqlite_inspection() {
         .unwrap();
     }
 
-    let host = NextRemoteHost::connect_runtime(HostId::from_connection_key("test-sqlite"), rt.state_dir())
-        .expect("connect NextRemoteHost");
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-sqlite"), rt.state_dir())
+            .expect("connect NextRemoteHost");
 
     let cancel = SqliteCancel::default();
     let opened = host.sqlite_open(&db_path, &cancel).expect("sqlite_open");

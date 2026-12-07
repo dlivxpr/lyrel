@@ -87,7 +87,9 @@ fn spawn_config_watcher(cx: &mut App) {
         let hit = event.paths.iter().any(|p| {
             p.file_name() == watched_file.file_name()
                 || p.file_name()
-                    == Some(std::ffi::OsStr::new(lyrel_foundation::core::config::SERVERS_FILE))
+                    == Some(std::ffi::OsStr::new(
+                        lyrel_foundation::core::config::SERVERS_FILE,
+                    ))
                 || is_theme_file(p)
         });
         if hit {
@@ -479,16 +481,12 @@ fn forward_open_path_with(
 /// this short probe asks the running desktop GUI to open the requested folder
 /// without registering itself as an app-event receiver.
 fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
-    forward_open_path_with(
-        open_path,
-        next_runtime_endpoint_missing,
-        |path| {
-            let dir = next_runtime_state_dir()
-                .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
-            let mut client = lyrel_client::PushClient::connect(&dir)?;
-            client.gui_open(path, None, None)
-        },
-    )
+    forward_open_path_with(open_path, next_runtime_endpoint_missing, |path| {
+        let dir = next_runtime_state_dir()
+            .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
+        let mut client = lyrel_client::PushClient::connect(&dir)?;
+        client.gui_open(path, None, None)
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -573,15 +571,16 @@ fn parse_browser_open_args(args: &[String]) -> Result<ParsedBrowserOpen, String>
     let raw_url =
         url.ok_or_else(|| "usage: browser-open <http(s)://url> [--workspace <uuid>]".to_string())?;
     let trimmed = raw_url.trim();
-    let normalized = if let Some(loopback) = lyrel_foundation::core::web::parse_loopback_url(trimmed) {
-        loopback.normalized()
-    } else if lyrel_foundation::core::web::is_preview_address(trimmed) {
-        trimmed.to_string()
-    } else {
-        return Err(format!(
-            "unsupported URL '{trimmed}' — browser hand-off requires an http(s):// URL"
-        ));
-    };
+    let normalized =
+        if let Some(loopback) = lyrel_foundation::core::web::parse_loopback_url(trimmed) {
+            loopback.normalized()
+        } else if lyrel_foundation::core::web::is_preview_address(trimmed) {
+            trimmed.to_string()
+        } else {
+            return Err(format!(
+                "unsupported URL '{trimmed}' — browser hand-off requires an http(s):// URL"
+            ));
+        };
 
     if workspace.is_none() {
         workspace = std::env::var("LYREL_WS")
@@ -614,9 +613,9 @@ fn run_next_browser_open(args: &[String]) -> i32 {
         eprintln!("lyrel browser-open: unable to locate Next runtime state directory");
         return 1;
     };
-    let delivered = match lyrel_client::PushClient::connect(&dir)
-        .and_then(|mut client| client.browser_open(parsed.workspace, parsed.block, parsed.url.clone()))
-    {
+    let delivered = match lyrel_client::PushClient::connect(&dir).and_then(|mut client| {
+        client.browser_open(parsed.workspace, parsed.block, parsed.url.clone())
+    }) {
         Ok(delivered) => delivered,
         Err(err) => {
             eprintln!("lyrel browser-open: {err:#}");
@@ -1528,7 +1527,8 @@ mod config_reload_tests {
             broken
         );
         assert_eq!(
-            std::fs::read_to_string(target.join(lyrel_foundation::core::config::SERVERS_FILE)).unwrap(),
+            std::fs::read_to_string(target.join(lyrel_foundation::core::config::SERVERS_FILE))
+                .unwrap(),
             servers
         );
 
@@ -1695,9 +1695,11 @@ mod argument_tests {
         assert!(delivered, "a GUI accepted the surface request");
 
         assert!(!forward_open_path_with(None, || false, |_| Ok(false)));
-        assert!(!forward_open_path_with(None, || false, |_| {
-            Err(anyhow::anyhow!("runtime is not running"))
-        }));
+        assert!(!forward_open_path_with(
+            None,
+            || false,
+            |_| { Err(anyhow::anyhow!("runtime is not running")) }
+        ));
     }
 
     #[test]
@@ -1732,10 +1734,16 @@ mod argument_tests {
         );
 
         assert!(delivered);
-        assert!(!forward_open_path_with(Some(&path), || false, |_| Ok(false)));
-        assert!(!forward_open_path_with(Some(&path), || false, |_| {
-            Err(anyhow::anyhow!("runtime is not running"))
-        }));
+        assert!(!forward_open_path_with(
+            Some(&path),
+            || false,
+            |_| Ok(false)
+        ));
+        assert!(!forward_open_path_with(
+            Some(&path),
+            || false,
+            |_| { Err(anyhow::anyhow!("runtime is not running")) }
+        ));
     }
 
     #[test]

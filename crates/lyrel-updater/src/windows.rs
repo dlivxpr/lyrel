@@ -2436,8 +2436,7 @@ fn publish_versioned_next_helpers(install_dir: &Path, payload: &Path) -> Result<
     fs::create_dir_all(&dest_next)
         .map_err(|error| format!("creating {}: {error}", dest_next.display()))?;
     for entry in entries {
-        let entry = entry
-            .map_err(|error| format!("reading {}: {error}", source_next.display()))?;
+        let entry = entry.map_err(|error| format!("reading {}: {error}", source_next.display()))?;
         let source_path = entry.path();
         let meta = fs::symlink_metadata(&source_path)
             .map_err(|error| format!("reading {}: {error}", source_path.display()))?;
@@ -2451,12 +2450,17 @@ fn publish_versioned_next_helpers(install_dir: &Path, payload: &Path) -> Result<
         let staged = tempfile::Builder::new()
             .prefix(".lyrel-next-")
             .tempdir_in(&dest_next)
-            .map_err(|error| format!("staging Next helpers under {}: {error}", dest_next.display()))?;
+            .map_err(|error| {
+                format!(
+                    "staging Next helpers under {}: {error}",
+                    dest_next.display()
+                )
+            })?;
         for child in fs::read_dir(&source_path)
             .map_err(|error| format!("reading {}: {error}", source_path.display()))?
         {
-            let child = child
-                .map_err(|error| format!("reading {}: {error}", source_path.display()))?;
+            let child =
+                child.map_err(|error| format!("reading {}: {error}", source_path.display()))?;
             copy_path(&child.path(), &staged.path().join(child.file_name()))?;
         }
         let from = wide_path(staged.path());
@@ -2490,8 +2494,8 @@ fn replace_server_non_next_entries(
         for entry in fs::read_dir(&install_server)
             .map_err(|error| format!("reading {}: {error}", install_server.display()))?
         {
-            let entry = entry
-                .map_err(|error| format!("reading {}: {error}", install_server.display()))?;
+            let entry =
+                entry.map_err(|error| format!("reading {}: {error}", install_server.display()))?;
             let name = entry.file_name();
             if name.eq_ignore_ascii_case("next") {
                 continue;
@@ -2513,8 +2517,8 @@ fn replace_server_non_next_entries(
         for entry in fs::read_dir(&payload_server)
             .map_err(|error| format!("reading {}: {error}", payload_server.display()))?
         {
-            let entry = entry
-                .map_err(|error| format!("reading {}: {error}", payload_server.display()))?;
+            let entry =
+                entry.map_err(|error| format!("reading {}: {error}", payload_server.display()))?;
             let name = entry.file_name();
             if name.eq_ignore_ascii_case("next") {
                 continue;
@@ -2732,9 +2736,8 @@ fn rollback_portable_failure(
     report: &impl Fn(&Result<(), String>),
 ) -> Result<(), String> {
     report(&Err(cause.clone()));
-    let restore = restore_portable_backup(install_dir, backup, roots).and_then(|()| {
-        restore_server_non_next_entries(install_dir, backup, moved_server)
-    });
+    let restore = restore_portable_backup(install_dir, backup, roots)
+        .and_then(|()| restore_server_non_next_entries(install_dir, backup, moved_server));
     if restore.is_ok() {
         let _ = fs::remove_file(backup.join(PORTABLE_BACKUP_INCOMPLETE));
     }
@@ -3389,9 +3392,9 @@ mod tests {
             &manifest,
             format!(
                 "{}  {}\n",
-                lyrel_foundation::checksums::hex(
-                    &lyrel_foundation::checksums::sha256(b"published bytes")
-                ),
+                lyrel_foundation::checksums::hex(&lyrel_foundation::checksums::sha256(
+                    b"published bytes"
+                )),
                 installer.file_name().unwrap().to_string_lossy()
             ),
         )
@@ -3425,9 +3428,7 @@ mod tests {
             &manifest,
             format!(
                 "{}  {asset_name}\n",
-                lyrel_foundation::checksums::hex(
-                    &lyrel_foundation::checksums::sha256(&bytes)
-                )
+                lyrel_foundation::checksums::hex(&lyrel_foundation::checksums::sha256(&bytes))
             ),
         )
         .unwrap();
@@ -3874,9 +3875,7 @@ mod tests {
             .map(|(name, bytes)| {
                 (
                     *name,
-                    lyrel_foundation::checksums::hex(
-                        &lyrel_foundation::checksums::sha256(bytes),
-                    ),
+                    lyrel_foundation::checksums::hex(&lyrel_foundation::checksums::sha256(bytes)),
                 )
             })
             .collect();
@@ -4736,7 +4735,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(fs::read(install.path().join("lyrel-app.exe")).unwrap(), b"new app");
+        assert_eq!(
+            fs::read(install.path().join("lyrel-app.exe")).unwrap(),
+            b"new app"
+        );
         assert_eq!(
             fs::read(install.path().join("server/lyrel-server-linux-x86_64-musl")).unwrap(),
             b"new wsl"
@@ -4752,12 +4754,14 @@ mod tests {
         assert!(old_next.join("lyrel-holder.exe").is_file());
 
         // Startup cleanup while locked keeps 0.5.5 intact; once exited, reclaims it.
-        let first_reclaim = lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+        let first_reclaim =
+            lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
         assert_eq!(first_reclaim.still_in_use, vec![old_next.clone()]);
         assert!(old_next.exists());
 
         drop(holder_lock);
-        let second_reclaim = lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+        let second_reclaim =
+            lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
         assert_eq!(second_reclaim.reclaimed, vec![old_next.clone()]);
         assert!(!old_next.exists());
         assert!(install.path().join("server/next/0.5.6").is_dir());
@@ -4769,9 +4773,7 @@ mod tests {
             manifest,
             format!(
                 "{}  {asset_name}\n",
-                lyrel_foundation::checksums::hex(
-                    &lyrel_foundation::checksums::sha256(&bytes)
-                )
+                lyrel_foundation::checksums::hex(&lyrel_foundation::checksums::sha256(&bytes))
             ),
         )
         .unwrap();

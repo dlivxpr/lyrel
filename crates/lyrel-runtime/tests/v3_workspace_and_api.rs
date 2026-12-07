@@ -633,7 +633,10 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
     let retry_mutation: WorkspaceMutation =
         serde_json::from_slice(&serde_json::to_vec(&code_mutation).unwrap()).unwrap();
     let r1_retry = client_a.mutate_workspace(retry_mutation).unwrap();
-    assert_eq!(r1_retry, r1, "byte-exact raw_payload must not trigger OpIdReused");
+    assert_eq!(
+        r1_retry, r1,
+        "byte-exact raw_payload must not trigger OpIdReused"
+    );
 
     // 2. Mount the remaining native multimodal types (Diff, Markdown, Document, Webview, Terminal) + Plugin.
     let diff_id = Uuid::new_v4();
@@ -672,7 +675,12 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
                 serde_json::json!({ "clicks": 0 }),
             )),
         ),
-        (term_id, Block::Terminal { terminal: term_handle }),
+        (
+            term_id,
+            Block::Terminal {
+                terminal: term_handle,
+            },
+        ),
     ];
 
     let mut rev = 1u64;
@@ -700,8 +708,9 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut latest_b = None;
     while std::time::Instant::now() < deadline {
-        if let Some(PushNotice::WorkspaceEvent(WorkspaceEvent::LayoutUpdated { layout })) =
-            client_b.next(std::time::Duration::from_millis(100)).unwrap()
+        if let Some(PushNotice::WorkspaceEvent(WorkspaceEvent::LayoutUpdated { layout })) = client_b
+            .next(std::time::Duration::from_millis(100))
+            .unwrap()
         {
             latest_b = Some(layout);
             if latest_b.as_ref().is_some_and(|l| l.layout_rev == 7) {
@@ -823,9 +832,21 @@ fn v4_app_callbacks_and_runtime_status_route_through_runtime() {
     assert_eq!(status.app_subscribers, 0);
 
     // Without any subscribed desktop client, callbacks report delivered = false.
-    assert!(!caller.gui_open(Some("/tmp/proj".into()), None, None).unwrap());
-    assert!(!caller.browser_open(None, None, "http://localhost:3000").unwrap());
-    assert!(!caller.preview(None, None, "http://localhost:5173", None).unwrap());
+    assert!(
+        !caller
+            .gui_open(Some("/tmp/proj".into()), None, None)
+            .unwrap()
+    );
+    assert!(
+        !caller
+            .browser_open(None, None, "http://localhost:3000")
+            .unwrap()
+    );
+    assert!(
+        !caller
+            .preview(None, None, "http://localhost:5173", None)
+            .unwrap()
+    );
 
     // Subscribe a desktop app receiver on a second connection.
     let mut desktop = PushClient::connect(state.path()).unwrap();
@@ -834,14 +855,28 @@ fn v4_app_callbacks_and_runtime_status_route_through_runtime() {
 
     let ws = Uuid::new_v4();
     let block = Uuid::new_v4();
-    assert!(caller.gui_open(Some("/tmp/proj".into()), Some(ws), None).unwrap());
-    assert!(caller.browser_open(Some(ws), Some(block), "http://localhost:3000/cb").unwrap());
-    assert!(caller.preview(Some(ws), Some(block), "http://localhost:5173", None).unwrap());
+    assert!(
+        caller
+            .gui_open(Some("/tmp/proj".into()), Some(ws), None)
+            .unwrap()
+    );
+    assert!(
+        caller
+            .browser_open(Some(ws), Some(block), "http://localhost:3000/cb")
+            .unwrap()
+    );
+    assert!(
+        caller
+            .preview(Some(ws), Some(block), "http://localhost:5173", None)
+            .unwrap()
+    );
 
     let mut received = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(3);
     while received.len() < 3 && Instant::now() < deadline {
-        if let Some(PushNotice::WorkspaceEvent(ev)) = desktop.next(Duration::from_millis(100)).unwrap() {
+        if let Some(PushNotice::WorkspaceEvent(ev)) =
+            desktop.next(Duration::from_millis(100)).unwrap()
+        {
             received.push(ev);
         }
     }
@@ -866,7 +901,10 @@ fn v4_app_callbacks_and_runtime_status_route_through_runtime() {
     let mut ro = PushClient::connect(state.path()).unwrap();
     ro.restrict_scopes(&[PermissionScope::ReadStatus]).unwrap();
     assert!(ro.gui_open(None, None, None).is_err());
-    assert!(ro.browser_open(None, None, "http://localhost:3000").is_err());
+    assert!(
+        ro.browser_open(None, None, "http://localhost:3000")
+            .is_err()
+    );
     assert_eq!(ro.runtime_status().unwrap().app_subscribers, 1);
 
     // Unsubscribing drops subscriber count back to 0.

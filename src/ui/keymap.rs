@@ -3333,7 +3333,11 @@ mod tests {
             for chord in spec.split_whitespace() {
                 let ks =
                     Keystroke::parse_with_os(chord, native_os()).expect("default chords parse");
-                if ks.key.strip_prefix('f').is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=24))) {
+                if ks
+                    .key
+                    .strip_prefix('f')
+                    .is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=24)))
+                {
                     bound.push((action, chord));
                 }
             }

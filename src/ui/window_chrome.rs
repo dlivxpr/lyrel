@@ -731,4 +731,3 @@ impl WindowChrome {
             .into_any_element()
     }
 }
-

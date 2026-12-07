@@ -56,9 +56,7 @@ fn parse_explicit_target(raw: &str, allow_external_url: bool) -> Result<Resolved
         });
     }
     if allow_external_url {
-        bail!(
-            "unsupported target '{trimmed}' — pass a port number (1-65535) or an http(s):// URL"
-        );
+        bail!("unsupported target '{trimmed}' — pass a port number (1-65535) or an http(s):// URL");
     }
     bail!("unsupported target '{trimmed}' — pass a port number (1-65535) or a localhost URL")
 }
@@ -69,10 +67,9 @@ fn open(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let raw = args
-        .target
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("pass a port number or http(s) URL to `lyrel forward open`"))?;
+    let raw = args.target.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("pass a port number or http(s) URL to `lyrel forward open`")
+    })?;
     let resolved = parse_explicit_target(raw, true)?;
 
     if args.url_only {
@@ -121,10 +118,9 @@ fn share(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let raw = args
-        .target
-        .as_deref()
-        .ok_or_else(|| anyhow::anyhow!("pass a port number or localhost URL to `lyrel forward share`"))?;
+    let raw = args.target.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("pass a port number or localhost URL to `lyrel forward share`")
+    })?;
     let resolved = parse_explicit_target(raw, false)?;
 
     // Ensure the Next runtime is reachable on the target machine.
@@ -155,7 +151,9 @@ mod tests {
         assert!(parse_explicit_target("0", true).is_err());
         assert!(parse_explicit_target("https://example.com", false).is_err());
         assert_eq!(
-            parse_explicit_target("https://example.com", true).unwrap().url,
+            parse_explicit_target("https://example.com", true)
+                .unwrap()
+                .url,
             "https://example.com"
         );
     }
