@@ -49,8 +49,8 @@ fn force_theme_palette_option_maps_hardcoded_text_colors_and_shows_settings_prev
     let (fg_off, bg_off) = view.read_with(cx, |view, _| {
         let cell = view.grid_buf.iter().find(|c| c.c == 'Q').expect("Q cell");
         (
-            lyrel_terminal::palette::hsla_to_rgb(cell.fg),
-            lyrel_terminal::palette::hsla_to_rgb(cell.bg),
+            crate::legacy_terminal::palette::hsla_to_rgb(cell.fg),
+            crate::legacy_terminal::palette::hsla_to_rgb(cell.bg),
         )
     });
     assert_eq!(fg_off, ColorRgb { r: 255, g: 20, b: 20 });
@@ -72,15 +72,15 @@ fn force_theme_palette_option_maps_hardcoded_text_colors_and_shows_settings_prev
             .find(|c| c.c == 'Q')
             .expect("Q cell")
             .clone();
-        let palette = lyrel_terminal::palette::effective(
+        let palette = crate::legacy_terminal::palette::effective(
             &view.read(cx).terminal.palette,
-            cx.try_global::<lyrel_terminal::palette::ActivePalette>(),
+            cx.try_global::<crate::legacy_terminal::palette::ActivePalette>(),
             &Default::default(),
         );
-        let default_fg = lyrel_terminal::palette::hsla_to_rgb(cx.theme().foreground);
+        let default_fg = crate::legacy_terminal::palette::hsla_to_rgb(cx.theme().foreground);
         (
-            lyrel_terminal::palette::hsla_to_rgb(cell.fg),
-            lyrel_terminal::palette::hsla_to_rgb(cell.bg),
+            crate::legacy_terminal::palette::hsla_to_rgb(cell.fg),
+            crate::legacy_terminal::palette::hsla_to_rgb(cell.bg),
             palette,
             default_fg,
         )
@@ -287,7 +287,7 @@ fn active_pane_edge_highlight_renders_configurable_border_on_focused_pane_only(
 
     // Split to create a second pane and focus it: only the newly focused pane shows the border.
     let _stream2 = vcx.update(|window, cx| {
-        let (second, stream2) = lyrel_terminal::view::quiet_test_pane(2, window, cx);
+        let (second, stream2) = crate::legacy_terminal::view::quiet_test_pane(2, window, cx);
         let second_id = second.entity_id();
         app.update(cx, |app, cx| {
             let split = app.tabs[0].pane.split_leaf(

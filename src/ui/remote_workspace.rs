@@ -403,7 +403,7 @@ impl LyrelApp {
     pub(crate) fn window_workspace(
         &self,
         cx: &gpui_kit::App,
-    ) -> Option<lyrel_terminal::route::PaneWorkspace> {
+    ) -> Option<crate::legacy_terminal::route::PaneWorkspace> {
         pane_workspace_for(cx, self.workspace)
     }
 
@@ -455,7 +455,7 @@ impl LyrelApp {
         );
     }
 
-    pub(crate) fn panes(&self) -> Vec<gpui_kit::Entity<lyrel_terminal::view::TerminalView>> {
+    pub(crate) fn panes(&self) -> Vec<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>> {
         self.tabs
             .iter()
             .flat_map(|tab| tab.pane.terminals())
@@ -1049,7 +1049,7 @@ fn resolve_status(
 pub(crate) fn pane_workspace_for(
     cx: &gpui_kit::App,
     workspace: WorkspaceId,
-) -> Option<lyrel_terminal::route::PaneWorkspace> {
+) -> Option<crate::legacy_terminal::route::PaneWorkspace> {
     let host = WorkspaceStore::remote_ref(cx, workspace)?;
     let spec = remote_connect::public_spec_for(&host.target, cx)
         .ok()
@@ -1073,7 +1073,7 @@ pub(crate) fn pane_workspace_for(
         .or_else(|| Some(desktop_lookups::route_label(cx, &host)))
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty());
-    let pane = lyrel_terminal::route::PaneWorkspace {
+    let pane = crate::legacy_terminal::route::PaneWorkspace {
         workspace,
         target: host.target,
         spec,
@@ -1089,14 +1089,14 @@ pub(crate) fn pane_workspace_for(
 pub(crate) fn pane_route_for(
     cx: &gpui_kit::App,
     workspace: WorkspaceId,
-) -> lyrel_terminal::route::PaneRoute {
-    lyrel_terminal::route::PaneRoute::for_workspace(pane_workspace_for(cx, workspace).as_ref())
+) -> crate::legacy_terminal::route::PaneRoute {
+    crate::legacy_terminal::route::PaneRoute::for_workspace(pane_workspace_for(cx, workspace).as_ref())
 }
 
 pub(crate) fn pane_route_for_target(
     cx: &gpui_kit::App,
     target: &RemoteTarget,
-) -> lyrel_terminal::route::PaneRoute {
+) -> crate::legacy_terminal::route::PaneRoute {
     let spec = remote_connect::public_spec_for(target, cx)
         .ok()
         .map(|spec| Box::new(spec.without_secrets()));
@@ -1105,7 +1105,7 @@ pub(crate) fn pane_route_for_target(
         target.host_id(),
         crate::daemon::protocol::FEATURE_RESIZE_ECHO,
     );
-    let pane = lyrel_terminal::route::PaneWorkspace {
+    let pane = crate::legacy_terminal::route::PaneWorkspace {
         workspace: WorkspaceId::new(),
         target: target.clone(),
         spec,
@@ -1115,7 +1115,7 @@ pub(crate) fn pane_route_for_target(
     if let Ok(header) = pane.route_header() {
         remote_connect::note_origin(&header.target, &pane.target);
     }
-    lyrel_terminal::route::PaneRoute::for_workspace(Some(&pane))
+    crate::legacy_terminal::route::PaneRoute::for_workspace(Some(&pane))
 }
 
 pub(crate) const PUMP_TICK: Duration = Duration::from_millis(250);
@@ -1416,11 +1416,11 @@ impl RemoteLinks {
             if let Some(route) = panes_of(cx, workspace).into_iter().find_map(|view| {
                 let v = view.read(cx);
                 let ws = v.workspace().cloned()?;
-                Some(lyrel_terminal::route::ForwardRoute::new(v.pane_id, Some(ws)))
+                Some(crate::legacy_terminal::route::ForwardRoute::new(v.pane_id, Some(ws)))
             }) {
                 cx.background_executor()
                     .spawn(async move {
-                        let _ = lyrel_terminal::forward_client::ForwardClient::teardown(&route);
+                        let _ = crate::legacy_terminal::forward_client::ForwardClient::teardown(&route);
                     })
                     .detach();
             }
@@ -2299,7 +2299,7 @@ fn finish_attempt(
 
 fn relink_panes(cx: &mut gpui_kit::App, workspace: WorkspaceId) {
     let route = pane_route_for(cx, workspace);
-    if matches!(route, lyrel_terminal::route::PaneRoute::Local) {
+    if matches!(route, crate::legacy_terminal::route::PaneRoute::Local) {
         return;
     }
     let panes = panes_of(cx, workspace);
@@ -2323,7 +2323,7 @@ fn relink_panes(cx: &mut gpui_kit::App, workspace: WorkspaceId) {
             let opened = cx
                 .background_executor()
                 .spawn(async move {
-                    lyrel_terminal::remote::handshake::PaneHandshake::open_relink(
+                    crate::legacy_terminal::remote::handshake::PaneHandshake::open_relink(
                         &opening, pane_id, size, cell_w, cell_h, images,
                     )
                     .map_err(|e| e.to_string())
@@ -2336,7 +2336,7 @@ fn relink_panes(cx: &mut gpui_kit::App, workspace: WorkspaceId) {
                             stream,
                             buffered,
                             &adopting,
-                            lyrel_terminal::remote::RelinkLayout {
+                            crate::legacy_terminal::remote::RelinkLayout {
                                 size,
                                 cell_w,
                                 cell_h,
@@ -2420,7 +2420,7 @@ fn pump_pane_relinks(cx: &mut gpui_kit::App, host: HostId) {
 fn relink_dead_panes(
     cx: &mut gpui_kit::App,
     workspace: WorkspaceId,
-    panes: Vec<gpui_kit::Entity<lyrel_terminal::view::TerminalView>>,
+    panes: Vec<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>>,
 ) {
     let route = pane_route_for(cx, workspace);
     if route.header().is_none() {
@@ -2462,7 +2462,7 @@ fn relink_dead_panes(
             .map(|(view, (pane_id, size, cell_w, cell_h), images)| {
                 let opening = route.clone();
                 let opened = cx.background_executor().spawn(async move {
-                    lyrel_terminal::remote::handshake::PaneHandshake::open_relink(
+                    crate::legacy_terminal::remote::handshake::PaneHandshake::open_relink(
                         &opening, pane_id, size, cell_w, cell_h, images,
                     )
                 });
@@ -2478,7 +2478,7 @@ fn relink_dead_panes(
                             stream,
                             buffered,
                             &route,
-                            lyrel_terminal::remote::RelinkLayout {
+                            crate::legacy_terminal::remote::RelinkLayout {
                                 size,
                                 cell_w,
                                 cell_h,
@@ -2496,7 +2496,7 @@ fn relink_dead_panes(
                         }
                     }
                 }
-                Err(e) if lyrel_terminal::remote::handshake::attach_refused(&e) => {
+                Err(e) if crate::legacy_terminal::remote::handshake::attach_refused(&e) => {
                     // Only an explicit missing-pane reply is final; graphics
                     // admission refusals retain the original pane and retry.
                     view.update(cx, |view, _| view.abandon_relink());
@@ -2668,7 +2668,7 @@ fn park(pending: remote_connect::PendingAuth) {
 fn panes_of(
     cx: &mut gpui_kit::App,
     workspace: WorkspaceId,
-) -> Vec<gpui_kit::Entity<lyrel_terminal::view::TerminalView>> {
+) -> Vec<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>> {
     let Some(app) = crate::ui::windows::WindowRegistry::app_for(cx, workspace) else {
         return Vec::new();
     };

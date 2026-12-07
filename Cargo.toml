@@ -48,6 +48,8 @@ lyrel-updater = { path = "crates/lyrel-updater" }
 # (decision D5). The server binary is the thing being downloaded, so it can
 # never take that path; the GUI, which is the client that pushes it, can.
 lyrel-foundation = { path = "crates/lyrel-foundation" }
+lyrel-host = { path = "crates/lyrel-host" }
+lyrel-protocol = { path = "crates/lyrel-protocol" }
 lyrel-core = { path = "crates/lyrel-core", features = ["gssapi", "remote-install"] }
 
 # The shared GPUI desktop foundation: the config global wrapper, keybinding
@@ -137,7 +139,15 @@ ureq = { version = "3", default-features = false, features = ["rustls", "win-sys
 # See `[workspace.dependencies]`: the pin is shared with lyrel-cli, which parses
 # `capture` output through the same grid.
 rio-vt.workspace = true
+rio-unicode.workspace = true
 rio-graphics.workspace = true
+parking_lot = "0.13"
+memchr = "2"
+regex = "1"
+base64 = "0.23.1"
+cursor-icon = "=1.2.0"
+notify-rust = "4.18.2"
+hex = { version = "0.4.3", optional = true }
 
 
 
@@ -231,6 +241,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-core = "0.62.2"
+jieba-rs = "0.11.0"
 
 # Embeds `assets/favicon.ico` into the `.exe` so Windows shows the lyrel logo in
 # the taskbar / window / Explorer (macOS gets its icon from the `.app` bundle via
@@ -328,6 +339,7 @@ lyrel-workbench-editor = { path = "crates/lyrel-workbench-editor", features = ["
 # Shared PTY/graphics/native-SSH fixtures and the graphics-fixture process
 # (the `lyrel-graphics-fixture` binary target of this package).
 lyrel-test-support = { path = "crates/lyrel-test-support" }
+hex = "0.4.3"
 # The terminal client's test surface (rooted-consumer graphics helpers, quiet
 # test panes) the whole-window and native consumer suites build on.
 lyrel-terminal = { path = "crates/lyrel-terminal", features = ["test-support"] }
@@ -357,6 +369,7 @@ workspace = true
 next-format-v2 = ["lyrel-core/next-format-v2"]
 default = []
 test-support = [
+    "dep:hex",
     "lyrel-core/test-support",
     "gpui-kit/test-support",
     "lyrel-terminal/test-support",

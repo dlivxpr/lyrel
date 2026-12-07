@@ -2,9 +2,9 @@
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{Bounds, Entity, MouseButton, TestAppContext, point};
 use lyrel::NativeCase;
-use lyrel_terminal::palette::{ActivePalette, hsla_to_rgb};
-use lyrel_terminal::test_support::*;
-use lyrel_terminal::view::*;
+use lyrel::legacy_terminal::palette::{ActivePalette, hsla_to_rgb};
+use lyrel::legacy_terminal::test_support::*;
+use lyrel::legacy_terminal::view::*;
 use lyrel_test_support::graphics_fixture::GraphicsDaemonProcess;
 use lyrel_ui_base::desktop_file::OpenFileRequested;
 use lyrel_ui_base::web_preview::{OpenWebPageRequested, WebOpenDestination};

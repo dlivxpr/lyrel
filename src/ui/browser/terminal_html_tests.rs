@@ -13,7 +13,7 @@ use lyrel_core::host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output, SearchHit,
     SharedHost, ShellInventory, WatchSub,
 };
-use lyrel_terminal::view::{TerminalView, quiet_test_pane};
+use crate::legacy_terminal::view::{TerminalView, quiet_test_pane};
 use lyrel_ui_base::actions::{OpenLinkInBrowser, OpenLinkInSystemBrowser};
 use lyrel_ui_base::host_registry::HostRegistry;
 use lyrel_ui_base::session::WorkspaceStore;

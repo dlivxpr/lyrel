@@ -45,7 +45,7 @@ const forbidden = {
   'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
   [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
   'lyrel-ui-base': ['lyrel', 'lyrel-core', 'lyrel-protocol', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
-  [terminal]: ['lyrel', editor, ...editorEngines],
+  [terminal]: ['lyrel', 'lyrel-core', 'lyrel-protocol', 'rio-vt', editor, ...editorEngines],
   // The Markdown image proxy resolver is injected by the desktop shell, so
   // the workbench links none of the installer's archive machinery.
   [editor]: [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel', terminal, 'async_zip'],

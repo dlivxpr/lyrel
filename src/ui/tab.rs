@@ -3,7 +3,7 @@ mod progress;
 
 use crate::ui::pane::{Dir, Pane, PaneSlot};
 use gpui_kit::{App, Entity, IntoElement, TestSupportExt as _, Window, div, prelude::*};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::session::{SessionPane, SessionTab};
 use std::rc::Rc;
 
@@ -769,7 +769,7 @@ impl Tab {
             // *other* default it was given (an SSH host, a workspace name) is a
             // name lyrel chose for it deliberately, and `stated_title` hands
             // those up as the title the pane is showing.
-            title: lyrel_terminal::view::DEFAULT_TITLE.to_string(),
+            title: crate::legacy_terminal::view::DEFAULT_TITLE.to_string(),
             osc_title: leaf.stated_title().map(str::to_string),
             cwd: leaf.cwd().map(|p| p.display().to_string()),
             agent: leaf.agent(),

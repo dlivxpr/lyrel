@@ -108,7 +108,7 @@ fn report(
 }
 
 fn report_on(
-    view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+    view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
     stream: &mut Stream,
     status: AgentStatus,
     vcx: &mut VisualTestContext,
@@ -339,7 +339,7 @@ fn one_mode_across_windows_and_attached_remote_agents_hold_this_machine(cx: &mut
         WindowRegistry::register(cx, remote_ws, window.window_handle(), weak_b);
     });
     let mut b_stream = b.update_in(&mut bv, |app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_ssh_pane(9, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_ssh_pane(9, window, cx);
         LyrelApp::watch_terminal(&view, window, cx);
         app.tabs[0] = crate::ui::tab::Tab::new(crate::ui::pane::Pane::leaf(
             crate::ui::pane::PaneSlot::Ready(view),

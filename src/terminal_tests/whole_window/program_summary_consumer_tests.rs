@@ -524,7 +524,7 @@ fn program_summary_consumer_keeps_agent_authority_beside_program_state(cx: &mut 
     let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
     let program = program_summary_attach(&daemon, pane, &app, &mut vcx);
     let (agent, mut agent_daemon) = app.update_in(&mut vcx, |_app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_pane(9_315, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(9_315, window, cx);
         crate::ui::app::LyrelApp::watch_terminal(&view, window, cx);
         (view, stream)
     });

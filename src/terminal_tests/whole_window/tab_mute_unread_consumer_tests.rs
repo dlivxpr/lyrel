@@ -8,10 +8,10 @@ fn muted_tab_suppresses_osc_7501_9_777_notifications_and_sounds_while_keeping_hi
     use lyrel_core::core::config::ActivityState;
     use lyrel_core::core::program_status::ProgramState;
 
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
-    let _sounds = lyrel_terminal::desktop_notification::capture_test_sounds();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
+    let _sounds = crate::legacy_terminal::desktop_notification::capture_test_sounds();
     let _ = command_notification_take();
-    let _ = lyrel_terminal::desktop_notification::take_test_sounds();
+    let _ = crate::legacy_terminal::desktop_notification::take_test_sounds();
 
     let daemon = GraphicsDaemonProcess::start();
     let pane = daemon.spawn();
@@ -38,7 +38,7 @@ fn muted_tab_suppresses_osc_7501_9_777_notifications_and_sounds_while_keeping_hi
     });
     vcx.deactivate_window();
     let _ = command_notification_take();
-    let _ = lyrel_terminal::desktop_notification::take_test_sounds();
+    let _ = crate::legacy_terminal::desktop_notification::take_test_sounds();
 
     // Mute tab 0 via the MuteTab action.
     vcx.dispatch_action(lyrel_ui_base::actions::MuteTab);
@@ -74,7 +74,7 @@ fn muted_tab_suppresses_osc_7501_9_777_notifications_and_sounds_while_keeping_hi
         "muted tab must suppress OSC 7501 desktop notifications"
     );
     assert_eq!(
-        lyrel_terminal::desktop_notification::take_test_sounds(),
+        crate::legacy_terminal::desktop_notification::take_test_sounds(),
         0,
         "muted tab must suppress OSC 7501 alert sounds"
     );
@@ -98,7 +98,7 @@ fn muted_tab_suppresses_osc_7501_9_777_notifications_and_sounds_while_keeping_hi
         "muted tab must suppress OSC 9 and OSC 777 desktop notifications"
     );
     assert_eq!(
-        lyrel_terminal::desktop_notification::take_test_sounds(),
+        crate::legacy_terminal::desktop_notification::take_test_sounds(),
         0,
         "muted tab must not play alert sounds"
     );
@@ -160,7 +160,7 @@ fn muted_tab_suppresses_osc_7501_9_777_notifications_and_sounds_while_keeping_hi
         "unmuted tab should deliver OSC 7501 desktop notification: {notes_7501:?}"
     );
     assert_eq!(
-        lyrel_terminal::desktop_notification::take_test_sounds(),
+        crate::legacy_terminal::desktop_notification::take_test_sounds(),
         1,
         "unmuted tab should play OSC 7501 alert sound"
     );
@@ -194,8 +194,8 @@ fn manual_unread_works_on_any_tab_clears_on_focus_and_stays_separate_from_progra
     use gpui_kit::test::TestWindowExt as _;
     use lyrel_core::core::program_status::ProgramState;
 
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
-    let _sounds = lyrel_terminal::desktop_notification::capture_test_sounds();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
+    let _sounds = crate::legacy_terminal::desktop_notification::capture_test_sounds();
     let daemon = GraphicsDaemonProcess::start();
     let pane0 = daemon.spawn();
     let (app, mut vcx) = crate::ui::app::test_window::harness(cx);

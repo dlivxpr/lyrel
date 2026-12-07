@@ -779,7 +779,7 @@ fn progress_consumer_split_tab_membership_follows_park_close_and_move(cx: &mut T
         })
     });
     let _other_stream = app.update_in(&mut vcx, |app, window, cx| {
-        let (other, stream) = lyrel_terminal::view::quiet_test_pane(92, window, cx);
+        let (other, stream) = crate::legacy_terminal::view::quiet_test_pane(92, window, cx);
         LyrelApp::watch_terminal(&other, window, cx);
         app.tabs.push(Tab::new(Pane::leaf(PaneSlot::Ready(other))));
         app.tabs.select(0);

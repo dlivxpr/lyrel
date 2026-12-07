@@ -183,7 +183,7 @@ impl LyrelApp {
         &self,
         window: &gpui_kit::Window,
         cx: &gpui_kit::App,
-    ) -> Option<gpui_kit::Entity<lyrel_terminal::view::TerminalView>> {
+    ) -> Option<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>> {
         self.tabs
             .get(self.tabs.active_index())?
             .pane

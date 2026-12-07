@@ -337,7 +337,7 @@ pub(crate) struct RightPanelState {
     pub(crate) cpu: crate::ui::proc_usage::CpuTracker,
     pub(crate) procs_loading: bool,
     pub(crate) procs_gen: u64,
-    pub(crate) procs_forwards: Option<lyrel_terminal::route::ForwardRoute>,
+    pub(crate) procs_forwards: Option<crate::legacy_terminal::route::ForwardRoute>,
     /// Who to ask about `procs_pane` — `None` means this machine's daemon.
     pub(crate) procs_host: Option<lyrel_ui_base::host_ops::SharedHost>,
     /// Identity of `procs_host`'s instance, fenced alongside the pane id: a
@@ -363,7 +363,7 @@ pub(crate) struct RightPanelState {
     /// How `procs_pane`'s loopback ports can be reached from this machine.
     /// Read by the Ports list to decide what a click on a port does, and by
     /// the watch to decide whether it has to keep looking with the panel shut.
-    pub(crate) port_route: lyrel_terminal::view::PortRoute,
+    pub(crate) port_route: crate::legacy_terminal::view::PortRoute,
     /// The remote ports already forwarded unasked, per set of forwards.
     ///
     /// Kept so that a forward the user then deletes is not immediately rebuilt
@@ -376,7 +376,7 @@ pub(crate) struct RightPanelState {
     /// forwarded, and switching back would re-offer what was just dismissed.
     /// A few `u16` per connection is not worth reclaiming.
     pub(crate) auto_forwarded: std::collections::HashMap<
-        lyrel_terminal::route::ForwardOwnerKey,
+        crate::legacy_terminal::route::ForwardOwnerKey,
         std::collections::HashSet<u16>,
     >,
     pub(crate) scroll: gpui_kit::ScrollHandle,
@@ -903,8 +903,8 @@ const AUTO_FORWARD_BURST: usize = 4;
 pub(crate) struct PaneForwardCtx {
     pub(crate) pane_id: u64,
     /// `Some` when the pane has somewhere to hold managed forwards.
-    pub(crate) route: Option<lyrel_terminal::route::ForwardRoute>,
-    pub(crate) port_route: lyrel_terminal::view::PortRoute,
+    pub(crate) route: Option<crate::legacy_terminal::route::ForwardRoute>,
+    pub(crate) port_route: crate::legacy_terminal::view::PortRoute,
     /// The host that owns this pane's processes, when that is not this
     /// machine. A remote workspace's panes live in the peer's registry, so the
     /// local daemon — which is what `query_procs` asks — has never heard of
@@ -3512,7 +3512,7 @@ impl LyrelApp {
 
         let sf = cx.global::<lyrel_ui_base::presets::Surfaces>().sidebar;
         let mono = cx.theme().mono_font_family.clone();
-        let openable = ctx.port_route != lyrel_terminal::view::PortRoute::Blocked;
+        let openable = ctx.port_route != crate::legacy_terminal::view::PortRoute::Blocked;
         let mut list = v_flex().px(px(CONTENT_INSET)).py(px(1.));
         // Which forwards a port row has already accounted for; whatever is
         // left over gets a row of its own below.
@@ -3808,7 +3808,7 @@ impl LyrelApp {
         destination: lyrel_ui_base::web_preview::WebOpenDestination,
         cx: &mut Context<Self>,
     ) {
-        use lyrel_terminal::view::PortRoute;
+        use crate::legacy_terminal::view::PortRoute;
         use lyrel_ui_base::web_preview::WebOpenDestination;
         match self.right_panel.port_route {
             PortRoute::Blocked => {}
@@ -3872,7 +3872,7 @@ impl LyrelApp {
                     let built = cx
                         .background_executor()
                         .spawn(async move {
-                            lyrel_terminal::forward_client::ForwardClient::ensure_loopback(
+                            crate::legacy_terminal::forward_client::ForwardClient::ensure_loopback(
                                 &route,
                                 "127.0.0.1",
                                 port,
@@ -3964,7 +3964,7 @@ impl LyrelApp {
         let ctx = self.pane_forward_ctx(window, cx);
         self.right_panel.port_route = ctx
             .as_ref()
-            .map_or(lyrel_terminal::view::PortRoute::Blocked, |c| c.port_route);
+            .map_or(crate::legacy_terminal::view::PortRoute::Blocked, |c| c.port_route);
         let pane_id = ctx.as_ref().map(|c| c.pane_id);
         let host = ctx.as_ref().and_then(|c| c.host.clone());
         let route = ctx.and_then(|c| c.route);
@@ -3989,7 +3989,7 @@ impl LyrelApp {
     /// whose ports need forwarding, noticing a new listener *is* the feature,
     /// and a shut panel is not a reason to stop looking.
     fn watching_ports(&self) -> bool {
-        self.right_panel.port_route == lyrel_terminal::view::PortRoute::Forward
+        self.right_panel.port_route == crate::legacy_terminal::view::PortRoute::Forward
             && self.right_panel.procs_forwards.is_some()
     }
 
@@ -4035,10 +4035,10 @@ impl LyrelApp {
             return;
         }
         let origin = match owner {
-            lyrel_terminal::route::ForwardOwnerKey::Pane(pane) => {
+            crate::legacy_terminal::route::ForwardOwnerKey::Pane(pane) => {
                 lyrel_core::core::pane_sidecar::ScopedPane::client_local(pane)
             }
-            lyrel_terminal::route::ForwardOwnerKey::Workspace(_) => {
+            crate::legacy_terminal::route::ForwardOwnerKey::Workspace(_) => {
                 let Some(pane) = self.right_panel.procs_pane else {
                     return;
                 };
@@ -4057,7 +4057,7 @@ impl LyrelApp {
                         .into_iter()
                         .map(|port| {
                             let local =
-                                lyrel_terminal::forward_client::ForwardClient::ensure_loopback(
+                                crate::legacy_terminal::forward_client::ForwardClient::ensure_loopback(
                                     &route,
                                     "127.0.0.1",
                                     port,
@@ -4099,7 +4099,7 @@ impl LyrelApp {
     fn sync_procs(
         &mut self,
         pane_id: Option<u64>,
-        forwards: Option<lyrel_terminal::route::ForwardRoute>,
+        forwards: Option<crate::legacy_terminal::route::ForwardRoute>,
         host: Option<lyrel_ui_base::host_ops::SharedHost>,
         cx: &mut Context<Self>,
     ) {
@@ -4177,7 +4177,7 @@ impl LyrelApp {
         &mut self,
         pane_id: u64,
         generation: u64,
-        forwards: Option<lyrel_terminal::route::ForwardRoute>,
+        forwards: Option<crate::legacy_terminal::route::ForwardRoute>,
         host: Option<lyrel_ui_base::host_ops::SharedHost>,
         cx: &mut Context<Self>,
     ) {
@@ -4202,11 +4202,11 @@ impl LyrelApp {
                     // answer — see `Host::pane_procs`.
                     let procs = match &host {
                         Some(host) => host.pane_procs(pane_id),
-                        None => Some(lyrel_terminal::RemoteTerminal::query_procs(pane_id)),
+                        None => Some(crate::legacy_terminal::RemoteTerminal::query_procs(pane_id)),
                     };
                     let managed = route
                         .as_ref()
-                        .and_then(lyrel_terminal::forward_client::ForwardClient::list);
+                        .and_then(crate::legacy_terminal::forward_client::ForwardClient::list);
                     let link = match (want_link, &host) {
                         (true, Some(host)) => host.link_rtt(),
                         _ => None,
@@ -5812,9 +5812,9 @@ mod motion_tests {
         use crate::ui::pane::{Pane, PaneSlot};
         use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
         use lyrel_core::core::session::{RemoteTarget, WorkspaceId};
-        use lyrel_terminal::view::quiet_test_pane;
+        use crate::legacy_terminal::view::quiet_test_pane;
         use lyrel_ui_base::host_ops::HostId;
-        use lyrel_terminal::route::PaneWorkspace;
+        use crate::legacy_terminal::route::PaneWorkspace;
 
         lyrel_ui_base::i18n::set_locale("en");
         let (app, mut vcx) = harness(cx);
@@ -5863,7 +5863,7 @@ mod motion_tests {
 
                 // Seed two panes in the same repo (/repo-a/src and /repo-a/tests),
                 // one pane in a different repo (/repo-b), and one pane with /repo-b on a remote host.
-                let seed = |view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+                let seed = |view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
                             host: HostId,
                             cwd: &str,
                             root: &str,

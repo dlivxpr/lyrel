@@ -194,7 +194,7 @@ fn two_phase_hibernate_keeps_two_pane_tab_alive_on_save_failure_and_retry_comple
         app.update_in(&mut vcx, |app, window, cx| {
             let pane_a = app.tabs[1].pane.terminals()[0].read(cx).pane_id;
             let pane_b_id = pane_a + 100;
-            let (view_b, stream_b) = lyrel_terminal::view::quiet_test_pane(pane_b_id, window, cx);
+            let (view_b, stream_b) = crate::legacy_terminal::view::quiet_test_pane(pane_b_id, window, cx);
             crate::ui::app::LyrelApp::watch_terminal(&view_b, window, cx);
             let first_leaf_id = app.tabs[1].pane.terminals()[0].entity_id();
             assert!(app.tabs[1].pane.split_leaf(

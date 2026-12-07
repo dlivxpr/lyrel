@@ -182,7 +182,7 @@ fn go_to_directory_on_remote_host_browses_via_host_and_cds_in_place_when_idle_an
     };
     let host_id = target.host_id();
     let host: lyrel_ui_base::host_ops::SharedHost = GoToDirFakeHost::new(host_id);
-    let pane_ws = lyrel_terminal::route::PaneWorkspace {
+    let pane_ws = crate::legacy_terminal::route::PaneWorkspace {
         workspace: lyrel_ui_base::session::WorkspaceId::new(),
         target: target.clone(),
         spec: None,

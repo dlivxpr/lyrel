@@ -244,7 +244,6 @@ impl WindowPluginRuntime {
         }
     }
 
-    #[cfg(test)]
     pub fn call_json(
         &self,
         plugin_id: &str,
@@ -256,6 +255,17 @@ impl WindowPluginRuntime {
             .lock()
             .unwrap()
             .call_json(plugin_id, fn_name, arg, budget)
+    }
+
+    /// Route an interactive `Plugin` Block TSP button event through `window.luau`
+    /// (`on_block_event`) within the 2 ms per-callback / 4 ms per-frame zero-I/O budget.
+    pub fn handle_block_event(
+        &self,
+        plugin_id: &str,
+        event: Value,
+        budget: &mut FrameBudget,
+    ) -> anyhow::Result<Value> {
+        self.call_json(plugin_id, "on_block_event", event, budget)
     }
 }
 

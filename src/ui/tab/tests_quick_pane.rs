@@ -39,7 +39,7 @@ fn split_best_fit_splits_wide_right_and_tall_down_without_rebalancing_siblings(
         assert_eq!(a_id, first.entity_id());
 
         // Replace connecting leaf with a ready terminal so it can be split again.
-        let (ready_b, _stream_b) = lyrel_terminal::view::quiet_test_pane(2, window, cx);
+        let (ready_b, _stream_b) = crate::legacy_terminal::view::quiet_test_pane(2, window, cx);
         LyrelApp::watch_terminal(&ready_b, window, cx);
         let ready_slot = PaneSlot::Ready(ready_b);
         app.tabs[0]
@@ -180,7 +180,7 @@ fn new_pip_pane_belongs_to_initiating_tab_and_replaces_existing_pip(cx: &mut Tes
         let PaneSlot::Connecting(pending) = pip_slot else {
             panic!("expected connecting pane");
         };
-        let (parts, daemon) = lyrel_terminal::view::quiet_test_shell_parts(10, Some(app.workspace));
+        let (parts, daemon) = crate::legacy_terminal::view::quiet_test_shell_parts(10, Some(app.workspace));
         pending.update(cx, |p, cx| p.deliver_test_shell(parts, window, cx));
         (pending, daemon)
     });
@@ -220,7 +220,7 @@ fn new_pip_pane_belongs_to_initiating_tab_and_replaces_existing_pip(cx: &mut Tes
         let PaneSlot::Connecting(pending) = pip_slot else {
             panic!("expected connecting pane");
         };
-        let (parts, daemon) = lyrel_terminal::view::quiet_test_shell_parts(11, Some(app.workspace));
+        let (parts, daemon) = crate::legacy_terminal::view::quiet_test_shell_parts(11, Some(app.workspace));
         pending.update(cx, |p, cx| p.deliver_test_shell(parts, window, cx));
         daemon
     });
@@ -268,7 +268,7 @@ fn new_pip_pane_stays_in_initiating_tab_when_user_switches_tabs_before_landing(
             panic!("expected connecting pane");
         };
         app.activate(1, window, cx);
-        let (parts, daemon) = lyrel_terminal::view::quiet_test_shell_parts(12, Some(app.workspace));
+        let (parts, daemon) = crate::legacy_terminal::view::quiet_test_shell_parts(12, Some(app.workspace));
         pending.update(cx, |p, cx| p.deliver_test_shell(parts, window, cx));
         daemon
     });

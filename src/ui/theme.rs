@@ -6,7 +6,7 @@ use gpui_kit::{
 };
 
 use lyrel_core::core::config::WindowBackdrop;
-use lyrel_terminal::view::{
+use crate::legacy_terminal::view::{
     ClearScrollback, CopyText, CutText, PasteText, RedoEdit, SelectAll, UndoEdit,
 };
 use lyrel_ui_base::actions::*;

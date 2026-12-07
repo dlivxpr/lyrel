@@ -62,7 +62,7 @@ function graph() {
       ['lyrel-luau', new Set()],
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
       ['lyrel-ui-base', new Set(['lyrel-foundation', 'lsp-types'])],
-      ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
+      ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-wire', 'lsp-types'])],
       ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'lyrel-foundation', 'lyrel-host', 'wry'])],
       ['lyrel-insights', new Set(['lyrel-foundation', 'lyrel-host'])],
     ]),
@@ -83,6 +83,18 @@ test('rejects linking the Next Runtime or parser into the thin client', () => {
   assert.deepEqual(check(input), [
     'lyrel-client reaches lyrel-runtime through normal dependencies',
     'lyrel-client reaches rio-vt through normal dependencies',
+  ]);
+});
+
+test('forbids lyrel-terminal from depending on lyrel-core, lyrel-protocol, or rio-vt', () => {
+  const input = graph();
+  input.normal.get('lyrel-terminal').add('lyrel-core');
+  input.normal.get('lyrel-terminal').add('lyrel-protocol');
+  input.normal.get('lyrel-terminal').add('rio-vt');
+  assert.deepEqual(check(input), [
+    'lyrel-terminal reaches lyrel-core through normal dependencies',
+    'lyrel-terminal reaches lyrel-protocol through normal dependencies',
+    'lyrel-terminal reaches rio-vt through normal dependencies',
   ]);
 });
 

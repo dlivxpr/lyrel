@@ -23,7 +23,7 @@ use lyrel_core::host::remote::RemoteHost;
 use lyrel_ui_base::host_ops::{Entry, Host, HostId, Meta, Output, SearchHit, WatchSub};
 use lyrel_ui_base::host_registry::HostRegistry;
 use lyrel_ui_base::i18n::{L10nKey, t};
-use lyrel_terminal::route::PaneWorkspace;
+use crate::legacy_terminal::route::PaneWorkspace;
 use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
 type HostSampleReply = mpsc::SyncSender<io::Result<HostProcs>>;

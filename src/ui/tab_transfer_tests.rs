@@ -2,7 +2,7 @@ use gpui_kit::{Axis, TestAppContext};
 use lyrel_ui_base::actions::{
     MoveTabToNewWindow, MoveTabToNextWorkspace, MoveTabToPreviousWorkspace,
 };
-use lyrel_terminal::route::PaneWorkspace;
+use crate::legacy_terminal::route::PaneWorkspace;
 use lyrel_ui_base::session::{
     RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
 };

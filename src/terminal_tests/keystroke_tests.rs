@@ -127,7 +127,7 @@ fn ctrl_6_reaches_the_pty_as_rs(cx: &mut TestAppContext) {
     assert_eq!(next_input_until_timeout(&mut daemon), Some(vec![0x1e]));
 }
 
-use lyrel_terminal::view::notices::INTEGRATION_GRACE;
+use crate::legacy_terminal::view::notices::INTEGRATION_GRACE;
 
 #[gpui_kit::test]
 fn insert_newline_action_extends_the_line_and_enter_submits_it(cx: &mut TestAppContext) {
@@ -765,7 +765,7 @@ fn negotiated_event_types_reach_the_production_input_route(cx: &mut TestAppConte
             .unwrap()
         {
             cx.executor()
-                .advance_clock(lyrel_terminal::view::notices::TITLE_SETTLE);
+                .advance_clock(crate::legacy_terminal::view::notices::TITLE_SETTLE);
             cx.run_until_parked();
             continue;
         }
@@ -829,7 +829,7 @@ fn keyboard_output_ready(
             .unwrap()
         {
             cx.executor()
-                .advance_clock(lyrel_terminal::view::notices::TITLE_SETTLE);
+                .advance_clock(crate::legacy_terminal::view::notices::TITLE_SETTLE);
             cx.run_until_parked();
             continue;
         }

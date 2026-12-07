@@ -893,7 +893,7 @@ mod tests {
         use crate::ui::pane::{Pane, PaneSlot};
         use crate::ui::scm::status_cache::{GitStatusCache, RepoSnapshot};
         use lyrel_core::core::config::MotionPreference;
-        use lyrel_terminal::view::quiet_test_pane;
+        use crate::legacy_terminal::view::quiet_test_pane;
         use lyrel_ui_base::actions::{FocusRightPanelNavigation, ShowRightPanelInfo};
         use lyrel_ui_base::host_ops::HostId;
 

@@ -1,1 +1,1 @@
-pub(crate) use lyrel_terminal::sftp_host::SftpHost;
+pub(crate) use crate::legacy_terminal::sftp_host::SftpHost;

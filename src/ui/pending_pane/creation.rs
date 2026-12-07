@@ -5,10 +5,10 @@ use gpui_kit::{App, AppContext as _, Context, Entity, EntityId, EventEmitter, Ta
 use super::{PendingPane, PendingSpawn};
 use crate::daemon::protocol::NativeSshSpec;
 use crate::ui::tab::TabSet;
-use lyrel_terminal::remote::handshake::{PaneHandshake, attach_refused};
-use lyrel_terminal::view::{NativeSshParts, ShellParts, TerminalView};
-use lyrel_terminal::{SpawnCancellation, TermSize};
-use lyrel_terminal::route::PaneRoute;
+use crate::legacy_terminal::remote::handshake::{PaneHandshake, attach_refused};
+use crate::legacy_terminal::view::{NativeSshParts, ShellParts, TerminalView};
+use crate::legacy_terminal::{SpawnCancellation, TermSize};
+use crate::legacy_terminal::route::PaneRoute;
 use lyrel_ui_base::session::WorkspaceId;
 
 /// The workbench supplies only an immutable slot/workspace lease, never itself.
@@ -123,7 +123,7 @@ impl Drop for OwnedTerminal {
         self.executor
             .spawn(async move {
                 if let Some((route, pane)) = kill {
-                    lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane);
+                    crate::legacy_terminal::RemoteTerminal::kill_pane_on(&route, pane);
                 }
                 drop(parts);
             })
@@ -227,7 +227,7 @@ impl PendingSpawn {
                     anyhow::bail!("pane creation cancelled");
                 }
                 let (terminal, pane) =
-                    PaneHandshake::spawn_on(&lyrel_terminal::remote::handshake::SpawnRequest {
+                    PaneHandshake::spawn_on(&crate::legacy_terminal::remote::handshake::SpawnRequest {
                         route,
                         size: TermSize::new(80, 24),
                         cell_w: 8,

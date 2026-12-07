@@ -3,6 +3,7 @@ pub mod app;
 pub mod assets;
 #[cfg(target_os = "windows")]
 pub mod backdrop;
+pub(crate) mod block_view;
 pub(crate) mod browser;
 pub(crate) mod caffeine;
 #[cfg(test)]

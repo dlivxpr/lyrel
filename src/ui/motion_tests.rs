@@ -372,7 +372,7 @@ fn pending_pane_handoff_focuses_immediately_passes_keystrokes_mid_fade_and_honor
                 .expect("SplitRight must create a PendingPane");
             window.focus(&pending.read(cx).focus_handle(cx), cx);
             let (parts, daemon) =
-                lyrel_terminal::view::quiet_test_shell_parts(pane_id, Some(app.workspace));
+                crate::legacy_terminal::view::quiet_test_shell_parts(pane_id, Some(app.workspace));
             pending.update(cx, |p, cx| p.deliver_test_shell(parts, window, cx));
             (pending, daemon)
         });

@@ -8,8 +8,8 @@ use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
 use crate::daemon::protocol::{ClientMsg, DaemonMsg, ForwardStatus, ShellSpec, SshPhase};
 use crate::ui::app::{LyrelApp, test_window::harness_with_tabs};
-use lyrel_terminal::forward_client::ForwardClient;
-use lyrel_terminal::route::{ForwardOwnerKey, ForwardRoute, PaneWorkspace};
+use crate::legacy_terminal::forward_client::ForwardClient;
+use crate::legacy_terminal::route::{ForwardOwnerKey, ForwardRoute, PaneWorkspace};
 
 use crate::native_ssh_graphics_fixture as native_fixture;
 

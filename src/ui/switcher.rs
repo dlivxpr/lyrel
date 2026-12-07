@@ -637,7 +637,7 @@ impl LyrelApp {
                 .background_spawn(async move {
                     let mut out = Vec::new();
                     for (host, label, target, route) in remote_targets {
-                        match lyrel_terminal::RemoteTerminal::try_list_panes_on(&route) {
+                        match crate::legacy_terminal::RemoteTerminal::try_list_panes_on(&route) {
                             Ok(listed) => out.push((host, label, target, listed)),
                             Err(e) => {
                                 log::warn!(
@@ -685,8 +685,8 @@ impl LyrelApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    lyrel_terminal::RemoteTerminal::try_kill_pane_on(&route, pane_id)?;
-                    lyrel_terminal::RemoteTerminal::try_list_panes_on(&route)
+                    crate::legacy_terminal::RemoteTerminal::try_kill_pane_on(&route, pane_id)?;
+                    crate::legacy_terminal::RemoteTerminal::try_list_panes_on(&route)
                 })
                 .await;
             match result {
@@ -1467,7 +1467,7 @@ impl LyrelApp {
             cx.background_executor()
                 .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                     for pane_id in ids {
-                        lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
+                        crate::legacy_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
                     }
                 }))
                 .detach();
@@ -1510,7 +1510,7 @@ impl LyrelApp {
             cx.background_executor()
                 .spawn(lyrel_ui_base::host_ops::off_thread(move || {
                     for pane_id in ids {
-                        lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
+                        crate::legacy_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
                     }
                 }))
                 .detach();

@@ -129,16 +129,13 @@ fn bare_launch(cwd: Option<&std::path::Path>) -> anyhow::Result<Launch> {
 impl LyrelApp {
     pub(in crate::ui) fn next_shell_slot(
         workspace: WorkspaceId,
-        pane_ws: Option<&lyrel_terminal::route::PaneWorkspace>,
+        pane_ws: Option<&crate::legacy_terminal::route::PaneWorkspace>,
         cwd: Option<&std::path::Path>,
         requested_shell: Option<&ShellSpec>,
         font_size: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneSlot> {
-        if !next_terminal::enabled() {
-            return None;
-        }
         let route = match pane_ws {
             None => Route::Local,
             Some(ws) => managed_route(ws.spec.as_deref()?)?,
@@ -168,7 +165,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(host) = next_terminal::enabled().then(|| ssh_host(spec)).flatten() else {
+        let Some(host) = ssh_host(spec) else {
             return false;
         };
         let launch = bare_launch(cwd);

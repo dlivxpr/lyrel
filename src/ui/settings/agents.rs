@@ -943,7 +943,7 @@ impl SettingsWindow {
 mod tests {
     use crate::ui::settings::test_window::harness_standalone;
     use lyrel_ui_base::host_registry::HostRegistry;
-    use lyrel_terminal::route::SftpRoute;
+    use crate::legacy_terminal::route::SftpRoute;
     use lyrel_ui_base::session::{
         RemoteRef, RemoteTarget, WindowView, WindowViews, WorkspaceId, WorkspaceStore,
     };

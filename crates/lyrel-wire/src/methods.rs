@@ -316,6 +316,28 @@ methods! {
             "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
         }),
     },
+    "workspace.update_block" => {
+        summary: "Optimistically update a non-terminal Block's payload/state guarded by optional expected_block_rev and op_id",
+        capabilities: ["v4", "workspace"],
+        permissions: [PermissionScope::MutateWorkspace],
+        idempotency: Idempotency::OpId,
+        params: json!({
+            "type": "object",
+            "required": ["workspace_id", "op_id", "expected_layout_rev", "block_id", "block"],
+            "properties": {
+                "workspace_id": { "type": "string", "format": "uuid" },
+                "op_id": { "type": "string", "format": "uuid" },
+                "expected_layout_rev": { "type": "integer", "minimum": 0 },
+                "block_id": { "type": "string", "format": "uuid" },
+                "expected_block_rev": { "type": ["integer", "null"], "minimum": 0 },
+                "block": { "type": "object" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
+        }),
+    },
     "workspace.receipt" => {
         summary: "Retrieve the stored receipt for a previously submitted op_id",
         capabilities: ["v3", "workspace"],
@@ -674,6 +696,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
                 WorkspaceOp::SplitBlock { .. } => "workspace.split_block",
                 WorkspaceOp::MoveBlock { .. } => "workspace.move_block",
                 WorkspaceOp::CloseBlockLeaf { .. } => "workspace.close_block_leaf",
+                WorkspaceOp::UpdateBlock { .. } => "workspace.update_block",
             },
         },
         Command::Agent(req) => match req {

@@ -5,7 +5,7 @@ use crate::ui::search::CommandGroup;
 use crate::ui::settings::humanize_action;
 use crate::ui::theme::set_menus;
 use lyrel_core::core::config::KeybindingOverride;
-use lyrel_terminal::view::{
+use crate::legacy_terminal::view::{
     AlternatePaste, ClearScrollback, CopyText, InsertNewline, InsertNewlineFallback, PasteText,
     RunReverseSearchSelection, ToggleComposer,
 };
@@ -3320,7 +3320,7 @@ mod tests {
             for chord in spec.split_whitespace() {
                 let ks =
                     Keystroke::parse_with_os(chord, native_os()).expect("default chords parse");
-                if lyrel_terminal::input::is_function_key(&ks.key) {
+                if crate::legacy_terminal::input::is_function_key(&ks.key) {
                     bound.push((action, chord));
                 }
             }

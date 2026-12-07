@@ -53,7 +53,7 @@ fn program_attention_two_real_windows_ack_independently_and_reconnect_detects_ne
     cx: &mut TestAppContext,
 ) {
     use lyrel_core::core::program_status::ProgramState;
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
     let daemon = GraphicsDaemonProcess::start();
     let pane = daemon.spawn();
     let (first, mut av) = crate::ui::app::test_window::harness(cx);
@@ -250,7 +250,7 @@ fn program_attention_two_real_windows_ack_independently_and_reconnect_detects_ne
 fn program_attention_cold_and_unchanged_reconnect_stay_quiet_but_recreated_results_are_new(
     cx: &mut TestAppContext,
 ) {
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
     let daemon = GraphicsDaemonProcess::start();
     let pane = daemon.spawn();
     let (first, mut av) = crate::ui::app::test_window::harness(cx);
@@ -373,7 +373,7 @@ fn program_attention_cold_and_unchanged_reconnect_stay_quiet_but_recreated_resul
 
 #[gpui_kit::test]
 fn program_attention_budget_is_per_source_not_a_same_pane_mute(cx: &mut TestAppContext) {
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
     let daemon = GraphicsDaemonProcess::start();
     let pane = daemon.spawn();
     command_notification_prime_prompt(&daemon, pane);
@@ -489,7 +489,7 @@ fn program_attention_budget_is_per_source_not_a_same_pane_mute(cx: &mut TestAppC
     });
     command_notification_pump(cx);
     cx.executor().advance_clock(
-        lyrel_terminal::agent_activity::DONE_SETTLE + std::time::Duration::from_millis(100),
+        crate::legacy_terminal::agent_activity::DONE_SETTLE + std::time::Duration::from_millis(100),
     );
     cx.run_until_parked();
     let notes = command_notification_take();

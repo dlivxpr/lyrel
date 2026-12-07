@@ -10,14 +10,14 @@ fn metafied_zsh_history_is_searchable_and_submits_the_original_command(cx: &mut 
     let (window, view, mut daemon) = rooted_harness(cx);
     let bytes = METAFIED_ZSH_HISTORY;
     let command = "echo '读取令牌失败ー🙂'";
-    let loaded = lyrel_terminal::history::load_with_shell_files(
-        &lyrel_terminal::history::Scope::remote("metafied-zsh-consumer"),
+    let loaded = crate::legacy_terminal::history::load_with_shell_files(
+        &crate::legacy_terminal::history::Scope::remote("metafied-zsh-consumer"),
         vec![(".zsh_history".into(), bytes.to_vec())],
     );
     assert_eq!(loaded.entries, [command]);
     assert_eq!(
         loaded.meta.get(command),
-        Some(&lyrel_terminal::history::EntryMeta {
+        Some(&crate::legacy_terminal::history::EntryMeta {
             ts: Some(1_700_000_000),
             exit: None,
         }),
@@ -365,7 +365,7 @@ fn reverse_search_menu_survives_a_real_render_pass(cx: &mut TestAppContext) {
 
             history.meta.insert(
                 "cargo build --release".into(),
-                lyrel_terminal::history::EntryMeta {
+                crate::legacy_terminal::history::EntryMeta {
                     ts: Some(unix_now().saturating_sub(7200)),
                     exit: Some(1),
                 },

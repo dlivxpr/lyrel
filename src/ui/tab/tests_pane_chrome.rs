@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::TestAppContext;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use lyrel_core::core::config::{PaneDensity, PaneHeaderVisibility};
-use lyrel_terminal::view::{COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y, GRID_PAD_X, GRID_PAD_Y};
+use crate::legacy_terminal::view::{COMPACT_GRID_PAD_X, COMPACT_GRID_PAD_Y, GRID_PAD_X, GRID_PAD_Y};
 
 fn painted_quad_rgb_at(
     sample: gpui_kit::Point<gpui_kit::Pixels>,
@@ -24,7 +24,7 @@ fn painted_quad_rgb_at(
         })
         .next_back()
         .map(|color| {
-            let color = lyrel_terminal::palette::hsla_to_rgb(color);
+            let color = crate::legacy_terminal::palette::hsla_to_rgb(color);
             (color.r, color.g, color.b)
         })
 }

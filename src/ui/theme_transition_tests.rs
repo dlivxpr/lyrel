@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::ActiveTheme as _;
 use lyrel_core::core::config::MotionPreference;
 use lyrel_core::core::pane_colors::PaneColors;
-use lyrel_terminal::element::PaintColors;
+use crate::legacy_terminal::element::PaintColors;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::presets;
 

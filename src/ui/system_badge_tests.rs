@@ -19,7 +19,7 @@ use lyrel_core::core::config::ActivityState;
 use lyrel_core::core::program_status::{
     BlockedKind, ProgramRecord, ProgramSnapshot, ProgramState, ProgramStatusFrame,
 };
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::config::Config;
 use std::time::{Duration, Instant};
 

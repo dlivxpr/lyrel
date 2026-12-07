@@ -664,7 +664,7 @@ pub fn menu_order(cx: &App) -> Vec<(WorkspaceId, bool)> {
 }
 
 pub struct PaneCountQuery {
-    route: lyrel_terminal::route::PaneRoute,
+    route: crate::legacy_terminal::route::PaneRoute,
     claimed: Vec<u64>,
 }
 
@@ -681,7 +681,7 @@ pub fn live_pane_count(q: &PaneCountQuery) -> Option<usize> {
     if claimed.is_empty() {
         return Some(0);
     }
-    match lyrel_terminal::RemoteTerminal::try_list_panes_on(route) {
+    match crate::legacy_terminal::RemoteTerminal::try_list_panes_on(route) {
         Ok(panes) => {
             let alive: std::collections::HashSet<u64> = panes
                 .into_iter()
@@ -690,7 +690,7 @@ pub fn live_pane_count(q: &PaneCountQuery) -> Option<usize> {
                 .collect();
             Some(claimed.iter().filter(|id| alive.contains(id)).count())
         }
-        Err(_) if matches!(route, lyrel_terminal::route::PaneRoute::Local) => Some(0),
+        Err(_) if matches!(route, crate::legacy_terminal::route::PaneRoute::Local) => Some(0),
         Err(_) => None,
     }
 }
@@ -792,7 +792,7 @@ fn stop_workspace_keeping(cx: &mut App, workspace: WorkspaceId, ids: Vec<u64>) {
         cx.background_executor()
             .spawn(async move {
                 for pane_id in ids {
-                    lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
+                    crate::legacy_terminal::RemoteTerminal::kill_pane_on(&route, pane_id);
                 }
             })
             .detach();

@@ -7,8 +7,8 @@ use lyrel_core::client::ControlClient;
 use lyrel_core::daemon::control::{ControlHello, ControlRequest, ReplyOk};
 use lyrel_core::daemon::protocol::{DaemonVersion, PROTOCOL_VERSION};
 
-use lyrel_terminal::view::DEFAULT_TITLE;
-use lyrel_terminal::view::notices::TITLE_SETTLE;
+use crate::legacy_terminal::view::DEFAULT_TITLE;
+use crate::legacy_terminal::view::notices::TITLE_SETTLE;
 
 fn title_control(daemon: &GraphicsDaemonProcess) -> ControlClient {
     ControlClient::connect_at(
@@ -143,7 +143,7 @@ fn title_consumer_real_pty_daemon_and_window_agree_and_reattach_replays(cx: &mut
     cx.update(|cx| {
         declare_displayed(cx, [(view.entity_id(), false)]);
         assert_eq!(
-            lyrel_terminal::lifecycle::displayed_for_test(cx, view.entity_id()),
+            crate::legacy_terminal::lifecycle::displayed_for_test(cx, view.entity_id()),
             Some(false),
             "the pane consumer is actually hidden for this title"
         );

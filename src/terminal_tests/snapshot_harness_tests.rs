@@ -1,4 +1,4 @@
-use lyrel_terminal::element::GridPaint;
+use crate::legacy_terminal::element::GridPaint;
 
 #[gpui_kit::test]
 fn reused_viewport_discards_erased_text_and_outside_grid_padding(

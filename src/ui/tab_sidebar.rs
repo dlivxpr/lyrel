@@ -7333,7 +7333,7 @@ mod motion_consumer_tests {
         settle_seeded_rows(&mut vcx, cx);
         let stream = app.update_in(&mut vcx, |app, window, cx| {
             use crate::ui::pane::{Pane, PaneSlot};
-            use lyrel_terminal::view::quiet_test_pane;
+            use crate::legacy_terminal::view::quiet_test_pane;
 
             let (view, stream) = quiet_test_pane(2, window, cx);
             LyrelApp::watch_terminal(&view, window, cx);

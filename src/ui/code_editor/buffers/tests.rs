@@ -532,7 +532,7 @@ fn terminal_citation_click_opens_the_editor(cx: &mut TestAppContext, output: &st
     let pane = app.read_with(&vcx, |app, _| app.tabs[0].pane.terminals()[0].clone());
     let (cwd, expected_path, expected_host) = if remote {
         use lyrel_ui_base::host_registry::HostRegistry;
-        use lyrel_terminal::route::PaneWorkspace;
+        use crate::legacy_terminal::route::PaneWorkspace;
         use lyrel_ui_base::session::{
             RemoteRef, RemoteTarget, WindowView, WorkspaceId, WorkspaceStore,
         };
@@ -2033,7 +2033,7 @@ fn adopting_a_workspace_discards_a_pending_open_without_losing_dirty_documents(
 ) {
     use crate::ui::pane::{Pane, PaneSlot};
     use crate::ui::tab::Tab;
-    use lyrel_terminal::view::quiet_test_pane;
+    use crate::legacy_terminal::view::quiet_test_pane;
     use lyrel_ui_base::session::{Session, WorkspaceStore};
 
     let old_root = canonical_tempdir();

@@ -230,9 +230,9 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
     use crate::native_ssh_graphics_fixture::NativeSshFixture;
     use lyrel_core::client::ControlClient;
     use lyrel_core::core::machine::PaneSeed;
-    use lyrel_terminal::remote::handshake::PaneHandshake;
-    use lyrel_terminal::{RemoteTerminal, TermSize};
-    use lyrel_terminal::route::PaneRoute;
+    use crate::legacy_terminal::remote::handshake::PaneHandshake;
+    use crate::legacy_terminal::{RemoteTerminal, TermSize};
+    use crate::legacy_terminal::route::PaneRoute;
 
     let binary = PathBuf::from(
         std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("matching local server"),

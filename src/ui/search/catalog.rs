@@ -242,7 +242,7 @@ pub(crate) struct SearchCatalog {
     history: SessionHistory,
     query: Option<(
         lyrel_ui_base::host_ops::SharedHost,
-        Vec<gpui_kit::Entity<lyrel_terminal::view::TerminalView>>,
+        Vec<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>>,
         Vec<CLIAgent>,
     )>,
     files: FileList,
@@ -267,7 +267,7 @@ impl SearchCatalog {
     pub(crate) fn query_sessions(
         mut self,
         host: Option<lyrel_ui_base::host_ops::SharedHost>,
-        panes: Vec<gpui_kit::Entity<lyrel_terminal::view::TerminalView>>,
+        panes: Vec<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>>,
         agents: Vec<CLIAgent>,
     ) -> Self {
         self.query = host.map(|host| (host, panes, agents));

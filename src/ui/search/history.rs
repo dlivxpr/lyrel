@@ -14,7 +14,7 @@ use super::{SearchEvent, SearchView};
 use crate::core::agent_history::PastSession;
 use crate::core::cli_agent::CLIAgent;
 use gpui_kit::{App, Context, Entity, Window};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::host_ops::{HostId, HostOps, SharedHost};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};

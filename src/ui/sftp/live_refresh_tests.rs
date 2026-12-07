@@ -356,8 +356,8 @@ fn visible_sftp_polling_observes_external_create_rename_and_delete(cx: &mut Test
 fn native_ssh_sftp_host_reports_readonly_and_resolves_symlinks() {
     use crate::daemon::protocol::{SftpOp, SftpOpResult};
     use crate::ui::sftp_host::SftpHost;
-    use lyrel_terminal::sftp_client::SftpClient;
-    use lyrel_terminal::route::SftpRoute;
+    use crate::legacy_terminal::sftp_client::SftpClient;
+    use crate::legacy_terminal::route::SftpRoute;
 
     let binary = PathBuf::from(
         std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("same-commit lyrel-server required"),

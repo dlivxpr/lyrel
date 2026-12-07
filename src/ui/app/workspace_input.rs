@@ -5,7 +5,7 @@ use gpui_kit::{
     PlatformInput, Window,
 };
 use lyrel_core::core::machine::TabId;
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::session::WorkspaceId;
 
 use super::{LyrelApp, PaneSlot};
@@ -233,7 +233,7 @@ mod tests {
     use crate::ui::pending_pane::PendingPane;
     use crate::ui::{pane::Pane, tab::Tab};
     use gpui_kit::{AppContext as _, Axis, Keystroke, TestAppContext};
-    use lyrel_terminal::view::quiet_test_pane;
+    use crate::legacy_terminal::view::quiet_test_pane;
     use lyrel_ui_base::session::{WindowView, WindowViews, WorkspaceStore};
 
     fn assert_terminal_input(stream: &mut Stream, expected: &[u8]) {

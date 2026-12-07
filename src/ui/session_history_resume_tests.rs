@@ -22,7 +22,7 @@ use lyrel_core::host::session_operations::{
     SessionOperationKind,
 };
 use lyrel_core::host::{Entry, Host, Meta, Output, SharedHost};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::host_ops::HostId;
 
 use crate::ui::agent_launch::ResumeSessionRequest;
@@ -391,7 +391,7 @@ fn resume_focuses_an_open_exact_session_without_a_second_writer(cx: &mut TestApp
     wait_for_scoped_session(&first, &mut vcx);
     // Focus sits in a second, non-matching pane so the focus move is visible.
     let (second, mut _second_stream) = app.update_in(&mut vcx, |app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_pane(77, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(77, window, cx);
         LyrelApp::watch_terminal(&view, window, cx);
         app.tabs
             .push(crate::ui::tab::Tab::new(crate::ui::pane::Pane::leaf(
@@ -471,7 +471,7 @@ fn resume_focuses_an_open_session_with_an_equivalent_store(cx: &mut TestAppConte
 
     // Focus sits in a second, non-matching pane so the focus move is visible.
     let (second, mut _second_stream) = app.update_in(&mut vcx, |app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_pane(78, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(78, window, cx);
         LyrelApp::watch_terminal(&view, window, cx);
         app.tabs
             .push(crate::ui::tab::Tab::new(crate::ui::pane::Pane::leaf(
@@ -590,7 +590,7 @@ fn dispatch_focuses_a_session_opened_while_preparing(cx: &mut TestAppContext) {
 
     // A second pane holds focus, so the dispatch's focus move is observable.
     let (second, _second_stream) = app.update_in(&mut vcx, |app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_pane(79, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(79, window, cx);
         LyrelApp::watch_terminal(&view, window, cx);
         app.tabs
             .push(crate::ui::tab::Tab::new(crate::ui::pane::Pane::leaf(
@@ -691,7 +691,7 @@ fn resume_reuses_a_verified_idle_shell_in_the_source_directory(cx: &mut TestAppC
     // Reuse types the prepared line into the very pane that was verified
     // idle: one input payload, submitted exactly the way a typed line is —
     // the command bytes plus the CR that submits them.
-    let expected = lyrel_terminal::prompt_input::bytes::submit_bytes(COMMAND, false, false);
+    let expected = crate::legacy_terminal::prompt_input::bytes::submit_bytes(COMMAND, false, false);
     settle(
         &mut vcx,
         "the prepared command reaches the idle shell",

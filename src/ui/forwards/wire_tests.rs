@@ -8,7 +8,7 @@ use crate::daemon::protocol::{
     ClientMsg, DaemonMsg, ForwardStatus, ManagedForward, SshForwardKind, WorkspaceOp,
 };
 use crate::ui::app::test_window::harness_with_tabs;
-use lyrel_terminal::route::{ForwardOwnerKey, PaneWorkspace};
+use crate::legacy_terminal::route::{ForwardOwnerKey, PaneWorkspace};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mutation {

@@ -877,7 +877,7 @@ impl LyrelApp {
             let windows_paths = HostRegistry::lookup(cx, target_host)
                 .map(|h| h.separator() == '\\')
                 .unwrap_or(cfg!(windows) && target_host.is_local());
-            let cmd = lyrel_terminal::view::cd_command_for_directory(
+            let cmd = crate::legacy_terminal::view::cd_command_for_directory(
                 &dir,
                 shell_program.as_deref(),
                 windows_paths,

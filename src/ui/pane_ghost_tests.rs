@@ -4,8 +4,8 @@ use std::time::Duration;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Axis, TestAppContext, VisualTestContext, px, size};
 use lyrel_core::core::config::MotionPreference;
-use lyrel_terminal::lifecycle::displayed_for_test;
-use lyrel_terminal::view::quiet_test_pane;
+use crate::legacy_terminal::lifecycle::displayed_for_test;
+use crate::legacy_terminal::view::quiet_test_pane;
 use lyrel_ui_base::config::Config;
 
 use crate::daemon::protocol::ClientMsg;

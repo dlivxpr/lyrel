@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Global};
 use lyrel_core::host::{Host as _, HostId, remote::RemoteHost};
-use lyrel_terminal::route::PaneRoute;
+use crate::legacy_terminal::route::PaneRoute;
 use lyrel_ui_base::desktop_lookups::publish_remote_home;
 use lyrel_ui_base::host_registry::HostRegistry;
 use lyrel_ui_base::session::WorkspaceId;

@@ -6,7 +6,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     Axis, Entity, Focusable as _, TestAppContext, VisualContext as _, VisualTestContext, px, size,
 };
-use lyrel_terminal::view::{TerminalView, quiet_test_pane};
+use crate::legacy_terminal::view::{TerminalView, quiet_test_pane};
 use lyrel_ui_base::actions::{EditorNavigateBack, NavigateFocusBack, NavigateFocusForward};
 
 fn settle(cx: &mut VisualTestContext) {

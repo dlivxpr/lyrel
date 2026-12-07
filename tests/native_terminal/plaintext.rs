@@ -1,13 +1,13 @@
 use gpui_kit::{InputHandler as _, TestAppContext, VisualTestContext};
 use lyrel_core::daemon::protocol::WinSize;
-use lyrel_terminal::lifecycle::declare_displayed;
-use lyrel_terminal::remote::PtySource;
-use lyrel_terminal::size::TermSize;
-use lyrel_terminal::test_support::{
+use lyrel::legacy_terminal::lifecycle::declare_displayed;
+use lyrel::legacy_terminal::remote::PtySource;
+use lyrel::legacy_terminal::size::TermSize;
+use lyrel::legacy_terminal::test_support::{
     graphics_assert_production_paint_at, graphics_build_rooted_consumer_at,
     graphics_recovery_destroy, graphics_recovery_wait, reading_painted_rows,
 };
-use lyrel_terminal::view::input::TerminalInputHandler;
+use lyrel::legacy_terminal::view::input::TerminalInputHandler;
 use lyrel_test_support::graphics_fixture::{GraphicsDaemonProcess, graphics_fixture_shell};
 use lyrel_test_support::plaintext_pty::verify_output;
 

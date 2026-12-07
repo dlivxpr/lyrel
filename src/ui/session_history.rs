@@ -32,7 +32,7 @@ use lyrel_core::core::agent_history::PastSession;
 use lyrel_core::host::session_operations::{
     SessionErrorKind, SessionOperation, SessionOperationError, SessionOperationKind, SessionScope,
 };
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::host_ops::{HostId, HostOps};
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
@@ -3437,7 +3437,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use lyrel_core::core::config::RightPanelTab;
-        use lyrel_terminal::route::PaneWorkspace;
+        use crate::legacy_terminal::route::PaneWorkspace;
         use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
         let (app, mut vcx, mut streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);

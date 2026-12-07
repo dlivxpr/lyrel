@@ -196,7 +196,7 @@ pub(crate) fn run_prepared_when_ready(slot: &PaneSlot, command: String, cx: &mut
 }
 
 async fn wait_for_prompt(
-    view: &gpui_kit::WeakEntity<lyrel_terminal::view::TerminalView>,
+    view: &gpui_kit::WeakEntity<crate::legacy_terminal::view::TerminalView>,
     cx: &mut gpui_kit::AsyncApp,
 ) {
     let deadline = std::time::Instant::now() + PROMPT_WAIT;
@@ -345,7 +345,7 @@ pub(crate) struct ExactResumeExpectation {
 /// states. `Unconfirmed` is not a match and not a known-different session —
 /// it is the answer that must never start a second writer.
 fn pane_open_session_match(
-    view: &lyrel_terminal::view::TerminalView,
+    view: &crate::legacy_terminal::view::TerminalView,
     request: &ResumeSessionRequest,
     cx: &App,
 ) -> Option<OpenSessionMatch> {
@@ -399,7 +399,7 @@ fn notify_unconfirmed_session(
 }
 
 fn history_destination_ready(
-    view: &lyrel_terminal::view::TerminalView,
+    view: &crate::legacy_terminal::view::TerminalView,
     prepared: &lyrel_core::host::session_operations::PreparedSession,
     cx: &App,
 ) -> bool {
@@ -737,7 +737,7 @@ impl LyrelApp {
     /// so they record nothing.
     pub(crate) fn expect_exact_resume(
         &mut self,
-        view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+        view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
         prepared: &lyrel_core::host::session_operations::PreparedSession,
     ) {
         if prepared.agent != CLIAgent::Antigravity || prepared.created {
@@ -766,7 +766,7 @@ impl LyrelApp {
     /// left alone; only the outcome is reported.
     pub(crate) fn note_agent_session_changed(
         &mut self,
-        view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+        view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1056,7 +1056,7 @@ impl LyrelApp {
         prepared: &lyrel_core::host::session_operations::PreparedSession,
         window: &Window,
         cx: &App,
-    ) -> Option<gpui_kit::Entity<lyrel_terminal::view::TerminalView>> {
+    ) -> Option<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>> {
         let pane = self.context_pane(window, cx)?;
         history_destination_ready(pane.read(cx), prepared, cx).then_some(pane)
     }

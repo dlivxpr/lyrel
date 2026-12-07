@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 use gpui_kit::{App, AppContext as _, BorrowAppContext as _};
 
 use lyrel_core::core::session::{WindowView, WorkspaceId};
-use lyrel_terminal::RemoteTerminal;
+use crate::legacy_terminal::RemoteTerminal;
 use lyrel_ui_base::host_ops::{HostId, InFlight};
-use lyrel_terminal::route::PaneRoute;
+use crate::legacy_terminal::route::PaneRoute;
 use lyrel_ui_base::session::WorkspaceStore;
 
 const LOCAL_TTL: Duration = Duration::from_millis(2_000);

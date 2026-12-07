@@ -966,7 +966,7 @@ impl LyrelApp {
         {
             let cwd = view.cwd()?;
             let route =
-                lyrel_terminal::route::SftpRoute::new(view.pane_id, view.workspace().cloned());
+                crate::legacy_terminal::route::SftpRoute::new(view.pane_id, view.workspace().cloned());
             let id = lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key());
             let host =
                 lyrel_ui_base::host_registry::HostRegistry::get(cx, id).unwrap_or_else(|| {

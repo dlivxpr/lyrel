@@ -1,5 +1,4 @@
 use lyrel_wire::terminal::TerminalModes;
-use rio_vt::crosswords::Mode;
 
 /// Everything about the terminal's current state that changes how a keystroke
 /// is encoded: keyboard modes and the PTY that receives the bytes.
@@ -16,24 +15,6 @@ pub struct KeyFlags {
 }
 
 impl KeyFlags {
-    pub fn from_mode(mode: &Mode) -> Self {
-        Self {
-            disambiguate: mode.contains(Mode::DISAMBIGUATE_ESC_CODES),
-            report_all_keys: mode.contains(Mode::REPORT_ALL_KEYS_AS_ESC),
-            report_text: mode.contains(Mode::REPORT_ASSOCIATED_TEXT),
-            report_events: mode.contains(Mode::REPORT_EVENT_TYPES),
-            app_cursor: mode.contains(Mode::APP_CURSOR),
-            local_conpty: false,
-        }
-    }
-
-    pub fn from_mode_with_local_conpty(mode: &Mode, local_conpty: bool) -> Self {
-        Self {
-            local_conpty,
-            ..Self::from_mode(mode)
-        }
-    }
-
     pub fn from_terminal_modes(mode: TerminalModes, local_conpty: bool) -> Self {
         Self {
             disambiguate: mode.contains(TerminalModes::DISAMBIGUATE_ESC_CODES),
@@ -526,11 +507,11 @@ mod tests {
         reshape_option_keystroke, tab_bytes,
     };
     use gpui_kit::{Keystroke, Modifiers};
-    use rio_vt::crosswords::Mode;
+    use lyrel_wire::terminal::TerminalModes as Mode;
 
     #[test]
     fn event_types_only_negotiation_encodes_a_reportable_key_press() {
-        let flags = KeyFlags::from_mode(&Mode::REPORT_EVENT_TYPES);
+        let flags = KeyFlags::from_terminal_modes(Mode::REPORT_EVENT_TYPES, false);
         assert_eq!(
             keystroke_to_bytes(&Keystroke::parse("ctrl-q").unwrap(), flags),
             Some(b"\x1b[113;5u".to_vec())
@@ -540,7 +521,7 @@ mod tests {
     #[test]
     fn negotiated_keyboard_event_forms_and_release_exceptions_match_the_protocol() {
         use super::{KeyEventType, key_event_to_bytes, key_release_to_bytes};
-        let flags = KeyFlags::from_mode(&Mode::REPORT_EVENT_TYPES);
+        let flags = KeyFlags::from_terminal_modes(Mode::REPORT_EVENT_TYPES, false);
         for (chord, repeat, release) in [
             ("up", b"\x1b[1;1:2A".as_slice(), b"\x1b[1;1:3A".as_slice()),
             ("f1", b"\x1b[1;1:2P".as_slice(), b"\x1b[1;1:3P".as_slice()),
@@ -594,11 +575,11 @@ mod tests {
             key_release_to_bytes(&release, flags),
             Some(b"\x1b[113;9:3u".to_vec())
         );
-        let flags = KeyFlags::from_mode(
-            &(Mode::REPORT_EVENT_TYPES
-                | Mode::REPORT_ALL_KEYS_AS_ESC
-                | Mode::REPORT_ASSOCIATED_TEXT),
-        );
+        let mut combined = Mode::default();
+        combined.insert(Mode::REPORT_EVENT_TYPES);
+        combined.insert(Mode::REPORT_ALL_KEYS_AS_ESC);
+        combined.insert(Mode::REPORT_ASSOCIATED_TEXT);
+        let flags = KeyFlags::from_terminal_modes(combined, false);
         let text = ks(Modifiers::default(), "a", Some("a"));
         assert_eq!(
             key_event_to_bytes(&text, flags, KeyEventType::Repeat),
@@ -651,7 +632,7 @@ mod tests {
             (false, b"\n".as_slice()),
             (true, b"\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_".as_slice()),
         ] {
-            let flags = KeyFlags::from_mode_with_local_conpty(&Mode::empty(), local_conpty);
+            let flags = KeyFlags::from_terminal_modes(Mode::default(), local_conpty);
             assert_eq!(flags.legacy_newline_bytes(), expected);
             assert_eq!(
                 keystroke_to_bytes(&ctrl_j, flags).as_deref(),
@@ -675,7 +656,7 @@ mod tests {
     #[test]
     fn kitty_newline_chords_take_precedence_over_conpty_encoding() {
         for mode in [Mode::DISAMBIGUATE_ESC_CODES, Mode::REPORT_ALL_KEYS_AS_ESC] {
-            let flags = KeyFlags::from_mode_with_local_conpty(&mode, true);
+            let flags = KeyFlags::from_terminal_modes(mode, true);
             for (chord, expected) in [
                 ("ctrl-j", b"\x1b[106;5u".as_slice()),
                 ("shift-enter", b"\x1b[13;2u".as_slice()),

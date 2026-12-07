@@ -266,7 +266,7 @@ fn attach_quiet_tab(
     vcx: &mut VisualTestContext,
 ) -> crate::daemon::transport::Stream {
     use crate::ui::pane::{Pane, PaneSlot};
-    use lyrel_terminal::view::quiet_test_pane;
+    use crate::legacy_terminal::view::quiet_test_pane;
 
     app.update_in(vcx, |app, window, cx| {
         let (view, stream) = quiet_test_pane(1, window, cx);

@@ -631,6 +631,76 @@ fn remove_node(list: &mut Vec<RenderedNode>, id: &str) {
 pub(crate) type SurfaceEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 
+/// Client-side mirror of `lyrel-tsp::protocol::SAFE_KINDS` (ADR-0010/0012/0013).
+/// Excludes `web` and `media`; `lyrel-app` never links L1 `lyrel-tsp`.
+pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
+    "col", "row", "card", "section", "rule", "spacer", "text", "md", "code", "diff", "ansi",
+    "rows", "kv", "stats", "table", "tree", "json", "badge", "kbd", "icon", "image", "list",
+    "item", "tabs", "picker", "spinner", "shimmer", "elapsed", "rate", "progress", "meter",
+    "chart", "effort", "editor", "input", "button", "status", "seg", "toast", "overlay", "tool",
+    "agent", "checklist", "block", "select", "switch", "slider", "field", "otp", "buttons",
+    "avatar", "avatars", "breadcrumb", "pager", "empty", "skeleton", "menu", "menubar", "nav",
+    "split", "scroll", "carousel", "message", "attachment", "trace", "stacktrace", "suggestions",
+    "questions", "el", "lyrel.ast_diff", "lyrel.markdown",
+];
+
+pub(crate) fn is_safe_tsp_kind(kind: &str) -> bool {
+    SAFE_TSP_KINDS.contains(&kind)
+}
+
+fn filter_safe_node(mut node: RenderedNode) -> Option<RenderedNode> {
+    if !is_safe_tsp_kind(&node.k) {
+        return None;
+    }
+    node.c = node.c.into_iter().filter_map(filter_safe_node).collect();
+    Some(node)
+}
+
+/// Parses and filters `PluginBlock::tsp_nodes` to only `SAFE_KINDS`-allowed nodes.
+pub(crate) fn parse_safe_plugin_nodes(raw_nodes: &[Value]) -> Vec<RenderedNode> {
+    raw_nodes
+        .iter()
+        .filter_map(|val| serde_json::from_value::<RenderedNode>(val.clone()).ok())
+        .filter_map(filter_safe_node)
+        .collect()
+}
+
+/// Renders a `host.luau` `Plugin` Block's `SAFE_KINDS`-constrained TSP node tree
+/// directly on the workspace canvas using the existing GPUI TSP renderer.
+pub(crate) fn render_plugin_tsp_nodes(
+    block_surface_id: &str,
+    raw_nodes: &[Value],
+    interactive: bool,
+    on_event: SurfaceEventSink,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let empty_store = TspSurfaceStore::default();
+    let ctx = RenderCtx {
+        store: &empty_store,
+        controlling: interactive,
+        tombstone: false,
+        bare_ssh: false,
+        on_event,
+        on_patch_action: None,
+        theme,
+    };
+    let nodes = parse_safe_plugin_nodes(raw_nodes);
+    let mut container = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "plugin-tsp-{block_surface_id}"
+        ))))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2();
+    for node in &nodes {
+        container = container.child(render_node(block_surface_id, node, &ctx, cx));
+    }
+    container.into_any_element()
+}
+
 /// Renders all active TSP surfaces (`inline`, `screen`, `flow`) with their
 /// `main`, `dock`, and `layer` regions. Interactive controls emit events ONLY
 /// when `controlling == true`.

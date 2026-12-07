@@ -6,7 +6,7 @@ use super::*;
 /// its font, and what it opens. Attach requests carry the attach-only fields
 /// too, so both constructors feed one private `pending_terminal`.
 pub(crate) struct PendingTerminalRequest {
-    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+    workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
     owner: Option<WorkspaceId>,
     font_size: f32,
     working_directory: Option<std::path::PathBuf>,
@@ -20,7 +20,7 @@ pub(crate) struct PendingTerminalRequest {
 impl PendingTerminalRequest {
     /// A fresh shell, or a restore of `restore_pane`, in `workspace`.
     pub(crate) fn shell(
-        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         owner: Option<WorkspaceId>,
         font_size: f32,
         working_directory: Option<std::path::PathBuf>,
@@ -47,7 +47,7 @@ impl PendingTerminalRequest {
 
     /// An existing attachment, never replaced by a fresh shell.
     fn attach(
-        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
         restore_pane: Option<u64>,
@@ -143,7 +143,7 @@ impl LyrelApp {
     /// Bind an existing attachment without permitting a fresh replacement shell.
     /// A missing or unreachable pane remains an attach-only pending failure.
     pub(crate) fn attach_existing_terminal(
-        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         pane: u64,
         owner: WorkspaceId,
         font_size: f32,
@@ -248,7 +248,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |_app, _view, _: &lyrel_terminal::view::ProgressChanged, _window, cx| {
+            |_app, _view, _: &crate::legacy_terminal::view::ProgressChanged, _window, cx| {
                 cx.notify();
             },
         )
@@ -256,7 +256,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |app, view, ev: &lyrel_terminal::view::ProgramStatusChanged, window, cx| {
+            |app, view, ev: &crate::legacy_terminal::view::ProgramStatusChanged, window, cx| {
                 app.on_program_status_changed(view, &ev.0, window, cx);
             },
         )
@@ -264,7 +264,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |_app, view, _: &lyrel_terminal::view::AgentSessionChanged, window, cx| {
+            |_app, view, _: &crate::legacy_terminal::view::AgentSessionChanged, window, cx| {
                 // The pane emits this from inside its own update. Saving
                 // session state reads every pane — this one included — and
                 // the exact-resume check reads it too, so hand both to the
@@ -283,7 +283,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |_app, _view, _: &lyrel_terminal::view::AgentStatusChanged, _window, cx| {
+            |_app, _view, _: &crate::legacy_terminal::view::AgentStatusChanged, _window, cx| {
                 crate::ui::caffeine::CaffeineState::agents_changed(cx);
                 // The same transition reshapes the inbox's live Pending rows.
                 crate::ui::notification_history::note_pending_changed(cx);
@@ -295,7 +295,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |app, _view, ev: &lyrel_terminal::view::AgentDetected, _window, cx| {
+            |app, _view, ev: &crate::legacy_terminal::view::AgentDetected, _window, cx| {
                 app.note_agent_detected(ev.0, cx);
                 // The identity change is the sidebar's avatar and label, and
                 // nothing else repaints for it: a detection-only agent has no
@@ -309,7 +309,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |app, view, _: &lyrel_terminal::view::AuthPromptReady, window, cx| {
+            |app, view, _: &crate::legacy_terminal::view::AuthPromptReady, window, cx| {
                 app.on_auth_prompt_ready(view.clone(), window, cx);
             },
         )
@@ -317,7 +317,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |_app, view, _: &lyrel_terminal::view::GlyphUnsupported, window, cx| {
+            |_app, view, _: &crate::legacy_terminal::view::GlyphUnsupported, window, cx| {
                 let (workspace, pane, route) = {
                     let view = view.read(cx);
                     (view.owner_workspace(), view.pane_id, view.pane_route())
@@ -335,7 +335,7 @@ impl LyrelApp {
         cx.subscribe_in(
             view,
             window,
-            |_app, view, _: &lyrel_terminal::view::TitleContractUnsupported, window, cx| {
+            |_app, view, _: &crate::legacy_terminal::view::TitleContractUnsupported, window, cx| {
                 let (workspace, pane, route) = {
                     let view = view.read(cx);
                     (view.owner_workspace(), view.pane_id, view.pane_route())
@@ -361,7 +361,7 @@ impl LyrelApp {
     pub(crate) fn watch_terminal_scm(view: &Entity<TerminalView>, cx: &mut Context<Self>) {
         cx.subscribe(
             view,
-            |_app, _view, ev: &lyrel_terminal::view::ScmRepoChanged, cx| {
+            |_app, _view, ev: &crate::legacy_terminal::view::ScmRepoChanged, cx| {
                 cx.default_global::<crate::ui::scm::data::ScmData>()
                     .bump(ev.host_id, &ev.root);
             },
@@ -369,14 +369,14 @@ impl LyrelApp {
         .detach();
         cx.subscribe(
             view,
-            |app, view, ev: &lyrel_terminal::view::ScmStatusRefreshRequested, cx| {
+            |app, view, ev: &crate::legacy_terminal::view::ScmStatusRefreshRequested, cx| {
                 app.scm_badge_probe(ev.host_id, ev.cwd.clone(), ev.trigger, view.downgrade(), cx);
             },
         )
         .detach();
         cx.subscribe(
             view,
-            |app, view, ev: &lyrel_terminal::view::ScmRootRecheckRequested, cx| {
+            |app, view, ev: &crate::legacy_terminal::view::ScmRootRecheckRequested, cx| {
                 app.scm_recheck_root(ev.host_id, ev.cwd.clone(), view.downgrade(), cx);
             },
         )
@@ -434,12 +434,12 @@ impl LyrelApp {
     }
 
     pub(super) fn kill_pane_off_thread(
-        route: lyrel_terminal::route::PaneRoute,
+        route: crate::legacy_terminal::route::PaneRoute,
         pane_id: u64,
         cx: &mut App,
     ) {
         cx.background_executor()
-            .spawn(async move { lyrel_terminal::RemoteTerminal::kill_pane_on(&route, pane_id) })
+            .spawn(async move { crate::legacy_terminal::RemoteTerminal::kill_pane_on(&route, pane_id) })
             .detach();
     }
 

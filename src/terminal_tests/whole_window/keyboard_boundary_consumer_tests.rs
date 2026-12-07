@@ -229,8 +229,8 @@ fn keyboard_boundary_replay_and_relink_keep_only_the_current_program_modes(
                         view.adopt_relink(
                             client,
                             Vec::new(),
-                            &lyrel_terminal::route::PaneRoute::Local,
-                            lyrel_terminal::remote::RelinkLayout {
+                            &crate::legacy_terminal::route::PaneRoute::Local,
+                            crate::legacy_terminal::remote::RelinkLayout {
                                 size: TermSize::new(80, 24),
                                 cell_w: 10,
                                 cell_h: 20,

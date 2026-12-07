@@ -521,7 +521,7 @@ impl SettingsWindow {
     /// Hands the prompt to the shell's own line editor, or takes it back.
     ///
     /// Live panes carry a cached copy of the flag (see
-    /// [`lyrel_terminal::view::TerminalView::prompt_editor`]), so the switch
+    /// [`crate::legacy_terminal::view::TerminalView::prompt_editor`]), so the switch
     /// has to reach them: without this, only panes opened afterwards would
     /// change hands.
     pub(crate) fn set_prompt_editor(&mut self, on: bool, cx: &mut Context<Self>) {

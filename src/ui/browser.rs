@@ -72,7 +72,7 @@ use crate::ui::document_column::DocumentChrome;
 use crate::ui::right_panel::{TEXT, WebTab};
 use crate::ui::window_chrome::{CONTENT_INSET, TitleStripRow as _};
 use lyrel_core::core::session::{PreviewSourceState, WorkspaceId};
-use lyrel_terminal::view::{AgentPromptError, TerminalView};
+use crate::legacy_terminal::view::{AgentPromptError, TerminalView};
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
 
 /// The document header's close tile, the same notch the diff and GitHub

@@ -444,7 +444,7 @@ fn remote_agent_html_preview_uses_verified_host_shares_through_remote_host_and_f
     let client_ws = cx.update(|cx| WorkspaceStore::claim_remote(cx, remote_ref.clone()));
     let (app, mut vcx) = crate::ui::app::test_window::harness_on_workspace(cx, client_ws);
     let mut stream = app.update_in(&mut vcx, |app, window, cx| {
-        let (view, stream) = lyrel_terminal::view::quiet_test_pane(7, window, cx);
+        let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(7, window, cx);
         let pane_ws = crate::ui::remote_workspace::pane_workspace_for(cx, client_ws);
         view.update(cx, |v, _| v.set_workspace(pane_ws));
         LyrelApp::watch_terminal(&view, window, cx);

@@ -151,6 +151,29 @@ pub(super) fn canvas(
                             );
                             continue;
                         }
+                        if text.chars().count() == 1
+                            && let Some(ch) = text.chars().next()
+                            && let Some(inks) = lyrel_terminal::boxdraw::glyph(
+                                ch,
+                                Bounds::new(point(x + cell.width * column as f32, y), cell),
+                                window.scale_factor(),
+                            )
+                        {
+                            for ink in inks {
+                                match ink {
+                                    lyrel_terminal::boxdraw::Ink::Rect(rect) => {
+                                        window.paint_quad(fill(rect, foreground));
+                                    }
+                                    lyrel_terminal::boxdraw::Ink::Shade(rect, alpha) => {
+                                        window.paint_quad(fill(rect, foreground.opacity(alpha)));
+                                    }
+                                    lyrel_terminal::boxdraw::Ink::Path(path) => {
+                                        window.paint_path(path, foreground);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         let text: SharedString = text.clone().into();
                         let line = window.text_system().shape_line(
                             text.clone(),

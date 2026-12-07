@@ -19,7 +19,7 @@ pub(crate) struct WorktreePrompt {
     cwd: std::path::PathBuf,
     /// The route of the pane that asked for the worktree: `None` pins the
     /// launch to the local daemon even inside a remote workspace window.
-    source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+    source_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
     dir: std::path::PathBuf,
     name: Entity<InputState>,
     branch: Entity<InputState>,
@@ -71,7 +71,7 @@ impl LyrelApp {
         &mut self,
         host: lyrel_ui_base::host_ops::SharedHost,
         cwd: std::path::PathBuf,
-        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        source_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         defaults: WorktreeDefaults,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -80,7 +80,7 @@ impl LyrelApp {
         // over — not a prefix. `default_value` parked the caret in front of it,
         // so naming a worktree "login" over the suggested "feature" produced
         // "loginfeature".
-        let prefill = lyrel_terminal::prefill::filled_box;
+        let prefill = crate::legacy_terminal::prefill::filled_box;
         let name = prefill(defaults.name.clone(), window, cx);
         let branch = prefill(defaults.name, window, cx);
         let base = prefill(defaults.base, window, cx);
@@ -276,7 +276,7 @@ impl LyrelApp {
     fn start_worktree(
         &mut self,
         requested_host: lyrel_ui_base::host_ops::SharedHost,
-        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        source_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         created: Created,
         start: Start,
         window: &mut Window,

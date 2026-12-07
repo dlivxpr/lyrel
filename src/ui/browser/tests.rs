@@ -114,7 +114,7 @@ fn browser_tabs_select_independent_surfaces_and_drop_closed_popups(cx: &mut Test
 use std::sync::{Arc, Mutex};
 
 use lyrel_core::core::session::{PreviewSourceState, RemoteRef, RemoteTarget, WorkspaceId};
-use lyrel_terminal::route::ForwardRoute;
+use crate::legacy_terminal::route::ForwardRoute;
 use lyrel_ui_base::session::WorkspaceStore;
 
 use super::route::{BrowserForwardVerifier, ForwardVerifier};
@@ -874,9 +874,9 @@ fn a_same_numbered_pane_on_another_route_never_steals_the_share(cx: &mut TestApp
     let (tab, mut other_stream) = app.update_in(&mut vcx, |app, window, cx| {
         // A pane from another route reuses the original pane's number and
         // sits in front of it: the share must still resolve the original.
-        let (other, other_stream) = lyrel_terminal::view::quiet_test_pane(1, window, cx);
+        let (other, other_stream) = crate::legacy_terminal::view::quiet_test_pane(1, window, cx);
         other.update(cx, |view, _| {
-            view.set_workspace(Some(lyrel_terminal::route::PaneWorkspace {
+            view.set_workspace(Some(crate::legacy_terminal::route::PaneWorkspace {
                 workspace: WorkspaceId::new(),
                 target: RemoteTarget::Direct {
                     user: "dev".into(),
@@ -1018,12 +1018,12 @@ fn remote_terminal_harness(
     gpui_kit::Entity<LyrelApp>,
     gpui_kit::VisualTestContext,
     RemoteRef,
-    gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+    gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
     crate::daemon::transport::Stream,
 ) {
     use crate::ui::pane::{Pane, PaneSlot};
     use crate::ui::tab::Tab;
-    use lyrel_terminal::view::quiet_test_pane;
+    use crate::legacy_terminal::view::quiet_test_pane;
 
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(WorkspaceStore::init);

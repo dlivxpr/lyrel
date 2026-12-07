@@ -2,8 +2,8 @@
 //! counts a tab wears, probed on cwd changes and command boundaries.
 //!
 //! This is the pane-facing half of SCM state. Panes ask for probes with typed
-//! events ([`lyrel_terminal::view::ScmStatusRefreshRequested`] and
-//! [`lyrel_terminal::view::ScmRootRecheckRequested`]); the shell wiring in
+//! events ([`crate::legacy_terminal::view::ScmStatusRefreshRequested`] and
+//! [`crate::legacy_terminal::view::ScmRootRecheckRequested`]); the shell wiring in
 //! [`super::status_cache`]'s `impl LyrelApp` claims against this cache,
 //! dispatches the `HostOps` work and lands the answer. Reads during render
 //! and the pane's poll gates go through the read-only seam
@@ -22,7 +22,7 @@ use gpui_kit::{BorrowAppContext as _, Context, WeakEntity};
 
 use crate::ui::app::LyrelApp;
 use crate::ui::scm_snapshot;
-use lyrel_terminal::view::{GitRefresh, TerminalView};
+use crate::legacy_terminal::view::{GitRefresh, TerminalView};
 use lyrel_ui_base::host_ops::{ByHost, Host, HostId, HostOps, InFlight};
 
 /// The spelling a directory is keyed by in here.

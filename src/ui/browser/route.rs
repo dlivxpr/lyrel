@@ -25,8 +25,8 @@
 //! browser has its own site data.
 
 use lyrel_core::core::session::RemoteTarget;
-use lyrel_terminal::loopback::{LoopbackUrl, parse_loopback_url};
-use lyrel_terminal::route::{ForwardRoute, PaneWorkspace};
+use crate::legacy_terminal::loopback::{LoopbackUrl, parse_loopback_url};
+use crate::legacy_terminal::route::{ForwardRoute, PaneWorkspace};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -160,7 +160,7 @@ impl ForwardVerifier for LiveForwardVerifier {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<u16, String> {
-        lyrel_terminal::forward_client::ForwardClient::ensure_loopback(
+        crate::legacy_terminal::forward_client::ForwardClient::ensure_loopback(
             route,
             remote_host,
             remote_port,

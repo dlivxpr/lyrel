@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
 use crate::daemon::protocol::{AuthPromptKind, AuthResponse, SshPhase};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 
 use super::app::LyrelApp;
 use super::dialog::{self, Tone};

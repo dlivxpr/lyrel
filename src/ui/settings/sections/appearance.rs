@@ -931,8 +931,8 @@ impl SettingsWindow {
             g: ((preset.foreground >> 8) & 0xff) as u8,
             b: (preset.foreground & 0xff) as u8,
         };
-        let palette = lyrel_terminal::palette::effective(
-            &lyrel_terminal::palette::build(),
+        let palette = crate::legacy_terminal::palette::effective(
+            &crate::legacy_terminal::palette::build(),
             Some(&preset.active_palette(cfg.theme_legible_palette)),
             &Default::default(),
         );
@@ -1019,7 +1019,7 @@ impl SettingsWindow {
                     .text_size(fs(12.))
                     .children(samples.into_iter().map(|(label, raw)| {
                         let shown = if force_palette {
-                            lyrel_terminal::element::map_text_color_to_palette(
+                            crate::legacy_terminal::element::map_text_color_to_palette(
                                 raw, &palette, default_fg,
                             )
                         } else {

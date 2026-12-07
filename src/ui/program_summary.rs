@@ -23,7 +23,7 @@ use lyrel_core::core::program_status::{
     ProgramRecord, ProgramState, ProgramStatusClient, plain_program_text,
 };
 #[cfg(test)]
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 #[cfg(test)]
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
 #[cfg(test)]

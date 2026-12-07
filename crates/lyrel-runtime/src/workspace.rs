@@ -307,7 +307,10 @@ impl Workspaces {
                 }));
         }
 
-        let outcome = if mutation.expected_layout_rev != stored.layout.layout_rev {
+        let is_optimistic_block_update = matches!(mutation.operation, WorkspaceOp::UpdateBlock { .. });
+        let outcome = if !is_optimistic_block_update
+            && mutation.expected_layout_rev != stored.layout.layout_rev
+        {
             ReceiptOutcome::Conflict {
                 current_layout_rev: stored.layout.layout_rev,
             }
@@ -324,7 +327,10 @@ impl Workspaces {
                         })?;
                     ReceiptOutcome::Applied
                 }
-                Err(reason) => ReceiptOutcome::Invalid { reason },
+                Err(ApplyOpError::Conflict) => ReceiptOutcome::Conflict {
+                    current_layout_rev: stored.layout.layout_rev,
+                },
+                Err(ApplyOpError::Invalid(reason)) => ReceiptOutcome::Invalid { reason },
             }
         };
 
@@ -350,11 +356,16 @@ impl Workspaces {
     }
 }
 
+enum ApplyOpError {
+    Conflict,
+    Invalid(String),
+}
+
 fn apply_op(
     layout: &mut WorkspaceLayout,
     used_block_ids: &mut BTreeSet<BlockId>,
     operation: WorkspaceOp,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), ApplyOpError> {
     match operation {
         WorkspaceOp::SplitBlock {
             anchor,
@@ -364,10 +375,14 @@ fn apply_op(
             first,
         } => {
             if used_block_ids.contains(&new_block_id) || layout.blocks.contains_key(&new_block_id) {
-                return Err("BlockId is non-reusable and already used".into());
+                return Err(ApplyOpError::Invalid(
+                    "BlockId is non-reusable and already used".into(),
+                ));
             }
             if layout.blocks.len() >= WORKSPACE_MAX_BLOCKS {
-                return Err("workspace block limit reached".into());
+                return Err(ApplyOpError::Invalid(
+                    "workspace block limit reached".into(),
+                ));
             }
             match (anchor, &mut layout.root) {
                 (None, None) => {
@@ -383,14 +398,20 @@ fn apply_op(
                         DEFAULT_SPLIT_RATIO_BPS,
                         first,
                     ) {
-                        return Err("anchor block not found in workspace layout".into());
+                        return Err(ApplyOpError::Invalid(
+                            "anchor block not found in workspace layout".into(),
+                        ));
                     }
                 }
                 (None, Some(_)) => {
-                    return Err("anchor is required when workspace already has blocks".into());
+                    return Err(ApplyOpError::Invalid(
+                        "anchor is required when workspace already has blocks".into(),
+                    ));
                 }
                 (Some(_), None) => {
-                    return Err("cannot split an anchor in an empty workspace".into());
+                    return Err(ApplyOpError::Invalid(
+                        "cannot split an anchor in an empty workspace".into(),
+                    ));
                 }
             }
             used_block_ids.insert(new_block_id);
@@ -404,30 +425,68 @@ fn apply_op(
             first,
         } => {
             let Some(root) = &mut layout.root else {
-                return Err("workspace layout is empty".into());
+                return Err(ApplyOpError::Invalid("workspace layout is empty".into()));
             };
             if block_id == anchor {
-                return Err("cannot move a block onto itself".into());
+                return Err(ApplyOpError::Invalid(
+                    "cannot move a block onto itself".into(),
+                ));
             }
             if !root.contains(block_id) || !root.contains(anchor) {
-                return Err("block or anchor not found in workspace layout".into());
+                return Err(ApplyOpError::Invalid(
+                    "block or anchor not found in workspace layout".into(),
+                ));
             }
             root.remove_leaf(block_id);
             if !root.split_leaf(anchor, block_id, axis, DEFAULT_SPLIT_RATIO_BPS, first) {
-                return Err("failed to re-attach moved block".into());
+                return Err(ApplyOpError::Invalid(
+                    "failed to re-attach moved block".into(),
+                ));
             }
             Ok(())
         }
         WorkspaceOp::CloseBlockLeaf { block_id } => {
             let Some(root) = &mut layout.root else {
-                return Err("workspace layout is empty".into());
+                return Err(ApplyOpError::Invalid("workspace layout is empty".into()));
             };
             match root.remove_leaf(block_id) {
-                Some(false) => return Err("block not found in workspace layout".into()),
+                Some(false) => {
+                    return Err(ApplyOpError::Invalid(
+                        "block not found in workspace layout".into(),
+                    ));
+                }
                 Some(true) => {}
                 None => layout.root = None,
             }
             layout.blocks.remove(&block_id);
+            Ok(())
+        }
+        WorkspaceOp::UpdateBlock {
+            block_id,
+            expected_block_rev,
+            mut block,
+        } => {
+            let Some(existing) = layout.blocks.get(&block_id) else {
+                return Err(ApplyOpError::Invalid(
+                    "block not found in workspace layout".into(),
+                ));
+            };
+            if existing.is_terminal() || block.is_terminal() {
+                return Err(ApplyOpError::Invalid(
+                    "terminal blocks use single-controller semantics and cannot be optimistically replaced via update_block".into(),
+                ));
+            }
+            let current_rev = existing.block_rev();
+            if let Some(expected) = expected_block_rev
+                && expected != current_rev
+            {
+                return Err(ApplyOpError::Conflict);
+            }
+            let next_rev = current_rev.saturating_add(1);
+            if block.block_rev() <= current_rev {
+                block.set_block_rev(next_rev);
+            }
+            layout.blocks.insert(block_id, block);
             Ok(())
         }
     }

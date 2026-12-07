@@ -188,7 +188,7 @@ impl LyrelApp {
 /// Whether one pane's agent session is a live wait or an unread result whose
 /// row keeps its badge channel. A settled result only needs attention while
 /// it is unread; a wait is live until the pane stops waiting.
-fn pane_needs_badge(view: &lyrel_terminal::view::TerminalView, activity: &ProgramActivity) -> bool {
+fn pane_needs_badge(view: &crate::legacy_terminal::view::TerminalView, activity: &ProgramActivity) -> bool {
     let Some(session) = view.agent_session() else {
         return false;
     };

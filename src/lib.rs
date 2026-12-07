@@ -1,5 +1,6 @@
 mod core;
 mod daemon;
+pub mod legacy_terminal;
 mod ui;
 
 #[cfg(feature = "test-support")]

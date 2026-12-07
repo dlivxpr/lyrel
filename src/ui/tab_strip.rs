@@ -181,7 +181,7 @@ pub(crate) fn label_of(
     // number, which is what the strip showed before it shared this renderer.
     let shortened = |raw: &str| match short_title(raw, home) {
         shortened if !shortened.is_empty() => shortened,
-        _ => match lyrel_terminal::view::stated_title(&view.title) {
+        _ => match crate::legacy_terminal::view::stated_title(&view.title) {
             Some(title) => title.to_string(),
             None => unnamed(),
         },
@@ -2254,7 +2254,7 @@ mod ssh_host_row_tests {
     use crate::ui::ssh_connect::TabHostForm;
     use crate::ui::tab::Tab;
     use gpui_kit::TestAppContext;
-    use lyrel_terminal::view::{
+    use crate::legacy_terminal::view::{
         quiet_test_pane, quiet_test_ssh_pane, quiet_test_ssh_pane_of, quiet_test_ssh_pane_with,
     };
     use lyrel_ui_base::config::Config;
@@ -2975,7 +2975,7 @@ mod tests {
         crate::ui::machine_mirror::TabView {
             id: lyrel_core::core::machine::TabId::new(),
             name: None,
-            title: lyrel_terminal::view::DEFAULT_TITLE.to_string(),
+            title: crate::legacy_terminal::view::DEFAULT_TITLE.to_string(),
             osc_title: None,
             cwd: None,
             agent: None,
@@ -3059,7 +3059,7 @@ mod tests {
 
         let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
         let _stream = app.update_in(&mut vcx, |app, window, cx| {
-            let (view, stream) = lyrel_terminal::view::quiet_test_pane(1, window, cx);
+            let (view, stream) = crate::legacy_terminal::view::quiet_test_pane(1, window, cx);
             // A pane that has reported where it is over OSC 7 and has never
             // titled itself — every shell lyrel ships integration for except
             // PowerShell.
@@ -3084,7 +3084,7 @@ mod tests {
             assert_eq!(strip, "/work/repo");
             assert_ne!(
                 strip,
-                lyrel_terminal::view::DEFAULT_TITLE,
+                crate::legacy_terminal::view::DEFAULT_TITLE,
                 "and is not named after the app any more"
             );
 
@@ -3193,7 +3193,7 @@ mod tests {
         strip.osc_title = Some("user@host:".into());
         assert_ne!(
             label_of(&strip, 0, Some(home())),
-            lyrel_terminal::view::DEFAULT_TITLE
+            crate::legacy_terminal::view::DEFAULT_TITLE
         );
         assert!(
             label_of(&strip, 0, Some(home())).contains('1'),

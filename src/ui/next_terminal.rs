@@ -7,7 +7,7 @@ mod grid;
 mod input;
 #[cfg(feature = "test-support")]
 pub(crate) mod transport_gate;
-mod tsp;
+pub(crate) mod tsp;
 
 pub(super) use self::connection::connect_local;
 pub(super) use self::document::{document_writer, register_document_route};
@@ -33,11 +33,6 @@ use smol::channel::Sender;
 
 pub(crate) use self::connection::Route;
 use self::connection::{Command, Entry, Event};
-
-pub(crate) const fn enabled() -> bool {
-    // Headless unit fixtures still exercise the legacy pane implementation.
-    !cfg!(test)
-}
 
 pub(crate) struct Opened(pub(crate) Terminal);
 impl EventEmitter<Opened> for NextTerminal {}
@@ -222,6 +217,38 @@ impl NextTerminal {
 
     pub(crate) fn identity(&self) -> Option<Terminal> {
         self.identity
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn smart_select_at(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> Option<lyrel_terminal::smart_select::SelectionSpan> {
+        let (_, rows) = self.live.as_ref()?;
+        lyrel_terminal::smart_select::select_word_in_row(rows, row, col)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn search_matches(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+    ) -> Vec<lyrel_terminal::search::SearchMatch> {
+        let Some((_, rows)) = self.live.as_ref() else {
+            return Vec::new();
+        };
+        lyrel_terminal::search::find_matches(rows, query, case_sensitive)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn hovered_link_at(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> Option<lyrel_terminal::link::HoveredLink> {
+        let (_, rows) = self.live.as_ref()?;
+        lyrel_terminal::link::link_at(rows, row, col)
     }
 
     pub(crate) fn launch_source(&self) -> (&Route, Option<&Launch>) {

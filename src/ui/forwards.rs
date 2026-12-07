@@ -42,7 +42,7 @@ use crate::ui::app::LyrelApp;
 use crate::ui::right_panel::{META, TEXT_MONO};
 use crate::ui::settings::kit::{Tk, fs};
 use gpui_kit::{ElementId, SharedString, Window};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use std::rc::Rc;
 

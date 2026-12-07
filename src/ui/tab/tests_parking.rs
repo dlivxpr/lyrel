@@ -411,7 +411,7 @@ fn parked_output_does_not_cause_continuous_window_repaint(cx: &mut TestAppContex
     vcx.run_until_parked();
     test_window::quiesce(&mut vcx, None);
     let displayed = app.update_in(&mut vcx, |_, _, cx| {
-        lyrel_terminal::lifecycle::displayed_for_test(cx, pane.entity_id())
+        crate::legacy_terminal::lifecycle::displayed_for_test(cx, pane.entity_id())
     });
     assert_eq!(displayed, Some(false));
     render_probe::arm(200);
@@ -436,7 +436,7 @@ fn parked_output_does_not_cause_continuous_window_repaint(cx: &mut TestAppContex
     app.update_in(&mut vcx, |app, _, cx| {
         assert!(app.tabs[0].presentation().parked().is_empty());
         assert_eq!(
-            lyrel_terminal::lifecycle::displayed_for_test(cx, pane.entity_id()),
+            crate::legacy_terminal::lifecycle::displayed_for_test(cx, pane.entity_id()),
             Some(true)
         );
     });

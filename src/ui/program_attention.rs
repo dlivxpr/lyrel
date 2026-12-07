@@ -277,7 +277,7 @@ struct NoticeSource {
 }
 
 struct NoticeViewer {
-    view: gpui_kit::WeakEntity<lyrel_terminal::view::TerminalView>,
+    view: gpui_kit::WeakEntity<crate::legacy_terminal::view::TerminalView>,
     /// Highest result version this viewer saw while watching, so it is never
     /// replayed to this window later.
     seen: u64,
@@ -291,7 +291,7 @@ impl ProgramNotices {
     fn deliver(
         &mut self,
         source: ProgramSource,
-        view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+        view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
         frame: &ProgramStatusFrame,
         wanted: &[String],
         now: Instant,
@@ -412,7 +412,7 @@ impl ProgramNotices {
 impl crate::ui::app::LyrelApp {
     pub(crate) fn observe_program_attention(
         &mut self,
-        view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+        view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
         frames: &[ProgramStatusFrame],
         window: &gpui_kit::Window,
         cx: &mut gpui_kit::Context<Self>,
@@ -457,12 +457,12 @@ impl crate::ui::app::LyrelApp {
                 };
                 for notice in notices {
                     if notice.sound {
-                        lyrel_terminal::desktop_notification::play_activity_sound_with_volume(
+                        crate::legacy_terminal::desktop_notification::play_activity_sound_with_volume(
                             volume,
                         );
                     }
                     if notice.desktop {
-                        lyrel_terminal::desktop_notification::notify_desktop_for_pane(
+                        crate::legacy_terminal::desktop_notification::notify_desktop_for_pane(
                             Some(&title),
                             &notice.body,
                             Some(view.entity_id()),
@@ -482,7 +482,7 @@ impl crate::ui::app::LyrelApp {
 
     fn program_pane_is_viewed(
         &self,
-        view: &gpui_kit::Entity<lyrel_terminal::view::TerminalView>,
+        view: &gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>,
         window: &gpui_kit::Window,
         cx: &gpui_kit::App,
     ) -> bool {
@@ -555,7 +555,7 @@ pub(crate) trait TerminalViewProgramSource {
     fn program_source(&self) -> ProgramSource;
 }
 
-impl TerminalViewProgramSource for lyrel_terminal::view::TerminalView {
+impl TerminalViewProgramSource for crate::legacy_terminal::view::TerminalView {
     fn program_source(&self) -> ProgramSource {
         ProgramSource {
             host: self.host_id(),

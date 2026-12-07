@@ -5,9 +5,9 @@ use super::{ForwardFields, Forwarding, rule_of};
 use crate::daemon::protocol::{
     ForwardState, ForwardStatus, ManagedForward, SshForwardKind, SshForwardRule,
 };
-use lyrel_terminal::forward_client::ForwardClient;
+use crate::legacy_terminal::forward_client::ForwardClient;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
-use lyrel_terminal::route::{ForwardOwnerKey, ForwardRoute};
+use crate::legacy_terminal::route::{ForwardOwnerKey, ForwardRoute};
 
 /// Rejection permits the short form's alternate port; no answer never does.
 enum PlaceOutcome {

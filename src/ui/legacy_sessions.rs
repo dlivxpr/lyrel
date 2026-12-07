@@ -11,8 +11,8 @@ use gpui_kit::{
 };
 use lyrel_core::client::PaneInfo;
 use lyrel_core::client::legacy::{LegacyDaemon, LegacyEndpoint};
-use lyrel_terminal::remote::{LegacyReplayRange, RemoteTerminal, handshake::PaneHandshake};
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::remote::{LegacyReplayRange, RemoteTerminal, handshake::PaneHandshake};
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::i18n::{L10nKey, t};
 
 gpui_kit::actions!(lyrel, [OpenLegacySessions]);

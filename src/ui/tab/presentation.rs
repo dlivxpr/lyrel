@@ -392,7 +392,7 @@ impl Tab {
     /// The active zoom is a window rendering handle; the tab owns its transition.
     pub(crate) fn toggle_zoom(
         &mut self,
-        zoom: &mut Option<gpui_kit::Entity<lyrel_terminal::view::TerminalView>>,
+        zoom: &mut Option<gpui_kit::Entity<crate::legacy_terminal::view::TerminalView>>,
         window: &Window,
         cx: &App,
     ) -> Option<PaneSlot> {
@@ -616,7 +616,7 @@ pub(crate) struct SplitRequest {
     target: EntityId,
     spawn: SpawnAs,
     cwd: Option<std::path::PathBuf>,
-    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+    workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
 }
 
 impl SplitRequest {
@@ -627,7 +627,7 @@ impl SplitRequest {
         EntityId,
         SpawnAs,
         Option<std::path::PathBuf>,
-        Option<lyrel_terminal::route::PaneWorkspace>,
+        Option<crate::legacy_terminal::route::PaneWorkspace>,
     ) {
         (self.tab, self.target, self.spawn, self.cwd, self.workspace)
     }

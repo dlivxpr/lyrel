@@ -9,9 +9,9 @@
 //! would put the expensive probe on the cheap trigger.
 //!
 //! The pane-side half of the cheap probe is told, not asked: the production
-//! terminal emits typed events ([`lyrel_terminal::view::ScmStatusRefreshRequested`],
-//! [`lyrel_terminal::view::ScmRootRecheckRequested`],
-//! [`lyrel_terminal::view::ScmRepoChanged`]) and the shell wiring answers
+//! terminal emits typed events ([`crate::legacy_terminal::view::ScmStatusRefreshRequested`],
+//! [`crate::legacy_terminal::view::ScmRootRecheckRequested`],
+//! [`crate::legacy_terminal::view::ScmRepoChanged`]) and the shell wiring answers
 //! them here and in [`super::status_cache`], so the terminal never imports
 //! the controller.
 //!

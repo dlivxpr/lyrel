@@ -72,9 +72,9 @@ fn command_notification_cycle(
     command_notification_pump(cx);
 }
 
-fn command_notification_take() -> Vec<lyrel_terminal::desktop_notification::DeliveredNotification>
+fn command_notification_take() -> Vec<crate::legacy_terminal::desktop_notification::DeliveredNotification>
 {
-    lyrel_terminal::desktop_notification::take_test_notifications()
+    crate::legacy_terminal::desktop_notification::take_test_notifications()
 }
 
 fn command_notification_attach(
@@ -167,7 +167,7 @@ fn command_notification_wait_replayed_prompt(
 
 #[gpui_kit::test]
 fn real_pty_command_results_notify_with_existing_policy(cx: &mut gpui_kit::TestAppContext) {
-    let _capture = lyrel_terminal::desktop_notification::capture_test_notifications();
+    let _capture = crate::legacy_terminal::desktop_notification::capture_test_notifications();
     let _ = command_notification_take();
     let daemon = GraphicsDaemonProcess::start();
     let pane = daemon.spawn();

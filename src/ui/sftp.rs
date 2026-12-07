@@ -24,9 +24,9 @@ use crate::ui::right_panel::{
     HEADING, META, ROW_FILL_RADIUS, ROW_GLYPH, ROW_INSET, TAB_ROW_HEIGHT, TEXT, TEXT_INSET,
 };
 use crate::ui::window_chrome::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, tile_trailing_inset};
-use lyrel_terminal::sftp_client::SftpEndpoint;
+use crate::legacy_terminal::sftp_client::SftpEndpoint;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
-use lyrel_terminal::route::SftpRoute;
+use crate::legacy_terminal::route::SftpRoute;
 
 mod revalidation;
 mod selection;
@@ -86,7 +86,7 @@ pub(super) fn next_files_pane_id(entity: gpui_kit::EntityId) -> u64 {
 
 pub(crate) struct SftpPanelState {
     pub(crate) open_pane_id: Option<u64>,
-    pub(crate) open_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+    pub(crate) open_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
     file_only: Option<SftpEndpoint>,
     open_host: Option<lyrel_ui_base::host_ops::SharedHost>,
     pub(crate) cwd: String,
@@ -534,7 +534,7 @@ impl LyrelApp {
         pane_id: u64,
         window: &Window,
         cx: &App,
-    ) -> Option<lyrel_terminal::route::PaneWorkspace> {
+    ) -> Option<crate::legacy_terminal::route::PaneWorkspace> {
         let leaf = self
             .tabs
             .get(self.tabs.active_index())?
@@ -726,7 +726,7 @@ impl LyrelApp {
             return;
         }
         let cwd = self.sftp_panel.cwd.clone();
-        let input = lyrel_terminal::prefill::filled_box(cwd, window, cx);
+        let input = crate::legacy_terminal::prefill::filled_box(cwd, window, cx);
         input.update(cx, |s, cx| s.focus(window, cx));
         let sub = cx.subscribe_in(
             &input,
@@ -1008,7 +1008,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = lyrel_terminal::prefill::filled_box(remote_basename(&name), window, cx);
+        let input = crate::legacy_terminal::prefill::filled_box(remote_basename(&name), window, cx);
         let edit = SftpEdit::Rename {
             original: name,
             input: input.clone(),
@@ -1025,7 +1025,7 @@ impl LyrelApp {
         let octal = format!("{:o}", entry.permissions & 0o777);
         let readable = mode_string(entry.permissions);
         let path = entry.path.clone();
-        let input = lyrel_terminal::prefill::filled_box(octal, window, cx);
+        let input = crate::legacy_terminal::prefill::filled_box(octal, window, cx);
         let edit = SftpEdit::Chmod {
             path,
             readable,

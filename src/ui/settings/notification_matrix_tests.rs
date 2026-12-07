@@ -19,7 +19,7 @@ use lyrel_core::core::config::{
 use lyrel_core::core::program_status::{
     ProgramDelta, ProgramRecord, ProgramSnapshot, ProgramState, ProgramStatusFrame,
 };
-use lyrel_terminal::desktop_notification::{
+use crate::legacy_terminal::desktop_notification::{
     capture_test_notifications, capture_test_sounds, take_test_notifications,
     take_test_sound_volumes,
 };

@@ -12,7 +12,7 @@ use gpui_kit::{
 use gpui_kit::{Axis, Entity, InteractiveElement as _, prelude::*, px};
 
 use crate::ui::pending_pane::PendingPane;
-use lyrel_terminal::view::TerminalView;
+use crate::legacy_terminal::view::TerminalView;
 use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::pane_dim::{INACTIVE_DIM, LIFTED_DIM};
 

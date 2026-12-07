@@ -544,7 +544,7 @@ impl LyrelApp {
     fn confirm_worktree_pick(
         &mut self,
         pick: WorktreePick,
-        spawn_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        spawn_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -613,7 +613,7 @@ impl LyrelApp {
     fn open_terminal_at_checkout(
         &mut self,
         path: PathBuf,
-        spawn_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        spawn_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1300,7 +1300,7 @@ mod tests {
     /// (branch + counts) the status bar and panel read from.
     fn seed_repo_pane(
         vcx: &mut VisualTestContext,
-        pane: &Entity<lyrel_terminal::view::TerminalView>,
+        pane: &Entity<crate::legacy_terminal::view::TerminalView>,
         cwd: &Path,
         branch: &str,
     ) {
@@ -1329,12 +1329,12 @@ mod tests {
         vcx: &mut VisualTestContext,
         pane_id: u64,
     ) -> (
-        Entity<lyrel_terminal::view::TerminalView>,
+        Entity<crate::legacy_terminal::view::TerminalView>,
         crate::daemon::transport::Stream,
     ) {
         app.update_in(vcx, |app, window, cx| {
             use crate::ui::pane::{Pane, PaneSlot};
-            use lyrel_terminal::view::quiet_test_pane;
+            use crate::legacy_terminal::view::quiet_test_pane;
             let (view, stream) = quiet_test_pane(pane_id, window, cx);
             LyrelApp::watch_terminal(&view, window, cx);
             app.tabs

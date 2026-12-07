@@ -29,13 +29,13 @@ use crate::ui::settings::SettingsSection;
 use crate::ui::settings_window::SettingsWindow;
 use crate::ui::tab::presentation::{OpenedFrom, SpawnAs, inherited_start_dir};
 use lyrel_core::core::config::{CursorStyle as ConfigCursorStyle, NewTabPosition, RightPanelTab};
-use lyrel_terminal::forward_client::ForwardClient;
-use lyrel_terminal::view::{ChildExited, TerminalView};
+use crate::legacy_terminal::forward_client::ForwardClient;
+use crate::legacy_terminal::view::{ChildExited, TerminalView};
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::host_registry::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt, t_plural};
-use lyrel_terminal::route::ForwardRoute;
+use crate::legacy_terminal::route::ForwardRoute;
 use lyrel_ui_base::session::{Session, SessionTab, WorkspaceId, WorkspaceStore};
 mod actions;
 mod composition;
@@ -506,7 +506,7 @@ pub(crate) enum CloseTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CloseReason {
     LiveSsh,
-    Busy(lyrel_terminal::view::PaneBusy),
+    Busy(crate::legacy_terminal::view::PaneBusy),
     /// Nothing is running; the user asked to be asked anyway
     /// ([`ConfirmClose::Always`](lyrel_core::core::config::ConfirmClose::Always)).
     Idle,
@@ -521,7 +521,7 @@ pub(crate) enum CloseReason {
 fn close_reason(
     mode: lyrel_core::core::config::ConfirmClose,
     warn_ssh: bool,
-    busy: Option<lyrel_terminal::view::PaneBusy>,
+    busy: Option<crate::legacy_terminal::view::PaneBusy>,
 ) -> Option<CloseReason> {
     use lyrel_core::core::config::ConfirmClose;
     if warn_ssh {
@@ -536,7 +536,7 @@ fn close_reason(
 
 /// The question to put to the user before ending work that is still going on.
 fn close_prompt(ends_the_tab: bool, reason: &CloseReason) -> (String, String) {
-    use lyrel_terminal::view::PaneBusy;
+    use crate::legacy_terminal::view::PaneBusy;
     use lyrel_ui_base::i18n::L10nKey;
     match reason {
         CloseReason::LiveSsh => (
@@ -2497,7 +2497,7 @@ impl LyrelApp {
         let entries: [(L10nKey, Option<Box<dyn gpui_kit::Action>>, bool, bool); 19] = [
             (
                 L10nKey::AppMenuPaste,
-                Some(Box::new(lyrel_terminal::view::PasteText)),
+                Some(Box::new(crate::legacy_terminal::view::PasteText)),
                 !live,
                 false,
             ),
@@ -2581,7 +2581,7 @@ impl LyrelApp {
             ),
             (
                 L10nKey::PaneClearAll,
-                Some(Box::new(lyrel_terminal::view::ClearScrollback)),
+                Some(Box::new(crate::legacy_terminal::view::ClearScrollback)),
                 !ready,
                 false,
             ),
@@ -2831,7 +2831,7 @@ impl LyrelApp {
             return plain_program_text(name);
         }
         if directory.is_empty() {
-            lyrel_terminal::view::DEFAULT_TITLE.to_owned()
+            crate::legacy_terminal::view::DEFAULT_TITLE.to_owned()
         } else {
             plain_program_text(directory)
         }
@@ -4024,7 +4024,7 @@ impl LyrelApp {
     /// processing output, but their wakeups must not dirty the whole window.
     fn declare_displayed_panes(&self, cx: &App) {
         let active = self.tabs.active_index();
-        lyrel_terminal::lifecycle::declare_displayed(
+        crate::legacy_terminal::lifecycle::declare_displayed(
             cx,
             self.tabs.iter().enumerate().flat_map(|(i, tab)| {
                 tab.pane.leaves().into_iter().filter_map(move |slot| {
@@ -4514,7 +4514,7 @@ impl LyrelApp {
         }
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
-        let leaves: Vec<(u64, lyrel_terminal::route::PaneRoute, bool)> = self.tabs[index]
+        let leaves: Vec<(u64, crate::legacy_terminal::route::PaneRoute, bool)> = self.tabs[index]
             .pane
             .terminals()
             .iter()
@@ -4547,7 +4547,7 @@ impl LyrelApp {
             let retiring = crate::ui::tree_sync::Retiring {
                 tab: closing,
                 panes: held.iter().map(|(id, _)| *id).collect(),
-                route: lyrel_terminal::route::PaneRoute::for_workspace(
+                route: crate::legacy_terminal::route::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
                 ),
                 pending,
@@ -5272,7 +5272,7 @@ impl LyrelApp {
         &mut self,
         host: lyrel_ui_base::host_ops::SharedHost,
         cwd: std::path::PathBuf,
-        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        source_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5325,7 +5325,7 @@ impl LyrelApp {
     /// no pane and no external operation on a stale route.
     pub(crate) fn worktree_launch_route_current(
         &self,
-        source_workspace: Option<&lyrel_terminal::route::PaneWorkspace>,
+        source_workspace: Option<&crate::legacy_terminal::route::PaneWorkspace>,
         host: HostId,
         cx: &App,
     ) -> bool {
@@ -5347,7 +5347,7 @@ impl LyrelApp {
         &mut self,
         wt: crate::core::worktree::NewWorktree,
         first: Option<String>,
-        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+        source_workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
         host: HostId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5405,7 +5405,7 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        let input = lyrel_terminal::prefill::filled_box(current, window, cx);
+        let input = crate::legacy_terminal::prefill::filled_box(current, window, cx);
         input.update(cx, |state, cx| state.focus(window, cx));
         input
     }
@@ -6088,7 +6088,7 @@ impl LyrelApp {
 
     fn deliver_agent_prompt(&mut self, prompt: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.agent_target_leaf(cx) else {
-            lyrel_terminal::desktop_notification::notify_desktop(
+            crate::legacy_terminal::desktop_notification::notify_desktop(
                 Some("lyrel"),
                 t(L10nKey::AppNoRunningCodingAgent),
             );
@@ -6114,7 +6114,7 @@ impl LyrelApp {
             None => (None, None),
         };
         let Some(selection) = selection else {
-            lyrel_terminal::desktop_notification::notify_desktop(
+            crate::legacy_terminal::desktop_notification::notify_desktop(
                 Some("lyrel"),
                 t(L10nKey::AppNothingSelected),
             );
@@ -6138,7 +6138,7 @@ impl LyrelApp {
             Some((view.host(cx)?, view.host_cwd()?))
         });
         let Some((host, cwd)) = target else {
-            lyrel_terminal::desktop_notification::notify_desktop(
+            crate::legacy_terminal::desktop_notification::notify_desktop(
                 Some("lyrel"),
                 t(L10nKey::AppPaneNoKnownDirectory),
             );
@@ -6162,7 +6162,7 @@ impl LyrelApp {
             move |this, (diff, cwd_s), window, cx| {
                 match crate::core::agent_prompt::build_diff_review_prompt(&diff, Some(&cwd_s)) {
                     Some(prompt) => this.deliver_agent_prompt(&prompt, window, cx),
-                    None => lyrel_terminal::desktop_notification::notify_desktop(
+                    None => crate::legacy_terminal::desktop_notification::notify_desktop(
                         Some("lyrel"),
                         &t_fmt(L10nKey::AppNoUncommittedChanges, &[("cwd", &cwd_s)]),
                     ),
@@ -6644,7 +6644,7 @@ mod tests {
 
     #[test]
     fn the_close_question_names_what_it_is_about_to_end() {
-        use lyrel_terminal::view::PaneBusy;
+        use crate::legacy_terminal::view::PaneBusy;
         lyrel_ui_base::i18n::set_locale("en");
 
         let build = CloseReason::Busy(PaneBusy::Command("cargo build".into()));
@@ -6678,7 +6678,7 @@ mod tests {
     #[test]
     fn each_confirm_mode_asks_what_it_says_and_the_ssh_warning_always_stands() {
         use lyrel_core::core::config::ConfirmClose::{Always, Never, WhenBusy};
-        use lyrel_terminal::view::PaneBusy;
+        use crate::legacy_terminal::view::PaneBusy;
         let build = || Some(PaneBusy::Command("cargo build".into()));
 
         assert_eq!(close_reason(WhenBusy, false, None), None);
@@ -6839,7 +6839,7 @@ pub(crate) mod test_window {
         Vec<crate::daemon::transport::Stream>,
     ) {
         use crate::ui::pane::{Pane, PaneSlot};
-        use lyrel_terminal::view::quiet_test_pane;
+        use crate::legacy_terminal::view::quiet_test_pane;
 
         let (app, mut vcx) = harness(cx);
         vcx.update(|_, cx| {
@@ -6873,7 +6873,7 @@ pub(crate) mod test_window {
         crate::daemon::transport::Stream,
     ) {
         use crate::ui::pane::{Pane, PaneSlot};
-        use lyrel_terminal::view::quiet_test_pane;
+        use crate::legacy_terminal::view::quiet_test_pane;
 
         let (app, mut vcx) = harness(cx);
         vcx.update(|_, cx| {
@@ -6983,7 +6983,7 @@ mod cursor_blink_gpui_tests {
     use super::test_window::harness;
     use crate::ui::pane::{Pane, PaneSlot};
     use gpui_kit::TestAppContext;
-    use lyrel_terminal::view::quiet_test_pane;
+    use crate::legacy_terminal::view::quiet_test_pane;
     use lyrel_ui_base::config::Config;
 
     #[gpui_kit::test]
@@ -7328,7 +7328,7 @@ fn pane_menu_item_with_hint(
     hint: Option<&'static str>,
 ) -> gpui_kit::component::menu::PopupMenuItem {
     gpui_kit::component::menu::PopupMenuItem::element(
-        lyrel_terminal::view::menus::menu_row_with_hint(t(label), hint),
+        crate::legacy_terminal::view::menus::menu_row_with_hint(t(label), hint),
     )
     .accessibility_label(t(label))
 }

@@ -283,7 +283,7 @@ fn normal_split_pane_close_retains_pane_in_daemon_pending_close(cx: &mut TestApp
         app.update_in(&mut vcx, |app, window, cx| {
             let pane_a = app.tabs[0].pane.terminals()[0].read(cx).pane_id;
             let pane_b = pane_a + 100;
-            let (view_b, stream_b) = lyrel_terminal::view::quiet_test_pane(pane_b, window, cx);
+            let (view_b, stream_b) = crate::legacy_terminal::view::quiet_test_pane(pane_b, window, cx);
             crate::ui::app::LyrelApp::watch_terminal(&view_b, window, cx);
             let first_leaf_id = app.tabs[0].pane.terminals()[0].entity_id();
             assert!(app.tabs[0].pane.split_leaf(

@@ -100,7 +100,7 @@ fn native_stacked_pull_panel() {
                             cx,
                         );
                         let (view, mut socket) =
-                            lyrel_terminal::view::quiet_test_pane(1, window, cx);
+                            crate::legacy_terminal::view::quiet_test_pane(1, window, cx);
                         app.tabs
                             .push(crate::ui::tab::Tab::new(crate::ui::pane::Pane::leaf(
                                 crate::ui::pane::PaneSlot::Ready(view),

@@ -59,13 +59,13 @@ impl SharedGatedHost {
         host_name: &str,
     ) -> (
         std::sync::Arc<Self>,
-        lyrel_terminal::route::PaneWorkspace,
+        crate::legacy_terminal::route::PaneWorkspace,
         std::sync::mpsc::Receiver<()>,
         std::sync::mpsc::Sender<()>,
     ) {
         let target = lyrel_ui_base::session::RemoteTarget::direct("dev", host_name, 22);
         let id = target.host_id();
-        let workspace = lyrel_terminal::route::PaneWorkspace {
+        let workspace = crate::legacy_terminal::route::PaneWorkspace {
             workspace: lyrel_ui_base::session::WorkspaceId::new(),
             target,
             spec: None,
@@ -185,7 +185,7 @@ fn remote_drag_drop_attach_pane(
     app: &gpui_kit::Entity<crate::ui::app::LyrelApp>,
     vcx: &mut gpui_kit::VisualTestContext,
     pane_id: u64,
-    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
+    workspace: Option<crate::legacy_terminal::route::PaneWorkspace>,
 ) -> (gpui_kit::Entity<TerminalView>, Stream) {
     let (client, daemon) = test_stream_pair();
     let view = app.update_in(vcx, |app, window, cx| {
@@ -431,7 +431,7 @@ fn remote_drag_drop_target_changed_shows_files_uploaded_with_copy_remote_path_ac
     use lyrel_core::host::transfer::{BatchTransferSummary, FileTransferResult};
 
     let (app, mut vcx) = crate::ui::app::test_window::harness(cx);
-    let workspace = lyrel_terminal::route::PaneWorkspace {
+    let workspace = crate::legacy_terminal::route::PaneWorkspace {
         workspace: lyrel_ui_base::session::WorkspaceId::new(),
         target: lyrel_ui_base::session::RemoteTarget::direct("dev", "remote-fallback", 22),
         spec: None,
