@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use lyrel_client::Client;
 use lyrel_transport::{Endpoint, PUBLIC};
 use lyrel_wire::file::{self, Baseline, Host, Reply, Target, Version};
+use lyrel_wire::push::{
+    CONTROL, Command as PushCommand, Control as PushControl, VERSION as PUSH_VERSION,
+};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, Process, Size, SshHost,
-    Terminal,
+    ClientRequest, ClientResponse, Launch, ManagedSsh, Process, Size, SshHost, Terminal,
 };
 
 const SIZE: Size = Size { cols: 72, rows: 8 };
@@ -291,40 +293,55 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let mut current = local_client(&state);
     let mut wrong = Endpoint::push_runtime(&state)
         .unwrap()
-        .connect(CLIENT_VERSION, PUBLIC)
+        .connect_push()
         .unwrap();
     wrong
-        .send(&ClientRequest::Attach {
-            terminal: a,
-            viewport: SIZE,
-        })
+        .send(
+            CONTROL,
+            &PushCommand::Request(ClientRequest::Attach {
+                terminal: a,
+                viewport: SIZE,
+            }),
+        )
         .unwrap();
+    let (ch, payload) = wrong.receive().unwrap().unwrap();
+    assert_eq!(ch, CONTROL);
     assert!(matches!(
-        wrong.recv::<ClientResponse>().unwrap(),
-        ClientResponse::Error { .. }
+        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
-    let mut older = source.connect(CLIENT_VERSION, PUBLIC).unwrap();
+    let mut older = source.connect_push().unwrap();
     older
-        .send(&ClientRequest::Attach {
-            terminal: b,
-            viewport: SIZE,
-        })
+        .send(
+            CONTROL,
+            &PushCommand::Request(ClientRequest::Attach {
+                terminal: b,
+                viewport: SIZE,
+            }),
+        )
         .unwrap();
+    let (ch, payload) = older.receive().unwrap().unwrap();
+    assert_eq!(ch, CONTROL);
     assert!(matches!(
-        older.recv::<ClientResponse>().unwrap(),
-        ClientResponse::Error { .. }
+        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
     older
-        .send(&ClientRequest::File(lyrel_wire::file::Request::Read(
-            lyrel_wire::file::Target {
-                host: lyrel_wire::file::Host::Runtime,
-                path: "/etc/os-release".into(),
-            },
-        )))
+        .send(
+            CONTROL,
+            &PushCommand::Request(ClientRequest::File(lyrel_wire::file::Request::Read(
+                lyrel_wire::file::Target {
+                    host: lyrel_wire::file::Host::Runtime,
+                    path: "/etc/os-release".into(),
+                },
+            ))),
+        )
         .unwrap();
+    let (ch, payload) = older.receive().unwrap().unwrap();
+    assert_eq!(ch, CONTROL);
     assert!(matches!(
-        older.recv::<ClientResponse>().unwrap(),
-        ClientResponse::Error { .. }
+        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
     let mut reconnect = local_client(&state);
     reconnect.attach(a, SIZE).unwrap();
@@ -595,11 +612,19 @@ fn desktop_writer_rereads_after_losing_a_successful_save_reply() {
     let client_state = temp.path().join(lyrel_transport::PUSH_ENDPOINT);
     std::fs::write(&client_state, serde_json::to_vec(&bridge).unwrap()).unwrap();
     let fixture = std::thread::spawn(move || {
-        fn frame(source: &mut TcpStream) -> Vec<u8> {
+        fn frame(source: &mut TcpStream, expected_channel: Option<u32>) -> Vec<u8> {
             use lyrel_wire::frame::{HEADER_LEN, decode_header};
             let mut header = [0; HEADER_LEN];
             source.read_exact(&mut header).unwrap();
-            let len = decode_header(header, CLIENT_VERSION, PUBLIC).unwrap();
+            let mut envelope = header;
+            if let Some(channel) = expected_channel {
+                assert_eq!(
+                    u32::from_le_bytes(header[6..10].try_into().unwrap()),
+                    channel
+                );
+                envelope[6..10].fill(0);
+            }
+            let len = decode_header(envelope, PUSH_VERSION, PUBLIC).unwrap();
             let mut bytes = header.to_vec();
             bytes.resize(HEADER_LEN + len, 0);
             source.read_exact(&mut bytes[HEADER_LEN..]).unwrap();
@@ -615,18 +640,23 @@ fn desktop_writer_rereads_after_losing_a_successful_save_reply() {
                     .unwrap();
             }
             for _ in 0..2 {
-                server.write_all(&frame(&mut client)).unwrap();
-                client.write_all(&frame(&mut server)).unwrap();
+                server.write_all(&frame(&mut client, None)).unwrap();
+                client.write_all(&frame(&mut server, None)).unwrap();
             }
-            server.write_all(&frame(&mut client)).unwrap();
-            let reply = frame(&mut server);
+            server
+                .write_all(&frame(&mut client, Some(CONTROL)))
+                .unwrap();
+            let reply = frame(&mut server, Some(CONTROL));
             if lose_confirmation {
                 // The Runtime has completed the write. Send no confirmation,
                 // then let the client reconnect straight to the actual Runtime.
-                let decoded: ClientResponse =
+                let decoded: PushControl =
                     lyrel_wire::frame::decode_payload(&reply[lyrel_wire::frame::HEADER_LEN..])
                         .unwrap();
-                assert!(matches!(decoded, ClientResponse::File(Reply::Saved(_))));
+                assert!(matches!(
+                    decoded,
+                    PushControl::Reply(ClientResponse::File(Reply::Saved(_)))
+                ));
                 std::fs::write(&client_state, serde_json::to_vec(&real).unwrap()).unwrap();
             } else {
                 client.write_all(&reply).unwrap();
