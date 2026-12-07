@@ -583,9 +583,28 @@ test('PR package selection narrows leaf and mid-layer crates via reverse-depende
   assert.equal(termChange.run_native_md, false);
   assert.equal(termChange.run_cli_e2e, false);
 
+  const runtimeTestChange = selectPackages(['crates/lyrel-runtime/tests/native_ssh.rs'], { allowNarrow: true });
+  assert.equal(runtimeTestChange.desktop_packages, '-p lyrel-runtime -p lyrel-cli');
+  assert.equal(runtimeTestChange.desktop_features, '');
+  assert.equal(runtimeTestChange.linux_packages, '-p lyrel-runtime -p lyrel-cli');
+  assert.equal(runtimeTestChange.linux_features, '');
+  assert.equal(runtimeTestChange.run_cli_e2e, true);
+
+  const docChange = selectPackages(['crates/lyrel-document/src/lib.rs'], { allowNarrow: true });
+  assert.equal(docChange.linux_packages, '-p lyrel-document');
+  assert.equal(docChange.linux_features, 'lyrel-document/formats,lyrel-document/test-fixtures');
+
+  const insightsChange = selectPackages(['crates/lyrel-insights/src/lib.rs'], { allowNarrow: true });
+  assert.equal(insightsChange.linux_packages, '-p lyrel-insights');
+  assert.equal(insightsChange.linux_features, 'lyrel-insights/test-support');
+
   const coreChange = selectPackages(['crates/lyrel-foundation/src/lib.rs'], { allowNarrow: true });
   assert.equal(coreChange.desktop_packages, '--workspace');
   assert.equal(coreChange.desktop_features, 'native-markdown-tests,test-support');
+  assert.equal(
+    coreChange.linux_features,
+    'lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support',
+  );
   assert.equal(coreChange.run_native_md, true);
   assert.equal(coreChange.run_native_term, true);
   assert.equal(coreChange.run_cli_e2e, true);

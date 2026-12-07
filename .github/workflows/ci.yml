@@ -65,6 +65,7 @@ jobs:
       desktop_packages: ${{ steps.diff.outputs.desktop_packages }}
       desktop_features: ${{ steps.diff.outputs.desktop_features }}
       linux_packages: ${{ steps.diff.outputs.linux_packages }}
+      linux_features: ${{ steps.diff.outputs.linux_features }}
       run_native_md: ${{ steps.diff.outputs.run_native_md }}
       run_native_term: ${{ steps.diff.outputs.run_native_term }}
       run_cli_e2e: ${{ steps.diff.outputs.run_cli_e2e }}
@@ -491,10 +492,14 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a pkg_args <<< "${{ needs.preflight.outputs.linux_packages }}"
+          feat_args=()
+          if [[ -n "${{ needs.preflight.outputs.linux_features }}" ]]; then
+            feat_args=(--features "${{ needs.preflight.outputs.linux_features }}")
+          fi
           cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
           cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
-            --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support \
+            "${feat_args[@]}" \
             --target ${{ matrix.target }} --profile ci --no-tests=fail
 
       - name: Test Linux headless doctests
