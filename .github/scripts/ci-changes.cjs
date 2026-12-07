@@ -290,20 +290,22 @@ function isDesktopOnly(file) {
 
 // GUI-free 也进 Linux headless 图的成员：CLI、lyrel-document 的全部文档引擎、
 // lyrel-insights 的 skills/statistics/github/usage 模型（浏览器读取器仍只进
-// 桌面目标）、共享测试夹具以及集成测试。lyrel-core 与 lyrel-protocol 同是
-// server 生产依赖，源码不在此列：保守分支同时触发 server。
+// 桌面目标）、共享测试夹具以及集成测试。lyrel-runtime / lyrel-holder / lyrel-foundation
+// 同是 server 生产依赖，源码不在此列：保守分支同时触发 server。
 function isDesktopAndLinuxOnly(file) {
   return (
     file.startsWith('crates/lyrel-cli/') ||
     file.startsWith('crates/lyrel-document/') ||
     file.startsWith('crates/lyrel-insights/') ||
     file.startsWith('crates/lyrel-test-support/') ||
-    /^crates\/lyrel-(core|server)\/tests\//.test(file)
+    /^crates\/lyrel-(runtime|holder|foundation|host)\/tests\//.test(file)
   );
 }
 
 function isServerInput(file) {
-  return CARGO_INPUT.test(file) || file.startsWith('crates/lyrel-server/src/') ||
+  return CARGO_INPUT.test(file) ||
+    file.startsWith('crates/lyrel-runtime/src/') ||
+    file.startsWith('crates/lyrel-holder/src/') ||
     file === '.github/scripts/assert-static.sh' || file === '.github/scripts/assert-macho.sh' ||
     file === '.github/scripts/build-macos-server.sh';
 }
@@ -322,11 +324,13 @@ const REVERSE_DEPS = {
   'lyrel-document': ['lyrel-document', 'lyrel-markdown-editor', 'lyrel-workbench-editor', 'lyrel-content-diff', 'lyrel'],
   'lyrel-insights': ['lyrel-insights', 'lyrel'],
   'lyrel-cli': ['lyrel-cli'],
-  'lyrel-server': ['lyrel-server', 'lyrel-cli'],
+  'lyrel-runtime': ['lyrel-runtime', 'lyrel-cli'],
+  'lyrel-holder': ['lyrel-holder', 'lyrel-runtime', 'lyrel-cli'],
 };
 const HEADLESS_CRATES = new Set([
-  'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
-  'lyrel-document', 'lyrel-insights', 'lyrel-test-support',
+  'lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-transport', 'lyrel-client',
+  'lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'lyrel-sftp',
+  'lyrel-cli', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support',
 ]);
 const FULL_LINUX_EXCLUDE =
   '--workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor ' +
@@ -381,7 +385,7 @@ function selectPackages(files, { allowNarrow }) {
       files.some(f => f.startsWith('src/terminal') || f.startsWith('crates/lyrel-terminal/') ||
         f.startsWith('crates/lyrel-ui-base/') || f.startsWith('src/ui/app/'))
     ),
-    run_cli_e2e: affected.has('lyrel-cli') || affected.has('lyrel-server'),
+    run_cli_e2e: affected.has('lyrel-cli') || affected.has('lyrel-runtime') || affected.has('lyrel-holder'),
   };
 }
 

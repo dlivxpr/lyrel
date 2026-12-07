@@ -35,7 +35,7 @@ pub struct UpdateOutcome {
 /// Atomic so a GUI that launches mid-write never parses half a record.
 pub fn write_outcome(path: &Path, outcome: &UpdateOutcome) -> std::io::Result<()> {
     let json = serde_json::to_vec(outcome).map_err(std::io::Error::other)?;
-    lyrel_core::core::config::write_atomic(path, &json)
+    lyrel_foundation::core::config::write_atomic(path, &json)
 }
 
 /// `None` when no updater ran (the common case — the file only exists between

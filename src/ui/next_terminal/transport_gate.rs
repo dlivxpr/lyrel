@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::{AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
 use lyrel_client::PushClient;
-use lyrel_core::host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline, local::LocalHost};
+use lyrel_host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline, local::LocalHost};
 use lyrel_wire::file::{Baseline, Host, Reply, Target, Version};
 use lyrel_wire::push::{BULK_WINDOW, FRAGMENT_BYTES, RUNTIME_STAGING_BYTES};
 use lyrel_wire::terminal::{ClientRequest, Launch, ManagedSsh, Row, Terminal};

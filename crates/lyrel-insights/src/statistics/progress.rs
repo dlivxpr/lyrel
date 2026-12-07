@@ -9,7 +9,7 @@ pub fn scan_with_progress(
     cache: &mut StatisticsCache,
     mut progress: impl FnMut(&Snapshot),
 ) -> io::Result<Snapshot> {
-    lyrel_protocol::host::guard_off_ui();
+    lyrel_host::guard_off_ui();
     if !host.is_connected() {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
@@ -149,11 +149,9 @@ fn update_observed(snapshot: &mut Snapshot, observed: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_protocol::core::cli_agent::CLIAgent;
-    use lyrel_protocol::host::local::LocalHost;
-    use lyrel_protocol::host::session_operations::{
-        SessionOperation, SessionOperationKind, SessionScope,
-    };
+    use lyrel_foundation::core::cli_agent::CLIAgent;
+    use lyrel_host::local::LocalHost;
+    use lyrel_host::session_operations::{SessionOperation, SessionOperationKind, SessionScope};
 
     #[test]
     fn local_usage_is_published_before_native_failures_without_claiming_complete_totals() {

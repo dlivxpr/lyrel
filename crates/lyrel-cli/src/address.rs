@@ -1,5 +1,7 @@
+#![allow(dead_code)]
+
 use anyhow::{Result, anyhow, bail};
-use lyrel_protocol::core::session::WorkspaceId;
+use lyrel_foundation::core::session::WorkspaceId;
 
 pub const ENV_PANE: &str = "LYREL_PANE";
 pub const ENV_WS: &str = "LYREL_WS";

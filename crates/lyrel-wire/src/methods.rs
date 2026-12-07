@@ -316,6 +316,28 @@ methods! {
             "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
         }),
     },
+    "workspace.update_block" => {
+        summary: "Optimistically update a non-terminal Block's payload/state guarded by optional expected_block_rev and op_id",
+        capabilities: ["v4", "workspace"],
+        permissions: [PermissionScope::MutateWorkspace],
+        idempotency: Idempotency::OpId,
+        params: json!({
+            "type": "object",
+            "required": ["workspace_id", "op_id", "expected_layout_rev", "block_id", "block"],
+            "properties": {
+                "workspace_id": { "type": "string", "format": "uuid" },
+                "op_id": { "type": "string", "format": "uuid" },
+                "expected_layout_rev": { "type": "integer", "minimum": 0 },
+                "block_id": { "type": "string", "format": "uuid" },
+                "expected_block_rev": { "type": ["integer", "null"], "minimum": 0 },
+                "block": { "type": "object" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
+        }),
+    },
     "workspace.receipt" => {
         summary: "Retrieve the stored receipt for a previously submitted op_id",
         capabilities: ["v3", "workspace"],
@@ -569,6 +591,31 @@ methods! {
             }
         }),
     },
+    "patch.apply" => {
+        summary: "Validate Baseline Fingerprints and normalized patch_sha256 under the file write lock and apply a zero-fuzz Patch Approval Card atomically",
+        capabilities: ["v4", "patch"],
+        permissions: [PermissionScope::MutateWorkspace],
+        idempotency: Idempotency::OpId,
+        params: json!({
+            "type": "object",
+            "required": ["op_id", "surface_id", "node_id", "patch_sha256", "files"],
+            "properties": {
+                "op_id": { "type": "string", "format": "uuid" },
+                "surface_id": { "type": "string" },
+                "node_id": { "type": "string" },
+                "terminal": { "type": ["string", "null"], "format": "uuid" },
+                "target_host_id": { "type": ["string", "null"] },
+                "workspace_root": { "type": ["string", "null"] },
+                "patch_sha256": { "type": "string" },
+                "files": { "type": "array", "items": { "type": "object" } },
+                "confirmed_sensitive": { "type": "boolean" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["status", "op_id", "surface_id", "node_id", "patch_sha256", "message"]
+        }),
+    },
 }
 
 pub fn list() -> Vec<MethodDescriptor> {
@@ -625,7 +672,10 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         | Command::Pong(_)
         | Command::ImageCredit { .. }
         | Command::BulkCredit { .. }
-        | Command::Unmap(_) => return None,
+        | Command::Unmap(_)
+        | Command::Hello { .. }
+        | Command::UnsubscribeWorkspace { .. } => return None,
+        Command::SubscribeWorkspace { .. } => "workspace.snapshot",
         Command::ApiList => "api.list",
         Command::ApiDescribe { .. } => "api.describe",
         Command::ListHostBlocks => "plugin.host_blocks",
@@ -637,6 +687,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         | Command::ReadSurfaceSnapshot { .. }
         | Command::ReadBlob { .. } => "terminal.list",
         Command::StartSave { .. } | Command::FinishSave(_) => "terminal.open",
+        Command::ApplyPatch(_) => "patch.apply",
         Command::Workspace(req) => match req {
             WorkspaceRequest::List => "workspace.list",
             WorkspaceRequest::Snapshot { .. } => "workspace.snapshot",
@@ -645,6 +696,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
                 WorkspaceOp::SplitBlock { .. } => "workspace.split_block",
                 WorkspaceOp::MoveBlock { .. } => "workspace.move_block",
                 WorkspaceOp::CloseBlockLeaf { .. } => "workspace.close_block_leaf",
+                WorkspaceOp::UpdateBlock { .. } => "workspace.update_block",
             },
         },
         Command::Agent(req) => match req {
@@ -679,9 +731,10 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             | ClientRequest::Update { .. }
             | ClientRequest::History { .. }
             | ClientRequest::ReadResource { .. } => "terminal.list",
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::TakeControl => {
-                "agent.pty_confirm.respond"
-            }
+            ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
+            | ClientRequest::Interrupt
+            | ClientRequest::TakeControl => "agent.pty_confirm.respond",
             ClientRequest::Open(_)
             | ClientRequest::OpenWithDiskHistory(_)
             | ClientRequest::OpenSsh { .. }
@@ -696,14 +749,32 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             | ClientRequest::Shutdown
             | ClientRequest::File(_) => "terminal.open",
         },
+        Command::Host { op, .. } => match op.as_str() {
+            "write_file" | "create_file_new" | "create_dir" | "rename" | "remove" | "copy_path" => {
+                "terminal.open"
+            }
+            _ => "api.list",
+        },
+        Command::SubscribeAppEvents | Command::UnsubscribeAppEvents | Command::RuntimeStatus => {
+            "api.list"
+        }
+        Command::GuiOpen { .. } | Command::BrowserOpen { .. } | Command::Preview { .. } => {
+            "terminal.open"
+        }
     };
     required_scopes(method_name).and_then(|scopes| scopes.first().copied())
 }
 
 pub fn default_capabilities() -> Vec<String> {
     vec![
+        "v4".into(),
+        "v3-fallback".into(),
         "v3".into(),
-        "v2-fallback".into(),
+        "hello".into(),
+        "workspace-events".into(),
+        "app-callbacks".into(),
+        "geometry-rev-pointer".into(),
+        "host-rpc".into(),
         "surface-v3".into(),
         "api".into(),
         "terminal".into(),
@@ -714,6 +785,7 @@ pub fn default_capabilities() -> Vec<String> {
         "pty-auth".into(),
         "resume".into(),
         "plugin".into(),
+        "patch".into(),
     ]
 }
 

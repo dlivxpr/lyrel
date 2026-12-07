@@ -1,19 +1,14 @@
 use crate::ui::theme_transition;
-use gpui_kit::component::ActiveTheme;
-use gpui_kit::{
-    App, Background, Hsla, Menu, MenuItem, OsAction, SystemMenuType, Window,
-    WindowBackgroundAppearance, linear_color_stop, linear_gradient, rgb,
-};
+use gpui_kit::{App, Menu, MenuItem, OsAction, SystemMenuType, Window, WindowBackgroundAppearance};
 
-use lyrel_core::core::config::WindowBackdrop;
-use lyrel_terminal::view::{
+use crate::ui::keymap::{
     ClearScrollback, CopyText, CutText, PasteText, RedoEdit, SelectAll, UndoEdit,
 };
+use lyrel_foundation::core::config::WindowBackdrop;
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_ui_base::presets;
-use lyrel_ui_base::presets::Fill;
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
 
@@ -37,10 +32,6 @@ pub(crate) fn set_menus(cx: &mut App) {
             MenuItem::action(t(L10nKey::AppMenuNewTab), NewTab),
             MenuItem::action(t(L10nKey::AppMenuNewWorkspace), NewWorkspace),
             MenuItem::action(t(L10nKey::AppMenuNewWorktreeTab), NewWorktreeTab),
-            MenuItem::action(
-                crate::ui::legacy_sessions::menu_name(),
-                crate::ui::legacy_sessions::OpenLegacySessions,
-            ),
             MenuItem::separator(),
             // SSH is one of the reasons to pick lyrel and it had no entry in the
             // menu bar at all — the only routes were ⌘P and Settings, both of
@@ -150,7 +141,7 @@ pub(crate) fn set_menus(cx: &mut App) {
 /// equivalent string is corrected to the control character it means.
 ///
 /// Pure function so the table is unit-testable on every platform.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn native_menu_key_equivalent_fix(key: &str) -> Option<&'static str> {
     match key {
         "enter" => Some("\r"),
@@ -190,14 +181,23 @@ fn fix_native_menu_key_equivalents() {
 }
 
 fn window_menu_items(cx: &App) -> Vec<MenuItem> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     let order = crate::ui::windows::menu_order(cx);
     let store = lyrel_ui_base::session::WorkspaceStore::all(cx);
 
-    let slot_action = crate::ui::tab_strip::select_workspace_action;
+    let slot_action = |index: usize| -> Option<Box<dyn gpui_kit::Action>> {
+        Some(match index {
+            0 => Box::new(SelectWorkspace1),
+            1 => Box::new(SelectWorkspace2),
+            2 => Box::new(SelectWorkspace3),
+            3 => Box::new(SelectWorkspace4),
+            4 => Box::new(SelectWorkspace5),
+            5 => Box::new(SelectWorkspace6),
+            6 => Box::new(SelectWorkspace7),
+            7 => Box::new(SelectWorkspace8),
+            8 => Box::new(SelectWorkspace9),
+            _ => return None,
+        })
+    };
 
     let mut items = vec![
         MenuItem::action(t(L10nKey::AppMenuMinimize), MinimizeWindow),
@@ -209,20 +209,15 @@ fn window_menu_items(cx: &App) -> Vec<MenuItem> {
     // number and its shortcut, so it cannot move when a window closes (#760).
     // A closed one says so with its age instead.
     for (i, (id, open)) in order.iter().enumerate() {
-        let Some(workspace) = store.get(*id) else {
+        if store.get(*id).is_none() {
             continue;
-        };
+        }
         let Some(action) = slot_action(i) else { break };
-        let name = crate::ui::machine_mirror::display_name(cx, workspace)
-            .unwrap_or_else(|| t(L10nKey::WindowUntitled).to_string());
+        let name = t(L10nKey::WindowUntitled).to_string();
         let label = if *open {
             name
         } else {
-            format!(
-                "{}  —  {}",
-                name,
-                crate::ui::home::relative_time(now, workspace.last_active)
-            )
+            format!("{name} (closed)")
         };
         items.push(MenuItem::Action {
             name: label.into(),
@@ -241,61 +236,6 @@ fn window_menu_items(cx: &App) -> Vec<MenuItem> {
     items
 }
 
-pub(crate) fn window_background(bg: &presets::ActiveBackground) -> Background {
-    window_background_with_alpha(bg, bg.opacity.unwrap_or(1.0))
-}
-
-/// The same preset fill with the alpha channel forced to 1 — used by the
-/// settings overlay, which must stay opaque (workspace translucency must
-/// never show through it) while still rendering the preset's gradient
-/// design instead of collapsing to a flat solid color.
-pub(crate) fn window_background_opaque(bg: &presets::ActiveBackground) -> Background {
-    window_background_with_alpha(bg, 1.0)
-}
-
-/// The workspace's own fill: the preset at whatever alpha the window opacity
-/// and backdrop material asked for.
-pub(crate) fn workspace_background(cx: &App) -> Background {
-    match cx.try_global::<presets::ActiveBackground>() {
-        Some(bg) => window_background(bg),
-        None => cx.theme().background.into(),
-    }
-}
-
-/// The fill for a full-window overlay (settings, the opened file, the diff
-/// view). Always opaque: the overlay covers the whole workspace, so window
-/// translucency and the backdrop material must stop at it instead of showing
-/// desktop through its text. Overlays pair this with
-/// `app::overlay_surface_layers`, because their own opaque fill hides the
-/// theme background image the workspace root paints beneath them.
-pub(crate) fn overlay_background(cx: &App) -> Background {
-    match cx.try_global::<presets::ActiveBackground>() {
-        Some(bg) => window_background_opaque(bg),
-        None => cx.theme().background.alpha(1.0).into(),
-    }
-}
-
-fn window_background_with_alpha(bg: &presets::ActiveBackground, alpha: f32) -> Background {
-    let stop = |c: u32| -> Hsla {
-        let mut h: Hsla = rgb(c).into();
-        h.a = alpha;
-        h
-    };
-    match bg.fill {
-        Fill::Solid(c) => stop(c).into(),
-        Fill::Vertical { top, bottom } => linear_gradient(
-            180.,
-            linear_color_stop(stop(top), 0.),
-            linear_color_stop(stop(bottom), 1.),
-        ),
-        Fill::Horizontal { left, right } => linear_gradient(
-            90.,
-            linear_color_stop(stop(left), 0.),
-            linear_color_stop(stop(right), 1.),
-        ),
-    }
-}
-
 /// Default background alpha used while a backdrop material is active and
 /// neither the theme nor the config overrides the opacity — a fully opaque
 /// fill would hide the material behind it.
@@ -307,16 +247,16 @@ pub(crate) const SYSTEM_MATERIAL_OPACITY: f32 = 0.82;
 /// and drives the native attributes for it itself — see `ui::backdrop` — so
 /// the Acrylic setting and its build fallback survive the migration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// The DWM-material variants exist only for Windows builds and the tests that
-// exercise the fallback tables on every platform; elsewhere they are never
-// constructed, and gating the variants out would split every match on them.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) enum BackdropAppearance {
+    #[cfg(target_os = "windows")]
     Opaque,
     Transparent,
     Blurred,
+    #[cfg(target_os = "windows")]
     MicaBackdrop,
+    #[cfg(target_os = "windows")]
     MicaAltBackdrop,
+    #[cfg(target_os = "windows")]
     AcrylicBackdrop,
 }
 
@@ -329,11 +269,15 @@ impl BackdropAppearance {
     /// rendering, so the carrier is behaviourally neutral.
     pub(crate) fn as_gpui(self) -> WindowBackgroundAppearance {
         match self {
+            #[cfg(target_os = "windows")]
             Self::Opaque => WindowBackgroundAppearance::Opaque,
             Self::Transparent => WindowBackgroundAppearance::Transparent,
             Self::Blurred => WindowBackgroundAppearance::Blurred,
+            #[cfg(target_os = "windows")]
             Self::MicaBackdrop => WindowBackgroundAppearance::MicaBackdrop,
+            #[cfg(target_os = "windows")]
             Self::MicaAltBackdrop => WindowBackgroundAppearance::MicaAltBackdrop,
+            #[cfg(target_os = "windows")]
             Self::AcrylicBackdrop => WindowBackgroundAppearance::Transparent,
         }
     }
@@ -342,28 +286,23 @@ impl BackdropAppearance {
     /// of plain transparency — the set `material_active` used to match on the
     /// gpui enum, Acrylic included.
     pub(crate) fn is_material(self) -> bool {
-        matches!(
-            self,
-            Self::Blurred | Self::MicaBackdrop | Self::MicaAltBackdrop | Self::AcrylicBackdrop
-        )
+        #[cfg(target_os = "windows")]
+        {
+            matches!(
+                self,
+                Self::Blurred | Self::MicaBackdrop | Self::MicaAltBackdrop | Self::AcrylicBackdrop
+            )
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            matches!(self, Self::Blurred)
+        }
     }
 }
 
-/// The native attribute writes a Windows window needs for a target material,
-/// beyond what the published backend's `set_background_appearance` already
-/// did. Two attribute groups decide what shows behind the window, and the
-/// backend never cleans the group it did not just set:
-///
-/// - the WCA accent (`SetWindowCompositionAttribute`), which the backend sets
-///   for `Opaque`/`Transparent`/`Blurred` but never disables for a DWM
-///   material — a live accent keeps DWM from honoring the backdrop type;
-/// - `DWMWA_SYSTEMBACKDROP_TYPE` (`DwmSetWindowAttribute`), which the backend
-///   sets for Mica/Mica Alt but never clears on the way back to a WCA
-///   appearance, and which has no Acrylic value in the published enum at all.
-///
 /// What the app's native sync must do to the WCA accent (`WCA_ACCENT_POLICY`)
 /// after `gpui`'s `set_background_appearance` has run.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WcaPolicy {
     /// Leave whatever `gpui` just wrote (`Opaque`/`Transparent`, or pre-22H2 `Blurred`).
@@ -376,7 +315,7 @@ pub(crate) enum WcaPolicy {
     EnableAcrylic,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MaterialPlan {
     /// How `WCA_ACCENT_POLICY` should be adjusted after `gpui` runs.
@@ -392,7 +331,7 @@ pub(crate) struct MaterialPlan {
     pub(crate) refresh_frame: bool,
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 impl MaterialPlan {
     pub(crate) const NOOP: Self = Self {
         wca: WcaPolicy::Keep,
@@ -402,23 +341,19 @@ impl MaterialPlan {
 }
 
 /// `DWM_SYSTEMBACKDROP_TYPE` values (dwmapi.h): off, Mica, Acrylic, Mica Alt.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) const DWMSBT_NONE: u32 = 1;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) const DWMSBT_MAINWINDOW: u32 = 2;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) const DWMSBT_TRANSIENTWINDOW: u32 = 3;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) const DWMSBT_TABBEDWINDOW: u32 = 4;
 
-/// Pure function so the plan table is unit-testable on every platform.
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) fn material_plan(target: BackdropAppearance, build: u32) -> MaterialPlan {
     use BackdropAppearance::*;
     if build < 22_621 {
-        // No DWMWA_SYSTEMBACKDROP_TYPE below Windows 11 22H2: nothing was ever
-        // settable, so nothing needs clearing, and the appearance table has
-        // already fallen back to the WCA family.
         return MaterialPlan::NOOP;
     }
     match target {
@@ -432,17 +367,11 @@ pub(crate) fn material_plan(target: BackdropAppearance, build: u32) -> MaterialP
             refresh_frame: true,
         },
         Blurred => MaterialPlan {
-            // Clear any DWM system backdrop (including the DWMSBT_TRANSIENTWINDOW
-            // that `gpui-fast` 0.1.16 sets for `Blurred`), then apply classic WCA
-            // acrylic so `Blur` stays distinct from `Acrylic` and blurs live.
             wca: WcaPolicy::EnableAcrylic,
             dwmsbt: Some(DWMSBT_NONE),
             refresh_frame: true,
         },
         Opaque | Transparent => MaterialPlan {
-            // The backend's WCA arms leave a previously set DWMSBT untouched;
-            // without clearing it the old Mica/acrylic keeps fighting the
-            // accent that was just requested.
             wca: WcaPolicy::Keep,
             dwmsbt: Some(DWMSBT_NONE),
             refresh_frame: true,
@@ -453,9 +382,8 @@ pub(crate) fn material_plan(target: BackdropAppearance, build: u32) -> MaterialP
 /// Maps the requested backdrop to the window appearance, falling back
 /// down the chain when the OS build predates a material: Mica needs Windows
 /// 11 22H2 (build 22621), acrylic needs 1809 (build 17763); below that plain
-/// translucency is the best Windows can do. Pure function so the fallback
-/// table is unit-testable on every platform.
-#[cfg(any(target_os = "windows", test))]
+/// translucency is the best Windows can do.
+#[cfg(target_os = "windows")]
 pub(crate) fn windows_background_appearance(
     backdrop: WindowBackdrop,
     blur: bool,
@@ -496,11 +424,8 @@ pub(crate) fn windows_background_appearance(
         }
         WindowBackdrop::Acrylic => {
             if build >= 22_621 {
-                // Native acrylic (DWMSBT_TRANSIENTWINDOW) on Windows 11 22H2+,
-                // applied by the app itself — see `ui::backdrop`.
                 BackdropAppearance::AcrylicBackdrop
             } else if build >= 17_763 {
-                // Classic WCA acrylic (ACCENT_ENABLE_ACRYLICBLURBEHIND).
                 BackdropAppearance::Blurred
             } else {
                 BackdropAppearance::Transparent
@@ -508,40 +433,6 @@ pub(crate) fn windows_background_appearance(
         }
         WindowBackdrop::Off => BackdropAppearance::Transparent,
     }
-}
-
-/// The backdrop presets actually worth offering on a given Windows build.
-/// Mica, Mica Alt and native acrylic all need Windows 11 22H2 (22621); below
-/// that every one of them collapses onto the same classic WCA blur that
-/// `Blur` already offers, so listing them would present several choices that
-/// render identically — hiding them beats misrepresenting them. Below 1809
-/// (17763) there is no blur API at all, so only plain translucency is left.
-/// Pure function so the table is unit-testable on every platform.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn supported_backdrops_for(build: u32) -> &'static [WindowBackdrop] {
-    if build >= 22_621 {
-        &[
-            WindowBackdrop::Auto,
-            WindowBackdrop::Blur,
-            WindowBackdrop::Mica,
-            WindowBackdrop::MicaAlt,
-            WindowBackdrop::Acrylic,
-            WindowBackdrop::Off,
-        ]
-    } else if build >= 17_763 {
-        &[
-            WindowBackdrop::Auto,
-            WindowBackdrop::Blur,
-            WindowBackdrop::Off,
-        ]
-    } else {
-        &[WindowBackdrop::Auto, WindowBackdrop::Off]
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn supported_backdrops() -> &'static [WindowBackdrop] {
-    supported_backdrops_for(windows_build_number())
 }
 
 #[cfg(target_os = "windows")]
@@ -625,57 +516,6 @@ pub(crate) fn default_window_opacity(backdrop: WindowBackdrop, blur: bool) -> f3
     }
 }
 
-/// Tint above the shared workspace background, not another native material.
-/// Any translucent window needs translucent sidebars: that includes plain
-/// transparency, Windows Auto with an opacity override, and macOS native blur.
-/// Preserves the pre-upgrade Windows tint budget. Controlled native black/white
-/// samples match Pre 0.3.10 and Fast 0.1.13 at opacity 0.88, but do not prove the
-/// historical 85% transmission claim.
-/// With an opaque window the original semantic surface remains fully opaque.
-/// `theme.sidebar` itself stays solid for components on the settings overlay.
-/// <https://github.com/dlivxpr/lyrel/blob/17399facb2f5f0db5e47409b618576b299e9fdc6/docs/design-system.md#L355-L364>
-pub(crate) fn workspace_surface_color(cx: &App) -> Hsla {
-    translucent_surface(cx.theme().sidebar, cx)
-}
-
-/// The left tab rail's fill: the one tinted surface in the workspace (see
-/// `Neutrals::rail`), with the same translucency rule as
-/// [`workspace_surface_color`].
-pub(crate) fn rail_surface_color(cx: &App) -> Hsla {
-    let base: Hsla = rgb(cx.global::<presets::Surfaces>().rail.base).into();
-    translucent_surface(base, cx)
-}
-
-fn translucent_surface(base: Hsla, cx: &App) -> Hsla {
-    let Some(opacity) = cx
-        .try_global::<presets::ActiveBackground>()
-        .and_then(|bg| bg.opacity)
-        .filter(|opacity| *opacity < 1.0)
-    else {
-        return base;
-    };
-    let tint_alpha = if cfg!(target_os = "windows") {
-        0.15 * (1.0 - opacity)
-    } else {
-        0.15
-    };
-    base.alpha(tint_alpha)
-}
-
-/// The backdrop presets offered in the settings dropdown: everything the
-/// current build supports, plus the stored value even if it is not
-/// supported here (e.g. Mica synced from a newer machine) — so the label
-/// always matches what the window actually resolves to instead of quietly
-/// showing "Auto" while a fallback appearance is applied.
-#[cfg(target_os = "windows")]
-pub(crate) fn backdrop_options(current: WindowBackdrop) -> Vec<WindowBackdrop> {
-    let mut list = supported_backdrops().to_vec();
-    if !list.contains(&current) {
-        list.push(current);
-    }
-    list
-}
-
 /// The window's background alpha: the config override, else the theme's,
 /// else the backdrop's default.
 fn effective_window_opacity(config: &Config, theme: &presets::Theme, blur: bool) -> f32 {
@@ -685,18 +525,7 @@ fn effective_window_opacity(config: &Config, theme: &presets::Theme, blur: bool)
         .unwrap_or_else(|| default_window_opacity(config.window_backdrop, blur))
 }
 
-/// What a window is actually handed: the resolved backdrop, except that on
-/// Windows a fully opaque fill over no DWM material is reported as
-/// `Opaque`.
-///
-/// gpui only rasterizes ClearType (subpixel) glyphs into an `Opaque` window
-/// — subpixel coverage cannot be alpha-blended onto whatever is behind a
-/// translucent one — so asking for `Transparent` (or the WCA blur) while
-/// painting every pixel at alpha 1 silently drops every glyph to grayscale
-/// antialiasing for nothing: nothing behind the window can show through
-/// anyway (#1120). The DWM materials (Mica / Mica Alt / Acrylic) are left as
-/// they are: switching away from one through `Opaque` would not clear the
-/// system backdrop type, and they default to a translucent fill regardless.
+#[cfg(target_os = "windows")]
 pub(crate) fn windows_window_appearance(
     resolved: BackdropAppearance,
     opacity: f32,
@@ -711,56 +540,27 @@ pub(crate) fn windows_window_appearance(
 
 fn window_appearance(backdrop: WindowBackdrop, blur: bool, opacity: f32) -> BackdropAppearance {
     let resolved = resolved_background_appearance(backdrop, blur);
-    if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    {
         windows_window_appearance(resolved, opacity)
-    } else {
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = opacity;
         resolved
     }
 }
 
-/// The appearance the app's material state currently resolves to — the value
-/// `apply_theme` applies to every window, `sync_window_backdrop` applies to a
-/// freshly opened one, and `replay_window_backdrop` re-applies after a
-/// lifecycle event that can drop the window's native material state.
-pub(crate) fn resolved_window_backdrop(cx: &App) -> BackdropAppearance {
-    let config = cx.global::<Config>();
-    let theme = presets::by_id(cx, &effective_preset_id(cx));
-    let blur = config.window_blur.unwrap_or(theme.blur);
-    let opacity = effective_window_opacity(config, &theme, blur);
-    window_appearance(config.window_backdrop, blur, opacity)
-}
-
-pub(crate) fn background_appearance(cx: &App) -> WindowBackgroundAppearance {
-    resolved_window_backdrop(cx).as_gpui()
-}
-
-/// The appearance last handed to each live window, so `apply_theme` can skip
-/// a `set_background_appearance` that would change nothing.
-///
-/// Worth the bookkeeping because the call is no longer cheap: with a DWM
-/// material selected, gpui answers it by re-setting
-/// `DWMWA_SYSTEMBACKDROP_TYPE` and the app's own sync
-/// (`ui::backdrop::sync_native_material`) forces a non-client frame
-/// recalculation (`SetWindowPos` with `SWP_FRAMECHANGED`). `apply_theme` runs
-/// on *every* `Config` mutation in *every* window, so dragging the opacity
-/// slider — which never changes the appearance — would otherwise recalc the
-/// frame once per mouse-move sample and visibly stutter the drag.
 #[derive(Default)]
 struct AppliedAppearance(std::collections::HashMap<gpui_kit::WindowId, BackdropAppearance>);
 
 impl gpui_kit::Global for AppliedAppearance {}
 
-/// Records `appearance` as what `window` was last handed and reports the
-/// previous record. Entries for closed windows are dropped first: window ids
-/// come from a slotmap and are reused, so a stale entry could otherwise
-/// suppress the very first call for a brand-new window.
 fn record_applied_appearance(
     window: &Window,
     appearance: BackdropAppearance,
     cx: &mut App,
 ) -> Option<BackdropAppearance> {
-    #[cfg(target_os = "windows")]
-    note_window_scale(window, window.scale_factor(), cx);
     let id = window.window_handle().window_id();
     let live: std::collections::HashSet<gpui_kit::WindowId> =
         cx.windows().iter().map(|w| w.window_id()).collect();
@@ -769,8 +569,6 @@ fn record_applied_appearance(
     applied.0.insert(id, appearance)
 }
 
-/// Records `appearance` for `window` and reports whether it differs from
-/// what that window was last given.
 fn take_appearance_change(window: &Window, appearance: BackdropAppearance, cx: &mut App) -> bool {
     let id = window.window_handle().window_id();
     if cx
@@ -783,126 +581,18 @@ fn take_appearance_change(window: &Window, appearance: BackdropAppearance, cx: &
     record_applied_appearance(window, appearance, cx) != Some(appearance)
 }
 
-/// Hands the window the gpui carrier for `appearance` and, on Windows, brings
-/// the two native attribute groups (WCA accent, DWM system backdrop) in line
-/// with it — the cleanup and Acrylic selection the published backend does not
-/// do. Single choke point so a window can never carry half a material switch.
 pub(crate) fn apply_window_backdrop(window: &Window, appearance: BackdropAppearance) {
     window.set_background_appearance(appearance.as_gpui());
     #[cfg(target_os = "windows")]
     crate::ui::backdrop::sync_native_material(window, appearance, windows_build_number());
 }
 
-/// Hands `appearance` to the window unless the record already matches —
-/// unless `replay` forces the hand-off. A lifecycle event (activation, a DPI
-/// change) can drop the window's native material state while the resolved
-/// value stays the same, and the change gate would swallow exactly the
-/// re-apply that is needed; `replay` distinguishes that case from a true
-/// appearance change. Returns whether the window was actually handed the
-/// appearance, i.e. whether the native writes ran.
-fn apply_backdrop_gated(
-    window: &Window,
-    appearance: BackdropAppearance,
-    replay: bool,
-    cx: &mut App,
-) -> bool {
-    if take_appearance_change(window, appearance, cx) || replay {
+fn apply_backdrop_gated(window: &Window, appearance: BackdropAppearance, cx: &mut App) -> bool {
+    if take_appearance_change(window, appearance, cx) {
         apply_window_backdrop(window, appearance);
         return true;
     }
     false
-}
-
-/// Applies the currently resolved backdrop to a freshly opened window. Its
-/// creation options only carry the gpui carrier (`background_appearance`), so
-/// without this a window that opens without its own `apply_theme` pass — the
-/// settings window — would keep the carrier's WCA accent instead of the
-/// configured material. Cached per window, so repeat calls cost nothing.
-/// Returns whether the window was handed the appearance.
-pub(crate) fn sync_window_backdrop(window: &Window, cx: &mut App) -> bool {
-    let appearance = resolved_window_backdrop(cx);
-    apply_backdrop_gated(window, appearance, false, cx)
-}
-
-/// Replays the currently resolved backdrop onto a live window after an event
-/// that can silently drop the native material state — an activation change or
-/// a DPI change. The resolved value did not change (the *window's* state
-/// did), so the change gate must not decide here. Windows-only: the
-/// app-owned material (`ui::backdrop`) and the DWM drift this counters exist
-/// there; other platforms keep the appearance their compositor already
-/// holds, so their windows are left alone. Returns whether the native writes
-/// ran.
-pub(crate) fn replay_window_backdrop(window: &Window, cx: &mut App) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let appearance = resolved_window_backdrop(cx);
-        apply_backdrop_gated(window, appearance, true, cx)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (window, cx);
-        false
-    }
-}
-
-/// The scale factor each live window was last seen with, so the bounds
-/// observer can tell a DPI change from a plain move or resize.
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct WindowBackdropScales(std::collections::HashMap<gpui_kit::WindowId, f32>);
-
-#[cfg(target_os = "windows")]
-impl gpui_kit::Global for WindowBackdropScales {}
-
-/// Records `scale` for `window` and reports whether it changed. The first
-/// observation only establishes the baseline and reports no change: a freshly
-/// opened window was already handed its appearance, so there is nothing to
-/// restore yet.
-///
-/// The bounds observer runs this on every `WM_SIZE`/`WM_MOVE` — once per
-/// mouse-move while the window is dragged — so the unchanged case is decided
-/// by one map lookup with no allocation; the pruning collect (same
-/// slotmap-reuse discipline as `record_applied_appearance`) only runs when
-/// the scale actually moved or the window is first seen.
-#[cfg(target_os = "windows")]
-fn note_window_scale(window: &Window, scale: f32, cx: &mut App) -> bool {
-    let id = window.window_handle().window_id();
-    // Fast path first: an unchanged scale is one borrowed lookup, no
-    // allocation, and the borrow ends before the collect below needs `cx`.
-    let previous = cx
-        .try_global::<WindowBackdropScales>()
-        .and_then(|scales| scales.0.get(&id).copied());
-    if previous == Some(scale) {
-        return false;
-    }
-    let live: std::collections::HashSet<gpui_kit::WindowId> =
-        cx.windows().iter().map(|w| w.window_id()).collect();
-    let scales = cx.default_global::<WindowBackdropScales>();
-    scales.0.retain(|known, _| live.contains(known));
-    scales.0.insert(id, scale).is_some()
-}
-
-/// Replays the material when — and only when — the window's scale factor
-/// just changed. A DPI change (a move onto a display with a different one
-/// arrives as `WM_DPICHANGED`) recreates the window's frame and can drop the
-/// native material, while a plain move or resize keeps it — and must not
-/// re-run the DWM writes once per `WM_SIZE`/`WM_MOVE`, the same drag stutter
-/// the appearance cache exists to prevent. Returns whether the replay ran.
-/// Windows-only for the same reason as `replay_window_backdrop`.
-pub(crate) fn replay_window_backdrop_on_scale_change(window: &Window, cx: &mut App) -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let scale = window.scale_factor();
-        if note_window_scale(window, scale, cx) {
-            return replay_window_backdrop(window, cx);
-        }
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = (window, cx);
-        false
-    }
 }
 
 /// Install the configured preset as the live theme: the native appearance,
@@ -920,11 +610,6 @@ pub(crate) fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
         lyrel_ui_base::presentation::refresh_system_appearance(cx);
     }
     let theme = presets::by_id(cx, &lyrel_ui_base::presentation::effective_preset_id(cx));
-    // Cache the mode beside the machine tree: the daemon is a separate process
-    // and reads it back when it spawns a Windows pane, where ConPTY drops an
-    // OSC 11 background query before lyrel's emulator can answer it. Derived
-    // state, so it deliberately stays out of the user's `config.json`.
-    crate::core::machine::note_appearance(theme.dark);
     let config = cx.global::<Config>();
     let blur = config.window_blur.unwrap_or(theme.blur);
     // A material needs some translucency to be visible; without an explicit
@@ -939,14 +624,14 @@ pub(crate) fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
 
     if let Some(window) = window.as_deref_mut() {
         let appearance = window_appearance(backdrop, blur, fill_opacity);
-        apply_backdrop_gated(window, appearance, false, cx);
+        apply_backdrop_gated(window, appearance, cx);
         // Opacity, blur and backdrop are app-wide settings, but they are
         // changed from whichever window the settings page is in — its own,
         // now. Hand the same appearance to every other window too. The one
         // being updated refuses a nested update, and was handled above.
         for other in cx.windows() {
             let _ = other.update(cx, |_, window, cx| {
-                apply_backdrop_gated(window, appearance, false, cx);
+                apply_backdrop_gated(window, appearance, cx);
             });
         }
     }
@@ -969,31 +654,7 @@ pub(crate) fn apply_theme(mut window: Option<&mut Window>, cx: &mut App) {
     }
 }
 
-pub(crate) use lyrel_ui_base::presentation::{
-    effective_preset_id, floating_surface, hairline, note_system_appearance,
-    refresh_system_appearance, system_dark,
-};
-
-pub(crate) fn tabular_figures() -> gpui_kit::FontFeatures {
-    gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]))
-}
-
-/// The v4 primary button: an inverted neutral — body ink as the fill, the
-/// surface it sits on as the label — rather than the accent, which stays with
-/// focus and the things that are on. `surface` is the opaque fill under the
-/// button, so the label reads as cut out of it. Disabled, gpui-component
-/// drops the fill to 15% of itself, the faint well the rest of v4 uses.
-pub(crate) fn inverted_button(
-    surface: Hsla,
-    cx: &App,
-) -> gpui_kit::component::button::ButtonCustomVariant {
-    let ink = cx.theme().foreground;
-    gpui_kit::component::button::ButtonCustomVariant::new(cx)
-        .color(ink)
-        .foreground(surface)
-        .hover(ink.blend(surface.opacity(0.14)))
-        .active(ink.blend(surface.opacity(0.24)))
-}
+pub(crate) use lyrel_ui_base::presentation::refresh_system_appearance;
 
 pub(crate) fn apply_cursor_hide_mode(cx: &mut App) {
     let mode = if cx.global::<Config>().mouse_hide_while_typing {
@@ -1030,27 +691,11 @@ fn sync_native_appearance(dark: Option<bool>) {
 #[cfg(not(target_os = "macos"))]
 fn sync_native_appearance(_dark: Option<bool>) {}
 
-/// The text view's style for rendered Markdown, wherever lyrel shows it.
-///
-/// Inline `code` gets a faint neutral fill. The text view's own default is the
-/// theme's `accent`, which lyrel also paints selection with, so every code span
-/// read as selected text.
-pub(crate) fn markdown_style(cx: &gpui_kit::App) -> gpui_kit::component::text::TextViewStyle {
-    gpui_kit::component::text::TextViewStyle::default().inline_code(gpui_kit::HighlightStyle {
-        background_color: Some(cx.theme().foreground.opacity(0.08)),
-        ..Default::default()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
-    use gpui_kit::component::Theme;
-    use gpui_kit::px;
-    #[cfg(target_os = "windows")]
-    use gpui_kit::{Styled, point};
-    use lyrel_ui_base::presentation::SystemAppearance;
+    use lyrel_ui_base::presentation::{SystemAppearance, effective_preset_id, system_dark};
 
     #[gpui_kit::test]
     fn effective_preset_follows_the_cached_system_appearance(cx: &mut TestAppContext) {
@@ -1072,564 +717,6 @@ mod tests {
 
             cx.global_mut::<Config>().theme_follow_system = false;
             assert_eq!(effective_preset_id(cx), Config::default().theme_preset);
-        });
-    }
-
-    #[cfg(target_os = "windows")]
-    #[gpui_kit::test]
-    fn sidebars_preserve_desktop_transmission_in_the_windows_frame(cx: &mut TestAppContext) {
-        let (app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
-        vcx.update(|window, cx| {
-            // Match the production window: only LyrelApp supplies the background.
-            window
-                .root::<gpui_kit::component::Root>()
-                .flatten()
-                .unwrap()
-                .update(cx, |root, _| {
-                    root.style().background = Some(gpui_kit::transparent_black().into());
-                });
-            cx.global_mut::<Config>().window_opacity = Some(0.88);
-            apply_theme(Some(window), cx);
-        });
-        app.update(&mut vcx, |app, cx| {
-            app.right_panel_visible = true;
-            cx.notify();
-        });
-        vcx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            let viewport = window.viewport_size();
-            let scale = window.scale_factor();
-            let quads = window.painted_quads();
-            for x in [50., viewport.width.as_f32() - 50.] {
-                let sample = point(
-                    gpui_kit::ScaledPixels(x * scale),
-                    gpui_kit::ScaledPixels((viewport.height.as_f32() - 100.) * scale),
-                );
-                // gpui-pre-windows 0.3.9 adds destination alpha (ONE), rather
-                // than attenuating it. Observe the actual frame, not just a token.
-                let alpha: f32 = quads
-                    .iter()
-                    .filter(|quad| {
-                        quad.bounds.contains(&sample) && quad.content_mask.bounds.contains(&sample)
-                    })
-                    .filter_map(|quad| quad.background.as_solid())
-                    .map(|fill| fill.a)
-                    .sum();
-                let desktop = 1. - alpha.min(1.);
-                assert!(
-                    (desktop - 0.102).abs() < 0.001,
-                    "sidebar at x={x} transmits {desktop}, expected 85% of the terminal's 12%"
-                );
-            }
-        });
-    }
-
-    #[gpui_kit::test]
-    fn workspace_surfaces_follow_window_opacity_not_the_material_picker(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        cx.update(|cx| {
-            let theme = presets::builtins().remove(0);
-            cx.set_global(theme.surfaces());
-            cx.set_global(Config::default());
-            // Auto and Off can both carry an explicitly translucent window;
-            // macOS also uses Auto with its local blur switch. None may leave
-            // either large sidebar opaque over the shared window background.
-            for backdrop in [
-                WindowBackdrop::Auto,
-                WindowBackdrop::Off,
-                WindowBackdrop::Blur,
-                WindowBackdrop::Mica,
-                WindowBackdrop::MicaAlt,
-                WindowBackdrop::Acrylic,
-            ] {
-                for blur in [false, true] {
-                    let config = cx.global_mut::<Config>();
-                    config.window_backdrop = backdrop;
-                    config.window_blur = Some(blur);
-                    for opacity in [0.2, 0.82, 0.999] {
-                        cx.set_global(presets::ActiveBackground {
-                            fill: theme.background.clone(),
-                            opacity: Some(opacity),
-                            image: None,
-                        });
-                        for fill in [workspace_surface_color(cx), rail_surface_color(cx)] {
-                            assert!(
-                                (0.0..=0.2).contains(&fill.a),
-                                "{backdrop:?}, blur={blur}, opacity={opacity}: sidebar hides the native background"
-                            );
-                        }
-                    }
-                    for opacity in [None, Some(1.0)] {
-                        cx.set_global(presets::ActiveBackground {
-                            fill: theme.background.clone(),
-                            opacity,
-                            image: None,
-                        });
-                        assert_eq!(workspace_surface_color(cx).a, 1.0);
-                        assert_eq!(rail_surface_color(cx).a, 1.0);
-                    }
-                }
-            }
-            // These are workspace-only projections. Components over an opaque
-            // settings/overlay surface must retain their solid theme token.
-            assert_eq!(cx.theme().sidebar.a, 1.0);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn profile_match_ink_clears_the_real_list_backgrounds(cx: &mut TestAppContext) {
-        let (_app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
-        fn packed(color: Hsla) -> u32 {
-            let [r, g, b] = lyrel_ui_base::palette::hsla_to_rgb(color);
-            (r as u32) << 16 | (g as u32) << 8 | b as u32
-        }
-        let warm = presets::Theme {
-            id: "search-highlight-warm".into(),
-            name: "Search Highlight Warm".into(),
-            dark: false,
-            background: presets::Fill::Solid(0xf4ecdf),
-            foreground: 0x27313a,
-            accent: 0xb4501e,
-            caret: None,
-            selection: None,
-            opacity: None,
-            blur: false,
-            image: None,
-            ansi16: presets::builtins().remove(0).ansi16,
-            syntax: None,
-            path: None,
-        };
-        vcx.update(|_, cx| {
-            let mut themes = presets::all(cx);
-            themes.push(warm);
-            cx.set_global(presets::Themes(themes));
-        });
-        for preset in ["light", "dark", "search-highlight-warm"] {
-            vcx.update(|window, cx| {
-                cx.global_mut::<Config>().theme_preset = preset.to_owned();
-                apply_theme(Some(window), cx);
-                let theme = Theme::global(cx);
-                let ink = packed(theme.list_highlight_foreground);
-                // The popover behind every unselected row and the choice fill
-                // behind the keyboard row are the two surfaces the list paints.
-                for (surface, color) in [
-                    ("popover", theme.popover),
-                    ("keyboard row", *theme.tokens.accent),
-                ] {
-                    assert!(
-                        presets::contrast(ink, packed(color)) >= 4.5 - 0.01,
-                        "{preset}: match ink {ink:#08x} is unreadable on the {surface} {:#08x}",
-                        packed(color)
-                    );
-                }
-            });
-        }
-    }
-
-    #[test]
-    fn opacity_overrides_keep_their_precedence_when_material_changes() {
-        let mut theme = presets::builtins().remove(0);
-        theme.opacity = Some(0.61);
-        let mut config = Config::default();
-        for backdrop in [
-            WindowBackdrop::Auto,
-            WindowBackdrop::Off,
-            WindowBackdrop::Mica,
-        ] {
-            config.window_backdrop = backdrop;
-            for blur in [false, true] {
-                config.window_opacity = None;
-                assert_eq!(effective_window_opacity(&config, &theme, blur), 0.61);
-                config.window_opacity = Some(0.37);
-                assert_eq!(effective_window_opacity(&config, &theme, blur), 0.37);
-                config.window_opacity = Some(1.0);
-                assert_eq!(effective_window_opacity(&config, &theme, blur), 1.0);
-            }
-        }
-    }
-
-    #[test]
-    fn an_opaque_windows_fill_keeps_cleartype() {
-        use BackdropAppearance::*;
-        // A fully opaque fill shows nothing behind the window, so plain
-        // translucency or the WCA blur only cost ClearType (#1120).
-        assert_eq!(windows_window_appearance(Transparent, 1.0), Opaque);
-        assert_eq!(windows_window_appearance(Blurred, 1.0), Opaque);
-        // Anything see-through keeps what it asked for.
-        assert_eq!(windows_window_appearance(Transparent, 0.9), Transparent);
-        assert_eq!(windows_window_appearance(Blurred, 0.82), Blurred);
-        // DWM materials are never routed through Opaque.
-        for material in [MicaBackdrop, MicaAltBackdrop, AcrylicBackdrop] {
-            assert_eq!(windows_window_appearance(material, 1.0), material);
-        }
-        // The untouched default — Auto, no blur, no opacity override — is the
-        // case the report hit: it must come out opaque.
-        let resolved = windows_background_appearance(
-            lyrel_core::core::config::WindowBackdrop::Auto,
-            false,
-            22_621,
-        );
-        let opacity = default_window_opacity(lyrel_core::core::config::WindowBackdrop::Auto, false);
-        assert_eq!(windows_window_appearance(resolved, opacity), Opaque);
-    }
-
-    #[test]
-    fn acrylic_is_carried_by_transparent_and_driven_by_the_app() {
-        use BackdropAppearance::*;
-        // Every variant but Acrylic has a same-named public gpui variant…
-        assert_eq!(Opaque.as_gpui(), WindowBackgroundAppearance::Opaque);
-        assert_eq!(
-            Transparent.as_gpui(),
-            WindowBackgroundAppearance::Transparent
-        );
-        assert_eq!(Blurred.as_gpui(), WindowBackgroundAppearance::Blurred);
-        assert_eq!(
-            MicaBackdrop.as_gpui(),
-            WindowBackgroundAppearance::MicaBackdrop
-        );
-        assert_eq!(
-            MicaAltBackdrop.as_gpui(),
-            WindowBackgroundAppearance::MicaAltBackdrop
-        );
-        // …while Acrylic rides on the transparent carrier: a transparent
-        // frame buffer and grayscale text, with DWMSBT_TRANSIENTWINDOW
-        // selected by `ui::backdrop` instead of the framework.
-        assert_eq!(
-            AcrylicBackdrop.as_gpui(),
-            WindowBackgroundAppearance::Transparent
-        );
-    }
-
-    #[test]
-    fn native_menu_key_equivalents_fix_only_enter_and_tab() {
-        // gpui's `key_to_native` passes unmapped key names through verbatim,
-        // so an enter/tab binding arrives as the literal word — and only that
-        // exact word may be rewritten. Anything already mapped or character-
-        // sized stays untouched, or real ⌘E/⌘T chords would be clobbered.
-        assert_eq!(native_menu_key_equivalent_fix("enter"), Some("\r"));
-        assert_eq!(native_menu_key_equivalent_fix("tab"), Some("\t"));
-        for untouched in ["e", "t", "Enter", "Tab", "enter+", "", "return"] {
-            assert_eq!(native_menu_key_equivalent_fix(untouched), None);
-        }
-    }
-
-    #[test]
-    fn the_material_plan_cleans_both_attribute_groups() {
-        use BackdropAppearance::*;
-        // Below 22H2 there is no DWMWA_SYSTEMBACKDROP_TYPE: nothing settable,
-        // nothing to clear, whatever the target.
-        for target in [
-            Opaque,
-            Transparent,
-            Blurred,
-            MicaBackdrop,
-            MicaAltBackdrop,
-            AcrylicBackdrop,
-        ] {
-            assert_eq!(material_plan(target, 22_620), MaterialPlan::NOOP);
-            assert_eq!(material_plan(target, 0), MaterialPlan::NOOP);
-        }
-        // The DWM materials: the WCA accent must be disabled or DWM ignores
-        // the backdrop type, the type itself is selected, and the frame is
-        // nudged so the switch shows without a resize.
-        assert_eq!(
-            material_plan(MicaBackdrop, 22_621),
-            MaterialPlan {
-                wca: WcaPolicy::Disable,
-                dwmsbt: Some(DWMSBT_MAINWINDOW),
-                refresh_frame: true,
-            }
-        );
-        assert_eq!(
-            material_plan(AcrylicBackdrop, 26_000),
-            MaterialPlan {
-                wca: WcaPolicy::Disable,
-                dwmsbt: Some(DWMSBT_TRANSIENTWINDOW),
-                refresh_frame: true,
-            }
-        );
-        assert_eq!(
-            material_plan(MicaAltBackdrop, 22_621),
-            MaterialPlan {
-                wca: WcaPolicy::Disable,
-                dwmsbt: Some(DWMSBT_TABBEDWINDOW),
-                refresh_frame: true,
-            }
-        );
-        // `Blurred` clears any DWM system backdrop (including the transient
-        // backdrop `gpui-fast` 0.1.16 sets) and restores classic WCA acrylic.
-        assert_eq!(
-            material_plan(Blurred, 22_621),
-            MaterialPlan {
-                wca: WcaPolicy::EnableAcrylic,
-                dwmsbt: Some(DWMSBT_NONE),
-                refresh_frame: true,
-            }
-        );
-        // The WCA family: the backend sets the accent itself, but leaves a
-        // previously selected DWMSBT behind — switching Mica → Transparent must
-        // clear it or both materials fight.
-        for target in [Opaque, Transparent] {
-            assert_eq!(
-                material_plan(target, 22_621),
-                MaterialPlan {
-                    wca: WcaPolicy::Keep,
-                    dwmsbt: Some(DWMSBT_NONE),
-                    refresh_frame: true,
-                },
-                "{target:?} must clear a stale DWM system backdrop"
-            );
-        }
-    }
-
-    #[test]
-    fn windows_background_appearance_falls_back_by_build() {
-        use lyrel_core::core::config::WindowBackdrop;
-        let a = |b: WindowBackdrop, blur: bool, build: u32| {
-            windows_background_appearance(b, blur, build)
-        };
-
-        // Auto keeps the legacy blur/translucent choice.
-        assert_eq!(
-            a(WindowBackdrop::Auto, false, 22_621),
-            BackdropAppearance::Transparent
-        );
-        assert_eq!(
-            a(WindowBackdrop::Auto, true, 17_763),
-            BackdropAppearance::Blurred
-        );
-
-        // Blur explicitly requests the classic blurred appearance from 1809
-        // on; older builds get plain translucency.
-        assert_eq!(
-            a(WindowBackdrop::Blur, false, 17_763),
-            BackdropAppearance::Blurred
-        );
-        assert_eq!(
-            a(WindowBackdrop::Blur, true, 17_762),
-            BackdropAppearance::Transparent
-        );
-
-        // Mica needs Windows 11 22H2; 1809..22H2 falls back to classic
-        // acrylic, and below 1809 there is no blur API to fall back to —
-        // asking for one there would leave an unbacked see-through window.
-        assert_eq!(
-            a(WindowBackdrop::Mica, false, 22_621),
-            BackdropAppearance::MicaBackdrop
-        );
-        assert_eq!(
-            a(WindowBackdrop::Mica, false, 22_620),
-            BackdropAppearance::Blurred
-        );
-        assert_eq!(
-            a(WindowBackdrop::Mica, false, 17_762),
-            BackdropAppearance::Transparent
-        );
-        assert_eq!(
-            a(WindowBackdrop::MicaAlt, false, 26_000),
-            BackdropAppearance::MicaAltBackdrop
-        );
-        assert_eq!(
-            a(WindowBackdrop::MicaAlt, false, 17_763),
-            BackdropAppearance::Blurred
-        );
-        assert_eq!(
-            a(WindowBackdrop::MicaAlt, false, 17_762),
-            BackdropAppearance::Transparent
-        );
-        // A failed RtlGetVersion reports build 0; every material must degrade
-        // to plain translucency there rather than request an unsupported one.
-        for backdrop in [
-            WindowBackdrop::Blur,
-            WindowBackdrop::Mica,
-            WindowBackdrop::MicaAlt,
-            WindowBackdrop::Acrylic,
-        ] {
-            assert_eq!(
-                a(backdrop, false, 0),
-                BackdropAppearance::Transparent,
-                "{backdrop:?} on an unknown build must not request a material"
-            );
-        }
-
-        // Acrylic resolves to the app-driven DWMSBT_TRANSIENTWINDOW material
-        // on 22H2+, classic WCA acrylic from 1809 on, plain translucency
-        // below that.
-        assert_eq!(
-            a(WindowBackdrop::Acrylic, false, 22_621),
-            BackdropAppearance::AcrylicBackdrop
-        );
-        assert_eq!(
-            a(WindowBackdrop::Acrylic, false, 22_620),
-            BackdropAppearance::Blurred
-        );
-        assert_eq!(
-            a(WindowBackdrop::Acrylic, false, 17_763),
-            BackdropAppearance::Blurred
-        );
-        assert_eq!(
-            a(WindowBackdrop::Acrylic, false, 17_762),
-            BackdropAppearance::Transparent
-        );
-
-        // Off never requests a material.
-        assert_eq!(
-            a(WindowBackdrop::Off, false, 26_000),
-            BackdropAppearance::Transparent
-        );
-        assert_eq!(
-            a(WindowBackdrop::Off, true, 26_000),
-            BackdropAppearance::Transparent
-        );
-    }
-
-    #[test]
-    fn auto_never_counts_as_a_material() {
-        use lyrel_core::core::config::WindowBackdrop;
-        // Every config written before this setting existed carries `Auto`,
-        // and many of them carry `window_blur: true` from the old switch.
-        // Those windows were opaque, with opaque sidebars — an update must
-        // not silently turn them see-through, so `Auto` gets the plain 1.0
-        // default no matter which way the legacy toggle points.
-        for blur in [false, true] {
-            assert!(!material_active(WindowBackdrop::Auto, blur));
-            assert_eq!(default_window_opacity(WindowBackdrop::Auto, blur), 1.0);
-        }
-        // `Off` is an explicit "no material" and must behave the same.
-        assert!(!material_active(WindowBackdrop::Off, true));
-        assert_eq!(default_window_opacity(WindowBackdrop::Off, true), 1.0);
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn an_explicitly_picked_material_lowers_the_default_opacity() {
-        use lyrel_core::core::config::WindowBackdrop;
-        // The counterpart to the check above: opting in through the dropdown
-        // is what buys the translucent default, on a build that supports it.
-        if windows_build_number() < 22_621 {
-            return;
-        }
-        for backdrop in [
-            WindowBackdrop::Blur,
-            WindowBackdrop::Mica,
-            WindowBackdrop::MicaAlt,
-            WindowBackdrop::Acrylic,
-        ] {
-            assert!(material_active(backdrop, false), "{backdrop:?}");
-            assert_eq!(
-                default_window_opacity(backdrop, false),
-                SYSTEM_MATERIAL_OPACITY,
-                "{backdrop:?}"
-            );
-        }
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    #[test]
-    fn non_windows_backdrop_defers_to_the_local_blur_toggle() {
-        use lyrel_core::core::config::WindowBackdrop;
-        // On non-Windows, `window_backdrop` is a Windows-only setting with
-        // no local UI to clear it; every variant must defer to the local
-        // blur toggle so the switch's checked state always matches what is
-        // actually rendered.
-        for backdrop in [
-            WindowBackdrop::Auto,
-            WindowBackdrop::Blur,
-            WindowBackdrop::Mica,
-            WindowBackdrop::MicaAlt,
-            WindowBackdrop::Acrylic,
-            WindowBackdrop::Off,
-        ] {
-            assert_eq!(
-                resolved_background_appearance(backdrop, true),
-                BackdropAppearance::Blurred,
-                "{backdrop:?} with blur on should resolve to Blurred"
-            );
-            assert_eq!(
-                resolved_background_appearance(backdrop, false),
-                BackdropAppearance::Transparent,
-                "{backdrop:?} with blur off should resolve to Transparent"
-            );
-        }
-    }
-
-    #[test]
-    fn supported_backdrops_follow_the_build() {
-        use lyrel_core::core::config::WindowBackdrop;
-        assert_eq!(
-            supported_backdrops_for(22_621),
-            &[
-                WindowBackdrop::Auto,
-                WindowBackdrop::Blur,
-                WindowBackdrop::Mica,
-                WindowBackdrop::MicaAlt,
-                WindowBackdrop::Acrylic,
-                WindowBackdrop::Off,
-            ]
-        );
-        // Pre-22H2: Mica, Mica Alt and Acrylic all collapse onto the very
-        // same classic WCA blur that `Blur` already offers, so the dropdown
-        // hides them rather than listing choices that render identically.
-        assert_eq!(
-            supported_backdrops_for(22_620),
-            &[
-                WindowBackdrop::Auto,
-                WindowBackdrop::Blur,
-                WindowBackdrop::Off,
-            ]
-        );
-        assert_eq!(
-            supported_backdrops_for(17_763),
-            &[
-                WindowBackdrop::Auto,
-                WindowBackdrop::Blur,
-                WindowBackdrop::Off,
-            ]
-        );
-        // Every offered preset must resolve to a distinct appearance, or the
-        // dropdown is promising a difference the window cannot deliver.
-        // `Auto` is exempt: it has no fixed appearance of its own, it mirrors
-        // whichever way the blur toggle happens to be set.
-        for build in [22_621, 22_620, 17_763, 17_762] {
-            let offered: Vec<_> = supported_backdrops_for(build)
-                .iter()
-                .copied()
-                .filter(|b| *b != WindowBackdrop::Auto)
-                .collect();
-            for (i, a) in offered.iter().enumerate() {
-                for b in &offered[i + 1..] {
-                    assert_ne!(
-                        windows_background_appearance(*a, false, build),
-                        windows_background_appearance(*b, false, build),
-                        "build {build}: {a:?} and {b:?} render identically"
-                    );
-                }
-            }
-        }
-        // Below 1809 there is no blur API at all; only plain translucency.
-        assert_eq!(
-            supported_backdrops_for(17_762),
-            &[WindowBackdrop::Auto, WindowBackdrop::Off]
-        );
-    }
-
-    #[gpui_kit::test]
-    fn toasts_anchor_bottom_right_above_the_status_bar(cx: &mut TestAppContext) {
-        let (_app, mut vcx, _streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);
-        vcx.update(|window, cx| {
-            cx.global_mut::<Config>().ui_font_size = 24.;
-            apply_theme(Some(window), cx);
-            let theme = Theme::global(cx);
-            assert_eq!(
-                theme.notification.placement,
-                gpui_kit::Anchor::BottomRight,
-                "toasts must stack in the bottom-right corner"
-            );
-            assert_eq!(
-                theme.notification.margins.bottom,
-                px(24. * lyrel_ui_base::display::GLOBAL_STATUS_BAR_HEIGHT_REM + 8.),
-                "toast stack must clear the 2rem global status bar and its 8px gap"
-            );
         });
     }
 }

@@ -43,6 +43,7 @@ fn main() {
         "tombstone" => run_tombstone(&out_path),
         "ack-and-events" => run_ack_and_events(&out_path),
         "ack-pause" => run_ack_pause(&out_path),
+        "patch-events" => run_patch_events(&out_path),
         other => panic!("unknown demo mode: {other}"),
     }
 }
@@ -322,4 +323,51 @@ fn run_ack_pause(out_path: &PathBuf) {
         }),
     );
     let _ = session.close();
+}
+
+fn run_patch_events(out_path: &PathBuf) {
+    use tern_sdk::term::{Terminal as _, Tty};
+    let mut tty = Tty::open().expect("open raw tty");
+    // Open a listening flow surface for patch approval & security tests.
+    let payload = concat!(
+        "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\",
+        "\x1b_tsp;o;{\"id\":\"patch-sf\",\"mode\":\"flow\",\"title\":\"PatchCard\",\"listen\":true}\x1b\\",
+        "\x1b_tsp;f;{\"sf\":\"patch-sf\",\"s\":1,\"ops\":[[\"add\",\"patch-1\",\"main\",null,{\"id\":\"patch-1\",\"k\":\"lyrel.ast_diff\",\"p\":{\"path\":\"demo.rs\"}}]]}\x1b\\"
+    );
+    tty.write(payload.as_bytes()).unwrap();
+
+    let mut parser = Parser::new();
+    let mut buf = [0u8; 4096];
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let n = match tty.read(&mut buf, Some(left.min(Duration::from_millis(100)))) {
+            Ok(Some(n)) if n > 0 => n,
+            Ok(_) => continue,
+            Err(_) => break,
+        };
+        let mut done = false;
+        for item in parser.feed(&buf[..n]) {
+            if let Item::Event(ev) = item {
+                let raw = ev.raw().clone();
+                let is_finish = raw.get("ev").and_then(|v| v.as_str()) == Some("action")
+                    && raw.get("act").and_then(|v| v.as_str()) == Some("finish");
+                events.push(serde_json::Value::Object(raw));
+                if is_finish {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done {
+            break;
+        }
+    }
+    write_result(
+        out_path,
+        &json!({
+            "events": events,
+        }),
+    );
 }

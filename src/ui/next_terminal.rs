@@ -1,16 +1,15 @@
 //! Native view for the Runtime's revisioned viewport. It never interprets PTY output.
 
 mod connection;
+#[cfg(feature = "test-support")]
 mod document;
 mod graphics;
 mod grid;
 mod input;
 #[cfg(feature = "test-support")]
 pub(crate) mod transport_gate;
-mod tsp;
+pub(crate) mod tsp;
 
-pub(super) use self::connection::connect_local;
-pub(super) use self::document::{document_writer, register_document_route};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,9 +18,8 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
-    Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_release_to_bytes};
 use lyrel_terminal::view::PasteText;
@@ -33,20 +31,6 @@ use smol::channel::Sender;
 
 pub(crate) use self::connection::Route;
 use self::connection::{Command, Entry, Event};
-
-pub(crate) const fn enabled() -> bool {
-    // Headless unit fixtures still exercise the legacy pane implementation.
-    !cfg!(test)
-}
-
-pub(crate) struct Opened(pub(crate) Terminal);
-impl EventEmitter<Opened> for NextTerminal {}
-
-pub(crate) struct Closed;
-impl EventEmitter<Closed> for NextTerminal {}
-
-pub(crate) struct SleepChanged(pub(crate) bool);
-impl EventEmitter<SleepChanged> for NextTerminal {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingPtyConfirm {
@@ -61,23 +45,28 @@ pub struct NextTerminal {
     commands: Sender<Command>,
     identity: Option<Terminal>,
     route: Route,
-    recipe: Option<Launch>,
     live: Option<(Screen, Arc<[Row]>)>,
     painted: Option<Arc<connection::Painted>>,
     #[cfg(feature = "test-support")]
     gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
     tsp: tsp::TspSurfaceStore,
+    draft_checker: Option<tsp::DraftConflictChecker>,
     program_status: Option<lyrel_wire::push::ProgramStatusSnapshot>,
     pending_pty_confirms: Vec<PendingPtyConfirm>,
     history: Arc<[Row]>,
     history_pending: bool,
     size: Size,
+    grid_origin: gpui_kit::Point<gpui_kit::Pixels>,
+    cell_size: gpui_kit::Size<gpui_kit::Pixels>,
+    selection: Option<lyrel_terminal::smart_select::SelectionSpan>,
+    hovered_link: Option<lyrel_terminal::link::HoveredLink>,
+    search_query: String,
+    search_open: bool,
     font_size: f32,
     error: Option<String>,
     marked_text: String,
     connected: bool,
-    closed: bool,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -93,7 +82,6 @@ impl NextTerminal {
     ) -> Self {
         let (commands, receive) = smol::channel::bounded(64);
         let (send, events) = smol::channel::bounded(2);
-        let recipe = launch.as_ref().ok().cloned();
         let start = match identity {
             Some(terminal) => Ok(Entry::Attach(terminal)),
             None => launch.map(Entry::Open),
@@ -120,24 +108,84 @@ impl NextTerminal {
             commands,
             identity,
             route,
-            recipe,
             live: None,
             painted: None,
             #[cfg(feature = "test-support")]
             gate: None,
             graphics: Arc::default(),
             tsp: tsp::TspSurfaceStore::default(),
+            draft_checker: None,
             program_status: None,
             pending_pty_confirms: Vec::new(),
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
+            grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
+            selection: None,
+            hovered_link: None,
+            search_query: String::new(),
+            search_open: false,
             font_size,
             error,
             marked_text: String::new(),
             connected: false,
-            closed: false,
         }
+    }
+
+    pub(crate) fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        self.font_size = font_size;
+        cx.notify();
+    }
+
+    pub(crate) fn set_draft_conflict_checker(&mut self, checker: tsp::DraftConflictChecker) {
+        self.draft_checker = Some(checker);
+    }
+
+    fn handle_patch_action(&mut self, action: tsp::PatchAction, cx: &mut Context<Self>) {
+        let bare_ssh = false;
+        let controlling = self.controller();
+        match action {
+            tsp::PatchAction::Approve(request) => {
+                match self.tsp.begin_patch_approval(
+                    request,
+                    bare_ssh,
+                    controlling,
+                    self.draft_checker.as_ref(),
+                ) {
+                    tsp::PatchDispatchDecision::Dispatch(req) => {
+                        self.send(Command::ApplyPatch(req), cx);
+                    }
+                    tsp::PatchDispatchDecision::InterceptedDraftConflict(_) => {}
+                    tsp::PatchDispatchDecision::Blocked(msg) => {
+                        self.error = Some(msg.to_owned());
+                    }
+                }
+            }
+            tsp::PatchAction::ConfirmDraftConflict {
+                surface_id,
+                node_id,
+            } => {
+                if let Some(req) = self.tsp.confirm_draft_conflict(&surface_id, &node_id) {
+                    self.send(Command::ApplyPatch(req), cx);
+                }
+            }
+            tsp::PatchAction::ConfirmSensitive {
+                surface_id,
+                node_id,
+            } => {
+                if let Some(req) = self.tsp.confirm_sensitive_patch(&surface_id, &node_id) {
+                    self.send(Command::ApplyPatch(req), cx);
+                }
+            }
+            tsp::PatchAction::CancelPrompt {
+                surface_id,
+                node_id,
+            } => {
+                self.tsp.cancel_patch_prompt(&surface_id, &node_id);
+            }
+        }
+        cx.notify();
     }
 
     fn respond_pty_confirm(
@@ -158,34 +206,93 @@ impl NextTerminal {
         cx.notify();
     }
 
-    pub(crate) fn focus(&self) -> &FocusHandle {
-        &self.focus
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_surface_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.send(Command::SurfaceVisibility(visible), cx);
-    }
-
+    #[cfg(feature = "test-support")]
     pub(crate) fn identity(&self) -> Option<Terminal> {
         self.identity
     }
 
-    pub(crate) fn launch_source(&self) -> (&Route, Option<&Launch>) {
-        (&self.route, self.recipe.as_ref())
+    pub(crate) fn smart_select_at(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> Option<lyrel_terminal::smart_select::SelectionSpan> {
+        let (_, rows) = self.live.as_ref()?;
+        lyrel_terminal::smart_select::select_word_in_row(rows, row, col)
     }
 
-    pub(crate) fn bare_files(
+    pub(crate) fn search_matches(
         &self,
-    ) -> Option<(
-        &crate::daemon::protocol::NativeSshSpec,
-        &lyrel_wire::terminal::SshHost,
-    )> {
-        let Route::Bare { spec, host } = &self.route else {
-            return None;
+        query: &str,
+        case_sensitive: bool,
+    ) -> Vec<lyrel_terminal::search::SearchMatch> {
+        let Some((_, rows)) = self.live.as_ref() else {
+            return Vec::new();
         };
+        lyrel_terminal::search::find_matches(rows, query, case_sensitive)
+    }
+
+    pub(crate) fn hovered_link_at(
+        &self,
+        row: usize,
+        col: usize,
+    ) -> Option<lyrel_terminal::link::HoveredLink> {
+        let (_, rows) = self.live.as_ref()?;
+        lyrel_terminal::link::link_at(rows, row, col)
+    }
+
+    fn cell_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<(usize, usize)> {
+        if self.cell_size.width <= gpui_kit::px(0.) || self.cell_size.height <= gpui_kit::px(0.) {
+            return None;
+        }
+        let dx = position.x - self.grid_origin.x;
+        let dy = position.y - self.grid_origin.y;
+        if dx < gpui_kit::px(0.) || dy < gpui_kit::px(0.) {
+            return None;
+        }
+        let col = (dx / self.cell_size.width).floor().max(0.0) as usize;
+        let row = (dy / self.cell_size.height).floor().max(0.0) as usize;
+        Some((row, col))
+    }
+
+    fn mouse_reporting_active(&self) -> Option<(u64, TerminalModes)> {
+        if !self.controller() {
+            return None;
+        }
         let (screen, _) = self.live.as_ref()?;
-        (self.connected && matches!(screen.process, Process::SshConnected)).then_some((spec, host))
+        let modes = screen.modes;
+        let active = modes.contains(TerminalModes::MOUSE_REPORT_CLICK)
+            || modes.contains(TerminalModes::MOUSE_DRAG)
+            || modes.contains(TerminalModes::MOUSE_MOTION)
+            || modes.contains(TerminalModes::MOUSE_REPORT_X10);
+        active.then_some((screen.geometry_rev, modes))
+    }
+
+    fn send_pointer_sgr(
+        &mut self,
+        geometry_rev: u64,
+        button_code: u8,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        press: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((row, col)) = self.cell_at(position) else {
+            return;
+        };
+        let suffix = if press { 'M' } else { 'm' };
+        let bytes = format!("\x1b[<{button_code};{};{}{suffix}", col + 1, row + 1).into_bytes();
+        self.send(
+            Command::PointerInput {
+                geometry_rev,
+                bytes,
+            },
+            cx,
+        );
+    }
+
+    fn update_grid_metrics(&mut self, metrics: grid::GridMetrics) {
+        self.grid_origin = metrics.origin;
+        self.cell_size = metrics.cell;
+        self.resize(metrics.size);
     }
 
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,7 +305,6 @@ impl NextTerminal {
                 }
                 if self.identity.is_none() {
                     self.identity = Some(screen.terminal);
-                    cx.emit(Opened(screen.terminal));
                 }
                 self.connected = true;
                 let was_hibernated = self
@@ -208,7 +314,6 @@ impl NextTerminal {
                 if screen.hibernated != was_hibernated {
                     self.history = Arc::from([]);
                     self.history_pending = false;
-                    cx.emit(SleepChanged(screen.hibernated));
                 }
                 self.live = Some((screen, rows));
             }
@@ -260,14 +365,14 @@ impl NextTerminal {
             | Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
+                self.tsp.prepare_markdown_views(cx);
             }
             Event::SurfaceSnapshot(bytes) => {
                 self.tsp.apply_snapshot_bytes(&bytes);
+                self.tsp.prepare_markdown_views(cx);
             }
-            Event::Closed => {
-                self.closed = true;
-                self.connected = false;
-                cx.emit(Closed);
+            Event::PatchApplied(result) => {
+                self.tsp.record_patch_result(result);
             }
             Event::History(older) => {
                 self.history_pending = false;
@@ -372,10 +477,6 @@ impl NextTerminal {
         }
     }
 
-    pub(crate) fn run(&mut self, command: String, cx: &mut Context<Self>) {
-        self.send(Command::Run(command), cx);
-    }
-
     fn read_history(&mut self, cx: &mut Context<Self>) {
         if self.history_pending || !self.connected {
             return;
@@ -392,53 +493,8 @@ impl NextTerminal {
         }
     }
 
-    pub(crate) fn can_hibernate(&self) -> bool {
-        !matches!(self.route, Route::Bare { .. })
-            && self.recipe.is_some()
-            && self.controller()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|(screen, _)| matches!(screen.process, Process::Running { .. }))
-    }
-
-    pub(crate) fn hibernate(&mut self, cx: &mut Context<Self>) {
-        if self.can_hibernate()
-            && let Some(mut recipe) = self.recipe.clone()
-        {
-            recipe.size = self.size;
-            self.send(Command::Hibernate(recipe), cx);
-        }
-    }
-
     pub(crate) fn wake(&mut self, cx: &mut Context<Self>) -> bool {
         self.send(Command::Wake, cx)
-    }
-
-    /// Ask the controller to end the original process before its layout is removed.
-    pub(crate) fn close_is_pending(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.closed
-            || self.live.as_ref().is_some_and(|(screen, _)| {
-                matches!(
-                    screen.process,
-                    Process::Exited { .. }
-                        | Process::HolderLost { .. }
-                        | Process::SshDisconnected { .. }
-                )
-            })
-        {
-            return false;
-        }
-        if self.controller() {
-            self.send(Command::Close, cx);
-        } else {
-            self.error = Some(message(
-                "Take control before closing this terminal.",
-                "请先接管控制权，再关闭终端。",
-            ));
-            cx.notify();
-        }
-        true
     }
 }
 
@@ -541,7 +597,7 @@ impl Render for NextTerminal {
                 .map(|screen| (self.graphics.clone(), screen.history.end as i64)),
             self.font_size,
             cx,
-            move |size, caret, window, cx| {
+            move |metrics, caret, window, cx| {
                 if controlling && focus.is_focused(window) {
                     window.handle_input(
                         &focus,
@@ -553,7 +609,7 @@ impl Render for NextTerminal {
                     );
                 }
                 window.defer(cx, move |_, cx| {
-                    let _ = owner.update(cx, |view, _| view.resize(size));
+                    let _ = owner.update(cx, |view, _| view.update_grid_metrics(metrics));
                 });
             },
             move |_rows| {
@@ -581,7 +637,55 @@ impl Render for NextTerminal {
             .bg(theme.background)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                        this.send_pointer_sgr(geometry_rev, 0, event.position, true, cx);
+                        return;
+                    }
+                    if event.click_count >= 2
+                        && let Some((row, col)) = this.cell_at(event.position)
+                    {
+                        this.selection = this.smart_select_at(row, col);
+                        cx.notify();
+                    } else if this.selection.is_some() {
+                        this.selection = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &gpui_kit::MouseUpEvent, _, cx| {
+                    if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                        this.send_pointer_sgr(geometry_rev, 0, event.position, false, cx);
+                    }
+                }),
+            )
+            .on_mouse_move(
+                cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
+                    if let Some((geometry_rev, modes)) = this.mouse_reporting_active() {
+                        let report = modes.contains(TerminalModes::MOUSE_MOTION)
+                            || (modes.contains(TerminalModes::MOUSE_DRAG)
+                                && event.pressed_button == Some(MouseButton::Left));
+                        if report {
+                            let code = if event.pressed_button == Some(MouseButton::Left) {
+                                32
+                            } else {
+                                35
+                            };
+                            this.send_pointer_sgr(geometry_rev, code, event.position, true, cx);
+                        }
+                        return;
+                    }
+                    let next = this
+                        .cell_at(event.position)
+                        .and_then(|(row, col)| this.hovered_link_at(row, col));
+                    if this.hovered_link != next {
+                        this.hovered_link = next;
+                        cx.notify();
+                    }
+                }),
             )
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -618,12 +722,31 @@ impl Render for NextTerminal {
                 }
             }))
             .on_action(cx.listener(|this, _: &PasteText, _, cx| {
-                if this.controller()
-                    && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
-                {
-                    let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
-                        screen.modes.contains(TerminalModes::BRACKETED_PASTE)
-                    });
+                if !this.controller() {
+                    return;
+                }
+                let Some(item) = cx.read_from_clipboard() else {
+                    return;
+                };
+                let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
+                    screen.modes.contains(TerminalModes::BRACKETED_PASTE)
+                });
+                let text = if let Some(text) = item.text() {
+                    Some(text)
+                } else {
+                    item.entries().iter().find_map(|entry| match entry {
+                        gpui_kit::ClipboardEntry::Image(img) => {
+                            lyrel_terminal::clipboard::stage_clipboard_image(
+                                img.bytes(),
+                                img.format(),
+                            )
+                            .ok()
+                            .map(|path| path.to_string_lossy().into_owned())
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(text) = text {
                     let bytes = if bracketed {
                         format!("\x1b[200~{text}\x1b[201~")
                     } else {
@@ -634,6 +757,11 @@ impl Render for NextTerminal {
             }))
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(gpui_kit::px(this.font_size));
+                if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
+                    let button = if delta.y > gpui_kit::px(0.) { 64 } else { 65 };
+                    this.send_pointer_sgr(geometry_rev, button, event.position, true, cx);
+                    return;
+                }
                 if delta.y > gpui_kit::px(0.) {
                     this.read_history(cx);
                 } else if delta.y < gpui_kit::px(0.) && !this.history.is_empty() {
@@ -708,6 +836,32 @@ impl Render for NextTerminal {
                                     cx.notify();
                                 })),
                         )
+                    })
+                    .child(
+                        Button::new("next-search-toggle")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.search_open {
+                                format!(
+                                    "Find ({})",
+                                    self.search_matches(&self.search_query, false).len()
+                                )
+                            } else {
+                                "Find".into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_open = !this.search_open;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(self.hovered_link.as_ref(), |bar, link| {
+                        bar.child(div().text_color(theme.info).child(link.target.clone()))
+                    })
+                    .when_some(self.selection.as_ref(), |bar, span| {
+                        bar.child(div().text_color(theme.muted_foreground).child(format!(
+                            "Sel {}:{}..{}",
+                            span.row, span.start_col, span.end_col
+                        )))
                     }),
             )
             .when_some(self.error.clone(), |view, error| {
@@ -785,11 +939,20 @@ impl Render for NextTerminal {
                         cx.notify();
                     });
                 });
+                let entity_patch = cx.entity().downgrade();
+                let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
+                    let _ = entity_patch.update(cx, |this, cx| {
+                        this.handle_patch_action(action, cx);
+                    });
+                });
+                let bare_ssh = false;
                 view.child(tsp::render_tsp_surfaces(
                     &self.tsp,
                     controlling,
+                    bare_ssh,
                     sink,
                     Some(toggle_raw),
+                    Some(patch_sink),
                     cx,
                 ))
             })
@@ -812,7 +975,7 @@ pub(crate) fn launch(
 ) -> anyhow::Result<Launch> {
     let (program, args) = shell.unwrap_or_else(|| {
         #[cfg(windows)]
-        let program = lyrel_core::core::shells::windows_default_shell().to_owned();
+        let program = lyrel_foundation::core::shells::windows_default_shell().to_owned();
         #[cfg(not(windows))]
         let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (program, Vec::new())
@@ -890,23 +1053,28 @@ mod tests {
             commands: commands_tx,
             identity: None,
             route: Route::Local,
-            recipe: None,
             live: Some((test_screen(false), Arc::from([]))),
             painted: None,
             #[cfg(feature = "test-support")]
             gate: None,
             graphics: Arc::default(),
             tsp: tsp::TspSurfaceStore::default(),
+            draft_checker: None,
             program_status: None,
             pending_pty_confirms: Vec::new(),
             history: Arc::from([]),
             history_pending: false,
             size: INITIAL_SIZE,
+            grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
+            cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
+            selection: None,
+            hovered_link: None,
+            search_query: String::new(),
+            search_open: false,
             font_size: 13.0,
             error: None,
             marked_text: String::new(),
             connected: true,
-            closed: false,
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.

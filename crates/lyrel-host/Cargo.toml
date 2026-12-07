@@ -1,0 +1,91 @@
+[package]
+name = "lyrel-host"
+version.workspace = true
+edition.workspace = true
+description = "L2 Host abstraction and concrete backends (LocalHost, NextRemoteHost, SftpHost), SQLite inspection, LSP stdio spawning, and automated Next remote deployment"
+repository = "https://github.com/dlivxpr/lyrel"
+license = "Apache-2.0 AND MIT"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.23.1"
+log.workspace = true
+lyrel-client = { path = "../lyrel-client" }
+lyrel-conpty = { path = "../lyrel-conpty" }
+lyrel-foundation = { path = "../lyrel-foundation" }
+lyrel-sftp = { path = "../lyrel-sftp" }
+lyrel-transport = { path = "../lyrel-transport" }
+lyrel-wire = { path = "../lyrel-wire" }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
+russh = "=0.65.1"
+russh-sftp = "=3.0.1"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.1"
+smol.workspace = true
+sysinfo = { version = "=0.40.4", default-features = false, features = ["system", "network"] }
+tempfile = "3"
+tokio = { version = "1.53.3", features = [
+    "rt-multi-thread",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "macros",
+] }
+uuid = { version = "1.28.0", features = ["v4", "serde"] }
+
+# Optional automated remote deployment/upgrade (off by default so workbench-editor
+# and insights never pull archive/HTTP stacks such as `async_zip`).
+ureq = { version = "3", default-features = false, features = [
+    "rustls",
+    "win-system-proxy",
+    "socks-proxy",
+], optional = true }
+async_zip = { version = "0.0.19", default-features = false, features = ["deflate"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+lyrel-host = { path = ".", features = ["remote-install", "test-support"] }
+
+[features]
+default = []
+test-support = []
+remote-install = [
+    "lyrel-foundation/proxy",
+    "lyrel-foundation/known-hosts",
+    "dep:ureq",
+    "dep:async_zip",
+]
+
+[lints]
+workspace = true

@@ -21,7 +21,8 @@ publish = false
 test-support = []
 
 [dependencies]
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
+lyrel-host = { path = "../lyrel-host" }
 serde = { workspace = true }
 serde_json.workspace = true
 # SKILL.md frontmatter and hook metadata parsing.
@@ -87,8 +88,6 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
-# RemoteHost consumers exercise the real core adapter only in tests.
-lyrel-core = { path = "../lyrel-core" }
 tempfile = "3"
 # Timezone-window cases in the statistics suite (same line as lyrel-core's).
 chrono-tz = "0.10"

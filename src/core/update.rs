@@ -1,7 +1,7 @@
 use anyhow::{Context as _, Result};
 use gpui_kit::http_client::{AsyncBody, HttpClient as _, HttpRequestExt as _, RedirectPolicy};
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, Global, PromptLevel, Window, http_client};
-use lyrel_core::daemon::install::AssetFetcher as _;
+use lyrel_host::install::AssetFetcher as _;
 use reqwest_client::ReqwestClient;
 use smol::future::FutureExt as _;
 use smol::io::AsyncReadExt as _;
@@ -160,7 +160,6 @@ pub struct UpdateStatus {
     /// The last failure, carried across restarts. A failure that evaporates
     /// when the app closes is one the user can neither act on nor report.
     pub failure: Option<FailureRecord>,
-    pub(crate) interrupted_install: Option<String>,
     check_generation: u64,
     download_generation: u64,
     download_intent: DownloadIntent,
@@ -170,7 +169,7 @@ impl Global for UpdateStatus {}
 pub fn spawn_check(cx: &mut App) {
     // Surface interrupted replacement even with automatic checking turned off.
     #[cfg(target_os = "windows")]
-    let finished_backups = reconcile_portable_backups(cx);
+    let finished_backups = reconcile_portable_backups();
     #[cfg(not(target_os = "windows"))]
     let finished_backups: Vec<PathBuf> = Vec::new();
     // Before the config gate: a package staged by an earlier run, or a failure
@@ -198,10 +197,6 @@ pub fn spawn_check(cx: &mut App) {
     }
     spawn_check_inner(false, cx);
     spawn_recheck_loop(cx);
-}
-
-pub fn spawn_check_forced(cx: &mut App) {
-    spawn_check_inner(true, cx);
 }
 
 /// Republishes what the last run left on disk. Without this the UI opens
@@ -555,51 +550,6 @@ pub(crate) fn prompt_update(
     .detach();
 }
 
-/// Shows the platform-accurate pre-install confirmation prompt before
-/// installing an available or staged update from Settings (#566).
-///
-/// Postponing (`Later`, Escape, or closing the window) never installs or
-/// restarts. Non-installable updates open the release page directly.
-pub fn confirm_install_available(window: &mut Window, cx: &mut App) {
-    let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
-    let offer = if let Some(pending) = status
-        .ready
-        .as_ref()
-        .filter(|p| p.is_usable() && is_update_available(&p.version, current_version()))
-    {
-        AvailableUpdate {
-            version: pending.version.clone(),
-            installable: true,
-            install_hint: None,
-            #[cfg(target_os = "windows")]
-            needs_elevation: pending.needs_elevation,
-            asset: None,
-        }
-    } else if let Some(update) = status.available.clone() {
-        if !update.installable {
-            open_releases_page();
-            return;
-        }
-        update
-    } else {
-        return;
-    };
-    let content = build_update_prompt_content(UpdatePromptPlatform::CURRENT, &offer, false);
-    let answer = window.prompt(
-        PromptLevel::Info,
-        &content.title,
-        Some(&content.detail),
-        &content.buttons,
-        cx,
-    );
-    cx.spawn(async move |cx| {
-        if matches!(answer.await, Ok(0)) {
-            cx.update(install_available);
-        }
-    })
-    .detach();
-}
-
 /// Pushes this version's next prompt out by `REMIND_LATER` instead of retiring
 /// it. Any background download already under way is left alone: the package
 /// being ready costs nothing and turns the next prompt into one keystroke.
@@ -609,28 +559,10 @@ fn remind_later() {
     state.save();
 }
 
-/// Abandons the transfer. The staging directory is removed by the download
-/// thread as it unwinds, so nothing is left to collect.
-pub fn cancel_download(cx: &mut App) {
-    if !cx.try_global::<UpdateStatus>().is_some_and(|status| {
-        matches!(
-            status.phase,
-            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
-        )
-    }) {
-        return;
-    }
-    let generation = next_download_generation();
-    update_status(cx, |status| {
-        status.download_generation = generation;
-        status.download_intent = DownloadIntent::Stage;
-        status.phase = UpdatePhase::Idle;
-    });
-}
-
 /// Install as soon as there is something to install: now if the package is
 /// already staged, otherwise when the download in flight finishes.
-pub fn install_available(cx: &mut App) {
+#[cfg(target_os = "windows")]
+fn install_available(cx: &mut App) {
     let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
     if let Some(pending) = status.ready.clone()
         && pending.is_usable()
@@ -697,29 +629,6 @@ fn arm_pending(mut pending: PendingUpdate, cx: &mut App) {
     state.pending = Some(pending.clone());
     state.save();
     update_status(cx, |status| status.ready = Some(pending));
-}
-
-/// Throws away a staged package and its staging directory.
-pub fn discard_pending(cx: &mut App) {
-    let mut state = UpdateState::load();
-    if let Some(pending) = state.pending.take() {
-        let _ = std::fs::remove_dir_all(&pending.stage);
-    }
-    state.save();
-    update_status(cx, |status| status.ready = None);
-}
-
-/// Clears the recorded failure once the user has seen it.
-pub fn dismiss_failure(cx: &mut App) {
-    let mut state = UpdateState::load();
-    state.last_failure = None;
-    state.save();
-    update_status(cx, |status| {
-        status.failure = None;
-        if matches!(status.phase, UpdatePhase::Failed(_)) {
-            status.phase = UpdatePhase::Idle;
-        }
-    });
 }
 
 fn spawn_download(update: AvailableUpdate, intent: DownloadIntent, cx: &mut App) {
@@ -1232,24 +1141,19 @@ fn is_stage_name(name: &str) -> bool {
 /// A completed backup is swept in the background. Active and interrupted
 /// replacements keep their backups, and only the latter need a warning.
 #[cfg(target_os = "windows")]
-fn reconcile_portable_backups(cx: &mut App) -> Vec<PathBuf> {
+fn reconcile_portable_backups() -> Vec<PathBuf> {
     let Some(WindowsUpdateLayout::Portable(dir)) = current_windows_update_layout() else {
         return Vec::new();
     };
     let (interrupted, finished, _) = scan_portable_backups(&dir);
-    let detail = (!interrupted.is_empty()).then(|| {
+    if !interrupted.is_empty() {
         let preserved = interrupted
             .iter()
             .map(|backup| backup.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
         log::warn!("interrupted portable update, recovery files: {preserved}");
-        t_fmt(
-            L10nKey::SettingsUpdateInterruptedDetail,
-            &[("backups", &preserved)],
-        )
-    });
-    update_status(cx, |status| status.interrupted_install = detail);
+    }
     finished
 }
 
@@ -1380,43 +1284,6 @@ fn scan_portable_backups(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     (interrupted, finished, active)
 }
 
-pub(crate) fn localized_update_phase(phase: &UpdatePhase) -> Option<String> {
-    match phase {
-        UpdatePhase::Idle => None,
-        UpdatePhase::Checking => Some(t(L10nKey::SettingsUpdateChecking).to_string()),
-        UpdatePhase::UpToDate => Some(t(L10nKey::SettingsUpdateUpToDate).to_string()),
-        UpdatePhase::Downloading { received, total } => Some(match total {
-            // A percentage needs both ends; GitHub occasionally serves the
-            // asset without a usable content-length, and "42%" of an unknown
-            // whole is worse than an honest byte count.
-            Some(total) if *total > 0 => t_fmt(
-                L10nKey::SettingsUpdateDownloadingPercent,
-                &[
-                    (
-                        "percent",
-                        &(received.saturating_mul(100) / total).min(100).to_string(),
-                    ),
-                    ("size", &human_bytes(*total)),
-                ],
-            ),
-            _ => t_fmt(
-                L10nKey::SettingsUpdateDownloadingBytes,
-                &[("received", &human_bytes(*received))],
-            ),
-        }),
-        UpdatePhase::Verifying => Some(t(L10nKey::SettingsUpdateVerifying).to_string()),
-        UpdatePhase::Installing => Some(t(L10nKey::SettingsUpdateInstalling).to_string()),
-        UpdatePhase::Failed(failure) => {
-            let (key, error) = match failure {
-                UpdateFailure::Check(error) => (L10nKey::SettingsUpdateCheckFailed, error),
-                UpdateFailure::Prepare(error) => (L10nKey::SettingsUpdatePrepareFailed, error),
-                UpdateFailure::Launch(error) => (L10nKey::SettingsUpdateLaunchFailed, error),
-            };
-            Some(t_fmt(key, &[("error", error)]))
-        }
-    }
-}
-
 pub(crate) fn localized_update_install_hint(hint: &UpdateInstallHint) -> String {
     match hint {
         #[cfg(target_os = "macos")]
@@ -1438,11 +1305,6 @@ pub(crate) fn localized_update_install_hint(hint: &UpdateInstallHint) -> String 
             t(L10nKey::SettingsUpdateMissingChecksums).to_string()
         }
     }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    format!("{:.1} MB", bytes as f64 / MB)
 }
 
 /// The shape of a persisted [`PendingUpdate`]. A plan written by a build
@@ -1607,7 +1469,7 @@ impl PendingUpdate {
         };
         let mut watcher = Command::new(&self.updater);
         watcher.args(watcher_plan.argv());
-        let mut watcher = lyrel_core::core::proc::hide_console(&mut watcher)
+        let mut watcher = lyrel_foundation::core::proc::hide_console(&mut watcher)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1729,7 +1591,7 @@ struct UpdateState {
 
 impl UpdateState {
     fn path() -> Option<std::path::PathBuf> {
-        lyrel_core::core::config::config_path("update.json")
+        lyrel_foundation::core::config::config_path("update.json")
     }
 
     fn load() -> Self {
@@ -1756,7 +1618,7 @@ impl UpdateState {
                 return false;
             }
         };
-        if let Err(e) = lyrel_core::core::config::write_atomic(&path, json.as_bytes()) {
+        if let Err(e) = lyrel_foundation::core::config::write_atomic(&path, json.as_bytes()) {
             log::warn!("failed to write {}: {e}", path.display());
             return false;
         }
@@ -1842,7 +1704,7 @@ fn build_http_client(manual_proxy: Option<&str>) -> Result<ReqwestClient> {
     // Normalise through the same helper the downloader uses, so a bare
     // `127.0.0.1:7890` proxies the check as well as the download.
     if let Some(proxy) = manual_proxy
-        .and_then(lyrel_core::daemon::install::proxy::normalize_manual)
+        .and_then(lyrel_foundation::proxy::normalize_manual)
         .and_then(|url| http_client::Url::parse(&url).ok())
     {
         ReqwestClient::proxy_and_user_agent(Some(proxy), user_agent).context("building HTTP client")
@@ -2142,7 +2004,7 @@ fn updater_speaks_elevation(install_dir: &Path) -> bool {
         .arg("capabilities")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    let output = lyrel_core::core::proc::hide_console(&mut command).output();
+    let output = lyrel_foundation::core::proc::hide_console(&mut command).output();
     let Ok(output) = output else { return false };
     output.status.success() && lyrel_updater::capabilities_cover_elevation(&output.stdout)
 }
@@ -2155,8 +2017,7 @@ fn prepare_update(
 ) -> Result<PreparedUpdate> {
     // Runs off the main thread, so the `Config` global is out of reach.
     let cfg = Config::load();
-    let fetcher =
-        lyrel_core::daemon::install::download::HttpsFetcher::new(cfg.http_proxy.as_deref());
+    let fetcher = lyrel_host::install::download::HttpsFetcher::new(cfg.http_proxy.as_deref());
     // Fetched without progress: a few hundred bytes next to a 30 MB package.
     let checksums = fetcher
         .get(&asset.checksums_url)
@@ -2241,7 +2102,7 @@ impl PreparedUpdate {
             // otherwise be read as having written *that* one.
             let _ = std::fs::remove_file(outcome);
         }
-        lyrel_core::core::proc::hide_console(&mut command)
+        lyrel_foundation::core::proc::hide_console(&mut command)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -2257,7 +2118,7 @@ impl PreparedUpdate {
 /// Where the updater records how the install ended; the next launch merges it
 /// into the update state (`absorb_update_outcome_at_launch`).
 fn update_outcome_path() -> Option<PathBuf> {
-    lyrel_core::core::config::config_path(lyrel_updater::outcome::OUTCOME_FILE_NAME)
+    lyrel_foundation::core::config::config_path(lyrel_updater::outcome::OUTCOME_FILE_NAME)
 }
 
 /// The file the privileged first stage writes its pid into so the de-elevated
@@ -2268,7 +2129,7 @@ fn update_outcome_path() -> Option<PathBuf> {
 /// shape, including over-the-shoulder (#504).
 #[cfg(target_os = "windows")]
 fn update_elevation_status_path() -> Option<PathBuf> {
-    lyrel_core::core::config::config_path("update-elevation.status")
+    lyrel_foundation::core::config::config_path("update-elevation.status")
 }
 
 /// The named options after the positional arguments. Everything the updater
@@ -2339,7 +2200,7 @@ fn prepare_macos_update(
         stage: dir.clone(),
         expected_version: version.to_string(),
         log,
-        config_dir: lyrel_core::core::config::config_dir_path(),
+        config_dir: lyrel_foundation::core::config::config_dir_path(),
         result_file: None,
     };
     run_updater(&updater, plan.verify_plan().argv())?;
@@ -2391,8 +2252,8 @@ fn prepare_windows_update(
         let manifest =
             std::str::from_utf8(checksums).context("checksums.txt is not valid UTF-8")?;
         Some(
-            lyrel_core::daemon::install::checksums::expected_digest(manifest, asset_name)
-                .map(|digest| lyrel_core::daemon::install::checksums::hex(&digest))
+            lyrel_foundation::checksums::expected_digest(manifest, asset_name)
+                .map(|digest| lyrel_foundation::checksums::hex(&digest))
                 .context("reading the staged package's digest from checksums.txt")?,
         )
     } else {
@@ -2408,7 +2269,7 @@ fn prepare_windows_update(
     // update modes repeat their archive checks after the parent exits. One
     // plan per layout drives the pre-flight argv and the persisted install
     // plan; the layouts live in lyrel_updater (see `lyrel_updater::windows`).
-    let config_dir = lyrel_core::core::config::config_dir_path();
+    let config_dir = lyrel_foundation::core::config::config_dir_path();
     let (command, rest) = match &layout {
         WindowsUpdateLayout::Inno(_) => {
             let verify = lyrel_updater::windows::VerifyPlan::Installer {
@@ -2483,7 +2344,7 @@ fn prepare_windows_update(
 /// is resolvable, else the staging directory.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn log_path(stage: &Path) -> Result<PathBuf> {
-    let log = lyrel_core::core::config::config_path("update.log")
+    let log = lyrel_foundation::core::config::config_path("update.log")
         .unwrap_or_else(|| stage.join("update.log"));
     if let Some(parent) = log.parent() {
         std::fs::create_dir_all(parent).context("creating the update log directory")?;
@@ -2772,7 +2633,7 @@ fn can_stage_replacement_in(dir: &Path) -> bool {
 fn run_updater(updater: &Path, args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut command = Command::new(updater);
     command.args(args);
-    let output = lyrel_core::core::proc::hide_console(&mut command)
+    let output = lyrel_foundation::core::proc::hide_console(&mut command)
         .output()
         .context("running lyrel-updater verification")?;
     if !output.status.success() {
@@ -3832,74 +3693,5 @@ mod tests {
         let install_all = all_locales(L10nKey::SettingsUpdateInstallNow);
         assert!(install_all.contains(&"Install and restart"));
         assert!(install_all.contains(&"安装并重启"));
-    }
-
-    #[gpui_kit::test]
-    fn whole_window_update_prompt_postpone_and_blur_never_install(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
-        let _lock = UPDATE_STATE_LOCK.lock().unwrap();
-        let (_app, mut vcx) = crate::ui::app::test_window::harness(cx);
-
-        let state_path = UpdateState::path().expect("config dir pinned");
-        let _ = std::fs::remove_file(&state_path);
-
-        let available = AvailableUpdate {
-            version: "27.0.0".into(),
-            installable: true,
-            install_hint: None,
-            #[cfg(target_os = "windows")]
-            needs_elevation: false,
-            asset: None,
-        };
-        let generation = vcx.update(|_window, cx| {
-            update_status(cx, |status| {
-                status.available = Some(available.clone());
-                status.phase = UpdatePhase::Idle;
-                status.check_generation += 1;
-            });
-            cx.global::<UpdateStatus>().check_generation
-        });
-
-        // 1. Settings pre-install prompt: postponing ("Later") must NOT install.
-        vcx.update(|window, cx| confirm_install_available(window, cx));
-        assert!(
-            vcx.has_pending_prompt(),
-            "confirm_install_available must open a pre-install prompt"
-        );
-        vcx.simulate_prompt_answer(t(L10nKey::UpdateDialogLater));
-        vcx.run_until_parked();
-        vcx.update(|_window, cx| {
-            assert_eq!(cx.global::<UpdateStatus>().phase, UpdatePhase::Idle);
-        });
-        assert!(UpdateState::load().pending.is_none());
-
-        // 2. Update-available dialog: postponing ("Later") records remind_after and does NOT install.
-        vcx.update(|window, cx| prompt_update(&available, generation, window, cx));
-        assert!(vcx.has_pending_prompt());
-        vcx.simulate_prompt_answer(t(L10nKey::UpdateDialogLater));
-        vcx.run_until_parked();
-        vcx.update(|_window, cx| {
-            assert_eq!(cx.global::<UpdateStatus>().phase, UpdatePhase::Idle);
-        });
-        let saved = UpdateState::load();
-        assert!(saved.pending.is_none());
-        assert!(
-            saved.remind_after.is_some(),
-            "postponing must set remind_after instead of installing"
-        );
-
-        // 3. Window blur / idle never triggers install or restart.
-        vcx.update(|window, cx| window.blur(cx));
-        vcx.run_until_parked();
-        vcx.update(|_window, cx| {
-            assert_eq!(
-                cx.global::<UpdateStatus>().phase,
-                UpdatePhase::Idle,
-                "blur/idle must never trigger update installation"
-            );
-        });
-
-        let _ = std::fs::remove_file(&state_path);
     }
 }

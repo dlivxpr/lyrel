@@ -2,11 +2,9 @@ use std::io::{BufRead, Read, Write};
 
 use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::holder::{Event, Position, Request, Response};
+use lyrel_wire::holder::{Event, Position, Request, Response, VERSION_V2};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Color, Launch, ResourceId, Size};
-use lyrel_wire::terminal::{
-    Cursor, HOLDER_VERSION, Placement, ResourceContent, Row, Style, Terminal,
-};
+use lyrel_wire::terminal::{Cursor, Placement, ResourceContent, Row, Style, Terminal};
 use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::AnsiColor;
 use rio_vt::crosswords::Crosswords;
@@ -89,7 +87,7 @@ fn compact_foreground_preserves_styled_cells_links_graphics_and_queries() {
     client.attach(terminal, START).unwrap();
     client.request(ClientRequest::TakeControl).unwrap();
     await_text(&mut client, "primary");
-    let mut reference = Reference::new(state.path(), terminal);
+    let mut reference = Reference::new(state.path(), terminal, 1);
     reference.compare(&client);
     let first = &client.rows()[0];
     assert_eq!(&first.runs[0].cells, &["e\u{301}", "中", ""]);
@@ -208,13 +206,14 @@ impl Dimensions for Geometry {
 struct Reference {
     trace: Wire,
     through: Position,
+    control_epoch: u64,
     parser: Processor,
     terminal: Crosswords<Replies>,
     replies: Replies,
 }
 
 impl Reference {
-    fn new(path: &std::path::Path, terminal: Terminal) -> Self {
+    fn new(path: &std::path::Path, terminal: Terminal, control_epoch: u64) -> Self {
         let catalog: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("terminal-catalog-v1.json")).unwrap())
                 .unwrap();
@@ -229,8 +228,9 @@ impl Reference {
         let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
         let replies = Replies::default();
         Self {
-            trace: endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap(),
+            trace: endpoint.connect(VERSION_V2, PRIVATE).unwrap(),
             through: Position::INITIAL,
+            control_epoch,
             parser: Processor::default(),
             terminal: Crosswords::new(
                 Geometry(START),
@@ -260,7 +260,10 @@ impl Reference {
         }
         assert_eq!(self.through, evidence.head);
         let screen = client.screen().unwrap();
-        assert_eq!(screen.geometry_rev, self.through.last_resize);
+        assert_eq!(
+            screen.geometry_rev,
+            self.through.last_resize + self.control_epoch
+        );
         assert_eq!(screen.size, evidence.current_size);
         assert_eq!(
             serde_json::to_value(screen.modes).unwrap(),

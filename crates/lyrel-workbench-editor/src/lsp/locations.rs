@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::{Rope, RopeExt as _};
 use gpui_kit::{App, AppContext as _, Context, Window};
 use lsp_types::Position;
-use lyrel_core::host::{HostId, SharedHost};
+use lyrel_host::{HostId, SharedHost};
 
 use super::convert::{self, Encoding};
 use super::{Freshen, LspCapability, LspStore};
@@ -97,7 +97,7 @@ pub fn resolve(
     open: HashMap<PathBuf, Rope>,
     enc: Encoding,
 ) -> Vec<Found> {
-    let host = lyrel_core::host::local::new();
+    let host = lyrel_host::local::new();
     resolve_on_host(&host, places, open, enc)
 }
 

@@ -520,7 +520,7 @@ fn holder_pid(state: &Path, terminal: lyrel_wire::terminal::Terminal) -> u32 {
         .unwrap();
     let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
     let mut holder = endpoint
-        .connect(lyrel_wire::terminal::HOLDER_VERSION, PRIVATE)
+        .connect(lyrel_wire::holder::VERSION_V2, PRIVATE)
         .unwrap();
     holder
         .send(&Request::Read {
@@ -621,7 +621,9 @@ fn byte_fixture() {
                 output.write_all(b"\r\nflood-finished\r\n").unwrap();
             }
             b"signed\n" => {
-                use lyrel_protocol::core::program_resume::{PaneResumeToken, format_osc_7577_set};
+                use lyrel_foundation::core::program_resume::{
+                    PaneResumeToken, format_osc_7577_set,
+                };
                 let token =
                     PaneResumeToken::from_secret(std::env::var("LYREL_RESUME_TOKEN").unwrap());
                 let now = std::time::SystemTime::now()
@@ -765,8 +767,9 @@ fn planned_then_crash_replay_matches_continuous_grid_and_answers_queries_once() 
 #[test]
 fn holder_receipts_survive_lost_ack_and_writer_transfer() {
     use lyrel_transport::{Endpoint, PRIVATE};
+    use lyrel_wire::holder::VERSION_V2;
     use lyrel_wire::holder::{Decision, Event, Position, Request, Response, TRANSFER_FILE, Writer};
-    use lyrel_wire::terminal::{HOLDER_VERSION, STATE_VERSION, WriteOutcome};
+    use lyrel_wire::terminal::{STATE_VERSION, WriteOutcome};
     use uuid::Uuid;
 
     let state = fixture_state();
@@ -793,7 +796,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         serde_json::from_value(catalog["entries"][0]["endpoint"].clone()).unwrap();
     let owner: Uuid = serde_json::from_value(catalog["owner"].clone()).unwrap();
     let old = Writer { owner, epoch: 1 };
-    let mut holder = endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap();
+    let mut holder = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
     let rpc = |holder: &mut lyrel_transport::Wire, request| {
         holder.send(&request).unwrap();
         holder.recv::<Response>().unwrap()
@@ -862,7 +865,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         end,
         bytes: b"\x1b[?62;c".to_vec(),
     };
-    let mut dropped = endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap();
+    let mut dropped = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
     dropped.send(&reply(old)).unwrap();
     drop(dropped);
     search(&mut holder, b"answer:1");

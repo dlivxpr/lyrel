@@ -1,5 +1,5 @@
 use super::*;
-use lyrel_protocol::host::local::LocalHost;
+use lyrel_host::local::LocalHost;
 use serde_json::json;
 
 fn header(id: &str, parent: Option<&str>) -> String {
@@ -876,7 +876,7 @@ fn statistics_source_aliases_preserve_forks_agent_days_and_missing_source_cache(
             .args(["/D", "/C", "mklink", "/J"])
             .arg(&alias)
             .arg(&physical);
-        lyrel_protocol::core::proc::hide_console(&mut command);
+        lyrel_foundation::core::proc::hide_console(&mut command);
         let output = command.output().unwrap();
         assert!(
             output.status.success(),
@@ -1102,58 +1102,28 @@ console.log(JSON.stringify({tokens:baseline.tokens+forkAfter.tokens-forkBefore.t
 }
 
 #[test]
-#[ignore = "requires isolated SSH server argv, native pi store and oracle in LYREL_PI_SSH_* (no production home)"]
+#[ignore = "requires isolated Next runtime state dir, native pi store and oracle in LYREL_PI_NEXT_*"]
 fn statistics_pi_real_ssh_host_reads_official_persisted_history() {
-    use lyrel_core::host::remote::RemoteHost;
-    use lyrel_protocol::daemon::control::{ControlHello, LinkShutdown};
-    use std::process::{Command, Stdio};
-    use std::sync::{Arc, Mutex};
-    struct Process(Mutex<Option<std::process::Child>>);
-    impl LinkShutdown for Process {
-        fn shutdown_link(&self) -> io::Result<()> {
-            if let Some(mut child) = self.0.lock().unwrap().take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            Ok(())
-        }
-    }
-    let argv: Vec<String> = serde_json::from_str(
-        &std::env::var("LYREL_PI_SSH_ARGV").expect("isolated SSH argv required"),
-    )
-    .unwrap();
+    use lyrel_host::{HostId, NextRemoteHost};
+    let state_dir = std::path::PathBuf::from(
+        std::env::var("LYREL_PI_NEXT_STATE").expect("isolated Next runtime state dir required"),
+    );
     let store = std::env::var("LYREL_PI_SSH_STORE").expect("isolated native pi store required");
     let oracle: serde_json::Value = serde_json::from_str(
         &std::env::var("LYREL_PI_SSH_EXPECTED").expect("official usage-totals oracle required"),
     )
     .unwrap();
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let stdin = child.stdin.take().unwrap();
-    let closer: Arc<dyn LinkShutdown> = Arc::new(Process(Mutex::new(Some(child))));
-    let host = RemoteHost::connect_with(
-        stdout,
-        stdin,
-        Some(closer),
-        "pi-isolated-ssh",
-        &ControlHello::host_rpc("pi-statistics-smoke", "isolated-ssh"),
-    )
-    .unwrap()
-    .into_shared();
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("pi-isolated-ssh"), &state_dir)
+            .unwrap();
     let launch = HashMap::from([(
         "pi".into(),
         format!(
             "HOME='{store}' USERPROFILE='{store}' PI_CODING_AGENT_DIR='{store}/config' pi --session-dir '{store}'"
         ),
     )]);
-    let sources = discover_pi(&*host, &launch).unwrap();
-    let snapshot = scan(&*host, &sources, &mut StatisticsCache::default()).unwrap();
+    let sources = discover_pi(&host, &launch).unwrap();
+    let snapshot = scan(&host, &sources, &mut StatisticsCache::default()).unwrap();
     assert!(snapshot.is_complete(), "{:?}", snapshot.issues());
     let totals = snapshot.aggregate(&DateWindow::all("desktop-calendar"));
     assert_eq!(totals.tokens().total(), oracle["tokens"].as_u64());

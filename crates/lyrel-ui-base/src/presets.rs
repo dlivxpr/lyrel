@@ -1048,7 +1048,7 @@ pub fn fork_to_file(t: &Theme) -> std::io::Result<String> {
     // `trim_end_matches(" (custom)")`, so it stays English in every locale —
     // a translated suffix would survive a language switch and stack up.
     copy.name = format!("{} (custom)", t.name.trim_end_matches(" (custom)"));
-    lyrel_protocol::core::config::write_atomic(
+    lyrel_foundation::core::config::write_atomic(
         &dir.join(format!("{stem}.yaml")),
         to_yaml(&copy).as_bytes(),
     )?;
@@ -1059,7 +1059,7 @@ pub fn write_theme_file(t: &Theme) -> std::io::Result<()> {
     let path = t.path.clone().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "theme is not file-backed")
     })?;
-    lyrel_protocol::core::config::write_atomic(&path, to_yaml(t).as_bytes())
+    lyrel_foundation::core::config::write_atomic(&path, to_yaml(t).as_bytes())
 }
 
 fn load_all() -> (Vec<Theme>, Vec<(String, String)>) {
@@ -1089,7 +1089,7 @@ fn dedupe_ids(themes: &mut [Theme]) {
 }
 
 pub fn themes_dir() -> Option<PathBuf> {
-    lyrel_protocol::core::config::config_path("themes")
+    lyrel_foundation::core::config::config_path("themes")
 }
 
 fn load_user_themes() -> (Vec<Theme>, Vec<(String, String)>) {
@@ -1219,7 +1219,7 @@ fn default_image_opacity() -> f32 {
 
 pub(crate) fn load_yaml_theme(path: &std::path::Path) -> Result<Theme, String> {
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let file: ThemeFile = yaml_serde::from_str(lyrel_protocol::core::config::strip_bom(&text))
+    let file: ThemeFile = yaml_serde::from_str(lyrel_foundation::core::config::strip_bom(&text))
         .map_err(|e| e.to_string())?;
     let (id, derived_name) = id_and_name(path);
 
@@ -1361,7 +1361,7 @@ fn parse_ghostty_theme(path: &std::path::Path, text: &str) -> Result<Theme, Stri
     let mut selection: Option<u32> = None;
     let mut ansi16: [Option<(u8, u8, u8)>; 16] = [None; 16];
 
-    for (line_no, raw_line) in lyrel_protocol::core::config::strip_bom(text)
+    for (line_no, raw_line) in lyrel_foundation::core::config::strip_bom(text)
         .lines()
         .enumerate()
     {
@@ -1510,7 +1510,7 @@ pub fn import_theme_file(
     let dest = dir.join(format!("{stem}.yaml"));
     theme.id = stem;
     theme.path = Some(dest.clone());
-    lyrel_protocol::core::config::write_atomic(&dest, to_yaml(&theme).as_bytes())
+    lyrel_foundation::core::config::write_atomic(&dest, to_yaml(&theme).as_bytes())
         .map_err(|e| e.to_string())?;
     Ok(theme)
 }

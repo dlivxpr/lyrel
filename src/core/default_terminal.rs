@@ -7,16 +7,11 @@
 
 use std::path::PathBuf;
 
-#[cfg(target_os = "macos")]
-pub const BUNDLE_ID: &str = "io.github.dlivxpr.lyrel";
-#[cfg(target_os = "macos")]
-const URL_SCHEMES: &[&str] = &["ssh", "x-man-page"];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalOpen {
     Folder(PathBuf),
     Runnable(PathBuf),
-    Ssh(lyrel_core::core::ssh_profile::QuickConnect),
+    Ssh(lyrel_foundation::core::ssh_profile::QuickConnect),
     /// `man [section] page`, from `x-man-page://page` or the sectioned
     /// `x-man-page://section/page` that Apple's own man-page links use.
     ManPage {
@@ -48,14 +43,14 @@ pub fn parse_open_url(raw: &str) -> Result<ExternalOpen, String> {
 }
 
 /// Reads the authority `Url` has already validated rather than handing the raw
-/// string to [`lyrel_core::core::ssh_profile::parse_quick_connect`]. That parser
+/// string to [`lyrel_foundation::core::ssh_profile::parse_quick_connect`]. That parser
 /// takes a bare `user@host:port` typed into Quick Connect, so everything a URL
 /// may carry past the authority lands in the wrong field: `ssh://h:22/` parses
 /// its port as `22/` and is dropped, and `ssh://h/srv` becomes the host
 /// `h/srv`.
 fn quick_connect_from(
     url: &url::Url,
-) -> Result<lyrel_core::core::ssh_profile::QuickConnect, String> {
+) -> Result<lyrel_foundation::core::ssh_profile::QuickConnect, String> {
     let host = match url.host() {
         // `Host`'s own `Display` brackets an IPv6 address for use in a URL.
         // `QuickConnect` holds the bare form and brackets it again when it
@@ -68,7 +63,7 @@ fn quick_connect_from(
         return Err("the SSH URL has no host".to_string());
     }
     let user = decode(url.username(), "user name")?;
-    Ok(lyrel_core::core::ssh_profile::QuickConnect {
+    Ok(lyrel_foundation::core::ssh_profile::QuickConnect {
         user: (!user.is_empty()).then_some(user),
         host,
         // Port 0 is what `Url` gives back for `:0`, and no SSH server listens
@@ -113,68 +108,6 @@ fn decode(raw: &str, what: &str) -> Result<String, String> {
         .map_err(|_| format!("the URL has a {what} that is not UTF-8"))
 }
 
-#[cfg(target_os = "macos")]
-pub fn set_as_default_terminal() -> Result<(), String> {
-    use core_foundation::base::TCFType;
-    use core_foundation::string::CFString;
-
-    // LaunchServices is a subframework of CoreServices. Linking the parent is
-    // portable across both the full Xcode SDK and Command Line Tools SDK; the
-    // latter has no standalone `LaunchServices.framework` linker path.
-    #[link(name = "CoreServices", kind = "framework")]
-    unsafe extern "C" {
-        fn LSSetDefaultRoleHandlerForContentType(
-            content_type: core_foundation::string::CFStringRef,
-            role: u32,
-            handler: core_foundation::string::CFStringRef,
-        ) -> i32;
-        fn LSSetDefaultHandlerForURLScheme(
-            scheme: core_foundation::string::CFStringRef,
-            handler: core_foundation::string::CFStringRef,
-        ) -> i32;
-    }
-
-    // This is the conventional macOS definition of "default terminal":
-    // iTerm2 makes the same `public.unix-executable` / `Shell` association. A
-    // folder is a Viewer/Editor item rather than something a terminal executes,
-    // so asking LaunchServices to assign its Shell role is invalid (-50).
-    const ROLE_SHELL: u32 = 0x0000_0008;
-    let handler = CFString::new(BUNDLE_ID);
-    let executable = CFString::new("public.unix-executable");
-    let status = unsafe {
-        LSSetDefaultRoleHandlerForContentType(
-            executable.as_concrete_TypeRef(),
-            ROLE_SHELL,
-            handler.as_concrete_TypeRef(),
-        )
-    };
-    if status != 0 {
-        return Err(format!(
-            "could not set the Unix executable handler (LaunchServices status {status})"
-        ));
-    }
-    for scheme in URL_SCHEMES {
-        let scheme = CFString::new(scheme);
-        let status = unsafe {
-            LSSetDefaultHandlerForURLScheme(
-                scheme.as_concrete_TypeRef(),
-                handler.as_concrete_TypeRef(),
-            )
-        };
-        if status != 0 {
-            return Err(format!(
-                "could not set the {scheme} URL handler (LaunchServices status {status})"
-            ));
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn set_as_default_terminal() -> Result<(), String> {
-    Err("setting a default terminal is only available on macOS".to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{ExternalOpen, parse_open_url};
@@ -190,7 +123,7 @@ mod tests {
         );
     }
 
-    fn ssh(raw: &str) -> lyrel_core::core::ssh_profile::QuickConnect {
+    fn ssh(raw: &str) -> lyrel_foundation::core::ssh_profile::QuickConnect {
         let ExternalOpen::Ssh(ssh) = parse_open_url(raw).unwrap() else {
             panic!("expected SSH request from {raw:?}");
         };

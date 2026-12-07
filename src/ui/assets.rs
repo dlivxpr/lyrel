@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn every_agent_icon_resolves() {
-        for agent in crate::core::cli_agent::CLIAgent::ALL {
+        for agent in lyrel_foundation::core::cli_agent::CLIAgent::ALL {
             let path = agent.icon_path();
             assert!(
                 Assets.load(path).unwrap().is_some(),
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn every_agent_icon_is_square_and_high_dpi_ready() {
-        for agent in crate::core::cli_agent::CLIAgent::ALL {
+        for agent in lyrel_foundation::core::cli_agent::CLIAgent::ALL {
             let path = agent.icon_path();
             let bytes = Assets.load(path).unwrap().unwrap();
             if path.ends_with(".png") {

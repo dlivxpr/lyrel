@@ -508,7 +508,7 @@ impl EditorPanelState {
         let file = self.buffers.get_mut(id).unwrap();
         file.saving = true;
         let conflict = file.conflict;
-        use lyrel_core::host::{DocumentWrite, WriteBaseline};
+        use lyrel_host::{DocumentWrite, WriteBaseline};
         let baseline = match (save_as.is_some(), force, conflict, file.disk_version) {
             (true, _, _, _) | (_, true, _, _) => Some(WriteBaseline::Overwrite),
             (_, _, Some(DiskConflict::Deleted), _) => Some(WriteBaseline::Missing),
@@ -835,7 +835,7 @@ impl EditorPanelState {
             PathBuf::from(file.label().to_string())
         };
         let dir = if file.untitled.is_none() {
-            lyrel_core::host::path::parent(&file.path, file.host.separator())
+            lyrel_host::path::parent(&file.path, file.host.separator())
                 .unwrap_or_else(|| root.to_path_buf())
         } else {
             root.to_path_buf()
@@ -1415,7 +1415,7 @@ fn suggested_save_as_name(file: &OpenFile) -> String {
 
 fn remote_path_parent(path: &str, windows_paths: bool) -> Option<PathBuf> {
     let sep = if windows_paths { '\\' } else { '/' };
-    lyrel_protocol::host::path::parent(Path::new(path), sep)
+    lyrel_host::path::parent(Path::new(path), sep)
 }
 
 fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
@@ -1424,9 +1424,9 @@ fn remote_path_filename(path: &str, windows_paths: bool) -> Option<String> {
         || path
             .chars()
             .next_back()
-            .is_some_and(|c| lyrel_protocol::host::path::is_sep(c, sep))
+            .is_some_and(|c| lyrel_host::path::is_sep(c, sep))
     {
         return None;
     }
-    lyrel_protocol::host::path::file_name(Path::new(path), sep)
+    lyrel_host::path::file_name(Path::new(path), sep)
 }

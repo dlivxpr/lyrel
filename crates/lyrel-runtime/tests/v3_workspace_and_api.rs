@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use lyrel_client::PushClient;
 use lyrel_wire::methods::{Idempotency, PermissionScope};
-use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION, VERSION_V2};
+use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION, VERSION_V3};
 use lyrel_wire::terminal::{ClientRequest, Terminal};
 use lyrel_wire::workspace::{
     Axis, Block, LayoutNode, ReceiptOutcome, RemoteTarget, UnknownBlock, WorkspaceMutation,
@@ -92,18 +92,18 @@ fn cli_binary_path() -> PathBuf {
 }
 
 #[test]
-fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
+fn v4_and_v3_clients_coexist_on_live_runtime_with_surface_channel() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-v3-host"));
 
-    let mut v3 = PushClient::connect(state.path()).unwrap();
-    assert_eq!(v3.protocol_version(), VERSION);
+    let mut v4 = PushClient::connect(state.path()).unwrap();
+    assert_eq!(v4.protocol_version(), VERSION);
 
-    let mut v2 = PushClient::connect_v2(state.path()).unwrap();
-    assert_eq!(v2.protocol_version(), VERSION_V2);
+    let mut v3 = PushClient::connect_v3(state.path()).unwrap();
+    assert_eq!(v3.protocol_version(), VERSION_V3);
 
-    // v3 accepts lightweight JSON SURFACE frames <= 64 KiB and rejects > 64 KiB.
-    v3.send_surface(&SurfaceFrame::PaintAck {
+    // v4 accepts lightweight JSON SURFACE frames <= 64 KiB and rejects > 64 KiB.
+    v4.send_surface(&SurfaceFrame::PaintAck {
         surface_id: "surf-live".into(),
         seq: 1,
     })
@@ -113,20 +113,19 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
         seq: 2,
         payload: serde_json::Value::String("a".repeat(SURFACE_MAX_BYTES)),
     };
-    assert!(v3.send_surface(&oversize).is_err());
+    assert!(v4.send_surface(&oversize).is_err());
 
-    // v2 connection cannot use SURFACE = 4.
-    assert!(
-        v2.send_surface(&SurfaceFrame::PaintAck {
-            surface_id: "surf-v2".into(),
-            seq: 1,
-        })
-        .is_err()
-    );
+    // v3 connection still supports SURFACE = 4.
+    v3.send_surface(&SurfaceFrame::PaintAck {
+        surface_id: "surf-v3".into(),
+        seq: 1,
+    })
+    .unwrap();
 
-    // Live self-describing methods! API over v3.
-    let catalog = v3.api_list().unwrap();
+    // Live self-describing methods! API over v4.
+    let catalog = v4.api_list().unwrap();
     assert_eq!(catalog.protocol_version, VERSION);
+    assert!(catalog.capabilities.iter().any(|c| c == "v4"));
     assert!(catalog.capabilities.iter().any(|c| c == "v3"));
     assert!(catalog.capabilities.iter().any(|c| c == "workspace"));
     assert!(
@@ -136,7 +135,7 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
             .any(|m| m.name == "workspace.split_block")
     );
 
-    let split_desc = v3
+    let split_desc = v4
         .api_describe("workspace.split_block")
         .unwrap()
         .expect("workspace.split_block descriptor");
@@ -145,10 +144,10 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
         split_desc.permissions,
         vec![PermissionScope::MutateWorkspace]
     );
-    assert!(v3.api_describe("does.not.exist").unwrap().is_none());
+    assert!(v4.api_describe("does.not.exist").unwrap().is_none());
 
-    drop(v2);
     drop(v3);
+    drop(v4);
     runtime.shutdown(state.path());
 }
 
@@ -180,7 +179,7 @@ fn live_cli_api_list_and_describe_against_runtime() {
     );
     let list_json: serde_json::Value =
         serde_json::from_slice(&list_out.stdout).expect("valid JSON from api list");
-    assert_eq!(list_json["protocol_version"], serde_json::json!(3));
+    assert_eq!(list_json["protocol_version"], serde_json::json!(VERSION));
     let methods = list_json["methods"].as_array().expect("methods array");
     assert!(
         methods
@@ -207,7 +206,7 @@ fn live_cli_api_list_and_describe_against_runtime() {
     );
     let desc_json: serde_json::Value =
         serde_json::from_slice(&desc_out.stdout).expect("valid JSON from api describe");
-    assert_eq!(desc_json["protocol_version"], serde_json::json!(3));
+    assert_eq!(desc_json["protocol_version"], serde_json::json!(VERSION));
     assert_eq!(desc_json["method"]["name"], "workspace.split_block");
     assert_eq!(desc_json["method"]["idempotency"], "op_id");
     assert_eq!(
@@ -580,4 +579,340 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
     drop(device_2);
     local_runtime.shutdown(local_state.path());
     remote_runtime_restarted.shutdown(remote_state.path());
+}
+
+#[test]
+fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::WorkspaceEvent;
+    use lyrel_wire::workspace::{
+        BLOCK_KIND_CODE, CodeBlock, DiffBlock, DocumentBlock, MarkdownBlock, PluginBlock,
+        WebviewBlock,
+    };
+
+    let state = fixture_state();
+    let runtime = TestRuntime::start(state.path(), Some("roam-host"));
+
+    let mut client_a = PushClient::connect(state.path()).unwrap();
+    let mut client_b = PushClient::connect(state.path()).unwrap();
+
+    let workspace_id = Uuid::new_v4();
+    let initial_b = client_b.subscribe_workspace(workspace_id).unwrap();
+    assert_eq!(initial_b.layout_rev, 0);
+
+    // 1. Insert a Code Block deserialized from an M3-compatible envelope with
+    // non-canonical key order and future unknown fields, and verify retrying the
+    // exact same op_id does NOT trigger OpIdReused.
+    let raw_code_payload =
+        r#"{"z_future_flag":true,"path":"src/main.rs","a_extra":42,"host_id":"roam-host"}"#;
+    let code_block: Block = serde_json::from_value(serde_json::json!({
+        "type": "unknown",
+        "kind": BLOCK_KIND_CODE,
+        "raw_payload": raw_code_payload,
+    }))
+    .unwrap();
+    let code_id = Uuid::new_v4();
+    let op_code = Uuid::new_v4();
+    let code_mutation = WorkspaceMutation {
+        workspace_id,
+        op_id: op_code,
+        expected_layout_rev: 0,
+        operation: WorkspaceOp::SplitBlock {
+            anchor: None,
+            new_block_id: code_id,
+            block: code_block,
+            axis: Axis::Horizontal,
+            first: false,
+        },
+    };
+    let r1 = client_a.mutate_workspace(code_mutation.clone()).unwrap();
+    assert_eq!(r1.outcome, ReceiptOutcome::Applied);
+    assert_eq!(r1.layout_rev, 1);
+
+    // Retry with identical op_id after round-tripping through serde_json:
+    let retry_mutation: WorkspaceMutation =
+        serde_json::from_slice(&serde_json::to_vec(&code_mutation).unwrap()).unwrap();
+    let r1_retry = client_a.mutate_workspace(retry_mutation).unwrap();
+    assert_eq!(
+        r1_retry, r1,
+        "byte-exact raw_payload must not trigger OpIdReused"
+    );
+
+    // 2. Mount the remaining native multimodal types (Diff, Markdown, Document, Webview, Terminal) + Plugin.
+    let diff_id = Uuid::new_v4();
+    let md_id = Uuid::new_v4();
+    let doc_id = Uuid::new_v4();
+    let web_id = Uuid::new_v4();
+    let plugin_id = Uuid::new_v4();
+    let term_id = Uuid::new_v4();
+    let term_handle = Terminal {
+        id: Uuid::new_v4(),
+        generation: Uuid::new_v4(),
+    };
+
+    let blocks_to_mount: Vec<(Uuid, Block)> = vec![
+        (diff_id, Block::Diff(DiffBlock::new("src/main.rs"))),
+        (
+            md_id,
+            Block::Markdown(MarkdownBlock::new(Some("README.md".into()))),
+        ),
+        (doc_id, Block::Document(DocumentBlock::new("spec.pdf"))),
+        (
+            web_id,
+            Block::Webview(WebviewBlock::new("http://127.0.0.1:8080")),
+        ),
+        (
+            plugin_id,
+            Block::Plugin(PluginBlock::new(
+                "demo-plugin",
+                "status_card",
+                "CI Status",
+                vec![serde_json::json!({
+                    "id": "btn-refresh",
+                    "k": "button",
+                    "p": { "label": "Refresh", "ev": "refresh" }
+                })],
+                serde_json::json!({ "clicks": 0 }),
+            )),
+        ),
+        (
+            term_id,
+            Block::Terminal {
+                terminal: term_handle,
+            },
+        ),
+    ];
+
+    let mut rev = 1u64;
+    for (new_id, block) in blocks_to_mount {
+        let receipt = client_a
+            .mutate_workspace(WorkspaceMutation {
+                workspace_id,
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: rev,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: Some(code_id),
+                    new_block_id: new_id,
+                    block,
+                    axis: Axis::Horizontal,
+                    first: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
+        rev = receipt.layout_rev;
+    }
+    assert_eq!(rev, 7);
+
+    // Client B receives live v4 WORKSPACE_EVENTS update with all 7 blocks.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut latest_b = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(PushNotice::WorkspaceEvent(WorkspaceEvent::LayoutUpdated { layout })) = client_b
+            .next(std::time::Duration::from_millis(100))
+            .unwrap()
+        {
+            latest_b = Some(layout);
+            if latest_b.as_ref().is_some_and(|l| l.layout_rev == 7) {
+                break;
+            }
+        }
+    }
+    let layout_b = latest_b.expect("client_b must receive live v4 WorkspaceEvent");
+    assert_eq!(layout_b.layout_rev, 7);
+    assert_eq!(layout_b.blocks.len(), 7);
+    match layout_b.blocks.get(&code_id) {
+        Some(Block::Code(c)) => assert_eq!(c.raw_payload(), Some(raw_code_payload)),
+        other => panic!("expected Code block with preserved raw_payload, got {other:?}"),
+    }
+
+    // 3. Optimistic concurrent collaboration on non-terminal blocks:
+    // Client A updates Plugin block (rev 0 -> 1) while Client B concurrently updates
+    // Diff block (rev 0 -> 1) using stale expected_layout_rev = 7; both succeed!
+    let mut updated_plugin = PluginBlock::new(
+        "demo-plugin",
+        "status_card",
+        "CI Status",
+        vec![serde_json::json!({
+            "id": "btn-refresh",
+            "k": "button",
+            "p": { "label": "Refresh (1)", "ev": "refresh" }
+        })],
+        serde_json::json!({ "clicks": 1 }),
+    );
+    updated_plugin.set_block_rev(1);
+    let r_plug = client_a
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: 7,
+            operation: WorkspaceOp::UpdateBlock {
+                block_id: plugin_id,
+                expected_block_rev: Some(0),
+                block: Block::Plugin(updated_plugin),
+            },
+        })
+        .unwrap();
+    assert_eq!(r_plug.outcome, ReceiptOutcome::Applied);
+
+    let mut updated_diff = DiffBlock::new("src/main.rs");
+    updated_diff.set_staged(true);
+    let r_diff = client_b
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: 7, // intentionally older than layout_rev=8!
+            operation: WorkspaceOp::UpdateBlock {
+                block_id: diff_id,
+                expected_block_rev: Some(0),
+                block: Block::Diff(updated_diff),
+            },
+        })
+        .unwrap();
+    assert_eq!(r_diff.outcome, ReceiptOutcome::Applied);
+
+    // Racing on the SAME Plugin block with stale expected_block_rev = 0 returns Conflict.
+    let stale_plugin = client_b
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: r_diff.layout_rev,
+            operation: WorkspaceOp::UpdateBlock {
+                block_id: plugin_id,
+                expected_block_rev: Some(0),
+                block: Block::Plugin(PluginBlock::new(
+                    "demo-plugin",
+                    "status_card",
+                    "Stale",
+                    vec![],
+                    serde_json::json!({}),
+                )),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        stale_plugin.outcome,
+        ReceiptOutcome::Conflict { .. }
+    ));
+
+    // Terminal blocks cannot be optimistically replaced via UpdateBlock (single-controller).
+    let term_update = client_b
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: r_diff.layout_rev,
+            operation: WorkspaceOp::UpdateBlock {
+                block_id: term_id,
+                expected_block_rev: Some(0),
+                block: Block::Code(CodeBlock::new("hijack.rs")),
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        term_update.outcome,
+        ReceiptOutcome::Invalid { .. }
+    ));
+
+    drop(client_a);
+    drop(client_b);
+    runtime.shutdown(state.path());
+}
+
+#[test]
+fn v4_app_callbacks_and_runtime_status_route_through_runtime() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::WorkspaceEvent;
+
+    let state = fixture_state();
+    let runtime = TestRuntime::start(state.path(), Some("app-cb-host"));
+
+    let mut caller = PushClient::connect(state.path()).unwrap();
+    let status = caller.runtime_status().unwrap();
+    assert_eq!(status.host_id, "app-cb-host");
+    assert_eq!(status.app_subscribers, 0);
+
+    // Without any subscribed desktop client, callbacks report delivered = false.
+    assert!(
+        !caller
+            .gui_open(Some("/tmp/proj".into()), None, None)
+            .unwrap()
+    );
+    assert!(
+        !caller
+            .browser_open(None, None, "http://localhost:3000")
+            .unwrap()
+    );
+    assert!(
+        !caller
+            .preview(None, None, "http://localhost:5173", None)
+            .unwrap()
+    );
+
+    // Subscribe a desktop app receiver on a second connection.
+    let mut desktop = PushClient::connect(state.path()).unwrap();
+    desktop.subscribe_app_events().unwrap();
+    assert_eq!(caller.runtime_status().unwrap().app_subscribers, 1);
+
+    let ws = Uuid::new_v4();
+    let block = Uuid::new_v4();
+    assert!(
+        caller
+            .gui_open(Some("/tmp/proj".into()), Some(ws), None)
+            .unwrap()
+    );
+    assert!(
+        caller
+            .browser_open(Some(ws), Some(block), "http://localhost:3000/cb")
+            .unwrap()
+    );
+    assert!(
+        caller
+            .preview(Some(ws), Some(block), "http://localhost:5173", None)
+            .unwrap()
+    );
+
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while received.len() < 3 && Instant::now() < deadline {
+        if let Some(PushNotice::WorkspaceEvent(ev)) =
+            desktop.next(Duration::from_millis(100)).unwrap()
+        {
+            received.push(ev);
+        }
+    }
+    assert_eq!(received.len(), 3);
+    assert!(matches!(
+        &received[0],
+        WorkspaceEvent::GuiOpen { path: Some(p), workspace: Some(w), .. }
+            if p == "/tmp/proj" && *w == ws
+    ));
+    assert!(matches!(
+        &received[1],
+        WorkspaceEvent::BrowserOpen { workspace: Some(w), block: Some(b), url }
+            if *w == ws && *b == block && url == "http://localhost:3000/cb"
+    ));
+    assert!(matches!(
+        &received[2],
+        WorkspaceEvent::Preview { workspace: Some(w), block: Some(b), url, file: None }
+            if *w == ws && *b == block && url == "http://localhost:5173"
+    ));
+
+    // Read-only connection cannot trigger GuiOpen / BrowserOpen.
+    let mut ro = PushClient::connect(state.path()).unwrap();
+    ro.restrict_scopes(&[PermissionScope::ReadStatus]).unwrap();
+    assert!(ro.gui_open(None, None, None).is_err());
+    assert!(
+        ro.browser_open(None, None, "http://localhost:3000")
+            .is_err()
+    );
+    assert_eq!(ro.runtime_status().unwrap().app_subscribers, 1);
+
+    // Unsubscribing drops subscriber count back to 0.
+    desktop.unsubscribe_app_events().unwrap();
+    assert!(!caller.gui_open(None, None, None).unwrap());
+
+    drop(ro);
+    drop(desktop);
+    drop(caller);
+    runtime.shutdown(state.path());
 }

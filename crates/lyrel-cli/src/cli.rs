@@ -55,24 +55,6 @@ pub struct Cli {
 }
 
 #[derive(Debug, Args)]
-pub struct LegacyArgs {
-    #[arg(long, value_name = "DIR", help = "v0.5.x configuration directory")]
-    pub legacy_dir: Option<std::path::PathBuf>,
-    #[command(subcommand)]
-    pub command: LegacyCmd,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LegacyCmd {
-    #[command(about = "List surviving terminals")]
-    List,
-    #[command(about = "Show the retained screen of an existing terminal")]
-    Open { pane: u64 },
-    #[command(about = "Take control of an existing terminal and submit one line")]
-    TakeControl { pane: u64, line: String },
-}
-
-#[derive(Debug, Args)]
 pub struct ApiArgs {
     #[command(subcommand)]
     pub command: ApiCmd,
@@ -325,9 +307,6 @@ pub struct McpArgs {
 pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
     Ls,
-
-    #[command(about = "Observe an existing v0.5.x terminal without starting a server")]
-    Legacy(LegacyArgs),
 
     #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
     Api(ApiArgs),
@@ -804,34 +783,6 @@ pub enum WaitState {
     /// Costs one extra request per poll, so it is only checked when asked for.
     Free,
     Exit,
-    /// Freeness could not be determined for this pane at all — the usual cause
-    /// is a remote or SSH pane whose far shell sends no prompt marks, where
-    /// the local process tree only describes this end of the connection.
-    ///
-    /// Reported, never awaited: `#[value(skip)]` keeps it out of `--until`,
-    /// because "wait until I cannot tell" is not a thing to wait for. It
-    /// exists so `--json` has a `status` to name the one outcome that is
-    /// neither an answer nor a timeout.
-    #[value(skip)]
-    Unknown,
-}
-
-impl WaitState {
-    /// The wire spelling: what `--until` accepts and what `--json` reports.
-    /// Written out rather than derived from the variant name so renaming a
-    /// variant cannot silently rewrite the JSON contract.
-    pub fn name(self) -> &'static str {
-        match self {
-            WaitState::Idle => "idle",
-            WaitState::Working => "working",
-            WaitState::Waiting => "waiting",
-            WaitState::Done => "done",
-            WaitState::NoAgent => "no-agent",
-            WaitState::Free => "free",
-            WaitState::Exit => "exit",
-            WaitState::Unknown => "unknown",
-        }
-    }
 }
 
 #[derive(Debug, Args)]
@@ -1258,8 +1209,8 @@ pub enum SkillAgent {
 }
 
 impl SkillAgent {
-    pub fn into_hook_agent(self) -> lyrel_protocol::core::agent_hooks::HookAgent {
-        use lyrel_protocol::core::agent_hooks::HookAgent;
+    pub fn into_hook_agent(self) -> lyrel_foundation::core::agent_hooks::HookAgent {
+        use lyrel_foundation::core::agent_hooks::HookAgent;
         match self {
             SkillAgent::Omp => HookAgent::OhMyPi,
             SkillAgent::Kimi => HookAgent::Kimi,

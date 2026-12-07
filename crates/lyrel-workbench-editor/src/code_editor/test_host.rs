@@ -1,5 +1,5 @@
 use super::*;
-use lyrel_core::host::{
+use lyrel_host::{
     ContentLimits, ContentQuery, ContentResults, Entry, Host, HostRead, Meta, Output, SearchHit,
     StdioProcessHandle, StdioProcessSpec,
 };
@@ -19,7 +19,7 @@ pub type StdioSpawner =
 /// runner's temporary directory uses a symlink, junction or Windows 8.3 name.
 pub fn canonical_tempdir() -> tempfile::TempDir {
     let root = std::thread::spawn(|| {
-        lyrel_core::host::local::LocalHost::new().canonicalize(&std::env::temp_dir())
+        lyrel_host::local::LocalHost::new().canonicalize(&std::env::temp_dir())
     })
     .join()
     .unwrap()
@@ -87,7 +87,7 @@ pub struct FileHost {
 impl FileHost {
     pub fn new(id: HostId) -> Arc<Self> {
         Arc::new(Self {
-            inner: lyrel_core::host::local::new(),
+            inner: lyrel_host::local::new(),
             id,
             gate: Mutex::new(None),
             read_result_gate: Arc::new(Mutex::new(None)),
@@ -322,8 +322,8 @@ impl Host for FileHost {
         &self,
         path: &Path,
         bytes: &[u8],
-        baseline: lyrel_core::host::WriteBaseline,
-    ) -> io::Result<lyrel_core::host::DocumentWrite> {
+        baseline: lyrel_host::WriteBaseline,
+    ) -> io::Result<lyrel_host::DocumentWrite> {
         self.before_write()?;
         self.inner.write_document(&self.path(path), bytes, baseline)
     }
@@ -345,7 +345,7 @@ impl Host for FileHost {
     fn git(&self, p: &Path, args: &[&str]) -> io::Result<Output> {
         self.inner.git(p, args)
     }
-    fn shells(&self) -> io::Result<lyrel_core::core::shells::ShellInventory> {
+    fn shells(&self) -> io::Result<lyrel_foundation::core::shells::ShellInventory> {
         self.inner.shells()
     }
     fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub> {
@@ -354,8 +354,8 @@ impl Host for FileHost {
     fn sqlite_open(
         &self,
         p: &Path,
-        cancel: &lyrel_core::host::sqlite::SqliteCancel,
-    ) -> io::Result<lyrel_core::host::sqlite::SqliteOpened> {
+        cancel: &lyrel_host::sqlite::SqliteCancel,
+    ) -> io::Result<lyrel_host::sqlite::SqliteOpened> {
         if !self.sqlite_supported.load(Ordering::SeqCst) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -368,33 +368,33 @@ impl Host for FileHost {
         &self,
         view: u64,
         table: &str,
-        cancel: &lyrel_core::host::sqlite::SqliteCancel,
-    ) -> io::Result<lyrel_core::host::sqlite::SqliteColumns> {
+        cancel: &lyrel_host::sqlite::SqliteCancel,
+    ) -> io::Result<lyrel_host::sqlite::SqliteColumns> {
         self.inner.sqlite_columns(view, table, cancel)
     }
     fn sqlite_count(
         &self,
         view: u64,
-        query: &lyrel_core::host::sqlite::SqliteQuery,
-        cancel: &lyrel_core::host::sqlite::SqliteCancel,
+        query: &lyrel_host::sqlite::SqliteQuery,
+        cancel: &lyrel_host::sqlite::SqliteCancel,
     ) -> io::Result<u64> {
         self.inner.sqlite_count(view, query, cancel)
     }
     fn sqlite_page(
         &self,
         view: u64,
-        query: &lyrel_core::host::sqlite::SqliteQuery,
-        cancel: &lyrel_core::host::sqlite::SqliteCancel,
-    ) -> io::Result<lyrel_core::host::sqlite::SqlitePage> {
+        query: &lyrel_host::sqlite::SqliteQuery,
+        cancel: &lyrel_host::sqlite::SqliteCancel,
+    ) -> io::Result<lyrel_host::sqlite::SqlitePage> {
         self.inner.sqlite_page(view, query, cancel)
     }
     fn sqlite_value(
         &self,
         view: u64,
-        query: &lyrel_core::host::sqlite::SqliteQuery,
-        cell: lyrel_core::host::sqlite::SqliteCellRead,
-        cancel: &lyrel_core::host::sqlite::SqliteCancel,
-    ) -> io::Result<lyrel_core::host::sqlite::SqliteValue> {
+        query: &lyrel_host::sqlite::SqliteQuery,
+        cell: lyrel_host::sqlite::SqliteCellRead,
+        cancel: &lyrel_host::sqlite::SqliteCancel,
+    ) -> io::Result<lyrel_host::sqlite::SqliteValue> {
         self.inner.sqlite_value(view, query, cell, cancel)
     }
     fn sqlite_close(&self, view: u64) {

@@ -13,8 +13,8 @@ use lsp_types::{
     DocumentChangeOperation, DocumentChanges, OneOf, OptionalVersionedTextDocumentIdentifier,
     Position, Range, ResourceOp, ServerCapabilities, TextDocumentEdit, TextEdit, WorkspaceEdit,
 };
-use lyrel_core::core::lsp::{LspActivationMode, LspLanguageConfig};
-use lyrel_core::host::{
+use lyrel_foundation::core::lsp::{LspActivationMode, LspLanguageConfig};
+use lyrel_host::{
     Host as _, HostId, SharedHost, StdioProcessControl, StdioProcessEvent, StdioProcessHandle,
     StdioProcessSpec,
 };
@@ -1053,7 +1053,7 @@ mod harness {
                 })
             })
             .unwrap();
-        let host = lyrel_core::host::local::new();
+        let host = lyrel_host::local::new();
         let path = test_path("/tmp/lyrel-lsp-test/src/lib.rs");
         let (client_reads, server_writes) = std::io::pipe().unwrap();
         let (server_reads, client_writes) = std::io::pipe().unwrap();
@@ -1068,7 +1068,7 @@ mod harness {
         server.next();
         let root = test_path("/tmp/lyrel-lsp-test");
         let key = ServerKey::new(HostId::LOCAL, "rust-analyzer", root.clone());
-        let cfg = lyrel_core::core::config::Config::default();
+        let cfg = lyrel_foundation::core::config::Config::default();
         let spec = servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
         cx.update(|cx| {
             LspStore::ensure(cx);
@@ -1308,7 +1308,7 @@ fn gutter_diagnostic_indicators_and_related_information_sync_with_publish_diagno
     });
 
     // Verify initialize_params advertises relatedInformation capability.
-    let cfg = lyrel_core::core::config::Config::default();
+    let cfg = lyrel_foundation::core::config::Config::default();
     let spec = servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
     let init = initialize_params(Path::new("/repo"), '/', &spec, true);
     assert_eq!(
@@ -2424,7 +2424,7 @@ fn auto_save_saves_persisted_file_skips_untitled_and_skips_disk_conflict(cx: &mu
                             format: Default::default(),
                             config: Default::default(),
                             mtime: persisted_mtime,
-                            version: lyrel_core::host::DocumentVersion::of_bytes(b"fn old() {}\n"),
+                            version: lyrel_host::DocumentVersion::of_bytes(b"fn old() {}\n"),
                         },
                         window,
                         cx,
@@ -2596,7 +2596,7 @@ fn format_on_save_runs_strictly_on_explicit_save_and_falls_back_on_timeout(
                             format: Default::default(),
                             config: Default::default(),
                             mtime,
-                            version: lyrel_core::host::DocumentVersion::of_bytes(b"fn a(){}\n"),
+                            version: lyrel_host::DocumentVersion::of_bytes(b"fn a(){}\n"),
                         },
                         window,
                         cx,
@@ -3609,7 +3609,7 @@ fn live_lsp_languages_config_change_reconciles_open_document(cx: &mut TestAppCon
         cx.update_global::<lyrel_ui_base::config::Config, _>(|cfg, _| {
             cfg.lsp_languages.insert(
                 "python".to_owned(),
-                lyrel_core::core::lsp::LspLanguageConfig {
+                lyrel_foundation::core::lsp::LspLanguageConfig {
                     primary: Some("pyright".to_owned()),
                     additional: vec!["ruff".to_owned()],
                     formatter: Some("ruff".to_owned()),
@@ -5493,12 +5493,14 @@ fn remote_lsp_root_discovery_excludes_remote_home_with_git_marker(cx: &mut TestA
 
 #[gpui_kit::test]
 fn remote_lsp_launch_uses_remote_override_instead_of_local_windows_path(cx: &mut TestAppContext) {
-    use lyrel_core::core::config::{LspActivationMode, LspServerConfig, LspServerHostOverride};
+    use lyrel_foundation::core::config::{
+        LspActivationMode, LspServerConfig, LspServerHostOverride,
+    };
 
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(|cx| {
         gpui_kit::component::init(cx);
-        let mut cfg = lyrel_core::core::config::Config::default();
+        let mut cfg = lyrel_foundation::core::config::Config::default();
         cfg.lsp_remote_mode = LspActivationMode::Auto;
         cfg.lsp_servers.insert(
             "rust-analyzer".into(),
@@ -5575,7 +5577,7 @@ fn sftp_host_and_outdated_remote_host_distinguish_lsp_capsule_guidance(cx: &mut 
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(|cx| {
         gpui_kit::component::init(cx);
-        let cfg = lyrel_core::core::config::Config {
+        let cfg = lyrel_foundation::core::config::Config {
             lsp_remote_mode: LspActivationMode::Auto,
             ..Default::default()
         };

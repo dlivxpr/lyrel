@@ -585,7 +585,7 @@ fn export(action: ExportFormula, cx: &mut App) {
                     } else {
                         render::render_latex_to_png(&action.latex, 32., 2.)
                     };
-                    lyrel_core::host::local::LocalHost::new().write_file(
+                    lyrel_host::local::LocalHost::new().write_file(
                         &path,
                         &bytes.ok_or_else(|| std::io::Error::other("formula render failed"))?,
                     )

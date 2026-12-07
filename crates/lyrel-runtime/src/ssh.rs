@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC, PublicEndpoints};
-use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost,
-};
+use lyrel_transport::{Endpoint, PUSH_ENDPOINT};
+use lyrel_wire::push::{CONTROL, Command, Control};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, ManagedSsh, SshHost};
 use russh::{Channel, ChannelMsg, client, keys};
 use tokio::net::TcpListener;
 
@@ -128,15 +127,14 @@ pub(crate) async fn open_terminal(
 
 pub(crate) fn endpoint(state: &Path) -> Result<()> {
     let advertisement =
-        std::fs::read(state.join(ENDPOINT)).context("managed Runtime unavailable")?;
+        std::fs::read(state.join(PUSH_ENDPOINT)).context("managed Runtime unavailable")?;
     io::stdout().lock().write_all(&advertisement)?;
     println!();
     Ok(())
 }
 
 pub(crate) fn probe(state: &Path) -> Result<()> {
-    let wire =
-        Endpoint::runtime(state).and_then(|endpoint| endpoint.connect(CLIENT_VERSION, PUBLIC));
+    let wire = Endpoint::push_runtime(state).and_then(|endpoint| endpoint.connect_push());
     let mut wire = match wire {
         Ok(wire) => wire,
         Err(error)
@@ -153,11 +151,22 @@ pub(crate) fn probe(state: &Path) -> Result<()> {
                 .context("managed Runtime endpoint is incompatible or could not be authenticated");
         }
     };
-    wire.send(&ClientRequest::List)?;
-    match wire.recv::<ClientResponse>()? {
-        ClientResponse::Listed(_) => println!("lyrel-next: ready"),
-        ClientResponse::Error { .. } => println!("lyrel-next: transferring"),
-        _ => bail!("incompatible managed Runtime response"),
+    wire.send(CONTROL, &Command::Request(ClientRequest::List))?;
+    loop {
+        let Some((channel, payload)) = wire.receive()? else {
+            continue;
+        };
+        if channel != CONTROL {
+            continue;
+        }
+        if let Control::Reply(response) = serde_json::from_slice::<Control>(&payload)? {
+            match response {
+                ClientResponse::Listed(_) => println!("lyrel-next: ready"),
+                ClientResponse::Error { .. } => println!("lyrel-next: transferring"),
+                _ => bail!("incompatible managed Runtime response"),
+            }
+            break;
+        }
     }
     Ok(())
 }
@@ -267,17 +276,27 @@ async fn run_exec(
     Ok((code, output))
 }
 
+#[derive(serde::Deserialize)]
+struct DiscoveredEndpoint {
+    #[serde(flatten)]
+    endpoint: Endpoint,
+    #[serde(default)]
+    push: Option<Endpoint>,
+}
+
 async fn discover_endpoints(
     session: &client::Handle<Verify>,
     runtime: &str,
     state: &str,
-) -> Result<PublicEndpoints> {
+) -> Result<Endpoint> {
     let cmd = endpoint_command(runtime, state);
     let (code, output) = run_exec(session, &cmd, "managed endpoint discovery").await?;
     if code != Some(0) {
         bail!("managed Runtime endpoint is unavailable or incompatible");
     }
-    serde_json::from_slice(&output).context("incompatible managed Runtime endpoint record")
+    let discovered: DiscoveredEndpoint =
+        serde_json::from_slice(&output).context("incompatible managed Runtime endpoint record")?;
+    Ok(discovered.push.unwrap_or(discovered.endpoint))
 }
 
 #[derive(serde::Deserialize)]
@@ -302,8 +321,8 @@ pub(crate) fn managed(
 ) -> Result<()> {
     reactor()?.block_on(async {
         let session = connect(spec.host).await?;
-        let mut endpoints = match discover_endpoints(&session, &spec.runtime, &spec.state).await {
-            Ok(endpoints) => endpoints,
+        let mut endpoint = match discover_endpoints(&session, &spec.runtime, &spec.state).await {
+            Ok(endpoint) => endpoint,
             Err(_) if bootstrap => {
                 let start_cmd = bootstrap_command(&spec.runtime, &spec.state, holder.as_deref());
                 let (code, _) =
@@ -314,7 +333,7 @@ pub(crate) fn managed(
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     match discover_endpoints(&session, &spec.runtime, &spec.state).await {
-                        Ok(endpoints) => break endpoints,
+                        Ok(endpoint) => break endpoint,
                         Err(err) if tokio::time::Instant::now() >= deadline => {
                             return Err(err).context(
                                 "managed Runtime did not publish endpoint after SSH bootstrap",
@@ -328,11 +347,7 @@ pub(crate) fn managed(
             }
             Err(err) => return Err(err),
         };
-        let endpoint = if prefer_push {
-            endpoints.push.as_mut().unwrap_or(&mut endpoints.legacy)
-        } else {
-            &mut endpoints.legacy
-        };
+        let _ = prefer_push;
         if endpoint.address.ip() != std::net::IpAddr::V4(Ipv4Addr::LOCALHOST) {
             bail!("managed Runtime did not advertise a loopback endpoint");
         }
@@ -345,11 +360,7 @@ pub(crate) fn managed(
         endpoint.address = listener.local_addr()?;
         {
             let mut out = io::stdout().lock();
-            if prefer_push {
-                serde_json::to_writer(&mut out, &endpoints)?;
-            } else {
-                serde_json::to_writer(&mut out, &endpoints.legacy)?;
-            }
+            serde_json::to_writer(&mut out, &endpoint)?;
             writeln!(out)?;
             out.flush()?;
         }
@@ -365,7 +376,7 @@ pub(crate) fn managed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_protocol::host::{DocumentVersion, DocumentWrite, WriteBaseline};
+    use lyrel_foundation::host::{DocumentVersion, DocumentWrite, WriteBaseline};
 
     #[test]
     #[ignore = "requires the isolated OpenSSH fixture"]

@@ -1,17 +1,55 @@
-use gpui_kit::{App, Global, KeyBinding, Keystroke, Modifiers};
+#[cfg(test)]
+use gpui_kit::Modifiers;
+use gpui_kit::{App, Global, KeyBinding, Keystroke};
 
-use crate::ui::palette;
-use crate::ui::search::CommandGroup;
-use crate::ui::settings::humanize_action;
 use crate::ui::theme::set_menus;
-use lyrel_core::core::config::KeybindingOverride;
-use lyrel_terminal::view::{
-    AlternatePaste, ClearScrollback, CopyText, InsertNewline, InsertNewlineFallback, PasteText,
-    RunReverseSearchSelection, ToggleComposer,
-};
+use lyrel_foundation::core::config::KeybindingOverride;
+pub(crate) use lyrel_terminal::clipboard::{ClearScrollback, PasteText};
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
+#[cfg(test)]
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
+
+gpui_kit::actions!(
+    terminal_keymap,
+    [
+        AlternatePaste,
+        CopyText,
+        CutText,
+        InsertNewline,
+        InsertNewlineFallback,
+        RedoEdit,
+        RunReverseSearchSelection,
+        SelectAll,
+        ToggleComposer,
+        UndoEdit,
+    ]
+);
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandGroup {
+    Application,
+    TabsPanes,
+    Workspaces,
+    Agents,
+    Terminal,
+    View,
+    Ssh,
+    Git,
+}
+
+#[cfg(test)]
+fn humanize_action(action: &str) -> String {
+    let mut out = String::with_capacity(action.len() + 4);
+    for (idx, ch) in action.chars().enumerate() {
+        if idx > 0 && ch.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// 原生桌面配置的纯解析路径遵循编译目标的键盘约定。
 fn native_os() -> gpui_kit::OperatingSystem {
@@ -67,7 +105,6 @@ pub fn init(cx: &mut App) {
     // gpui runs the window's bubble phase first and returns before the global
     // one, so the two never both fire.
     cx.on_action(|_: &NewWindow, cx: &mut App| crate::ui::windows::open(cx, None));
-    palette::init(cx);
     set_menus(cx);
 }
 
@@ -121,7 +158,7 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     // Tab walks the search's tabs. Bound on the search's own context for the
     // switcher's reason: Root's focus walker would otherwise take it out of
     // the modal, onto whichever chrome tile is behind it, ring and all.
-    let search = Some(crate::ui::search::KEY_CONTEXT);
+    let search = Some("SearchModal");
     bindings.push(load_binding("tab", SearchNextTab, search, cx));
     bindings.push(load_binding("shift-tab", SearchPrevTab, search, cx));
     if cx
@@ -541,13 +578,6 @@ fn is_default_insert_newline_binding(action: &str, key: &str) -> bool {
     action == "InsertNewline" && key == INSERT_NEWLINE_DEFAULT
 }
 
-pub(crate) fn extra_bindings(cx: &App) -> Vec<(String, String)> {
-    extra_keystrokes(&effective_bindings(cx))
-        .into_iter()
-        .map(|(a, k)| (a.to_string(), k.to_string()))
-        .collect()
-}
-
 /// Installs `key` for `action`, and alongside it the chord the platform will
 /// actually deliver when the two are spelled differently — `secondary-shift-]`
 /// is pressed as `secondary-}`, and only the second ever reaches the
@@ -703,21 +733,7 @@ fn per_platform(mac: &'static str, other: &'static str) -> &'static str {
 }
 
 pub(crate) fn default_bindings() -> Vec<(&'static str, &'static str)> {
-    let mut bindings = shipped_bindings();
-    // One slot per agent, unbound: the palette's `Agent: …` rows are what these
-    // run, and each takes a key the same way any other action does. Right
-    // after the other agent actions, so the Keybindings page keeps them together.
-    let at = bindings
-        .iter()
-        .position(|(action, _)| *action == "NewAgentTab")
-        .map_or(bindings.len(), |i| i + 1);
-    bindings.splice(
-        at..at,
-        crate::ui::agent_launch::launch_action_names()
-            .iter()
-            .map(|(_, name)| (name.as_str(), "")),
-    );
-    bindings
+    shipped_bindings()
 }
 
 fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
@@ -1115,6 +1131,7 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
 /// palette and the docs ("Toggle Maximize Pane" for what everything else calls
 /// Zoom Pane). This routes both the name and the section through the strings
 /// the rest of the app already uses.
+#[cfg(test)]
 pub(crate) fn action_entry(action: &str) -> (CommandGroup, String) {
     authored_entry(action).unwrap_or_else(|| {
         // An action with no entry still renders, under Application and with its
@@ -1125,6 +1142,7 @@ pub(crate) fn action_entry(action: &str) -> (CommandGroup, String) {
     })
 }
 
+#[cfg(test)]
 fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
     // The numbered families are one row each in nine copies; a templated label
     // beats nine hand-written strings per locale.
@@ -1132,15 +1150,6 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         return Some((
             CommandGroup::TabsPanes,
             t_fmt(L10nKey::KeybindGoToTab, &[("n", n)]),
-        ));
-    }
-    if let Some(agent) = crate::ui::agent_launch::agent_for_launch_action(action) {
-        return Some((
-            CommandGroup::Agents,
-            t_fmt(
-                L10nKey::AppCmdAgentLaunchTitle,
-                &[("name", agent.display_name())],
-            ),
         ));
     }
     if let Some(n) = action.strip_prefix("SelectWorkspace") {
@@ -1830,20 +1839,6 @@ pub(crate) fn effective_bindings(cx: &App) -> Vec<(String, String)> {
     ))
 }
 
-/// Every action in table order with all of its chords, shipped first — an
-/// empty list for an action that has none. What a page listing the actions
-/// reads; the keymap reads [`effective_bindings`].
-pub(crate) fn effective_chords(cx: &App) -> Vec<(String, Vec<String>)> {
-    let cfg = cx.global::<Config>();
-    resolve_chords(&cfg.keybinding_preset, &cfg.prefix, &cfg.keybindings)
-        .into_iter()
-        .map(|mut s| {
-            s.shipped.append(&mut s.configured);
-            (s.action, s.shipped)
-        })
-        .collect()
-}
-
 fn preset_bindings(preset: &str, prefix: &str) -> Vec<(String, String)> {
     match preset {
         "tmux" => tmux_preset(prefix),
@@ -1891,6 +1886,7 @@ fn tmux_preset(prefix: &str) -> Vec<(String, String)> {
     .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
     effective_bindings(cx)
         .into_iter()
@@ -1899,24 +1895,7 @@ pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-/// The modifier hold that raises the tab-number badges — the one the tab
-/// activation chords are really on.
-///
-/// It used to be assumed: a bare secondary, ⌘ on macOS and Ctrl everywhere
-/// else. That is one platform right and one wrong. Off macOS the nine ship on
-/// Alt, so holding Alt raised nothing while Ctrl, which activates no tab there
-/// at all, lit up every number; and any rebind — `"ActivateTab1": "alt-1"` on
-/// macOS is the same complaint the other way round — moved the chords out from
-/// under a hint that stayed where it was. Read from `ActivateTab1`, the chord
-/// the first badge is drawn for, and matched against the held modifiers
-/// exactly, so a wrong modifier, or Shift added mid-hold, takes them down.
-///
-/// `None` when there is nothing to advertise: an unbound or retired
-/// `ActivateTab1`, a chord with no modifier (a bare `1` is not a hold), a key
-/// that is not the digit the badge would draw (`alt-q` does activate tab 1, but
-/// holding Alt would then be promising a number pad no key answers), or the
-/// tmux preset's two-chord `prefix 1` — a sequence has no hold to watch, and
-/// raising the badges on the bare prefix would point at half a chord.
+#[cfg(test)]
 pub(crate) fn tab_badge_hold(cx: &App) -> Option<Modifiers> {
     let spec = effective_key("ActivateTab1", cx)?;
     let mut chords = spec.split_whitespace();
@@ -2092,21 +2071,12 @@ pub(crate) fn same_chord(a: &str, b: &str) -> bool {
         || (folded_a.is_some() && folded_a == folded_b)
 }
 
+#[cfg(test)]
 pub(crate) fn key_chords(spec: &str) -> Vec<Vec<String>> {
     spec.split_whitespace().map(key_tokens).collect()
 }
 
-/// How to write the "secondary" modifier for this platform — ⌘ on macOS, Ctrl
-/// everywhere else. Anything spelling a shortcut out in the UI needs this
-/// rather than a literal ⌘.
-pub(crate) fn secondary_glyph() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn key_tokens(spec: &str) -> Vec<String> {
     #[cfg(target_os = "macos")]
     const MODS: [(&str, &str); 6] = [
@@ -2155,6 +2125,7 @@ pub(crate) fn key_tokens(spec: &str) -> Vec<String> {
     tokens
 }
 
+#[cfg(test)]
 fn key_glyph(key: &str) -> String {
     match key {
         // The glyph every hint in the app already draws for Return; this one
@@ -2216,238 +2187,7 @@ pub(crate) fn action_context(action: &str) -> Option<&'static str> {
     }
 }
 
-pub(crate) fn action_context_label(action: &str) -> String {
-    action_context(action)
-        .map(str::to_string)
-        .unwrap_or_else(|| t(L10nKey::ShortcutContextGlobal).to_string())
-}
-
-pub(crate) fn is_rebindable_action(action: &str) -> bool {
-    default_bindings().iter().any(|(a, _)| *a == action)
-}
-
-fn is_function_key(key: &str) -> bool {
-    let Some(num) = key.strip_prefix('f') else {
-        return false;
-    };
-    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
-}
-
-fn normalize_chord_token(raw: &str) -> Option<String> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let mut expanded = String::with_capacity(raw.len() + 8);
-    for ch in raw.chars() {
-        match ch {
-            '⌘' => expanded.push_str("cmd-"),
-            '⌃' => expanded.push_str("ctrl-"),
-            '⌥' => expanded.push_str("alt-"),
-            '⇧' => expanded.push_str("shift-"),
-            other => expanded.push(other),
-        }
-    }
-    // Split on `+` or `-` separators while preserving a trailing `+` or `-` key
-    // (e.g. `cmd++` or `ctrl--` or `secondary-+`).
-    let mut parts: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = expanded.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if (ch == '+' || ch == '-') && !current.is_empty() {
-            parts.push(std::mem::take(&mut current));
-            // If the very next char is the end of the string, or another separator
-            // immediately followed by end of string, that trailing char is the key.
-            if i + 1 == chars.len() - 1 && (chars[i + 1] == '+' || chars[i + 1] == '-') {
-                parts.push(chars[i + 1].to_string());
-                break;
-            }
-            i += 1;
-            continue;
-        }
-        current.push(ch);
-        i += 1;
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    let key_raw = parts.pop()?;
-    let mut out: Vec<String> = Vec::with_capacity(parts.len() + 1);
-    for part in parts {
-        let m = match part.to_ascii_lowercase().as_str() {
-            "cmd" | "command" | "meta" | "super" | "win" => "cmd",
-            "ctrl" | "control" => "ctrl",
-            "alt" | "opt" | "option" => "alt",
-            "shift" => "shift",
-            "secondary" => "secondary",
-            "fn" | "function" => "fn",
-            _ => return None,
-        };
-        out.push(m.to_string());
-    }
-    let key = match key_raw.to_ascii_lowercase().as_str() {
-        "return" | "↵" => "enter".to_string(),
-        "esc" | "⎋" => "escape".to_string(),
-        "del" => "delete".to_string(),
-        "bs" | "⌫" => "backspace".to_string(),
-        "⇥" => "tab".to_string(),
-        "pgup" => "pageup".to_string(),
-        "pgdn" | "pgdown" => "pagedown".to_string(),
-        "↑" => "up".to_string(),
-        "↓" => "down".to_string(),
-        "←" => "left".to_string(),
-        "→" => "right".to_string(),
-        other => other.to_string(),
-    };
-    out.push(key);
-    Some(out.join("-"))
-}
-
-/// Parses a Shortcuts search query as a key combination (e.g. `cmd+k`,
-/// `ctrl+shift+t`, `secondary-enter`, `⌘K`, `ctrl+b x`, `f11`).
-///
-/// Plain words without modifiers (such as `"tab"` or `"split"`) return `None`
-/// so action-name search keeps working as expected.
-pub(crate) fn parse_key_search_query(query: &str, os: gpui_kit::OperatingSystem) -> Option<String> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut normalized = Vec::new();
-    let mut has_combo_signal = false;
-    for token in trimmed.split_whitespace() {
-        let norm = normalize_chord_token(token)?;
-        let ks = Keystroke::parse_with_os(&norm, os).ok()?;
-        if ks.modifiers.modified() || is_function_key(&ks.key) {
-            has_combo_signal = true;
-        }
-        normalized.push(norm);
-    }
-    if !has_combo_signal || normalized.is_empty() {
-        return None;
-    }
-    Some(normalized.join(" "))
-}
-
-fn parse_chord_sequence(spec: &str, os: gpui_kit::OperatingSystem) -> Option<Vec<Keystroke>> {
-    let mut seq = Vec::new();
-    for tok in spec.split_whitespace() {
-        seq.push(Keystroke::parse_with_os(tok, os).ok()?);
-    }
-    (!seq.is_empty()).then_some(seq)
-}
-
-fn sequences_equal(a: &[Keystroke], b: &[Keystroke]) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .zip(b.iter())
-            .all(|(x, y)| x.key == y.key && x.modifiers == y.modifiers)
-}
-
-pub(crate) fn keystrokes_match(a: &str, b: &str, os: gpui_kit::OperatingSystem) -> bool {
-    if same_chord(a, b) {
-        return true;
-    }
-    let variants_a = [Some(a.to_string()), folded_spec(a)];
-    let variants_b = [Some(b.to_string()), folded_spec(b)];
-    for va in variants_a.into_iter().flatten() {
-        let Some(sa) = parse_chord_sequence(&va, os) else {
-            continue;
-        };
-        for vb in variants_b.iter().flatten() {
-            let Some(sb) = parse_chord_sequence(vb, os) else {
-                continue;
-            };
-            if sequences_equal(&sa, &sb) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct KeyLookupMatch {
-    pub(crate) action: String,
-    pub(crate) spec: String,
-    pub(crate) context: Option<&'static str>,
-    pub(crate) winning: bool,
-}
-
-fn context_specificity(context: Option<&str>) -> u8 {
-    match context {
-        None => 0,
-        Some(c) if c.contains("&&") => 3,
-        Some(c) if c.contains("||") => 1,
-        Some(_) => 2,
-    }
-}
-
-/// If `query` parses as a key combination, returns the normalized key spec and
-/// every bound command matching it, ordered by effective precedence (highest
-/// first) with the winning binding marked `winning = true`.
-pub(crate) fn lookup_bindings_by_key(
-    query: &str,
-    cx: &App,
-) -> Option<(String, Vec<KeyLookupMatch>)> {
-    let os = cx.platform_info().os;
-    let normalized = parse_key_search_query(query, os)?;
-
-    // Mirror `action_bindings` installation order: extra defaults first, then
-    // `effective_bindings` (shipped defaults, then user-configured overrides).
-    // Later entries have higher precedence within the same context.
-    let installed: Vec<(String, String)> = extra_bindings(cx)
-        .into_iter()
-        .chain(effective_bindings(cx))
-        .collect();
-
-    let mut best_per_action: std::collections::HashMap<String, (usize, String)> =
-        std::collections::HashMap::new();
-    for (order, (action, spec)) in installed.into_iter().enumerate() {
-        if spec.is_empty() || !keystrokes_match(&spec, &normalized, os) {
-            continue;
-        }
-        best_per_action.insert(action, (order, spec));
-    }
-
-    let mut ranked: Vec<(u8, usize, KeyLookupMatch)> = best_per_action
-        .into_iter()
-        .map(|(action, (order, spec))| {
-            let context = action_context(&action);
-            let spec_rank = context_specificity(context);
-            (
-                spec_rank,
-                order,
-                KeyLookupMatch {
-                    action,
-                    spec,
-                    context,
-                    winning: false,
-                },
-            )
-        })
-        .collect();
-
-    // Higher context specificity wins; within the same specificity, later
-    // installation order (e.g. user override over shipped default) wins.
-    ranked.sort_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
-
-    let mut matches: Vec<KeyLookupMatch> = ranked.into_iter().map(|(_, _, m)| m).collect();
-    if let Some(first) = matches.first_mut() {
-        first.winning = true;
-    }
-    Some((normalized, matches))
-}
-
 fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
-    if let Some(agent) = crate::ui::agent_launch::agent_for_launch_action(action) {
-        return Some(load_binding(keystroke, LaunchAgent { agent }, None, cx));
-    }
     Some(match action {
         "NewTab" => load_binding(keystroke, NewTab, None, cx),
         "NewWorkspace" => load_binding(keystroke, NewWorkspace, None, cx),
@@ -3320,7 +3060,11 @@ mod tests {
             for chord in spec.split_whitespace() {
                 let ks =
                     Keystroke::parse_with_os(chord, native_os()).expect("default chords parse");
-                if lyrel_terminal::input::is_function_key(&ks.key) {
+                if ks
+                    .key
+                    .strip_prefix('f')
+                    .is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=24)))
+                {
                     bound.push((action, chord));
                 }
             }
@@ -3602,7 +3346,7 @@ mod tests {
 
     #[test]
     fn new_agent_tab_ships_a_chord_only_where_one_is_free() {
-        let mut effective: Vec<(String, String)> = default_bindings()
+        let effective: Vec<(String, String)> = default_bindings()
             .into_iter()
             .map(|(a, k)| (a.to_string(), k.to_string()))
             .collect();
@@ -3621,26 +3365,6 @@ mod tests {
         } else {
             assert_eq!(default, "", "Ctrl+Shift+A is select-all off macOS");
         }
-
-        // Each agent's own launch is a slot of its own, and a key bound to it
-        // dispatches that agent.
-        let name =
-            crate::ui::agent_launch::launch_action_name(lyrel_core::core::cli_agent::CLIAgent::Pi);
-        effective
-            .iter_mut()
-            .find(|(action, _)| action == name)
-            .expect("every agent has a keymap slot")
-            .1 = "ctrl-alt-shift-c".to_string();
-        let mut keymap = gpui_kit::Keymap::default();
-        keymap.add_bindings(action_bindings(&effective));
-        let typed = [Keystroke::parse_with_os("ctrl-alt-shift-c", native_os()).unwrap()];
-        let context = [gpui_kit::KeyContext::parse("Terminal").unwrap()];
-        let hits = keymap.bindings_for_input(&typed, &context).0;
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].action().partial_eq(&LaunchAgent {
-            agent: lyrel_core::core::cli_agent::CLIAgent::Pi,
-        }));
-        assert_eq!(action_entry(name).0, CommandGroup::Agents);
     }
 }
 

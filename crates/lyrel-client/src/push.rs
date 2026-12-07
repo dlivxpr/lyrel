@@ -14,10 +14,12 @@ use lyrel_wire::agent::{
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
+use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
-    Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
-    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION_V2,
+    Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, VERSION_V3, WORKSPACE_EVENTS,
+    WorkspaceEvent,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
@@ -51,11 +53,13 @@ pub enum PushNotice {
     },
     MappingWithdrawn(uuid::Uuid),
     Surface(SurfaceFrame),
+    WorkspaceEvent(WorkspaceEvent),
 }
 
 enum BulkKind {
     SurfaceSnapshot { seq: u64 },
     Blob { mime: Option<String> },
+    HostPayload,
 }
 
 struct BytesDownload {
@@ -70,6 +74,7 @@ enum Incoming {
     Display(Display),
     Event(Event),
     Surface(SurfaceFrame),
+    WorkspaceEvent(WorkspaceEvent),
     Input(ClientResponse),
     Image(ImageRef, Result<ResourceContent>),
     ImageProgress,
@@ -117,6 +122,7 @@ pub struct PushClient {
     bytes_download: Option<BytesDownload>,
     _tunnel: Option<Tunnel>,
     attachment_id: Option<uuid::Uuid>,
+    server_capabilities: Vec<String>,
 }
 
 impl PushClient {
@@ -124,16 +130,39 @@ impl PushClient {
         Self::dial(&Endpoint::push_runtime(state)?, None)
     }
 
-    pub fn connect_v2(state: &Path) -> Result<Self> {
+    pub fn connect_v3(state: &Path) -> Result<Self> {
         let endpoint = Endpoint::push_runtime(state)?;
         let wire = endpoint
-            .connect_push_version(VERSION_V2)
-            .context("v2 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
+            .connect_push_version(VERSION_V3)
+            .context("v3 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
         Ok(Self::from_wire(wire, None))
     }
 
     pub fn protocol_version(&self) -> u16 {
         self.wire.version()
+    }
+
+    pub fn server_capabilities(&self) -> &[String] {
+        &self.server_capabilities
+    }
+
+    pub fn hello(&mut self, capabilities: Vec<String>) -> Result<(u16, Vec<String>)> {
+        self.wire.send(CONTROL, &Command::Hello { capabilities })?;
+        match self.control()? {
+            Control::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                self.server_capabilities = capabilities.clone();
+                Ok((protocol_version, capabilities))
+            }
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected Hello reply")
+            }
+            _ => bail!("expected Hello reply"),
+        }
     }
 
     pub fn send_surface(&mut self, frame: &SurfaceFrame) -> Result<()> {
@@ -244,6 +273,97 @@ impl PushClient {
         bail!("blob bulk transfer timed out")
     }
 
+    /// Executes a v4 Host RPC over `CONTROL` and, when the reply declares a
+    /// `bulk_bytes` payload, streams those bytes over 16 KiB `BULK` fragments
+    /// with `BulkCredit` flow control.
+    pub fn host_rpc(
+        &mut self,
+        op: impl Into<String>,
+        params: serde_json::Value,
+    ) -> Result<Result<(serde_json::Value, Option<Vec<u8>>), HostRpcError>> {
+        if self.download.is_some() || self.bytes_download.is_some() {
+            bail!("another bulk download is already active");
+        }
+        self.wire.send(
+            CONTROL,
+            &Command::Host {
+                op: op.into(),
+                params,
+            },
+        )?;
+        let (result, bulk_bytes) = match self.control()? {
+            Control::Host { result, bulk_bytes } => (result, bulk_bytes),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected host RPC reply")
+            }
+            _ => bail!("expected host RPC reply"),
+        };
+        let value = match result {
+            Ok(v) => v,
+            Err(err) => return Ok(Err(err)),
+        };
+        let Some(total_bytes) = bulk_bytes else {
+            return Ok(Ok((value, None)));
+        };
+        if total_bytes == 0 {
+            return Ok(Ok((value, Some(Vec::new()))));
+        }
+        if total_bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
+            bail!("host RPC bulk payload exceeds 64 MiB limit");
+        }
+        self.bytes_download = Some(BytesDownload {
+            kind: BulkKind::HostPayload,
+            total_bytes,
+            data: Vec::with_capacity(total_bytes),
+            acknowledged: 0,
+        });
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while let Some(incoming) = self.receive(deadline)? {
+            match incoming {
+                Incoming::ImageProgress => continue,
+                Incoming::BulkDone(BulkKind::HostPayload, data) => {
+                    return Ok(Ok((value, Some(data))));
+                }
+                other => self.notices.push_back(other),
+            }
+        }
+        self.bytes_download = None;
+        bail!("host RPC bulk transfer timed out")
+    }
+
+    /// Streams a conditional document save over 16 KiB `BULK` fragments and
+    /// waits for the Runtime commit reply.
+    pub fn save_document_streamed(
+        &mut self,
+        target: Target,
+        baseline: Baseline,
+        bytes: Vec<u8>,
+    ) -> Result<Reply> {
+        let id = uuid::Uuid::new_v4();
+        let candidate = Version::of(&bytes);
+        self.start_save(id, target, baseline, candidate, std::io::Cursor::new(bytes))?;
+        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))? {
+                if let PushNotice::Save {
+                    id: got, outcome, ..
+                } = notice
+                    && got == id
+                {
+                    let reply = outcome?;
+                    let _ = self.request(ClientRequest::File(
+                        lyrel_wire::file::Request::Acknowledge { id },
+                    ));
+                    return Ok(reply);
+                }
+            }
+        }
+        bail!("streamed document save timed out")
+    }
+
     pub fn api_list(&mut self) -> Result<ApiCatalog> {
         self.wire.send(CONTROL, &Command::ApiList)?;
         match self.control()? {
@@ -329,6 +449,173 @@ impl PushClient {
         })? {
             WorkspaceResponse::ReceiptLookup { receipt } => Ok(receipt),
             _ => bail!("expected workspace receipt lookup"),
+        }
+    }
+
+    /// Subscribe to live workspace-level layout events (v4+, decoupled from per-terminal journals).
+    pub fn subscribe_workspace(&mut self, workspace_id: WorkspaceId) -> Result<WorkspaceLayout> {
+        self.wire
+            .send(CONTROL, &Command::SubscribeWorkspace { workspace_id })?;
+        match self.control()? {
+            Control::WorkspaceSubscribed {
+                workspace_id: got,
+                layout,
+            } if got == workspace_id => Ok(layout),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected workspace subscription reply")
+            }
+            _ => bail!("expected workspace subscription reply"),
+        }
+    }
+
+    /// Unsubscribe from live workspace-level layout events (v4+).
+    pub fn unsubscribe_workspace(&mut self, workspace_id: WorkspaceId) -> Result<()> {
+        self.wire
+            .send(CONTROL, &Command::UnsubscribeWorkspace { workspace_id })?;
+        match self.control()? {
+            Control::WorkspaceUnsubscribed { workspace_id: got } if got == workspace_id => Ok(()),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected workspace unsubscription reply")
+            }
+            _ => bail!("expected workspace unsubscription reply"),
+        }
+    }
+
+    /// Execute a `CONTROL`-channel `MutateWorkspace`-gated Patch Approval Card on the runtime.
+    pub fn apply_patch(&mut self, request: PatchApplyRequest) -> Result<PatchApplyResult> {
+        self.wire.send(CONTROL, &Command::ApplyPatch(request))?;
+        match self.control()? {
+            Control::PatchApplied(result) => Ok(result),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected PatchApplied response")
+            }
+            _ => bail!("expected PatchApplied response"),
+        }
+    }
+
+    /// Subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) on `WORKSPACE_EVENTS` (v4+).
+    pub fn subscribe_app_events(&mut self) -> Result<()> {
+        self.wire.send(CONTROL, &Command::SubscribeAppEvents)?;
+        match self.control()? {
+            Control::AppEventsSubscribed => Ok(()),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventsSubscribed reply")
+            }
+            _ => bail!("expected AppEventsSubscribed reply"),
+        }
+    }
+
+    /// Unsubscribe from desktop app callbacks (v4+).
+    pub fn unsubscribe_app_events(&mut self) -> Result<()> {
+        self.wire.send(CONTROL, &Command::UnsubscribeAppEvents)?;
+        match self.control()? {
+            Control::AppEventsUnsubscribed => Ok(()),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventsUnsubscribed reply")
+            }
+            _ => bail!("expected AppEventsUnsubscribed reply"),
+        }
+    }
+
+    /// Deliver a single-instance desktop open/activate request (`GuiOpen`) through `lyrel-runtime`.
+    pub fn gui_open(
+        &mut self,
+        path: Option<String>,
+        workspace: Option<WorkspaceId>,
+        machine: Option<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::GuiOpen {
+                path,
+                workspace,
+                machine,
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Deliver a `$BROWSER` / `forward open` URL hand-off to an attached desktop client.
+    pub fn browser_open(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        block: Option<BlockId>,
+        url: impl Into<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::BrowserOpen {
+                workspace,
+                block,
+                url: url.into(),
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Deliver a Side Panel preview request (`lyrel preview`) to an attached desktop client.
+    pub fn preview(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        block: Option<BlockId>,
+        url: impl Into<String>,
+        file: Option<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::Preview {
+                workspace,
+                block,
+                url: url.into(),
+                file,
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Query runtime process status and diagnostics (`lyrel status` / `lyrel doctor`).
+    pub fn runtime_status(&mut self) -> Result<lyrel_wire::push::RuntimeStatusInfo> {
+        self.wire.send(CONTROL, &Command::RuntimeStatus)?;
+        match self.control()? {
+            Control::RuntimeStatus(info) => Ok(info),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected RuntimeStatus reply")
+            }
+            _ => bail!("expected RuntimeStatus reply"),
         }
     }
 
@@ -586,20 +873,27 @@ impl PushClient {
         holder: Option<&str>,
     ) -> Result<Option<Self>> {
         let (endpoints, tunnel) = managed_endpoint(runtime, spec, true, bootstrap, holder)?;
-        let endpoints: lyrel_transport::PublicEndpoints = serde_json::from_slice(&endpoints)
+        let value: serde_json::Value = serde_json::from_slice(&endpoints)
             .context("managed Runtime endpoint unavailable or incompatible")?;
-        endpoints
-            .push
-            .as_ref()
-            .map(|endpoint| Self::dial(endpoint, Some(tunnel)))
-            .transpose()
+        let endpoint: Endpoint = if let Some(push) = value.get("push").filter(|v| !v.is_null()) {
+            serde_json::from_value(push.clone())
+                .context("managed Runtime endpoint unavailable or incompatible")?
+        } else {
+            serde_json::from_value(value)
+                .context("managed Runtime endpoint unavailable or incompatible")?
+        };
+        Self::dial(&endpoint, Some(tunnel)).map(Some)
     }
 
     fn dial(endpoint: &Endpoint, tunnel: Option<Tunnel>) -> Result<Self> {
         let wire = endpoint
             .connect_push()
             .context("Next Runtime endpoint unavailable, unauthenticated, or incompatible")?;
-        Ok(Self::from_wire(wire, tunnel))
+        let mut client = Self::from_wire(wire, tunnel);
+        if client.protocol_version() >= VERSION {
+            client.hello(lyrel_wire::methods::default_capabilities())?;
+        }
+        Ok(client)
     }
 
     fn from_wire(wire: Mux, tunnel: Option<Tunnel>) -> Self {
@@ -623,6 +917,7 @@ impl PushClient {
             bytes_download: None,
             _tunnel: tunnel,
             attachment_id: None,
+            server_capabilities: Vec::new(),
         }
     }
 
@@ -667,6 +962,15 @@ impl PushClient {
             Control::Reply(response) => check_response(response),
             _ => bail!("expected a terminal operation reply"),
         }
+    }
+
+    /// Send structured pointer/mouse bytes bound to `Screen::geometry_rev`.
+    /// Runtimes silently drop stale packets without blocking keyboard input.
+    pub fn pointer_input(&mut self, geometry_rev: u64, bytes: Vec<u8>) -> Result<ClientResponse> {
+        self.request(ClientRequest::PointerInput {
+            geometry_rev,
+            bytes,
+        })
     }
 
     pub fn supports_logical_history(&self) -> bool {
@@ -862,6 +1166,9 @@ impl PushClient {
                     return Ok(Some(PushNotice::Event(event)));
                 }
                 Incoming::Surface(surface) => return Ok(Some(PushNotice::Surface(surface))),
+                Incoming::WorkspaceEvent(event) => {
+                    return Ok(Some(PushNotice::WorkspaceEvent(event)));
+                }
                 Incoming::Display(display) => {
                     let base_revision = display.base_rev;
                     let revision = display.screen.rev;
@@ -1101,6 +1408,7 @@ impl PushClient {
             DISPLAY => Incoming::Display(decode_payload(payload)?),
             EVENTS => Incoming::Event(decode_payload(payload)?),
             SURFACE => Incoming::Surface(decode_payload(payload)?),
+            WORKSPACE_EVENTS => Incoming::WorkspaceEvent(decode_payload(payload)?),
             BULK => {
                 if let Some(dl) = self.bytes_download.as_mut() {
                     if payload.is_empty() || dl.data.len() + payload.len() > dl.total_bytes {
@@ -1181,6 +1489,9 @@ impl PushClient {
                     control @ (Control::SaveProgress { .. } | Control::SaveFinished { .. }),
                 ) => {
                     self.notices.push_back(Incoming::Control(control));
+                }
+                Incoming::Control(Control::Error { code, message }) => {
+                    bail!("{code}: {message}")
                 }
                 Incoming::Control(reply) => return Ok(reply),
                 notice => self.notices.push_back(notice),

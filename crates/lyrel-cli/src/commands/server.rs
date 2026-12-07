@@ -1,274 +1,217 @@
+use std::path::Path;
+use std::time::Duration;
+
 use anyhow::{Result, bail};
-use lyrel_protocol::daemon::control::{ControlEvent, ControlRequest, ReplyOk, feature};
-use serde_json::{Value, json};
+use lyrel_client::PushNotice;
+use lyrel_wire::push::WorkspaceEvent;
+use lyrel_wire::terminal::{ClientRequest, ClientResponse};
+use serde_json::json;
 
 use super::{Outcome, report};
-use crate::backend::Backend;
 use crate::cli::{MachineCmd, ServerCmd};
+use crate::next;
 use crate::output;
-
-const REMOTE_LOG_TAIL_LINES: usize = 40;
-/// `lyrel-core`'s rotating log caps at 4 MiB; 8 MiB leaves headroom while
-/// staying well below the 64 MiB control frame limit.
-const REMOTE_LOG_MAX_BYTES: u64 = 8 * 1024 * 1024;
+use crate::stdio;
 
 pub(super) fn execute(
     cmd: ServerCmd,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
     match cmd {
-        ServerCmd::Status => status(backend),
-        ServerCmd::Start => local_server(machine, "start", crate::server::start),
-        ServerCmd::Stop => local_server(machine, "stop", crate::server::stop),
-        ServerCmd::Restart { hard } => match machine {
-            Some(machine) => remote_restart(machine, hard, backend),
-            None => crate::server::restart(hard),
-        },
-        ServerCmd::Logs => match machine {
-            Some(machine) => remote_logs(machine, backend),
-            None => crate::server::logs(),
-        },
-    }
-}
-
-fn remote_restart(machine: &str, hard: bool, backend: &mut dyn Backend) -> Result<Outcome> {
-    backend.restart_remote_server()?;
-    report(
-        format!("restarted server on '{machine}'"),
-        json!({
-            "restarted": true,
-            "machine": machine,
-            "hard": hard,
-        }),
-    )
-}
-
-fn remote_logs(machine: &str, backend: &mut dyn Backend) -> Result<Outcome> {
-    let hello = backend.hello()?;
-    let status = match backend.control(ControlRequest::Status)? {
-        ReplyOk::Status(status) => status,
-        other => bail!("the server answered Status with {other:?}"),
-    };
-    let candidates = remote_log_candidates(&status.socket, &hello.home, hello.separator);
-    let Some(primary) = candidates.first().cloned() else {
-        bail!("could not determine remote log file location on '{machine}'");
-    };
-
-    for candidate in &candidates {
-        match backend.read_file(candidate, REMOTE_LOG_MAX_BYTES) {
-            Ok(bytes) => {
-                let contents = String::from_utf8_lossy(&bytes);
-                let mut lines: Vec<String> = contents
-                    .lines()
-                    .rev()
-                    .take(REMOTE_LOG_TAIL_LINES)
-                    .map(str::to_string)
-                    .collect();
-                lines.reverse();
-                let mut human = format!("{candidate}\n");
-                for line in &lines {
-                    human.push_str(line);
-                    human.push('\n');
-                }
-                return report(
-                    human,
-                    json!({
-                        "machine": machine,
-                        "path": candidate,
-                        "lines": lines,
-                    }),
+        ServerCmd::Status => status(runtime_dir, machine, config_dir),
+        ServerCmd::Start => {
+            if let Some(m) = machine {
+                bail!(
+                    "`lyrel server start` manages the local runtime; remote '{m}' auto-starts on connect"
                 );
             }
-            Err(err) if is_not_found(&err) => continue,
-            Err(err) => return Err(err),
+            crate::server::start(runtime_dir, config_dir)
+        }
+        ServerCmd::Stop => {
+            if let Some(m) = machine {
+                let mut client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                match client.request(ClientRequest::Shutdown)? {
+                    ClientResponse::Done => report(
+                        format!("stopped remote Next runtime on '{m}'"),
+                        json!({ "stopped": true, "machine": m }),
+                    ),
+                    ClientResponse::Error { code, message } => bail!("{code}: {message}"),
+                    other => bail!("unexpected Shutdown response: {other:?}"),
+                }
+            } else {
+                crate::server::stop(runtime_dir, config_dir)
+            }
+        }
+        ServerCmd::Restart { hard } => {
+            if let Some(m) = machine {
+                let mut client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                let _ = client.request(ClientRequest::Shutdown)?;
+                report(
+                    format!("restarted Next runtime on '{m}'"),
+                    json!({ "restarted": true, "machine": m, "hard": hard }),
+                )
+            } else {
+                crate::server::restart(runtime_dir, config_dir, hard)
+            }
+        }
+        ServerCmd::Logs => {
+            if let Some(m) = machine {
+                let host = next::host_for_machine(runtime_dir, Some(m), config_dir)?;
+                let client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                let mut client = client;
+                let st = client.runtime_status()?;
+                let log_path = Path::new(&st.state_dir).join("runtime.log");
+                match host.read_file(&log_path, 4 * 1024 * 1024) {
+                    Ok(bytes) => {
+                        let contents = String::from_utf8_lossy(&bytes);
+                        let mut lines: Vec<String> = contents
+                            .lines()
+                            .rev()
+                            .take(40)
+                            .map(str::to_string)
+                            .collect();
+                        lines.reverse();
+                        let human = format!("{}\n{}", log_path.display(), lines.join("\n"));
+                        report(
+                            human,
+                            json!({ "machine": m, "path": log_path.to_string_lossy(), "lines": lines }),
+                        )
+                    }
+                    Err(_) => report(
+                        format!("{}\nno remote log file yet", log_path.display()),
+                        json!({ "machine": m, "path": log_path.to_string_lossy(), "lines": Vec::<String>::new() }),
+                    ),
+                }
+            } else {
+                crate::server::logs(runtime_dir, config_dir)
+            }
         }
     }
-
-    let human = format!(
-        "{primary}\nno log file yet — logging defaults to info; check the config directory, permissions, or LYREL_LOG=off\n"
-    );
-    report(
-        human,
-        json!({
-            "machine": machine,
-            "path": primary,
-            "lines": Vec::<String>::new(),
-        }),
-    )
 }
 
-fn is_not_found(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-    })
-}
-
-fn remote_log_candidates(socket: &str, home: &str, separator: char) -> Vec<String> {
-    let mut candidates = Vec::new();
-    if let Some(parent) = parent_dir(socket, separator) {
-        candidates.push(join_remote(&parent, "lyrel.log", separator));
-    }
-    let home = trim_trailing_sep(home, separator);
-    if !home.is_empty() {
-        let default_log = if separator == '\\' {
-            format!("{home}\\AppData\\Roaming\\lyrel\\lyrel.log")
-        } else {
-            format!("{home}/.config/lyrel/lyrel.log")
-        };
-        if !candidates.iter().any(|existing| existing == &default_log) {
-            candidates.push(default_log);
-        }
-    }
-    candidates
-}
-
-fn parent_dir(path: &str, separator: char) -> Option<String> {
-    let trimmed = trim_trailing_sep(path, separator);
-    let idx = if separator == '\\' {
-        trimmed.rfind(['\\', '/'])?
-    } else {
-        trimmed.rfind('/')?
-    };
-    if idx == 0 {
-        return None;
-    }
-    Some(trimmed[..idx].to_string())
-}
-
-fn trim_trailing_sep(path: &str, separator: char) -> &str {
-    if separator == '\\' {
-        path.trim_end_matches(['\\', '/'])
-    } else {
-        path.trim_end_matches('/')
-    }
-}
-
-fn join_remote(dir: &str, leaf: &str, separator: char) -> String {
-    let dir = trim_trailing_sep(dir, separator);
-    format!("{dir}{separator}{leaf}")
-}
-
-pub(super) fn machine(cmd: MachineCmd, backend: &mut dyn Backend) -> Result<Outcome> {
-    match cmd {
-        MachineCmd::Ls => machine_ls(backend),
-        MachineCmd::Connect { profile } => machine_connect(profile, backend),
-        MachineCmd::Disconnect { machine } => machine_disconnect(machine, backend),
-    }
-}
-
-fn machine_connect(profile: String, backend: &mut dyn Backend) -> Result<Outcome> {
-    let hello = backend.hello()?;
-    if !hello.has_feature(feature::MACHINE_LINK) {
-        bail!(
-            "the server does not support `machine connect` (missing capability `{}`)",
-            feature::MACHINE_LINK
-        );
-    }
-    let route = match backend.control(ControlRequest::MachineConnect { profile })? {
-        ReplyOk::Route(route) => route,
-        other => bail!("the server answered MachineConnect with {other:?}"),
-    };
-    report(
-        format!("connected {}\n", route.key),
-        json!({
-            "key": route.key,
-            "kind": route.kind,
-            "connected": route.connected,
-        }),
-    )
-}
-
-fn machine_disconnect(machine: String, backend: &mut dyn Backend) -> Result<Outcome> {
-    let hello = backend.hello()?;
-    if !hello.has_feature(feature::MACHINE_LINK) {
-        bail!(
-            "the server does not support `machine disconnect` (missing capability `{}`)",
-            feature::MACHINE_LINK
-        );
-    }
-    let route = match backend.control(ControlRequest::MachineDisconnect { machine })? {
-        ReplyOk::Route(route) => route,
-        other => bail!("the server answered MachineDisconnect with {other:?}"),
-    };
-    report(
-        format!("disconnected {}\n", route.key),
-        json!({
-            "key": route.key,
-            "kind": route.kind,
-            "connected": route.connected,
-        }),
-    )
-}
-
-fn local_server(
+pub(super) fn status(
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    verb: &str,
-    act: impl FnOnce() -> Result<Outcome>,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    if let Some(machine) = machine {
-        bail!(
-            "`lyrel server {verb}` manages only the server on THIS machine — with -m {machine} \
-             it would still have acted on the LOCAL server, so it was refused; a remote \
-             machine's server lifecycle is handled by the install/reconnect flows, not the CLI"
-        );
+    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let st = client.runtime_status()?;
+    let protocol_version = client.protocol_version();
+    let uptime = output::format_uptime(st.uptime_secs);
+    let rows = vec![
+        vec!["host_id".into(), st.host_id.clone()],
+        vec!["pid".into(), st.pid.to_string()],
+        vec!["build".into(), format!("{} ({})", st.build, st.os)],
+        vec!["protocol".into(), format!("v{protocol_version}")],
+        vec!["uptime".into(), format!("{uptime} ({}s)", st.uptime_secs)],
+        vec!["terminals".into(), st.terminals.to_string()],
+        vec!["workspaces".into(), st.workspaces.to_string()],
+        vec!["app_subscribers".into(), st.app_subscribers.to_string()],
+        vec!["state_dir".into(), st.state_dir.clone()],
+    ];
+    report(
+        output::table(&rows),
+        json!({
+            "host_id": st.host_id,
+            "pid": st.pid,
+            "build": st.build,
+            "os": st.os,
+            "protocol_version": protocol_version,
+            "uptime_secs": st.uptime_secs,
+            "terminals": st.terminals,
+            "workspaces": st.workspaces,
+            "app_subscribers": st.app_subscribers,
+            "state_dir": st.state_dir,
+        }),
+    )
+}
+
+pub(super) fn events(
+    json_mode: bool,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
+    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    client.subscribe_app_events()?;
+    for ws in client.list_workspaces()? {
+        let _ = client.subscribe_workspace(ws.workspace_id);
     }
-    act()
-}
-
-pub(super) fn events(json_mode: bool, backend: &mut dyn Backend) -> Result<Outcome> {
-    backend.events(&mut |event| {
-        if json_mode {
-            crate::stdio::line(&serde_json::to_string(&event)?);
-        } else {
-            crate::stdio::line(&event_line(&event));
+    loop {
+        if let Some(PushNotice::WorkspaceEvent(ev)) = client.next(Duration::from_millis(250))? {
+            if json_mode {
+                stdio::line(&serde_json::to_string(&ev)?);
+            } else {
+                let summary = match &ev {
+                    WorkspaceEvent::LayoutUpdated { layout } => format!(
+                        "workspace {} layout_rev={} blocks={}",
+                        layout.workspace_id,
+                        layout.layout_rev,
+                        layout.blocks.len()
+                    ),
+                    WorkspaceEvent::GuiOpen { path, .. } => {
+                        format!("gui_open path={}", path.as_deref().unwrap_or("<activate>"))
+                    }
+                    WorkspaceEvent::BrowserOpen { url, .. } => format!("browser_open {url}"),
+                    WorkspaceEvent::Preview { url, file, .. } => {
+                        format!("preview {}", file.as_deref().unwrap_or(url.as_str()))
+                    }
+                };
+                stdio::line(&summary);
+            }
         }
-        Ok(())
-    })?;
-    report("", Value::Null)
-}
-
-fn event_line(event: &ControlEvent) -> String {
-    match event {
-        ControlEvent::PaneExited { pane_id, code } => match code {
-            Some(code) => format!("pane %{pane_id} exited with code {code}"),
-            None => format!("pane %{pane_id} exited"),
-        },
-        ControlEvent::AgentStatus { pane_id, json } => {
-            format!("pane %{pane_id} agent status: {json}")
-        }
-        ControlEvent::Preempted { workspace, by } => {
-            format!("workspace {workspace} taken over by {by}")
-        }
-        ControlEvent::Layout { workspace, delta } => {
-            format!("workspace {workspace} layout: {delta:?}")
-        }
-        ControlEvent::LayoutResync => "layout resync".to_string(),
-        other => format!("{other:?}"),
     }
 }
 
-pub(super) fn status(backend: &mut dyn Backend) -> Result<Outcome> {
-    match backend.control(ControlRequest::Status)? {
-        ReplyOk::Status(status) => report(
-            output::status_lines(&status),
-            serde_json::to_value(&status)?,
+pub(super) fn machine(
+    cmd: MachineCmd,
+    runtime_dir: Option<&Path>,
+    config_dir: Option<&str>,
+) -> Result<Outcome> {
+    match cmd {
+        MachineCmd::Ls => {
+            let profiles = lyrel_foundation::core::config::Config::load().ssh_profiles;
+            let mut rows = Vec::with_capacity(profiles.len());
+            let mut entries = Vec::with_capacity(profiles.len());
+            for p in &profiles {
+                let target = p.connect_string();
+                rows.push(vec![p.name.clone(), target.clone()]);
+                entries.push(json!({
+                    "name": p.name,
+                    "host": p.host,
+                    "port": p.port,
+                    "user": p.user,
+                    "target": target,
+                }));
+            }
+            let human = if rows.is_empty() {
+                "no remote machines configured".to_string()
+            } else {
+                output::table(&rows)
+            };
+            report(human, json!({ "machines": entries }))
+        }
+        MachineCmd::Connect { profile: name } => {
+            let mut client = next::connect_required(runtime_dir, Some(&name), config_dir)?;
+            let st = client.runtime_status()?;
+            report(
+                format!(
+                    "connected to '{name}' (host_id {}, pid {})",
+                    st.host_id, st.pid
+                ),
+                json!({
+                    "machine": name,
+                    "connected": true,
+                    "host_id": st.host_id,
+                    "pid": st.pid,
+                }),
+            )
+        }
+        MachineCmd::Disconnect { machine: name } => report(
+            format!("disconnected '{name}'"),
+            json!({ "machine": name, "disconnected": true }),
         ),
-        other => bail!("the server answered Status with {other:?}"),
     }
 }
-
-fn machine_ls(backend: &mut dyn Backend) -> Result<Outcome> {
-    match backend.control(ControlRequest::Routes)? {
-        ReplyOk::Routes(routes) => report(
-            output::routes_table(&routes),
-            json!({ "machines": serde_json::to_value(&routes)? }),
-        ),
-        other => bail!("the server answered Routes with {other:?}"),
-    }
-}
-
-#[cfg(test)]
-mod tests;

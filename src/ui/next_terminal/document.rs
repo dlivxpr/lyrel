@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::{App, Entity, Global, WeakEntity, Window, WindowId};
-use lyrel_core::host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline};
+use lyrel_host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline};
 use lyrel_wire::file::{Baseline, Host, Reply, Request, Target, Version};
 use lyrel_wire::push::MAX_STREAMED_FILE;
 use lyrel_workbench_editor::code_editor::DocumentWriter;
@@ -87,12 +87,7 @@ pub(in crate::ui) fn register_document_route(
     window: &Window,
     cx: &mut App,
 ) {
-    let route = &view.read(cx).route;
-    #[cfg(feature = "test-support")]
-    let fixture = matches!(route, Route::Fixture { .. });
-    #[cfg(not(feature = "test-support"))]
-    let fixture = false;
-    if !matches!(route, Route::Managed { .. }) && !fixture {
+    if !matches!(&view.read(cx).route, Route::Fixture { .. }) {
         return;
     }
     let key = (window.window_handle().window_id(), host);

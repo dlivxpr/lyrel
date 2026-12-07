@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::anyhow;
-use lyrel_core::host::{StdioProcessGuard, StdioProcessHandle};
+use lyrel_host::{StdioProcessGuard, StdioProcessHandle};
 use serde_json::Value;
 
 use super::rpc::{self, FrameReader, Incoming, RequestId, ResponseError};

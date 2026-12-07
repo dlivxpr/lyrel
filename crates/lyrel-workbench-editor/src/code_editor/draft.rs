@@ -7,7 +7,7 @@ use gpui_kit::component::input::{EditorState, Rope};
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Context, Entity, Global, Subscription, Window,
 };
-use lyrel_core::host::DocumentVersion;
+use lyrel_host::DocumentVersion;
 
 use super::{
     BufferId, DiskConflict, EditorInput, Fingerprint, HostId, MTime, OpenFile, TextFormat,

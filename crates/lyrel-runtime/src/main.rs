@@ -4,17 +4,20 @@ mod cold;
 mod continuity;
 mod grid;
 mod group;
+mod host_rpc;
 #[cfg(any(target_os = "linux", windows))]
 mod image_mapping;
 mod image_transfer;
 mod lens;
 mod local;
+mod patch;
 mod program_status;
 mod push;
 mod resources;
 mod resume;
 mod saves;
 mod splitter;
+mod sqlite;
 mod ssh;
 mod store;
 mod streamed_save;
@@ -31,11 +34,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bare::Bare;
 use local::Local;
-use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC, PUSH_ENDPOINT, PublicEndpoints};
+use lyrel_transport::{Endpoint, PUSH_ENDPOINT};
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row,
-    STATE_VERSION, Screen, Size, Terminal,
+    ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row, STATE_VERSION,
+    Screen, Size, Terminal,
 };
 use store::{CATALOG, Catalog};
 use uuid::Uuid;
@@ -52,7 +55,12 @@ struct Runtime {
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
+    patches: Mutex<patch::PatchHistory>,
     workspaces: Mutex<workspace::Workspaces>,
+    workspace_seq: std::sync::atomic::AtomicU64,
+    started_at: std::time::Instant,
+    app_event_subscribers:
+        Mutex<HashMap<Uuid, std::sync::mpsc::Sender<lyrel_wire::push::WorkspaceEvent>>>,
     agent: Arc<agent::AgentHub>,
     host_id: String,
     staged_bytes: AtomicUsize,
@@ -62,6 +70,7 @@ struct Runtime {
     tsp_budget: Arc<lyrel_tsp::GlobalBudget>,
     lens_registry: Arc<RwLock<lens::CommandLensRegistry>>,
     host_plugins: Arc<lyrel_luau::host::HostPluginPool>,
+    host_rpc: host_rpc::HostRpcService,
     #[cfg(any(target_os = "linux", windows))]
     mappings: Mutex<image_mapping::Mappings>,
     terminals: Mutex<HashMap<Terminal, Arc<Mutex<Local>>>>,
@@ -399,7 +408,7 @@ impl Runtime {
                 if !matches!(terminal.process, Process::Running { .. }) {
                     bail!("original foreground process is unavailable")
                 }
-                terminal.set_controller(Some(id));
+                terminal.take_control(id);
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -416,6 +425,18 @@ impl Runtime {
             }
             ClientRequest::Input(bytes) if controller => {
                 written(terminal.rpc(Request::Input { writer, bytes })?)
+            }
+            ClientRequest::PointerInput {
+                geometry_rev,
+                bytes,
+            } if controller => {
+                if geometry_rev != terminal.geometry_rev() {
+                    Ok(ClientResponse::Written(
+                        lyrel_wire::terminal::WriteOutcome::Applied,
+                    ))
+                } else {
+                    written(terminal.rpc(Request::Input { writer, bytes })?)
+                }
             }
             ClientRequest::Interrupt if controller => {
                 written(terminal.rpc(Request::Interrupt { writer })?)
@@ -451,6 +472,7 @@ impl Runtime {
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
             | ClientRequest::Interrupt
             | ClientRequest::Close
             | ClientRequest::Hibernate(_) => Ok(Self::error(
@@ -561,7 +583,7 @@ impl Local {
             hibernated: self.hibernated,
             controlling: self.controller == Some(id),
             revision: self.rev,
-            geometry: self.position.last_resize,
+            geometry: self.geometry_rev(),
             resume_verified: self.resume.as_ref().is_some_and(|resume| resume.verified),
         }
     }
@@ -572,38 +594,6 @@ fn written(response: Response) -> Result<ClientResponse> {
         bail!("invalid Holder write result")
     };
     Ok(ClientResponse::Written(outcome))
-}
-
-fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
-    let id = Uuid::new_v4();
-    let mut view = None;
-    let serve = || -> Result<()> {
-        let mut wire = endpoint.accept(stream, CLIENT_VERSION, PUBLIC)?;
-        wire.idle_read()?;
-        loop {
-            let request = wire.recv::<ClientRequest>()?;
-            let shutdown = matches!(request, ClientRequest::Shutdown);
-            runtime.operations.fetch_add(1, Ordering::AcqRel);
-            let response = runtime
-                .handle(id, &mut view, request)
-                .unwrap_or_else(|error| {
-                    Runtime::error("TerminalOperationFailed", format!("{error:#}"))
-                });
-            let stop = shutdown && matches!(response, ClientResponse::Done);
-            let result = wire.send(&response);
-            runtime.operations.fetch_sub(1, Ordering::AcqRel);
-            if stop {
-                runtime.stopping.store(true, Ordering::Release);
-            }
-            result?;
-            if stop {
-                return Ok(());
-            }
-        }
-    };
-    let _ = (serve)();
-    runtime.release(id, view.as_ref());
-    runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
 fn run() -> Result<()> {
@@ -632,9 +622,6 @@ fn run() -> Result<()> {
     );
     let mut lock = Some(store::lock(&root)?);
     let root = root.canonicalize()?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
-    let endpoint = Endpoint::new(listener.local_addr()?);
     let push_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     push_listener.set_nonblocking(true)?;
     let push_endpoint = Endpoint::new(push_listener.local_addr()?);
@@ -826,16 +813,21 @@ fn run() -> Result<()> {
         8192..=64 * 1024 * 1024,
     )?;
     let saves = saves::Saves::load(&root)?;
+    let patches = patch::PatchHistory::load(&root)?;
     let runtime = Arc::new(Runtime {
         root,
         holder,
         limit,
         retained_bytes,
         reliable_bytes: env_limit("LYREL_NEXT_RELIABLE_BYTES", 4096, 512..=8192)?,
-        endpoint: endpoint.clone(),
+        endpoint: push_endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
+        patches: Mutex::new(patches),
         workspaces: Mutex::new(workspaces),
+        workspace_seq: std::sync::atomic::AtomicU64::new(0),
+        started_at: std::time::Instant::now(),
+        app_event_subscribers: Mutex::new(HashMap::new()),
         agent,
         host_id,
         staged_bytes: AtomicUsize::new(0),
@@ -856,6 +848,7 @@ fn run() -> Result<()> {
         disclosed: Mutex::new(Vec::new()),
         clients: AtomicUsize::new(0),
         operations: AtomicUsize::new(0),
+        host_rpc: host_rpc::HostRpcService::new(),
     });
     for terminal in runtime.terminals.lock().unwrap().values() {
         if !matches!(terminal.lock().unwrap().process, Process::HolderLost { .. }) {
@@ -863,18 +856,9 @@ fn run() -> Result<()> {
         }
     }
     store::write(&runtime.root, PUSH_ENDPOINT, &push_endpoint)?;
-    store::write(
-        &runtime.root,
-        ENDPOINT,
-        &PublicEndpoints {
-            legacy: endpoint.clone(),
-            push: Some(push_endpoint.clone()),
-        },
-    )?;
     while !runtime.stopping.load(Ordering::Acquire) {
         if runtime.transferred.load(Ordering::Acquire) {
             if lock.is_some() {
-                std::fs::remove_file(runtime.root.join(ENDPOINT))?;
                 std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
                 drop(lock.take());
                 runtime.terminals.lock().unwrap().clear();
@@ -883,14 +867,12 @@ fn run() -> Result<()> {
                 break;
             }
         }
-        let legacy = accept(&runtime, &listener, &endpoint, connection)?;
         let push = accept(&runtime, &push_listener, &push_endpoint, push::connection)?;
-        if !legacy && !push {
+        if !push {
             thread::sleep(Duration::from_millis(5));
         }
     }
     if lock.is_some() {
-        std::fs::remove_file(runtime.root.join(ENDPOINT))?;
         std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
     }
     Ok(())
@@ -996,7 +978,7 @@ fn load_host_plugins(root: &std::path::Path) -> lyrel_luau::host::HostPluginPool
     }
     let dir = if let Some(explicit) = std::env::var_os("LYREL_PLUGINS_DIR") {
         PathBuf::from(explicit)
-    } else if let Some(cfg) = lyrel_protocol::core::config::config_dir_path() {
+    } else if let Some(cfg) = lyrel_foundation::core::config::config_dir_path() {
         cfg.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
     } else {
         root.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
@@ -1012,7 +994,7 @@ fn maybe_write_runtime_api() {
     let config_dir = std::env::var_os("LYREL_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(lyrel_protocol::core::config::config_dir_path);
+        .or_else(lyrel_foundation::core::config::config_dir_path);
     if let Some(dir) = config_dir {
         if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&dir) {
             eprintln!(

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE, Wire};
+use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{
     Bootstrap, CHECKPOINT_BYTES, CHECKPOINT_VERSION, Checkpoint, Event, Evidence,
     HistoryPreparation, LOGICAL_CHECKPOINT_VERSION, LogicalCheckpoint,
@@ -15,8 +15,8 @@ use lyrel_wire::holder::{
     RecoveryMaterial, Request, Response, Writer,
 };
 use lyrel_wire::terminal::{
-    HOLDER_VERSION, HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size,
-    Terminal, TerminalModes,
+    HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size, Terminal,
+    TerminalModes,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -41,10 +41,8 @@ pub(crate) struct Entry {
 
 impl Entry {
     pub(crate) fn connect_holder(&self) -> std::io::Result<Wire> {
-        match &self.holder_v2 {
-            Some(endpoint) => endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE),
-            None => self.endpoint.connect(HOLDER_VERSION, PRIVATE),
-        }
+        let endpoint = self.holder_v2.as_ref().unwrap_or(&self.endpoint);
+        endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE)
     }
 }
 
@@ -117,11 +115,13 @@ pub(crate) struct Local {
     pub(crate) precision: Precision,
     pub(crate) process: Process,
     pub(crate) controller: Option<Uuid>,
+    pub(crate) control_epoch: u64,
     pub(crate) position: Position,
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
     pub(crate) resume_decision: lyrel_wire::agent::ResumeDecision,
-    pub(crate) cold_stored_resume: Option<lyrel_protocol::core::program_resume::StoredResumeRecord>,
+    pub(crate) cold_stored_resume:
+        Option<lyrel_foundation::core::program_resume::StoredResumeRecord>,
     pub(crate) last_output_at: Instant,
     state_dir: PathBuf,
     host_id: String,
@@ -210,7 +210,7 @@ impl Local {
             .spawn(move || {
                 let mut line = String::new();
                 let result = BufReader::new(stdout).read_line(&mut line).and_then(|_| {
-                    serde_json::from_str::<Result<HolderEndpoints, String>>(&line)
+                    serde_json::from_str::<Result<Endpoint, String>>(&line)
                         .map_err(std::io::Error::other)
                 });
                 let _ = tx.send(result);
@@ -236,7 +236,7 @@ impl Local {
                 let _ = process.wait();
             })
         {
-            if let Ok(mut wire) = endpoint.legacy.connect(HOLDER_VERSION, PRIVATE) {
+            if let Ok(mut wire) = endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE) {
                 let _ = wire.send(&Request::Close {
                     writer: Writer { owner, epoch: 1 },
                 });
@@ -246,8 +246,8 @@ impl Local {
         let mut local = Self::new(
             Entry {
                 terminal,
-                endpoint: endpoint.legacy,
-                holder_v2: endpoint.holder_v2,
+                endpoint: endpoint.clone(),
+                holder_v2: Some(endpoint),
                 initial_size,
                 pid: 0,
                 disk_history,
@@ -322,6 +322,7 @@ impl Local {
             },
             process: Process::HolderLost { last_pid: pid },
             controller: None,
+            control_epoch: 0,
             position: Position::INITIAL,
             rev: 1,
             resume: None,
@@ -1075,16 +1076,11 @@ impl Local {
                 dir,
                 file,
                 &DiskCheckpoint {
-                    version: if cfg!(feature = "next-format-v2") {
-                        2
-                    } else {
-                        1
-                    },
+                    version: 2,
                     terminal: self.entry.terminal,
                     through: self.position,
                     events,
-                    initial_size: cfg!(feature = "next-format-v2")
-                        .then_some(self.entry.initial_size),
+                    initial_size: Some(self.entry.initial_size),
                 },
             )
             .is_ok()
@@ -1255,9 +1251,23 @@ impl Local {
         }
     }
 
+    pub(crate) fn geometry_rev(&self) -> u64 {
+        self.position.last_resize.saturating_add(self.control_epoch)
+    }
+
+    pub(crate) fn take_control(&mut self, id: Uuid) {
+        if self.controller != Some(id) {
+            self.set_controller(Some(id));
+        } else {
+            self.control_epoch = self.control_epoch.saturating_add(1);
+            self.rev += 1;
+        }
+    }
+
     pub(crate) fn set_controller(&mut self, controller: Option<Uuid>) {
         if self.controller != controller {
             self.controller = controller;
+            self.control_epoch = self.control_epoch.saturating_add(1);
             self.rev += 1;
             self.journal
                 .push(lyrel_wire::push::Change::Controller(controller));

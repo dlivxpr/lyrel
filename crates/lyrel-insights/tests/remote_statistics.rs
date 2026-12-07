@@ -1,114 +1,154 @@
-//! Insights statistics/skills behavior over a real `RemoteHost`, against a
-//! synthetic TCP control peer. These cases moved out of
-//! `lyrel-core`'s `host::remote` tests with their owner: they consume
-//! `lyrel_insights::statistics`/`skills` types across the wire, so they live
-//! where those types live. The fake peer speaks the public control protocol
-//! (`lyrel_protocol::daemon::control`) over a real socket — the same mechanism
-//! core's remote tests use.
+//! Insights statistics/skills behavior over a remote [`Host`] seam.
+//!
+//! Exercises `lyrel_insights::skills::scan` and `lyrel_insights::statistics::scan`
+//! above `lyrel_host::Host` with zero legacy `lyrel-core` or `lyrel-protocol`
+//! dependencies.
 
-use std::io::Write as _;
-use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, mpsc};
-use std::thread;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use lyrel_core::host::remote::RemoteHost;
+use lyrel_foundation::core::cli_agent::CLIAgent;
+use lyrel_host::session_operations::{
+    SessionErrorKind, SessionOperation, SessionOperationError, SessionOperationKind, SessionScope,
+};
+use lyrel_host::{
+    ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output, SearchHit,
+    ShellInventory, WatchSub,
+};
 use lyrel_insights::statistics::{self, DateWindow, Source, StatisticsCache};
-use lyrel_protocol::core::cli_agent::CLIAgent;
-use lyrel_protocol::daemon::control::{
-    CONTROL_VERSION, ControlClientMsg, ControlHello, ControlHelloOk, ControlReply, ControlRequest,
-    ControlServerMsg, ReplyOk, feature,
-};
-use lyrel_protocol::daemon::protocol::PROTOCOL_VERSION;
-use lyrel_protocol::host::Host as _;
-use lyrel_protocol::host::session_operations::{
-    SessionOperation, SessionOperationKind, SessionScope,
-};
 
-fn hello_ok(separator: char) -> ControlHelloOk {
-    ControlHelloOk {
-        control_version: CONTROL_VERSION,
-        protocol_version: PROTOCOL_VERSION,
-        build: "test".into(),
-        separator,
-        home: "/home/me".into(),
-        os: None,
-        agent_environment: None,
-        features: vec![feature::CONTROL.into(), feature::HOST_RPC.into()],
-        instance: "test-instance".into(),
-        started_at: None,
+type HermesHandler =
+    dyn Fn(&SessionOperation) -> Result<serde_json::Value, SessionOperationError> + Send + Sync;
+
+struct RemoteStubHost {
+    id: HostId,
+    touched_fs: AtomicBool,
+    hermes: Option<Box<HermesHandler>>,
+}
+
+impl RemoteStubHost {
+    fn new(key: &str, hermes: Option<Box<HermesHandler>>) -> Arc<Self> {
+        Arc::new(Self {
+            id: HostId::from_connection_key(key),
+            touched_fs: AtomicBool::new(false),
+            hermes,
+        })
     }
 }
 
-fn host_with_peer_announcing<F>(
-    separator: char,
-    extra: &[&str],
-    answer: F,
-) -> (Arc<RemoteHost>, mpsc::Receiver<ControlRequest>)
-where
-    F: Fn(&ControlRequest) -> Option<(ControlReply, Vec<u8>)> + Send + 'static,
-{
-    let mut hello = hello_ok(separator);
-    hello.features.extend(extra.iter().map(|f| f.to_string()));
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen_rx) = mpsc::channel();
-    thread::spawn(move || {
-        let (mut sock, _) = listener.accept().unwrap();
-        match ControlClientMsg::read(&mut sock).unwrap() {
-            ControlClientMsg::Hello(_) => {}
-            other => panic!("expected Hello, got {other:?}"),
-        }
-        ControlServerMsg::HelloOk(hello).encode(&mut sock).unwrap();
-        sock.flush().unwrap();
-        loop {
-            let (req_id, req) = match ControlClientMsg::read(&mut sock) {
-                Ok(ControlClientMsg::Request { req_id, req }) => (req_id, req),
-                Ok(ControlClientMsg::RequestBlob { req_id, req, blob }) => {
-                    let _ = blob;
-                    (req_id, req)
-                }
-                _ => return,
-            };
-            let reply = answer(&req);
-            let _ = seen_tx.send(req);
-            match reply {
-                Some((reply, blob)) if blob.is_empty() => {
-                    ControlServerMsg::Response { req_id, reply }
-                        .encode(&mut sock)
-                        .unwrap();
-                }
-                Some((reply, blob)) => {
-                    ControlServerMsg::ResponseBlob {
-                        req_id,
-                        reply,
-                        blob,
-                    }
-                    .encode(&mut sock)
-                    .unwrap();
-                }
-                None => return,
-            }
-            sock.flush().unwrap();
-        }
-    });
+impl Host for RemoteStubHost {
+    fn id(&self) -> HostId {
+        self.id
+    }
 
-    let sock = TcpStream::connect(addr).unwrap();
-    let host = RemoteHost::over_tcp(
-        sock,
-        "ssh-alias:testbox",
-        &ControlHello::host_rpc("tok", "laptop"),
-    )
-    .unwrap();
-    (host, seen_rx)
+    fn separator(&self) -> char {
+        '/'
+    }
+
+    fn is_absolute(&self, p: &Path) -> bool {
+        p.to_string_lossy().starts_with('/')
+    }
+
+    fn read_dir(&self, _dir: &Path, _root: Option<&Path>) -> io::Result<Vec<Entry>> {
+        self.touched_fs.store(true, Ordering::Relaxed);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn stat(&self, _p: &Path) -> io::Result<Meta> {
+        self.touched_fs.store(true, Ordering::Relaxed);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn read_file(&self, _p: &Path, _max_bytes: u64) -> io::Result<Vec<u8>> {
+        self.touched_fs.store(true, Ordering::Relaxed);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn canonicalize(&self, _p: &Path) -> io::Result<PathBuf> {
+        self.touched_fs.store(true, Ordering::Relaxed);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn search(
+        &self,
+        _roots: &[PathBuf],
+        _query: &str,
+        _limit: usize,
+        _max_dirs: usize,
+        _show_hidden: bool,
+    ) -> io::Result<Vec<SearchHit>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn search_content(
+        &self,
+        _roots: &[PathBuf],
+        _query: &ContentQuery,
+        _limits: &ContentLimits,
+    ) -> io::Result<ContentResults> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn write_file(&self, _p: &Path, _bytes: &[u8]) -> io::Result<Meta> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn create_file_new(&self, _p: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn create_dir(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn remove(&self, _p: &Path, _recursive: bool) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn repo_root(&self, _p: &Path) -> io::Result<Option<PathBuf>> {
+        Ok(None)
+    }
+
+    fn git(&self, _cwd: &Path, _args: &[&str]) -> io::Result<Output> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn shells(&self) -> io::Result<ShellInventory> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "stub"))
+    }
+
+    fn hermes_statistics(
+        &self,
+        request: &SessionOperation,
+    ) -> Result<serde_json::Value, SessionOperationError> {
+        if let Some(handler) = &self.hermes {
+            return handler(request);
+        }
+        Err(SessionOperationError {
+            kind: SessionErrorKind::Unsupported,
+            message: "unsupported".into(),
+            retained: None,
+        })
+    }
 }
 
-fn session_request(host: lyrel_protocol::host::HostId) -> SessionOperation {
+fn session_request(host: HostId) -> SessionOperation {
     SessionOperation {
         expected_host: host.0,
         agent: CLIAgent::OhMyPi,
         kind: SessionOperationKind::Fork,
         source_id: "same-id-on-two-hosts".into(),
-        cwd: std::path::PathBuf::from("/remote/project"),
+        cwd: PathBuf::from("/remote/project"),
         launch_argv: vec!["omp".into()],
         scope: SessionScope::default(),
     }
@@ -116,41 +156,45 @@ fn session_request(host: lyrel_protocol::host::HostId) -> SessionOperation {
 
 #[test]
 fn skills_require_selected_peer_environment_before_reading_any_files() {
-    let (host, seen) = host_with_peer_announcing('/', &[], |_| {
-        panic!("old skill peer must not receive filesystem or command requests")
-    });
+    let host = RemoteStubHost::new("ssh-alias:testbox", None);
     let error = lyrel_insights::skills::scan(
         &*host,
         &lyrel_insights::skills::ScanRequest::new("/peer/home"),
     )
     .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
-    assert!(seen.try_recv().is_err());
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(
+        !host.touched_fs.load(Ordering::Relaxed),
+        "old skill peer must not receive filesystem requests"
+    );
 }
 
 #[test]
 fn hermes_statistics_preserves_cost_kinds_and_window_completeness() {
-    let (host, _) = host_with_peer_announcing('/', &[feature::HERMES_STATISTICS], |request| {
-        let ControlRequest::HermesStatistics { request } = request else {
-            panic!("expected scoped statistics")
-        };
-        assert_eq!(request.expected_host, 0);
-        assert_eq!(request.scope.profile.as_deref(), Some("work"));
-        let rows = serde_json::json!({"projects":[{"path":"/work", "sessionCount":3,"sessionIds":["main","branch","continuation"],"previewSessions":[
-                {"id":"main","source":"cli","started_at":100,"last_active":90000,"input_tokens":10,"output_tokens":5,"actual_cost_usd":0,"estimated_cost_usd":0.8,"model":"native"},
-                {"id":"branch","source":"cli","parent_session_id":"main","_lineage_root_id":"main","_lineage_ids":["branch"],"started_at":300,"last_active":400,"input_tokens":7,"output_tokens":3,"estimated_cost_usd":0.2},
-                {"id":"continuation","source":"cli","_lineage_ids":["main","continuation"],"started_at":100,"last_active":90000,"input_tokens":100,"output_tokens":50,"actual_cost_usd":99}
-            ]}],"scoped_session_ids":["main","branch","continuation"]});
-        Some((
-            ControlReply::Ok(ReplyOk::HermesStatistics(Box::new(Ok(rows)))),
-            vec![],
-        ))
-    });
+    let host = RemoteStubHost::new(
+        "ssh-alias:hermes",
+        Some(Box::new(|request| {
+            assert_eq!(request.scope.profile.as_deref(), Some("work"));
+            Ok(serde_json::json!({
+                "projects": [{
+                    "path": "/work",
+                    "sessionCount": 3,
+                    "sessionIds": ["main", "branch", "continuation"],
+                    "previewSessions": [
+                        {"id":"main","source":"cli","started_at":100,"last_active":90000,"input_tokens":10,"output_tokens":5,"actual_cost_usd":0,"estimated_cost_usd":0.8,"model":"native"},
+                        {"id":"branch","source":"cli","parent_session_id":"main","_lineage_root_id":"main","_lineage_ids":["branch"],"started_at":300,"last_active":400,"input_tokens":7,"output_tokens":3,"estimated_cost_usd":0.2},
+                        {"id":"continuation","source":"cli","_lineage_ids":["main","continuation"],"started_at":100,"last_active":90000,"input_tokens":100,"output_tokens":50,"actual_cost_usd":99}
+                    ]
+                }],
+                "scoped_session_ids": ["main", "branch", "continuation"]
+            }))
+        })),
+    );
     let mut request = session_request(host.id());
     request.agent = CLIAgent::Hermes;
     request.scope.profile = Some("work".into());
     let source = Source::hermes(
-        std::path::PathBuf::from("/remote/hermes/profiles/work"),
+        PathBuf::from("/remote/hermes/profiles/work"),
         "hermes:work",
         request,
     );
@@ -202,12 +246,10 @@ fn hermes_statistics_marks_global_preview_and_ambiguous_empty_results() {
             "preview window",
         ),
     ] {
-        let (host, _) = host_with_peer_announcing('/', &[feature::HERMES_STATISTICS], move |_| {
-            Some((
-                ControlReply::Ok(ReplyOk::HermesStatistics(Box::new(Ok(value.clone())))),
-                vec![],
-            ))
-        });
+        let host = RemoteStubHost::new(
+            "ssh-alias:hermes-edge",
+            Some(Box::new(move |_| Ok(value.clone()))),
+        );
         let mut request = session_request(host.id());
         request.agent = CLIAgent::Hermes;
         let source = Source::hermes("/isolated".into(), "scope", request);
@@ -227,29 +269,26 @@ fn hermes_statistics_marks_global_preview_and_ambiguous_empty_results() {
 
 #[test]
 fn hermes_statistics_keeps_known_undated_fields_and_cached_values_on_failure() {
-    let calls = std::sync::atomic::AtomicUsize::new(0);
-    let (host, _) = host_with_peer_announcing('/', &[feature::HERMES_STATISTICS], move |_| {
-        let attempt = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let result = if attempt == 0 {
-            Ok(
-                serde_json::json!({"projects":[{"previewSessions":[{"id":"known","source":"cli","input_tokens":9,"actual_cost_usd":1.25}]}],"scoped_session_ids":["known"]}),
-            )
-        } else if attempt == 1 {
-            Err(
-                lyrel_protocol::host::session_operations::SessionOperationError {
-                    kind: lyrel_protocol::host::session_operations::SessionErrorKind::Command,
+    let calls = AtomicUsize::new(0);
+    let host = RemoteStubHost::new(
+        "ssh-alias:hermes-cache",
+        Some(Box::new(move |_| {
+            let attempt = calls.fetch_add(1, Ordering::Relaxed);
+            if attempt == 0 {
+                Ok(
+                    serde_json::json!({"projects":[{"previewSessions":[{"id":"known","source":"cli","input_tokens":9,"actual_cost_usd":1.25}]}],"scoped_session_ids":["known"]}),
+                )
+            } else if attempt == 1 {
+                Err(SessionOperationError {
+                    kind: SessionErrorKind::Command,
                     message: "runtime failed".into(),
                     retained: None,
-                },
-            )
-        } else {
-            Ok(serde_json::json!({"projects":[],"active_id":null,"scoped_session_ids":[]}))
-        };
-        Some((
-            ControlReply::Ok(ReplyOk::HermesStatistics(Box::new(result))),
-            vec![],
-        ))
-    });
+                })
+            } else {
+                Ok(serde_json::json!({"projects":[],"active_id":null,"scoped_session_ids":[]}))
+            }
+        })),
+    );
     let mut request = session_request(host.id());
     request.agent = CLIAgent::Hermes;
     let source = Source::hermes("/isolated".into(), "scope", request);

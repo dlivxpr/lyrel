@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_protocol::host::{DocumentVersion, DocumentWrite, WriteBaseline, local::LocalHost};
+use lyrel_foundation::host::{DocumentVersion, DocumentWrite, WriteBaseline, local::LocalHost};
 use lyrel_wire::file::{
     BEST_EFFORT, Baseline, Host, MAX_DOCUMENT, Reply, Request, Target, Version,
 };

@@ -6,7 +6,7 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
 russh-sftp = "=3.0.1"
 sha2 = "0.11.1"
 tokio = { version = "1.53.3", features = ["io-util"] }

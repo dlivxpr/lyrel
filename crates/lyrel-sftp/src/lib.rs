@@ -2,7 +2,7 @@
 use std::io;
 
 use anyhow::{Context, Result, bail};
-use lyrel_protocol::host::{DocumentVersion, DocumentWrite, MTime, WriteBaseline};
+use lyrel_foundation::host::{DocumentVersion, DocumentWrite, MTime, WriteBaseline};
 use russh_sftp::{
     client::{RawSftpSession, error::Error},
     protocol::{FileAttributes, OpenFlags, Packet, StatusCode},

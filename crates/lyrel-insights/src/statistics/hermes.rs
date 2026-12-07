@@ -1,10 +1,8 @@
 //! Hermes 0.22.2 public launcher/gateway adapter. No database or Python guessing.
 use super::*;
-use lyrel_protocol::core::agent_hooks::{HookAgent, HookTarget};
-use lyrel_protocol::core::cli_agent::{CLIAgent, parse_command_argv};
-use lyrel_protocol::host::session_operations::{
-    SessionOperation, SessionOperationKind, SessionScope,
-};
+use lyrel_foundation::core::agent_hooks::{HookAgent, HookTarget};
+use lyrel_foundation::core::cli_agent::{CLIAgent, parse_command_argv};
+use lyrel_host::session_operations::{SessionOperation, SessionOperationKind, SessionScope};
 use serde_json::Value;
 
 impl Source {

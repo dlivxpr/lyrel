@@ -23,7 +23,7 @@
 
 use gpui_kit::Focusable as _;
 use gpui_kit::{Context, Window};
-use lyrel_core::core::machine::TabId;
+use lyrel_foundation::core::machine::TabId;
 
 use super::{BufferId, EditorPanelState, TabCode};
 

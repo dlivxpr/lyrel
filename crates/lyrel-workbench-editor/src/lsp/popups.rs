@@ -1378,13 +1378,9 @@ mod tests {
         client.finish_initialization();
         let root = super::super::test_path("/tmp/lyrel-popup-test");
         let path = root.join("lib.rs");
-        let host = lyrel_core::host::local::new();
-        let key = ServerKey::new(
-            lyrel_core::host::HostId::LOCAL,
-            "rust-analyzer",
-            root.clone(),
-        );
-        let cfg = lyrel_core::core::config::Config::default();
+        let host = lyrel_host::local::new();
+        let key = ServerKey::new(lyrel_host::HostId::LOCAL, "rust-analyzer", root.clone());
+        let cfg = lyrel_foundation::core::config::Config::default();
         let spec = super::super::servers::effective_server_spec("rust-analyzer", &cfg).unwrap();
         let buffer = crate::code_editor::BufferId::new();
         cx.update(|cx| {
@@ -1417,7 +1413,7 @@ mod tests {
                 },
             );
             store.docs.insert(
-                super::super::DocKey::new(lyrel_core::host::HostId::LOCAL, path.clone()),
+                super::super::DocKey::new(lyrel_host::HostId::LOCAL, path.clone()),
                 Doc {
                     host,
                     host_key: "local".into(),
@@ -1461,7 +1457,7 @@ mod tests {
             );
             super::super::providers::install(
                 buffer,
-                lyrel_core::host::HostId::LOCAL,
+                lyrel_host::HostId::LOCAL,
                 &input,
                 &popup,
                 &path,

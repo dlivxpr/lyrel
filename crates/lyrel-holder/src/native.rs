@@ -84,7 +84,10 @@ pub(crate) fn start(
     rex: &str,
 ) -> Result<(Native, Box<dyn Read + Send>)> {
     #[cfg(windows)]
-    conpty::ensure_prepared().context("bundled Windows ConPTY unavailable")?;
+    {
+        let _ = conpty::select_server_runtime();
+        conpty::ensure_prepared().context("bundled Windows ConPTY unavailable")?;
+    }
     let (program, args) = launch
         .argv
         .split_first()

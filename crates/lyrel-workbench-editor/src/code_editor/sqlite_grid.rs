@@ -11,7 +11,7 @@ use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Context, WeakEntity, Window, div, px, rems};
 
-use lyrel_core::host::sqlite::{COLUMN_WINDOW, PAGE_ROWS, SqlitePage, SqliteValue};
+use lyrel_host::sqlite::{COLUMN_WINDOW, PAGE_ROWS, SqlitePage, SqliteValue};
 
 use lyrel_ui_base::i18n::{L10nKey, t};
 

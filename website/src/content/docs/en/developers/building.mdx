@@ -110,8 +110,8 @@ The Host boundary script requires an LF working tree; on `$'\r': command not fou
 
 CI's `workspace-graph.cjs` checks workspace members, per-target direct dependency declarations, and the transitive production dependencies of selected targets, so the layering cannot erode silently:
 
-- `lyrel-protocol` and `lyrel-core` do not depend on GPUI; the CLI's production path depends only on protocol and links no SSH, Tokio, SQLite, or PTY engine.
-- `lyrel-server`'s only production dependency is `lyrel-core`.
+- `lyrel-wire`, `lyrel-foundation`, and `lyrel-host` do not depend on GPUI; the CLI's production path communicates through `lyrel-wire` / `lyrel-client` and links no SSH, Tokio, SQLite, or PTY engine.
+- `lyrel-runtime` and `lyrel-holder` are standalone headless runtime binaries.
 - The terminal and the document workbench do not depend on each other; the workbench does not take the installer-only `async_zip`.
 - `check-host-boundary.sh` scans the four desktop Host consumers (the root package, UI base, terminal, and the editor), preventing bypasses of the `Host` abstraction that touch the file system directly.
 

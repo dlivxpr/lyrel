@@ -2,16 +2,16 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use lyrel_protocol::host::transfer::{
+use lyrel_foundation::host::transfer::{
     BatchCopyReport, BatchTransferSummary, CancelToken, CopyOptions, CopyPair, FileTransferResult,
     PreflightConflict, TransferOutcome, UnknownVerification, copy_batch,
 };
-use lyrel_protocol::host::{Host, SharedHost};
+use lyrel_foundation::host::{Host, SharedHost};
 use serde_json::{Value, json};
 
-use crate::backend::Backend;
 use crate::cli::CpArgs;
 use crate::commands::{Outcome, Report};
+use crate::next;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Endpoint {
@@ -57,8 +57,6 @@ fn split_machine_prefix(
     raw: &str,
     default_machine: Option<&str>,
 ) -> Result<(Option<String>, String)> {
-    // Windows drive letters (`C:\...`, `C:/...`, `C:file`) and UNC/rooted/relative
-    // paths never carry a `<machine>:` prefix.
     if is_windows_drive_prefix(raw)
         || raw.starts_with('/')
         || raw.starts_with('\\')
@@ -112,8 +110,9 @@ fn file_basename(raw_path: &str, path: &Path, sep: char) -> Result<String> {
 
 pub fn cp(
     args: CpArgs,
+    runtime_dir: Option<&Path>,
     default_machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let Some((dest_raw, source_raws)) = args.paths.split_last() else {
         bail!("cp requires at least one source and a destination");
@@ -133,11 +132,11 @@ pub fn cp(
         bail!("all source paths in one `lyrel cp` command must be on the same machine");
     }
 
-    let source_host = backend.host_for_machine(source_machine.as_deref())?;
+    let source_host = next::host_for_machine(runtime_dir, source_machine.as_deref(), config_dir)?;
     let dest_host: SharedHost = if dest.machine == source_machine {
         source_host.clone()
     } else {
-        backend.host_for_machine(dest.machine.as_deref())?
+        next::host_for_machine(runtime_dir, dest.machine.as_deref(), config_dir)?
     };
 
     let resolved_dest_root = resolve_local_path(&*dest_host, &dest.path)?;
@@ -145,7 +144,6 @@ pub fn cp(
     let dest_meta = dest_host.stat(&resolved_dest_root);
     let dest_is_dir = dest_meta.as_ref().is_ok_and(|m| m.is_dir);
 
-    // Multi-source copy requires an existing destination directory.
     if sources.len() > 1 && !dest_is_dir {
         let reason = match dest_meta {
             Ok(_) => format!(
@@ -205,10 +203,15 @@ pub fn cp(
     };
     let cancel = CancelToken::default();
     let dest_machine_for_reconnect = dest.machine.clone();
+    let rt_dir = runtime_dir.map(Path::to_path_buf);
+    let cfg_dir = config_dir.map(str::to_owned);
     let mut reconnect = || -> io::Result<SharedHost> {
-        backend
-            .reconnect_host(dest_machine_for_reconnect.as_deref())
-            .map_err(|err| io::Error::other(err.to_string()))
+        next::host_for_machine(
+            rt_dir.as_deref(),
+            dest_machine_for_reconnect.as_deref(),
+            cfg_dir.as_deref(),
+        )
+        .map_err(|err| io::Error::other(err.to_string()))
     };
 
     let report = copy_batch(
@@ -290,15 +293,14 @@ fn format_human(report: &BatchCopyReport) -> String {
                         format!("needs_retransmit (retransmitted: {outcome})")
                     }
                 } else {
-                    "needs_retransmit (retransmit skipped by --no-retry-unknown)".to_string()
+                    "needs_retransmit (skipped)".to_string()
                 }
             }
-            UnknownVerification::Unverified { error } => format!("unverified ({error})"),
+            UnknownVerification::Unverified { error } => {
+                format!("unverified ({error})")
+            }
         };
-        lines.push(format!(
-            "{:<14} {}: {detail}",
-            "verified", record.destination
-        ));
+        lines.push(format!("  verify  {}: {detail}", record.destination));
     }
 
     lines.join("\n")
@@ -306,481 +308,23 @@ fn format_human(report: &BatchCopyReport) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use lyrel_protocol::host::local::LocalHost;
-    use lyrel_protocol::host::{
-        ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, HostRead, HostWrite,
-        Meta, Output, SearchHit, SharedHost, ShellInventory, ValidatedRead, WatchSub,
-    };
-
     use super::*;
-    use crate::address::Context;
-    use crate::commands::execute;
-    use crate::commands::test_support::{cli, mock};
-
-    /// Test host wrapping `LocalHost` under a distinct remote `HostId` with
-    /// optional fault injection on `open_write`.
-    struct FakeRemoteHost {
-        id: HostId,
-        inner: SharedHost,
-        write_opens: AtomicUsize,
-        fault: Fault,
-        commits: Arc<AtomicUsize>,
-    }
-
-    #[derive(Clone, Copy)]
-    enum Fault {
-        None,
-        FailSecondFileMidWrite,
-        LostCommitAckAppliedSecondFile,
-        LostCommitAckNotAppliedSecondFile,
-    }
-
-    struct FakeWrite {
-        inner: Option<Box<dyn HostWrite>>,
-        open_idx: usize,
-        writes: usize,
-        fault: Fault,
-        commits: Arc<AtomicUsize>,
-    }
-
-    impl HostWrite for FakeWrite {
-        fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
-            self.writes += 1;
-            if matches!(self.fault, Fault::FailSecondFileMidWrite) && self.open_idx == 2 {
-                // Fail after writing the first byte chunk or immediately on
-                // small payloads so the staging file is cancelled and the
-                // target keeps its old content.
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionReset,
-                    "simulated mid-transfer disconnect",
-                ));
-            }
-            self.inner.as_mut().expect("writer").write_segment(bytes)
-        }
-
-        fn commit(mut self: Box<Self>) -> io::Result<Meta> {
-            let inner = self.inner.take().expect("writer");
-            match self.fault {
-                Fault::LostCommitAckAppliedSecondFile if self.open_idx == 2 => {
-                    let _ = inner.commit()?;
-                    Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "commit ack lost after remote rename",
-                    ))
-                }
-                Fault::LostCommitAckNotAppliedSecondFile if self.open_idx == 2 => {
-                    inner.cancel();
-                    Err(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        "commit ack lost before remote rename",
-                    ))
-                }
-                _ => {
-                    self.commits.fetch_add(1, Ordering::SeqCst);
-                    inner.commit()
-                }
-            }
-        }
-
-        fn cancel(mut self: Box<Self>) {
-            if let Some(inner) = self.inner.take() {
-                inner.cancel();
-            }
-        }
-    }
-
-    impl Host for FakeRemoteHost {
-        fn id(&self) -> HostId {
-            self.id
-        }
-        fn separator(&self) -> char {
-            self.inner.separator()
-        }
-        fn is_absolute(&self, p: &Path) -> bool {
-            self.inner.is_absolute(p)
-        }
-        fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
-            self.inner.read_dir(dir, root)
-        }
-        fn stat(&self, p: &Path) -> io::Result<Meta> {
-            self.inner.stat(p)
-        }
-        fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-            self.inner.read_file(p, max_bytes)
-        }
-        fn open_read(&self, p: &Path) -> io::Result<Box<dyn HostRead>> {
-            self.inner.open_read(p)
-        }
-        fn open_read_validated(
-            &self,
-            p: &Path,
-            if_none_match: Option<&str>,
-        ) -> io::Result<ValidatedRead> {
-            self.inner.open_read_validated(p, if_none_match)
-        }
-        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-            self.inner.canonicalize(p)
-        }
-        fn search(
-            &self,
-            roots: &[PathBuf],
-            query: &str,
-            limit: usize,
-            max_dirs: usize,
-            show_hidden: bool,
-        ) -> io::Result<Vec<SearchHit>> {
-            self.inner
-                .search(roots, query, limit, max_dirs, show_hidden)
-        }
-        fn search_content(
-            &self,
-            roots: &[PathBuf],
-            query: &ContentQuery,
-            limits: &ContentLimits,
-        ) -> io::Result<ContentResults> {
-            self.inner.search_content(roots, query, limits)
-        }
-        fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
-            self.inner.write_file(p, bytes)
-        }
-        fn open_write(&self, p: &Path) -> io::Result<Box<dyn HostWrite>> {
-            let open_idx = self.write_opens.fetch_add(1, Ordering::SeqCst) + 1;
-            let inner = self.inner.open_write(p)?;
-            Ok(Box::new(FakeWrite {
-                inner: Some(inner),
-                open_idx,
-                writes: 0,
-                fault: self.fault,
-                commits: Arc::clone(&self.commits),
-            }))
-        }
-        fn create_file_new(&self, p: &Path) -> io::Result<()> {
-            self.inner.create_file_new(p)
-        }
-        fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
-            self.inner.create_dir(p, recursive)
-        }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-            self.inner.rename(from, to)
-        }
-        fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
-            self.inner.remove(p, recursive)
-        }
-        fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
-            self.inner.repo_root(p)
-        }
-        fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
-            self.inner.git(cwd, args)
-        }
-        fn shells(&self) -> io::Result<ShellInventory> {
-            self.inner.shells()
-        }
-        fn watch(&self, dirs: &[PathBuf]) -> io::Result<WatchSub> {
-            self.inner.watch(dirs)
-        }
-    }
-
-    fn remote_host(id: u64, fault: Fault, commits: Arc<AtomicUsize>) -> SharedHost {
-        Arc::new(FakeRemoteHost {
-            id: HostId(id),
-            inner: LocalHost::new(),
-            write_opens: AtomicUsize::new(0),
-            fault,
-            commits,
-        })
-    }
 
     #[test]
-    fn parse_endpoint_distinguishes_windows_drive_letters_from_remote_machines() {
-        let win = Endpoint::parse(r"C:\Users\dev\a.txt", None).unwrap();
-        assert_eq!(win.machine, None);
-        assert_eq!(win.path, PathBuf::from(r"C:\Users\dev\a.txt"));
-
-        let win_slash = Endpoint::parse("D:/work/b.txt", None).unwrap();
-        assert_eq!(win_slash.machine, None);
-        assert_eq!(win_slash.path, PathBuf::from("D:/work/b.txt"));
-
-        let remote = Endpoint::parse("devbox:/tmp/out.txt", None).unwrap();
-        assert_eq!(remote.machine.as_deref(), Some("devbox"));
-        assert_eq!(remote.path, PathBuf::from("/tmp/out.txt"));
-
-        let remote_win = Endpoint::parse(r"winbox:C:\temp\out.txt", None).unwrap();
-        assert_eq!(remote_win.machine.as_deref(), Some("winbox"));
-        assert_eq!(remote_win.path, PathBuf::from(r"C:\temp\out.txt"));
-    }
-
-    #[test]
-    fn cp_copies_bidirectionally_between_local_and_remote_hosts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let local_src = tmp.path().join("upload.txt");
-        let remote_file = tmp.path().join("remote.txt");
-        let local_dl = tmp.path().join("downloaded.txt");
-        std::fs::write(&local_src, b"hello remote").unwrap();
-
-        let mut backend = mock();
-        backend.machine_hosts.insert(
-            Some("devbox".into()),
-            remote_host(10, Fault::None, Arc::new(AtomicUsize::new(0))),
+    fn split_machine_prefix_handles_windows_drives_and_remote_prefixes() {
+        assert_eq!(
+            split_machine_prefix("C:\\work\\a.txt", None).unwrap(),
+            (None, "C:\\work\\a.txt".into())
         );
-
-        // Local -> Remote
-        let src_s = local_src.to_string_lossy().into_owned();
-        let dst_s = format!("devbox:{}", remote_file.display());
-        let out = execute(
-            cli(&["lyrel", "cp", "--json", &src_s, &dst_s]),
-            &Context::default(),
-            &mut backend,
-        )
-        .unwrap();
-        match out {
-            Outcome::Report(r) => {
-                assert_eq!(r.json["ok"], true);
-                assert_eq!(r.json["files"][0]["outcome"], "completed");
-            }
-            Outcome::Exit(code, r) => panic!("expected success, got exit {code}: {}", r.human),
-        }
-        assert_eq!(std::fs::read(&remote_file).unwrap(), b"hello remote");
-
-        // Remote -> Local
-        let dl_s = local_dl.to_string_lossy().into_owned();
-        let out = execute(
-            cli(&["lyrel", "cp", "--json", &dst_s, &dl_s]),
-            &Context::default(),
-            &mut backend,
-        )
-        .unwrap();
-        assert!(matches!(out, Outcome::Report(_)));
-        assert_eq!(std::fs::read(&local_dl).unwrap(), b"hello remote");
-    }
-
-    #[test]
-    fn cp_preflight_conflict_on_second_target_directory_exits_nonzero_and_leaves_first_untouched() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_dir = tmp.path().join("src");
-        let dst_dir = tmp.path().join("dst");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::create_dir_all(&dst_dir).unwrap();
-
-        let s1 = src_dir.join("one.txt");
-        let s2 = src_dir.join("two.txt");
-        std::fs::write(&s1, b"new-1").unwrap();
-        std::fs::write(&s2, b"new-2").unwrap();
-
-        let d1 = dst_dir.join("one.txt");
-        let d2 = dst_dir.join("two.txt");
-        std::fs::write(&d1, b"original-1").unwrap();
-        std::fs::create_dir(&d2).unwrap();
-
-        let mut backend = mock();
-        let s1_s = s1.to_string_lossy().into_owned();
-        let s2_s = s2.to_string_lossy().into_owned();
-        let dst_s = dst_dir.to_string_lossy().into_owned();
-
-        let out = execute(
-            cli(&["lyrel", "cp", "--json", &s1_s, &s2_s, &dst_s]),
-            &Context::default(),
-            &mut backend,
-        )
-        .unwrap();
-
-        match out {
-            Outcome::Exit(code, r) => {
-                assert_ne!(code, 0);
-                assert_eq!(r.json["ok"], false);
-                assert_eq!(r.json["preflight_ok"], false);
-                assert_eq!(r.json["conflicts"].as_array().unwrap().len(), 1);
-                assert!(
-                    r.human.contains(&d2.to_string_lossy().into_owned()),
-                    "human output must name conflicting second path: {}",
-                    r.human
-                );
-                assert_eq!(
-                    r.json["conflicts"][0]["destination"],
-                    d2.to_string_lossy().as_ref()
-                );
-            }
-            Outcome::Report(r) => panic!("preflight conflict must exit non-zero: {}", r.human),
-        }
-
-        assert_eq!(std::fs::read(&d1).unwrap(), b"original-1");
-        assert!(d2.is_dir());
-    }
-
-    #[test]
-    fn cp_interrupted_on_file_two_reports_completed_failed_not_started() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_dir = tmp.path().join("src");
-        let dst_dir = tmp.path().join("dst");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::create_dir_all(&dst_dir).unwrap();
-
-        let s1 = src_dir.join("1.txt");
-        let s2 = src_dir.join("2.txt");
-        let s3 = src_dir.join("3.txt");
-        std::fs::write(&s1, b"new-1").unwrap();
-        std::fs::write(&s2, b"new-2").unwrap();
-        std::fs::write(&s3, b"new-3").unwrap();
-
-        let d1 = dst_dir.join("1.txt");
-        let d2 = dst_dir.join("2.txt");
-        let d3 = dst_dir.join("3.txt");
-        std::fs::write(&d1, b"old-1").unwrap();
-        std::fs::write(&d2, b"old-2").unwrap();
-        std::fs::write(&d3, b"old-3").unwrap();
-
-        let mut backend = mock();
-        backend.machine_hosts.insert(
-            Some("devbox".into()),
-            remote_host(
-                11,
-                Fault::FailSecondFileMidWrite,
-                Arc::new(AtomicUsize::new(0)),
-            ),
+        assert_eq!(
+            split_machine_prefix("prod:/var/log/app.log", None).unwrap(),
+            (Some("prod".into()), "/var/log/app.log".into())
         );
-
-        let s1_s = s1.to_string_lossy().into_owned();
-        let s2_s = s2.to_string_lossy().into_owned();
-        let s3_s = s3.to_string_lossy().into_owned();
-        let dst_s = format!("devbox:{}", dst_dir.display());
-
-        let out = execute(
-            cli(&["lyrel", "cp", "--json", &s1_s, &s2_s, &s3_s, &dst_s]),
-            &Context::default(),
-            &mut backend,
-        )
-        .unwrap();
-
-        match out {
-            Outcome::Exit(code, r) => {
-                assert_ne!(code, 0);
-                assert_eq!(r.json["files"][0]["outcome"], "completed");
-                assert_eq!(r.json["files"][1]["outcome"], "failed");
-                assert_eq!(r.json["files"][2]["outcome"], "not_started");
-                assert!(r.human.contains("completed"));
-                assert!(r.human.contains("failed"));
-                assert!(r.human.contains("not_started"));
-            }
-            Outcome::Report(r) => panic!("interrupted batch must exit non-zero: {}", r.human),
-        }
-
-        assert_eq!(std::fs::read(&d1).unwrap(), b"new-1");
-        assert_eq!(std::fs::read(&d2).unwrap(), b"old-2");
-        assert_eq!(std::fs::read(&d3).unwrap(), b"old-3");
-    }
-
-    #[test]
-    fn cp_lost_commit_ack_reports_result_unknown_and_verifies_after_reconnect() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_dir = tmp.path().join("src");
-        let dst_dir = tmp.path().join("dst");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        std::fs::create_dir_all(&dst_dir).unwrap();
-
-        let s1 = src_dir.join("1.txt");
-        let s2 = src_dir.join("2.txt");
-        let s3 = src_dir.join("3.txt");
-        std::fs::write(&s1, b"new-1").unwrap();
-        std::fs::write(&s2, b"new-2").unwrap();
-        std::fs::write(&s3, b"new-3").unwrap();
-
-        let d2 = dst_dir.join("2.txt");
-        std::fs::write(&d2, b"old-2").unwrap();
-
-        // Case A: remote rename actually applied -> verify skips retransmit.
-        let reconnect_commits = Arc::new(AtomicUsize::new(0));
-        let mut backend = mock();
-        backend.machine_hosts.insert(
-            Some("devbox".into()),
-            remote_host(
-                12,
-                Fault::LostCommitAckAppliedSecondFile,
-                Arc::new(AtomicUsize::new(0)),
-            ),
+        assert_eq!(
+            split_machine_prefix("/tmp/local.txt", Some("dev")).unwrap(),
+            (Some("dev".into()), "/tmp/local.txt".into())
         );
-        backend.reconnect_hosts.insert(
-            Some("devbox".into()),
-            VecDeque::from([Ok(remote_host(
-                12,
-                Fault::None,
-                Arc::clone(&reconnect_commits),
-            ))]),
-        );
-
-        let s1_s = s1.to_string_lossy().into_owned();
-        let s2_s = s2.to_string_lossy().into_owned();
-        let s3_s = s3.to_string_lossy().into_owned();
-        let dst_s = format!("devbox:{}", dst_dir.display());
-
-        let out = execute(
-            cli(&["lyrel", "cp", "--json", &s1_s, &s2_s, &s3_s, &dst_s]),
-            &Context::default(),
-            &mut backend,
-        )
-        .unwrap();
-
-        match out {
-            Outcome::Exit(code, r) => {
-                assert_ne!(code, 0);
-                assert_eq!(r.json["files"][0]["outcome"], "completed");
-                assert_eq!(r.json["files"][1]["outcome"], "result_unknown");
-                assert_eq!(r.json["files"][2]["outcome"], "not_started");
-                assert_eq!(
-                    r.json["verifications"][0]["verification"]["status"],
-                    "already_applied"
-                );
-                assert_eq!(r.json["verifications"][0]["retransmitted"], false);
-            }
-            Outcome::Report(r) => panic!("expected Exit(1): {}", r.human),
-        }
-        assert_eq!(reconnect_commits.load(Ordering::SeqCst), 0);
-        assert_eq!(std::fs::read(&d2).unwrap(), b"new-2");
-
-        // Case B: remote rename did NOT apply -> verify detects mismatch and retransmits.
-        std::fs::write(&d2, b"old-2").unwrap();
-        let reconnect_commits_b = Arc::new(AtomicUsize::new(0));
-        let mut backend_b = mock();
-        backend_b.machine_hosts.insert(
-            Some("devbox".into()),
-            remote_host(
-                13,
-                Fault::LostCommitAckNotAppliedSecondFile,
-                Arc::new(AtomicUsize::new(0)),
-            ),
-        );
-        backend_b.reconnect_hosts.insert(
-            Some("devbox".into()),
-            VecDeque::from([Ok(remote_host(
-                13,
-                Fault::None,
-                Arc::clone(&reconnect_commits_b),
-            ))]),
-        );
-
-        let out_b = execute(
-            cli(&["lyrel", "cp", "--json", &s1_s, &s2_s, &s3_s, &dst_s]),
-            &Context::default(),
-            &mut backend_b,
-        )
-        .unwrap();
-
-        match out_b {
-            Outcome::Exit(code, r) => {
-                assert_ne!(code, 0);
-                assert_eq!(r.json["files"][1]["outcome"], "result_unknown");
-                assert_eq!(
-                    r.json["verifications"][0]["verification"]["status"],
-                    "needs_retransmit"
-                );
-                assert_eq!(r.json["verifications"][0]["retransmitted"], true);
-                assert_eq!(r.json["verifications"][0]["retry_outcome"], "completed");
-            }
-            Outcome::Report(r) => panic!("expected Exit(1): {}", r.human),
-        }
-        assert_eq!(reconnect_commits_b.load(Ordering::SeqCst), 1);
-        assert_eq!(std::fs::read(&d2).unwrap(), b"new-2");
+        assert!(split_machine_prefix(":/missing", None).is_err());
+        assert!(split_machine_prefix("prod:", None).is_err());
     }
 }

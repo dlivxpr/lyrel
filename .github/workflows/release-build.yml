@@ -159,8 +159,8 @@ jobs:
 
   pack-windows:
     name: pack (x86_64-pc-windows-msvc)
-    needs: [build-windows, server-musl]
-    if: always() && needs.build-windows.result == 'success' && needs.server-musl.result == 'success'
+    needs: [build-windows, next-linux-musl]
+    if: always() && needs.build-windows.result == 'success' && needs.next-linux-musl.result == 'success'
     timeout-minutes: 30
     runs-on: windows-latest
     steps:
@@ -184,7 +184,7 @@ jobs:
       - name: Fetch the bundled Linux server
         uses: actions/download-artifact@v8
         with:
-          name: release-lyrel-server-linux-x86_64-musl
+          name: release-lyrel-next-linux-x86_64-musl.zip
           path: lyrel/bundled-server
 
       - name: Package Windows installer + zip
@@ -197,20 +197,20 @@ jobs:
         shell: pwsh
         run: '& ./.github/scripts/verify-windows-package.ps1 "x86_64"'
 
-      - name: Verify released Windows installer and portable update routes
+      - name: Verify M4 Windows installer and portable packages
         working-directory: lyrel
         shell: pwsh
         run: |
           $setup = @(Get-ChildItem -LiteralPath dist -Filter '*-setup.exe')
           $zip = @(Get-ChildItem -LiteralPath dist -Filter '*.zip')
           if ($setup.Count -ne 1 -or $zip.Count -ne 1) { throw 'Expected one candidate Setup and ZIP' }
-          & ./.github/scripts/verify-legacy-windows-install.ps1 -CandidateSetup $setup[0].FullName -CandidateZip $zip[0].FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'legacy-windows-602')
+          & ./.github/scripts/verify-legacy-windows-install.ps1 -CandidateSetup $setup[0].FullName -CandidateZip $zip[0].FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'windows-install-evidence')
 
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: legacy-windows-install-evidence
-          path: ${{ runner.temp }}/legacy-windows-602/
+          name: windows-install-evidence
+          path: ${{ runner.temp }}/windows-install-evidence/
           if-no-files-found: warn
 
       - uses: actions/upload-artifact@v7
@@ -279,22 +279,16 @@ jobs:
   # `lyrel_core::daemon::install::asset` derives them from `uname -sm`.
   #
   # 与桌面编译独立：无 GUI toolchain、打包或代码签名，两个目标使用同类 runner。
-  server-musl:
+  next-linux-musl:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      # `target` is the build triple; `asset` is the published filename. They
-      # are deliberately not the same string — the triple's vendor field is
-      # `unknown`, which says nothing to anyone reading the releases page. See
-      # `install::asset::ASSET_X86_64`, which pins these two names as literals.
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            asset: lyrel-server-linux-x86_64-musl
-            next_asset: lyrel-next-linux-x86_64-musl.zip
+            asset: lyrel-next-linux-x86_64-musl.zip
           - target: aarch64-unknown-linux-musl
-            asset: lyrel-server-linux-aarch64-musl
-            next_asset: lyrel-next-linux-aarch64-musl.zip
+            asset: lyrel-next-linux-aarch64-musl.zip
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: -C strip=symbols
@@ -310,9 +304,6 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # zig provides the musl sysroot and the C cross-compiler for both targets
-      # from one x86_64 runner — see the same job in ci.yml for why the
-      # alternatives (cross, musl-tools) do not cope with aws-lc-rs' cmake build.
       - name: Install Zig
         run: |
           python3 -m venv "$RUNNER_TEMP/zig"
@@ -327,11 +318,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-server-musl
+          shared-key: release-v2-${{ matrix.target }}-next-musl
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
-
-      # lyrel-server 已是 workspace 成员，完整 stable 发行不再允许跳过 server。
 
       - name: Download immutable CI server artifact
         id: ci-server-download
@@ -356,46 +345,31 @@ jobs:
           SERVER_REUSE_RUN_ID: ${{ inputs.ci_server_run_id }}
           SERVER_REUSE_RUN_ATTEMPT: ${{ inputs.ci_server_run_attempt }}
           SERVER_REUSE_REPOSITORY_ID: ${{ inputs.ci_server_repository_id }}
-        run: node .github/scripts/server-artifact.cjs verify "${{ matrix.target }}" "$RUNNER_TEMP/ci-server-${{ matrix.target }}" "target/${{ matrix.target }}/release/lyrel-server"
-
-      # `--locked` for the same reason the GUI build uses it: a release ships the
-      # dependency set the tag recorded. `-p lyrel-server` both addresses the
-      # package independently of its path and keeps feature unification off the
-      # GUI's `gssapi` feature, which cannot build under musl.
-      - name: Build static lyrel-server
-        if: steps.ci-server.outputs.reused != 'true'
-        working-directory: lyrel
-        run: cargo zigbuild --release --locked -p lyrel-server --target ${{ matrix.target }}
-        env:
-          # 与 CI 使用同一上游 SIMD 配置，不修改 registry 源码或全局启用 AVX-512。
-          CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
+        run: node .github/scripts/server-artifact.cjs verify "${{ matrix.target }}" "$RUNNER_TEMP/ci-server-${{ matrix.target }}" "dist/${{ matrix.asset }}"
 
       - name: Build static Next Runtime and Holder
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: cargo zigbuild --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}
         env:
           CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
 
-      - name: Assert the binary is static
+      - name: Assert the binaries are static
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: |
-          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+          for tool in lyrel-runtime lyrel-holder; do
             bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/$tool"
           done
 
-      # Flat, version-free asset name — the tag in the download URL carries the
-      # version. See `install::asset` for the contract the client
-      # installer derives this name from.
       - name: Stage the asset
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/lyrel-server" \
-             "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}"
           cp LICENSE dist/LICENSE.txt
-          zip -j "dist/${{ matrix.next_asset }}" dist/LICENSE.txt \
+          zip -j "dist/${{ matrix.asset }}" dist/LICENSE.txt \
             "target/${{ matrix.target }}/release/lyrel-runtime" \
             "target/${{ matrix.target }}/release/lyrel-holder"
           rm dist/LICENSE.txt
@@ -403,20 +377,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: |
-            lyrel/dist/${{ matrix.asset }}
-            lyrel/dist/${{ matrix.next_asset }}
+          path: lyrel/dist/${{ matrix.asset }}
           if-no-files-found: error
 
-  # The same server for remote Macs, published under the same contract: flat,
-  # version-free names that `install::asset` derives from `uname -sm`. Separate
-  # from `server-musl` because an Apple target needs an Apple runner, and the
-  # arm64 slice comes off one arm64 runner. See ci.yml's `server-macos` for the
-  # rest of the reasoning; keep the workflow matrices and `install::asset` in
-  # sync.
-  #
-  # macOS server 只做 ad-hoc 签名和 Mach-O 自包含检查，不提供公证声明。
-  server-macos:
+  next-macos:
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -424,8 +388,7 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             arch: arm64
-            asset: lyrel-server-macos-aarch64
-            next_asset: lyrel-next-macos-aarch64.zip
+            asset: lyrel-next-macos-aarch64.zip
     runs-on: macos-15
     env:
       RUSTFLAGS: -C strip=symbols
@@ -444,10 +407,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-server-macos
+          shared-key: release-v2-${{ matrix.target }}-next-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
-
 
       - name: Download immutable CI server artifact
         id: ci-server-download
@@ -472,42 +434,38 @@ jobs:
           SERVER_REUSE_RUN_ID: ${{ inputs.ci_server_run_id }}
           SERVER_REUSE_RUN_ATTEMPT: ${{ inputs.ci_server_run_attempt }}
           SERVER_REUSE_REPOSITORY_ID: ${{ inputs.ci_server_repository_id }}
-        run: node .github/scripts/server-artifact.cjs verify "${{ matrix.target }}" "$RUNNER_TEMP/ci-server-${{ matrix.target }}" "target/${{ matrix.target }}/release/lyrel-server"
-
-      - name: Build lyrel-server
-        if: steps.ci-server.outputs.reused != 'true'
-        working-directory: lyrel
-        run: cargo build --release --locked -p lyrel-server --target ${{ matrix.target }}
+        run: node .github/scripts/server-artifact.cjs verify "${{ matrix.target }}" "$RUNNER_TEMP/ci-server-${{ matrix.target }}" "dist/${{ matrix.asset }}"
 
       - name: Build Next Runtime and Holder
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: cargo build --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}
 
       # 明确保留 ad-hoc 签名；不依赖 Apple secrets。
-      - name: Ad-hoc sign the binary
+      - name: Ad-hoc sign the binaries
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: |
-          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+          for tool in lyrel-runtime lyrel-holder; do
             codesign --force --sign - "target/${{ matrix.target }}/release/$tool"
           done
 
-      - name: Assert the binary is self-contained
+      - name: Assert the binaries are self-contained
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: |
-          for tool in lyrel-server lyrel-runtime lyrel-holder; do
+          for tool in lyrel-runtime lyrel-holder; do
             bash .github/scripts/assert-macho.sh "target/${{ matrix.target }}/release/$tool" "${{ matrix.arch }}"
           done
 
       - name: Stage the asset
+        if: steps.ci-server.outputs.reused != 'true'
         working-directory: lyrel
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp "target/${{ matrix.target }}/release/lyrel-server" \
-             "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}"
           cp LICENSE dist/LICENSE.txt
-          zip -j "dist/${{ matrix.next_asset }}" dist/LICENSE.txt \
+          zip -j "dist/${{ matrix.asset }}" dist/LICENSE.txt \
             "target/${{ matrix.target }}/release/lyrel-runtime" \
             "target/${{ matrix.target }}/release/lyrel-holder"
           rm dist/LICENSE.txt
@@ -515,35 +473,17 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: |
-            lyrel/dist/${{ matrix.asset }}
-            lyrel/dist/${{ matrix.next_asset }}
+          path: lyrel/dist/${{ matrix.asset }}
           if-no-files-found: error
 
-  # The server for remote Windows hosts (Windows OpenSSH), under the same
-  # contract: flat, version-free names that `install::asset` derives from the
-  # host's `PROCESSOR_ARCHITECTURE`, looked up in checksums.txt by exactly
-  # that name. The asset is a ZIP because the server cannot start a pane
-  # without the pinned ConPTY set beside it (`daemon::conpty` fails closed):
-  # `lyrel-server.exe` plus the `conpty.dll` / `OpenConsole.exe` /
-  # `LICENSE-ConPTY.txt` trio from the pinned official package, and the
-  # project's LICENSE.txt.
-  #
-  # No RUSTFLAGS here, unlike the other server jobs: setting it would replace
-  # `.cargo/config.toml`'s `+crt-static` wholesale, and a server that imports
-  # VCRUNTIME140.dll will not start on a Windows host without the Visual C++
-  # redistributable — which a headless server is the likeliest machine to lack.
-  # Symbols are stripped through the profile instead.
-  #
-  server-windows:
+  next-windows:
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
-            asset: lyrel-server-windows-x86_64.zip
-            next_asset: lyrel-next-windows-x86_64.zip
+            asset: lyrel-next-windows-x86_64.zip
     runs-on: windows-latest
     env:
       CARGO_PROFILE_RELEASE_STRIP: symbols
@@ -562,7 +502,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-server-windows
+          shared-key: release-v2-${{ matrix.target }}-next-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -572,21 +512,21 @@ jobs:
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'
 
-      - name: Build lyrel-server and Next terminal binaries
+      - name: Build Next Runtime and Holder binaries
         working-directory: lyrel
         shell: pwsh
-        run: '& ./scripts/cargo-windows.ps1 build --release --locked -p lyrel-server -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}'
+        run: '& ./scripts/cargo-windows.ps1 build --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}'
 
-      - name: Assert the binary needs no VC++ redistributable
+      - name: Assert the binaries need no VC++ redistributable
         working-directory: lyrel
         shell: pwsh
         run: |
-          foreach ($Tool in @('lyrel-server', 'lyrel-runtime', 'lyrel-holder')) {
+          foreach ($Tool in @('lyrel-runtime', 'lyrel-holder')) {
             & ./.github/scripts/assert-no-vcruntime.ps1 "target/${{ matrix.target }}/release/$Tool.exe"
           }
 
       # The remote installer unpacks an explicitly flat ZIP
-      # (`daemon::install::package`). Only this isolated stage uses that layout.
+      # (`lyrel-host::install::package`). Only this isolated stage uses that layout.
       - name: Stage the asset
         working-directory: lyrel
         shell: pwsh
@@ -596,20 +536,15 @@ jobs:
           $Stage = 'dist/server-stage'
           . ./scripts/conpty-staging.ps1
           Copy-PinnedConptyFiles -Directory $Stage -Files @(Get-PinnedConptyFiles) -Flat
-          Copy-Item -LiteralPath "$Release/lyrel-server.exe" -Destination "$Stage/lyrel-server.exe"
           Copy-Item -LiteralPath 'LICENSE' -Destination "$Stage/LICENSE.txt"
-          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.asset }}" -Force
-          Remove-Item -LiteralPath "$Stage/lyrel-server.exe"
           Copy-Item -LiteralPath "$Release/lyrel-runtime.exe", "$Release/lyrel-holder.exe" -Destination $Stage
-          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.next_asset }}" -Force
+          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/${{ matrix.asset }}" -Force
           Remove-Item -LiteralPath $Stage -Recurse -Force
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.asset }}
-          path: |
-            lyrel/dist/${{ matrix.asset }}
-            lyrel/dist/${{ matrix.next_asset }}
+          path: lyrel/dist/${{ matrix.asset }}
           compression-level: 0
           if-no-files-found: error
 

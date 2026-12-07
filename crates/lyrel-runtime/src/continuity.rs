@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, PUBLIC, Wire};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Mux};
+use lyrel_wire::push::{CONTROL, Command as PushCommand, Control as PushControl};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, HistoryRange, Launch, Precision, Process,
-    Size, SshHost, Terminal, WriteOutcome,
+    ClientRequest, ClientResponse, Frame, HistoryRange, Launch, Precision, Process, Size, SshHost,
+    Terminal, WriteOutcome,
 };
 use uuid::Uuid;
 
@@ -81,15 +82,30 @@ impl Runtime {
         store::read(&self.root, DRAINING_ENDPOINT)
     }
 
-    fn drain_wire(&self, record: &DrainingEndpoint) -> Result<Option<Wire>> {
+    fn drain_wire(&self, record: &DrainingEndpoint) -> Result<Option<Mux>> {
         if record.endpoint.key == self.endpoint.key {
             return Ok(None);
         }
-        match record.endpoint.connect(CLIENT_VERSION, PUBLIC) {
+        match record.endpoint.connect_push() {
             Ok(wire) => Ok(Some(wire)),
             Err(error) if error.kind() == ErrorKind::ConnectionRefused => Ok(None),
             Err(error) => {
                 Err(error).context("Unable to authenticate a compatible draining Runtime")
+            }
+        }
+    }
+
+    fn drain_request(wire: &mut Mux, request: ClientRequest) -> Result<ClientResponse> {
+        wire.send(CONTROL, &PushCommand::Request(request))?;
+        loop {
+            let Some((channel, payload)) = wire.receive()? else {
+                continue;
+            };
+            if channel != CONTROL {
+                continue;
+            }
+            if let PushControl::Reply(response) = serde_json::from_slice::<PushControl>(&payload)? {
+                return Ok(response);
             }
         }
     }
@@ -101,8 +117,7 @@ impl Runtime {
         let Some(mut wire) = self.drain_wire(&record)? else {
             return Ok((Vec::new(), Vec::new()));
         };
-        wire.send(&ClientRequest::DrainingTerminals)?;
-        match wire.recv()? {
+        match Self::drain_request(&mut wire, ClientRequest::DrainingTerminals)? {
             ClientResponse::Listed(terminals)
                 if terminals.iter().all(|id| record.terminals.contains(id)) =>
             {
@@ -124,8 +139,8 @@ impl Runtime {
         let mut wire = self
             .drain_wire(&record)?
             .context("draining Runtime already disconnected")?;
-        wire.send(&ClientRequest::DisconnectDraining { terminals })?;
-        let response = wire.recv()?;
+        let response =
+            Self::drain_request(&mut wire, ClientRequest::DisconnectDraining { terminals })?;
         if response == ClientResponse::Done {
             // The old owner confirmed that it closed every approved session.
             // Retire its descriptor before the caller starts the next handover.
@@ -223,7 +238,7 @@ impl Runtime {
                 if !connection.running() {
                     bail!("bare SSH terminal is disconnected");
                 }
-                connection.set_controller(&mut controller, Some(id));
+                connection.take_control(&mut controller, id);
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -242,6 +257,19 @@ impl Runtime {
             ClientRequest::Input(bytes) if *controller == Some(id) => Ok(ClientResponse::Written(
                 connection.command(Command::Input(bytes))?,
             )),
+            ClientRequest::PointerInput {
+                geometry_rev,
+                bytes,
+            } if *controller == Some(id) => {
+                let current = connection.state.lock().unwrap().geometry;
+                if geometry_rev != current {
+                    Ok(ClientResponse::Written(WriteOutcome::Applied))
+                } else {
+                    Ok(ClientResponse::Written(
+                        connection.command(Command::Input(bytes))?,
+                    ))
+                }
+            }
             ClientRequest::Interrupt if *controller == Some(id) => Ok(ClientResponse::Written(
                 connection.command(Command::Interrupt)?,
             )),
@@ -249,12 +277,13 @@ impl Runtime {
                 connection.close_locked(&mut controller)?;
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => {
-                Ok(Self::error(
-                    "ReadOnly",
-                    "take control before sending terminal input, signals, or closing the terminal",
-                ))
-            }
+            ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
+            | ClientRequest::Interrupt
+            | ClientRequest::Close => Ok(Self::error(
+                "ReadOnly",
+                "take control before sending terminal input, signals, or closing the terminal",
+            )),
             ClientRequest::Hibernate(_) => bail!("bare SSH terminals cannot hibernate"),
             _ => unreachable!("terminal operations only"),
         }

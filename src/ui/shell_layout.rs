@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gpui_kit::{App, Global, Keystroke};
+use gpui_kit::{App, Global};
 use lyrel_wire::layout::{
-    LayoutDiagnostic, RegionSize, SHELL_LAYOUT_SCHEMA_VERSION, ShellLayout, validate_layout_str,
+    RegionSize, SHELL_LAYOUT_SCHEMA_VERSION, ShellLayout, validate_layout_str,
 };
 use serde::{Deserialize, Serialize};
 
@@ -29,19 +29,6 @@ pub enum RecoveryTrigger {
     HotkeyEscapeHatch,
 }
 
-impl RecoveryTrigger {
-    pub const fn banner_summary(self) -> &'static str {
-        match self {
-            Self::CliSafeMode => {
-                "Safe Mode active (--safe-mode): compiled-in default layout mounted; user layouts and plugins were skipped and user config was not modified."
-            }
-            Self::HotkeyEscapeHatch => {
-                "Safe Mode active (Ctrl+Alt+Shift+Esc): switched to compiled-in default layout; window plugins unloaded, attached terminals preserved, user config untouched."
-            }
-        }
-    }
-}
-
 /// Persisted contents of `<config_dir>/recovery-state.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoveryState {
@@ -60,28 +47,12 @@ pub struct RecoveryState {
 /// handler through this hook.
 pub type EscapeHatchHook = Arc<dyn Fn(RecoveryTrigger) + Send + Sync>;
 
-/// Returns `true` strictly for the unrebindable `Ctrl+Alt+Shift+Esc` escape
-/// hatch chord at the root GPUI window key-dispatch layer.
-pub fn is_escape_hatch_keystroke(keystroke: &Keystroke) -> bool {
-    keystroke.key.eq_ignore_ascii_case("escape")
-        && keystroke.modifiers.control
-        && keystroke.modifiers.alt
-        && keystroke.modifiers.shift
-        && !keystroke.modifiers.platform
-        && !keystroke.modifiers.function
-}
-
 /// Process-wide declarative shell layout & Safe Mode state held as a GPUI Global.
 pub struct ShellLayoutRuntime {
     config_dir: PathBuf,
-    #[cfg_attr(not(test), allow(dead_code))]
-    safe_mode_boot: bool,
     active_layout: ShellLayout,
     safe_mode_trigger: Option<RecoveryTrigger>,
-    fallback_diagnostics: Vec<LayoutDiagnostic>,
     fallback_source: Option<PathBuf>,
-    #[cfg_attr(not(test), allow(dead_code))]
-    user_layouts_loaded: bool,
     user_plugins_skipped: bool,
     escape_hooks: Vec<EscapeHatchHook>,
 }
@@ -94,7 +65,7 @@ impl ShellLayoutRuntime {
     /// user layout or plugin.
     pub fn install(cx: &mut App, safe_mode_boot: bool) {
         let config_dir =
-            lyrel_core::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
+            lyrel_foundation::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
         let runtime = Self::load_for_dir(config_dir, safe_mode_boot);
         cx.set_global(runtime);
     }
@@ -105,24 +76,6 @@ impl ShellLayoutRuntime {
     pub fn install_for_dir(cx: &mut App, config_dir: PathBuf, safe_mode_boot: bool) {
         let runtime = Self::load_for_dir(config_dir, safe_mode_boot);
         cx.set_global(runtime);
-    }
-
-    /// Default in-memory runtime for existing GPUI tests that do not care about
-    /// custom disk layouts.
-    pub fn builtin_for_tests() -> Self {
-        let config_dir = lyrel_core::core::config::config_dir_path()
-            .unwrap_or_else(|| std::env::temp_dir().join("lyrel-shell-layout-test"));
-        Self {
-            config_dir,
-            safe_mode_boot: false,
-            active_layout: ShellLayout::builtin_default(),
-            safe_mode_trigger: None,
-            fallback_diagnostics: Vec::new(),
-            fallback_source: None,
-            user_layouts_loaded: false,
-            user_plugins_skipped: false,
-            escape_hooks: Vec::new(),
-        }
     }
 
     /// Load declarative layout state for `config_dir`.
@@ -143,12 +96,9 @@ impl ShellLayoutRuntime {
             }
             return Self {
                 config_dir,
-                safe_mode_boot: true,
                 active_layout: layout,
                 safe_mode_trigger: Some(RecoveryTrigger::CliSafeMode),
-                fallback_diagnostics: Vec::new(),
                 fallback_source: None,
-                user_layouts_loaded: false,
                 user_plugins_skipped: true,
                 escape_hooks: Vec::new(),
             };
@@ -157,12 +107,9 @@ impl ShellLayoutRuntime {
         let Some(candidate) = discover_layout_file(&config_dir) else {
             return Self {
                 config_dir,
-                safe_mode_boot: false,
                 active_layout: ShellLayout::builtin_default(),
                 safe_mode_trigger: None,
-                fallback_diagnostics: Vec::new(),
                 fallback_source: None,
-                user_layouts_loaded: false,
                 user_plugins_skipped: false,
                 escape_hooks: Vec::new(),
             };
@@ -174,12 +121,9 @@ impl ShellLayoutRuntime {
                 if let Some(layout) = parsed {
                     Self {
                         config_dir,
-                        safe_mode_boot: false,
                         active_layout: layout,
                         safe_mode_trigger: None,
-                        fallback_diagnostics: Vec::new(),
                         fallback_source: None,
-                        user_layouts_loaded: true,
                         user_plugins_skipped: false,
                         escape_hooks: Vec::new(),
                     }
@@ -195,33 +139,21 @@ impl ShellLayoutRuntime {
                     }
                     Self {
                         config_dir,
-                        safe_mode_boot: false,
                         active_layout: ShellLayout::builtin_default(),
                         safe_mode_trigger: None,
-                        fallback_diagnostics: report.diagnostics,
                         fallback_source: Some(candidate),
-                        user_layouts_loaded: false,
                         user_plugins_skipped: false,
                         escape_hooks: Vec::new(),
                     }
                 }
             }
             Err(err) => {
-                let diag = LayoutDiagnostic {
-                    code: "E_IO".to_owned(),
-                    severity: lyrel_wire::layout::DiagnosticSeverity::Error,
-                    path: "/".to_owned(),
-                    message: format!("failed to read {}: {err}", candidate.display()),
-                };
                 log::warn!("layout {} unreadable: {err}", candidate.display());
                 Self {
                     config_dir,
-                    safe_mode_boot: false,
                     active_layout: ShellLayout::builtin_default(),
                     safe_mode_trigger: None,
-                    fallback_diagnostics: vec![diag],
                     fallback_source: Some(candidate),
-                    user_layouts_loaded: false,
                     user_plugins_skipped: false,
                     escape_hooks: Vec::new(),
                 }
@@ -237,43 +169,23 @@ impl ShellLayoutRuntime {
         &self.active_layout
     }
 
-    #[cfg(test)]
-    pub fn safe_mode_boot(&self) -> bool {
-        self.safe_mode_boot
-    }
-
-    pub fn safe_mode_trigger(&self) -> Option<RecoveryTrigger> {
-        self.safe_mode_trigger
-    }
-
     pub fn is_safe_mode(&self) -> bool {
         self.safe_mode_trigger.is_some()
-    }
-
-    pub fn fallback_diagnostics(&self) -> &[LayoutDiagnostic] {
-        &self.fallback_diagnostics
     }
 
     pub fn fallback_source(&self) -> Option<&Path> {
         self.fallback_source.as_deref()
     }
 
-    #[cfg(test)]
-    pub fn user_layouts_loaded(&self) -> bool {
-        self.user_layouts_loaded
-    }
-
     /// Whether `~/.config/lyrel/plugins/` may be loaded. Always `false` in
     /// `--safe-mode` or after `Ctrl+Alt+Shift+Esc` fires. Consumed by M3b
     /// (`#620`) before mounting window plugins.
-    #[allow(dead_code)]
     pub fn allow_user_plugins(&self) -> bool {
         !self.user_plugins_skipped && self.safe_mode_trigger.is_none()
     }
 
     /// Register a teardown hook invoked synchronously when `Ctrl+Alt+Shift+Esc`
     /// triggers (consumed by M3b `#620` to cancel/unload window Luau VMs).
-    #[allow(dead_code)]
     pub fn register_escape_hook(&mut self, hook: EscapeHatchHook) {
         self.escape_hooks.push(hook);
     }
@@ -281,6 +193,7 @@ impl ShellLayoutRuntime {
     /// Hot-switch to the compiled-in default layout, invoke registered VM
     /// teardown hooks, and write `recovery-state.json` without modifying any
     /// user configuration files.
+    #[cfg(test)]
     pub fn trigger_escape_hatch(&mut self) -> RecoveryState {
         let previous_layout = Some(self.active_layout.name.clone());
         let hooks = self.escape_hooks.clone();
@@ -291,9 +204,7 @@ impl ShellLayoutRuntime {
         let default_layout = ShellLayout::builtin_default();
         self.active_layout = default_layout;
         self.safe_mode_trigger = Some(RecoveryTrigger::HotkeyEscapeHatch);
-        self.fallback_diagnostics.clear();
         self.fallback_source = None;
-        self.user_layouts_loaded = false;
         self.user_plugins_skipped = true;
 
         let recovery = build_recovery_state(
@@ -427,7 +338,7 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
     let config_dir = opts
         .config_dir
         .clone()
-        .or_else(lyrel_core::core::config::config_dir_path)
+        .or_else(lyrel_foundation::core::config::config_dir_path)
         .unwrap_or_else(|| PathBuf::from("."));
 
     // 1. Resolve layout through real `ShellLayoutRuntime` semantics (or explicit `--layout`).

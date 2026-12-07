@@ -7,7 +7,7 @@
 //! provider scrapers and browser cookie/session readers (`usage`).
 //!
 //! Everything here drives real `LocalHost`/`RemoteHost` work through
-//! `&dyn lyrel_protocol::host::Host`; nothing touches PTY, SSH setup, or GPUI.
+//! `&dyn lyrel_host::Host`; nothing touches PTY, SSH setup, or GPUI.
 
 pub mod github;
 pub mod skills;

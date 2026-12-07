@@ -30,8 +30,8 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px, rems,
 };
 
-pub use lyrel_core::host::sqlite::SqliteValue;
-use lyrel_core::host::sqlite::{
+pub use lyrel_host::sqlite::SqliteValue;
+use lyrel_host::sqlite::{
     COLUMN_WINDOW, PAGE_ROWS, QUERY_SECONDS, SqliteCancel, SqliteCellRead, SqliteColumns,
     SqliteObject, SqliteObjectKind, SqliteOpened, SqlitePage, SqliteQuery, VALUE_CHUNK_BYTES,
     is_stale_view,
@@ -178,12 +178,12 @@ impl UiState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqliteDocumentEvent {
     /// Request updating the managed remote `lyrel-server` owning this database.
-    UpdateRemoteServer(lyrel_core::host::HostId),
+    UpdateRemoteServer(lyrel_host::HostId),
 }
 
 impl gpui_kit::EventEmitter<SqliteDocumentEvent> for SqliteDocument {}
 
-fn open_error_state(host: &dyn lyrel_core::host::Host, error: &io::Error) -> (SharedString, bool) {
+fn open_error_state(host: &dyn lyrel_host::Host, error: &io::Error) -> (SharedString, bool) {
     if error.kind() == io::ErrorKind::Unsupported {
         if !host.is_machine_host() {
             return (t(L10nKey::EditorSqliteRequiresManagedRemote).into(), false);

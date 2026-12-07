@@ -1,5 +1,4 @@
 mod core;
-mod daemon;
 mod ui;
 
 #[cfg(feature = "test-support")]
@@ -16,11 +15,8 @@ mod native_markdown;
 
 /// 在进程主线程上运行真实字体 Markdown consumer。
 #[cfg(feature = "native-markdown-tests")]
-pub fn run_native_markdown_tests() -> std::process::ExitCode {
-    native_markdown::main(
-        ui::code_editor::markdown::native_cases().collect(),
-        "native_markdown",
-    )
+pub fn run_native_markdown_tests(cases: Vec<NativeCase>) -> std::process::ExitCode {
+    native_markdown::main(cases, "native_markdown")
 }
 
 #[cfg(feature = "native-markdown-tests")]
@@ -67,10 +63,10 @@ fn register_bundled_fonts(cx: &mut App) {
 fn spawn_config_watcher(cx: &mut App) {
     use notify::{RecursiveMode, Watcher};
 
-    let Some(config_file) = lyrel_core::core::config::config_path("config.json") else {
+    let Some(config_file) = lyrel_foundation::core::config::config_path("config.json") else {
         return;
     };
-    let Some(dir) = lyrel_core::core::config::config_dir_path() else {
+    let Some(dir) = lyrel_foundation::core::config::config_dir_path() else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
@@ -82,8 +78,8 @@ fn spawn_config_watcher(cx: &mut App) {
     let handler = move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else { return };
         // A reload re-reads the file, and on Linux reading it is itself an
-        // event — see `lyrel_core::host::is_content_change`.
-        if !lyrel_core::host::is_content_change(&event.kind) {
+        // event — see `lyrel_host::is_content_change`.
+        if !lyrel_host::is_content_change(&event.kind) {
             return;
         }
         // The saved SSH hosts live beside config.json in a file of their own
@@ -91,7 +87,9 @@ fn spawn_config_watcher(cx: &mut App) {
         let hit = event.paths.iter().any(|p| {
             p.file_name() == watched_file.file_name()
                 || p.file_name()
-                    == Some(std::ffi::OsStr::new(lyrel_core::core::config::SERVERS_FILE))
+                    == Some(std::ffi::OsStr::new(
+                        lyrel_foundation::core::config::SERVERS_FILE,
+                    ))
                 || is_theme_file(p)
         });
         if hit {
@@ -200,6 +198,12 @@ fn apply_reloaded_config(
     // it can change from — and the inventory that carries it to the new-tab
     // menu is cached per window.
     crate::ui::windows::WindowRegistry::refresh_shells(cx);
+    let config_snapshot = cx.global::<Config>().clone();
+    for (_, weak_app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+        if let Some(app) = weak_app.upgrade() {
+            app.update(cx, |app, cx| app.apply_config(&config_snapshot, cx));
+        }
+    }
     // A hand-edited keybinding shows up in the settings list off the live
     // global immediately; without this it never reaches the keymap gpui
     // actually dispatches against, so the key looks bound and does nothing
@@ -286,7 +290,7 @@ fn config_dir_from(
 
 fn apply_config_dir_arg(args: &[std::ffi::OsString]) {
     if let Some(path) = config_dir_from(args.iter().cloned()) {
-        lyrel_core::core::config::set_config_dir(path);
+        lyrel_foundation::core::config::set_config_dir(path);
     }
 }
 
@@ -374,21 +378,6 @@ fn open_path_from(
     None
 }
 
-/// The directory an installer is about to replace, from
-/// `--stop-daemon --update-install-dir <dir>`. Meaningful only next to
-/// `--stop-daemon`; the caller checks that flag first.
-#[cfg(windows)]
-fn update_install_dir_from(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    while let Some(arg) = args.next() {
-        if arg == std::ffi::OsStr::new("--update-install-dir") {
-            return args.next().map(Into::into);
-        }
-    }
-    None
-}
-
 /// `Some(true)` to register the Explorer verbs, `Some(false)` to remove them.
 fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
     args.iter().find_map(|arg| match arg.as_os_str() {
@@ -407,20 +396,39 @@ fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
 /// GUI to surface itself — restore its most recent workspace, or activate the
 /// window it already has — which is what lets a second launch hand the tray
 /// its window back instead of opening a second process.
-///
-/// `daemon_gone` reports whether the recorded daemon process is known dead.
-/// The probe connects to that daemon's control listener, so a dead daemon
-/// guarantees the request cannot reach a GUI — and the connect would only pay
-/// the OS's refusal delay on the stale `control.port` that `ensure_running`
-/// clears later. The probe is skipped instead of run.
+/// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`,
+/// or `<config_dir>/next-terminal` / `<config_dir>/next`).
+fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let cfg = lyrel_foundation::core::config::config_dir_path()?;
+    for name in ["next-terminal", "next"] {
+        let candidate = cfg.join(name);
+        if candidate.join("terminal-runtime-v2.json").exists() {
+            return Some(candidate);
+        }
+    }
+    Some(cfg.join("next-terminal"))
+}
+
+fn next_runtime_endpoint_missing() -> bool {
+    let Some(dir) = next_runtime_state_dir() else {
+        return true;
+    };
+    !dir.join("terminal-runtime-v2.json").exists()
+}
+
+/// Forward a single-instance launch / open-path request to an existing desktop
+/// window through `lyrel-runtime`.
 fn forward_open_path_with(
     open_path: Option<&std::path::Path>,
-    daemon_gone: impl FnOnce() -> bool,
-    dispatch: impl FnOnce(Option<String>) -> std::io::Result<lyrel_core::daemon::control::ReplyOk>,
+    runtime_gone: impl FnOnce() -> bool,
+    dispatch: impl FnOnce(Option<String>) -> anyhow::Result<bool>,
 ) -> bool {
-    use lyrel_core::daemon::control::ReplyOk;
-
-    if daemon_gone() {
+    if runtime_gone() {
         return false;
     }
 
@@ -451,12 +459,8 @@ fn forward_open_path_with(
     };
 
     match dispatch(wire_path) {
-        Ok(ReplyOk::Bool(true)) => true,
-        Ok(ReplyOk::Bool(false)) => false,
-        Ok(other) => {
-            log::debug!("the daemon answered the early GuiOpen request with {other:?}");
-            false
-        }
+        Ok(true) => true,
+        Ok(false) => false,
         Err(error) => {
             log::debug!("the early GuiOpen request was not delivered: {error}");
             false
@@ -464,33 +468,269 @@ fn forward_open_path_with(
     }
 }
 
-/// Uses a transient host-RPC connection instead of a GUI connection.
-///
-/// A GUI connection is long-lived and registers itself as the daemon's event
-/// target. This short probe must never replace the actual running GUI while it
-/// asks that GUI to open the requested folder.
+/// Uses a transient `PushClient` connection (without `SubscribeAppEvents`) so
+/// this short probe asks the running desktop GUI to open the requested folder
+/// without registering itself as an app-event receiver.
 fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
-    use lyrel_core::client::ControlClient;
-    use lyrel_core::daemon::control::{ControlHello, ControlRequest};
+    forward_open_path_with(open_path, next_runtime_endpoint_missing, |path| {
+        let dir = next_runtime_state_dir()
+            .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
+        let mut client = lyrel_client::PushClient::connect(&dir)?;
+        client.gui_open(path, None, None)
+    })
+}
 
-    forward_open_path_with(
-        open_path,
-        crate::daemon::spawn::recorded_daemon_is_dead,
-        |path| {
-            let hello = ControlHello::host_rpc(
-                format!("lyrel-app-open-{}", std::process::id()),
-                "this computer",
-            );
-            let client = ControlClient::connect(&hello)?;
-            let reply = client.request(ControlRequest::GuiOpen {
-                path,
-                workspace: None,
-                machine: None,
-            });
-            client.close();
-            reply
-        },
-    )
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedBrowserOpen {
+    url: String,
+    workspace: Option<uuid::Uuid>,
+    block: Option<uuid::Uuid>,
+    json: bool,
+}
+
+fn parse_browser_open_args(args: &[String]) -> Result<ParsedBrowserOpen, String> {
+    let mut url: Option<String> = None;
+    let mut workspace: Option<uuid::Uuid> = None;
+    let mut block: Option<uuid::Uuid> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--workspace" | "--ws" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--workspace requires a UUID".to_string())?;
+                workspace = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid workspace UUID '{value}'"))?,
+                );
+            }
+            "--block" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--block requires a UUID".to_string())?;
+                block = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid block UUID '{value}'"))?,
+                );
+            }
+            "--pane" | "--client" => {
+                // Accepted for backwards compatibility with older wrapper invocations.
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{} requires a value", args[i - 1]));
+                }
+            }
+            arg if arg.starts_with("--workspace=") => {
+                let value = &arg["--workspace=".len()..];
+                workspace = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid workspace UUID '{value}'"))?,
+                );
+            }
+            arg if arg.starts_with("--block=") => {
+                let value = &arg["--block=".len()..];
+                block = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid block UUID '{value}'"))?,
+                );
+            }
+            arg if arg.starts_with("--pane=") || arg.starts_with("--client=") => {}
+            "--" => {
+                if let Some(rest) = args.get(i + 1)
+                    && url.is_none()
+                {
+                    url = Some(rest.clone());
+                }
+                break;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            other => {
+                if url.is_none() {
+                    url = Some(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_url =
+        url.ok_or_else(|| "usage: browser-open <http(s)://url> [--workspace <uuid>]".to_string())?;
+    let trimmed = raw_url.trim();
+    let normalized =
+        if let Some(loopback) = lyrel_foundation::core::web::parse_loopback_url(trimmed) {
+            loopback.normalized()
+        } else if lyrel_foundation::core::web::is_preview_address(trimmed) {
+            trimmed.to_string()
+        } else {
+            return Err(format!(
+                "unsupported URL '{trimmed}' — browser hand-off requires an http(s):// URL"
+            ));
+        };
+
+    if workspace.is_none() {
+        workspace = std::env::var("LYREL_WS")
+            .ok()
+            .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok());
+    }
+    if block.is_none() {
+        block = std::env::var("LYREL_BLOCK_ID")
+            .ok()
+            .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok());
+    }
+
+    Ok(ParsedBrowserOpen {
+        url: normalized,
+        workspace,
+        block,
+        json,
+    })
+}
+
+fn run_next_browser_open(args: &[String]) -> i32 {
+    let parsed = match parse_browser_open_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lyrel browser-open: {e}");
+            return 1;
+        }
+    };
+    let Some(dir) = next_runtime_state_dir() else {
+        eprintln!("lyrel browser-open: unable to locate Next runtime state directory");
+        return 1;
+    };
+    let delivered = match lyrel_client::PushClient::connect(&dir).and_then(|mut client| {
+        client.browser_open(parsed.workspace, parsed.block, parsed.url.clone())
+    }) {
+        Ok(delivered) => delivered,
+        Err(err) => {
+            eprintln!("lyrel browser-open: {err:#}");
+            return 1;
+        }
+    };
+    if parsed.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "url": parsed.url,
+                "workspace": parsed.workspace,
+                "block": parsed.block,
+                "delivered": delivered,
+            })
+        );
+    }
+    if delivered {
+        0
+    } else {
+        eprintln!("lyrel browser-open: no desktop window is attached to receive the URL");
+        1
+    }
+}
+
+fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
+    let Some(state_dir) = next_runtime_state_dir() else {
+        return;
+    };
+    let (tx, rx) = smol::channel::unbounded::<lyrel_wire::push::WorkspaceEvent>();
+    std::thread::Builder::new()
+        .name("next-app-events".into())
+        .spawn(move || {
+            loop {
+                match lyrel_client::PushClient::connect(&state_dir) {
+                    Ok(mut client) => {
+                        if let Err(err) = client.subscribe_app_events() {
+                            log::debug!("next app-events subscribe failed: {err:#}");
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        loop {
+                            match client.next(std::time::Duration::from_millis(250)) {
+                                Ok(Some(lyrel_client::PushNotice::WorkspaceEvent(ev))) => {
+                                    if tx.try_send(ev).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    log::debug!("next app-events stream disconnected: {err:#}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        })
+        .ok();
+
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            let _ = cx.update(|cx| dispatch_next_app_event(event, cx));
+        }
+    })
+    .detach();
+}
+
+fn dispatch_next_app_event(event: lyrel_wire::push::WorkspaceEvent, cx: &mut gpui_kit::App) {
+    use lyrel_wire::push::WorkspaceEvent;
+    match event {
+        WorkspaceEvent::GuiOpen {
+            workspace: Some(remote_workspace),
+            machine: Some(machine),
+            ..
+        } => {
+            if let Ok(ws) = remote_workspace
+                .to_string()
+                .parse::<lyrel_foundation::core::session::WorkspaceId>()
+            {
+                crate::ui::windows::open_remote_workspace_from_cli(cx, &machine, ws);
+            }
+        }
+        WorkspaceEvent::GuiOpen {
+            workspace: Some(workspace),
+            ..
+        } => {
+            if let Ok(ws) = workspace
+                .to_string()
+                .parse::<lyrel_foundation::core::session::WorkspaceId>()
+            {
+                crate::ui::windows::open_named_workspace_from_cli(cx, ws);
+            }
+        }
+        WorkspaceEvent::GuiOpen { path, .. } => {
+            crate::ui::windows::open_from_cli(cx, path.map(std::path::PathBuf::from));
+        }
+        WorkspaceEvent::BrowserOpen {
+            workspace: _,
+            block: _,
+            url,
+        } => {
+            cx.open_url(&url);
+        }
+        WorkspaceEvent::Preview {
+            workspace: _,
+            block: _,
+            url,
+            file,
+        } => {
+            if !url.is_empty() {
+                cx.open_url(&url);
+            } else if let Some(file) = file {
+                crate::ui::windows::deliver_open_path(cx, Some(std::path::PathBuf::from(file)));
+            }
+        }
+        WorkspaceEvent::LayoutUpdated { .. } => {}
+    }
 }
 
 #[cfg(unix)]
@@ -586,7 +826,7 @@ fn read_path_from_shell(shell: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(unix)]
 fn enrich_path_from_login_shell() {
-    let shell = crate::core::shells::login_shell();
+    let shell = lyrel_foundation::core::shells::login_shell();
     let fish = crate::core::shell_quote::shell_base_name(&shell).eq_ignore_ascii_case("fish");
     let cmd = if fish {
         format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join ':' $PATH)")
@@ -700,7 +940,7 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
 }
 
 fn isolate_updated_legacy_config() {
-    use lyrel_core::core::config;
+    use lyrel_foundation::core::config;
     let Some(source) = std::env::var_os("LYREL_CONFIG_DIR").map(std::path::PathBuf::from) else {
         return;
     };
@@ -714,11 +954,6 @@ fn isolate_updated_legacy_config() {
         })
     };
     if let Some(next) = next {
-        if let Err(error) = lyrel_core::client::legacy::LegacyEndpoint::at(source)
-            .and_then(|endpoint| endpoint.backup_workspace(&next))
-        {
-            log::warn!("could not back up the v0.5.x workspace: {error}");
-        }
         config::set_config_dir(next);
     }
 }
@@ -740,12 +975,6 @@ pub fn run() {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))
         {
-            if let (Some(agent), Some(event)) = (
-                args.get(1).and_then(|arg| arg.to_str()),
-                args.get(2).and_then(|arg| arg.to_str()),
-            ) {
-                crate::core::agent_hooks::run_agent_hook(agent, event);
-            }
             return;
         }
         if args.first().map(std::ffi::OsString::as_os_str)
@@ -756,7 +985,7 @@ pub fn run() {
                 .skip(1)
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let code = lyrel_core::daemon::browser_handoff::run_browser_open(&rest);
+            let code = run_next_browser_open(&rest);
             std::process::exit(code);
         }
     }
@@ -777,10 +1006,7 @@ pub fn run() {
     // `recovery-state.json`, and never mutates user config.
     let safe_mode = safe_mode_from(args.iter().cloned());
 
-    let daemon = args
-        .iter()
-        .any(|arg| arg == std::ffi::OsStr::new("--daemon"));
-    let role = if daemon { "daemon" } else { "gui" };
+    let role = "gui";
     crate::core::crash::install(role);
     crate::core::logfile::install(role);
 
@@ -809,13 +1035,6 @@ pub fn run() {
         return;
     }
 
-    if daemon {
-        if crate::daemon::server::run_daemon().is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
-
     if let Some(shot_res) = shot_options_from(&args) {
         match shot_res.and_then(|opts| crate::ui::shell_layout::render_offscreen_shot(&opts)) {
             Ok(report) => {
@@ -828,63 +1047,6 @@ pub fn run() {
                 std::process::exit(1);
             }
         }
-        return;
-    }
-
-    if args.iter().any(|arg| arg == "--legacy-sessions") {
-        let legacy_dir = args
-            .windows(2)
-            .find(|pair| pair[0] == "--legacy-dir")
-            .map(|pair| std::path::PathBuf::from(&pair[1]));
-        let config = Config::load();
-        platform_application(config.font_thicken)
-            .with_assets(Assets)
-            .run(move |cx| {
-                gpui_kit::init(cx);
-                crate::ui::ime::install(cx);
-                register_bundled_fonts(cx);
-                lyrel_ui_base::i18n::set_locale(&config.gui_language);
-                cx.set_global(config);
-                lyrel_ui_base::host_registry::HostRegistry::insert(
-                    cx,
-                    lyrel_core::host::local::shared(),
-                );
-                crate::ui::theme::refresh_system_appearance(cx);
-                crate::ui::legacy_sessions::open_at(legacy_dir, cx);
-            });
-        return;
-    }
-
-    if args
-        .iter()
-        .any(|arg| arg == std::ffi::OsStr::new("--stop-daemon"))
-    {
-        // An installer about to replace `dir` says so, and gets more than a
-        // stop: orphaned ConPTY hosts and anything else still running from
-        // that directory are terminated, and the call does not return until
-        // the images there are actually replaceable (or says why they are
-        // not). Invoked by the Inno PrepareToInstall step and the updater.
-        #[cfg(windows)]
-        if let Some(dir) = update_install_dir_from(args.iter().cloned()) {
-            // Held in the *parent's* name: this helper returns in seconds,
-            // but the Setup (or uninstaller) that invoked it keeps replacing
-            // files in `dir` until it exits — and a daemon spawned in that
-            // window would relock them. The guard needs no clearing; it goes
-            // stale the moment that parent is gone.
-            lyrel_core::daemon::update_guard::hold_for_parent();
-            let replace_legacy_conpty = !args
-                .iter()
-                .any(|arg| arg == std::ffi::OsStr::new("--leave-legacy-conpty"));
-            if let Err(error) = crate::daemon::spawn::stop_for_update(&dir, replace_legacy_conpty) {
-                log::error!(
-                    "preparing {} for replacement failed: {error}",
-                    dir.display()
-                );
-                std::process::exit(1);
-            }
-            return;
-        }
-        crate::daemon::spawn::stop();
         return;
     }
 
@@ -930,22 +1092,9 @@ pub fn run() {
     lyrel_terminal::aumid::init();
 
     let restore_session = config.restore_session;
-    let daemon_result = if restore_session {
-        crate::daemon::spawn::ensure_running()
-    } else {
-        crate::daemon::spawn::restart()
-    };
-    // A pathless launch that found a GUI already registered hands the request
-    // to it — the GUI may be sitting in the tray with no window — and exits.
-    // The forward above cannot do this: it runs before the daemon exists, and
-    // routing through a daemon that is not up yet would fail on every cold
-    // start. Here the daemon is known to be running, so the probe is cheap and
-    // a `Bool(true)` means a GUI actually received the request.
-    if open_path.is_none() && daemon_result.is_ok() && forward_open_path(None) {
+    let _ = restore_session;
+    if open_path.is_none() && forward_open_path(None) {
         return;
-    }
-    if let Err(e) = daemon_result {
-        log::error!("failed to ensure daemon is running: {e}");
     }
 
     // `Application`, not the in-loop `App`, owns the native delegate. Register
@@ -999,7 +1148,6 @@ pub fn run() {
         // links no installer machinery, so the resolver is injected here.
         crate::ui::app::LyrelApp::ensure_image_proxy_resolver(cx);
         register_bundled_fonts(cx);
-        crate::ui::prompt::install(cx);
         cx.activate(true);
         #[cfg(target_os = "macos")]
         set_dock_icon_for_bare_binary();
@@ -1010,35 +1158,36 @@ pub fn run() {
         cx.set_global(config);
         crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
         crate::ui::window_plugins::WindowPluginRuntime::install(cx);
-        lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_core::host::local::shared());
+        lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
         lyrel_ui_base::session::WorkspaceStore::init(cx);
-        lyrel_ui_base::session::install_workspace_store_hooks(
-            cx,
-            lyrel_ui_base::session::WorkspaceStoreHooks::new()
-                .display_hint(crate::ui::machine_mirror::display_hint),
-        );
         crate::ui::notification_history::install_source_resolver(cx);
         crate::ui::windows::WindowRegistry::init(cx);
         lyrel_ui_base::presets::load_registry(cx);
         crate::ui::theme::apply_cursor_hide_mode(cx);
         spawn_config_watcher(cx);
+        spawn_next_app_events_listener(cx);
         crate::core::update::spawn_check(cx);
         crate::core::update::install_image_client(cx);
-        let launch_commands = cx.global::<Config>().agent_launch.clone();
+        #[cfg(target_os = "windows")]
         cx.background_executor()
-            .spawn(async move {
-                crate::core::agent_hooks::refresh_hooks_at_launch(&launch_commands);
-            })
+            .spawn(smol::unblock(|| {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(install_dir) = exe.parent()
+                {
+                    let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+                        install_dir,
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                }
+            }))
             .detach();
         keymap::init(cx);
-        crate::ui::local_link::LocalLink::install(cx);
 
         let reopen = crate::ui::windows::restore_target(cx, open_path.as_deref());
         crate::ui::windows::open_at(cx, reopen.map(|(id, _)| id), open_path);
         if crate::ui::windows::WindowRegistry::count(cx) > 0 {
-            crate::ui::settings::statistics::schedule_local_warmup(cx);
             if let Some(path) = update_health_file {
                 cx.background_executor()
                     .spawn(smol::unblock(move || {
@@ -1092,7 +1241,7 @@ mod config_reload_tests {
     fn running_on(cx: &mut App, config: Config) {
         let dir = std::env::temp_dir().join(format!("lyrel-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
-        lyrel_core::core::config::set_config_dir(dir);
+        lyrel_foundation::core::config::set_config_dir(dir);
 
         gpui_kit::init(cx);
         cx.set_global(config);
@@ -1104,7 +1253,7 @@ mod config_reload_tests {
     fn bound_to_split_right(config: &mut Config, key: &str) {
         config.keybindings.insert(
             "SplitRight".to_string(),
-            lyrel_core::core::config::KeybindingOverride::Add(key.to_string()),
+            lyrel_foundation::core::config::KeybindingOverride::Add(key.to_string()),
         );
     }
 
@@ -1183,7 +1332,7 @@ mod config_reload_tests {
             assert!(announced, "the breakage is announced");
             assert_eq!(
                 cx.global::<Config>().keybindings.get("SplitRight"),
-                Some(&lyrel_core::core::config::KeybindingOverride::Add(
+                Some(&lyrel_foundation::core::config::KeybindingOverride::Add(
                     "ctrl-alt-9".to_string()
                 )),
                 "the running config survives the broken file"
@@ -1247,9 +1396,9 @@ mod config_reload_tests {
         );
         let original = r#"{"font_size":15,"keybindings":{"SplitRight":["ctrl-alt-9"]},"fixture_owned":"keep"}"#;
         std::fs::write(target.join("config.json"), original).unwrap();
-        lyrel_core::core::config::set_config_dir(linked.clone());
+        lyrel_foundation::core::config::set_config_dir(linked.clone());
         assert_eq!(
-            lyrel_core::core::config::config_dir_path(),
+            lyrel_foundation::core::config::config_dir_path(),
             Some(linked.clone()),
             "run with --exact --ignored so no other test pins the config directory first"
         );
@@ -1305,14 +1454,14 @@ mod config_reload_tests {
             original
         );
 
-        let mut profile = crate::core::ssh_profile::SshProfile::new("symlink-fixture");
+        let mut profile = lyrel_foundation::core::ssh_profile::SshProfile::new("symlink-fixture");
         profile.host = "fixture.invalid".to_string();
         let servers = serde_json::to_string(&serde_json::json!({
             "ssh_profiles": [profile]
         }))
         .unwrap();
         std::fs::write(
-            target.join(lyrel_core::core::config::SERVERS_FILE),
+            target.join(lyrel_foundation::core::config::SERVERS_FILE),
             &servers,
         )
         .unwrap();
@@ -1369,7 +1518,8 @@ mod config_reload_tests {
             broken
         );
         assert_eq!(
-            std::fs::read_to_string(target.join(lyrel_core::core::config::SERVERS_FILE)).unwrap(),
+            std::fs::read_to_string(target.join(lyrel_foundation::core::config::SERVERS_FILE))
+                .unwrap(),
             servers
         );
 
@@ -1440,8 +1590,8 @@ mod tests {
 mod argument_tests {
     use super::{
         config_dir_from, explorer_menu_action_from, forward_open_path_with, open_path_from,
+        parse_browser_open_args,
     };
-    use lyrel_core::daemon::control::ReplyOk;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -1530,50 +1680,33 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, None, "a pathless request carries no wire path");
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             },
         );
         assert!(delivered, "a GUI accepted the surface request");
 
+        assert!(!forward_open_path_with(None, || false, |_| Ok(false)));
         assert!(!forward_open_path_with(
             None,
             || false,
-            |_| Ok(ReplyOk::Bool(false))
-        ));
-        assert!(!forward_open_path_with(
-            None,
-            || false,
-            |_| Ok(ReplyOk::Unit)
-        ));
-        assert!(!forward_open_path_with(
-            None,
-            || false,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "daemon is not running",
-                ))
-            }
+            |_| { Err(anyhow::anyhow!("runtime is not running")) }
         ));
     }
 
     #[test]
     fn early_dispatch_is_skipped_when_the_recorded_daemon_is_dead() {
-        // A dead recorded daemon cannot be routing for a registered GUI, so the
-        // probe must not run — the connect would only wait out the OS's refusal
-        // delay on the stale control port before `ensure_running` clears it.
         assert!(!forward_open_path_with(
             None,
             || true,
-            |_| -> std::io::Result<ReplyOk> {
-                panic!("the probe must not dispatch when the daemon is dead")
+            |_| -> anyhow::Result<bool> {
+                panic!("the probe must not dispatch when the runtime is absent")
             },
         ));
         assert!(!forward_open_path_with(
             Some(std::path::Path::new("/work")),
             || true,
-            |_| -> std::io::Result<ReplyOk> {
-                panic!("the probe must not dispatch when the daemon is dead")
+            |_| -> anyhow::Result<bool> {
+                panic!("the probe must not dispatch when the runtime is absent")
             },
         ));
     }
@@ -1587,7 +1720,7 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, Some(expected));
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             },
         );
 
@@ -1595,22 +1728,12 @@ mod argument_tests {
         assert!(!forward_open_path_with(
             Some(&path),
             || false,
-            |_| Ok(ReplyOk::Bool(false))
+            |_| Ok(false)
         ));
         assert!(!forward_open_path_with(
             Some(&path),
             || false,
-            |_| Ok(ReplyOk::Unit)
-        ));
-        assert!(!forward_open_path_with(
-            Some(&path),
-            || false,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "daemon is not running",
-                ))
-            }
+            |_| { Err(anyhow::anyhow!("runtime is not running")) }
         ));
     }
 
@@ -1629,9 +1752,27 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, Some(expected));
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             }
         ));
+    }
+
+    #[test]
+    fn browser_open_parser_normalizes_loopback_and_rejects_non_http_urls() {
+        let ws = uuid::Uuid::new_v4();
+        let parsed = parse_browser_open_args(&[
+            "http://127.0.0.1:3000/callback".into(),
+            "--workspace".into(),
+            ws.to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.url, "http://127.0.0.1:3000/callback");
+        assert_eq!(parsed.workspace, Some(ws));
+        assert!(parsed.json);
+
+        assert!(parse_browser_open_args(&["javascript:alert(1)".into()]).is_err());
+        assert!(parse_browser_open_args(&[]).is_err());
     }
 
     #[cfg(unix)]

@@ -498,65 +498,6 @@ fn tick(cx: &mut App) -> bool {
     }
 }
 
-#[cfg(not(test))]
 fn now() -> Instant {
     Instant::now()
 }
-
-#[cfg(test)]
-thread_local! {
-    /// The fade clock a test has pinned, if any. GPUI tests share a process
-    /// with every other test, so the override lives on the test's own thread
-    /// and only for the guard's lifetime.
-    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-fn now() -> Instant {
-    TEST_NOW.with(|cell| cell.get().unwrap_or_else(Instant::now))
-}
-
-#[cfg(test)]
-pub(crate) struct TestClockGuard {
-    _private: (),
-}
-
-#[cfg(test)]
-impl TestClockGuard {
-    /// Moves the pinned clock forward. The virtual executor clock the driver
-    /// task waits on is advanced separately, by the caller.
-    pub(crate) fn advance(&self, by: Duration) {
-        TEST_NOW.with(|cell| {
-            let current = cell.get().expect("the test clock is installed");
-            cell.set(Some(current + by));
-        });
-    }
-}
-
-#[cfg(test)]
-impl Drop for TestClockGuard {
-    fn drop(&mut self) {
-        TEST_NOW.with(|cell| cell.set(None));
-    }
-}
-
-/// Pins the fade clock to a manual instant. The real clock stays in place
-/// for everything that does not read [`now`].
-#[cfg(test)]
-pub(crate) fn install_test_clock() -> TestClockGuard {
-    TEST_NOW.with(|cell| cell.set(Some(Instant::now())));
-    TestClockGuard { _private: () }
-}
-
-/// Whether a fade is currently in flight. The consumer tests assert this to
-/// prove a transition settled — no pending frames — rather than guessing
-/// from the colors alone.
-#[cfg(test)]
-pub(crate) fn fade_active(cx: &App) -> bool {
-    cx.try_global::<ThemeTransition>()
-        .is_some_and(|state| state.fade.is_some())
-}
-
-#[cfg(test)]
-#[path = "theme_transition_tests.rs"]
-mod tests;

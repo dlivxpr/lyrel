@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-import { controlVersion, paneVersion, remoteServerName } from '../../../../lib/documented-protocol.mjs';
+import { pushVersion, holderVersion, remoteRuntimeName } from '../../../../lib/documented-protocol.mjs';
 
 Lyrel is a native Rust terminal workbench. The GUI and CLI manage local or remote sessions through an independent Session Daemon; closing a window does not stop processes owned by the daemon.
 
@@ -19,10 +19,11 @@ Fourteen crates separate protocol, core, desktop capabilities, and test support:
 | `lyrel-ui-base` | Shared desktop configuration, themes, notifications, workspace views, Host scheduling |
 | `lyrel-terminal` | Pane client, terminal input and painting; does not own the authoritative PTY |
 | `lyrel-workbench-editor` | Document lifecycle, format views, Markdown, LSP, draw.io |
-| `lyrel-protocol` | Wire protocols, synchronous IPC, configuration, Host contracts, engine-free LocalHost |
-| `lyrel-core` | Daemon, persistence, PTY, SSH, RemoteHost, read-only SQLite |
-| `lyrel-cli` | The `lyrel` command; production code depends only on protocol |
-| `lyrel-server` | Headless daemon and stdio bridge; its only production dependency is core |
+| `lyrel-wire` | L0 pure wire protocol types and version constants (zero platform I/O) |
+| `lyrel-foundation` | Configuration, Git/Worktree, SSH credential naming, and shared primitives |
+| `lyrel-host` | `Host` trait, `LocalHost`, `NextRemoteHost`, read-only SQLite, and remote auto-deployment |
+| `lyrel-runtime` / `lyrel-holder` | Authoritative terminal runtime, compact VT grid, keep-alive Holder, and workspace sync |
+| `lyrel-cli` | The `lyrel` command; production code builds on `lyrel-wire` / `lyrel-client` |
 | `lyrel-document` | GUI-free text codec and `formats` engine |
 | `lyrel-markdown-editor` | Native Markdown `Document` and editing presentation |
 | `lyrel-insights` | Skills, statistics, GitHub, desktop usage data |
@@ -74,10 +75,10 @@ Async results must validate target identity and connection generation. After rec
 
 | Protocol | Current version | Purpose |
 |---|---:|---|
-| control | {controlVersion} | Host operations, machine tree, files/Git, session operations, preview requests |
-| pane | {paneVersion} | Create/attach, input/output, graphics, progress, terminal state |
+| push | {pushVersion} | Multiplexed control, display, event, surface, and workspace streams between clients and `lyrel-runtime` |
+| holder | {holderVersion} | Private PTY ownership and planned handover protocol between `lyrel-runtime` and `lyrel-holder` |
 
-The current remote server name is <code>{remoteServerName}</code>. App versions and IPC versions evolve independently. See the [protocol reference](/en/developers/protocol/#current-versions) for negotiation and the Windows filename.
+The current remote runtime binary is <code>{remoteRuntimeName}</code> (paired with <code>lyrel-holder</code>). App versions and wire protocol versions evolve independently. See the [protocol reference](/en/developers/protocol/#current-versions) for negotiation and the Windows filename.
 
 Adding or removing control wire variants requires a `CONTROL_VERSION` bump; ignorable fields use feature negotiation. A pane negotiates version and graphics capacity before creating or attaching a session. Workspace takeover and pane input control are separate permissions; observers are always read-only.
 

@@ -259,7 +259,7 @@ test('dispatch with an unverified branch, repository or checkout has no shared k
 
 test('a multi-commit push ending in documentation still validates the earlier core change', (t) => {
   const repo = repository(t);
-  repo.commit({ 'crates/lyrel-core/src/lib.rs': 'pub fn changed() {}' });
+  repo.commit({ 'crates/lyrel-foundation/src/lib.rs': 'pub fn changed() {}' });
   const after = repo.commit({ 'docs/start.mdx': '# Updated guide' });
   assert.deepEqual(scopes(repo.classify({ before: repo.before, after })), [true, true, true, false]);
 });
@@ -389,10 +389,10 @@ test('only Markdown inside a named project skill can lighten a mixed change', ()
 
 for (const [name, files, expected] of [
   ['GUI changes keep both desktop platforms', { 'src/ui/app.rs': 'fn ui() {}' }, [true, false, false, false]],
-  ['core integration tests still run on all test platforms', { 'crates/lyrel-core/tests/session.rs': 'fn test() {}' }, [true, true, false, false]],
-  ['core daemon changes validate all test consumers without rebuilding the standalone server', { 'crates/lyrel-core/src/daemon/mod.rs': 'pub struct Daemon;' }, [true, true, false, false]],
-  ['protocol changes validate all test consumers without rebuilding the standalone server', { 'crates/lyrel-protocol/src/daemon/protocol.rs': 'pub const PROTOCOL_VERSION: u32 = 19;' }, [true, true, false, false]],
-  ['server source changes rebuild the headless deliverable and test consumers', { 'crates/lyrel-server/src/main.rs': 'fn main() {}' }, [true, true, true, false]],
+  ['foundation integration tests still run on all test platforms', { 'crates/lyrel-foundation/tests/session.rs': 'fn test() {}' }, [true, true, false, false]],
+  ['foundation changes validate all test consumers without rebuilding the standalone server', { 'crates/lyrel-foundation/src/core/config.rs': 'pub struct Config;' }, [true, true, false, false]],
+  ['wire changes validate all test consumers without rebuilding the standalone server', { 'crates/lyrel-wire/src/push.rs': 'pub const VERSION: u16 = 4;' }, [true, true, false, false]],
+  ['runtime source changes rebuild the headless deliverable and test consumers', { 'crates/lyrel-runtime/src/main.rs': 'fn main() {}' }, [true, true, true, false]],
   ['CLI changes do not rebuild the standalone server', { 'crates/lyrel-cli/src/main.rs': 'fn main() {}' }, [true, true, false, false]],
   ['pure documentation PRs retain only preflight', { 'docs/start.mdx': '# Guide', 'CHANGELOG.md': '# Changes' }, [false, false, false, false]],
   ['benchmark documentation PRs retain only preflight', { 'scripts/bench/workbench-coverage.md': '# Coverage' }, [false, false, false, false]],
@@ -413,7 +413,7 @@ for (const [name, files, expected] of [
   ['documentation site content is not a build input', { 'website/astro.config.mjs': 'export default {}', 'website/package-lock.json': '{}', 'website/src/content/docs/guide/index.mdx': '# Guide' }, [false, false, false, false]],
   ['the documentation deployment workflow is not a build input', { '.github/workflows/docs.yml': 'name: Docs' }, [false, false, false, false]],
   ['documentation site changes do not mask Rust code changes', { 'website/src/content/docs/cli/overview.mdx': '# CLI', 'src/ui/app.rs': 'fn ui() {}' }, [true, false, false, false]],
-  ['crate notices are not build inputs', { 'crates/lyrel-core/NOTICE.md': 'notice' }, [false, false, false, false]],
+  ['crate notices are not build inputs', { 'crates/lyrel-foundation/NOTICE.md': 'notice' }, [false, false, false, false]],
   ['the GUI-free document crate is validated on Linux too', { 'crates/lyrel-document/src/lib.rs': 'pub fn model() {}' }, [true, true, false, false]],
   ['the standalone updater crate stays on the desktop platforms', { 'crates/lyrel-updater/src/windows.rs': 'pub fn run() {}' }, [true, false, false, false]],
   ['shared desktop foundation source stays on the desktop platforms', { 'crates/lyrel-ui-base/src/host_ops.rs': 'pub fn run() {}' }, [true, false, false, false]],
@@ -446,7 +446,7 @@ test('moving source into documentation still validates its deletion', (t) => {
 test('PR classification includes the whole tested merge instead of only its last source commit', (t) => {
   const repo = repository(t);
   repo.git('checkout', '--quiet', '-b', 'feature');
-  repo.commit({ 'crates/lyrel-core/src/lib.rs': 'pub fn changed() {}' });
+  repo.commit({ 'crates/lyrel-foundation/src/lib.rs': 'pub fn changed() {}' });
   const head = repo.commit({ 'docs/start.mdx': '# Final docs' });
   repo.git('checkout', '--quiet', 'main');
   const base = repo.commit({ 'README.md': '# Main changes' });
@@ -459,7 +459,7 @@ test('PR classification includes the whole tested merge instead of only its last
 test('a PR merge ref based on an advanced target excludes the target-only packaging changes', (t) => {
   const repo = repository(t);
   repo.git('checkout', '--quiet', '-b', 'feature');
-  const head = repo.commit({ 'crates/lyrel-server/src/main.rs': 'fn main() {}' });
+  const head = repo.commit({ 'crates/lyrel-runtime/src/main.rs': 'fn main() {}' });
   repo.git('checkout', '--quiet', 'main');
   const base = repo.commit({ '.github/workflows/release-build.yml': 'name: Target-only packaging change' });
   repo.git('update-ref', 'refs/remotes/origin/main', base);
@@ -583,7 +583,7 @@ test('PR package selection narrows leaf and mid-layer crates via reverse-depende
   assert.equal(termChange.run_native_md, false);
   assert.equal(termChange.run_cli_e2e, false);
 
-  const coreChange = selectPackages(['crates/lyrel-core/src/lib.rs'], { allowNarrow: true });
+  const coreChange = selectPackages(['crates/lyrel-foundation/src/lib.rs'], { allowNarrow: true });
   assert.equal(coreChange.desktop_packages, '--workspace');
   assert.equal(coreChange.desktop_features, 'native-markdown-tests,test-support');
   assert.equal(coreChange.run_native_md, true);

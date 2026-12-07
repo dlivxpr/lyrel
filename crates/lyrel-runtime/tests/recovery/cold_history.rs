@@ -812,7 +812,7 @@ mod swap {
         wait_visible(&mut client, |client| client.text().contains("line-done"));
         let cold = until(Duration::from_secs(8), || index(state.path(), terminal).1);
         let selection = client.find_history(terminal, HIT).unwrap().unwrap();
-        let endpoint = Endpoint::runtime(state.path()).unwrap();
+        let endpoint = Endpoint::push_runtime(state.path()).unwrap();
         source.0.kill().unwrap();
         source.0.wait().unwrap();
         let catalog = state.path().join("terminal-catalog-v1.json");

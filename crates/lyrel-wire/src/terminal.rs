@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const CLIENT_VERSION: u16 = 1;
-pub const HOLDER_VERSION: u16 = 1;
 pub const STATE_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -347,6 +346,12 @@ pub enum ClientRequest {
     TakeControl,
     Resize(Size),
     Input(Vec<u8>),
+    /// Structured pixel/mouse pointer input bound to a `Screen::geometry_rev`.
+    /// Runtimes silently drop packets carrying a stale `geometry_rev` without blocking keyboard input.
+    PointerInput {
+        geometry_rev: u64,
+        bytes: Vec<u8>,
+    },
     Interrupt,
     Close,
     Hibernate(Launch),

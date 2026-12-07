@@ -71,6 +71,7 @@ pub fn out(bytes: &[u8]) {
 ///
 /// Used by `lyrel run --json` so child process output travels on a channel
 /// separate from stdout's structured JSON result (#558).
+#[allow(dead_code)]
 pub fn err(bytes: &[u8]) {
     let mut stderr = std::io::stderr().lock();
     let _ = stderr.write_all(bytes).and_then(|()| stderr.flush());

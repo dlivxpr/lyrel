@@ -1,5 +1,5 @@
-# cargo-nextest 只跑 libtest 目标：harness=false 的 native_markdown、
-# native_terminal 与 cli_e2e 由 CI 的 -E 'not binary(...)' 排除，并用
+# cargo-nextest 只跑 libtest 目标：harness=false 的 native_markdown 与
+# native_terminal 由 CI 的 -E 'not binary(...)' 排除，并用
 # `cargo test --test <name>` 单独执行。新增 harness=false 目标时必须同步
 # 加入那条 -E，否则 nextest 会因为该二进制不支持 --list 而失败（fail closed）。
 #

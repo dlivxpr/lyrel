@@ -8,11 +8,11 @@ pub const DEFAULT_APC_LIMIT: usize = 65_536;
 pub const DEFAULT_CREDITS: u32 = 2;
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-/// Zero-trust M3a `hello.kinds` whitelist.
+/// Zero-trust `hello.kinds` whitelist.
 ///
 /// Explicitly EXCLUDES `web` (arbitrary URL WebView / SSRF risk) and `media`
-/// (local file path read risk). Custom `lyrel.ast_diff` and `lyrel.markdown`
-/// kinds are deferred to M4.
+/// (local file path read risk). Includes M4 native `lyrel.ast_diff` and
+/// `lyrel.markdown` kinds (rendered on the client per ADR-0012).
 pub const SAFE_KINDS: &[&str] = &[
     "col",
     "row",
@@ -83,6 +83,8 @@ pub const SAFE_KINDS: &[&str] = &[
     "suggestions",
     "questions",
     "el",
+    "lyrel.ast_diff",
+    "lyrel.markdown",
 ];
 
 /// Terminal features advertised in `hello` reply.

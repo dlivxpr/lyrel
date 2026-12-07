@@ -4,8 +4,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{Endpoint, Wire};
+use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::file::{Baseline, Host, Reply, Request, Target, Version};
+use lyrel_wire::push::{CONTROL, Command as PushCommand};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse};
 use uuid::Uuid;
 
@@ -91,8 +92,9 @@ impl FileWriter {
             bytes: bytes.to_vec(),
         });
         let response = wire
-            .send(&request)
-            .and_then(|()| wire.recv::<ClientResponse>());
+            .send(CONTROL, &PushCommand::Request(request))
+            .map_err(anyhow::Error::from)
+            .and_then(|()| super::Client::receive(&mut wire));
         let reply = match response {
             Ok(ClientResponse::File(Reply::Saved(version))) => {
                 self.acknowledge(id).map(|()| Reply::Saved(version))
@@ -110,13 +112,13 @@ impl FileWriter {
         Ok(reply)
     }
 
-    fn connect(&self) -> Result<Wire> {
-        dial(&Endpoint::runtime(&self.state)?)
+    fn connect(&self) -> Result<Mux> {
+        dial(&Endpoint::push_runtime(&self.state)?)
     }
 
     fn request(&self, request: Request) -> Result<Reply> {
         let mut wire = self.connect()?;
-        wire.send(&ClientRequest::File(request))?;
+        wire.send(CONTROL, &PushCommand::Request(ClientRequest::File(request)))?;
         match super::Client::receive(&mut wire)? {
             ClientResponse::File(reply) => Ok(reply),
             _ => bail!("unexpected document writer reply"),

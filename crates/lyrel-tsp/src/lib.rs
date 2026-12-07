@@ -426,16 +426,35 @@ impl TspEngine {
     }
 
     /// Validates and encodes a user interaction event. Strictly rejects events
-    /// from non-controller (read-only observer) windows.
+    /// from non-controller (read-only observer) windows and any client-submitted
+    /// `lyrel.*` reserved event names.
     pub fn encode_interaction_event(
         &self,
         is_controller: bool,
         surface_id: &str,
-        mut event: Value,
+        event: Value,
     ) -> Result<Vec<u8>, &'static str> {
         if !is_controller {
             return Err("read-only observers cannot submit interactive TSP events");
         }
+        if event
+            .as_object()
+            .and_then(|obj| obj.get("ev"))
+            .and_then(Value::as_str)
+            .is_some_and(|ev| ev.starts_with("lyrel."))
+        {
+            return Err("client cannot submit reserved lyrel.* TSP events");
+        }
+        self.encode_trusted_event(surface_id, event)
+    }
+
+    /// Encodes a runtime-signed trusted event (including `lyrel.*` reserved events
+    /// such as `lyrel.patch_result`) for delivery back to the terminal process.
+    pub fn encode_trusted_event(
+        &self,
+        surface_id: &str,
+        mut event: Value,
+    ) -> Result<Vec<u8>, &'static str> {
         let surface = self.surfaces.get(surface_id).ok_or("unknown surface")?;
         if !surface.listen || surface.tombstone {
             return Err("surface is not listening for events");
@@ -885,7 +904,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn hello_whitelist_excludes_web_media_and_deferred_m4_kinds() {
+    fn hello_whitelist_includes_m4_kinds_and_excludes_web_media() {
         let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
         let outcome = engine.handle_apc(
             br#"q;{"q":"hello","v":[1],"app":"test","features":["send"]}"#,
@@ -920,12 +939,12 @@ mod tests {
             "media must be excluded by zero-trust"
         );
         assert!(
-            !kinds.contains(&"lyrel.ast_diff"),
-            "lyrel.ast_diff is deferred to M4"
+            kinds.contains(&"lyrel.ast_diff"),
+            "lyrel.ast_diff must be advertised in M4"
         );
         assert!(
-            !kinds.contains(&"lyrel.markdown"),
-            "lyrel.markdown is deferred to M4"
+            kinds.contains(&"lyrel.markdown"),
+            "lyrel.markdown must be advertised in M4"
         );
         assert!(engine.program_supports_send());
     }
@@ -1099,5 +1118,42 @@ mod tests {
                 )
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn encode_interaction_event_rejects_reserved_lyrel_events_while_trusted_encoder_emits_them() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(br#"o;{"id":"s1","mode":"flow"}"#, 1, 80, now);
+
+        // Even a controller cannot forge reserved `lyrel.*` events via client interaction.
+        let forged = engine.encode_interaction_event(
+            true,
+            "s1",
+            json!({"ev": "lyrel.patch_result", "status": "applied"}),
+        );
+        assert!(
+            forged.is_err(),
+            "client-submitted lyrel.* reserved event must be rejected"
+        );
+
+        let forged_upper =
+            engine.encode_interaction_event(true, "s1", json!({"ev": "lyrel.anything"}));
+        assert!(forged_upper.is_err());
+
+        // Runtime-signed trusted encoder emits `lyrel.patch_result` cleanly.
+        let trusted = engine
+            .encode_trusted_event(
+                "s1",
+                json!({
+                    "ev": "lyrel.patch_result",
+                    "status": "applied",
+                    "node_id": "patch-1",
+                }),
+            )
+            .expect("runtime trusted event should encode");
+        let wire = std::str::from_utf8(&trusted).unwrap();
+        assert!(wire.contains(r#""ev":"lyrel.patch_result""#));
+        assert!(wire.contains(r#""sf":"s1""#));
     }
 }

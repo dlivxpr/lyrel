@@ -35,11 +35,11 @@ function createArtifact({ target, binary, directory, identity, contract }) {
     validateIdentity(identity);
     const bytes = readRegular(binary);
     requireValue(bytes.length > 0, 'empty server binary');
-    const manifest = { format: 1, target, identity, contract, binary: { name: 'lyrel-server', size: bytes.length, sha256: digest(bytes) } };
+    const manifest = { format: 1, target, identity, contract, binary: { name: 'lyrel-next.zip', size: bytes.length, sha256: digest(bytes) } };
     const output = checkPath(directory);
     // Never merge with old artifacts or follow an existing directory supplied by a caller.
     fs.mkdirSync(output, { recursive: false });
-    fs.writeFileSync(path.join(output, 'lyrel-server'), bytes, { flag: 'wx', mode: 0o755 });
+    fs.writeFileSync(path.join(output, 'lyrel-next.zip'), bytes, { flag: 'wx', mode: 0o644 });
     fs.writeFileSync(path.join(output, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
     return manifest;
 }
@@ -49,14 +49,14 @@ function verifyArtifact({ target, directory, destination, identity, contract }) 
         validateIdentity(identity);
         const input = checkPath(directory);
         requireValue(fs.lstatSync(input).isDirectory(), 'artifact is not a directory');
-        requireValue(isDeepStrictEqual(fs.readdirSync(input).sort(), ['lyrel-server', 'manifest.json']), 'artifact must contain exactly the two fixed regular files');
+        requireValue(isDeepStrictEqual(fs.readdirSync(input).sort(), ['lyrel-next.zip', 'manifest.json']), 'artifact must contain exactly the two fixed regular files');
         const manifestBytes = readRegular(path.join(input, 'manifest.json'));
         requireValue(manifestBytes.length <= 1024 * 1024, 'manifest is too large');
         const manifest = JSON.parse(manifestBytes.toString('utf8'));
         requireValue(manifest?.format === 1 && manifest.target === target && isDeepStrictEqual(manifest.identity, identity), 'artifact provenance mismatch');
         requireValue(isDeepStrictEqual(manifest.contract, contract), 'toolchain or build-input contract mismatch');
-        requireValue(manifest.binary?.name === 'lyrel-server' && /^[0-9a-f]{64}$/.test(manifest.binary.sha256), 'invalid binary metadata');
-        const bytes = readRegular(path.join(input, 'lyrel-server'));
+        requireValue(manifest.binary?.name === 'lyrel-next.zip' && /^[0-9a-f]{64}$/.test(manifest.binary.sha256), 'invalid binary metadata');
+        const bytes = readRegular(path.join(input, 'lyrel-next.zip'));
         requireValue(bytes.length > 0 && manifest.binary.size === bytes.length && digest(bytes) === manifest.binary.sha256, 'binary digest mismatch');
         const output = checkPath(destination);
         fs.mkdirSync(path.dirname(output), { recursive: true });
@@ -81,7 +81,7 @@ function buildContract(target, sourceSha) {
     }
     const contract = {
         rustc: run('rustc', ['-vV']), cargo: run('cargo', ['--version']),
-        args: [musl ? 'zigbuild' : 'build', '--release', '--locked', '-p', 'lyrel-server', '--target', target],
+        args: [musl ? 'zigbuild' : 'build', '--release', '--locked', '-p', 'lyrel-runtime', '-p', 'lyrel-holder', '--target', target],
         rustflags: process.env.RUSTFLAGS || '', environment, inputs
     };
     if (musl) {

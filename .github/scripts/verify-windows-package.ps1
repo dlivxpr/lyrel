@@ -1,4 +1,4 @@
-# Verifies that the Windows release artifacts carry everything the in-app
+﻿# Verifies that the Windows release artifacts carry everything the in-app
 # updater requires, immediately after bundle-windows.ps1 produces them.
 #
 # The updater refuses to install a package it cannot recognise, and it does so
@@ -28,10 +28,11 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
     throw "verify-windows-package: expected a stable version (got '$Version')"
 }
 $ServerAsset = @{
-    'x86_64' = 'lyrel-server-linux-x86_64-musl'
+    'x86_64' = 'lyrel-next-linux-x86_64-musl.zip'
 }[$Arch]
 if (-not $ServerAsset) { throw "unsupported Windows package architecture: $Arch" }
-$nextTools = @('server/next/lyrel-runtime.exe', 'server/next/lyrel-holder.exe')
+$nextTools = @("server/next/$Version/lyrel-runtime.exe", "server/next/$Version/lyrel-holder.exe")
+$legacyFlatNextTools = @('server/next/lyrel-runtime.exe', 'server/next/lyrel-holder.exe')
 $ExpectedMachine = @{ 'x86_64' = 0x8664 }[$Arch]
 # The PE fixed-version resource carries only numeric components, so the updater
 # compares the release version's numeric core against it. Keep the same split.
@@ -260,6 +261,11 @@ if (-not (Test-Path -LiteralPath $Zip)) {
                 Fail "the portable archive is missing the required file $required"
             }
         }
+        foreach ($flat in $legacyFlatNextTools) {
+            if (Test-Path -LiteralPath (Join-Path $unzipped $flat)) {
+                Fail "the portable archive carries a legacy flat Next helper entry: $flat"
+            }
+        }
         if (-not (Test-Path -LiteralPath (Join-Path $unzipped 'completions') -PathType Container)) {
             Fail "the portable archive is missing the required directory completions"
         }
@@ -313,6 +319,11 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
                             'LICENSE.txt', 'README.md', "server/$ServerAsset") + $nextTools) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $required) -PathType Leaf)) {
             Fail "the Inno payload is missing the required file $required"
+        }
+    }
+    foreach ($flat in $legacyFlatNextTools) {
+        if (Test-Path -LiteralPath (Join-Path $Stage $flat)) {
+            Fail "the Inno payload carries a legacy flat Next helper entry: $flat"
         }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $Stage 'completions') -PathType Container)) {

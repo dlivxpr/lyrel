@@ -35,7 +35,6 @@ pub mod path_display;
 pub mod presentation;
 pub mod presets;
 pub mod rounding;
-pub mod route;
 pub mod scm_snapshot;
 pub mod scrollbar;
 pub mod session;

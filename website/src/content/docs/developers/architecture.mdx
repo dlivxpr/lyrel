@@ -5,7 +5,7 @@ sidebar:
   order: 2
 ---
 
-import { controlVersion, paneVersion, remoteServerName } from '../../../lib/documented-protocol.mjs';
+import { pushVersion, holderVersion, remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 
 Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon 管理本机或远端会话；窗口关闭不结束 daemon 持有的进程。
 
@@ -19,10 +19,11 @@ Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon �
 | `lyrel-ui-base` | 共享桌面配置、主题、通知、工作区视图与 Host 调度 |
 | `lyrel-terminal` | pane 客户端、终端输入与绘制，不拥有权威 PTY |
 | `lyrel-workbench-editor` | 文档生命周期、格式视图、Markdown、LSP 与 draw.io |
-| `lyrel-protocol` | wire、同步 IPC、配置、Host 契约与无引擎 LocalHost |
-| `lyrel-core` | daemon、持久化、PTY、SSH、RemoteHost 与只读 SQLite |
-| `lyrel-cli` | `lyrel` 命令；生产路径只依赖 protocol |
-| `lyrel-server` | headless daemon 与 stdio bridge；唯一生产依赖是 core |
+| `lyrel-wire` | L0 纯协议线缆类型与版本常量（零平台 I/O） |
+| `lyrel-foundation` | 配置、Git/Worktree、SSH 凭据命名与共享基础原语 |
+| `lyrel-host` | `Host` 抽象、`LocalHost`、`NextRemoteHost`、SQLite 与远端自动部署 |
+| `lyrel-runtime` / `lyrel-holder` | 权威终端运行时、紧凑 VT 网格、保活 Holder 与工作区同步 |
+| `lyrel-cli` | `lyrel` 命令；生产路径基于 `lyrel-wire` / `lyrel-client` |
 | `lyrel-document` | GUI-free 文本 codec 与 `formats` 引擎 |
 | `lyrel-markdown-editor` | 原生 Markdown `Document` 与编辑呈现 |
 | `lyrel-insights` | skills、统计、GitHub 与桌面用量数据 |
@@ -74,10 +75,10 @@ GUI 通过 `HostOps` 把阻塞 Host 操作放到工作线程；daemon 使用 std
 
 | 协议 | 当前版本 | 用途 |
 |---|---:|---|
-| control | {controlVersion} | Host 操作、机器树、文件／Git、会话操作与预览请求 |
-| pane | {paneVersion} | 创建／附着、输入输出、图形、进度与终端状态 |
+| push | {pushVersion} | 客户端与 `lyrel-runtime` 之间的多路复用控制、显示、事件、Surface 与工作区流 |
+| holder | {holderVersion} | `lyrel-runtime` 与 `lyrel-holder` 之间的私有 PTY 归属与计划交接协议 |
 
-当前远端 server 名为 <code>{remoteServerName}</code>。应用版本与 IPC 版本独立演进。版本协商与 Windows 文件名见[协议参考](/developers/protocol/#current-versions)。
+当前远端运行时主程序为 <code>{remoteRuntimeName}</code>（配套 <code>lyrel-holder</code>）。应用版本与线缆协议版本独立演进。版本协商与 Windows 文件名见[协议参考](/developers/protocol/#current-versions)。
 
 增删 control wire 变体须提升 `CONTROL_VERSION`；可忽略字段通过 feature 协商。pane 先协商版本与图形容量，再创建或附着会话。工作区接管与 pane 输入控制权是不同权限，observer 始终只读。
 

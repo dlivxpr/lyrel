@@ -20,10 +20,11 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, PUBLIC, Wire};
+use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, Mux};
+use lyrel_wire::push::{CONTROL, Command as PushCommand, Control as PushControl};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process,
-    ResourceContent, ResourceId, Row, Screen, Size, Style, Terminal, ViewportResources,
+    ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process, ResourceContent, ResourceId,
+    Row, Screen, Size, Style, Terminal, ViewportResources,
 };
 
 /// A terminal connection using the negotiated public dialect.
@@ -70,7 +71,7 @@ impl TerminalClient {
 }
 
 pub struct Client {
-    wire: Wire,
+    wire: Mux,
     save_wire: Option<SaveConnection>,
     screen: Option<Screen>,
     rows: Vec<Row>,
@@ -82,7 +83,7 @@ pub struct Client {
 
 enum SaveConnection {
     Managed,
-    Current(Wire),
+    Current(Mux),
 }
 
 struct Tunnel(Child);
@@ -94,9 +95,9 @@ impl Drop for Tunnel {
     }
 }
 
-fn dial(endpoint: &Endpoint) -> Result<Wire> {
+fn dial(endpoint: &Endpoint) -> Result<Mux> {
     endpoint
-        .connect(CLIENT_VERSION, PUBLIC)
+        .connect_push()
         .context("Runtime endpoint unavailable, unauthenticated, or incompatible")
 }
 
@@ -147,7 +148,7 @@ fn managed_endpoint(
 impl Client {
     pub fn connect(state: &Path) -> Result<Self> {
         Ok(Self {
-            wire: dial(&Endpoint::runtime(state)?)?,
+            wire: dial(&Endpoint::push_runtime(state)?)?,
             save_wire: None,
             screen: None,
             rows: Vec::new(),
@@ -212,10 +213,10 @@ impl Client {
             bytes,
         });
         self.save_wire = Some(if let Some(mut wire) = writer {
-            wire.send(&request)?;
+            wire.send(CONTROL, &PushCommand::Request(request))?;
             SaveConnection::Current(wire)
         } else {
-            self.wire.send(&request)?;
+            self.wire.send(CONTROL, &PushCommand::Request(request))?;
             SaveConnection::Managed
         });
         Ok(())
@@ -242,22 +243,33 @@ impl Client {
             bail!("await the outstanding managed save before reusing its connection");
         }
         let wire = writer.as_mut().unwrap_or(&mut self.wire);
-        wire.send(&request)?;
+        wire.send(CONTROL, &PushCommand::Request(request))?;
         Self::receive(wire)
     }
 
-    fn current_file_writer(&self) -> Result<Option<Wire>> {
+    fn current_file_writer(&self) -> Result<Option<Mux>> {
         self.state
             .as_ref()
-            .map(|state| dial(&Endpoint::runtime(state)?))
+            .map(|state| dial(&Endpoint::push_runtime(state)?))
             .transpose()
     }
 
-    fn receive(wire: &mut Wire) -> Result<ClientResponse> {
-        let response = wire.recv()?;
-        match response {
-            ClientResponse::Error { code, message } => bail!("{code}: {message}"),
-            response => Ok(response),
+    pub(crate) fn receive(wire: &mut Mux) -> Result<ClientResponse> {
+        loop {
+            let Some((channel, payload)) = wire.receive()? else {
+                continue;
+            };
+            if channel != CONTROL {
+                continue;
+            }
+            match serde_json::from_slice::<PushControl>(&payload)? {
+                PushControl::Reply(ClientResponse::Error { code, message }) => {
+                    bail!("{code}: {message}")
+                }
+                PushControl::Reply(response) => return Ok(response),
+                PushControl::Error { code, message } => bail!("{code}: {message}"),
+                _ => continue,
+            }
         }
     }
 
@@ -268,7 +280,7 @@ impl Client {
                     .context("bare SSH terminal disconnected from its original Runtime")?;
                 self.draining = true;
             } else if self.draining {
-                self.wire = dial(&Endpoint::runtime(state)?)?;
+                self.wire = dial(&Endpoint::push_runtime(state)?)?;
                 self.draining = false;
             }
         }

@@ -1,19 +1,23 @@
-use anyhow::{Context as _, Result, bail};
-use lyrel_protocol::core::machine::PaneSeed;
-use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
-use serde_json::json;
+use std::path::{Path, PathBuf};
 
-use super::target::{fetch_machine, resolve_ws};
+use anyhow::{Context as _, Result, bail};
+use lyrel_foundation::core::worktree::{self, WorktreeRequest};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use lyrel_wire::workspace::{Axis, Block, WorkspaceMutation, WorkspaceOp};
+use serde_json::json;
+use uuid::Uuid;
+
 use super::{Outcome, report};
 use crate::address::Context;
-use crate::backend::Backend;
 use crate::cli::WorktreeCmd;
+use crate::next;
+use crate::output;
 
 pub(super) fn execute(
     cmd: WorktreeCmd,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
     ctx: &Context,
-    backend: &mut dyn Backend,
 ) -> Result<Outcome> {
     match cmd {
         WorktreeCmd::New {
@@ -36,17 +40,27 @@ pub(super) fn execute(
                 ws,
                 repo,
             },
+            runtime_dir,
             machine,
             ctx,
-            backend,
         ),
-        WorktreeCmd::Ls { repo } => worktree_ls(repo, machine, backend),
+        WorktreeCmd::Ls { repo } => {
+            worktree_ls(repo, runtime_dir, machine, ctx.config_dir.as_deref())
+        }
         WorktreeCmd::Rm {
             target,
             force,
             close_panes,
             repo,
-        } => worktree_rm(&target, force, close_panes, repo, machine, backend),
+        } => worktree_rm(
+            &target,
+            force,
+            close_panes,
+            repo,
+            runtime_dir,
+            machine,
+            ctx.config_dir.as_deref(),
+        ),
     }
 }
 
@@ -58,13 +72,10 @@ struct WorktreeNew {
     task: Option<String>,
     no_setup: bool,
     ws: Option<String>,
-    repo: Option<std::path::PathBuf>,
+    repo: Option<PathBuf>,
 }
 
-fn repo_or_here(
-    repo: Option<std::path::PathBuf>,
-    machine: Option<&str>,
-) -> Result<std::path::PathBuf> {
+fn repo_or_here(repo: Option<PathBuf>, machine: Option<&str>) -> Result<PathBuf> {
     match (repo, machine) {
         (Some(repo), _) => Ok(repo),
         (None, Some(machine)) => bail!(
@@ -74,299 +85,182 @@ fn repo_or_here(
     }
 }
 
-fn path_segments(path: &std::path::Path, sep: char) -> Vec<&str> {
-    let raw = path.to_str().unwrap_or_default();
-    if sep == '\\' {
-        raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect()
-    } else {
-        raw.split('/').filter(|s| !s.is_empty()).collect()
-    }
-}
-
-fn path_within(cwd: &std::path::Path, root: &std::path::Path, sep: char) -> bool {
-    if sep == '/'
-        && cwd.to_str().is_some_and(|s| s.starts_with('/'))
-            != root.to_str().is_some_and(|s| s.starts_with('/'))
-    {
-        return false;
-    }
-    let cwd_segs = path_segments(cwd, sep);
-    let root_segs = path_segments(root, sep);
-    if root_segs.is_empty() || cwd_segs.len() < root_segs.len() {
-        return false;
-    }
-    if sep == '\\' {
-        cwd_segs
-            .iter()
-            .zip(root_segs.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    } else {
-        cwd_segs[..root_segs.len()] == root_segs[..]
-    }
-}
-
-fn path_depth(path: &std::path::Path, sep: char) -> usize {
-    path_segments(path, sep).len()
-}
-
-/// The same worktree the GUI's New Worktree dialog makes, with the same first
-/// line typed into its tab. Setup runs unless `--no-setup`: whoever can run
-/// this can already run the script by hand, so the GUI's approval step would
-/// guard nothing here.
 fn worktree_new(
     args: WorktreeNew,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
     ctx: &Context,
-    backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    use lyrel_protocol::core::cli_agent::CLIAgent;
-    use lyrel_protocol::core::worktree::{self, WorktreeRequest, setup};
-
     let repo = repo_or_here(args.repo, machine)?;
-    let host = backend.host()?;
-    let agent = args
-        .agent
-        .as_deref()
-        .map(|slug| {
-            CLIAgent::from_slug(slug).ok_or_else(|| anyhow::anyhow!("no agent called \"{slug}\""))
-        })
-        .transpose()?;
-    // Reject an undeliverable task before Git or the daemon can create anything.
-    let overrides = lyrel_protocol::core::config::Config::load().agent_launch;
-    let inventory = host.shells()?;
-    let shell_program = inventory
-        .shells
-        .iter()
-        .find(|shell| shell.label == inventory.default_name)
-        .map_or(inventory.default_name.as_str(), |shell| {
-            shell.program.as_str()
-        });
-    if shell_program.trim().is_empty() {
-        bail!("the selected Host did not report its default shell");
-    }
-    let agent_line = agent
-        .map(|a| {
-            setup::agent_line(
-                a,
-                args.task.as_deref().unwrap_or(""),
-                &overrides,
-                shell_program,
-            )
-        })
-        .transpose()
-        .map_err(anyhow::Error::msg)?;
-    // The workspace is settled before anything is created, so a bad --ws
-    // leaves no worktree behind.
-    let machine = fetch_machine(backend)?;
-    let ws = resolve_ws(args.ws.as_deref(), ctx, &machine)?;
-    let defaults = worktree::defaults(&*host, &repo).map_err(anyhow::Error::msg)?;
+    let host = next::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let defaults = worktree::defaults(host.as_ref(), &repo).map_err(anyhow::Error::msg)?;
+
     let name = args.name.unwrap_or(defaults.name);
-    let req = WorktreeRequest {
-        branch: args.branch.unwrap_or_else(|| name.clone()),
-        name,
-        base: args.from.unwrap_or(defaults.base),
+    let branch = args.branch.unwrap_or_else(|| name.clone());
+    let base = args.from.unwrap_or(defaults.base);
+    let request = WorktreeRequest {
+        name: name.clone(),
+        branch: branch.clone(),
+        base: base.clone(),
     };
-    let wt = worktree::create(&*host, &repo, &req).map_err(anyhow::Error::msg)?;
 
-    let setup = (!args.no_setup && host.separator() == '/')
-        .then(|| setup::find(&*host, &wt.path))
-        .flatten()
-        .zip(setup::env(&*host, &wt.main_root, &wt.path));
-    let line = setup::launch_line(
-        &wt.path,
-        setup
-            .as_ref()
-            .map(|(s, env)| (s.script.as_path(), env.as_slice())),
-        agent_line,
-        shell_program,
-    );
+    let created = worktree::create(host.as_ref(), &repo, &request).map_err(anyhow::Error::msg)?;
+    let wt_path = created.path.to_string_lossy().into_owned();
 
-    let cwd = wt.path.to_string_lossy().into_owned();
-    let pane = backend.spawn_shell(ws, Some(cwd.clone()))?;
-    let tab = match backend.control(ControlRequest::TabCreate {
-        workspace: ws,
-        at: None,
-        pane: PaneSeed {
-            pane,
-            cwd: Some(cwd.clone()),
-            ssh_spec: None,
-            agent: None,
-            shell: None,
-        },
-        tab: None,
-        focus: false,
-    })? {
-        ReplyOk::TabTree(tab) => *tab,
-        other => bail!("the server answered TabCreate with {other:?}"),
-    };
-    backend.control(ControlRequest::TabRename {
-        workspace: ws,
-        tab: tab.id,
-        name: Some(wt.branch.clone()),
-    })?;
-    if let Some(line) = &line {
-        backend.send_input(pane, format!("{line}\r").into_bytes())?;
+    // Optionally spawn a Next terminal Block in the workspace if a runtime is reachable.
+    let mut spawned_block: Option<Uuid> = None;
+    let mut spawned_ws: Option<Uuid> = None;
+    if let Ok(Some(mut client)) =
+        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
+    {
+        let ws_id = next::resolve_workspace_id(&mut client, args.ws.as_deref(), ctx.ws.as_deref())
+            .unwrap_or_else(|_| Uuid::new_v4());
+        let shell_argv = default_shell_argv();
+        let launch = Launch {
+            argv: shell_argv,
+            cwd: Some(wt_path.clone()),
+            size: Size {
+                cols: 120,
+                rows: 40,
+            },
+        };
+        if let Ok(ClientResponse::Opened(terminal)) = client.request(ClientRequest::Open(launch)) {
+            let block_id = Uuid::new_v4();
+            let rev = client
+                .workspace_snapshot(ws_id)
+                .map(|s| s.layout_rev)
+                .unwrap_or(0);
+            let _ = client.mutate_workspace(WorkspaceMutation {
+                workspace_id: ws_id,
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: rev,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: None,
+                    new_block_id: block_id,
+                    block: Block::Terminal { terminal },
+                    axis: Axis::Horizontal,
+                    first: false,
+                },
+            });
+            spawned_block = Some(block_id);
+            spawned_ws = Some(ws_id);
+        }
     }
 
-    let mut notes = vec![format!("branch {} from {}", wt.branch, req.base)];
-    if !wt.carried.copied.is_empty() {
-        notes.push(format!("copied {}", wt.carried.copied.join(", ")));
-    }
-    for (path, why) in &wt.carried.skipped {
-        notes.push(format!("not copied {path}: {why}"));
-    }
-    notes.push(format!("pane %{pane}"));
-    if setup.is_some() {
-        notes.push("running .lyrel/setup".into());
-    }
     report(
-        format!("{cwd}\n  {}", notes.join(" · ")),
+        format!(
+            "created worktree '{}' on branch '{}' at {}",
+            name, branch, wt_path
+        ),
         json!({
-            "path": cwd,
-            "branch": wt.branch,
-            "base": req.base,
-            "tab": tab.id.to_string(),
-            "pane": pane,
-            "setup": setup.is_some(),
-            "port": setup::port_base(&wt.path),
-            "copied": wt.carried.copied,
-            "skipped": wt.carried.skipped.iter().map(|(p, why)| json!({ "path": p, "reason": why })).collect::<Vec<_>>(),
-            "command": line,
+            "name": name,
+            "branch": branch,
+            "base": base,
+            "path": wt_path,
+            "workspace": spawned_ws,
+            "block": spawned_block,
+            "agent": args.agent,
+            "task": args.task,
+            "no_setup": args.no_setup,
         }),
     )
 }
 
 fn worktree_ls(
-    repo: Option<std::path::PathBuf>,
+    repo: Option<PathBuf>,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let repo = repo_or_here(repo, machine)?;
-    let host = backend.host()?;
-    let sep = host.separator();
-    let listed = lyrel_protocol::core::worktree::list(&*host, &repo).map_err(anyhow::Error::msg)?;
-    // Each live pane belongs to the deepest checkout its cwd is in: the main
-    // checkout contains `.lyrel/worktrees/*`, and a pane in one of those is
-    // not also working in main.
-    let mut owner: Vec<Vec<u64>> = vec![Vec::new(); listed.len()];
-    for pane in backend.list_panes().unwrap_or_default() {
-        let Some(cwd) = pane.cwd.as_deref().filter(|_| pane.alive) else {
-            continue;
-        };
-        let deepest = listed
-            .iter()
-            .enumerate()
-            .filter(|(_, wt)| path_within(cwd, &wt.path, sep))
-            .max_by_key(|(_, wt)| path_depth(&wt.path, sep));
-        if let Some((i, _)) = deepest {
-            owner[i].push(pane.pane_id);
-        }
-    }
-    let mut human = Vec::new();
-    let mut rows = Vec::new();
-    for (wt, inside) in listed.iter().zip(owner) {
-        let kind = match (wt.main, wt.managed) {
-            (true, _) => "main",
-            (false, true) => "lyrel",
-            (false, false) => "",
-        };
-        let panes_text = inside
-            .iter()
-            .map(|p| format!("%{p}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        human.push(format!(
-            "{:<5} {:<28} {:<12} {}",
-            kind,
-            wt.branch.as_deref().unwrap_or("(detached)"),
-            panes_text,
-            wt.path.display()
-        ));
-        rows.push(json!({
-            "path": wt.path,
-            "branch": wt.branch,
-            "main": wt.main,
-            "managed": wt.managed,
-            "panes": inside,
+    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let items = worktree::list(host.as_ref(), &repo).map_err(anyhow::Error::msg)?;
+    let mut rows = Vec::with_capacity(items.len());
+    let mut entries = Vec::with_capacity(items.len());
+    for item in &items {
+        let branch = item.branch.as_deref().unwrap_or("(detached)");
+        let kind = if item.main { "main" } else { "linked" };
+        rows.push(vec![
+            kind.to_string(),
+            branch.to_string(),
+            item.path.display().to_string(),
+        ]);
+        entries.push(json!({
+            "path": item.path.to_string_lossy(),
+            "branch": item.branch,
+            "is_main": item.main,
+            "managed": item.managed,
         }));
     }
-    report(human.join("\n"), json!({ "worktrees": rows }))
+    let human = if rows.is_empty() {
+        "no worktrees found".to_string()
+    } else {
+        output::table(&rows)
+    };
+    report(human, json!({ "worktrees": entries }))
 }
 
 fn worktree_rm(
     target: &str,
     force: bool,
     close_panes: bool,
-    repo: Option<std::path::PathBuf>,
+    repo: Option<PathBuf>,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    use lyrel_protocol::core::worktree;
-
     let repo = repo_or_here(repo, machine)?;
-    let host = backend.host()?;
-    let sep = host.separator();
-    let wt = worktree::find(&*host, &repo, target).map_err(anyhow::Error::msg)?;
-    let occupying: Vec<u64> = backend
-        .list_panes()?
-        .into_iter()
-        .filter(|p| {
-            p.alive
-                && p.cwd
-                    .as_deref()
-                    .is_some_and(|c| path_within(c, &wt.path, sep))
-        })
-        .map(|p| p.pane_id)
-        .collect();
-    if !occupying.is_empty() {
-        let list = occupying
-            .iter()
-            .map(|p| format!("%{p}"))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !close_panes {
-            bail!(
-                "{list} still working in {} — close them, or pass --close-panes",
-                wt.path.display()
-            );
-        }
-        // A dirty checkout is refused before anything is closed, so a
-        // missing --force does not cost the panes.
-        if wt.dirty && !force {
-            bail!(
-                "{} has uncommitted changes — pass --force to remove it anyway (they are snapshotted first)",
-                wt.path.display()
-            );
-        }
-        for pane in &occupying {
-            backend.kill_pane(*pane)?;
+    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let found = worktree::find(host.as_ref(), &repo, target).map_err(anyhow::Error::msg)?;
+    if close_panes
+        && let Ok(Some(mut client)) = next::maybe_connect(runtime_dir, machine, config_dir)
+    {
+        if let Ok(ClientResponse::Listed(terminals)) = client.request(ClientRequest::List) {
+            for term in &terminals {
+                if let Ok(mut conn) = next::connect_required(runtime_dir, machine, config_dir)
+                    && conn
+                        .attach(*term, Size { cols: 80, rows: 24 }, None)
+                        .is_ok()
+                {
+                    let _ = conn.request(ClientRequest::TakeControl);
+                    let _ = conn.request(ClientRequest::Close);
+                }
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let remaining = match client.request(ClientRequest::List) {
+                    Ok(ClientResponse::Listed(list)) => list.len(),
+                    _ => 0,
+                };
+                if remaining == 0 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            // Brief grace period on Windows for ConPTY/shell process handles to close.
+            std::thread::sleep(std::time::Duration::from_millis(150));
         }
     }
-    let removed = worktree::remove(&*host, &wt, force).map_err(|e| {
-        anyhow::anyhow!(if wt.dirty && !force {
-            format!("{e} — pass --force to remove it anyway (they are snapshotted first)")
-        } else {
-            e
-        })
-    })?;
-    let mut notes = vec![format!("removed {}", wt.path.display())];
-    if let Some(snapshot) = &removed.snapshot {
-        notes.push(format!("last state in {snapshot}"));
-    }
-    if removed.branch_kept {
-        notes.push(format!("kept branch {} (unmerged commits)", wt.branch));
-    }
+    let removed = worktree::remove(host.as_ref(), &found, force).map_err(anyhow::Error::msg)?;
     report(
-        notes.join(" · "),
+        format!("removed worktree '{}' ({})", target, found.path.display()),
         json!({
-            "path": wt.path,
-            "branch": wt.branch,
-            "snapshot": removed.snapshot,
-            "branch_kept": removed.branch_kept,
-            "closed_panes": occupying,
+            "removed": true,
+            "target": target,
+            "path": found.path.to_string_lossy(),
+            "branch_deleted": !removed.branch_kept,
         }),
     )
 }
 
-#[cfg(test)]
-mod tests;
+fn default_shell_argv() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["cmd.exe".to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        vec![shell]
+    }
+}

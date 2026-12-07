@@ -1,9 +1,9 @@
 'use strict';
 
 const TARGET_JOBS = Object.freeze({
-    'x86_64-unknown-linux-musl': 'lyrel-server musl (x86_64-unknown-linux-musl)',
-    'aarch64-unknown-linux-musl': 'lyrel-server musl (aarch64-unknown-linux-musl)',
-    'aarch64-apple-darwin': 'lyrel-server macOS (aarch64-apple-darwin)'
+    'x86_64-unknown-linux-musl': 'lyrel-next musl (x86_64-unknown-linux-musl)',
+    'aarch64-unknown-linux-musl': 'lyrel-next musl (aarch64-unknown-linux-musl)',
+    'aarch64-apple-darwin': 'lyrel-next macOS (aarch64-apple-darwin)'
 });
 function requireValue(condition, reason) {
     if (!condition) throw Error(reason);

@@ -12,8 +12,8 @@ use gpui_kit::component::{ActiveTheme as _, RopeExt as _, Sizable as _, h_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{Anchor, AnyElement, Context, Entity, WeakEntity, Window, div, px};
 use lsp_types::Position;
-use lyrel_core::core::lsp::LspActivationMode;
-use lyrel_core::host::SharedHost;
+use lyrel_foundation::core::lsp::LspActivationMode;
+use lyrel_host::SharedHost;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 use lyrel_ui_base::notification_history::NotificationWindowExt as _;
 
@@ -211,7 +211,7 @@ impl EditorPanelState {
     /// Snapshot all open buffers on `host_id` for off-thread Instant Navigation.
     pub(crate) fn instant_nav_open_buffers(
         &self,
-        host_id: lyrel_core::host::HostId,
+        host_id: lyrel_host::HostId,
         cx: &gpui_kit::App,
     ) -> Vec<crate::instant_nav::OpenBufferSnapshot> {
         self.lsp_files()
@@ -268,7 +268,7 @@ impl EditorPanelState {
             return;
         }
         // Not open: the column is converted against the file on `host` off the UI thread.
-        let read_host = host.unwrap_or_else(lyrel_core::host::local::new);
+        let read_host = host.unwrap_or_else(lyrel_host::local::new);
         let open_host = read_host.clone();
         let read_from = path.clone();
         let line = position.line as usize;

@@ -1,4 +1,4 @@
-# 在仓库根目录运行：& ./.github/scripts/bundle-windows.ps1 <target-triple> <arch-label>
+﻿# 在仓库根目录运行：& ./.github/scripts/bundle-windows.ps1 <target-triple> <arch-label>
 # Package the release binary twice from one staged payload:
 #   dist/lyrel-<version>-windows-<arch>.zip        portable (unzip anywhere)
 #   dist/lyrel-<version>-windows-<arch>-setup.exe  Inno Setup installer
@@ -64,10 +64,10 @@ Copy-PinnedConptyFiles -Directory $Stage -Files $ConptyFiles
 # The release archive checksum authenticates the target pin at the package root.
 Copy-Item 'assets/windows/conpty/manifest.json' "$Stage/ConPTY-manifest.json"
 
-# WSL 只使用随包提供的同架构 Linux musl server，不回退下载。
-# 包内路径必须是 server/<asset>，与 daemon::install::wsl 的发现契约一致。
+# WSL 只使用随包提供的同架构 Linux musl Next runtime + holder 归档，不回退下载。
+# 包内路径必须是 server/<asset>，与 lyrel-host::install::wsl 的发现契约一致。
 $ServerAsset = @{
-    'x86_64-pc-windows-msvc'  = 'lyrel-server-linux-x86_64-musl'
+    'x86_64-pc-windows-msvc'  = 'lyrel-next-linux-x86_64-musl.zip'
 }[$Target]
 if (-not $ServerAsset) { throw "no bundled WSL server asset known for $Target" }
 $ServerSrc = "bundled-server/$ServerAsset"
@@ -76,11 +76,13 @@ if (-not (Test-Path -LiteralPath $ServerSrc -PathType Leaf)) {
 }
 New-Item -ItemType Directory -Force -Path "$Stage/server" | Out-Null
 Copy-Item $ServerSrc "$Stage/server/$ServerAsset"
-# Keep the helpers under the existing managed server tree. The preceding
-# portable updater already recognizes that root.
-New-Item -ItemType Directory -Force -Path "$Stage/server/next" | Out-Null
+# Deploy Next helper executables into a versioned subdirectory under
+# server/next/<version>/ so live lyrel-holder.exe processes remain running and
+# image-locked in their previous generation during in-place upgrades.
+$NextHelperDir = "$Stage/server/next/$Version"
+New-Item -ItemType Directory -Force -Path $NextHelperDir | Out-Null
 foreach ($Helper in 'lyrel-runtime.exe', 'lyrel-holder.exe') {
-    Copy-Item "target/$Target/release/$Helper" "$Stage/server/next/$Helper"
+    Copy-Item "target/$Target/release/$Helper" "$NextHelperDir/$Helper"
 }
 Write-Host "OK bundled $ServerAsset"
 

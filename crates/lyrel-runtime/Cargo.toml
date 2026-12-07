@@ -5,18 +5,18 @@ edition.workspace = true
 publish = false
 
 [features]
-default = ["next-format-v2", "logical-handover"]
-next-format-v2 = []
+default = ["logical-handover"]
 logical-handover = []
 cold-test-hooks = []
 
 [dependencies]
 aes-gcm = { version = "=0.11.1", features = ["zeroize"] }
 anyhow.workspace = true
+log.workspace = true
 getrandom = "0.4.3"
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
 lyrel-sftp = { path = "../lyrel-sftp" }
 lyrel-tsp = { path = "../lyrel-tsp" }
 lyrel-luau = { path = "../lyrel-luau" }
@@ -29,6 +29,7 @@ sha2 = "0.11.1"
 base64 = "0.22"
 subtle = "2"
 russh = "=0.65.1"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
 tokio = { version = "1.53.3", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 
 [target.'cfg(unix)'.dependencies]

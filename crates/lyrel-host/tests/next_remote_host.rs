@@ -1,0 +1,271 @@
+//! Real-process integration tests for [`NextRemoteHost`] against a live
+//! `lyrel-runtime` process over Next v4 multiplexed `CONTROL` + 16 KiB `BULK`
+//! streaming.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use lyrel_host::sqlite::{SqliteCancel, SqliteCellRead, SqliteQuery, SqliteValue};
+use lyrel_host::{
+    ContentLimits, ContentQuery, DocumentVersion, DocumentWrite, Host, HostId, NextRemoteHost,
+    WriteBaseline,
+};
+use lyrel_transport::PUSH_ENDPOINT;
+
+fn sibling_bin(name: &str) -> PathBuf {
+    let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            let candidate = ancestor.join(&bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    for profile in ["debug", "release"] {
+        if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+            let candidate = Path::new(&target_dir).join(profile).join(&bin_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        let candidate = workspace_root.join("target").join(profile).join(&bin_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!("expected {name} binary (build with `-p lyrel-runtime -p lyrel-holder` first)");
+}
+
+struct LiveRuntime {
+    child: Child,
+    state_dir: PathBuf,
+    _temp: tempfile::TempDir,
+}
+
+impl LiveRuntime {
+    fn spawn() -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state_dir = temp.path().join("state");
+        let runtime_bin = sibling_bin("lyrel-runtime");
+        let holder_bin = sibling_bin("lyrel-holder");
+        let mut child = Command::new(&runtime_bin)
+            .arg(&state_dir)
+            .arg(&holder_bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lyrel-runtime");
+
+        let endpoint_file = state_dir.join(PUSH_ENDPOINT);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !endpoint_file.is_file() {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                let mut err = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err);
+                }
+                panic!("lyrel-runtime exited prematurely with {status}: {err}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lyrel-runtime did not publish {PUSH_ENDPOINT} in time"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        Self {
+            child,
+            state_dir,
+            _temp: temp,
+        }
+    }
+
+    fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+}
+
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn next_remote_host_file_read_write_bulk_and_conditional_save() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
+            .expect("connect NextRemoteHost");
+
+    // 1. Small write_file + read_file + stat + read_dir
+    let file = work.path().join("hello.txt");
+    let meta = host.write_file(&file, b"hello next").expect("write_file");
+    assert_eq!(meta.len, 10);
+    assert_eq!(host.read_file(&file, 1024).unwrap(), b"hello next");
+    assert_eq!(host.stat(&file).unwrap().len, 10);
+    let entries = host.read_dir(work.path(), None).unwrap();
+    assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+
+    // 2. Large (> 80 KiB) file streamed across multiple 16 KiB BULK fragments
+    let large_path = work.path().join("large.bin");
+    let large_payload: Vec<u8> = (0..(96 * 1024)).map(|i| (i % 251) as u8).collect();
+    host.write_file(&large_path, &large_payload)
+        .expect("write_file large over BULK");
+    let round_trip = host
+        .read_file(&large_path, 1024 * 1024)
+        .expect("read_file large over BULK");
+    assert_eq!(round_trip, large_payload);
+
+    // 3. Conditional save (write_document): Missing -> Saved -> Version -> Saved -> Conflict -> Overwrite
+    let doc = work.path().join("doc.md");
+    let v1_bytes = b"version one\n";
+    let saved1 = host
+        .write_document(&doc, v1_bytes, WriteBaseline::Missing)
+        .expect("write_document Missing");
+    let v1 = match saved1 {
+        DocumentWrite::Saved { version, .. } => {
+            assert_eq!(version, DocumentVersion::of_bytes(v1_bytes));
+            version
+        }
+        other => panic!("expected Saved, got {other:?}"),
+    };
+
+    // Missing baseline now conflicts
+    let conflict_missing = host
+        .write_document(&doc, b"nope", WriteBaseline::Missing)
+        .expect("write_document Missing conflict");
+    assert!(matches!(conflict_missing, DocumentWrite::Conflict { .. }));
+
+    // Matching version baseline succeeds
+    let v2_bytes = b"version two\n";
+    let saved2 = host
+        .write_document(&doc, v2_bytes, WriteBaseline::Version(v1))
+        .expect("write_document Version");
+    assert!(matches!(saved2, DocumentWrite::Saved { .. }));
+    assert_eq!(host.read_file(&doc, 1024).unwrap(), v2_bytes);
+
+    // Stale v1 baseline conflicts
+    let stale = host
+        .write_document(&doc, b"stale write", WriteBaseline::Version(v1))
+        .expect("write_document stale conflict");
+    assert!(matches!(stale, DocumentWrite::Conflict { .. }));
+    assert_eq!(host.read_file(&doc, 1024).unwrap(), v2_bytes);
+
+    // Explicit Overwrite succeeds
+    let v3_bytes = b"version three\n";
+    let overwritten = host
+        .write_document(&doc, v3_bytes, WriteBaseline::Overwrite)
+        .expect("write_document Overwrite");
+    assert!(matches!(overwritten, DocumentWrite::Saved { .. }));
+    assert_eq!(host.read_file(&doc, 1024).unwrap(), v3_bytes);
+}
+
+#[test]
+fn next_remote_host_content_search() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-search"), rt.state_dir())
+            .expect("connect NextRemoteHost");
+
+    host.create_dir(&work.path().join("src"), false).unwrap();
+    host.write_file(
+        &work.path().join("src").join("alpha.rs"),
+        b"fn main() {\n    println!(\"needle_token_42\");\n}\n",
+    )
+    .unwrap();
+    host.write_file(
+        &work.path().join("src").join("beta.rs"),
+        b"fn helper() -> i32 { 7 }\n",
+    )
+    .unwrap();
+
+    let query = ContentQuery {
+        pattern: "needle_token_42".into(),
+        ..ContentQuery::default()
+    };
+    let results = host
+        .search_content(
+            &[work.path().to_path_buf()],
+            &query,
+            &ContentLimits::default(),
+        )
+        .expect("search_content");
+    assert_eq!(results.hits.len(), 1);
+    assert!(results.hits[0].path.ends_with("alpha.rs"));
+    assert_eq!(results.hits[0].line, 2);
+}
+
+#[test]
+fn next_remote_host_sqlite_inspection() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let db_path = work.path().join("inspect.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, label TEXT);\
+             INSERT INTO items VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');",
+        )
+        .unwrap();
+    }
+
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-sqlite"), rt.state_dir())
+            .expect("connect NextRemoteHost");
+
+    let cancel = SqliteCancel::default();
+    let opened = host.sqlite_open(&db_path, &cancel).expect("sqlite_open");
+    assert_eq!(opened.objects.len(), 1);
+    assert_eq!(opened.objects[0].name, "items");
+
+    let cols = host
+        .sqlite_columns(opened.view, "items", &cancel)
+        .expect("sqlite_columns");
+    assert_eq!(cols.names, vec!["id", "label"]);
+
+    let query = SqliteQuery {
+        table: "items".into(),
+        columns: cols.names,
+        order: cols.order,
+        ..SqliteQuery::default()
+    };
+    let count = host
+        .sqlite_count(opened.view, &query, &cancel)
+        .expect("sqlite_count");
+    assert_eq!(count, 3);
+
+    let page = host
+        .sqlite_page(opened.view, &query, &cancel)
+        .expect("sqlite_page");
+    assert_eq!(page.rows.len(), 3);
+
+    let cell = host
+        .sqlite_value(
+            opened.view,
+            &query,
+            SqliteCellRead {
+                row: 1,
+                column: 1,
+                offset: 0,
+                max_bytes: 1024,
+            },
+            &cancel,
+        )
+        .expect("sqlite_value");
+    match cell {
+        SqliteValue::Text { preview, .. } => assert_eq!(preview, b"beta"),
+        other => panic!("expected Text('beta'), got {other:?}"),
+    }
+
+    host.sqlite_close(opened.view);
+}

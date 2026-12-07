@@ -21,7 +21,6 @@ use uuid::Uuid;
 
 pub use frame::{PRIVATE, PUBLIC};
 
-pub const ENDPOINT: &str = "terminal-runtime-v1.json";
 pub const PUSH_ENDPOINT: &str = "terminal-runtime-v2.json";
 pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
 const TIMEOUT: Duration = Duration::from_secs(3);
@@ -30,25 +29,6 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 pub struct Endpoint {
     pub address: SocketAddr,
     pub key: [Uuid; 2],
-}
-
-/// A v1 advertisement with an optional, separately authenticated v2 address.
-/// Older launchers can deserialize it as an ordinary Endpoint.
-#[derive(Serialize, Deserialize)]
-pub struct PublicEndpoints {
-    #[serde(flatten)]
-    pub legacy: Endpoint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub push: Option<Endpoint>,
-}
-
-/// A v1 endpoint for adjacent rollback and a separately authenticated v2 endpoint.
-#[derive(Serialize, Deserialize)]
-pub struct HolderEndpoints {
-    #[serde(flatten)]
-    pub legacy: Endpoint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub holder_v2: Option<Endpoint>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -65,10 +45,6 @@ impl Endpoint {
             address,
             key: [Uuid::new_v4(), Uuid::new_v4()],
         }
-    }
-
-    pub fn runtime(state: &Path) -> io::Result<Self> {
-        serde_json::from_slice(&std::fs::read(state.join(ENDPOINT))?).map_err(io::Error::other)
     }
 
     pub fn push_runtime(state: &Path) -> io::Result<Self> {
@@ -88,7 +64,7 @@ impl Endpoint {
                         | io::ErrorKind::ConnectionAborted
                 ) =>
             {
-                self.connect_push_version(lyrel_wire::push::VERSION_V2)
+                self.connect_push_version(lyrel_wire::push::VERSION_V3)
             }
             Err(error) => Err(error),
         }
@@ -97,7 +73,7 @@ impl Endpoint {
     pub fn connect_push_version(&self, version: u16) -> io::Result<Mux> {
         if !matches!(
             version,
-            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -118,7 +94,7 @@ impl Endpoint {
         let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
         if !matches!(
             version,
-            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

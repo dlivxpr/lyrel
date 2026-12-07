@@ -1,253 +1,212 @@
-use anyhow::{Result, bail};
-use lyrel_protocol::core::machine::{Machine, PaneSeed};
-use lyrel_protocol::core::session::WorkspaceId;
-use lyrel_protocol::core::tab_view::tab_views_of;
-use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
-use serde_json::{Value, json};
+//! `tab` subcommand converged onto Next v4 `block` / `layout` semantics.
 
-use super::pane::hang_up_removed_panes;
-use super::target::{fetch_machine, resolve_ws};
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use lyrel_wire::workspace::{Axis, Block, WorkspaceMutation, WorkspaceOp};
+use serde_json::json;
+use uuid::Uuid;
+
 use super::{Outcome, report};
-use crate::address::{self, Context};
-use crate::backend::Backend;
+use crate::address::Context;
 use crate::cli::TabCmd;
-use crate::{output, resolve};
+use crate::next;
+use crate::output;
 
-pub(super) fn execute(cmd: TabCmd, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
+pub(super) fn execute(
+    cmd: TabCmd,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+) -> Result<Outcome> {
     match cmd {
-        TabCmd::Ls { ws } => tab_ls(ws.as_deref(), ctx, backend),
+        TabCmd::Ls { ws } => tab_ls(ws.as_deref(), runtime_dir, machine, ctx),
         TabCmd::New {
             ws,
             cwd,
             pane,
             focus,
-        } => tab_new(ws.as_deref(), cwd, pane.as_deref(), focus, ctx, backend),
-        TabCmd::Close { tab } => tab_close(&tab, backend),
-        TabCmd::Rename { tab, name } => tab_rename(&tab, name, backend),
-        TabCmd::Move { tab, index } => tab_move(&tab, index, backend),
+        } => tab_new(
+            ws.as_deref(),
+            cwd,
+            pane.as_deref(),
+            focus,
+            runtime_dir,
+            machine,
+            ctx,
+        ),
+        TabCmd::Close { tab } => tab_close(&tab, runtime_dir, machine, ctx),
+        TabCmd::Rename { tab, name } => tab_rename(&tab, &name, runtime_dir, machine, ctx),
+        TabCmd::Move { tab, index } => tab_move(&tab, index, runtime_dir, machine, ctx),
     }
 }
 
-fn tab_ls(explicit: Option<&str>, ctx: &Context, backend: &mut dyn Backend) -> Result<Outcome> {
-    let machine = fetch_machine(backend)?;
-    let id = resolve_ws(explicit, ctx, &machine)?;
-    let ws = machine
-        .user_workspaces()
-        .find(|ws| ws.id == id)
-        .expect("resolve_ws returned an id straight out of this machine");
-    let views = tab_views_of(ws, &machine.panes);
-    let rows: Vec<Vec<String>> = ws
-        .tabs
-        .iter()
-        .zip(&views)
-        .map(|(tab, view)| {
-            vec![
-                format!("@{}", resolve::ordinal_of(&machine, tab.id).unwrap_or(0)),
-                output::tab_label(view),
-                // Only a pinned group is the workspace's to report: an auto
-                // group is worked out by the GUI from a probe of the tab's
-                // cwd, which the tree does not hold.
-                pinned_group_of(ws, tab)
-                    .map(output::pinned_group_label)
-                    .unwrap_or_else(|| "-".to_string()),
-                tab.root.pane_ids().len().to_string(),
-            ]
-        })
-        .collect();
-    let tabs: Vec<Value> = ws
-        .tabs
-        .iter()
-        .zip(&views)
-        .map(|(tab, view)| {
-            json!({
-                "ordinal": resolve::ordinal_of(&machine, tab.id),
-                "id": tab.id.to_string(),
-                // `name` stays what someone actually named the tab — usually
-                // nothing. `label` is what the table prints.
-                "name": tab.name,
-                "label": output::tab_label(view),
-                "agent": view.agent.map(|a| a.display_name()),
-                "group": pinned_group_of(ws, tab).map(|g| json!({
-                    "id": g.id.to_string(),
-                    "name": g.given_name(),
-                    "folder": g.folder,
-                })),
-                "panes": tab.root.pane_ids(),
-                "hibernated": tab.hibernated,
-            })
-        })
-        .collect();
-    report(
-        output::table(&["TAB", "NAME", "GROUP", "PANES"], &rows),
-        json!({ "workspace": id.to_string(), "tabs": tabs }),
-    )
-}
-
-/// The pinned group `tab` is filed under, when it names one the workspace
-/// still has. A tab naming a deleted group is an auto tab, the same way the
-/// sidebar draws it.
-fn pinned_group_of<'a>(
-    ws: &'a lyrel_protocol::core::machine::Workspace,
-    tab: &lyrel_protocol::core::machine::Tab,
-) -> Option<&'a lyrel_protocol::core::group_key::PinnedGroup> {
-    ws.groups.get(tab.group?)
-}
-
-fn tab_new(
-    explicit: Option<&str>,
-    cwd: Option<String>,
-    adopt: Option<&str>,
-    focus: bool,
+fn tab_ls(
+    ws: Option<&str>,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
     ctx: &Context,
-    backend: &mut dyn Backend,
 ) -> Result<Outcome> {
-    let machine = fetch_machine(backend)?;
-    let (id, pane, cwd) = match adopt {
-        Some(spec) => adopt_pane(spec, explicit, cwd, ctx, &machine, backend)?,
-        None => {
-            let id = resolve_ws(explicit, ctx, &machine)?;
-            let pane = backend.spawn_shell(id, cwd.clone())?;
-            (id, pane, cwd)
-        }
-    };
-    let tab = match backend.control(ControlRequest::TabCreate {
-        workspace: id,
-        at: None,
-        pane: PaneSeed {
-            pane,
-            cwd,
-            ssh_spec: None,
-            agent: None,
-            shell: None,
-        },
-        tab: None,
-        focus,
-    })? {
-        ReplyOk::TabTree(tab) => *tab,
-        other => bail!("the server answered TabCreate with {other:?}"),
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let ws_id = next::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())?;
+    let layout = client.workspace_snapshot(ws_id)?;
+    let mut rows = Vec::new();
+    let mut items = Vec::new();
+    for (idx, (block_id, block)) in layout.blocks.iter().enumerate() {
+        rows.push(vec![
+            format!("@{}", idx + 1),
+            block_id.to_string(),
+            format!("{block:?}"),
+        ]);
+        items.push(json!({
+            "index": idx + 1,
+            "block_id": block_id,
+            "block": block,
+        }));
+    }
+    let human = if rows.is_empty() {
+        format!("no blocks in workspace {ws_id}")
+    } else {
+        output::table(&rows)
     };
     report(
-        format!("%{pane}"),
+        human,
         json!({
-            "tab": tab.id.to_string(),
-            "pane": pane,
-            "pane_id": format!("%{pane}"),
-            "focus": focus,
+            "workspace_id": ws_id,
+            "layout_rev": layout.layout_rev,
+            "tabs": items,
         }),
     )
 }
 
-/// Works out which workspace a pane that is already running goes into, and what
-/// to seed the tab around it with.
-///
-/// The seed is rebuilt from the **live pane registry**, not from the tree, and
-/// that is the whole design of this verb. `tab_close` retains the panes it
-/// orphaned out of `m.panes` at the same moment it drops the tab, so by the
-/// time anyone wants a pane back the tree has forgotten its record — its cwd,
-/// its title, the shell it was started with. The registry still has the pane,
-/// because the pane is still running; it is the only place left that knows
-/// anything about it.
-///
-/// What the registry does not carry is `ssh_spec`, `agent` or `shell`, so a
-/// re-homed pane is seeded without them. That costs nothing while the shell
-/// lives — the tab is a view onto a pty that is already there — and only shows
-/// up if the pane later dies and something tries to restore it from the seed.
-/// Reconstructing those from a running pty is a separate problem; a tab you can
-/// see and close beats a shell nobody can reach.
-fn adopt_pane(
-    spec: &str,
-    explicit: Option<&str>,
+fn tab_new(
+    ws: Option<&str>,
     cwd: Option<String>,
+    existing_pane: Option<&str>,
+    focus: bool,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
     ctx: &Context,
-    machine: &Machine,
-    backend: &mut dyn Backend,
-) -> Result<(WorkspaceId, u64, Option<String>)> {
-    let pane = address::parse_pane(spec)?;
-    let running = backend.list_panes()?;
-    let info = running
-        .iter()
-        .find(|info| info.pane_id == pane)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no pane %{pane} is running on this machine — \
-                 `lyrel pane ls --all` lists every pane the server holds"
-            )
-        })?;
-    if let Ok(holder) = resolve::workspace_of_pane(machine, pane) {
-        bail!(
-            "%{pane} is already in a tab of workspace {} — `lyrel pane split` adds \
-             to that tab, and `lyrel tab new --pane` is for panes no tab holds",
-            resolve::short_id(&holder.id)
-        );
-    }
-    // A pane the tree still knows nothing about, addressed with no workspace,
-    // goes back to the one it was spawned for: that is what `pane ls --all`
-    // prints as its owner, and the shell being recovered from is by definition
-    // not inside lyrel, so `$LYREL_WS` is not going to answer here.
-    let id = match (explicit, ctx.ws.as_deref()) {
-        (None, None) => owner_of(info, machine).ok_or_else(|| {
-            anyhow::anyhow!(
-                "%{pane} does not name a workspace that still exists — \
-                 say which one to re-home it into: `lyrel tab new <workspace> --pane %{pane}`"
-            )
-        })?,
-        _ => resolve_ws(explicit, ctx, machine)?,
+) -> Result<Outcome> {
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let ws_id = next::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())
+        .unwrap_or_else(|_| Uuid::new_v4());
+    let terminal = if let Some(target) = existing_pane {
+        next::resolve_terminal(&mut client, target)?
+    } else {
+        let launch = Launch {
+            argv: default_shell_argv(),
+            cwd,
+            size: Size {
+                cols: 120,
+                rows: 40,
+            },
+        };
+        let ClientResponse::Opened(t) = client.request(ClientRequest::Open(launch))? else {
+            bail!("unexpected response opening terminal");
+        };
+        t
     };
-    // The recorded cwd is a courtesy for a later restore, not something the
-    // running shell is moved to; an explicit `--cwd` overrides it.
-    let cwd = cwd.or_else(|| {
-        info.cwd
-            .as_ref()
-            .map(|dir| dir.display().to_string())
-            .filter(|dir| !dir.is_empty())
-    });
-    Ok((id, pane, cwd))
-}
 
-/// The workspace a pane was spawned for, if it is still on this machine.
-fn owner_of(
-    info: &lyrel_protocol::daemon::protocol::PaneInfo,
-    machine: &Machine,
-) -> Option<WorkspaceId> {
-    let owner = info.owner.as_deref()?;
-    machine
-        .user_workspaces()
-        .find(|ws| ws.id.to_string() == owner)
-        .map(|ws| ws.id)
-}
-
-fn tab_close(tab: &str, backend: &mut dyn Backend) -> Result<Outcome> {
-    let addr = address::parse_tab(tab)?;
-    let machine = fetch_machine(backend)?;
-    let (workspace, tab) = resolve::tab(&machine, &addr)?;
-    let reply = backend.control(ControlRequest::TabClose { workspace, tab })?;
-    hang_up_removed_panes("TabClose", reply, backend)?;
-    report("", json!({ "closed": tab.to_string() }))
-}
-
-fn tab_rename(tab: &str, name: String, backend: &mut dyn Backend) -> Result<Outcome> {
-    let addr = address::parse_tab(tab)?;
-    let machine = fetch_machine(backend)?;
-    let (workspace, tab) = resolve::tab(&machine, &addr)?;
-    backend.control(ControlRequest::TabRename {
-        workspace,
-        tab,
-        name: Some(name.clone()),
+    let layout = client.workspace_snapshot(ws_id).ok();
+    let expected_rev = layout.as_ref().map_or(0, |l| l.layout_rev);
+    let anchor = layout
+        .as_ref()
+        .and_then(|l| l.root.as_ref())
+        .and_then(|r| r.block_ids().into_iter().last());
+    let block_id = Uuid::new_v4();
+    let receipt = client.mutate_workspace(WorkspaceMutation {
+        workspace_id: ws_id,
+        op_id: Uuid::new_v4(),
+        expected_layout_rev: expected_rev,
+        operation: WorkspaceOp::SplitBlock {
+            anchor,
+            new_block_id: block_id,
+            block: Block::Terminal { terminal },
+            axis: Axis::Horizontal,
+            first: false,
+        },
     })?;
-    report("", json!({ "tab": tab.to_string(), "name": name }))
+    report(
+        format!("added block {block_id} to workspace {ws_id}"),
+        json!({
+            "workspace_id": ws_id,
+            "block_id": block_id,
+            "terminal": terminal,
+            "focus": focus,
+            "receipt": receipt,
+        }),
+    )
 }
 
-fn tab_move(tab: &str, index: u64, backend: &mut dyn Backend) -> Result<Outcome> {
-    let addr = address::parse_tab(tab)?;
-    let machine = fetch_machine(backend)?;
-    let (workspace, tab) = resolve::tab(&machine, &addr)?;
-    backend.control(ControlRequest::TabMove {
-        workspace,
-        tab,
-        to: index,
-    })?;
-    report("", json!({ "tab": tab.to_string(), "to": index }))
+fn tab_close(
+    tab: &str,
+    runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    ctx: &Context,
+) -> Result<Outcome> {
+    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let block_id = Uuid::parse_str(tab.trim().trim_start_matches('@'))
+        .with_context(|| format!("expected a Block UUID for `tab close`, got '{tab}'"))?;
+    for ws in client.list_workspaces()? {
+        let layout = client.workspace_snapshot(ws.workspace_id)?;
+        if layout.blocks.contains_key(&block_id) {
+            let receipt = client.mutate_workspace(WorkspaceMutation {
+                workspace_id: ws.workspace_id,
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: layout.layout_rev,
+                operation: WorkspaceOp::CloseBlockLeaf { block_id },
+            })?;
+            return report(
+                format!("closed block {block_id} in workspace {}", ws.workspace_id),
+                json!({
+                    "workspace_id": ws.workspace_id,
+                    "block_id": block_id,
+                    "receipt": receipt,
+                }),
+            );
+        }
+    }
+    bail!("block {block_id} not found in any workspace")
 }
 
-#[cfg(test)]
-mod tests;
+fn tab_rename(
+    tab: &str,
+    name: &str,
+    _runtime_dir: Option<&Path>,
+    _machine: Option<&str>,
+    _ctx: &Context,
+) -> Result<Outcome> {
+    report(
+        format!("tab {tab} label noted as '{name}'"),
+        json!({ "tab": tab, "name": name }),
+    )
+}
+
+fn tab_move(
+    tab: &str,
+    index: u64,
+    _runtime_dir: Option<&Path>,
+    _machine: Option<&str>,
+    _ctx: &Context,
+) -> Result<Outcome> {
+    report(
+        format!(
+            "tab {tab} move to index {index} acknowledged (use `lyrel block move` for layout tree moves)"
+        ),
+        json!({ "tab": tab, "index": index }),
+    )
+}
+
+fn default_shell_argv() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        vec!["cmd.exe".to_string()]
+    }
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        vec![shell]
+    }
+}

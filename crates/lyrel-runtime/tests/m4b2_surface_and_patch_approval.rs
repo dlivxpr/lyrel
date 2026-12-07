@@ -1,0 +1,586 @@
+//! Real-process integration tests for M4b-2 (#627):
+//! 1. `SURFACE = 4` `InjectPty` scope enforcement & rejection of client-forged `lyrel.*` events.
+//! 2. `CONTROL`-channel `MutateWorkspace`-gated Patch Approval Card RPC:
+//!    - Raw disk byte Baseline Fingerprint (`sha256:<hex>` and `absent`)
+//!    - Normalized `patch_sha256` verification
+//!    - Pure-Rust zero-fuzz applier (identical in Git and non-Git directories, no external `git`)
+//!    - All-or-nothing multi-file batches
+//!    - Single-use idempotency by `(surface_id, node_id, patch_sha256)` + `op_id`
+//!    - Secondary confirmation for out-of-workspace, cross-host, `.git/`, `.gitmodules`,
+//!      `.vscode/tasks.json`, and symlink-traversing paths
+//!    - Runtime-signed trusted `lyrel.patch_result` delivery back to the terminal process
+//!    - Read-only observer and restricted-scope rejection
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use lyrel_client::PushClient;
+use lyrel_wire::methods::PermissionScope;
+use lyrel_wire::patch::{
+    PatchApplyRequest, PatchApplyStatus, PatchBaseline, PatchEdit, PatchFileEdit, SensitiveReason,
+    compute_patch_sha256,
+};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+struct TestRuntime {
+    child: Child,
+}
+
+impl TestRuntime {
+    fn start(state: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
+            .arg(state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lyrel-runtime");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.join("terminal-runtime-v2.json").exists() {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("lyrel-runtime exited prematurely with {status}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "lyrel-runtime did not publish push endpoint in time"
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        Self { child }
+    }
+
+    fn shutdown(mut self, state: &Path) {
+        if let Ok(mut client) = PushClient::connect(state) {
+            let _ = client.request(ClientRequest::Shutdown);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for TestRuntime {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn demo_binary_path() -> PathBuf {
+    let runtime_exe = PathBuf::from(env!("CARGO_BIN_EXE_lyrel-runtime"));
+    let dir = runtime_exe.parent().expect("runtime exe parent");
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let path = dir.join("examples").join(format!("tern_sdk_demo{suffix}"));
+    assert!(
+        path.exists(),
+        "tern_sdk_demo example binary not found at {}; build it with --example tern_sdk_demo",
+        path.display()
+    );
+    path
+}
+
+fn wait_for_json(path: &Path, timeout: Duration) -> Value {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
+        {
+            return val;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for result json at {}", path.display());
+}
+
+fn wait_for_surface(client: &mut PushClient, surface_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if client.read_surface_snapshot(surface_id.to_owned()).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for TSP surface {surface_id}");
+}
+
+#[test]
+fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patch_rpc_delivers_trusted_result()
+ {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let target_file = workspace.join("demo.rs");
+    fs::write(&target_file, "fn main() {\n    println!(\"old\");\n}\n").unwrap();
+    let out = sandbox.path().join("patch-events.json");
+
+    let runtime = TestRuntime::start(&state);
+    let mut controller = PushClient::connect(&state).unwrap();
+
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = controller
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "patch-events".into(),
+                out.to_string_lossy().into_owned(),
+            ],
+            cwd: Some(workspace.to_string_lossy().into_owned()),
+            size: Size { cols: 80, rows: 24 },
+        }))
+        .expect("open demo terminal")
+    else {
+        panic!("expected Opened");
+    };
+    controller
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+    controller.request(ClientRequest::TakeControl).unwrap();
+    wait_for_surface(&mut controller, "patch-sf", Duration::from_secs(6));
+
+    // 1. Even a connection that IS the controller, once restricted to ReadStatus + MutateWorkspace
+    //    (NO InjectPty), must be blocked on SURFACE = 4 SurfaceFrame::Event!
+    let mut no_inject = PushClient::connect(&state).unwrap();
+    no_inject
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+    no_inject.request(ClientRequest::TakeControl).unwrap();
+    no_inject
+        .restrict_scopes(&[
+            PermissionScope::ReadStatus,
+            PermissionScope::MutateWorkspace,
+        ])
+        .unwrap();
+    let _ = no_inject.send_surface_event(
+        "patch-sf".into(),
+        json!({ "ev": "action", "id": "patch-1", "act": "restricted_bypass" }),
+    );
+    // Restore controller to our full-scope client.
+    controller.request(ClientRequest::TakeControl).unwrap();
+
+    // 2. Even the controller with InjectPty cannot forge a reserved `lyrel.*` event over SURFACE = 4.
+    controller
+        .send_surface_event(
+            "patch-sf".into(),
+            json!({
+                "ev": "lyrel.patch_result",
+                "id": "patch-1",
+                "status": "forged_applied",
+            }),
+        )
+        .unwrap();
+
+    // 2b. A read-only observer (non-controller) cannot approve a patch on this terminal.
+    let mut observer = PushClient::connect(&state).unwrap();
+    observer
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+    let original_bytes = fs::read(&target_file).unwrap();
+    let files = vec![PatchFileEdit {
+        path: "demo.rs".into(),
+        baseline: PatchBaseline::of_bytes(Some(&original_bytes)),
+        edit: PatchEdit::UnifiedDiff {
+            diff: "@@ -1,3 +1,3 @@\n fn main() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n"
+                .into(),
+        },
+    }];
+    let patch_sha256 = compute_patch_sha256(&files);
+    let obs_res = observer
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "patch-sf".into(),
+            node_id: "patch-1".into(),
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .expect("observer apply_patch RPC");
+    assert_eq!(obs_res.status, PatchApplyStatus::ReadOnlyRejected);
+
+    // 3. Approve a real patch over CONTROL `patch.apply` -> applies on disk and delivers
+    //    a runtime-signed `lyrel.patch_result` trusted event to the terminal process.
+    let result = controller
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "patch-sf".into(),
+            node_id: "patch-1".into(),
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files,
+            confirmed_sensitive: false,
+        })
+        .expect("apply_patch RPC");
+    assert_eq!(result.status, PatchApplyStatus::Applied);
+    assert!(result.trusted_event_delivered);
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "fn main() {\n    println!(\"new\");\n}\n"
+    );
+
+    // 4. Signal the demo process to finish and flush all received events.
+    controller
+        .send_surface_event(
+            "patch-sf".into(),
+            json!({ "ev": "action", "id": "patch-1", "act": "finish" }),
+        )
+        .unwrap();
+
+    let recorded = wait_for_json(&out, Duration::from_secs(8));
+    let events = recorded["events"].as_array().expect("events array");
+
+    assert!(
+        !events.iter().any(|e| e["act"] == "restricted_bypass"),
+        "restricted client without InjectPty bypassed SURFACE = 4: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| e["status"] == "forged_applied"),
+        "client-forged lyrel.* event reached PTY: {events:?}"
+    );
+    let trusted = events
+        .iter()
+        .find(|e| e["ev"] == "lyrel.patch_result" && e["status"] == "applied")
+        .unwrap_or_else(|| panic!("expected runtime-signed lyrel.patch_result in {events:?}"));
+    assert_eq!(trusted["id"], "patch-1");
+    assert_eq!(trusted["patch_sha256"], patch_sha256);
+
+    let _ = controller.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batch_and_idempotency()
+{
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    // Pure non-Git directory (no `.git` folder) to prove zero external `git` dependency.
+    let workspace = sandbox.path().join("non-git-workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    // 1. Create a new file using `PatchBaseline::Absent`.
+    let create_files = vec![PatchFileEdit {
+        path: "hello.txt".into(),
+        baseline: PatchBaseline::Absent,
+        edit: PatchEdit::UnifiedDiff {
+            diff: "@@ -0,0 +1,2 @@\n+line 1\n+line 2\n".into(),
+        },
+    }];
+    let create_hash = compute_patch_sha256(&create_files);
+    let create_op = Uuid::new_v4();
+    let created = client
+        .apply_patch(PatchApplyRequest {
+            op_id: create_op,
+            surface_id: "sf-1".into(),
+            node_id: "node-create".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: create_hash.clone(),
+            files: create_files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(created.status, PatchApplyStatus::Applied);
+    assert!(!created.idempotent_replay);
+    assert_eq!(created.files[0].previous_fingerprint, "absent");
+    assert!(created.files[0].new_fingerprint.is_some());
+    assert_eq!(
+        fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+        "line 1\nline 2\n"
+    );
+
+    // 2. Same `(surface_id, node_id, patch_sha256)` + same `op_id` -> idempotent replay.
+    let replayed = client
+        .apply_patch(PatchApplyRequest {
+            op_id: create_op,
+            surface_id: "sf-1".into(),
+            node_id: "node-create".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: create_hash.clone(),
+            files: create_files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(replayed.status, PatchApplyStatus::Applied);
+    assert!(replayed.idempotent_replay);
+
+    // 3. Same `(surface_id, node_id, patch_sha256)` + DIFFERENT `op_id` -> AlreadyConsumed.
+    let duplicate = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-1".into(),
+            node_id: "node-create".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: create_hash,
+            files: create_files,
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(duplicate.status, PatchApplyStatus::AlreadyConsumed);
+
+    // 4. Hash mismatch -> HashMismatch, file untouched.
+    let raw_hello = fs::read(workspace.join("hello.txt")).unwrap();
+    let mismatch = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-1".into(),
+            node_id: "node-mismatch".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                .into(),
+            files: vec![PatchFileEdit {
+                path: "hello.txt".into(),
+                baseline: PatchBaseline::of_bytes(Some(&raw_hello)),
+                edit: PatchEdit::UnifiedDiff {
+                    diff: "@@ -1,2 +1,2 @@\n-line 1\n+LINE 1\n line 2\n".into(),
+                },
+            }],
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(mismatch.status, PatchApplyStatus::HashMismatch);
+
+    // 5. Fuzzy/offset diff (wrong line start / wrong context) -> FuzzRejected.
+    let fuzzy_files = vec![PatchFileEdit {
+        path: "hello.txt".into(),
+        baseline: PatchBaseline::of_bytes(Some(&raw_hello)),
+        edit: PatchEdit::UnifiedDiff {
+            // Line 2 is `line 2`, NOT `line 1` (offset by 1 -> must be rejected with zero fuzz).
+            diff: "@@ -2,1 +2,1 @@\n-line 1\n+LINE 1\n".into(),
+        },
+    }];
+    let fuzzy = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-1".into(),
+            node_id: "node-fuzzy".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: compute_patch_sha256(&fuzzy_files),
+            files: fuzzy_files,
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(fuzzy.status, PatchApplyStatus::FuzzRejected);
+    assert_eq!(
+        fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+        "line 1\nline 2\n"
+    );
+
+    // 6. All-or-nothing multi-file batch: file 1 valid, file 2 stale -> entire batch rejected.
+    fs::write(workspace.join("second.txt"), "alpha\n").unwrap();
+    let batch_stale_files = vec![
+        PatchFileEdit {
+            path: "hello.txt".into(),
+            baseline: PatchBaseline::of_bytes(Some(&raw_hello)),
+            edit: PatchEdit::UnifiedDiff {
+                diff: "@@ -1,2 +1,2 @@\n-line 1\n+CHANGED\n line 2\n".into(),
+            },
+        },
+        PatchFileEdit {
+            path: "second.txt".into(),
+            baseline: PatchBaseline::of_bytes(Some(b"stale-content\n")),
+            edit: PatchEdit::UnifiedDiff {
+                diff: "@@ -1,1 +1,1 @@\n-alpha\n+beta\n".into(),
+            },
+        },
+    ];
+    let batch_stale = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-1".into(),
+            node_id: "node-batch-stale".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: compute_patch_sha256(&batch_stale_files),
+            files: batch_stale_files,
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(batch_stale.status, PatchApplyStatus::Stale);
+    // File 1 MUST remain untouched!
+    assert_eq!(
+        fs::read_to_string(workspace.join("hello.txt")).unwrap(),
+        "line 1\nline 2\n"
+    );
+
+    // 7. Read-only connection without `MutateWorkspace` is rejected with PermissionDenied.
+    let mut readonly = PushClient::connect(&state).unwrap();
+    readonly
+        .restrict_scopes(&[PermissionScope::ReadStatus])
+        .unwrap();
+    let valid_files = vec![PatchFileEdit {
+        path: "hello.txt".into(),
+        baseline: PatchBaseline::of_bytes(Some(&raw_hello)),
+        edit: PatchEdit::UnifiedDiff {
+            diff: "@@ -1,2 +1,2 @@\n-line 1\n+CHANGED\n line 2\n".into(),
+        },
+    }];
+    let perm_err = readonly
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-1".into(),
+            node_id: "node-ro".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: compute_patch_sha256(&valid_files),
+            files: valid_files,
+            confirmed_sensitive: false,
+        })
+        .unwrap_err();
+    assert!(
+        perm_err.to_string().contains("PermissionDenied"),
+        "expected PermissionDenied, got: {perm_err:#}"
+    );
+
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_paths() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    let cases: &[(&str, Option<&str>, SensitiveReason)] = &[
+        ("../outside.txt", None, SensitiveReason::OutsideWorkspace),
+        (".git/hooks/pre-commit", None, SensitiveReason::GitInternal),
+        (".gitmodules", None, SensitiveReason::SubmoduleConfig),
+        (".vscode/tasks.json", None, SensitiveReason::VscodeTasks),
+        (
+            "normal.txt",
+            Some("other-host-id"),
+            SensitiveReason::CrossHost,
+        ),
+    ];
+
+    for (idx, (rel_path, target_host, expected_reason)) in cases.iter().enumerate() {
+        let files = vec![PatchFileEdit {
+            path: (*rel_path).to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("case {idx}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        let unconfirmed = client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-sec".into(),
+                node_id: format!("sec-{idx}"),
+                terminal: None,
+                target_host_id: target_host.map(str::to_owned),
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256: patch_sha256.clone(),
+                files: files.clone(),
+                confirmed_sensitive: false,
+            })
+            .unwrap();
+        assert_eq!(
+            unconfirmed.status,
+            PatchApplyStatus::ConfirmationRequired,
+            "path {rel_path} (host={target_host:?}) must require secondary confirmation"
+        );
+        assert!(
+            unconfirmed
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == *expected_reason),
+            "expected {:?} in {:?}",
+            expected_reason,
+            unconfirmed.sensitive_reasons
+        );
+
+        // Explicitly confirming allows the write to succeed.
+        let confirmed = client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-sec".into(),
+                node_id: format!("sec-{idx}"),
+                terminal: None,
+                target_host_id: target_host.map(str::to_owned),
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: true,
+            })
+            .unwrap();
+        assert_eq!(confirmed.status, PatchApplyStatus::Applied);
+    }
+
+    // Symlink traversal check (when OS permits creating symlinks in temp dir).
+    let external_dir = sandbox.path().join("external-target");
+    fs::create_dir_all(&external_dir).unwrap();
+    let link_dir = workspace.join("linked-dir");
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&external_dir, &link_dir).is_ok();
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_dir(&external_dir, &link_dir).is_ok();
+    if symlink_created {
+        let sym_files = vec![PatchFileEdit {
+            path: "linked-dir/escaped.txt".into(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: "via symlink\n".into(),
+            },
+        }];
+        let sym_hash = compute_patch_sha256(&sym_files);
+        let sym_res = client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-sec".into(),
+                node_id: "sec-symlink".into(),
+                terminal: None,
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256: sym_hash,
+                files: sym_files,
+                confirmed_sensitive: false,
+            })
+            .unwrap();
+        assert_eq!(sym_res.status, PatchApplyStatus::ConfirmationRequired);
+        assert!(
+            sym_res
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == SensitiveReason::SymlinkTraversal),
+            "expected SymlinkTraversal in {:?}",
+            sym_res.sensitive_reasons
+        );
+    }
+
+    runtime.shutdown(&state);
+}

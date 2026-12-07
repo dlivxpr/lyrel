@@ -360,7 +360,7 @@ mod windows {
     }
 
     pub(super) fn refresh_labels() -> Result<()> {
-        let Some(instance) = lyrel_core::core::config::config_dir_path() else {
+        let Some(instance) = lyrel_foundation::core::config::config_dir_path() else {
             return Ok(());
         };
         // Explorer's process-global verbs belong to the account's normal
@@ -525,8 +525,8 @@ mod windows {
             let root = PathBuf::from(std::env::var_os("LYREL_EXPLORER_NAMESPACE_ROOT").unwrap());
             let default = shell_config_dir().unwrap();
             match scenario.as_str() {
-                "cli" => lyrel_core::core::config::set_config_dir(root.join("isolated")),
-                "default-explicit" => lyrel_core::core::config::set_config_dir(default),
+                "cli" => lyrel_foundation::core::config::set_config_dir(root.join("isolated")),
+                "default-explicit" => lyrel_foundation::core::config::set_config_dir(default),
                 _ => {}
             }
             let _sandbox = RegistrySandbox::new();

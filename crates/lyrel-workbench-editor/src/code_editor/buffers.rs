@@ -1,11 +1,11 @@
 use super::pdf_document::{PdfDocument, PdfLoaded, PdfView};
 use super::sqlite_document::{SqliteDocument, SqliteView};
 use super::*;
-use lyrel_core::core::session::WorkspaceId;
-use lyrel_core::host::DocumentVersion;
-use lyrel_core::host::read::{is_file_changed, read_file_segmented};
-use lyrel_core::host::sqlite::{SqliteCancel, SqliteOpened};
-use lyrel_core::host::transfer::CancelToken;
+use lyrel_foundation::core::session::WorkspaceId;
+use lyrel_host::DocumentVersion;
+use lyrel_host::read::{is_file_changed, read_file_segmented};
+use lyrel_host::sqlite::{SqliteCancel, SqliteOpened};
+use lyrel_host::transfer::CancelToken;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Pictures are not text: the workbench image budget is `markdown::images`'.
 const IMAGE_MAX_BYTES: u64 = markdown::images::MAX_BYTES;
@@ -1370,7 +1370,7 @@ impl EditorBuffers {
             .unwrap_or(std::path::MAIN_SEPARATOR);
         let dirs = files
             .iter()
-            .filter_map(|path| lyrel_core::host::path::parent(path, sep))
+            .filter_map(|path| lyrel_host::path::parent(path, sep))
             .collect();
         self.watched_files = files;
         if dirs == self.watched_dirs && !changed_host {
@@ -2017,10 +2017,7 @@ enum Reloaded {
 }
 
 /// Reads, sizes, decodes and configures a file, on the host's own thread.
-fn load_file(
-    h: &dyn lyrel_core::host::Host,
-    requested: PathBuf,
-) -> Result<Loaded, EditorOpenError> {
+fn load_file(h: &dyn lyrel_host::Host, requested: PathBuf) -> Result<Loaded, EditorOpenError> {
     let path = h.canonicalize(&requested).unwrap_or(requested);
     let claimed = ImageFormat::from_extension(&path);
     let claimed_pdf = is_pdf_path(&path);
@@ -2147,11 +2144,7 @@ fn close_unclaimed_batch(host: &SharedHost, loaded: &[(PathBuf, Result<Loaded, E
 /// is not read or copied here: only the bounded metadata and page requests
 /// that follow cross the transport. An open failure is carried into the
 /// document so the reader can see the reason and retry.
-fn load_sqlite(
-    h: &dyn lyrel_core::host::Host,
-    path: PathBuf,
-    meta: lyrel_core::host::Meta,
-) -> LoadedSqlite {
+fn load_sqlite(h: &dyn lyrel_host::Host, path: PathBuf, meta: lyrel_host::Meta) -> LoadedSqlite {
     let cancel = SqliteCancel::new();
     let opened = h.sqlite_open(&path, &cancel);
     LoadedSqlite {
@@ -2167,9 +2160,9 @@ fn load_sqlite(
 /// book only when its package really opens, so ordinary archives retain their
 /// external-open behaviour.
 fn load_book_candidate(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: &Path,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> Result<Option<Loaded>, EditorOpenError> {
     let extension = path
         .extension()
@@ -2210,9 +2203,9 @@ fn book_read_error(path: &Path, error: std::io::Error) -> EditorOpenError {
 /// Reads a `.drawio`/`.dio` file under the diagram budget. An oversized or
 /// malformed file still becomes a visible document, not a silent text fallback.
 fn load_drawio(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: PathBuf,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> Result<Loaded, EditorOpenError> {
     let requested = path.clone();
     if meta.len > drawio::MAX_DOCUMENT_BYTES as u64 {
@@ -2251,10 +2244,10 @@ fn loaded_drawio(path: PathBuf, mtime: Option<MTime>, bytes: Vec<u8>) -> Loaded 
 /// thread. Only an unreadable file is an open failure; everything the decoder
 /// says becomes the document's own visible state.
 fn load_image(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: PathBuf,
     format: ImageFormat,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> Result<Loaded, EditorOpenError> {
     let requested = path.clone();
     read_image(h, path, format, meta)
@@ -2284,9 +2277,9 @@ fn is_pdf_bytes(bytes: &[u8]) -> bool {
 /// Parse/decrypt failures are part of the document, so only the read itself
 /// can fail the open.
 fn load_pdf(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: PathBuf,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> Result<Loaded, EditorOpenError> {
     let requested = path.clone();
     let shown = path.clone();
@@ -2308,9 +2301,9 @@ fn load_pdf(
 }
 
 fn read_pdf(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: PathBuf,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> std::io::Result<(PdfLoaded, Option<MTime>)> {
     let mut mtime = meta.mtime;
     if meta.len > PDF_MAX_BYTES {
@@ -2342,10 +2335,10 @@ fn pdf_content(bytes: Vec<u8>) -> PdfLoaded {
 /// 图片的读取只有一种失败：Host 读不出来。字节读到了但不能解码，是文档
 /// 自己的状态，由调用者装进缓冲区。
 fn read_image(
-    h: &dyn lyrel_core::host::Host,
+    h: &dyn lyrel_host::Host,
     path: PathBuf,
     format: ImageFormat,
-    meta: lyrel_core::host::Meta,
+    meta: lyrel_host::Meta,
 ) -> std::io::Result<LoadedImage> {
     let mut mtime = meta.mtime;
     let result = if meta.len > IMAGE_MAX_BYTES {
@@ -2392,9 +2385,9 @@ fn decode_file(
 
 /// Collects the `.editorconfig` files that apply to `path`, nearest first,
 /// stopping at the first one that declares itself the root.
-fn read_editorconfig(h: &dyn lyrel_core::host::Host, path: &Path) -> EditorConfig {
+fn read_editorconfig(h: &dyn lyrel_host::Host, path: &Path) -> EditorConfig {
     let mut configs = Vec::new();
-    for dir in lyrel_core::host::path::ancestors(path, h.separator())
+    for dir in lyrel_host::path::ancestors(path, h.separator())
         .into_iter()
         .skip(1)
         .take(EDITORCONFIG_DEPTH)
@@ -2507,7 +2500,7 @@ mod tests {
 
     #[test]
     fn read_editorconfig_walks_windows_remote_ancestors() {
-        use lyrel_core::host::{
+        use lyrel_host::{
             ContentLimits, ContentQuery, ContentResults, Entry, Host, HostId, Meta, Output,
             SearchHit, ShellInventory, WatchSub,
         };
@@ -2528,7 +2521,7 @@ mod tests {
                 '\\'
             }
             fn is_absolute(&self, p: &Path) -> bool {
-                lyrel_core::host::path::is_absolute(p, '\\')
+                lyrel_host::path::is_absolute(p, '\\')
             }
             fn read_dir(&self, _: &Path, _: Option<&Path>) -> io::Result<Vec<Entry>> {
                 unimplemented!()

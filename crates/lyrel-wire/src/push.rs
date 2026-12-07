@@ -1,4 +1,4 @@
-//! Public terminal dialect v3 (with v2 fallback for adjacent-version rollback).
+//! Public terminal dialect v4 (with v3 fallback for adjacent-version rollback).
 //! The v1 and Holder wire types remain independent.
 use std::io;
 
@@ -8,19 +8,24 @@ use uuid::Uuid;
 use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
 use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
+use crate::patch::{PatchApplyRequest, PatchApplyResult};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
 };
-use crate::workspace::{BlockId, WorkspaceRequest, WorkspaceResponse};
+use crate::workspace::{
+    BlockId, WorkspaceId, WorkspaceLayout, WorkspaceRequest, WorkspaceResponse,
+};
 
 pub const VERSION_V2: u16 = 2;
-pub const VERSION: u16 = 3;
+pub const VERSION_V3: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
 pub const BULK: u32 = 3;
 pub const SURFACE: u32 = 4;
+pub const WORKSPACE_EVENTS: u32 = 5;
 pub const SURFACE_MAX_BYTES: usize = 64 * 1024;
 pub const FRAGMENT_BYTES: usize = 16 * 1024;
 pub const BULK_WINDOW: usize = 640 * 1024;
@@ -77,6 +82,158 @@ pub enum Command {
     },
     /// Query cross-client reconstructible Host Blocks emitted by `host.luau` plugins.
     ListHostBlocks,
+    /// v4 connection-level capability negotiation handshake.
+    Hello {
+        capabilities: Vec<String>,
+    },
+    /// v4 subscribe to live workspace-level layout events (decoupled from per-terminal journals).
+    SubscribeWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    /// v4 unsubscribe from live workspace-level layout events.
+    UnsubscribeWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    /// v4 host RPC (file/dir/search/content_search/sqlite/git/run/session operations).
+    Host {
+        op: String,
+        params: serde_json::Value,
+    },
+    /// v4 Patch Approval Card execution (`CONTROL` channel, `MutateWorkspace`-gated).
+    ApplyPatch(PatchApplyRequest),
+    /// v4 subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) over `WORKSPACE_EVENTS`.
+    SubscribeAppEvents,
+    /// v4 unsubscribe from desktop app callbacks.
+    UnsubscribeAppEvents,
+    /// v4 single-instance desktop activation / open-path callback.
+    GuiOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// v4 terminal `$BROWSER` / `forward open` URL hand-off to an attached desktop client.
+    BrowserOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+    },
+    /// v4 Side Panel preview request (`lyrel preview`).
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// v4 query runtime process health, uptime, and counts (`lyrel status` / `lyrel doctor`).
+    RuntimeStatus,
+}
+
+/// Runtime health & diagnostics snapshot returned by `Command::RuntimeStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStatusInfo {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub build: String,
+    pub os: String,
+    pub separator: char,
+    pub state_dir: String,
+    pub host_id: String,
+    pub terminals: usize,
+    pub workspaces: usize,
+    pub app_subscribers: usize,
+}
+
+/// Wire-safe classification of `std::io::ErrorKind` for `Command::Host` RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostRpcErrorKind {
+    NotFound,
+    PermissionDenied,
+    AlreadyExists,
+    InvalidInput,
+    InvalidData,
+    Unsupported,
+    TimedOut,
+    BrokenPipe,
+    UnexpectedEof,
+    Interrupted,
+    FileTooLarge,
+    DirectoryNotEmpty,
+    NotADirectory,
+    IsADirectory,
+    #[serde(other)]
+    Other,
+}
+
+impl From<std::io::ErrorKind> for HostRpcErrorKind {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        match kind {
+            std::io::ErrorKind::NotFound => Self::NotFound,
+            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
+            std::io::ErrorKind::AlreadyExists => Self::AlreadyExists,
+            std::io::ErrorKind::InvalidInput => Self::InvalidInput,
+            std::io::ErrorKind::InvalidData => Self::InvalidData,
+            std::io::ErrorKind::Unsupported => Self::Unsupported,
+            std::io::ErrorKind::TimedOut => Self::TimedOut,
+            std::io::ErrorKind::BrokenPipe => Self::BrokenPipe,
+            std::io::ErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            std::io::ErrorKind::Interrupted => Self::Interrupted,
+            std::io::ErrorKind::FileTooLarge => Self::FileTooLarge,
+            std::io::ErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
+            std::io::ErrorKind::NotADirectory => Self::NotADirectory,
+            std::io::ErrorKind::IsADirectory => Self::IsADirectory,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl From<HostRpcErrorKind> for std::io::ErrorKind {
+    fn from(kind: HostRpcErrorKind) -> Self {
+        match kind {
+            HostRpcErrorKind::NotFound => Self::NotFound,
+            HostRpcErrorKind::PermissionDenied => Self::PermissionDenied,
+            HostRpcErrorKind::AlreadyExists => Self::AlreadyExists,
+            HostRpcErrorKind::InvalidInput => Self::InvalidInput,
+            HostRpcErrorKind::InvalidData => Self::InvalidData,
+            HostRpcErrorKind::Unsupported => Self::Unsupported,
+            HostRpcErrorKind::TimedOut => Self::TimedOut,
+            HostRpcErrorKind::BrokenPipe => Self::BrokenPipe,
+            HostRpcErrorKind::UnexpectedEof => Self::UnexpectedEof,
+            HostRpcErrorKind::Interrupted => Self::Interrupted,
+            HostRpcErrorKind::FileTooLarge => Self::FileTooLarge,
+            HostRpcErrorKind::DirectoryNotEmpty => Self::DirectoryNotEmpty,
+            HostRpcErrorKind::NotADirectory => Self::NotADirectory,
+            HostRpcErrorKind::IsADirectory => Self::IsADirectory,
+            HostRpcErrorKind::Other => Self::Other,
+        }
+    }
+}
+
+/// Structured host RPC error preserving `std::io::ErrorKind` across the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostRpcError {
+    pub kind: HostRpcErrorKind,
+    pub message: String,
+}
+
+impl HostRpcError {
+    pub fn from_io(err: &std::io::Error) -> Self {
+        Self {
+            kind: HostRpcErrorKind::from(err.kind()),
+            message: err.to_string(),
+        }
+    }
+
+    pub fn into_io(self) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::from(self.kind), self.message)
+    }
 }
 
 /// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
@@ -128,6 +285,78 @@ pub enum Control {
         scopes: Vec<PermissionScope>,
     },
     HostBlocks(Vec<HostBlockInfo>),
+    /// v4 connection-level capability negotiation response.
+    Hello {
+        protocol_version: u16,
+        capabilities: Vec<String>,
+    },
+    /// v4 structured control error (e.g., unknown command) returned without closing the connection.
+    Error {
+        code: String,
+        message: String,
+    },
+    /// v4 acknowledgement of workspace event subscription with the current authoritative layout.
+    WorkspaceSubscribed {
+        workspace_id: WorkspaceId,
+        layout: WorkspaceLayout,
+    },
+    /// v4 acknowledgement of workspace event unsubscription.
+    WorkspaceUnsubscribed {
+        workspace_id: WorkspaceId,
+    },
+    /// v4 host RPC reply; when `bulk_bytes` is `Some(n)`, `n` payload bytes
+    /// follow immediately over 16 KiB `BULK` fragments with `BulkCredit` flow control.
+    Host {
+        result: Result<serde_json::Value, HostRpcError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bulk_bytes: Option<usize>,
+    },
+    /// v4 result of a `CONTROL`-channel Patch Approval Card execution.
+    PatchApplied(PatchApplyResult),
+    /// v4 acknowledgement of desktop app-callback subscription.
+    AppEventsSubscribed,
+    /// v4 acknowledgement of desktop app-callback unsubscription.
+    AppEventsUnsubscribed,
+    /// v4 delivery result for `GuiOpen`, `BrowserOpen`, and `Preview`.
+    AppEventDelivered {
+        delivered: bool,
+    },
+    /// v4 runtime health and diagnostics snapshot.
+    RuntimeStatus(RuntimeStatusInfo),
+}
+
+/// Workspace-level push events streamed on `WORKSPACE_EVENTS` (v4+),
+/// decoupled from per-terminal `EVENTS` journals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceEvent {
+    LayoutUpdated {
+        layout: WorkspaceLayout,
+    },
+    GuiOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    BrowserOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+    },
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

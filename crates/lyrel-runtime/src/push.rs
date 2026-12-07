@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,10 +11,12 @@ use lyrel_wire::frame::{HEADER_LEN, decode_payload};
 use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
-    DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, SURFACE, SURFACE_MAX_BYTES,
-    SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
+    DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, RuntimeStatusInfo, SURFACE,
+    SURFACE_MAX_BYTES, SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V4,
+    VERSION_V3 as PUSH_V3, WORKSPACE_EVENTS, WorkspaceEvent,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
+use lyrel_wire::workspace::{ReceiptOutcome, WorkspaceId, WorkspaceResponse};
 use uuid::Uuid;
 
 use crate::image_transfer::Download;
@@ -299,6 +301,20 @@ impl BytesDownload {
     }
 }
 
+fn broadcast_app_event(runtime: &Arc<Runtime>, event: WorkspaceEvent) -> bool {
+    let mut subs = runtime.app_event_subscribers.lock().unwrap();
+    let mut delivered = 0usize;
+    subs.retain(|_, tx| {
+        if tx.send(event.clone()).is_ok() {
+            delivered += 1;
+            true
+        } else {
+            false
+        }
+    });
+    delivered > 0
+}
+
 fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut Mux) -> Result<()> {
     let protocol_version = wire.version();
     let mut allowed_scopes: HashSet<PermissionScope> = PermissionScope::ALL.into_iter().collect();
@@ -316,6 +332,24 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut bulk_due = false;
     let mut surface_cursor: u64 = 0;
     let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
+    let mut workspace_subs: HashMap<WorkspaceId, u64> = HashMap::new();
+    let mut workspace_seq: u64 = 0;
+    let mut pending_workspace_events: VecDeque<WorkspaceEvent> = VecDeque::new();
+    let mut app_events_rx: Option<Receiver<WorkspaceEvent>> = None;
+    struct AppEventGuard<'a> {
+        runtime: &'a Arc<Runtime>,
+        id: Uuid,
+    }
+    impl Drop for AppEventGuard<'_> {
+        fn drop(&mut self) {
+            self.runtime
+                .app_event_subscribers
+                .lock()
+                .unwrap()
+                .remove(&self.id);
+        }
+    }
+    let _app_event_guard = AppEventGuard { runtime, id };
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -327,7 +361,19 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             progressed = true;
             match channel {
                 CONTROL => {
-                    let command: Command = decode_payload(payload)?;
+                    let command: Command = match decode_payload(payload) {
+                        Ok(command) => command,
+                        Err(error) if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Error {
+                                code: "UnknownCommand".into(),
+                                message: format!(
+                                    "unrecognized or invalid control command: {error}"
+                                ),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
                         && !allowed_scopes.contains(&scope)
                     {
@@ -341,6 +387,109 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         continue;
                     }
                     match command {
+                        Command::Hello { capabilities: _ } if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Hello {
+                                protocol_version,
+                                capabilities: lyrel_wire::methods::default_capabilities(),
+                            });
+                        }
+                        Command::SubscribeWorkspace { workspace_id }
+                            if protocol_version >= PUSH_V4 =>
+                        {
+                            let (seq, layout) =
+                                runtime.workspaces.lock().unwrap().subscribe(workspace_id);
+                            if workspace_subs.is_empty() {
+                                workspace_seq = seq;
+                            }
+                            workspace_subs.insert(workspace_id, layout.layout_rev);
+                            reply = Some(Control::WorkspaceSubscribed {
+                                workspace_id,
+                                layout,
+                            });
+                        }
+                        Command::UnsubscribeWorkspace { workspace_id }
+                            if protocol_version >= PUSH_V4 =>
+                        {
+                            workspace_subs.remove(&workspace_id);
+                            reply = Some(Control::WorkspaceUnsubscribed { workspace_id });
+                        }
+                        Command::SubscribeAppEvents if protocol_version >= PUSH_V4 => {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            runtime.app_event_subscribers.lock().unwrap().insert(id, tx);
+                            app_events_rx = Some(rx);
+                            reply = Some(Control::AppEventsSubscribed);
+                        }
+                        Command::UnsubscribeAppEvents if protocol_version >= PUSH_V4 => {
+                            runtime.app_event_subscribers.lock().unwrap().remove(&id);
+                            app_events_rx = None;
+                            reply = Some(Control::AppEventsUnsubscribed);
+                        }
+                        Command::GuiOpen {
+                            path,
+                            workspace,
+                            machine,
+                        } if protocol_version >= PUSH_V4 => {
+                            let delivered = broadcast_app_event(
+                                runtime,
+                                WorkspaceEvent::GuiOpen {
+                                    path,
+                                    workspace,
+                                    machine,
+                                },
+                            );
+                            reply = Some(Control::AppEventDelivered { delivered });
+                        }
+                        Command::BrowserOpen {
+                            workspace,
+                            block,
+                            url,
+                        } if protocol_version >= PUSH_V4 => {
+                            let delivered = broadcast_app_event(
+                                runtime,
+                                WorkspaceEvent::BrowserOpen {
+                                    workspace,
+                                    block,
+                                    url,
+                                },
+                            );
+                            reply = Some(Control::AppEventDelivered { delivered });
+                        }
+                        Command::Preview {
+                            workspace,
+                            block,
+                            url,
+                            file,
+                        } if protocol_version >= PUSH_V4 => {
+                            let delivered = broadcast_app_event(
+                                runtime,
+                                WorkspaceEvent::Preview {
+                                    workspace,
+                                    block,
+                                    url,
+                                    file,
+                                },
+                            );
+                            reply = Some(Control::AppEventDelivered { delivered });
+                        }
+                        Command::RuntimeStatus if protocol_version >= PUSH_V4 => {
+                            let terminals = runtime.terminals.lock().unwrap().len()
+                                + runtime.bare.lock().unwrap().len();
+                            let workspaces = runtime.workspaces.lock().unwrap().list().len();
+                            let app_subscribers =
+                                runtime.app_event_subscribers.lock().unwrap().len();
+                            reply = Some(Control::RuntimeStatus(RuntimeStatusInfo {
+                                pid: std::process::id(),
+                                uptime_secs: runtime.started_at.elapsed().as_secs(),
+                                build: env!("CARGO_PKG_VERSION").to_owned(),
+                                os: std::env::consts::OS.to_owned(),
+                                separator: std::path::MAIN_SEPARATOR,
+                                state_dir: runtime.root.to_string_lossy().into_owned(),
+                                host_id: runtime.host_id.clone(),
+                                terminals,
+                                workspaces,
+                                app_subscribers,
+                            }));
+                        }
                         Command::RestrictScopes { scopes } => {
                             let requested: HashSet<PermissionScope> = scopes.into_iter().collect();
                             allowed_scopes.retain(|scope| requested.contains(scope));
@@ -586,7 +735,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     .unwrap()
                                     .handle(request, &runtime.agent)
                                 {
-                                    Ok(response) => Control::Workspace(response),
+                                    Ok(response) => {
+                                        if matches!(
+                                            &response,
+                                            WorkspaceResponse::Receipt { receipt }
+                                                if receipt.outcome == ReceiptOutcome::Applied
+                                        ) {
+                                            runtime.workspace_seq.fetch_add(1, Ordering::Release);
+                                        }
+                                        Control::Workspace(response)
+                                    }
                                     Err(error) => Control::Reply(Runtime::error(
                                         "WorkspaceOperationFailed",
                                         format!("{error:#}"),
@@ -665,6 +823,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 result: requested.map_err(|error| error.to_string()),
                             });
                         }
+                        Command::ApplyPatch(request) => {
+                            let attached = view.as_ref().map(|v| v.terminal);
+                            reply = Some(match runtime.apply_patch(id, attached, request) {
+                                Ok(result) => Control::PatchApplied(result),
+                                Err(error) => Control::Reply(Runtime::error(
+                                    "PatchApplyFailed",
+                                    format!("{error:#}"),
+                                )),
+                            });
+                        }
                         Command::BulkCredit { received } => {
                             if bytes_download
                                 .as_mut()
@@ -674,11 +842,33 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 bytes_download = None;
                             }
                         }
+                        Command::Host { op, params } => {
+                            if download.is_some() || bytes_download.is_some() {
+                                reply = Some(Control::Host {
+                                    result: Err(lyrel_wire::push::HostRpcError {
+                                        kind: lyrel_wire::push::HostRpcErrorKind::Other,
+                                        message: "a bulk transfer is already active".into(),
+                                    }),
+                                    bulk_bytes: None,
+                                });
+                            } else {
+                                let (result, bulk) =
+                                    runtime.host_rpc.dispatch(&op, params, &allowed_scopes);
+                                let bulk_bytes = bulk.as_ref().map(Vec::len);
+                                if let Some(data) = bulk
+                                    && !data.is_empty()
+                                {
+                                    bytes_download = Some(BytesDownload::new(data));
+                                }
+                                reply = Some(Control::Host { result, bulk_bytes });
+                            }
+                        }
                         Command::Request(request)
-                            if !matches!(
-                                request,
-                                ClientRequest::Attach { .. } | ClientRequest::Update { .. }
-                            ) =>
+                            if delivery.is_none()
+                                || !matches!(
+                                    request,
+                                    ClientRequest::Attach { .. } | ClientRequest::Update { .. }
+                                ) =>
                         {
                             let (response, active) = Operation::run(runtime, id, view, request);
                             operation = Some(active);
@@ -702,6 +892,12 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     "HistoryUnavailable",
                                     format!("{error:#}"),
                                 )),
+                            });
+                        }
+                        _ if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Error {
+                                code: "InvalidCommand".into(),
+                                message: "invalid terminal control request".into(),
                             });
                         }
                         _ => bail!("invalid v2 terminal control request"),
@@ -749,13 +945,15 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 }
                             }
                             SurfaceFrame::Event { surface_id, event } => {
-                                let is_controller = local.controller == Some(id);
-                                if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
-                                    is_controller,
-                                    &surface_id,
-                                    event,
-                                ) {
-                                    let _ = local.write_pty_bytes(&ev_bytes);
+                                if allowed_scopes.contains(&PermissionScope::InjectPty) {
+                                    let is_controller = local.controller == Some(id);
+                                    if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
+                                        is_controller,
+                                        &surface_id,
+                                        event,
+                                    ) {
+                                        let _ = local.write_pty_bytes(&ev_bytes);
+                                    }
                                 }
                             }
                             SurfaceFrame::Visibility { visible } => {
@@ -834,7 +1032,40 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 bulk_due = false;
                 continue;
             }
+            if protocol_version >= PUSH_V4 {
+                if let Some(rx) = app_events_rx.as_ref() {
+                    while let Ok(event) = rx.try_recv() {
+                        pending_workspace_events.push_back(event);
+                    }
+                }
+                if !workspace_subs.is_empty()
+                    && pending_workspace_events.is_empty()
+                    && runtime.workspace_seq.load(Ordering::Acquire) > workspace_seq
+                {
+                    let (next_seq, updates) = runtime
+                        .workspaces
+                        .lock()
+                        .unwrap()
+                        .changes_since(&workspace_subs, workspace_seq);
+                    workspace_seq = next_seq;
+                    for layout in updates {
+                        if let Some(last_rev) = workspace_subs.get_mut(&layout.workspace_id)
+                            && layout.layout_rev > *last_rev
+                        {
+                            *last_rev = layout.layout_rev;
+                            pending_workspace_events
+                                .push_back(WorkspaceEvent::LayoutUpdated { layout });
+                        }
+                    }
+                }
+                if let Some(event) = pending_workspace_events.pop_front() {
+                    wire.queue(WORKSPACE_EVENTS, &event)?;
+                    bulk_due = true;
+                    continue;
+                }
+            }
             if protocol_version >= PUSH_V3
+                && delivery.is_some()
                 && let Some(view) = view.as_ref()
             {
                 if pending_surface_frames.is_empty()

@@ -17,10 +17,13 @@ path = "src/main.rs"
 # The library half is the single authoritative owner of the update contract
 # shared by the GUI's update coordinator (`lyrel::core::update`) and this
 # executable: layout markers, backup naming, the VerifyPlan/InstallPlan argv
-# layouts, and the UpdateOutcome record. It deliberately builds without GPUI
-# and without lyrel-core's optional remote installer.
+# layouts, and the UpdateOutcome record. It deliberately builds without GPUI,
+# without legacy daemon crates (`lyrel-core` / `lyrel-protocol`), and without
+# L1 kernel crates.
 [dependencies]
-lyrel-core = { path = "../lyrel-core", default-features = false }
+lyrel-foundation = { path = "../lyrel-foundation" }
+lyrel-client = { path = "../lyrel-client" }
+lyrel-wire = { path = "../lyrel-wire" }
 # `UpdateOutcome` persistence and the ConPTY target-manifest parsing. The
 # outcome schema crosses from this helper to the GUI, so both sides read the
 # definition from this crate instead of copy-pasting it.
