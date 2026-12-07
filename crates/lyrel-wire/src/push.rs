@@ -1,4 +1,4 @@
-//! Public terminal dialect v3 (with v2 fallback for adjacent-version rollback).
+//! Public terminal dialect v4 (with v3 fallback for adjacent-version rollback).
 //! The v1 and Holder wire types remain independent.
 use std::io;
 
@@ -12,15 +12,19 @@ use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
 };
-use crate::workspace::{BlockId, WorkspaceRequest, WorkspaceResponse};
+use crate::workspace::{
+    BlockId, WorkspaceId, WorkspaceLayout, WorkspaceRequest, WorkspaceResponse,
+};
 
 pub const VERSION_V2: u16 = 2;
-pub const VERSION: u16 = 3;
+pub const VERSION_V3: u16 = 3;
+pub const VERSION: u16 = 4;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;
 pub const EVENTS: u32 = 2;
 pub const BULK: u32 = 3;
 pub const SURFACE: u32 = 4;
+pub const WORKSPACE_EVENTS: u32 = 5;
 pub const SURFACE_MAX_BYTES: usize = 64 * 1024;
 pub const FRAGMENT_BYTES: usize = 16 * 1024;
 pub const BULK_WINDOW: usize = 640 * 1024;
@@ -77,6 +81,18 @@ pub enum Command {
     },
     /// Query cross-client reconstructible Host Blocks emitted by `host.luau` plugins.
     ListHostBlocks,
+    /// v4 connection-level capability negotiation handshake.
+    Hello {
+        capabilities: Vec<String>,
+    },
+    /// v4 subscribe to live workspace-level layout events (decoupled from per-terminal journals).
+    SubscribeWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    /// v4 unsubscribe from live workspace-level layout events.
+    UnsubscribeWorkspace {
+        workspace_id: WorkspaceId,
+    },
 }
 
 /// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
@@ -128,6 +144,33 @@ pub enum Control {
         scopes: Vec<PermissionScope>,
     },
     HostBlocks(Vec<HostBlockInfo>),
+    /// v4 connection-level capability negotiation response.
+    Hello {
+        protocol_version: u16,
+        capabilities: Vec<String>,
+    },
+    /// v4 structured control error (e.g., unknown command) returned without closing the connection.
+    Error {
+        code: String,
+        message: String,
+    },
+    /// v4 acknowledgement of workspace event subscription with the current authoritative layout.
+    WorkspaceSubscribed {
+        workspace_id: WorkspaceId,
+        layout: WorkspaceLayout,
+    },
+    /// v4 acknowledgement of workspace event unsubscription.
+    WorkspaceUnsubscribed {
+        workspace_id: WorkspaceId,
+    },
+}
+
+/// Workspace-level push events streamed on `WORKSPACE_EVENTS` (v4+),
+/// decoupled from per-terminal `EVENTS` journals.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceEvent {
+    LayoutUpdated { layout: WorkspaceLayout },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

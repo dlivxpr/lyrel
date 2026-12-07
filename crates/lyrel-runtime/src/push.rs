@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -12,9 +12,11 @@ use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
     DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, SURFACE, SURFACE_MAX_BYTES,
-    SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V3,
+    SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V4, VERSION_V3 as PUSH_V3,
+    WORKSPACE_EVENTS, WorkspaceEvent,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
+use lyrel_wire::workspace::{ReceiptOutcome, WorkspaceId, WorkspaceResponse};
 use uuid::Uuid;
 
 use crate::image_transfer::Download;
@@ -316,6 +318,9 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut bulk_due = false;
     let mut surface_cursor: u64 = 0;
     let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
+    let mut workspace_subs: HashMap<WorkspaceId, u64> = HashMap::new();
+    let mut workspace_seq: u64 = 0;
+    let mut pending_workspace_events: VecDeque<WorkspaceEvent> = VecDeque::new();
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -327,7 +332,17 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             progressed = true;
             match channel {
                 CONTROL => {
-                    let command: Command = decode_payload(payload)?;
+                    let command: Command = match decode_payload(payload) {
+                        Ok(command) => command,
+                        Err(error) if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Error {
+                                code: "UnknownCommand".into(),
+                                message: format!("unrecognized or invalid control command: {error}"),
+                            });
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                     if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
                         && !allowed_scopes.contains(&scope)
                     {
@@ -341,6 +356,32 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         continue;
                     }
                     match command {
+                        Command::Hello { capabilities: _ } if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Hello {
+                                protocol_version,
+                                capabilities: lyrel_wire::methods::default_capabilities(),
+                            });
+                        }
+                        Command::SubscribeWorkspace { workspace_id }
+                            if protocol_version >= PUSH_V4 =>
+                        {
+                            let (seq, layout) =
+                                runtime.workspaces.lock().unwrap().subscribe(workspace_id);
+                            if workspace_subs.is_empty() {
+                                workspace_seq = seq;
+                            }
+                            workspace_subs.insert(workspace_id, layout.layout_rev);
+                            reply = Some(Control::WorkspaceSubscribed {
+                                workspace_id,
+                                layout,
+                            });
+                        }
+                        Command::UnsubscribeWorkspace { workspace_id }
+                            if protocol_version >= PUSH_V4 =>
+                        {
+                            workspace_subs.remove(&workspace_id);
+                            reply = Some(Control::WorkspaceUnsubscribed { workspace_id });
+                        }
                         Command::RestrictScopes { scopes } => {
                             let requested: HashSet<PermissionScope> = scopes.into_iter().collect();
                             allowed_scopes.retain(|scope| requested.contains(scope));
@@ -586,7 +627,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     .unwrap()
                                     .handle(request, &runtime.agent)
                                 {
-                                    Ok(response) => Control::Workspace(response),
+                                    Ok(response) => {
+                                        if matches!(
+                                            &response,
+                                            WorkspaceResponse::Receipt { receipt }
+                                                if receipt.outcome == ReceiptOutcome::Applied
+                                        ) {
+                                            runtime.workspace_seq.fetch_add(1, Ordering::Release);
+                                        }
+                                        Control::Workspace(response)
+                                    }
                                     Err(error) => Control::Reply(Runtime::error(
                                         "WorkspaceOperationFailed",
                                         format!("{error:#}"),
@@ -702,6 +752,12 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     "HistoryUnavailable",
                                     format!("{error:#}"),
                                 )),
+                            });
+                        }
+                        _ if protocol_version >= PUSH_V4 => {
+                            reply = Some(Control::Error {
+                                code: "InvalidCommand".into(),
+                                message: "invalid terminal control request".into(),
                             });
                         }
                         _ => bail!("invalid v2 terminal control request"),
@@ -833,6 +889,32 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             {
                 bulk_due = false;
                 continue;
+            }
+            if protocol_version >= PUSH_V4 && !workspace_subs.is_empty() {
+                if pending_workspace_events.is_empty()
+                    && runtime.workspace_seq.load(Ordering::Acquire) > workspace_seq
+                {
+                    let (next_seq, updates) = runtime
+                        .workspaces
+                        .lock()
+                        .unwrap()
+                        .changes_since(&workspace_subs, workspace_seq);
+                    workspace_seq = next_seq;
+                    for layout in updates {
+                        if let Some(last_rev) = workspace_subs.get_mut(&layout.workspace_id)
+                            && layout.layout_rev > *last_rev
+                        {
+                            *last_rev = layout.layout_rev;
+                            pending_workspace_events
+                                .push_back(WorkspaceEvent::LayoutUpdated { layout });
+                        }
+                    }
+                }
+                if let Some(event) = pending_workspace_events.pop_front() {
+                    wire.queue(WORKSPACE_EVENTS, &event)?;
+                    bulk_due = true;
+                    continue;
+                }
             }
             if protocol_version >= PUSH_V3
                 && let Some(view) = view.as_ref()

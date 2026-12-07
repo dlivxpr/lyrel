@@ -59,10 +59,14 @@ impl StoredWorkspace {
     }
 }
 
+const WORKSPACE_EVENT_HISTORY_LIMIT: usize = 64;
+
 pub(crate) struct Workspaces {
     root: PathBuf,
     host_id: HostId,
     entries: HashMap<WorkspaceId, StoredWorkspace>,
+    revision_seq: u64,
+    history: VecDeque<(u64, WorkspaceLayout)>,
 }
 
 impl Workspaces {
@@ -112,7 +116,48 @@ impl Workspaces {
             root: root.to_path_buf(),
             host_id,
             entries,
+            revision_seq: 0,
+            history: VecDeque::new(),
         })
+    }
+
+    pub(crate) fn subscribe(&self, workspace_id: WorkspaceId) -> (u64, WorkspaceLayout) {
+        (self.revision_seq, self.snapshot(workspace_id))
+    }
+
+    pub(crate) fn changes_since(
+        &self,
+        subscribed: &HashMap<WorkspaceId, u64>,
+        after_seq: u64,
+    ) -> (u64, Vec<WorkspaceLayout>) {
+        if after_seq >= self.revision_seq {
+            return (self.revision_seq, Vec::new());
+        }
+        let mut updates = Vec::new();
+        let can_replay = self
+            .history
+            .front()
+            .is_some_and(|(first_seq, _)| *first_seq <= after_seq + 1);
+        if can_replay {
+            for (seq, layout) in &self.history {
+                if *seq <= after_seq {
+                    continue;
+                }
+                if let Some(&last_rev) = subscribed.get(&layout.workspace_id)
+                    && layout.layout_rev > last_rev
+                {
+                    updates.push(layout.clone());
+                }
+            }
+        } else {
+            for (&workspace_id, &last_rev) in subscribed {
+                let layout = self.snapshot(workspace_id);
+                if layout.layout_rev > last_rev {
+                    updates.push(layout);
+                }
+            }
+        }
+        (self.revision_seq, updates)
     }
 
     pub(crate) fn host_id(&self) -> &str {
@@ -159,6 +204,12 @@ impl Workspaces {
                             agent.on_block_closed(block_id, "workspace block closed".into());
                         }
                         _ => {}
+                    }
+                    self.revision_seq += 1;
+                    self.history
+                        .push_back((self.revision_seq, self.snapshot(workspace_id)));
+                    while self.history.len() > WORKSPACE_EVENT_HISTORY_LIMIT {
+                        self.history.pop_front();
                     }
                 }
                 Ok(WorkspaceResponse::Receipt { receipt })

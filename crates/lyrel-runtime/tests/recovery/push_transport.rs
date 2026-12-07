@@ -120,7 +120,7 @@ fn local_observer_coalesces_frames_while_reading_reliable_events() {
     let mut observer = PushClient::connect(state.path()).unwrap();
     observer.attach(terminal, SIZE, None).unwrap();
     assert_eq!(next_frame(&mut observer), None);
-    let first = observer.screen().unwrap().rev;
+    let initial_geometry_rev = observer.screen().unwrap().geometry_rev;
     controller.request(ClientRequest::TakeControl).unwrap();
     let event = next_notice(&mut observer);
     let PushNotice::Event(event) = event else {
@@ -138,13 +138,27 @@ fn local_observer_coalesces_frames_while_reading_reliable_events() {
         assert!(observer.next(Duration::from_millis(25)).unwrap().is_none());
     }
     observer.acknowledge_display().unwrap();
-    assert_eq!(next_frame(&mut observer), Some(first));
+    // TakeControl incremented geometry_rev, so the coalesced frame resets the display baseline.
+    assert_eq!(next_frame(&mut observer), None);
+    assert!(observer.screen().unwrap().geometry_rev > initial_geometry_rev);
     assert!(observer.text().contains(":coalesced-c"));
+
+    // Without another geometry_rev change, subsequent coalesced updates arrive as delta frames.
+    let after_take = observer.screen().unwrap().rev;
+    for marker in ["coalesced-d", "coalesced-e"] {
+        input(&mut controller, marker);
+        await_screen(&mut controller, &format!(":{marker}"));
+        assert!(observer.next(Duration::from_millis(25)).unwrap().is_none());
+    }
+    observer.acknowledge_display().unwrap();
+    assert_eq!(next_frame(&mut observer), Some(after_take));
+    assert!(observer.text().contains(":coalesced-e"));
+
     let rev = observer.screen().unwrap().rev;
     observer.resynchronize_display().unwrap();
     assert_eq!(next_frame(&mut observer), None);
     assert!(observer.screen().unwrap().rev > rev);
-    assert!(observer.text().contains(":coalesced-c"));
+    assert!(observer.text().contains(":coalesced-e"));
     observer.acknowledge_display().unwrap();
 
     let before = controller.screen().unwrap().geometry_rev;

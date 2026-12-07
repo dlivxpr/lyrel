@@ -625,7 +625,10 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         | Command::Pong(_)
         | Command::ImageCredit { .. }
         | Command::BulkCredit { .. }
-        | Command::Unmap(_) => return None,
+        | Command::Unmap(_)
+        | Command::Hello { .. }
+        | Command::UnsubscribeWorkspace { .. } => return None,
+        Command::SubscribeWorkspace { .. } => "workspace.snapshot",
         Command::ApiList => "api.list",
         Command::ApiDescribe { .. } => "api.describe",
         Command::ListHostBlocks => "plugin.host_blocks",
@@ -679,9 +682,10 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             | ClientRequest::Update { .. }
             | ClientRequest::History { .. }
             | ClientRequest::ReadResource { .. } => "terminal.list",
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::TakeControl => {
-                "agent.pty_confirm.respond"
-            }
+            ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
+            | ClientRequest::Interrupt
+            | ClientRequest::TakeControl => "agent.pty_confirm.respond",
             ClientRequest::Open(_)
             | ClientRequest::OpenWithDiskHistory(_)
             | ClientRequest::OpenSsh { .. }
@@ -702,8 +706,12 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
 
 pub fn default_capabilities() -> Vec<String> {
     vec![
+        "v4".into(),
+        "v3-fallback".into(),
         "v3".into(),
-        "v2-fallback".into(),
+        "hello".into(),
+        "workspace-events".into(),
+        "geometry-rev-pointer".into(),
         "surface-v3".into(),
         "api".into(),
         "terminal".into(),

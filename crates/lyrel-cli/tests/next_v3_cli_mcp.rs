@@ -152,7 +152,7 @@ fn cli_core_commands_operate_end_to_end_against_next_v3_runtime() {
 
     // 1. `lyrel api list` & `lyrel api describe`
     let catalog = run_cli_json(&rt.state, &["api", "list"]);
-    assert_eq!(catalog["protocol_version"], 3);
+    assert_eq!(catalog["protocol_version"], lyrel_wire::push::VERSION);
     let methods = catalog["methods"].as_array().unwrap();
     assert!(methods.iter().any(|m| m["name"] == "workspace.split_block"));
     assert!(methods.iter().any(|m| m["name"] == "inbox.deliver"));
