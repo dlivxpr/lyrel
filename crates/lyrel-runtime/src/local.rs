@@ -117,6 +117,7 @@ pub(crate) struct Local {
     pub(crate) precision: Precision,
     pub(crate) process: Process,
     pub(crate) controller: Option<Uuid>,
+    pub(crate) control_epoch: u64,
     pub(crate) position: Position,
     pub(crate) rev: u64,
     pub(crate) resume: Option<Resume>,
@@ -322,6 +323,7 @@ impl Local {
             },
             process: Process::HolderLost { last_pid: pid },
             controller: None,
+            control_epoch: 0,
             position: Position::INITIAL,
             rev: 1,
             resume: None,
@@ -1255,9 +1257,23 @@ impl Local {
         }
     }
 
+    pub(crate) fn geometry_rev(&self) -> u64 {
+        self.position.last_resize.saturating_add(self.control_epoch)
+    }
+
+    pub(crate) fn take_control(&mut self, id: Uuid) {
+        if self.controller != Some(id) {
+            self.set_controller(Some(id));
+        } else {
+            self.control_epoch = self.control_epoch.saturating_add(1);
+            self.rev += 1;
+        }
+    }
+
     pub(crate) fn set_controller(&mut self, controller: Option<Uuid>) {
         if self.controller != controller {
             self.controller = controller;
+            self.control_epoch = self.control_epoch.saturating_add(1);
             self.rev += 1;
             self.journal
                 .push(lyrel_wire::push::Change::Controller(controller));

@@ -428,8 +428,11 @@ return M
                 super::PluginSlotContent::Rendered(panel) => {
                     assert_eq!(panel.title, "Shell default");
                     assert!(
-                        panel.body.contains("proto=3"),
-                        "expected real protocol_version=3, got: {}",
+                        panel
+                            .body
+                            .contains(&format!("proto={}", lyrel_wire::push::VERSION)),
+                        "expected real protocol_version={}, got: {}",
+                        lyrel_wire::push::VERSION,
                         panel.body
                     );
                     assert!(

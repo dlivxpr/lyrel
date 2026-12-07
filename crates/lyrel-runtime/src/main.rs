@@ -53,6 +53,7 @@ struct Runtime {
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
     workspaces: Mutex<workspace::Workspaces>,
+    workspace_seq: std::sync::atomic::AtomicU64,
     agent: Arc<agent::AgentHub>,
     host_id: String,
     staged_bytes: AtomicUsize,
@@ -399,7 +400,7 @@ impl Runtime {
                 if !matches!(terminal.process, Process::Running { .. }) {
                     bail!("original foreground process is unavailable")
                 }
-                terminal.set_controller(Some(id));
+                terminal.take_control(id);
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -416,6 +417,18 @@ impl Runtime {
             }
             ClientRequest::Input(bytes) if controller => {
                 written(terminal.rpc(Request::Input { writer, bytes })?)
+            }
+            ClientRequest::PointerInput {
+                geometry_rev,
+                bytes,
+            } if controller => {
+                if geometry_rev != terminal.geometry_rev() {
+                    Ok(ClientResponse::Written(
+                        lyrel_wire::terminal::WriteOutcome::Applied,
+                    ))
+                } else {
+                    written(terminal.rpc(Request::Input { writer, bytes })?)
+                }
             }
             ClientRequest::Interrupt if controller => {
                 written(terminal.rpc(Request::Interrupt { writer })?)
@@ -451,6 +464,7 @@ impl Runtime {
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
             | ClientRequest::Interrupt
             | ClientRequest::Close
             | ClientRequest::Hibernate(_) => Ok(Self::error(
@@ -561,7 +575,7 @@ impl Local {
             hibernated: self.hibernated,
             controlling: self.controller == Some(id),
             revision: self.rev,
-            geometry: self.position.last_resize,
+            geometry: self.geometry_rev(),
             resume_verified: self.resume.as_ref().is_some_and(|resume| resume.verified),
         }
     }
@@ -836,6 +850,7 @@ fn run() -> Result<()> {
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
         workspaces: Mutex::new(workspaces),
+        workspace_seq: std::sync::atomic::AtomicU64::new(0),
         agent,
         host_id,
         staged_bytes: AtomicUsize::new(0),

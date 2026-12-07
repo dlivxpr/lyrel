@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use lyrel_client::PushClient;
 use lyrel_wire::methods::{Idempotency, PermissionScope};
-use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION, VERSION_V2};
+use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION, VERSION_V3};
 use lyrel_wire::terminal::{ClientRequest, Terminal};
 use lyrel_wire::workspace::{
     Axis, Block, LayoutNode, ReceiptOutcome, RemoteTarget, UnknownBlock, WorkspaceMutation,
@@ -92,18 +92,18 @@ fn cli_binary_path() -> PathBuf {
 }
 
 #[test]
-fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
+fn v4_and_v3_clients_coexist_on_live_runtime_with_surface_channel() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-v3-host"));
 
-    let mut v3 = PushClient::connect(state.path()).unwrap();
-    assert_eq!(v3.protocol_version(), VERSION);
+    let mut v4 = PushClient::connect(state.path()).unwrap();
+    assert_eq!(v4.protocol_version(), VERSION);
 
-    let mut v2 = PushClient::connect_v2(state.path()).unwrap();
-    assert_eq!(v2.protocol_version(), VERSION_V2);
+    let mut v3 = PushClient::connect_v3(state.path()).unwrap();
+    assert_eq!(v3.protocol_version(), VERSION_V3);
 
-    // v3 accepts lightweight JSON SURFACE frames <= 64 KiB and rejects > 64 KiB.
-    v3.send_surface(&SurfaceFrame::PaintAck {
+    // v4 accepts lightweight JSON SURFACE frames <= 64 KiB and rejects > 64 KiB.
+    v4.send_surface(&SurfaceFrame::PaintAck {
         surface_id: "surf-live".into(),
         seq: 1,
     })
@@ -113,20 +113,19 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
         seq: 2,
         payload: serde_json::Value::String("a".repeat(SURFACE_MAX_BYTES)),
     };
-    assert!(v3.send_surface(&oversize).is_err());
+    assert!(v4.send_surface(&oversize).is_err());
 
-    // v2 connection cannot use SURFACE = 4.
-    assert!(
-        v2.send_surface(&SurfaceFrame::PaintAck {
-            surface_id: "surf-v2".into(),
-            seq: 1,
-        })
-        .is_err()
-    );
+    // v3 connection still supports SURFACE = 4.
+    v3.send_surface(&SurfaceFrame::PaintAck {
+        surface_id: "surf-v3".into(),
+        seq: 1,
+    })
+    .unwrap();
 
-    // Live self-describing methods! API over v3.
-    let catalog = v3.api_list().unwrap();
+    // Live self-describing methods! API over v4.
+    let catalog = v4.api_list().unwrap();
     assert_eq!(catalog.protocol_version, VERSION);
+    assert!(catalog.capabilities.iter().any(|c| c == "v4"));
     assert!(catalog.capabilities.iter().any(|c| c == "v3"));
     assert!(catalog.capabilities.iter().any(|c| c == "workspace"));
     assert!(
@@ -136,7 +135,7 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
             .any(|m| m.name == "workspace.split_block")
     );
 
-    let split_desc = v3
+    let split_desc = v4
         .api_describe("workspace.split_block")
         .unwrap()
         .expect("workspace.split_block descriptor");
@@ -145,10 +144,10 @@ fn v3_and_v2_clients_coexist_on_live_runtime_with_surface_channel() {
         split_desc.permissions,
         vec![PermissionScope::MutateWorkspace]
     );
-    assert!(v3.api_describe("does.not.exist").unwrap().is_none());
+    assert!(v4.api_describe("does.not.exist").unwrap().is_none());
 
-    drop(v2);
     drop(v3);
+    drop(v4);
     runtime.shutdown(state.path());
 }
 
@@ -180,7 +179,7 @@ fn live_cli_api_list_and_describe_against_runtime() {
     );
     let list_json: serde_json::Value =
         serde_json::from_slice(&list_out.stdout).expect("valid JSON from api list");
-    assert_eq!(list_json["protocol_version"], serde_json::json!(3));
+    assert_eq!(list_json["protocol_version"], serde_json::json!(VERSION));
     let methods = list_json["methods"].as_array().expect("methods array");
     assert!(
         methods
@@ -207,7 +206,7 @@ fn live_cli_api_list_and_describe_against_runtime() {
     );
     let desc_json: serde_json::Value =
         serde_json::from_slice(&desc_out.stdout).expect("valid JSON from api describe");
-    assert_eq!(desc_json["protocol_version"], serde_json::json!(3));
+    assert_eq!(desc_json["protocol_version"], serde_json::json!(VERSION));
     assert_eq!(desc_json["method"]["name"], "workspace.split_block");
     assert_eq!(desc_json["method"]["idempotency"], "op_id");
     assert_eq!(

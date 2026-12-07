@@ -88,7 +88,7 @@ impl Endpoint {
                         | io::ErrorKind::ConnectionAborted
                 ) =>
             {
-                self.connect_push_version(lyrel_wire::push::VERSION_V2)
+                self.connect_push_version(lyrel_wire::push::VERSION_V3)
             }
             Err(error) => Err(error),
         }
@@ -97,7 +97,7 @@ impl Endpoint {
     pub fn connect_push_version(&self, version: u16) -> io::Result<Mux> {
         if !matches!(
             version,
-            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -118,7 +118,7 @@ impl Endpoint {
         let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
         if !matches!(
             version,
-            lyrel_wire::push::VERSION_V2 | lyrel_wire::push::VERSION
+            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
         ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

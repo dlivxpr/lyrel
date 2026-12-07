@@ -281,6 +281,7 @@ fn poll(client: &mut TerminalClient, timeout: Duration) -> Result<()> {
                     }
                     PushNotice::MappingWithdrawn(_) => {}
                     PushNotice::Surface(_) => {}
+                    PushNotice::WorkspaceEvent(_) => {}
                 }
             }
             Ok(())

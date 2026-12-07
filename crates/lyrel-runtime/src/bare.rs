@@ -162,10 +162,21 @@ impl Bare {
         Ok(())
     }
 
+    pub fn take_control(&self, current: &mut Option<Uuid>, id: Uuid) {
+        if *current != Some(id) {
+            self.set_controller(current, Some(id));
+        } else {
+            let mut state = self.state.lock().unwrap();
+            state.geometry = state.geometry.saturating_add(1);
+            state.revision += 1;
+        }
+    }
+
     pub fn set_controller(&self, current: &mut Option<Uuid>, next: Option<Uuid>) {
         if *current != next {
             *current = next;
             let mut state = self.state.lock().unwrap();
+            state.geometry = state.geometry.saturating_add(1);
             state
                 .journal
                 .push(lyrel_wire::push::Change::Controller(next));

@@ -223,7 +223,7 @@ impl Runtime {
                 if !connection.running() {
                     bail!("bare SSH terminal is disconnected");
                 }
-                connection.set_controller(&mut controller, Some(id));
+                connection.take_control(&mut controller, id);
                 Ok(ClientResponse::Done)
             }
             ClientRequest::Resize(size) => {
@@ -242,6 +242,19 @@ impl Runtime {
             ClientRequest::Input(bytes) if *controller == Some(id) => Ok(ClientResponse::Written(
                 connection.command(Command::Input(bytes))?,
             )),
+            ClientRequest::PointerInput {
+                geometry_rev,
+                bytes,
+            } if *controller == Some(id) => {
+                let current = connection.state.lock().unwrap().geometry;
+                if geometry_rev != current {
+                    Ok(ClientResponse::Written(WriteOutcome::Applied))
+                } else {
+                    Ok(ClientResponse::Written(
+                        connection.command(Command::Input(bytes))?,
+                    ))
+                }
+            }
             ClientRequest::Interrupt if *controller == Some(id) => Ok(ClientResponse::Written(
                 connection.command(Command::Interrupt)?,
             )),
@@ -249,7 +262,10 @@ impl Runtime {
                 connection.close_locked(&mut controller)?;
                 Ok(ClientResponse::Done)
             }
-            ClientRequest::Input(_) | ClientRequest::Interrupt | ClientRequest::Close => {
+            ClientRequest::Input(_)
+            | ClientRequest::PointerInput { .. }
+            | ClientRequest::Interrupt
+            | ClientRequest::Close => {
                 Ok(Self::error(
                     "ReadOnly",
                     "take control before sending terminal input, signals, or closing the terminal",
