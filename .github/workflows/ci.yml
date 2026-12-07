@@ -385,8 +385,8 @@ jobs:
           if ($bins.Count -eq 0) { throw "No built binaries found for CRT check" }
           & ./.github/scripts/assert-no-vcruntime.ps1 @bins
 
-      # nextest 只跑 libtest 目标：harness=false 的 native_markdown、native_terminal
-      # 与 cli_e2e 由 -E 排除（被排除的二进制不会被 list，也就不会被误跑），随后用
+      # nextest 只跑 libtest 目标：harness=false 的 native_markdown 与
+      # native_terminal 由 -E 排除（被排除的二进制不会被 list，也就不会被误跑），随后用
       # cargo test 单独执行。--no-tests=fail 让「筛空」成为失败而不是假通过；
       # 超时与 fail-fast 在 .config/nextest.toml 的 ci profile，默认重试 0。
       # 每个用例独立进程，单个 SIGABRT 不再丢掉整份 libtest 结果。
@@ -423,7 +423,7 @@ jobs:
           if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
             feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
           fi
-          "${test_command[@]}" nextest run --locked "${pkg_args[@]}" --lib --bins --tests "${feat_args[@]}" --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(native_markdown) and not binary(native_terminal) and not binary(cli_e2e)'
+          "${test_command[@]}" nextest run --locked "${pkg_args[@]}" --lib --bins --tests "${feat_args[@]}" --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(native_markdown) and not binary(native_terminal)'
 
       # 仅当仓库存在真实 doctest 时运行，避免 0 用例空跑浪费三平台时间。
       - name: Test desktop doctests
@@ -431,8 +431,8 @@ jobs:
         timeout-minutes: 20
         run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --doc --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }}
 
-      # native_* 与 cli_e2e 都是 harness=false：进程 main 自己持有原生平台、驱动
-      # 真实 daemon，不经过 libtest，所以既不进 nextest，也不做名称筛选。
+      # native_* 是 harness=false：进程 main 自己持有原生平台，不经过 libtest，
+      # 所以既不进 nextest，也不做名称筛选。
       # 沿用与 `Compile desktop tests and fixtures` 完全一致的包与 feature 参数，
       # 保持 Cargo feature unification 指纹一致，直接复用已编译产物（0 秒重编）。
       - name: Test native Markdown
@@ -472,7 +472,15 @@ jobs:
       - name: Test CLI end-to-end harness
         if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 15
-        run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }} --test cli_e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmd=(cargo)
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
+          fi
+          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
+          "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-cli --test next_v4_cli_e2e --test next_v3_cli_mcp --test plugin_and_shot
 
       # 统一 Linux headless feature 集合（与生产/测试共用一次编译，彻底消除
       # 原先 --all-features 与 --features 导致的双倍重编），保留全部普通 feature。
@@ -483,10 +491,11 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a pkg_args <<< "${{ needs.preflight.outputs.linux_packages }}"
+          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
           cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
             --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support \
-            --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(cli_e2e)'
+            --target ${{ matrix.target }} --profile ci --no-tests=fail
 
       - name: Test Linux headless doctests
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' }}
@@ -496,7 +505,11 @@ jobs:
       - name: Test Linux CLI end-to-end harness
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' }}
         timeout-minutes: 15
-        run: cargo test --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support --target ${{ matrix.target }} --test cli_e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
+          cargo test --locked --target "${{ matrix.target }}" -p lyrel-cli --test next_v4_cli_e2e --test next_v3_cli_mcp --test plugin_and_shot
 
       # There is deliberately no post-mortem step here, and that is worth
       # recording, because an earlier version of this file had one: on failure it
