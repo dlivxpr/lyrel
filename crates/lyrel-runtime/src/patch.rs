@@ -481,25 +481,62 @@ fn collect_sensitive_reasons(
         }
     };
 
-    // 1. Parent-by-parent symlink traversal check (never silently follow symlinks).
-    let mut prefix = PathBuf::new();
-    for comp in normalized.components() {
-        prefix.push(comp);
-        if let Ok(meta) = fs::symlink_metadata(&prefix)
-            && meta.file_type().is_symlink()
+    let canon_root = workspace_root.and_then(|root| fs::canonicalize(root).ok());
+    let canon_root_plain = canon_root.as_deref().map(strip_verbatim_prefix);
+
+    let relative_below_root: Option<(PathBuf, PathBuf)> = workspace_root.and_then(|root| {
+        if let Some(tail) = strip_prefix_ci(normalized, root) {
+            let base = canon_root.as_deref().unwrap_or(root).to_path_buf();
+            Some((base, tail))
+        } else if let Some(canon_plain) = canon_root_plain.as_deref()
+            && let Some(tail) = strip_prefix_ci(normalized, canon_plain)
         {
-            push_unique(SensitiveReason::SymlinkTraversal);
-            break;
+            let base = canon_root.as_deref().unwrap_or(canon_plain).to_path_buf();
+            Some((base, tail))
+        } else if let Some(canon) = canon_root.as_deref()
+            && let Some(tail) = strip_prefix_ci(normalized, canon)
+        {
+            Some((canon.to_path_buf(), tail))
+        } else {
+            None
+        }
+    });
+
+    // 1. Parent-by-parent symlink traversal check (never silently follow symlinks).
+    // When the target is inside `workspace_root`, inspect only the components strictly below
+    // the workspace root so OS-level ancestor symlinks (e.g. macOS `/var -> /private/var`,
+    // `/tmp -> /private/tmp`) do not false-positive, while any symlink directory or file
+    // inside the workspace is still caught.
+    if let Some((mut prefix, tail)) = relative_below_root.clone() {
+        for comp in tail.components() {
+            prefix.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&prefix)
+                && meta.file_type().is_symlink()
+            {
+                push_unique(SensitiveReason::SymlinkTraversal);
+                break;
+            }
+        }
+    } else {
+        let mut prefix = PathBuf::new();
+        for comp in normalized.components() {
+            prefix.push(comp);
+            if let Ok(meta) = fs::symlink_metadata(&prefix)
+                && meta.file_type().is_symlink()
+            {
+                push_unique(SensitiveReason::SymlinkTraversal);
+                break;
+            }
         }
     }
 
     // 2. Workspace root containment check.
     match workspace_root {
         None => push_unique(SensitiveReason::OutsideWorkspace),
-        Some(root) => {
-            if !path_starts_with_ci(normalized, root) {
+        Some(_) => {
+            if relative_below_root.is_none() {
                 push_unique(SensitiveReason::OutsideWorkspace);
-            } else if let Ok(canon_root) = fs::canonicalize(root) {
+            } else if let Some(canon_root) = canon_root.as_deref() {
                 // Also verify the deepest existing ancestor does not escape via symlink.
                 let mut ancestor = normalized.to_path_buf();
                 while !ancestor.exists() {
@@ -508,7 +545,7 @@ fn collect_sensitive_reasons(
                     }
                 }
                 if let Ok(canon_ancestor) = fs::canonicalize(&ancestor)
-                    && !path_starts_with_ci(&canon_ancestor, &canon_root)
+                    && !path_starts_with_ci(&canon_ancestor, canon_root)
                 {
                     push_unique(SensitiveReason::OutsideWorkspace);
                 }
@@ -543,20 +580,48 @@ fn collect_sensitive_reasons(
     }
 }
 
-fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
-    if cfg!(windows) {
-        let p_comps: Vec<String> = path
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect();
-        let r_comps: Vec<String> = root
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect();
-        p_comps.len() >= r_comps.len() && p_comps[..r_comps.len()] == r_comps[..]
-    } else {
-        path.starts_with(root)
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
     }
+    path.to_path_buf()
+}
+
+fn strip_prefix_ci(path: &Path, root: &Path) -> Option<PathBuf> {
+    if cfg!(windows) {
+        let p_comps: Vec<_> = path.components().collect();
+        let r_comps: Vec<_> = root.components().collect();
+        if p_comps.len() < r_comps.len() {
+            return None;
+        }
+        let matches = p_comps.iter().zip(r_comps.iter()).all(|(p, r)| {
+            p.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&r.as_os_str().to_string_lossy())
+        });
+        if !matches {
+            return None;
+        }
+        let mut tail = PathBuf::new();
+        for comp in &p_comps[r_comps.len()..] {
+            tail.push(comp);
+        }
+        Some(tail)
+    } else {
+        path.strip_prefix(root).ok().map(Path::to_path_buf)
+    }
+}
+
+fn path_starts_with_ci(path: &Path, root: &Path) -> bool {
+    strip_prefix_ci(path, root).is_some()
 }
 
 fn apply_edit_zero_fuzz(
@@ -855,5 +920,120 @@ mod tests {
         assert!(history.consumed.contains_key(&k2));
         assert!(history.consumed.contains_key(&k3));
         assert!(history.consumed.contains_key(&k4));
+    }
+
+    fn create_dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            // Fall back to an NTFS directory junction when Developer Mode is off:
+            // `fs::symlink_metadata` reports junctions as symlinks on Windows.
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+    }
+
+    #[test]
+    fn symlinked_workspace_ancestor_does_not_false_positive_while_internal_symlink_is_caught() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let real_parent = sandbox.path().join("private_var");
+        let real_workspace = real_parent.join("workspace");
+        let real_sub = real_workspace.join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(real_workspace.join("demo.rs"), "fn main() {}\n").unwrap();
+        fs::write(real_sub.join("nested.rs"), "pub fn x() {}\n").unwrap();
+
+        // Mimic macOS `/var -> /private/var`: the workspace root sits under a symlinked parent.
+        let symlink_parent = sandbox.path().join("var");
+        assert!(
+            create_dir_link(&real_parent, &symlink_parent),
+            "test requires directory symlink or NTFS junction support"
+        );
+        let workspace_via_link = normalize_lexical(&symlink_parent.join("workspace"));
+
+        // 1. Normal files under the symlinked workspace root MUST NOT trigger SymlinkTraversal
+        //    or OutsideWorkspace.
+        let mut reasons = Vec::new();
+        let target_demo = normalize_lexical(&workspace_via_link.join("demo.rs"));
+        collect_sensitive_reasons(
+            "demo.rs",
+            &target_demo,
+            Some(&workspace_via_link),
+            &mut reasons,
+        );
+        assert!(
+            reasons.is_empty(),
+            "normal file under symlinked ancestor should have no warnings, got: {reasons:?}"
+        );
+
+        let target_nested = normalize_lexical(&workspace_via_link.join("sub/nested.rs"));
+        collect_sensitive_reasons(
+            "sub/nested.rs",
+            &target_nested,
+            Some(&workspace_via_link),
+            &mut reasons,
+        );
+        assert!(
+            reasons.is_empty(),
+            "nested file under symlinked ancestor should have no warnings, got: {reasons:?}"
+        );
+
+        // Absolute path pointing at the canonicalized workspace path must also pass cleanly.
+        let target_canonical = normalize_lexical(&real_workspace.join("demo.rs"));
+        collect_sensitive_reasons(
+            "demo.rs",
+            &target_canonical,
+            Some(&workspace_via_link),
+            &mut reasons,
+        );
+        assert!(
+            reasons.is_empty(),
+            "canonical path inside symlinked workspace should have no warnings, got: {reasons:?}"
+        );
+
+        // 2. A symlink INSIDE the workspace MUST still trigger SymlinkTraversal.
+        let internal_link = real_workspace.join("linked_dir");
+        assert!(create_dir_link(&real_sub, &internal_link));
+        let mut inside_link_reasons = Vec::new();
+        let target_via_internal_link =
+            normalize_lexical(&workspace_via_link.join("linked_dir/nested.rs"));
+        collect_sensitive_reasons(
+            "linked_dir/nested.rs",
+            &target_via_internal_link,
+            Some(&workspace_via_link),
+            &mut inside_link_reasons,
+        );
+        assert!(
+            inside_link_reasons
+                .iter()
+                .any(|w| w.reason == SensitiveReason::SymlinkTraversal),
+            "symlink inside workspace must trigger SymlinkTraversal, got: {inside_link_reasons:?}"
+        );
+
+        // 3. A path escaping the symlinked workspace MUST still trigger OutsideWorkspace.
+        let mut escape_reasons = Vec::new();
+        let escaped = normalize_lexical(&workspace_via_link.join("../outside.txt"));
+        collect_sensitive_reasons(
+            "../outside.txt",
+            &escaped,
+            Some(&workspace_via_link),
+            &mut escape_reasons,
+        );
+        assert!(
+            escape_reasons
+                .iter()
+                .any(|w| w.reason == SensitiveReason::OutsideWorkspace),
+            "path escaping workspace must trigger OutsideWorkspace, got: {escape_reasons:?}"
+        );
     }
 }

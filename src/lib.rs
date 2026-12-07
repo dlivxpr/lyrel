@@ -15,8 +15,8 @@ mod native_markdown;
 
 /// 在进程主线程上运行真实字体 Markdown consumer。
 #[cfg(feature = "native-markdown-tests")]
-pub fn run_native_markdown_tests() -> std::process::ExitCode {
-    native_markdown::main(Vec::new(), "native_markdown")
+pub fn run_native_markdown_tests(cases: Vec<NativeCase>) -> std::process::ExitCode {
+    native_markdown::main(cases, "native_markdown")
 }
 
 #[cfg(feature = "native-markdown-tests")]
