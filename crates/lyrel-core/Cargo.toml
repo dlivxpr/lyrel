@@ -13,6 +13,7 @@ publish = false
 # these dependencies.
 [dependencies]
 lyrel-conpty = { path = "../lyrel-conpty" }
+lyrel-foundation = { path = "../lyrel-foundation", features = ["known-hosts"] }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-sftp = { path = "../lyrel-sftp" }
 anyhow.workspace = true
@@ -255,6 +256,7 @@ gssapi = ["dep:libgssapi"]
 # The platform proxy readers ride along: they exist only to configure the
 # downloader, and each is a no-op on the targets it is not written for.
 remote-install = [
+    "lyrel-foundation/proxy",
     "dep:ureq",
     "dep:async_zip",
     "dep:winreg",

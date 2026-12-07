@@ -254,7 +254,7 @@ pub struct ShellParts {
     terminal: RemoteTerminal,
     pub pane_id: u64,
     shell_spec: Option<ShellSpec>,
-    pub workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    pub workspace: Option<crate::route::PaneWorkspace>,
     pub restored: bool,
     pub owner: Option<lyrel_ui_base::session::WorkspaceId>,
 }
@@ -264,7 +264,7 @@ impl ShellParts {
         terminal: RemoteTerminal,
         pane_id: u64,
         shell_spec: Option<ShellSpec>,
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<crate::route::PaneWorkspace>,
         restored: bool,
         owner: Option<lyrel_ui_base::session::WorkspaceId>,
     ) -> Self {
@@ -299,7 +299,7 @@ fn cwd_is_on_host(remote_context: Option<&RemoteContext>) -> bool {
 pub struct TerminalView {
     pub terminal: RemoteTerminal,
     host_id: lyrel_ui_base::host_ops::HostId,
-    workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<crate::route::PaneWorkspace>,
     pub pane_id: u64,
     shell_spec: Option<ShellSpec>,
     owner_workspace: Option<lyrel_ui_base::session::WorkspaceId>,
@@ -450,7 +450,7 @@ pub enum LoopbackPlan {
     Direct,
     NoForwardNeeded,
     ForwardOnPane(u64),
-    ForwardOnWorkspace(Box<lyrel_ui_base::route::PaneWorkspace>),
+    ForwardOnWorkspace(Box<crate::route::PaneWorkspace>),
 }
 
 /// What a pane's loopback port takes to open, given how its links would be
@@ -475,7 +475,7 @@ pub fn port_route_of(plan: &LoopbackPlan, local: bool) -> PortRoute {
 
 pub fn loopback_plan(
     enabled: bool,
-    workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<&crate::route::PaneWorkspace>,
     remote_kind: Option<lyrel_core::daemon::protocol::RemoteKind>,
     pane_id: u64,
 ) -> LoopbackPlan {
@@ -504,8 +504,8 @@ impl TerminalView {
     /// How forward requests about this pane reach the daemon that owns them —
     /// through the workspace when there is one, and by pane id when there is
     /// not. The Ports list and the port watcher build the same thing.
-    pub fn forward_route(&self) -> lyrel_ui_base::route::ForwardRoute {
-        lyrel_ui_base::route::ForwardRoute::new(self.pane_id, self.workspace.clone())
+    pub fn forward_route(&self) -> crate::route::ForwardRoute {
+        crate::route::ForwardRoute::new(self.pane_id, self.workspace.clone())
     }
 
     fn loopback_plan(&self, cx: &gpui_kit::App) -> LoopbackPlan {
@@ -624,7 +624,7 @@ fn wsl_share_path(distro: &str, posix: &str) -> Option<std::path::PathBuf> {
 /// pane's host, being the distro's own server, is not `HostId::LOCAL`.
 fn wsl_share_distro(
     remote: Option<&lyrel_core::daemon::protocol::RemoteContext>,
-    workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<&crate::route::PaneWorkspace>,
     host_is_local: bool,
 ) -> Option<String> {
     match remote {
@@ -1094,7 +1094,7 @@ impl TerminalView {
     /// `SftpHost` rather than the local workspace host.
     pub fn link_host_id(&self) -> lyrel_ui_base::host_ops::HostId {
         if self.is_native_ssh() {
-            let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+            let route = crate::route::SftpRoute::new(self.pane_id, self.workspace.clone());
             lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key())
         } else {
             self.host_id
@@ -1110,7 +1110,7 @@ impl TerminalView {
         cx: &mut gpui_kit::App,
     ) -> Option<lyrel_ui_base::host_ops::SharedHost> {
         if self.is_native_ssh() {
-            let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+            let route = crate::route::SftpRoute::new(self.pane_id, self.workspace.clone());
             let id = lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key());
             return Some(
                 lyrel_ui_base::host_registry::HostRegistry::lookup(cx, id).unwrap_or_else(|| {
@@ -1134,11 +1134,11 @@ impl TerminalView {
         })?
     }
 
-    pub fn workspace(&self) -> Option<&lyrel_ui_base::route::PaneWorkspace> {
+    pub fn workspace(&self) -> Option<&crate::route::PaneWorkspace> {
         self.workspace.as_ref()
     }
 
-    pub fn set_workspace(&mut self, workspace: Option<lyrel_ui_base::route::PaneWorkspace>) {
+    pub fn set_workspace(&mut self, workspace: Option<crate::route::PaneWorkspace>) {
         self.host_id = workspace
             .as_ref()
             .map_or(lyrel_ui_base::host_ops::HostId::LOCAL, |w| {
@@ -1157,8 +1157,8 @@ impl TerminalView {
         self.links.invalidate_geometry();
     }
 
-    pub fn pane_route(&self) -> lyrel_ui_base::route::PaneRoute {
-        lyrel_ui_base::route::PaneRoute::for_workspace(self.workspace.as_ref())
+    pub fn pane_route(&self) -> crate::route::PaneRoute {
+        crate::route::PaneRoute::for_workspace(self.workspace.as_ref())
     }
 
     fn accepts_input(&self, cx: &gpui_kit::App) -> bool {
@@ -1188,7 +1188,7 @@ impl TerminalView {
         &mut self,
         stream: lyrel_core::daemon::transport::Stream,
         buffered: Vec<u8>,
-        route: &lyrel_ui_base::route::PaneRoute,
+        route: &crate::route::PaneRoute,
         layout: RelinkLayout,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
@@ -1199,7 +1199,7 @@ impl TerminalView {
         &mut self,
         stream: lyrel_core::daemon::transport::Stream,
         buffered: Vec<u8>,
-        route: &lyrel_ui_base::route::PaneRoute,
+        route: &crate::route::PaneRoute,
         layout: RelinkLayout,
         version: Option<lyrel_core::daemon::protocol::DaemonVersion>,
         cx: &mut Context<Self>,
@@ -2803,7 +2803,7 @@ mod tests {
     use std::path::PathBuf;
 
     use lyrel_core::daemon::protocol::RemoteKind;
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
     fn ws(target: RemoteTarget, with_spec: bool) -> PaneWorkspace {
@@ -4962,7 +4962,7 @@ mod gpui_tests {
                 view.adopt_relink(
                     new_client,
                     Vec::new(),
-                    &lyrel_ui_base::route::PaneRoute::Local,
+                    &crate::route::PaneRoute::Local,
                     RelinkLayout {
                         size: TermSize::new(100, 30),
                         cell_w: 8,
@@ -6919,7 +6919,7 @@ mod gpui_tests {
     #[gpui_kit::test]
     fn local_resize_reflow_updates_view_before_remote_size_echo(cx: &mut TestAppContext) {
         use lyrel_core::daemon::protocol::{ClientMsg, WinSize};
-        use lyrel_ui_base::route::PaneRoute;
+        use crate::route::PaneRoute;
         use rio_vt::crosswords::pos::{Column, Line, Pos};
         use std::io::Write as _;
 

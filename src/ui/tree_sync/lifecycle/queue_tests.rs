@@ -76,7 +76,7 @@ fn retiring(tab: TabId, panes: Vec<u64>) -> Retiring {
     Retiring {
         tab,
         panes,
-        route: lyrel_ui_base::route::PaneRoute::Local,
+        route: lyrel_terminal::route::PaneRoute::Local,
         pending: false,
     }
 }

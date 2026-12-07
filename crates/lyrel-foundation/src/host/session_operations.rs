@@ -1099,7 +1099,7 @@ fn omp_state(
     // Never attribute a background preparation process to its source pane.
     command
         .env_remove("LYREL")
-        .env_remove(crate::daemon::LYREL_PANE_ENV);
+        .env_remove(crate::LYREL_PANE_ENV);
     let (output, timed_out) = rpc_output(&mut command).map_err(|e| {
         failure(
             SessionErrorKind::Command,
@@ -2047,7 +2047,7 @@ mod tests {
             .current_dir(&cwd)
             .envs(&request.scope.environment)
             .env_remove("LYREL")
-            .env_remove(crate::daemon::LYREL_PANE_ENV)
+            .env_remove(crate::LYREL_PANE_ENV)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

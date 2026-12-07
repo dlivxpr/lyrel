@@ -357,7 +357,7 @@ fn native_ssh_sftp_host_reports_readonly_and_resolves_symlinks() {
     use crate::daemon::protocol::{SftpOp, SftpOpResult};
     use crate::ui::sftp_host::SftpHost;
     use lyrel_terminal::sftp_client::SftpClient;
-    use lyrel_ui_base::route::SftpRoute;
+    use lyrel_terminal::route::SftpRoute;
 
     let binary = PathBuf::from(
         std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("same-commit lyrel-server required"),

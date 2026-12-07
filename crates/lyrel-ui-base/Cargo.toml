@@ -19,7 +19,7 @@ test-guards = ["dep:parking_lot", "dep:tempfile"]
 # line compiles only on Windows/macOS. On Linux this crate is an empty rlib so
 # headless workspace builds are unaffected.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
 gpui-kit = { workspace = true }
 anyhow.workspace = true
 log.workspace = true

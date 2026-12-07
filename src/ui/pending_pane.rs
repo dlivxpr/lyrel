@@ -11,7 +11,7 @@ use gpui_kit::{
 
 use crate::daemon::protocol::ShellSpec;
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
-use lyrel_ui_base::route::PaneWorkspace;
+use lyrel_terminal::route::PaneWorkspace;
 mod creation;
 pub(crate) use creation::{PendingLaunch, SpawnFinished};
 

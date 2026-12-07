@@ -232,7 +232,7 @@ fn native_ssh_recovery_reattaches_and_wakes_on_real_host(cx: &mut TestAppContext
     use lyrel_core::core::machine::PaneSeed;
     use lyrel_terminal::remote::handshake::PaneHandshake;
     use lyrel_terminal::{RemoteTerminal, TermSize};
-    use lyrel_ui_base::route::PaneRoute;
+    use lyrel_terminal::route::PaneRoute;
 
     let binary = PathBuf::from(
         std::env::var_os("LYREL_TEST_SSH_LOCAL_SERVER").expect("matching local server"),

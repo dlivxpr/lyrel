@@ -3,7 +3,7 @@ use super::*;
 use lyrel_core::daemon::protocol::{
     ClientMsg, DaemonMsg, HistoryPage, HistorySegment, ViewportCheckpoint, WinSize,
 };
-use lyrel_ui_base::route::PaneRoute;
+use crate::route::PaneRoute;
 use rio_vt::crosswords::pos::{Column, Line};
 
 fn ws(cols: u16, rows: u16) -> WinSize {

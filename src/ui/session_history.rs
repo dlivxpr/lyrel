@@ -3437,7 +3437,7 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         use lyrel_core::core::config::RightPanelTab;
-        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_terminal::route::PaneWorkspace;
         use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
         let (app, mut vcx, mut streams) = crate::ui::app::test_window::harness_with_tabs(cx, 1);

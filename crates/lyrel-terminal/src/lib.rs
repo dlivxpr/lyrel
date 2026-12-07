@@ -48,6 +48,7 @@ pub mod prompt_input;
 pub mod prompt_marks;
 pub mod prompt_reflow;
 pub mod reading;
+pub mod route;
 pub mod remote;
 pub mod reverse_search;
 pub mod scrollbar;

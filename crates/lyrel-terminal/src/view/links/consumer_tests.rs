@@ -1899,7 +1899,7 @@ fn native_ssh_pane_links_plain_paths_and_osc8_file_urls_via_sftp_host(cx: &mut T
     let sftp_host_id = window
         .update(cx, |view, _, cx| {
             let route =
-                lyrel_ui_base::route::SftpRoute::new(view.pane_id, view.workspace().cloned());
+                crate::route::SftpRoute::new(view.pane_id, view.workspace().cloned());
             let id = lyrel_ui_base::host_ops::HostId::from_connection_key(&route.connection_key());
             let host = std::sync::Arc::new(RecordingLinkHost {
                 id,

@@ -111,7 +111,7 @@ pub fn verify(manifest: &str, asset: &str, bytes: &[u8]) -> Result<(), ChecksumE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::install::asset::{ASSET_LINUX_AARCH64, ASSET_LINUX_X86_64};
+    use crate::asset::{ASSET_LINUX_AARCH64, ASSET_LINUX_X86_64};
 
     fn manifest_for(payloads: &[(&str, &[u8])]) -> String {
         payloads

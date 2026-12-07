@@ -616,7 +616,7 @@ pub(crate) struct SplitRequest {
     target: EntityId,
     spawn: SpawnAs,
     cwd: Option<std::path::PathBuf>,
-    workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
 }
 
 impl SplitRequest {
@@ -627,7 +627,7 @@ impl SplitRequest {
         EntityId,
         SpawnAs,
         Option<std::path::PathBuf>,
-        Option<lyrel_ui_base::route::PaneWorkspace>,
+        Option<lyrel_terminal::route::PaneWorkspace>,
     ) {
         (self.tab, self.target, self.spawn, self.cwd, self.workspace)
     }

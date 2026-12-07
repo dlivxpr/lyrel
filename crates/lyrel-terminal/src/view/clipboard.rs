@@ -65,7 +65,7 @@ fn trim_trailing_spaces(text: &str) -> String {
 /// permission to sleep on the first restart after the user granted it. So:
 /// refuse what this side can see is forbidden, and defer otherwise.
 pub(super) fn allows_remote_clipboard_write(
-    workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<&crate::route::PaneWorkspace>,
     ssh_spec: Option<&lyrel_core::daemon::protocol::NativeSshSpec>,
 ) -> bool {
     remote_paste_spec(workspace, ssh_spec).is_none_or(|spec| spec.remote_clipboard_write)
@@ -77,7 +77,7 @@ pub(super) fn allows_remote_clipboard_write(
 /// clipboard contents even when clipboard writes are permitted, unless
 /// `Config::allow_remote_clipboard_read` is explicitly enabled (#550).
 pub(super) fn allows_remote_clipboard_read(
-    workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<&crate::route::PaneWorkspace>,
     ssh_spec: Option<&lyrel_core::daemon::protocol::NativeSshSpec>,
     allow_remote_read: bool,
 ) -> bool {
@@ -552,7 +552,7 @@ impl TerminalView {
             } else {
                 lyrel_ui_base::notification_history::Notification::warning(message)
             }
-            .pane(self.owner_workspace(), self.pane_id, &self.pane_route());
+            .pane(self.owner_workspace(), self.pane_id, self.pane_route().is_local());
             window.notify_app(note, cx);
             cx.notify();
             return RemoteDeliveryOutcome::Incomplete;
@@ -606,7 +606,7 @@ impl TerminalView {
                                 toast.dismiss(window, cx);
                             }))
                     })
-                    .pane(self.owner_workspace(), self.pane_id, &self.pane_route());
+                    .pane(self.owner_workspace(), self.pane_id, self.pane_route().is_local());
                 window.notify_app(note, cx);
                 cx.notify();
                 RemoteDeliveryOutcome::FallbackCopyRemotePath
@@ -883,7 +883,7 @@ impl TerminalView {
         let host = format!("{}@{}", spec.user, spec.host);
         let (batch_id, cancel, sftp_jobs) =
             self.begin_remote_upload_batch(host.clone(), &sources, cx);
-        let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+        let route = crate::route::SftpRoute::new(self.pane_id, self.workspace.clone());
         let prepared = self.remote_paste.prepare(&route, &mut cx.to_async());
         let pane_id = self.pane_id;
         cx.spawn(async move |this, cx| {

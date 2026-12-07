@@ -8,7 +8,7 @@ use crate::ui::tab::TabSet;
 use lyrel_terminal::remote::handshake::{PaneHandshake, attach_refused};
 use lyrel_terminal::view::{NativeSshParts, ShellParts, TerminalView};
 use lyrel_terminal::{SpawnCancellation, TermSize};
-use lyrel_ui_base::route::PaneRoute;
+use lyrel_terminal::route::PaneRoute;
 use lyrel_ui_base::session::WorkspaceId;
 
 /// The workbench supplies only an immutable slot/workspace lease, never itself.

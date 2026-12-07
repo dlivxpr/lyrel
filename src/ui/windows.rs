@@ -664,7 +664,7 @@ pub fn menu_order(cx: &App) -> Vec<(WorkspaceId, bool)> {
 }
 
 pub struct PaneCountQuery {
-    route: lyrel_ui_base::route::PaneRoute,
+    route: lyrel_terminal::route::PaneRoute,
     claimed: Vec<u64>,
 }
 
@@ -690,7 +690,7 @@ pub fn live_pane_count(q: &PaneCountQuery) -> Option<usize> {
                 .collect();
             Some(claimed.iter().filter(|id| alive.contains(id)).count())
         }
-        Err(_) if matches!(route, lyrel_ui_base::route::PaneRoute::Local) => Some(0),
+        Err(_) if matches!(route, lyrel_terminal::route::PaneRoute::Local) => Some(0),
         Err(_) => None,
     }
 }

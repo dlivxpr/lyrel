@@ -479,7 +479,7 @@ fn glyph_held_picture_survives_equal_area_resize_contention_and_ordered_size(
     );
     let (client, mut sender) = test_stream_pair();
     view.update(cx, |view, cx| {
-        view.adopt_relink_with_version(client, Vec::new(), &lyrel_ui_base::route::PaneRoute::Remote {
+        view.adopt_relink_with_version(client, Vec::new(), &crate::route::PaneRoute::Remote {
             header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
                 "glyph-resize-fixture",
             )),

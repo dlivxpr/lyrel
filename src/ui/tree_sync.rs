@@ -225,7 +225,7 @@ pub(crate) struct Retiring {
     pub tab: TabId,
     /// The tab's panes on the window's machine.
     pub panes: Vec<u64>,
-    pub route: lyrel_ui_base::route::PaneRoute,
+    pub route: lyrel_terminal::route::PaneRoute,
     /// True when the close should enter the daemon's 60s pending-close table
     /// (`TabClosePending`); false for legacy immediate-stop (`TabCloseRemembered`).
     pub pending: bool,
@@ -235,7 +235,7 @@ pub(crate) struct Retiring {
 #[derive(Clone, Debug)]
 pub(crate) struct RetiringPane {
     pub pane: u64,
-    pub route: lyrel_ui_base::route::PaneRoute,
+    pub route: lyrel_terminal::route::PaneRoute,
 }
 
 /// Records that the user closed `tab` in this window, which is what lets the

@@ -114,7 +114,7 @@ fn browser_tabs_select_independent_surfaces_and_drop_closed_popups(cx: &mut Test
 use std::sync::{Arc, Mutex};
 
 use lyrel_core::core::session::{PreviewSourceState, RemoteRef, RemoteTarget, WorkspaceId};
-use lyrel_ui_base::route::ForwardRoute;
+use lyrel_terminal::route::ForwardRoute;
 use lyrel_ui_base::session::WorkspaceStore;
 
 use super::route::{BrowserForwardVerifier, ForwardVerifier};
@@ -876,7 +876,7 @@ fn a_same_numbered_pane_on_another_route_never_steals_the_share(cx: &mut TestApp
         // sits in front of it: the share must still resolve the original.
         let (other, other_stream) = lyrel_terminal::view::quiet_test_pane(1, window, cx);
         other.update(cx, |view, _| {
-            view.set_workspace(Some(lyrel_ui_base::route::PaneWorkspace {
+            view.set_workspace(Some(lyrel_terminal::route::PaneWorkspace {
                 workspace: WorkspaceId::new(),
                 target: RemoteTarget::Direct {
                     user: "dev".into(),

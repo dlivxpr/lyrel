@@ -1,0 +1,87 @@
+[package]
+name = "lyrel-foundation"
+version.workspace = true
+edition.workspace = true
+description = "Pure, non-daemon, GPUI-free shared primitives and C-free Host contract for Lyrel"
+repository = "https://github.com/dlivxpr/lyrel"
+license = "Apache-2.0 AND MIT"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+base64 = "0.23.1"
+gix-discover = { version = "0.58.0", features = ["sha1"] }
+hmac = "0.13.0"
+http = "1.5.0"
+ignore = "0.4"
+log.workspace = true
+memchr = "2"
+notify.workspace = true
+regex = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.1"
+smallvec.workspace = true
+smol.workspace = true
+tempfile = "3"
+toml_edit = "0.25.17"
+uuid = { version = "1.28.0", features = ["v4", "serde"] }
+
+# Optional SSH known_hosts parsing/verification (off by default so thin/CLI
+# consumers never pull russh or tokio).
+russh = { version = "=0.65.1", optional = true }
+
+# Optional download proxy resolution (off by default so headless/CLI consumers
+# never pull TLS/HTTP stacks).
+ureq = { version = "3", default-features = false, features = [
+    "rustls",
+    "win-system-proxy",
+    "socks-proxy",
+], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10.1", optional = true }
+system-configuration = { version = "0.8.0", optional = true }
+system-configuration-sys = { version = "0.6", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.3"
+winreg = { version = "0.56.0", optional = true }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+lyrel-foundation = { path = ".", features = ["known-hosts", "proxy"] }
+
+[features]
+default = []
+test-support = []
+known-hosts = ["dep:russh"]
+proxy = [
+    "dep:ureq",
+    "dep:winreg",
+    "dep:core-foundation",
+    "dep:system-configuration",
+    "dep:system-configuration-sys",
+]
+
+[lints]
+workspace = true

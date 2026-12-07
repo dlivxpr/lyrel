@@ -19,7 +19,7 @@ pub(crate) struct WorktreePrompt {
     cwd: std::path::PathBuf,
     /// The route of the pane that asked for the worktree: `None` pins the
     /// launch to the local daemon even inside a remote workspace window.
-    source_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
     dir: std::path::PathBuf,
     name: Entity<InputState>,
     branch: Entity<InputState>,
@@ -71,7 +71,7 @@ impl LyrelApp {
         &mut self,
         host: lyrel_ui_base::host_ops::SharedHost,
         cwd: std::path::PathBuf,
-        source_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         defaults: WorktreeDefaults,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -276,7 +276,7 @@ impl LyrelApp {
     fn start_worktree(
         &mut self,
         requested_host: lyrel_ui_base::host_ops::SharedHost,
-        source_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         created: Created,
         start: Start,
         window: &mut Window,

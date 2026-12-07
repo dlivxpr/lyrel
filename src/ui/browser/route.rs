@@ -26,7 +26,7 @@
 
 use lyrel_core::core::session::RemoteTarget;
 use lyrel_terminal::loopback::{LoopbackUrl, parse_loopback_url};
-use lyrel_ui_base::route::{ForwardRoute, PaneWorkspace};
+use lyrel_terminal::route::{ForwardRoute, PaneWorkspace};
 use std::path::PathBuf;
 use std::sync::Arc;
 

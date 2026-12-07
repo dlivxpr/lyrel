@@ -544,7 +544,7 @@ impl LyrelApp {
     fn confirm_worktree_pick(
         &mut self,
         pick: WorktreePick,
-        spawn_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        spawn_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -613,7 +613,7 @@ impl LyrelApp {
     fn open_terminal_at_checkout(
         &mut self,
         path: PathBuf,
-        spawn_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        spawn_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

@@ -337,7 +337,7 @@ pub(crate) struct RightPanelState {
     pub(crate) cpu: crate::ui::proc_usage::CpuTracker,
     pub(crate) procs_loading: bool,
     pub(crate) procs_gen: u64,
-    pub(crate) procs_forwards: Option<lyrel_ui_base::route::ForwardRoute>,
+    pub(crate) procs_forwards: Option<lyrel_terminal::route::ForwardRoute>,
     /// Who to ask about `procs_pane` — `None` means this machine's daemon.
     pub(crate) procs_host: Option<lyrel_ui_base::host_ops::SharedHost>,
     /// Identity of `procs_host`'s instance, fenced alongside the pane id: a
@@ -376,7 +376,7 @@ pub(crate) struct RightPanelState {
     /// forwarded, and switching back would re-offer what was just dismissed.
     /// A few `u16` per connection is not worth reclaiming.
     pub(crate) auto_forwarded: std::collections::HashMap<
-        lyrel_ui_base::route::ForwardOwnerKey,
+        lyrel_terminal::route::ForwardOwnerKey,
         std::collections::HashSet<u16>,
     >,
     pub(crate) scroll: gpui_kit::ScrollHandle,
@@ -903,7 +903,7 @@ const AUTO_FORWARD_BURST: usize = 4;
 pub(crate) struct PaneForwardCtx {
     pub(crate) pane_id: u64,
     /// `Some` when the pane has somewhere to hold managed forwards.
-    pub(crate) route: Option<lyrel_ui_base::route::ForwardRoute>,
+    pub(crate) route: Option<lyrel_terminal::route::ForwardRoute>,
     pub(crate) port_route: lyrel_terminal::view::PortRoute,
     /// The host that owns this pane's processes, when that is not this
     /// machine. A remote workspace's panes live in the peer's registry, so the
@@ -4035,10 +4035,10 @@ impl LyrelApp {
             return;
         }
         let origin = match owner {
-            lyrel_ui_base::route::ForwardOwnerKey::Pane(pane) => {
+            lyrel_terminal::route::ForwardOwnerKey::Pane(pane) => {
                 lyrel_core::core::pane_sidecar::ScopedPane::client_local(pane)
             }
-            lyrel_ui_base::route::ForwardOwnerKey::Workspace(_) => {
+            lyrel_terminal::route::ForwardOwnerKey::Workspace(_) => {
                 let Some(pane) = self.right_panel.procs_pane else {
                     return;
                 };
@@ -4099,7 +4099,7 @@ impl LyrelApp {
     fn sync_procs(
         &mut self,
         pane_id: Option<u64>,
-        forwards: Option<lyrel_ui_base::route::ForwardRoute>,
+        forwards: Option<lyrel_terminal::route::ForwardRoute>,
         host: Option<lyrel_ui_base::host_ops::SharedHost>,
         cx: &mut Context<Self>,
     ) {
@@ -4177,7 +4177,7 @@ impl LyrelApp {
         &mut self,
         pane_id: u64,
         generation: u64,
-        forwards: Option<lyrel_ui_base::route::ForwardRoute>,
+        forwards: Option<lyrel_terminal::route::ForwardRoute>,
         host: Option<lyrel_ui_base::host_ops::SharedHost>,
         cx: &mut Context<Self>,
     ) {
@@ -5814,7 +5814,7 @@ mod motion_tests {
         use lyrel_core::core::session::{RemoteTarget, WorkspaceId};
         use lyrel_terminal::view::quiet_test_pane;
         use lyrel_ui_base::host_ops::HostId;
-        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_terminal::route::PaneWorkspace;
 
         lyrel_ui_base::i18n::set_locale("en");
         let (app, mut vcx) = harness(cx);

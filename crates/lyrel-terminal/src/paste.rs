@@ -13,7 +13,7 @@ use lyrel_core::host::transfer::{
 };
 use lyrel_ui_base::host_ops::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t};
-use lyrel_ui_base::route::SftpRoute;
+use crate::route::SftpRoute;
 
 /// Paths as one line of shell words, trailing space included so whatever is
 /// typed next starts a word of its own.
@@ -513,7 +513,7 @@ pub fn write_clipboard_image(img: &gpui_kit::Image) -> Option<std::path::PathBuf
 /// needs path translation instead, and a workspace without connection details
 /// has no channel to piggyback on — both keep the local-path behavior.
 pub fn remote_paste_spec<'a>(
-    workspace: Option<&'a lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<&'a crate::route::PaneWorkspace>,
     ssh_spec: Option<&'a lyrel_core::daemon::protocol::NativeSshSpec>,
 ) -> Option<&'a lyrel_core::daemon::protocol::NativeSshSpec> {
     if let Some(ws) = workspace {
@@ -615,7 +615,7 @@ fn staged_entry_expired(mtime: u64, now: u64) -> bool {
 
 /// Remove the staging directory's expired entries. Best effort: a failure
 /// here costs disk space, never a paste, so nothing is reported.
-fn prune_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute, dir: &str) {
+fn prune_remote_clipboard_dir(route: &crate::route::SftpRoute, dir: &str) {
     let Ok(entries) = SftpClient::list(route, dir) else {
         return;
     };
@@ -633,7 +633,7 @@ fn prune_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute, dir: &str
 /// Delete a remote file or directory tree. A symlink is removed as a link and
 /// never followed — the tree is ours, where it points is not.
 fn remove_remote_tree(
-    route: &lyrel_ui_base::route::SftpRoute,
+    route: &crate::route::SftpRoute,
     path: &str,
     kind: lyrel_core::daemon::protocol::SftpEntryKind,
     depth: usize,
@@ -689,7 +689,7 @@ pub struct StartedUpload {
 /// could not be made and nothing was started; a source that could not be
 /// started on its own is reported in its own entry.
 fn start_paste_uploads(
-    route: &lyrel_ui_base::route::SftpRoute,
+    route: &crate::route::SftpRoute,
     pane_id: u64,
     dir: &str,
     sources: &[std::path::PathBuf],
@@ -823,7 +823,7 @@ fn staging_dir_is_safe_for(
 /// Create and verify the per-user staging directory, answering the absolute
 /// remote path to upload into. Blocking: every step is a daemon round trip
 /// over the pane's SSH connection, so this only ever runs off the UI thread.
-fn prepare_remote_clipboard_dir(route: &lyrel_ui_base::route::SftpRoute) -> Result<String, String> {
+fn prepare_remote_clipboard_dir(route: &crate::route::SftpRoute) -> Result<String, String> {
     use lyrel_core::daemon::protocol::{SftpOp, SftpOpResult};
     let home = match SftpClient::op(
         route,
@@ -1268,7 +1268,7 @@ mod tests {
         );
     }
     use gpui_kit::ExternalPaths;
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
     fn ws(target: RemoteTarget, with_spec: bool) -> PaneWorkspace {
@@ -1283,7 +1283,7 @@ mod tests {
     /// The SSH user a paste would be uploaded for, or `None` when the pane
     /// keeps the local-path behavior.
     fn remote_paste_user<'a>(
-        workspace: Option<&'a lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<&'a crate::route::PaneWorkspace>,
         ssh_spec: Option<&'a lyrel_core::daemon::protocol::NativeSshSpec>,
     ) -> Option<&'a str> {
         remote_paste_spec(workspace, ssh_spec).map(|s| s.user.as_str())

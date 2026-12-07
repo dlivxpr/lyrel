@@ -5,7 +5,7 @@
 //! `lyrel-core`, which re-exports these so existing
 //! `lyrel_core::daemon::install::*` paths keep working.
 
-pub mod asset;
+pub use lyrel_foundation::asset;
 
 /// Argument a client uses to probe the server's wire versions.
 pub const PROTOCOL_FLAG: &str = "--protocol";

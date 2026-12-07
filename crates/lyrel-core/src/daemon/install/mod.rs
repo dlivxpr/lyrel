@@ -2,14 +2,14 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub mod checksums;
+pub use lyrel_foundation::checksums;
 #[cfg(feature = "remote-install")]
 pub mod download;
 pub(super) mod next;
 #[cfg(feature = "remote-install")]
 pub mod package;
 #[cfg(feature = "remote-install")]
-pub mod proxy;
+pub use lyrel_foundation::proxy;
 pub mod ssh_ops;
 pub mod windows_host;
 pub mod wsl;

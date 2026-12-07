@@ -87,7 +87,7 @@ fn spelled_for_shell(path: &std::path::Path) -> std::path::PathBuf {
     }
     // A Windows path can contain unpaired surrogates. Normalize separators
     // without replacing any code units; a lossy conversion names another file.
-    lyrel_protocol::core::path_spelling::native_separators(path).into_owned()
+    lyrel_foundation::core::path_spelling::native_separators(path).into_owned()
 }
 
 /// A drive letter and everything after its colon, only for rooted paths.

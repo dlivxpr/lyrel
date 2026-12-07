@@ -13,7 +13,7 @@ use lyrel_core::daemon::protocol::{
 };
 use lyrel_core::daemon::ssh::{SshConnection, SshManager, sftp::SftpManager};
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
-use lyrel_ui_base::route::SftpRoute;
+use crate::route::SftpRoute;
 
 /// A Files session can use the existing pane transport, or authenticate a
 /// file-only connection for a Next SSH terminal.
@@ -51,7 +51,7 @@ impl SftpEndpoint {
         }
     }
 
-    pub fn workspace(&self) -> Option<&lyrel_ui_base::route::PaneWorkspace> {
+    pub fn workspace(&self) -> Option<&crate::route::PaneWorkspace> {
         match self {
             Self::Pane(route) => route.workspace(),
             Self::Bare(_) => None,

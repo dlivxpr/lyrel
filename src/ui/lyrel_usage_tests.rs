@@ -288,7 +288,7 @@ fn remote_workspace_lists_the_lyrel_server_under_its_own_host(cx: &mut TestAppCo
             .detail_pane(window, cx)
             .expect("the harness tab has a pane");
         leaf.update(cx, |view, _| {
-            view.set_workspace(Some(lyrel_ui_base::route::PaneWorkspace {
+            view.set_workspace(Some(lyrel_terminal::route::PaneWorkspace {
                 workspace: WorkspaceId::new(),
                 target: target.clone(),
                 spec: None,

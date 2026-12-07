@@ -262,7 +262,7 @@ fn managed_remote_pane_completes_paths_windows_cwds_and_git_branches_via_remote_
     };
     use lyrel_ui_base::host_ops::HostId;
     use lyrel_ui_base::host_registry::HostRegistry;
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
     use std::io;
     use std::path::{Path, PathBuf};

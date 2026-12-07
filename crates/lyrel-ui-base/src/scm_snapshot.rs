@@ -29,9 +29,9 @@ use std::time::Duration;
 
 use gpui_kit::{App, Global};
 
-use lyrel_protocol::core::git::GitStatus;
-use lyrel_protocol::core::git::status::StatusIndex;
-use lyrel_protocol::host::HostId;
+use lyrel_foundation::core::git::GitStatus;
+use lyrel_foundation::core::git::status::StatusIndex;
+use lyrel_foundation::host::HostId;
 
 /// How long a pane with an unknown or negative repository answer waits before
 /// asking again. Shared by the pane-side read gate ([`retry_due`]) and the

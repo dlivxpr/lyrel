@@ -133,7 +133,7 @@ fn reading_lifecycle_replay_and_relink_publish_fresh_content(cx: &mut TestAppCon
     graphics_assert_production_paint(window, &view, cx);
     let (client, mut fresh_sender) = test_stream_pair();
     view.update(cx, |view, cx| {
-        view.adopt_relink(client, Vec::new(), &lyrel_ui_base::route::PaneRoute::Local, crate::remote::RelinkLayout { size: TermSize::new(80, 24), cell_w: 10, cell_h: 20 }, cx)
+        view.adopt_relink(client, Vec::new(), &crate::route::PaneRoute::Local, crate::remote::RelinkLayout { size: TermSize::new(80, 24), cell_w: 10, cell_h: 20 }, cx)
         .unwrap();
     });
     DaemonMsg::Snapshot(b"\x1b[HRELINKED-BASELINE".to_vec())

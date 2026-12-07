@@ -6,7 +6,7 @@
 
 use crate::RemoteTerminal;
 use lyrel_core::daemon::protocol::{DaemonMsg, LoopbackForward, ManagedForward, SshForwardRule};
-use lyrel_ui_base::route::ForwardRoute;
+use crate::route::ForwardRoute;
 
 /// Submit forward-registry requests for a route. Every method keeps the
 /// contract the forwards UI was built on: an unanswered request is not an

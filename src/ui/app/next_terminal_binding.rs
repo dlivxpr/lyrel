@@ -129,7 +129,7 @@ fn bare_launch(cwd: Option<&std::path::Path>) -> anyhow::Result<Launch> {
 impl LyrelApp {
     pub(in crate::ui) fn next_shell_slot(
         workspace: WorkspaceId,
-        pane_ws: Option<&lyrel_ui_base::route::PaneWorkspace>,
+        pane_ws: Option<&lyrel_terminal::route::PaneWorkspace>,
         cwd: Option<&std::path::Path>,
         requested_shell: Option<&ShellSpec>,
         font_size: f32,

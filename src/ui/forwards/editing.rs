@@ -7,7 +7,7 @@ use crate::daemon::protocol::{
 };
 use lyrel_terminal::forward_client::ForwardClient;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
-use lyrel_ui_base::route::{ForwardOwnerKey, ForwardRoute};
+use lyrel_terminal::route::{ForwardOwnerKey, ForwardRoute};
 
 /// Rejection permits the short form's alternate port; no answer never does.
 enum PlaceOutcome {

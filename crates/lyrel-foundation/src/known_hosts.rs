@@ -212,7 +212,7 @@ pub fn fingerprint_sha256(key: &PublicKey) -> String {
     key.fingerprint(HashAlg::Sha256).to_string()
 }
 
-pub use crate::daemon::protocol::{KnownHostEntry, KnownHostId};
+pub use crate::ssh_spec::{KnownHostEntry, KnownHostId};
 
 pub fn list() -> Vec<KnownHostEntry> {
     match default_path() {

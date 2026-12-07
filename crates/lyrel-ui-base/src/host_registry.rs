@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use gpui_kit::{App, Global};
-use lyrel_protocol::host::local::LocalHost;
+use lyrel_foundation::host::local::LocalHost;
 
-pub use lyrel_protocol::host::{Host, HostId, SharedHost};
+pub use lyrel_foundation::host::{Host, HostId, SharedHost};
 
 pub struct HostRegistry {
     hosts: HashMap<HostId, SharedHost>,

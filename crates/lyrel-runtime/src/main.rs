@@ -996,7 +996,7 @@ fn load_host_plugins(root: &std::path::Path) -> lyrel_luau::host::HostPluginPool
     }
     let dir = if let Some(explicit) = std::env::var_os("LYREL_PLUGINS_DIR") {
         PathBuf::from(explicit)
-    } else if let Some(cfg) = lyrel_protocol::core::config::config_dir_path() {
+    } else if let Some(cfg) = lyrel_foundation::core::config::config_dir_path() {
         cfg.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
     } else {
         root.join(lyrel_luau::manifest::PLUGINS_DIR_NAME)
@@ -1012,7 +1012,7 @@ fn maybe_write_runtime_api() {
     let config_dir = std::env::var_os("LYREL_CONFIG_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(lyrel_protocol::core::config::config_dir_path);
+        .or_else(lyrel_foundation::core::config::config_dir_path);
     if let Some(dir) = config_dir {
         if let Err(err) = lyrel_wire::runtime_api::write_runtime_api_dir(&dir) {
             eprintln!(

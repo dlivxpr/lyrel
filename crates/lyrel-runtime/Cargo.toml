@@ -16,7 +16,7 @@ anyhow.workspace = true
 getrandom = "0.4.3"
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
-lyrel-protocol = { path = "../lyrel-protocol" }
+lyrel-foundation = { path = "../lyrel-foundation" }
 lyrel-sftp = { path = "../lyrel-sftp" }
 lyrel-tsp = { path = "../lyrel-tsp" }
 lyrel-luau = { path = "../lyrel-luau" }

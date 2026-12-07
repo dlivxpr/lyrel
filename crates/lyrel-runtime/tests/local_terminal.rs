@@ -621,7 +621,7 @@ fn byte_fixture() {
                 output.write_all(b"\r\nflood-finished\r\n").unwrap();
             }
             b"signed\n" => {
-                use lyrel_protocol::core::program_resume::{PaneResumeToken, format_osc_7577_set};
+                use lyrel_foundation::core::program_resume::{PaneResumeToken, format_osc_7577_set};
                 let token =
                     PaneResumeToken::from_secret(std::env::var("LYREL_RESUME_TOKEN").unwrap());
                 let now = std::time::SystemTime::now()

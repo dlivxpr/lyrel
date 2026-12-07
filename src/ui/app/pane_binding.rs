@@ -6,7 +6,7 @@ use super::*;
 /// its font, and what it opens. Attach requests carry the attach-only fields
 /// too, so both constructors feed one private `pending_terminal`.
 pub(crate) struct PendingTerminalRequest {
-    workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
     owner: Option<WorkspaceId>,
     font_size: f32,
     working_directory: Option<std::path::PathBuf>,
@@ -20,7 +20,7 @@ pub(crate) struct PendingTerminalRequest {
 impl PendingTerminalRequest {
     /// A fresh shell, or a restore of `restore_pane`, in `workspace`.
     pub(crate) fn shell(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: Option<WorkspaceId>,
         font_size: f32,
         working_directory: Option<std::path::PathBuf>,
@@ -47,7 +47,7 @@ impl PendingTerminalRequest {
 
     /// An existing attachment, never replaced by a fresh shell.
     fn attach(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
         restore_pane: Option<u64>,
@@ -143,7 +143,7 @@ impl LyrelApp {
     /// Bind an existing attachment without permitting a fresh replacement shell.
     /// A missing or unreachable pane remains an attach-only pending failure.
     pub(crate) fn attach_existing_terminal(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         pane: u64,
         owner: WorkspaceId,
         font_size: f32,
@@ -326,7 +326,7 @@ impl LyrelApp {
                     crate::ui::notification_history::Notification::warning(t(
                         L10nKey::TerminalGlyphNeedsDaemonUpdate,
                     ))
-                    .pane(workspace, pane, &route),
+                    .pane(workspace, pane, route.is_local()),
                     cx,
                 );
             },
@@ -344,7 +344,7 @@ impl LyrelApp {
                     crate::ui::notification_history::Notification::warning(t(
                         L10nKey::TerminalTitleNeedsDaemonUpdate,
                     ))
-                    .pane(workspace, pane, &route),
+                    .pane(workspace, pane, route.is_local()),
                     cx,
                 );
             },
@@ -434,7 +434,7 @@ impl LyrelApp {
     }
 
     pub(super) fn kill_pane_off_thread(
-        route: lyrel_ui_base::route::PaneRoute,
+        route: lyrel_terminal::route::PaneRoute,
         pane_id: u64,
         cx: &mut App,
     ) {

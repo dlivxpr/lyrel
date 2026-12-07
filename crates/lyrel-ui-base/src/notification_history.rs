@@ -18,7 +18,7 @@ use std::sync::mpsc;
 
 use gpui_kit::component::notification::{Notification as Toast, NotificationType};
 use gpui_kit::{App, AppContext as _, ClickEvent, ElementId, Entity, Global, SharedString, Window};
-use lyrel_protocol::core::pane_sidecar::{PaneOwner, ScopedPane};
+use lyrel_foundation::core::pane_sidecar::{PaneOwner, ScopedPane};
 use serde::{Deserialize, Serialize};
 
 use crate::session::WorkspaceId;
@@ -72,7 +72,7 @@ pub struct Source {
     pub workspace: WorkspaceId,
     pub machine_workspace: WorkspaceId,
     pub host: u64,
-    pub tab: Option<lyrel_protocol::core::machine::TabId>,
+    pub tab: Option<lyrel_foundation::core::machine::TabId>,
     pub pane: Option<u64>,
     #[serde(default)]
     pub pane_owner: Option<PaneOwner>,
@@ -229,13 +229,8 @@ impl Notification {
         self.source = Some(source);
         self
     }
-    pub fn pane(
-        mut self,
-        workspace: Option<WorkspaceId>,
-        pane: u64,
-        route: &crate::route::PaneRoute,
-    ) -> Self {
-        let pane = if route.is_local() {
+    pub fn pane(mut self, workspace: Option<WorkspaceId>, pane: u64, is_local: bool) -> Self {
+        let pane = if is_local {
             ScopedPane::client_local(pane)
         } else {
             ScopedPane::workspace(pane)
@@ -390,7 +385,7 @@ pub fn ensure(cx: &mut App) {
     }
     #[cfg(any(test, feature = "test-guards"))]
     crate::config::pin_test_config_dir();
-    let dir = lyrel_protocol::core::config::config_dir_path().unwrap_or_else(std::env::temp_dir);
+    let dir = lyrel_foundation::core::config::config_dir_path().unwrap_or_else(std::env::temp_dir);
     #[cfg(not(any(test, feature = "test-guards")))]
     let path = dir.join("notifications.json");
     #[cfg(any(test, feature = "test-guards"))]
@@ -643,7 +638,7 @@ fn bounded_message(message: &str) -> String {
 
 fn save(path: &std::path::Path, snapshot: &Snapshot) -> std::io::Result<()> {
     let bytes = serde_json::to_vec(snapshot).map_err(std::io::Error::other)?;
-    lyrel_protocol::core::config::write_atomic_private(path, &bytes)
+    lyrel_foundation::core::config::write_atomic_private(path, &bytes)
 }
 
 #[cfg(test)]

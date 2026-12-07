@@ -119,7 +119,7 @@ impl TerminalView {
                     );
                 } else {
                     let route =
-                        lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+                        crate::route::SftpRoute::new(self.pane_id, self.workspace.clone());
                     cx.spawn(async move |this, cx| {
                         let listed = cx
                             .background_spawn(async move { SftpClient::list(&route, &dir) })

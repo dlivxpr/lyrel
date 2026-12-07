@@ -6607,6 +6607,7 @@ dependencies = [
  "log",
  "lyrel-conpty",
  "lyrel-core",
+ "lyrel-foundation",
  "lyrel-protocol",
  "lyrel-sftp",
  "lyrel-test-support",
@@ -6663,6 +6664,40 @@ dependencies = [
  "xmlparser",
  "yaml-edit",
  "zip 9.9.0",
+]
+
+[[package]]
+name = "lyrel-foundation"
+version = "0.5.6"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "core-foundation 0.10.1",
+ "getrandom 0.4.3",
+ "gix-discover",
+ "hmac 0.13.0",
+ "http",
+ "ignore",
+ "libc",
+ "log",
+ "lyrel-foundation",
+ "memchr",
+ "notify",
+ "regex",
+ "russh",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "smallvec",
+ "smol",
+ "system-configuration 0.8.0",
+ "system-configuration-sys",
+ "tempfile",
+ "toml_edit 0.25.21+spec-1.1.0",
+ "ureq",
+ "uuid",
+ "windows-sys 0.61.2",
+ "winreg 0.56.0",
 ]
 
 [[package]]
@@ -6759,6 +6794,7 @@ dependencies = [
  "ignore",
  "libc",
  "log",
+ "lyrel-foundation",
  "memchr",
  "notify",
  "regex",
@@ -6786,8 +6822,8 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "lyrel-client",
+ "lyrel-foundation",
  "lyrel-luau",
- "lyrel-protocol",
  "lyrel-sftp",
  "lyrel-transport",
  "lyrel-tsp",
@@ -6831,7 +6867,7 @@ name = "lyrel-sftp"
 version = "0.5.6"
 dependencies = [
  "anyhow",
- "lyrel-protocol",
+ "lyrel-foundation",
  "russh-sftp",
  "sha2 0.11.1",
  "tokio",
@@ -6927,7 +6963,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "log",
- "lyrel-protocol",
+ "lyrel-foundation",
  "objc2-foundation 0.3.2",
  "parking_lot 0.13.0",
  "plist",

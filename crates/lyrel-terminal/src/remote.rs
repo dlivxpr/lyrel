@@ -27,9 +27,9 @@ use lyrel_core::daemon::protocol::{
     WinSize, WorkspaceRequest,
 };
 use lyrel_core::daemon::transport::Stream;
-use lyrel_ui_base::route::PaneRoute;
+use crate::route::PaneRoute;
 #[cfg(all(test, unix))]
-use lyrel_ui_base::route::PaneWorkspace;
+use crate::route::PaneWorkspace;
 
 use super::size::TermSize;
 
@@ -1806,7 +1806,7 @@ fn win_size(size: TermSize, cell_w: u16, cell_h: u16) -> WinSize {
 /// on every platform, and so is the name the refusal carries.
 #[cfg(test)]
 mod route_header_tests {
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
 
     fn unroutable(target: RemoteTarget, label: Option<&str>) -> PaneWorkspace {

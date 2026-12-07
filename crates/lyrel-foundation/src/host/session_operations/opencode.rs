@@ -1551,7 +1551,7 @@ fn api(
         .stderr(Stdio::piped());
     command
         .env_remove("LYREL")
-        .env_remove(crate::daemon::LYREL_PANE_ENV);
+        .env_remove(crate::LYREL_PANE_ENV);
     crate::core::proc::hide_console(&mut command);
     let mut child = command.spawn().map_err(|error| {
         failure(
@@ -2556,55 +2556,6 @@ esac"#,
                     ) => {}
                 other => {
                     panic!("unauthenticated connection exceeded its accept deadline: {other:?}")
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "requires isolated real daemon endpoint/pane/session with an actual failed foreground OpenCode execution and installed TUI plugin"]
-    fn native_opencode_plugin_reports_failed_outcome_from_formal_sdk_envelopes() {
-        use crate::core::cli_agent::{AgentOutcome, AgentStatus};
-        use crate::daemon::protocol::{DaemonMsg, WinSize};
-        let endpoint = std::env::var("LYREL_TEST_OPENCODE_DAEMON").unwrap();
-        let pane = std::env::var("LYREL_TEST_OPENCODE_PANE")
-            .unwrap()
-            .parse()
-            .unwrap();
-        let source = std::env::var("LYREL_TEST_OPENCODE_SESSION").unwrap();
-        let client = crate::client::PaneClient::at(endpoint);
-        let mut observation = client
-            .observe(
-                pane,
-                WinSize {
-                    cols: 100,
-                    rows: 30,
-                    cell_w: 8,
-                    cell_h: 16,
-                },
-            )
-            .unwrap();
-        observation
-            .set_recv_timeout(Some(Duration::from_secs(15)))
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "real OpenCode TUI did not report a failed terminal outcome"
-            );
-            if let DaemonMsg::AgentStatus(Some(state)) = observation.recv().unwrap() {
-                if state.session_id.as_deref() != Some(source.as_str()) {
-                    continue;
-                }
-                if state
-                    .readout
-                    .result
-                    .as_ref()
-                    .is_some_and(|r| r.outcome == AgentOutcome::Failed)
-                {
-                    assert_eq!(state.status, AgentStatus::Done);
-                    break;
                 }
             }
         }
