@@ -34,7 +34,10 @@ $prevState = Join-Path $fixture 'prev-state'
 $installState = Join-Path $fixture 'inno-state'
 $sideState = Join-Path $fixture 'side-state'
 $portableState = Join-Path $fixture 'portable-state'
-New-Item -ItemType Directory -Force $fixture, $prevState, $installState, $sideState, $portableState, $EvidenceDir | Out-Null
+# Only create the fixture root and evidence directory; let lyrel-runtime.exe
+# create each state directory itself via store::windows::create_private so it
+# receives a private owner-only DACL instead of inheriting $RUNNER_TEMP's ACL.
+New-Item -ItemType Directory -Force $fixture, $EvidenceDir | Out-Null
 Remove-Item Env:LYREL_WS, Env:LYREL_PANE, Env:LYREL_BLOCK_ID, Env:LYREL_CONFIG_DIR, Env:LYREL_DATA_DIR -ErrorAction SilentlyContinue
 $started = [Collections.Generic.List[Diagnostics.Process]]::new()
 $foreground = $null
@@ -85,13 +88,25 @@ function Start-NextRuntime([string]$HelperDir, [string]$StateDir) {
     $info = [Diagnostics.ProcessStartInfo]::new($runtimeExe)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
+    $info.RedirectStandardError = $true
     $info.WorkingDirectory = $fixture
     $info.ArgumentList.Add($StateDir)
     $info.ArgumentList.Add($holderExe)
     $runtime = [Diagnostics.Process]::Start($info)
+    $stderrTask = $runtime.StandardError.ReadToEndAsync()
     $started.Add($runtime)
     $endpoint = Join-Path $StateDir 'terminal-runtime-v2.json'
-    Wait-For { -not $runtime.HasExited -and (Test-Path -LiteralPath $endpoint -PathType Leaf) } "Next lyrel-runtime did not bind terminal-runtime-v2.json in $StateDir"
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    while (-not (Test-Path -LiteralPath $endpoint -PathType Leaf)) {
+        if ($runtime.HasExited) {
+            $errText = $stderrTask.GetAwaiter().GetResult().Trim()
+            throw "Next lyrel-runtime exited with code $($runtime.ExitCode) before binding terminal-runtime-v2.json in ${StateDir}: $errText"
+        }
+        if ([DateTime]::UtcNow -gt $until) {
+            throw "Next lyrel-runtime did not bind terminal-runtime-v2.json in $StateDir"
+        }
+        Start-Sleep -Milliseconds 100
+    }
     return $runtime
 }
 
@@ -139,7 +154,7 @@ try {
     }
 
     $installRuntime = Start-NextRuntime (Join-Path $installDir "server/next/$version") $installState
-    $setupRun = Invoke-Cli $installCli $installState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ("NEXT-SETUP " + $PID)')
+    $setupRun = Invoke-Cli $installCli $installState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-SETUP '' + $PID); Start-Sleep -Milliseconds 300')
     if ($setupRun -notmatch 'NEXT-SETUP (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
         throw 'Upgraded Inno Setup Next runtime did not execute a distinct foreground process'
     }
@@ -162,7 +177,7 @@ try {
     }
     $sideRuntime = Start-NextRuntime (Join-Path $sideDir "server/next/$version") $sideState
     $sideCli = Join-Path $sideDir 'lyrel.exe'
-    $sideRun = Invoke-Cli $sideCli $sideState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ("NEXT-SIDE " + $PID)')
+    $sideRun = Invoke-Cli $sideCli $sideState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-SIDE '' + $PID); Start-Sleep -Milliseconds 300')
     if ($sideRun -notmatch 'NEXT-SIDE (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
         throw 'Side-by-side Next runtime did not execute a distinct foreground process'
     }
@@ -187,7 +202,7 @@ try {
     if ([int]$portableStatus.protocol_version -ne 4) {
         throw "Expected Next protocol_version 4 from portable runtime, got $($portableStatus.protocol_version)"
     }
-    $portableRun = Invoke-Cli $portableCli $portableState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output ("NEXT-PORTABLE " + $PID)')
+    $portableRun = Invoke-Cli $portableCli $portableState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-PORTABLE '' + $PID); Start-Sleep -Milliseconds 300')
     if ($portableRun -notmatch 'NEXT-PORTABLE (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
         throw 'Portable Next runtime did not execute a distinct foreground process'
     }

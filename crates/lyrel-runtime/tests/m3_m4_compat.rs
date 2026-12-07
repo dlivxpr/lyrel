@@ -575,7 +575,23 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
             c.text().contains(&format!("reply:{pid}:m4-to-m3-ping"))
         });
 
-        // Also verify real M4 `lyrel-client` binary attaches cleanly to M3 runtime.
+        // Also verify real M4 `lyrel-client` binary `list` and `attach` work cleanly against M3 runtime.
+        let m4_list_out = Command::new(exe_path(&m4, "lyrel-client"))
+            .arg(state.path())
+            .arg("list")
+            .output()
+            .unwrap();
+        assert!(
+            m4_list_out.status.success(),
+            "M4 lyrel-client list failed against M3 runtime: stderr={}",
+            String::from_utf8_lossy(&m4_list_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&m4_list_out.stdout).contains(&terminal.id.to_string()),
+            "M4 lyrel-client list output missing terminal ID: {}",
+            String::from_utf8_lossy(&m4_list_out.stdout)
+        );
+
         let mut m4_cli = Command::new(exe_path(&m4, "lyrel-client"))
             .arg(state.path())
             .arg("attach")
@@ -607,7 +623,9 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
         m3_rt.shutdown(state.path());
     }
 
-    // Direction 2: M3 client -> M4 runtime (v3 accepted cleanly with zero journal sequence errors).
+    // Direction 2: M3 client -> M4 runtime (v3 push path accepted cleanly with zero journal sequence errors).
+    // Note: M3 `lyrel-client list` used the retired M1 `terminal-runtime-v1.json` endpoint (#631),
+    // whereas M3 `lyrel-client attach` uses `PushClient` (push::VERSION = 3) over `terminal-runtime-v2.json`.
     {
         let state = FixtureState::new("lyrel-m3-client-m4-rt-");
         let m4_rt = RuntimeProc::start(&m4, state.path(), Some("m4-host"));
@@ -617,6 +635,7 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
 
         // Trigger a workspace mutation on M4 so WORKSPACE_EVENTS is active alongside terminals.
         let ws_id = Uuid::new_v4();
+        let first_block = Uuid::new_v4();
         let receipt = m4_client
             .mutate_workspace(WorkspaceMutation {
                 workspace_id: ws_id,
@@ -624,7 +643,7 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
                 expected_layout_rev: 0,
                 operation: WorkspaceOp::SplitBlock {
                     anchor: None,
-                    new_block_id: Uuid::new_v4(),
+                    new_block_id: first_block,
                     block: Block::Diff(DiffBlock::new("src/compat.rs")),
                     axis: Axis::Horizontal,
                     first: false,
@@ -633,23 +652,8 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
             .unwrap();
         assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
 
-        // Verify real M3 `lyrel-client` binary `list` works against M4 runtime.
-        let list_out = Command::new(exe_path(&m3, "lyrel-client"))
-            .arg(state.path())
-            .arg("list")
-            .output()
-            .unwrap();
-        assert!(
-            list_out.status.success(),
-            "M3 lyrel-client list failed against M4 runtime: {}",
-            String::from_utf8_lossy(&list_out.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&list_out.stdout).contains(&terminal.id.to_string()),
-            "M3 lyrel-client list output missing terminal ID"
-        );
-
-        // Verify real M3 `lyrel-client` binary `attach` takes control, sends input, receives output,
+        // Verify real M3 `lyrel-client` binary `attach` connects via push v3 (`terminal-runtime-v2.json`),
+        // takes control, sends input, receives output while WORKSPACE_EVENTS is active on M4,
         // and exits cleanly without disconnect or journal sequence errors.
         let mut m3_cli = Command::new(exe_path(&m3, "lyrel-client"))
             .arg(state.path())
@@ -665,13 +669,29 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
             stdin.write_all(b"/take\n").unwrap();
             stdin.flush().unwrap();
             std::thread::sleep(Duration::from_millis(250));
+            // Emit another M4 workspace event while the M3 v3 client is attached to confirm
+            // M4 does not inject v4-only WORKSPACE_EVENTS frames into the M3 v3 session.
+            let receipt2 = m4_client
+                .mutate_workspace(WorkspaceMutation {
+                    workspace_id: ws_id,
+                    op_id: Uuid::new_v4(),
+                    expected_layout_rev: 1,
+                    operation: WorkspaceOp::SplitBlock {
+                        anchor: Some(first_block),
+                        new_block_id: Uuid::new_v4(),
+                        block: Block::Code(CodeBlock::new("src/compat2.rs")),
+                        axis: Axis::Vertical,
+                        first: false,
+                    },
+                })
+                .unwrap();
+            assert_eq!(receipt2.outcome, ReceiptOutcome::Applied);
             stdin.write_all(b"m3-client-to-m4-rt\n").unwrap();
             stdin.flush().unwrap();
         }
-        wait_visible(&mut m4_client, |c| {
-            c.text()
-                .contains(&format!("reply:{pid}:m3-client-to-m4-rt"))
-        });
+        let expected_reply = format!("reply:{pid}:m3-client-to-m4-rt");
+        wait_visible(&mut m4_client, |c| c.text().contains(&expected_reply));
+        std::thread::sleep(Duration::from_millis(150));
         m3_cli
             .stdin
             .as_mut()
@@ -679,10 +699,15 @@ fn m4_client_connects_to_m3_runtime_with_v3_fallback_and_m3_client_connects_to_m
             .write_all(b"/quit\n")
             .unwrap();
         let attach_out = m3_cli.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&attach_out.stdout);
         let stderr = String::from_utf8_lossy(&attach_out.stderr);
         assert!(
             attach_out.status.success(),
             "M3 lyrel-client attach failed against M4 runtime: stderr={stderr}"
+        );
+        assert!(
+            stdout.contains(&expected_reply),
+            "M3 lyrel-client attach output missing terminal reply `{expected_reply}`: stdout={stdout}"
         );
         assert!(
             !stderr.contains("noncontinuous"),

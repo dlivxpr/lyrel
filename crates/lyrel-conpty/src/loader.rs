@@ -40,15 +40,54 @@ fn executable_directory() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("ConPTY executable directory is unavailable"))
 }
 
+fn install_root_for_versioned_helper(exe_dir: &Path) -> Option<&Path> {
+    let next_dir = exe_dir.parent()?;
+    if !next_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("next"))
+    {
+        return None;
+    }
+    let server_dir = next_dir.parent()?;
+    if !server_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("server"))
+    {
+        return None;
+    }
+    server_dir.parent()
+}
+
+fn resolve_runtime_dir_for_exe(exe_dir: &Path, allow_flat: bool) -> io::Result<PathBuf> {
+    // 1. Direct sibling `conpty/` directory (desktop root or Cargo staging layout).
+    //    A damaged private layout never falls back.
+    match exe_dir.join("conpty").symlink_metadata() {
+        Ok(_) => return Ok(conpty_files::runtime_directory(exe_dir)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // 2. Versioned Next helper under `<install_dir>/server/next/<version>/` uses
+    //    the install root's pinned `<install_dir>/conpty/<packageVersion>/`.
+    if let Some(install_root) = install_root_for_versioned_helper(exe_dir) {
+        match install_root.join("conpty").symlink_metadata() {
+            Ok(_) => return Ok(conpty_files::runtime_directory(install_root)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // 3. Remote Windows server ZIPs are flat (`conpty.dll` beside the binary).
+    if allow_flat {
+        Ok(exe_dir.to_path_buf())
+    } else {
+        Ok(conpty_files::runtime_directory(exe_dir))
+    }
+}
+
 pub fn select_server_runtime() -> io::Result<()> {
     let directory = executable_directory()?;
-    // Remote Windows server ZIPs are flat. Development binaries instead use
-    // Cargo's private staging layout. A damaged private layout never falls back.
-    let runtime = match directory.join("conpty").symlink_metadata() {
-        Ok(_) => conpty_files::runtime_directory(&directory),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => directory,
-        Err(error) => return Err(error),
-    };
+    let runtime = resolve_runtime_dir_for_exe(&directory, true)?;
     SERVER_RUNTIME
         .set(runtime)
         .map_err(|_| io::Error::other("ConPTY server runtime was already selected"))
@@ -59,7 +98,8 @@ pub fn ensure_prepared() -> io::Result<()> {
         let directory = match SERVER_RUNTIME.get() {
             Some(directory) => directory.clone(),
             None => {
-                conpty_files::runtime_directory(&executable_directory().map_err(|e| e.to_string())?)
+                let exe_dir = executable_directory().map_err(|e| e.to_string())?;
+                resolve_runtime_dir_for_exe(&exe_dir, false).map_err(|e| e.to_string())?
             }
         };
         load_pinned(&directory)
@@ -156,4 +196,55 @@ fn load_pinned(directory: &Path) -> io::Result<()> {
     // Keep the absolute-path reference until process exit, including before
     // portable-pty takes its own reference on the first pane.
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_root(label: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "lyrel-conpty-test-{}-{}-{n}",
+            label,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolves_versioned_helper_conpty_from_install_root() {
+        let root = temp_root("versioned");
+        let helper_dir = root.join("server").join("next").join("0.1.0");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(conpty_files::runtime_directory(&root)).unwrap();
+
+        assert_eq!(
+            resolve_runtime_dir_for_exe(&helper_dir, false).unwrap(),
+            conpty_files::runtime_directory(&root)
+        );
+        assert_eq!(
+            resolve_runtime_dir_for_exe(&helper_dir, true).unwrap(),
+            conpty_files::runtime_directory(&root)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_flat_server_dir_when_no_conpty_dir_exists() {
+        let root = temp_root("flat");
+        assert_eq!(resolve_runtime_dir_for_exe(&root, true).unwrap(), root);
+        assert_eq!(
+            resolve_runtime_dir_for_exe(&root, false).unwrap(),
+            conpty_files::runtime_directory(&root)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
