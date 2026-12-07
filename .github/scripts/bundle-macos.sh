@@ -422,8 +422,25 @@ ln -s /Applications "$STAGE/Applications"
 # measured against a stage of this shape, 127 MiB of empty volume cost 672 KiB
 # in the published DMG.
 STAGE_KB="$(du -sk "$STAGE" | awk '{print $1}')"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO \
-    -size "$(( STAGE_KB * 2 + 65536 ))k" "$DMG"
+# GitHub-hosted macOS runners occasionally fail `hdiutil create` with transient
+# "Resource busy" while Spotlight or disk arbitration inspects the freshly
+# staged volume. Retry a few times and remove any partial DMG before retrying.
+DMG_ATTEMPT=1
+DMG_MAX_ATTEMPTS=5
+while true; do
+    if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO \
+        -size "$(( STAGE_KB * 2 + 65536 ))k" "$DMG"; then
+        break
+    fi
+    rm -f "$DMG"
+    if [[ "$DMG_ATTEMPT" -ge "$DMG_MAX_ATTEMPTS" ]]; then
+        echo "bundle-macos: hdiutil create failed after ${DMG_MAX_ATTEMPTS} attempts" >&2
+        exit 1
+    fi
+    echo "bundle-macos: hdiutil create attempt ${DMG_ATTEMPT}/${DMG_MAX_ATTEMPTS} failed; retrying in 5s..." >&2
+    DMG_ATTEMPT=$((DMG_ATTEMPT + 1))
+    sleep 5
+done
 rm -rf "$STAGE"
 if [[ -n "$SIGN_ID" && -n "${APPLE_CERTIFICATE:-}" ]]; then
     codesign --force --timestamp --sign "$SIGN_ID" "$DMG"

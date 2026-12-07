@@ -20,8 +20,8 @@ fn next_runtime_serves_live_push_v4(cx: &mut gpui_kit::TestAppContext) {
 }
 
 pub(super) fn native_cases() -> Vec<NativeCase> {
-    vec![NativeCase {
-        name: "next_runtime_serves_live_push_v4",
-        run: next_runtime_serves_live_push_v4,
-    }]
+    vec![NativeCase::new(
+        "next_runtime_serves_live_push_v4",
+        next_runtime_serves_live_push_v4,
+    )]
 }

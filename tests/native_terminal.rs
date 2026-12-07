@@ -1,4 +1,5 @@
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+#[path = "native_terminal/cases.rs"]
 mod cases;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
