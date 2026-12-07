@@ -37,8 +37,8 @@ use local::Local;
 use lyrel_transport::{Endpoint, PUSH_ENDPOINT};
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
 use lyrel_wire::terminal::{
-    CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row,
-    STATE_VERSION, Screen, Size, Terminal,
+    ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row, STATE_VERSION,
+    Screen, Size, Terminal,
 };
 use store::{CATALOG, Catalog};
 use uuid::Uuid;

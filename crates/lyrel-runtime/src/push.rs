@@ -864,10 +864,11 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             }
                         }
                         Command::Request(request)
-                            if !matches!(
-                                request,
-                                ClientRequest::Attach { .. } | ClientRequest::Update { .. }
-                            ) =>
+                            if delivery.is_none()
+                                || !matches!(
+                                    request,
+                                    ClientRequest::Attach { .. } | ClientRequest::Update { .. }
+                                ) =>
                         {
                             let (response, active) = Operation::run(runtime, id, view, request);
                             operation = Some(active);
@@ -1064,6 +1065,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 }
             }
             if protocol_version >= PUSH_V3
+                && delivery.is_some()
                 && let Some(view) = view.as_ref()
             {
                 if pending_surface_frames.is_empty()
