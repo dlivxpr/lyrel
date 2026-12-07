@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
 use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
+use crate::patch::{PatchApplyRequest, PatchApplyResult};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
@@ -93,6 +94,8 @@ pub enum Command {
     UnsubscribeWorkspace {
         workspace_id: WorkspaceId,
     },
+    /// v4 Patch Approval Card execution (`CONTROL` channel, `MutateWorkspace`-gated).
+    ApplyPatch(PatchApplyRequest),
 }
 
 /// Wire representation of a cross-client reconstructible Host Block emitted by `host.luau`.
@@ -163,6 +166,8 @@ pub enum Control {
     WorkspaceUnsubscribed {
         workspace_id: WorkspaceId,
     },
+    /// v4 result of a `CONTROL`-channel Patch Approval Card execution.
+    PatchApplied(PatchApplyResult),
 }
 
 /// Workspace-level push events streamed on `WORKSPACE_EVENTS` (v4+),
