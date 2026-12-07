@@ -280,9 +280,10 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             other => bail!("unexpected terminal.list response: {other:?}"),
         },
         "terminal.open" => {
+            let disk_history = args.get("disk_history").and_then(Value::as_bool);
             let launch: Launch =
                 serde_json::from_value(args).context("invalid terminal.open params")?;
-            match client.request(ClientRequest::Open(launch))? {
+            match client.request(next::open_terminal_request(launch, disk_history))? {
                 ClientResponse::Opened(term) => Ok(serde_json::to_value(term)?),
                 other => bail!("unexpected terminal.open response: {other:?}"),
             }

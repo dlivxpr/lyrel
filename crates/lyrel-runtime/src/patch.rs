@@ -13,7 +13,7 @@
 //! - Rejects bare SSH terminals and read-only observers; emits runtime-signed trusted
 //!   `lyrel.patch_result` events back to the terminal process.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -56,6 +56,25 @@ impl PatchHistory {
             history.order.extend(history.consumed.keys().cloned());
         }
         Ok(history)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.consumed.is_empty()
+    }
+
+    pub(crate) fn export_bytes(&self) -> Option<Vec<u8>> {
+        if self.consumed.is_empty() {
+            return None;
+        }
+        serde_json::to_vec(self).ok()
+    }
+
+    pub(crate) fn import_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut history: Self = serde_json::from_slice(bytes).ok()?;
+        if history.order.is_empty() && !history.consumed.is_empty() {
+            history.order.extend(history.consumed.keys().cloned());
+        }
+        Some(history)
     }
 
     fn key(surface_id: &str, node_id: &str, normalized_hash: &str) -> String {
@@ -139,33 +158,45 @@ impl Runtime {
             patch_sha256: normalized_hash.clone(),
         };
 
-        // 1. Bare SSH degradation: no remote `lyrel-runtime`, always read-only review.
-        if let Some(term) = target_terminal {
-            if self.bare.lock().unwrap().contains_key(&term) {
+        // 1. Require a live, non-bare-SSH, controlled managed terminal.
+        //    Passing `terminal: None` or an unknown/forged Terminal UUID MUST NOT
+        //    bypass controller, bare SSH, or tombstoned-surface checks.
+        let Some(term) = target_terminal else {
+            return Ok(res.simple(
+                PatchApplyStatus::ReadOnlyRejected,
+                "patch approval requires a live controlled managed terminal",
+            ));
+        };
+        if self.bare.lock().unwrap().contains_key(&term) {
+            return Ok(res.simple(
+                PatchApplyStatus::BareSshReadOnly,
+                "bare SSH terminals degrade Patch Approval Cards to read-only review",
+            ));
+        }
+        let Ok(handle) = self.terminal(term) else {
+            return Ok(res.simple(
+                PatchApplyStatus::ReadOnlyRejected,
+                "unknown or closed terminal cannot approve Patch Approval Cards",
+            ));
+        };
+        let disk_history = {
+            let local = handle.lock().unwrap();
+            if local.controller != Some(client_id) {
                 return Ok(res.simple(
-                    PatchApplyStatus::BareSshReadOnly,
-                    "bare SSH terminals degrade Patch Approval Cards to read-only review",
+                    PatchApplyStatus::ReadOnlyRejected,
+                    "read-only observers cannot approve Patch Approval Cards",
                 ));
             }
-            // 2. Controller & surface replay/tombstone check on local terminals.
-            if let Ok(handle) = self.terminal(term) {
-                let local = handle.lock().unwrap();
-                if local.controller != Some(client_id) {
-                    return Ok(res.simple(
-                        PatchApplyStatus::ReadOnlyRejected,
-                        "read-only observers cannot approve Patch Approval Cards",
-                    ));
-                }
-                if let Some(surface) = local.tsp.surface(&req.surface_id)
-                    && (surface.tombstone || !surface.listen)
-                {
-                    return Ok(res.simple(
-                        PatchApplyStatus::ReadOnlyRejected,
-                        "history replay or closed surface cannot trigger patch approval",
-                    ));
-                }
+            if let Some(surface) = local.tsp.surface(&req.surface_id)
+                && (surface.tombstone || !surface.listen)
+            {
+                return Ok(res.simple(
+                    PatchApplyStatus::ReadOnlyRejected,
+                    "history replay or closed surface cannot trigger patch approval",
+                ));
             }
-        }
+            local.entry.disk_history
+        };
 
         // Acquire the runtime's single-writer file lock.
         let _saves_guard = self.saves.lock().unwrap();
@@ -174,19 +205,36 @@ impl Runtime {
         }
 
         // 3. Single-use idempotency by `(surface_id, node_id, patch_sha256)` + `op_id`.
+        //    Privacy invariant: `disk_history == false` terminals keep approval
+        //    idempotency strictly in memory and never touch `patch-approvals-v1.json`.
         let idempotency_key = PatchHistory::key(&req.surface_id, &req.node_id, &normalized_hash);
         {
-            let history = self.patches.lock().unwrap();
-            if let Some(existing) = history.consumed.get(&idempotency_key) {
+            let existing = if disk_history {
+                self.patches
+                    .lock()
+                    .unwrap()
+                    .consumed
+                    .get(&idempotency_key)
+                    .cloned()
+            } else {
+                handle
+                    .lock()
+                    .unwrap()
+                    .memory_patches
+                    .consumed
+                    .get(&idempotency_key)
+                    .cloned()
+            };
+            if let Some(existing) = existing {
                 if existing.op_id == req.op_id {
-                    let mut replayed = existing.result.clone();
+                    let mut replayed = existing.result;
                     replayed.idempotent_replay = true;
                     return Ok(replayed);
                 }
                 return Ok(res.build(
                     PatchApplyStatus::AlreadyConsumed,
                     "patch approval card was already consumed by a previous operation",
-                    existing.result.files.clone(),
+                    existing.result.files,
                     Vec::new(),
                 ));
             }
@@ -234,6 +282,7 @@ impl Runtime {
             .filter(|s| !s.is_empty())
             .map(|s| normalize_lexical(Path::new(s)));
 
+        let mut seen_paths = HashSet::with_capacity(req.files.len());
         for file in &req.files {
             if file.path.is_empty() || file.path.contains('\0') {
                 return Ok(res.simple(PatchApplyStatus::Error, "invalid empty or NUL target path"));
@@ -247,6 +296,12 @@ impl Runtime {
                 raw_path.to_path_buf()
             };
             let normalized = normalize_lexical(&joined);
+            if !seen_paths.insert(normalized.clone()) {
+                return Ok(res.simple(
+                    PatchApplyStatus::Error,
+                    format!("duplicate target path in patch batch: {}", file.path),
+                ));
+            }
 
             collect_sensitive_reasons(
                 &file.path,
@@ -268,12 +323,6 @@ impl Runtime {
 
         // 7. Pre-validate ALL files (Baseline Fingerprint + pure-Rust zero-fuzz applier)
         //    before writing ANY file to disk (all-or-nothing multi-file batch).
-        struct PreparedWrite {
-            display_path: String,
-            disk_path: PathBuf,
-            previous_fingerprint: String,
-            new_bytes: Vec<u8>,
-        }
         let mut prepared = Vec::with_capacity(req.files.len());
 
         for (file, disk_path) in req.files.iter().zip(resolved_paths.iter()) {
@@ -286,6 +335,11 @@ impl Runtime {
                         format!("failed to read {}: {err}", file.path),
                     ));
                 }
+            };
+            let existing_permissions = if existing_bytes.is_some() {
+                fs::metadata(disk_path).ok().map(|m| m.permissions())
+            } else {
+                None
             };
 
             let actual_baseline = PatchBaseline::of_bytes(existing_bytes.as_deref());
@@ -306,7 +360,7 @@ impl Runtime {
                     Vec::new(),
                 );
                 result.trusted_event_delivered =
-                    self.deliver_trusted_patch_event(target_terminal, &result);
+                    self.deliver_trusted_patch_event(Some(term), &result);
                 return Ok(result);
             }
 
@@ -324,7 +378,7 @@ impl Runtime {
                         Vec::new(),
                     );
                     result.trusted_event_delivered =
-                        self.deliver_trusted_patch_event(target_terminal, &result);
+                        self.deliver_trusted_patch_event(Some(term), &result);
                     return Ok(result);
                 }
                 Err(ApplierError::Malformed(reason)) => {
@@ -339,28 +393,25 @@ impl Runtime {
                 display_path: file.path.clone(),
                 disk_path: disk_path.clone(),
                 previous_fingerprint: actual_baseline.as_fingerprint(),
+                previous_bytes: existing_bytes,
+                previous_permissions: existing_permissions,
                 new_bytes,
             });
         }
 
-        // 8. Atomically replace all validated files on disk.
-        let mut file_results = Vec::with_capacity(prepared.len());
-        for item in prepared {
-            if let Err(err) = atomic_write_file(&item.disk_path, &item.new_bytes) {
+        // 8. Atomically replace all validated files on disk, rolling back any
+        //    previously written files in reverse order on mid-batch failure.
+        let file_results = match apply_prepared_writes(&prepared) {
+            Ok(results) => results,
+            Err((display_path, err)) => {
                 return Ok(res.build(
                     PatchApplyStatus::Error,
-                    format!("atomic write failed for {}: {err}", item.display_path),
-                    file_results,
+                    format!("atomic write failed for {display_path}: {err}"),
+                    Vec::new(),
                     Vec::new(),
                 ));
             }
-            let new_fp = PatchBaseline::of_bytes(Some(&item.new_bytes)).as_fingerprint();
-            file_results.push(PatchFileResult {
-                path: item.display_path,
-                previous_fingerprint: item.previous_fingerprint,
-                new_fingerprint: Some(new_fp),
-            });
-        }
+        };
 
         let mut result = res.build(
             PatchApplyStatus::Applied,
@@ -370,20 +421,24 @@ impl Runtime {
         );
 
         // 9. Deliver runtime-signed trusted event back to the terminal process.
-        result.trusted_event_delivered = self.deliver_trusted_patch_event(target_terminal, &result);
+        result.trusted_event_delivered = self.deliver_trusted_patch_event(Some(term), &result);
 
-        // 10. Persist single-use idempotency record (evicting oldest entry at capacity).
-        {
+        // 10. Record single-use idempotency entry.
+        //     Persist to disk ONLY when `disk_history == true`; memory-only terminals
+        //     keep approvals strictly in RAM (and migrate them via MemoryHandoverPayload).
+        let entry = ConsumedPatch {
+            op_id: req.op_id,
+            result: result.clone(),
+        };
+        if disk_history {
             let mut history = self.patches.lock().unwrap();
-            history.record_with_limit(
-                idempotency_key,
-                ConsumedPatch {
-                    op_id: req.op_id,
-                    result: result.clone(),
-                },
-                MAX_RECORDED_PATCHES,
-            );
+            history.record_with_limit(idempotency_key, entry, MAX_RECORDED_PATCHES);
             let _ = store::write(&self.root, PATCH_STORE, &*history);
+        } else {
+            let mut local = handle.lock().unwrap();
+            local
+                .memory_patches
+                .record_with_limit(idempotency_key, entry, MAX_RECORDED_PATCHES);
         }
 
         Ok(result)
@@ -418,7 +473,60 @@ impl Runtime {
     }
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+struct PreparedWrite {
+    display_path: String,
+    disk_path: PathBuf,
+    previous_fingerprint: String,
+    previous_bytes: Option<Vec<u8>>,
+    previous_permissions: Option<fs::Permissions>,
+    new_bytes: Vec<u8>,
+}
+
+fn apply_prepared_writes(
+    prepared: &[PreparedWrite],
+) -> std::result::Result<Vec<PatchFileResult>, (String, std::io::Error)> {
+    let mut file_results = Vec::with_capacity(prepared.len());
+    let mut applied_indices: Vec<usize> = Vec::with_capacity(prepared.len());
+    for (idx, item) in prepared.iter().enumerate() {
+        if let Err(err) = atomic_write_file(
+            &item.disk_path,
+            &item.new_bytes,
+            item.previous_permissions.as_ref(),
+        ) {
+            // Best-effort reverse-order rollback so multi-file batches uphold all-or-nothing.
+            for prev_idx in applied_indices.into_iter().rev() {
+                let prev = &prepared[prev_idx];
+                match &prev.previous_bytes {
+                    Some(orig_bytes) => {
+                        let _ = atomic_write_file(
+                            &prev.disk_path,
+                            orig_bytes,
+                            prev.previous_permissions.as_ref(),
+                        );
+                    }
+                    None => {
+                        let _ = fs::remove_file(&prev.disk_path);
+                    }
+                }
+            }
+            return Err((item.display_path.clone(), err));
+        }
+        applied_indices.push(idx);
+        let new_fp = PatchBaseline::of_bytes(Some(&item.new_bytes)).as_fingerprint();
+        file_results.push(PatchFileResult {
+            path: item.display_path.clone(),
+            previous_fingerprint: item.previous_fingerprint.clone(),
+            new_fingerprint: Some(new_fp),
+        });
+    }
+    Ok(file_results)
+}
+
+fn atomic_write_file(
+    path: &Path,
+    bytes: &[u8],
+    preserve_permissions: Option<&fs::Permissions>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -434,6 +542,9 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .open(&tmp_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        if let Some(perms) = preserve_permissions {
+            fs::set_permissions(&tmp_path, perms.clone())?;
+        }
         Ok::<(), std::io::Error>(())
     })();
     if let Err(err) = write_res {
@@ -1056,5 +1167,82 @@ mod tests {
                 .any(|w| w.reason == SensitiveReason::OutsideWorkspace),
             "path escaping workspace must trigger OutsideWorkspace, got: {escape_reasons:?}"
         );
+    }
+
+    #[test]
+    fn apply_prepared_writes_rolls_back_all_earlier_files_on_mid_batch_failure() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let existing_path = sandbox.path().join("first.txt");
+        fs::write(&existing_path, "original-first\n").unwrap();
+        let created_path = sandbox.path().join("second-new.txt");
+        // Create a regular file where the 3rd write expects a parent directory so
+        // `create_dir_all` fails during step 8.
+        let blocking_file = sandbox.path().join("blocker");
+        fs::write(&blocking_file, "not-a-directory").unwrap();
+        let failing_path = blocking_file.join("nested.txt");
+
+        let prepared = vec![
+            PreparedWrite {
+                display_path: "first.txt".into(),
+                disk_path: existing_path.clone(),
+                previous_fingerprint: PatchBaseline::of_bytes(Some(b"original-first\n"))
+                    .as_fingerprint(),
+                previous_bytes: Some(b"original-first\n".to_vec()),
+                previous_permissions: fs::metadata(&existing_path).ok().map(|m| m.permissions()),
+                new_bytes: b"mutated-first\n".to_vec(),
+            },
+            PreparedWrite {
+                display_path: "second-new.txt".into(),
+                disk_path: created_path.clone(),
+                previous_fingerprint: "absent".into(),
+                previous_bytes: None,
+                previous_permissions: None,
+                new_bytes: b"created-second\n".to_vec(),
+            },
+            PreparedWrite {
+                display_path: "blocker/nested.txt".into(),
+                disk_path: failing_path,
+                previous_fingerprint: "absent".into(),
+                previous_bytes: None,
+                previous_permissions: None,
+                new_bytes: b"cannot-write\n".to_vec(),
+            },
+        ];
+
+        let err = apply_prepared_writes(&prepared).unwrap_err();
+        assert_eq!(err.0, "blocker/nested.txt");
+        assert_eq!(
+            fs::read_to_string(&existing_path).unwrap(),
+            "original-first\n",
+            "existing file must be rolled back to its exact original contents"
+        );
+        assert!(
+            !created_path.exists(),
+            "newly created file in failed batch must be removed on rollback"
+        );
+    }
+
+    #[test]
+    fn atomic_write_file_preserves_existing_permissions() {
+        let sandbox = tempfile::TempDir::new().unwrap();
+        let script_path = sandbox.path().join("deploy.sh");
+        fs::write(&script_path, "#!/bin/sh\necho old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let perms = fs::metadata(&script_path).unwrap().permissions();
+        atomic_write_file(&script_path, b"#!/bin/sh\necho new\n", Some(&perms)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&script_path).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "executable mode 0755 must be preserved");
+        }
     }
 }

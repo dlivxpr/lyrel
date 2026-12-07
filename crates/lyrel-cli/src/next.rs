@@ -8,7 +8,7 @@ use lyrel_foundation::host::local::LocalHost;
 use lyrel_foundation::host::{HostId, SharedHost};
 use lyrel_wire::push::{HISTORY_BYTES, HISTORY_ROWS, HistoryItem, HistoryRequest};
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, ManagedSsh, Row, Size, SshHost, Terminal,
+    ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Size, SshHost, Terminal,
 };
 use lyrel_wire::workspace::{Block, BlockId, WorkspaceId};
 use uuid::Uuid;
@@ -73,7 +73,7 @@ pub(crate) fn default_runtime_dir(
     )
 }
 
-fn machine_env_override_dir(machine: &str) -> Option<PathBuf> {
+pub(crate) fn machine_env_override_dir(machine: &str) -> Option<PathBuf> {
     let key = format!(
         "LYREL_NEXT_MACHINE_DIR_{}",
         machine
@@ -424,6 +424,23 @@ pub(crate) fn capture_terminal_text(
     }
     text.push_str(&render_rows_plain(client.rows()));
     Ok(text)
+}
+
+/// Builds the terminal open request honoring the user's `disk_history`
+/// privacy setting (default `true` -> `OpenWithDiskHistory`, enabling
+/// encrypted cold history and hibernation; `false` -> memory-only `Open`).
+pub(crate) fn open_terminal_request(launch: Launch, override_disk_history: Option<bool>) -> ClientRequest {
+    let enabled = override_disk_history.unwrap_or_else(|| {
+        if let Ok(val) = std::env::var("LYREL_NEXT_DISK_HISTORY") {
+            return !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+        }
+        lyrel_foundation::core::config::Config::load().disk_history
+    });
+    if enabled {
+        ClientRequest::OpenWithDiskHistory(launch)
+    } else {
+        ClientRequest::Open(launch)
+    }
 }
 
 /// Splits a runtime error string `"ErrorCode: message"` into `(code, message)`.

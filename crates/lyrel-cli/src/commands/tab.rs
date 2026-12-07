@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
-use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use lyrel_wire::terminal::{ClientResponse, Launch, Size};
 use lyrel_wire::workspace::{Axis, Block, WorkspaceMutation, WorkspaceOp};
 use serde_json::json;
 use uuid::Uuid;
@@ -103,7 +103,9 @@ fn tab_new(
                 rows: 40,
             },
         };
-        let ClientResponse::Opened(t) = client.request(ClientRequest::Open(launch))? else {
+        let ClientResponse::Opened(t) =
+            client.request(next::open_terminal_request(launch, None))?
+        else {
             bail!("unexpected response opening terminal");
         };
         t

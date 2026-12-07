@@ -140,7 +140,9 @@ pub(super) fn pane_split(
             rows: 40,
         },
     };
-    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(launch))? else {
+    let ClientResponse::Opened(terminal) =
+        client.request(next::open_terminal_request(launch, None))?
+    else {
         bail!("unexpected response opening terminal for split");
     };
     let axis = if args.vertical {

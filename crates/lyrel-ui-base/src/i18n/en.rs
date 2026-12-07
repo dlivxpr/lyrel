@@ -7,10 +7,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Glyph Protocol needs an updated lyrel daemon; this pane was not changed"
         }
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
-            "This machine predates validated terminal titles; its pane titles may be trimmed until lyrel-server is updated"
+            "This machine predates validated terminal titles; its pane titles may be trimmed until lyrel-runtime is updated"
         }
         L10nKey::PaneRestoreNeedsDaemonUpdate => {
-            "Saved history was not restored: this endpoint (build {build}, protocol v{protocol}) predates scrollback restore; update lyrel-server"
+            "Saved history was not restored: this endpoint (build {build}, protocol v{protocol}) predates scrollback restore; update lyrel-runtime"
         }
         L10nKey::TerminalReturnLive => "↓ {rows} lines · Return to live",
         L10nKey::NotificationInbox => "Notifications",
@@ -241,7 +241,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Machine offline — reconnect and refresh. Cached results are not current."
         }
         L10nKey::StatisticsReadError => {
-            "Could not refresh native history. Previous results are stale. If the remote lacks agent environment metadata, upgrade lyrel-server. {error}"
+            "Could not refresh native history. Previous results are stale. If the remote lacks agent environment metadata, upgrade lyrel-runtime. {error}"
         }
         L10nKey::StatisticsUpdated => {
             "Snapshot: {time} · desktop timezone: {zone}\nResult range: {range}"
@@ -561,7 +561,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::PanelSearchNoMatches => "No results for “{query}”.",
         L10nKey::PanelSearchBadPattern => "Not a valid regular expression: {e}",
         L10nKey::PanelSearchServerTooOld => {
-            "The lyrel-server on this machine is too old to search file contents."
+            "The lyrel-runtime on this machine is too old to search file contents."
         }
         L10nKey::PanelSearchServerTooOldHint => "Update the server on that host to use Search.",
         L10nKey::PanelSearchFailed => "Search failed: {e}",
@@ -2234,10 +2234,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "Couldn’t open this SQLite database",
         L10nKey::EditorSqliteRequiresManagedRemote => {
-            "Browsing remote SQLite databases requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP."
+            "Browsing remote SQLite databases requires a Managed Remote Workspace (lyrel-runtime); it is not available over plain SSH/SFTP."
         }
         L10nKey::EditorSqliteRemoteUnsupported => {
-            "This remote server lacks sqlite-browse-v1; update lyrel-server there to browse remote SQLite databases."
+            "This remote server lacks sqlite-browse-v1; update lyrel-runtime there to browse remote SQLite databases."
         }
         L10nKey::EditorSqliteRefreshed => "Read view {view}",
         L10nKey::EditorSqliteCancelled => "Cancelled",
@@ -3038,10 +3038,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::LspCapsuleOffClickToStart => "LSP: Off (Click to start)",
         L10nKey::LspCapsuleUnsupported => "LSP: Unsupported",
         L10nKey::LspCapsuleUnsupportedHint => {
-            "Remote server lacks lsp-process-v1; update lyrel-server to enable remote LSP"
+            "Remote server lacks lsp-process-v1; update lyrel-runtime to enable remote LSP"
         }
         L10nKey::LspCapsuleRequiresManagedRemote => {
-            "Remote LSP requires a Managed Remote Workspace (lyrel-server); it is not available over plain SSH/SFTP"
+            "Remote LSP requires a Managed Remote Workspace (lyrel-runtime); it is not available over plain SSH/SFTP"
         }
         L10nKey::LspCapsuleUpdateRemoteServer => "Update Remote Server",
         L10nKey::LspCapsuleEnableWorkspace => "Enable LSP for this workspace",
@@ -3307,7 +3307,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::PanelProcessesSubtitle => "Processes",
         L10nKey::PanelProcessesTotal => "Total",
         L10nKey::PanelPortsSubtitle => "Ports",
-        L10nKey::PanelPortsUnsupported => "That machine's lyrel-server is too old to list ports.",
+        L10nKey::PanelPortsUnsupported => "That machine's lyrel-runtime is too old to list ports.",
         L10nKey::PanelPortsProbeFailed => "Couldn't check what this pane is listening on.",
         L10nKey::PanelPortsRestricted => {
             "Something here runs as another user, whose ports aren't visible."
@@ -3482,10 +3482,10 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Couldn't read this file's two versions; showing the line diff."
         }
         L10nKey::DiffContentRemoteUnsupported => {
-            "This remote Host can't send file versions for the content-aware view; update lyrel-server there, or keep using the line diff."
+            "This remote Host can't send file versions for the content-aware view; update lyrel-runtime there, or keep using the line diff."
         }
         L10nKey::DiffContentRequiresManagedRemote => {
-            "Content-aware diff requires a Managed Remote Workspace (lyrel-server); showing the line diff."
+            "Content-aware diff requires a Managed Remote Workspace (lyrel-runtime); showing the line diff."
         }
         L10nKey::DiffContentMinimal => "Minimal",
         L10nKey::DiffContentFull => "Full",
@@ -4332,7 +4332,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::AppAgentHooksInstallFailed => "Could not install hooks: {error}",
         L10nKey::AppAgentHooksRemoveFailed => "Could not remove hooks: {error}",
         L10nKey::AppAgentHooksAntigravityUpdateServer => {
-            "This remote Host's lyrel-server is too old for Antigravity hooks; update lyrel-server there, then install again."
+            "This remote Host's lyrel-runtime is too old for Antigravity hooks; update lyrel-runtime there, then install again."
         }
         L10nKey::AppKeybindingDisplacedNote => {
             "{action} took the shortcut from {previous}, which is now unset."

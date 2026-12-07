@@ -26,12 +26,14 @@ pub(super) fn run(
         cols: 120,
         rows: 40,
     };
-    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(Launch {
-        argv: args.cmd,
-        cwd: args.cwd,
-        size,
-    }))?
-    else {
+    let ClientResponse::Opened(terminal) = client.request(next::open_terminal_request(
+        Launch {
+            argv: args.cmd,
+            cwd: args.cwd,
+            size,
+        },
+        None,
+    ))? else {
         bail!("unexpected response opening Next terminal");
     };
     if !args.wait {
