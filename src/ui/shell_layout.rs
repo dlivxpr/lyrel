@@ -193,7 +193,6 @@ impl ShellLayoutRuntime {
     /// Hot-switch to the compiled-in default layout, invoke registered VM
     /// teardown hooks, and write `recovery-state.json` without modifying any
     /// user configuration files.
-    #[cfg(test)]
     pub fn trigger_escape_hatch(&mut self) -> RecoveryState {
         let previous_layout = Some(self.active_layout.name.clone());
         let hooks = self.escape_hooks.clone();

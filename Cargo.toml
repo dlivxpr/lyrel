@@ -46,6 +46,7 @@ lyrel-host = { path = "crates/lyrel-host", features = ["remote-install"] }
 # like the GUI itself; on Linux this is an empty rlib so headless workspace
 # builds are unaffected.
 lyrel-ui-base = { path = "crates/lyrel-ui-base" }
+lyrel-insights = { path = "crates/lyrel-insights" }
 
 # GUI-free structural (content-aware) diff engine: tree-sitter item matching
 # over two text versions. Desktop-only by ownership — the shell is its only
@@ -64,19 +65,17 @@ lyrel-workbench-editor = { path = "crates/lyrel-workbench-editor" }
 
 anyhow.workspace = true
 log.workspace = true
+chrono = "0.4.45"
 semver = "=1.0.28"
+unicode-segmentation = "1"
 smol.workspace = true
 smallvec.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 tempfile = "3"
-# LaunchServices sends files and custom URL schemes through gpui's unified
-# open-URL callback. `url` keeps the decoding and SSH authority parsing here
-# standards-compliant rather than treating percent escapes as literal paths,
-# and `percent-encoding` — already in the tree under `url` — spells the
-# userinfo and man-page names back out.
 url = "2"
 percent-encoding = "2"
+zeroize = "1"
 
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 image = "0.25"
@@ -106,6 +105,7 @@ windows-sys = { version = "0.61", features = [
     # admin-only DACL (see `create_dir_admin_only` in lyrel-updater).
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
     "Win32_System_Registry",
     "Wdk_System_SystemServices",
@@ -134,10 +134,16 @@ windows-sys = { version = "0.61", features = [
 # the HWND for the DWM calls and `ui::ime` / `ui::surface_coordinator` manage
 # native child focus. Already in the tree at 0.6 via gpui itself.
 raw-window-handle = "0.6"
+webview2-com = "=0.39.1"
 sha2 = "0.11.1"
 windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+windows-core = "0.62.2"
 
 # Embeds `assets/favicon.ico` into the `.exe` so Windows shows the lyrel logo in
 # the taskbar / window / Explorer (macOS gets its icon from the `.app` bundle via
@@ -149,6 +155,24 @@ winresource = "0.1.34"
 # app appearance to match the active theme (see `ui::theme::sync_native_appearance`)
 # so the native traffic-light buttons render in the right light/dark style.
 [target.'cfg(target_os = "macos")'.dependencies]
+objc2-web-kit = { version = "0.3.2", default-features = false, features = [
+    "block2",
+    "objc2-app-kit",
+    "WKNavigation",
+    "WKNavigationAction",
+    "WKSnapshotConfiguration",
+    "WKUIDelegate",
+    "WKNavigationDelegate",
+    "WKNavigationResponse",
+    "WKWebView",
+    "WKWebViewConfiguration",
+    "WKWebsiteDataStore",
+    "WKWindowFeatures",
+    "WKFrameInfo",
+    "WKSecurityOrigin",
+    "WKOpenPanelParameters",
+] }
+block2 = "0.6"
 objc2 = { version = "0.6.5", features = ["disable-encoding-assertions"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSAppearance", "NSGraphics", "NSImage", "NSBitmapImageRep", "NSMenu", "NSMenuItem", "NSDockTile", "NSView", "NSWindow"] }
 # NSData feeds the runtime Dock icon for bare (non-bundled) binaries — see
@@ -164,6 +188,12 @@ objc2-foundation = { version = "0.3", features = [
     "NSString",
     "NSUserDefaults",
     "NSArray",
+    "NSGeometry",
+    "NSError",
+    "NSKeyValueObserving",
+    "NSURL",
+    "NSURLRequest",
+    "NSUUID",
 ] }
 # `oneshot::Receiver` appears in the `Platform` trait's prompt/screen-capture
 # signatures, which the full-delegation wrapper in `ui::platform` must name.
@@ -234,8 +264,8 @@ gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fa
 # 共享版本保证三个消费者的光标与字符单元语义一致；PTY 仍由 portable-pty 驱动。
 #
 # Only the parser/grid library is taken: Rio's own PTY, windowing and
-# Sugarloaf renderer stay out (`default-features = false`), and the keyboard
-# mode stacks the daemon folds for replay stay in `lyrel-protocol`'s `term_modes`.
+# Sugarloaf renderer stay out (`default-features = false`), and terminal mode
+# semantics live in `lyrel-vt` / `lyrel-wire`.
 rio-vt = { version = "=0.5.32", default-features = false }
 # Types plus the released `glyf` outline decoder and registry. `glyph` adds
 # skrifa/parking_lot only — no Rio renderer, PTY or image stack. The daemon

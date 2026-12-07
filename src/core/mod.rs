@@ -6,5 +6,6 @@ pub mod cli_install;
 pub mod crash;
 pub mod default_terminal;
 pub mod explorer_context_menu;
+pub mod keychain;
 pub mod logfile;
 pub mod update;

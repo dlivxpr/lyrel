@@ -16,12 +16,19 @@ use std::sync::Arc;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    scroll::Scrollbar,
 };
 use gpui_kit::{
     Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     Render, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
+use lyrel_terminal::cmd_editor::CmdEditor;
+use lyrel_terminal::fuzzy::match_line as fuzzy_match_line;
+use lyrel_terminal::highlight::{TokenKind, highlight as highlight_shell_line};
 use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_release_to_bytes};
+use lyrel_terminal::prompt_completion::{ghost_completion, rank_completions};
+use lyrel_terminal::reverse_search::{Action as ReverseSearchAction, ReverseSearch};
+use lyrel_terminal::scrollbar::{GridScroll, TerminalScrollHandle};
 use lyrel_terminal::view::PasteText;
 use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_wire::terminal::{
@@ -63,10 +70,22 @@ pub struct NextTerminal {
     hovered_link: Option<lyrel_terminal::link::HoveredLink>,
     search_query: String,
     search_open: bool,
+    scroll_handle: TerminalScrollHandle,
+    scroll_offset: usize,
+    cmd_editor: CmdEditor,
+    cmd_editor_open: bool,
+    command_history: Vec<String>,
+    reverse_search: Option<ReverseSearch>,
     font_size: f32,
     error: Option<String>,
     marked_text: String,
     connected: bool,
+    title: String,
+    cwd: Option<PathBuf>,
+    muted: bool,
+    unread: bool,
+    prompt_rows: Vec<usize>,
+    progress_percent: Option<u8>,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -82,9 +101,18 @@ impl NextTerminal {
     ) -> Self {
         let (commands, receive) = smol::channel::bounded(64);
         let (send, events) = smol::channel::bounded(2);
+        let disk_history = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .map_or_else(
+                || lyrel_foundation::core::config::Config::load().disk_history,
+                |cfg| cfg.disk_history,
+            );
         let start = match identity {
             Some(terminal) => Ok(Entry::Attach(terminal)),
-            None => launch.map(Entry::Open),
+            None => launch.map(|launch| Entry::Open {
+                launch,
+                disk_history,
+            }),
         };
         let error = start
             .and_then(|entry| connection::start(route.clone(), entry, receive, send))
@@ -126,10 +154,22 @@ impl NextTerminal {
             hovered_link: None,
             search_query: String::new(),
             search_open: false,
+            scroll_handle: TerminalScrollHandle::default(),
+            scroll_offset: 0,
+            cmd_editor: CmdEditor::new(),
+            cmd_editor_open: false,
+            command_history: Vec::new(),
+            reverse_search: None,
             font_size,
             error,
             marked_text: String::new(),
             connected: false,
+            title: "Terminal".to_string(),
+            cwd: None,
+            muted: false,
+            unread: false,
+            prompt_rows: Vec::new(),
+            progress_percent: None,
         }
     }
 
@@ -143,7 +183,7 @@ impl NextTerminal {
     }
 
     fn handle_patch_action(&mut self, action: tsp::PatchAction, cx: &mut Context<Self>) {
-        let bare_ssh = false;
+        let bare_ssh = self.route.is_bare_ssh();
         let controlling = self.controller();
         match action {
             tsp::PatchAction::Approve(request) => {
@@ -204,6 +244,16 @@ impl NextTerminal {
             cx,
         );
         cx.notify();
+    }
+
+    pub(crate) fn send_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !text.is_empty() {
+            self.send(Command::Input(text.as_bytes().to_vec()), cx);
+        }
+    }
+
+    pub(crate) fn identity_live(&self) -> Option<Terminal> {
+        self.identity
     }
 
     #[cfg(feature = "test-support")]
@@ -292,7 +342,255 @@ impl NextTerminal {
     fn update_grid_metrics(&mut self, metrics: grid::GridMetrics) {
         self.grid_origin = metrics.origin;
         self.cell_size = metrics.cell;
+        self.scroll_handle.set_viewport(metrics.bounds);
+        let history_len = self
+            .live
+            .as_ref()
+            .map_or(self.history.len(), |(screen, _)| {
+                let total = screen.history.end.saturating_sub(screen.history.first) as usize;
+                total.max(self.history.len())
+            });
+        self.scroll_handle.sync(GridScroll {
+            history: history_len,
+            display_offset: self.scroll_offset,
+            screen_lines: usize::from(metrics.size.rows),
+            line_height: metrics.cell.height.as_f32().max(1.0),
+        });
+        if let Some(target_offset) = self.scroll_handle.take_pending() {
+            self.scroll_offset = target_offset;
+        }
         self.resize(metrics.size);
+    }
+
+    pub(crate) fn size(&self) -> Size {
+        self.size
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub(crate) fn set_title(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
+        self.title = title.into();
+        cx.notify();
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&PathBuf> {
+        self.cwd.as_ref()
+    }
+
+    pub(crate) fn set_cwd(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.cwd = cwd;
+        cx.notify();
+    }
+
+    pub(crate) fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.muted = muted;
+        cx.notify();
+    }
+
+    pub(crate) fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    pub(crate) fn mark_unread(&mut self, cx: &mut Context<Self>) {
+        if !self.muted {
+            self.unread = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_unread(&mut self, cx: &mut Context<Self>) {
+        self.unread = false;
+        cx.notify();
+    }
+
+    pub(crate) fn is_unread(&self) -> bool {
+        self.unread
+    }
+
+    pub(crate) fn set_progress(&mut self, pct: Option<u8>, cx: &mut Context<Self>) {
+        self.progress_percent = pct.map(|p| p.min(100));
+        cx.notify();
+    }
+
+    pub(crate) fn progress_percent(&self) -> Option<u8> {
+        self.progress_percent
+    }
+
+    pub(crate) fn record_prompt_row(&mut self, row: usize) {
+        if self.prompt_rows.last().copied() != Some(row) {
+            self.prompt_rows.push(row);
+        }
+    }
+
+    pub(crate) fn jump_to_previous_prompt(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let current = self.scroll_offset;
+        let target = self
+            .prompt_rows
+            .iter()
+            .copied()
+            .rev()
+            .find(|&r| r > current)?;
+        self.scroll_offset = target;
+        cx.notify();
+        Some(target)
+    }
+
+    pub(crate) fn jump_to_next_prompt(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let current = self.scroll_offset;
+        let target = self.prompt_rows.iter().copied().find(|&r| r < current)?;
+        self.scroll_offset = target;
+        cx.notify();
+        Some(target)
+    }
+
+    pub(crate) fn program_status_snapshot(
+        &self,
+    ) -> Option<&lyrel_wire::push::ProgramStatusSnapshot> {
+        self.program_status.as_ref()
+    }
+
+    pub(crate) fn record_command_history(&mut self, cmd: impl Into<String>) {
+        let cmd = cmd.into();
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.command_history.last().map(String::as_str) != Some(trimmed) {
+            self.command_history.push(trimmed.to_owned());
+        }
+    }
+
+    pub(crate) fn toggle_cmd_editor(&mut self, cx: &mut Context<Self>) {
+        self.cmd_editor_open = !self.cmd_editor_open;
+        cx.notify();
+    }
+
+    pub(crate) fn cmd_editor_text(&self) -> String {
+        self.cmd_editor.text()
+    }
+
+    pub(crate) fn cmd_editor_insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.cmd_editor.insert_str(text);
+        cx.notify();
+    }
+
+    pub(crate) fn cmd_editor_ghost(&self) -> Option<String> {
+        let text = self.cmd_editor.text();
+        let refs: Vec<&str> = self
+            .command_history
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect();
+        ghost_completion(&text, &refs)
+    }
+
+    pub(crate) fn cmd_editor_suggestions(&self) -> Vec<String> {
+        let text = self.cmd_editor.text();
+        let refs: Vec<&str> = self
+            .command_history
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .collect();
+        rank_completions(&text, &refs)
+            .into_iter()
+            .take(5)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub(crate) fn cmd_editor_accept_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(suffix) = self.cmd_editor_ghost() else {
+            return false;
+        };
+        self.cmd_editor.insert_str(&suffix);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn cmd_editor_submit(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let text = self.cmd_editor.text();
+        if text.trim().is_empty() {
+            return None;
+        }
+        self.record_command_history(&text);
+        let payload = format!("{text}\r");
+        self.send(Command::Input(payload.into_bytes()), cx);
+        self.cmd_editor.clear();
+        cx.notify();
+        Some(text)
+    }
+
+    pub(crate) fn open_reverse_search(&mut self, cx: &mut Context<Self>) {
+        let frecency = vec![1.0; self.command_history.len()];
+        self.reverse_search = Some(ReverseSearch::new(&self.command_history, &frecency));
+        cx.notify();
+    }
+
+    pub(crate) fn close_reverse_search(&mut self, cx: &mut Context<Self>) {
+        self.reverse_search = None;
+        cx.notify();
+    }
+
+    pub(crate) fn reverse_search_query(&self) -> Option<&str> {
+        self.reverse_search.as_ref().map(ReverseSearch::query)
+    }
+
+    pub(crate) fn reverse_search_selected(&self) -> Option<&str> {
+        self.reverse_search
+            .as_ref()
+            .and_then(|rs| rs.selected_line(&self.command_history))
+    }
+
+    pub(crate) fn handle_reverse_search_key(
+        &mut self,
+        keystroke: &gpui_kit::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let frecency = vec![1.0; self.command_history.len()];
+        let Some(rs) = self.reverse_search.as_mut() else {
+            return false;
+        };
+        let is_control_key = matches!(
+            keystroke.key.as_str(),
+            "enter" | "escape" | "backspace" | "up" | "down"
+        ) || keystroke.modifiers.control
+            || keystroke.modifiers.alt
+            || keystroke.modifiers.platform;
+        if !is_control_key
+            && let Some(ch) = keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && ch.chars().all(|c| !c.is_control())
+        {
+            rs.push_query(ch, &self.command_history, &frecency);
+            cx.notify();
+            return true;
+        }
+        match rs.handle_key(keystroke, &self.command_history, &frecency) {
+            ReverseSearchAction::Redraw => {}
+            ReverseSearchAction::Cancel => {
+                self.reverse_search = None;
+            }
+            ReverseSearchAction::Accept(Some(line)) => {
+                self.reverse_search = None;
+                self.cmd_editor_open = true;
+                self.cmd_editor.clear();
+                self.cmd_editor.insert_str(&line);
+            }
+            ReverseSearchAction::Accept(None) => {
+                self.reverse_search = None;
+            }
+            ReverseSearchAction::Run(line) => {
+                self.reverse_search = None;
+                self.record_command_history(&line);
+                self.send(Command::Input(format!("{line}\r").into_bytes()), cx);
+            }
+        }
+        cx.notify();
+        true
     }
 
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -695,6 +993,87 @@ impl Render for NextTerminal {
                     {
                         return;
                     }
+                    // Ctrl+R opens or drives interactive fuzzy reverse history search.
+                    if this.reverse_search.is_some() {
+                        if this.handle_reverse_search_key(&event.keystroke, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
+                    } else if event.keystroke.modifiers.control
+                        && !event.keystroke.modifiers.shift
+                        && event.keystroke.key == "r"
+                    {
+                        this.open_reverse_search(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // Ctrl+Shift+E toggles the syntax-highlighted CmdEditor bar.
+                    if event.keystroke.modifiers.control
+                        && event.keystroke.modifiers.shift
+                        && event.keystroke.key.eq_ignore_ascii_case("e")
+                    {
+                        this.toggle_cmd_editor(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    // Ctrl+Shift+F toggles inline search bar.
+                    if event.keystroke.modifiers.control
+                        && event.keystroke.modifiers.shift
+                        && event.keystroke.key.eq_ignore_ascii_case("f")
+                    {
+                        this.search_open = !this.search_open;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.cmd_editor_open {
+                        match event.keystroke.key.as_str() {
+                            "tab" => {
+                                if this.cmd_editor_accept_completion(cx) {
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
+                            "enter" => {
+                                if this.cmd_editor_submit(cx).is_some() {
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
+                            "backspace" => {
+                                this.cmd_editor.backspace();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "escape" => {
+                                this.cmd_editor_open = false;
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "z" if event.keystroke.modifiers.control => {
+                                if event.keystroke.modifiers.shift {
+                                    this.cmd_editor.redo();
+                                } else {
+                                    this.cmd_editor.undo();
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            _ => {
+                                if let Some(ch) = event.keystroke.key_char.as_deref()
+                                    && !event.keystroke.modifiers.control
+                                    && !event.keystroke.modifiers.alt
+                                {
+                                    this.cmd_editor_insert(ch, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     if !window.has_pending_keystrokes()
                         && lyrel_terminal::input::defer_to_ime(&event.keystroke, this.key_flags())
@@ -838,6 +1217,32 @@ impl Render for NextTerminal {
                         )
                     })
                     .child(
+                        Button::new("next-cmd-editor-toggle")
+                            .ghost()
+                            .xsmall()
+                            .label(if self.cmd_editor_open {
+                                "Cmd [ON]"
+                            } else {
+                                "Cmd"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_cmd_editor(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("next-reverse-search-toggle")
+                            .ghost()
+                            .xsmall()
+                            .label("History (Ctrl+R)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.reverse_search.is_some() {
+                                    this.close_reverse_search(cx);
+                                } else {
+                                    this.open_reverse_search(cx);
+                                }
+                            })),
+                    )
+                    .child(
                         Button::new("next-search-toggle")
                             .ghost()
                             .xsmall()
@@ -945,7 +1350,7 @@ impl Render for NextTerminal {
                         this.handle_patch_action(action, cx);
                     });
                 });
-                let bare_ssh = false;
+                let bare_ssh = self.route.is_bare_ssh();
                 view.child(tsp::render_tsp_surfaces(
                     &self.tsp,
                     controlling,
@@ -956,6 +1361,100 @@ impl Render for NextTerminal {
                     cx,
                 ))
             })
+            .when(self.cmd_editor_open, |view| {
+                let text = self.cmd_editor.text();
+                let spans = highlight_shell_line(&text);
+                let ghost = self.cmd_editor_ghost();
+                let suggestions = self.cmd_editor_suggestions();
+                let mut line_row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs();
+                line_row = line_row.child(div().text_color(theme.primary).child("❯ "));
+                for span in spans {
+                    let color = match span.kind {
+                        TokenKind::Command => theme.primary,
+                        TokenKind::Flag => theme.info,
+                        TokenKind::Path => theme.success,
+                        TokenKind::StringLit => theme.warning,
+                        TokenKind::Operator => theme.danger,
+                        TokenKind::Comment => theme.muted_foreground,
+                        TokenKind::Arg | TokenKind::Whitespace => theme.foreground,
+                    };
+                    line_row = line_row.child(div().text_color(color).child(span.text));
+                }
+                if let Some(ghost_text) = ghost {
+                    line_row = line_row.child(
+                        div()
+                            .text_color(theme.muted_foreground)
+                            .child(ghost_text),
+                    );
+                }
+                let mut bar = div()
+                    .id("next-cmd-editor-bar")
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
+                    .child(line_row);
+                if !suggestions.is_empty() {
+                    bar = bar.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Suggestions: {}", suggestions.join(" · "))),
+                    );
+                }
+                view.child(bar)
+            })
+            .when_some(self.reverse_search.as_ref(), |view, rs| {
+                let query = rs.query().to_owned();
+                let selected = rs
+                    .selected_line(&self.command_history)
+                    .unwrap_or("(no match)")
+                    .to_owned();
+                let score_hint = if query.is_empty() {
+                    String::new()
+                } else {
+                    fuzzy_match_line(&selected, &query)
+                        .map(|m| format!(" (score {})", m.score))
+                        .unwrap_or_default()
+                };
+                view.child(
+                    div()
+                        .id("next-reverse-search-bar")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.ring)
+                        .bg(theme.secondary)
+                        .text_xs()
+                        .child(format!(
+                            "Reverse Search ({} matches): `{query}` → {selected}{score_hint}",
+                            rs.matches().len()
+                        ))
+                        .child(
+                            Button::new("next-reverse-search-close")
+                                .ghost()
+                                .xsmall()
+                                .label("Close")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.close_reverse_search(cx);
+                                })),
+                        ),
+                )
+            })
             .child(if self.tsp.has_active_screen() {
                 // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.
                 div()
@@ -964,7 +1463,14 @@ impl Render for NextTerminal {
                     .child(grid)
                     .into_any_element()
             } else {
-                grid.into_any_element()
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(grid)
+                    .child(Scrollbar::vertical(&self.scroll_handle))
+                    .into_any_element()
             })
     }
 }
@@ -1071,10 +1577,22 @@ mod tests {
             hovered_link: None,
             search_query: String::new(),
             search_open: false,
+            scroll_handle: TerminalScrollHandle::default(),
+            scroll_offset: 0,
+            cmd_editor: CmdEditor::new(),
+            cmd_editor_open: false,
+            command_history: Vec::new(),
+            reverse_search: None,
             font_size: 13.0,
             error: None,
             marked_text: String::new(),
             connected: true,
+            title: "Terminal".to_string(),
+            cwd: None,
+            muted: false,
+            unread: false,
+            prompt_rows: Vec::new(),
+            progress_percent: None,
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.
@@ -1189,6 +1707,68 @@ mod tests {
                 );
                 assert!(!this.controller());
                 assert!(this.pending_pty_confirms.is_empty());
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn next_terminal_mounts_cmd_editor_completion_reverse_search_and_scrollbar(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (view, cx_window) = cx.add_window_view(|window, cx| {
+            NextTerminal::new(
+                Route::Local,
+                Err(anyhow::anyhow!("unit fixture")),
+                None,
+                14.0,
+                window,
+                cx,
+            )
+        });
+        cx_window.update(|_window, cx| {
+            view.update(cx, |this, cx| {
+                this.record_command_history("cargo test -p lyrel-wire");
+                this.record_command_history("git status --short");
+                this.toggle_cmd_editor(cx);
+                this.cmd_editor_insert("cargo t", cx);
+                assert_eq!(
+                    this.cmd_editor_ghost().as_deref(),
+                    Some("est -p lyrel-wire")
+                );
+                assert!(this.cmd_editor_accept_completion(cx));
+                assert_eq!(this.cmd_editor_text(), "cargo test -p lyrel-wire");
+
+                this.open_reverse_search(cx);
+                let mut ks = gpui_kit::Keystroke::parse("g").unwrap();
+                ks.key_char = Some("g".into());
+                assert!(this.handle_reverse_search_key(&ks, cx));
+                assert_eq!(this.reverse_search_query(), Some("g"));
+                assert_eq!(this.reverse_search_selected(), Some("git status --short"));
+
+                let enter = gpui_kit::Keystroke::parse("enter").unwrap();
+                assert!(this.handle_reverse_search_key(&enter, cx));
+                assert!(this.reverse_search_query().is_none());
+                assert_eq!(this.cmd_editor_text(), "git status --short");
+
+                this.record_prompt_row(10);
+                this.record_prompt_row(25);
+                assert_eq!(this.jump_to_previous_prompt(cx), Some(25));
+                assert_eq!(this.jump_to_next_prompt(cx), Some(10));
+
+                this.set_progress(Some(72), cx);
+                assert_eq!(this.progress_percent(), Some(72));
+                this.set_muted(true, cx);
+                this.mark_unread(cx);
+                assert!(!this.is_unread(), "muted terminal must not mark unread");
+                this.set_muted(false, cx);
+                this.mark_unread(cx);
+                assert!(this.is_unread());
+                this.clear_unread(cx);
+                assert!(!this.is_unread());
             });
         });
     }

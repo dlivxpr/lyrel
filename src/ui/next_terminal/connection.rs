@@ -9,11 +9,9 @@ use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
-#[cfg(feature = "test-support")]
-use lyrel_wire::terminal::ManagedSsh;
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, DrainingConnection, Launch, ResourceContent, Row, Screen, Size,
-    Terminal, WriteOutcome,
+    ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
+    Screen, Size, SshHost, Terminal, WriteOutcome,
 };
 use smol::channel::{Receiver, Sender};
 
@@ -25,6 +23,10 @@ use super::graphics::Graphics;
 #[derive(Clone)]
 pub(crate) enum Route {
     Local,
+    /// Managed remote host running `lyrel-runtime + lyrel-holder` over SSH.
+    Managed(ManagedSsh),
+    /// Zero-install bare SSH terminal held by the local `lyrel-runtime`.
+    BareSsh(SshHost),
     #[cfg(feature = "test-support")]
     Fixture {
         runtime: PathBuf,
@@ -37,6 +39,10 @@ impl Route {
         cfg!(windows) && matches!(self, Self::Local)
     }
 
+    pub(crate) fn is_bare_ssh(&self) -> bool {
+        matches!(self, Self::BareSsh(_))
+    }
+
     fn connect(&self, after_transfer: bool, terminal: Option<Terminal>) -> Result<TerminalClient> {
         let state = lyrel_foundation::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
@@ -46,7 +52,13 @@ impl Route {
             Self::Fixture { runtime, managed } => PushClient::prefer_managed(runtime, managed)?
                 .map(TerminalClient::Push)
                 .context("Fixture requires a v2 endpoint"),
-            Self::Local => {
+            Self::Managed(managed) => {
+                let (runtime, _) = helpers(&state)?;
+                PushClient::prefer_managed_bootstrap(&runtime, managed, None)?
+                    .map(TerminalClient::Push)
+                    .context("Managed remote runtime did not advertise a Next push endpoint")
+            }
+            Self::Local | Self::BareSsh(_) => {
                 let legacy = connect_local(&state, after_transfer)?;
                 let push = match terminal {
                     Some(terminal) => PushClient::prefer_local(&state, terminal)?,
@@ -57,11 +69,27 @@ impl Route {
         }
     }
 
-    fn open(&self, launch: Launch) -> ClientRequest {
+    fn open(&self, launch: Launch, disk_history: bool) -> ClientRequest {
         match self {
-            Self::Local => ClientRequest::Open(launch),
+            Self::BareSsh(host) => ClientRequest::OpenSsh {
+                host: host.clone(),
+                launch,
+            },
+            Self::Local | Self::Managed(_) => {
+                if disk_history {
+                    ClientRequest::OpenWithDiskHistory(launch)
+                } else {
+                    ClientRequest::Open(launch)
+                }
+            }
             #[cfg(feature = "test-support")]
-            Self::Fixture { .. } => ClientRequest::Open(launch),
+            Self::Fixture { .. } => {
+                if disk_history {
+                    ClientRequest::OpenWithDiskHistory(launch)
+                } else {
+                    ClientRequest::Open(launch)
+                }
+            }
         }
     }
 }
@@ -116,7 +144,7 @@ impl Painted {
 }
 
 pub(super) enum Entry {
-    Open(Launch),
+    Open { launch: Launch, disk_history: bool },
     Attach(Terminal),
 }
 
@@ -188,11 +216,14 @@ fn serve(
 ) -> Result<()> {
     let requested = match &entry {
         Entry::Attach(terminal) => Some(*terminal),
-        Entry::Open(_) => None,
+        Entry::Open { .. } => None,
     };
     let mut client = route.connect(false, requested)?;
     let (mut terminal, fresh) = match entry {
-        Entry::Open(launch) => match client.request(route.open(launch))? {
+        Entry::Open {
+            launch,
+            disk_history,
+        } => match client.request(route.open(launch, disk_history))? {
             ClientResponse::Opened(terminal) => (terminal, true),
             _ => bail!("The Runtime did not return the new terminal identity"),
         },
