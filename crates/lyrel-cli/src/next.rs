@@ -1,18 +1,24 @@
-//! Next `lyrel-runtime` v3 connection & helper layer for `lyrel-cli`.
+//! Next `lyrel-runtime` v4 connection, remote `-m` targeting, and helper layer for `lyrel-cli`.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use lyrel_client::PushClient;
+use lyrel_foundation::host::local::LocalHost;
+use lyrel_foundation::host::{HostId, SharedHost};
 use lyrel_wire::push::{HISTORY_BYTES, HISTORY_ROWS, HistoryItem, HistoryRequest};
-use lyrel_wire::terminal::{ClientRequest, ClientResponse, ManagedSsh, Row, Size, Terminal};
-use lyrel_wire::workspace::{Block, BlockId};
+use lyrel_wire::terminal::{
+    ClientRequest, ClientResponse, ManagedSsh, Row, Size, SshHost, Terminal,
+};
+use lyrel_wire::workspace::{Block, BlockId, WorkspaceId};
 use uuid::Uuid;
 
-const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
+use crate::next_host::NextRpcHost;
+
+pub(crate) const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
 
 /// Resolves a Next runtime state directory when explicitly requested or when a
-/// live Next v3 runtime endpoint is present.
+/// live Next runtime endpoint is present.
 pub(crate) fn resolve_runtime_dir(
     explicit: Option<&Path>,
     config_dir: Option<&str>,
@@ -27,7 +33,7 @@ pub(crate) fn resolve_runtime_dir(
     }
     if let Some(cfg) = config_dir {
         let base = PathBuf::from(cfg);
-        for candidate in [base.join("next"), base.join("next-terminal"), base.clone()] {
+        for candidate in [base.join("next-terminal"), base.join("next"), base.clone()] {
             if candidate.join(PUSH_ENDPOINT_FILE).exists() {
                 return Some(candidate);
             }
@@ -37,14 +43,51 @@ pub(crate) fn resolve_runtime_dir(
     if cfg!(test) {
         return None;
     }
-    if let Some(base) = lyrel_protocol::core::config::config_dir_path() {
-        for candidate in [base.join("next"), base.join("next-terminal"), base.clone()] {
+    if let Some(base) = lyrel_foundation::core::config::config_dir_path() {
+        for candidate in [base.join("next-terminal"), base.join("next"), base.clone()] {
             if candidate.join(PUSH_ENDPOINT_FILE).exists() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+/// Returns the target Next runtime state directory, even if no endpoint exists yet
+/// (used by `lyrel server start`).
+pub(crate) fn default_runtime_dir(
+    explicit: Option<&Path>,
+    config_dir: Option<&str>,
+) -> Result<PathBuf> {
+    if let Some(dir) = resolve_runtime_dir(explicit, config_dir) {
+        return Ok(dir);
+    }
+    if let Some(cfg) = config_dir {
+        return Ok(PathBuf::from(cfg).join("next-terminal"));
+    }
+    if let Some(base) = lyrel_foundation::core::config::config_dir_path() {
+        return Ok(base.join("next-terminal"));
+    }
+    bail!(
+        "unable to locate Next runtime state directory; pass --runtime-dir or set LYREL_NEXT_STATE_DIR"
+    )
+}
+
+fn machine_env_override_dir(machine: &str) -> Option<PathBuf> {
+    let key = format!(
+        "LYREL_NEXT_MACHINE_DIR_{}",
+        machine
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            })
+            .collect::<String>()
+    );
+    std::env::var_os(&key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Connects to a managed SSH Next runtime when `$LYREL_NEXT_SSH_SPEC` is set.
@@ -66,11 +109,62 @@ fn connect_managed_ssh_from_env() -> Result<Option<PushClient>> {
         serde_json::from_str(&json_text).context("parsing LYREL_NEXT_SSH_SPEC JSON")?;
     let runtime_bin = find_local_runtime_binary()?;
     let client = PushClient::prefer_managed_bootstrap(&runtime_bin, &spec, None)?
-        .context("managed remote runtime did not advertise a v3 push endpoint")?;
+        .context("managed remote runtime did not advertise a Next push endpoint")?;
     Ok(Some(client))
 }
 
-fn find_local_runtime_binary() -> Result<PathBuf> {
+/// Connects to a named remote machine via `$LYREL_NEXT_MACHINE_DIR_<NAME>`,
+/// `$LYREL_NEXT_SSH_SPEC`, or saved SSH profiles (`lyrel_foundation::core::ssh_profile`).
+fn connect_machine(machine: &str) -> Result<PushClient> {
+    if let Some(dir) = machine_env_override_dir(machine) {
+        return PushClient::connect(&dir).with_context(|| {
+            format!(
+                "connecting to Next runtime for machine '{machine}' at {}",
+                dir.display()
+            )
+        });
+    }
+    if let Some(client) = connect_managed_ssh_from_env()? {
+        return Ok(client);
+    }
+    let profiles = lyrel_foundation::core::config::Config::load().ssh_profiles;
+    if let Some(profile) = profiles
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(machine) || p.host.eq_ignore_ascii_case(machine))
+    {
+        let identity = profile
+            .expanded_identity_files()
+            .into_iter()
+            .next()
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let known_hosts = lyrel_foundation::core::config::config_dir_path()
+            .map(|d| d.join("known_hosts"))
+            .unwrap_or_default();
+        let spec = ManagedSsh {
+            host: SshHost {
+                host: profile.host.clone(),
+                port: profile.port,
+                user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
+                identity,
+                known_hosts,
+            },
+            runtime: String::new(),
+            state: String::new(),
+        };
+        let runtime_bin = find_local_runtime_binary()?;
+        let client = PushClient::prefer_managed_bootstrap(&runtime_bin, &spec, None)?
+            .with_context(|| {
+                format!("managed remote runtime on '{machine}' did not advertise a Next push endpoint")
+            })?;
+        return Ok(client);
+    }
+    bail!(
+        "unknown machine '{machine}' — configure an SSH profile or set LYREL_NEXT_SSH_SPEC"
+    )
+}
+
+pub(crate) fn find_local_runtime_binary() -> Result<PathBuf> {
     if let Some(bin) = std::env::var_os("LYREL_RUNTIME_BIN")
         && !bin.is_empty()
     {
@@ -95,60 +189,56 @@ fn find_local_runtime_binary() -> Result<PathBuf> {
     )))
 }
 
-/// Connects to a Next v3 runtime, failing if none can be located.
+/// Connects to a Next v4 runtime, failing if none can be located.
 pub(crate) fn connect_required(
     explicit: Option<&Path>,
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<PushClient> {
-    if machine.is_some()
-        && let Some(client) = connect_managed_ssh_from_env()?
-    {
-        return Ok(client);
+    if let Some(machine) = machine {
+        return connect_machine(machine);
     }
-    if let Some(dir) = resolve_runtime_dir(explicit, config_dir) {
-        return PushClient::connect(&dir)
-            .with_context(|| format!("connecting to Next runtime at {}", dir.display()));
-    }
-    if let Some(base) = lyrel_protocol::core::config::config_dir_path() {
-        let dir = base.join("next");
-        return PushClient::connect(&dir)
-            .with_context(|| format!("connecting to Next runtime at {}", dir.display()));
-    }
-    bail!(
-        "unable to locate Next runtime state directory; pass --runtime-dir or set LYREL_NEXT_STATE_DIR"
-    )
+    let dir = default_runtime_dir(explicit, config_dir)?;
+    PushClient::connect(&dir)
+        .with_context(|| format!("connecting to Next runtime at {}", dir.display()))
 }
 
-/// Connects to a Next v3 runtime when active, or returns `Ok(None)` so legacy-only
-/// environments (and legacy `-m <machine>` workflows) continue with zero regression.
+/// Connects to a Next v4 runtime when active, or returns `Ok(None)` if no local endpoint exists.
 pub(crate) fn maybe_connect(
     explicit: Option<&Path>,
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Option<PushClient>> {
-    if machine.is_some() {
-        return connect_managed_ssh_from_env();
+    if let Some(machine) = machine {
+        return connect_machine(machine).map(Some);
     }
-    if let Some(dir) = explicit {
-        let client = PushClient::connect(dir)
-            .with_context(|| format!("connecting to Next runtime at {}", dir.display()))?;
-        return Ok(Some(client));
-    }
-    if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
-        && !env_dir.is_empty()
-    {
-        let dir = PathBuf::from(env_dir);
-        let client = PushClient::connect(&dir)
-            .with_context(|| format!("connecting to Next runtime at {}", dir.display()))?;
-        return Ok(Some(client));
-    }
-    if let Some(dir) = resolve_runtime_dir(None, config_dir) {
+    if let Some(dir) = resolve_runtime_dir(explicit, config_dir) {
+        if !dir.join(PUSH_ENDPOINT_FILE).exists() {
+            return Ok(None);
+        }
         return Ok(Some(PushClient::connect(&dir).with_context(|| {
             format!("connecting to Next runtime at {}", dir.display())
         })?));
     }
     Ok(None)
+}
+
+/// Returns a `Host` implementation for `machine` (`None` = local `LocalHost`,
+/// `Some(name)` = `NextRpcHost` over Next v4 `Command::Host` + 16 KiB `BULK`).
+pub(crate) fn host_for_machine(
+    explicit_runtime_dir: Option<&Path>,
+    machine: Option<&str>,
+    config_dir: Option<&str>,
+) -> Result<SharedHost> {
+    match machine {
+        None => Ok(LocalHost::new()),
+        Some(name) => {
+            let client = connect_required(explicit_runtime_dir, Some(name), config_dir)?;
+            let id = HostId::from_connection_key(name);
+            NextRpcHost::from_push_client(id, client)
+                .with_context(|| format!("initializing Next RPC host for '{name}'"))
+        }
+    }
 }
 
 /// Parses a `BlockId` from an explicit CLI argument or `$LYREL_BLOCK_ID`.
@@ -163,6 +253,36 @@ pub(crate) fn resolve_block_id(explicit: Option<&str>) -> Result<BlockId> {
             .with_context(|| format!("invalid $LYREL_BLOCK_ID '{env_id}'"));
     }
     bail!("missing target Block UUID; pass <BLOCK_ID> or set $LYREL_BLOCK_ID")
+}
+
+/// Resolves a `WorkspaceId` from an explicit UUID, `$LYREL_WS`, or the sole active workspace.
+pub(crate) fn resolve_workspace_id(
+    client: &mut PushClient,
+    explicit: Option<&str>,
+    env_ws: Option<&str>,
+) -> Result<WorkspaceId> {
+    let raw = explicit.or(env_ws);
+    if let Some(s) = raw {
+        if let Ok(id) = Uuid::parse_str(s.trim()) {
+            return Ok(id);
+        }
+        // Fallback: match by prefix of workspace UUID.
+        let list = client.list_workspaces()?;
+        let matches: Vec<_> = list
+            .iter()
+            .filter(|w| w.workspace_id.to_string().starts_with(s.trim()))
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0].workspace_id);
+        }
+        bail!("workspace '{s}' not found (pass a workspace UUID from `lyrel ws ls`)");
+    }
+    let list = client.list_workspaces()?;
+    match list.as_slice() {
+        [only] => Ok(only.workspace_id),
+        [] => bail!("no workspaces found — create one with `lyrel ws new`"),
+        _ => bail!("multiple workspaces exist — pass a workspace UUID or set $LYREL_WS"),
+    }
 }
 
 /// Parses `<id>:<generation>` into a `Terminal`.
@@ -186,7 +306,6 @@ pub(crate) fn resolve_terminal(client: &mut PushClient, target: &str) -> Result<
     let uuid = Uuid::parse_str(target.trim())
         .with_context(|| format!("invalid Block or Terminal UUID '{target}'"))?;
 
-    // 1. Check all workspace snapshots for a Terminal Block with matching BlockId.
     if let Ok(workspaces) = client.list_workspaces() {
         for ws in workspaces {
             if let Ok(layout) = client.workspace_snapshot(ws.workspace_id)
@@ -197,7 +316,6 @@ pub(crate) fn resolve_terminal(client: &mut PushClient, target: &str) -> Result<
         }
     }
 
-    // 2. Fallback: match directly against active terminals by Terminal.id.
     if let ClientResponse::Listed(terminals) = client.request(ClientRequest::List)?
         && let Some(term) = terminals.into_iter().find(|t| t.id == uuid)
     {
@@ -255,7 +373,6 @@ pub(crate) fn capture_terminal_text(
         rows: 40,
     };
     let _ = client.attach(terminal, viewport, None)?;
-    // Wait for the initial Display frame pushed right after `Control::Attached`.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < deadline {
         match client.next(std::time::Duration::from_millis(100))? {

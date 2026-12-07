@@ -1,19 +1,18 @@
+use std::path::Path;
+
 use anyhow::{Context as _, Result, bail};
-use lyrel_protocol::daemon::control::{ControlRequest, ReplyOk};
 use serde_json::json;
 
 use super::{Outcome, report};
-use crate::backend::Backend;
+use crate::next;
 
 pub(super) fn execute(
     path: Option<std::path::PathBuf>,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
     match path {
-        // clap has no subcommand for this word, so it landed in [PATH].
-        // Treat a word that is not a path as the typo it almost certainly
-        // is: launching the GUI for `lyrel statu` would hide the typo.
         Some(word) if !looks_like_a_path(&word) => bail!(
             "unknown subcommand '{}' — run `lyrel --help` for the list. \
              (A path in this position would open the GUI there, but \
@@ -21,15 +20,10 @@ pub(super) fn execute(
             word.display(),
             word.display(),
         ),
-        path => launch_gui(path, machine, backend),
+        path => launch_gui(path, runtime_dir, machine, config_dir),
     }
 }
 
-/// Whether a bare word in the `[PATH]` position was meant as a path.
-///
-/// Anything with a separator, a leading `.`/`~`, or that actually exists on
-/// disk counts. A plain word like `tree` or `statu` does not — it is a
-/// mistyped subcommand, and saying so beats offering to open the GUI there.
 fn looks_like_a_path(path: &std::path::Path) -> bool {
     path.to_str().is_some_and(|s| {
         s.starts_with('/')
@@ -42,8 +36,9 @@ fn looks_like_a_path(path: &std::path::Path) -> bool {
 
 fn launch_gui(
     path: Option<std::path::PathBuf>,
+    runtime_dir: Option<&Path>,
     machine: Option<&str>,
-    backend: &mut dyn Backend,
+    config_dir: Option<&str>,
 ) -> Result<Outcome> {
     if let Some(machine) = machine {
         bail!(
@@ -52,27 +47,17 @@ fn launch_gui(
     }
 
     let path = path.map(resolve_gui_path).transpose()?;
-    let wire_path = path.as_deref().and_then(gui_wire_path);
-    // A live GUI receives the request through the daemon. If the daemon itself
-    // is absent, the same fallback as "no GUI registered" starts the app, which
-    // will start its daemon during normal initialization.
+    let wire_path = path.as_deref().and_then(|p| p.to_str().map(str::to_owned));
     let request_path = path
         .is_none()
         .then_some(None)
         .or_else(|| wire_path.clone().map(Some));
+
     let delivered = match request_path {
-        Some(path) => match backend.control(ControlRequest::GuiOpen {
-            path,
-            workspace: None,
-            machine: None,
-        }) {
-            Ok(ReplyOk::Bool(delivered)) => delivered,
-            Ok(other) => bail!("the server answered GuiOpen with {other:?}"),
-            Err(_) => false,
+        Some(p) => match next::maybe_connect(runtime_dir, None, config_dir)? {
+            Some(mut client) => client.gui_open(p, None, None).unwrap_or(false),
+            None => false,
         },
-        // The JSON control protocol cannot preserve a native non-Unicode path.
-        // Launching the app does: Command passes the Path as an OsStr, and the
-        // app keeps it locally when it cannot forward it to another process.
         None => false,
     };
 
@@ -89,14 +74,8 @@ fn launch_gui(
     )
 }
 
-fn gui_wire_path(path: &std::path::Path) -> Option<String> {
-    path.to_str().map(str::to_owned)
-}
-
 fn resolve_gui_path(raw: std::path::PathBuf) -> Result<std::path::PathBuf> {
     let expanded = raw.to_str().and_then(expand_home).unwrap_or(raw);
-    // Do not canonicalize here: preserving the caller's junction or symlink
-    // spelling keeps shell cwd reporting and tab labels consistent.
     let path = if expanded.is_absolute() {
         expanded
     } else {
@@ -127,4 +106,14 @@ fn expand_home(raw: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_words_are_rejected_as_unknown_subcommands() {
+        assert!(!looks_like_a_path(Path::new("statu")));
+        assert!(looks_like_a_path(Path::new("./project")));
+        assert!(looks_like_a_path(Path::new("/tmp/project")));
+        assert!(looks_like_a_path(Path::new("~/code")));
+    }
+}

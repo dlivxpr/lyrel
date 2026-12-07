@@ -1951,6 +1951,19 @@ fn deliver_preview_event(
     });
 }
 
+pub(crate) fn deliver_next_browser_open(cx: &mut gpui_kit::App, workspace: &str, url: String) {
+    deliver_browser_open_event(cx, HostId::LOCAL, workspace, 0, url);
+}
+
+pub(crate) fn deliver_next_preview(
+    cx: &mut gpui_kit::App,
+    workspace: &str,
+    url: String,
+    file: Option<String>,
+) {
+    deliver_preview_event(cx, HostId::LOCAL, workspace, 0, url, file, String::new());
+}
+
 fn deliver_browser_open_event(
     cx: &mut gpui_kit::App,
     host: HostId,

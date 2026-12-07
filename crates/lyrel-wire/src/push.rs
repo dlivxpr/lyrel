@@ -101,6 +101,54 @@ pub enum Command {
     },
     /// v4 Patch Approval Card execution (`CONTROL` channel, `MutateWorkspace`-gated).
     ApplyPatch(PatchApplyRequest),
+    /// v4 subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) over `WORKSPACE_EVENTS`.
+    SubscribeAppEvents,
+    /// v4 unsubscribe from desktop app callbacks.
+    UnsubscribeAppEvents,
+    /// v4 single-instance desktop activation / open-path callback.
+    GuiOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    /// v4 terminal `$BROWSER` / `forward open` URL hand-off to an attached desktop client.
+    BrowserOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+    },
+    /// v4 Side Panel preview request (`lyrel preview`).
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
+    /// v4 query runtime process health, uptime, and counts (`lyrel status` / `lyrel doctor`).
+    RuntimeStatus,
+}
+
+/// Runtime health & diagnostics snapshot returned by `Command::RuntimeStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStatusInfo {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub build: String,
+    pub os: String,
+    pub separator: char,
+    pub state_dir: String,
+    pub host_id: String,
+    pub terminals: usize,
+    pub workspaces: usize,
+    pub app_subscribers: usize,
 }
 
 /// Structured host RPC error preserving `std::io::ErrorKind` across the wire.
@@ -187,6 +235,16 @@ pub enum Control {
     },
     /// v4 result of a `CONTROL`-channel Patch Approval Card execution.
     PatchApplied(PatchApplyResult),
+    /// v4 acknowledgement of desktop app-callback subscription.
+    AppEventsSubscribed,
+    /// v4 acknowledgement of desktop app-callback unsubscription.
+    AppEventsUnsubscribed,
+    /// v4 delivery result for `GuiOpen`, `BrowserOpen`, and `Preview`.
+    AppEventDelivered {
+        delivered: bool,
+    },
+    /// v4 runtime health and diagnostics snapshot.
+    RuntimeStatus(RuntimeStatusInfo),
 }
 
 /// Workspace-level push events streamed on `WORKSPACE_EVENTS` (v4+),
@@ -194,7 +252,33 @@ pub enum Control {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspaceEvent {
-    LayoutUpdated { layout: WorkspaceLayout },
+    LayoutUpdated {
+        layout: WorkspaceLayout,
+    },
+    GuiOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+    },
+    BrowserOpen {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+    },
+    Preview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<WorkspaceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block: Option<BlockId>,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

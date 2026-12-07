@@ -408,20 +408,39 @@ fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
 /// GUI to surface itself — restore its most recent workspace, or activate the
 /// window it already has — which is what lets a second launch hand the tray
 /// its window back instead of opening a second process.
-///
-/// `daemon_gone` reports whether the recorded daemon process is known dead.
-/// The probe connects to that daemon's control listener, so a dead daemon
-/// guarantees the request cannot reach a GUI — and the connect would only pay
-/// the OS's refusal delay on the stale `control.port` that `ensure_running`
-/// clears later. The probe is skipped instead of run.
+/// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`,
+/// or `<config_dir>/next-terminal` / `<config_dir>/next`).
+fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
+        && !dir.is_empty()
+    {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let cfg = lyrel_foundation::core::config::config_dir_path()?;
+    for name in ["next-terminal", "next"] {
+        let candidate = cfg.join(name);
+        if candidate.join("terminal-runtime-v2.json").exists() {
+            return Some(candidate);
+        }
+    }
+    Some(cfg.join("next-terminal"))
+}
+
+fn next_runtime_endpoint_missing() -> bool {
+    let Some(dir) = next_runtime_state_dir() else {
+        return true;
+    };
+    !dir.join("terminal-runtime-v2.json").exists()
+}
+
+/// Forward a single-instance launch / open-path request to an existing desktop
+/// window through `lyrel-runtime`.
 fn forward_open_path_with(
     open_path: Option<&std::path::Path>,
-    daemon_gone: impl FnOnce() -> bool,
-    dispatch: impl FnOnce(Option<String>) -> std::io::Result<lyrel_core::daemon::control::ReplyOk>,
+    runtime_gone: impl FnOnce() -> bool,
+    dispatch: impl FnOnce(Option<String>) -> anyhow::Result<bool>,
 ) -> bool {
-    use lyrel_core::daemon::control::ReplyOk;
-
-    if daemon_gone() {
+    if runtime_gone() {
         return false;
     }
 
@@ -452,12 +471,8 @@ fn forward_open_path_with(
     };
 
     match dispatch(wire_path) {
-        Ok(ReplyOk::Bool(true)) => true,
-        Ok(ReplyOk::Bool(false)) => false,
-        Ok(other) => {
-            log::debug!("the daemon answered the early GuiOpen request with {other:?}");
-            false
-        }
+        Ok(true) => true,
+        Ok(false) => false,
         Err(error) => {
             log::debug!("the early GuiOpen request was not delivered: {error}");
             false
@@ -465,33 +480,274 @@ fn forward_open_path_with(
     }
 }
 
-/// Uses a transient host-RPC connection instead of a GUI connection.
-///
-/// A GUI connection is long-lived and registers itself as the daemon's event
-/// target. This short probe must never replace the actual running GUI while it
-/// asks that GUI to open the requested folder.
+/// Uses a transient `PushClient` connection (without `SubscribeAppEvents`) so
+/// this short probe asks the running desktop GUI to open the requested folder
+/// without registering itself as an app-event receiver.
 fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
-    use lyrel_core::client::ControlClient;
-    use lyrel_core::daemon::control::{ControlHello, ControlRequest};
-
     forward_open_path_with(
         open_path,
-        crate::daemon::spawn::recorded_daemon_is_dead,
+        next_runtime_endpoint_missing,
         |path| {
-            let hello = ControlHello::host_rpc(
-                format!("lyrel-app-open-{}", std::process::id()),
-                "this computer",
-            );
-            let client = ControlClient::connect(&hello)?;
-            let reply = client.request(ControlRequest::GuiOpen {
-                path,
-                workspace: None,
-                machine: None,
-            });
-            client.close();
-            reply
+            let dir = next_runtime_state_dir()
+                .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
+            let mut client = lyrel_client::PushClient::connect(&dir)?;
+            client.gui_open(path, None, None)
         },
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedBrowserOpen {
+    url: String,
+    workspace: Option<uuid::Uuid>,
+    block: Option<uuid::Uuid>,
+    json: bool,
+}
+
+fn parse_browser_open_args(args: &[String]) -> Result<ParsedBrowserOpen, String> {
+    let mut url: Option<String> = None;
+    let mut workspace: Option<uuid::Uuid> = None;
+    let mut block: Option<uuid::Uuid> = None;
+    let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json = true,
+            "--workspace" | "--ws" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--workspace requires a UUID".to_string())?;
+                workspace = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid workspace UUID '{value}'"))?,
+                );
+            }
+            "--block" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--block requires a UUID".to_string())?;
+                block = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid block UUID '{value}'"))?,
+                );
+            }
+            "--pane" | "--client" => {
+                // Accepted for backwards compatibility with older wrapper invocations.
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{} requires a value", args[i - 1]));
+                }
+            }
+            arg if arg.starts_with("--workspace=") => {
+                let value = &arg["--workspace=".len()..];
+                workspace = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid workspace UUID '{value}'"))?,
+                );
+            }
+            arg if arg.starts_with("--block=") => {
+                let value = &arg["--block=".len()..];
+                block = Some(
+                    uuid::Uuid::parse_str(value.trim())
+                        .map_err(|_| format!("invalid block UUID '{value}'"))?,
+                );
+            }
+            arg if arg.starts_with("--pane=") || arg.starts_with("--client=") => {}
+            "--" => {
+                if let Some(rest) = args.get(i + 1)
+                    && url.is_none()
+                {
+                    url = Some(rest.clone());
+                }
+                break;
+            }
+            arg if arg.starts_with('-') => {
+                return Err(format!("unknown flag: {arg}"));
+            }
+            other => {
+                if url.is_none() {
+                    url = Some(other.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let raw_url =
+        url.ok_or_else(|| "usage: browser-open <http(s)://url> [--workspace <uuid>]".to_string())?;
+    let trimmed = raw_url.trim();
+    let normalized = if let Some(loopback) = lyrel_foundation::core::web::parse_loopback_url(trimmed) {
+        loopback.normalized()
+    } else if lyrel_foundation::core::web::is_preview_address(trimmed) {
+        trimmed.to_string()
+    } else {
+        return Err(format!(
+            "unsupported URL '{trimmed}' — browser hand-off requires an http(s):// URL"
+        ));
+    };
+
+    if workspace.is_none() {
+        workspace = std::env::var("LYREL_WS")
+            .ok()
+            .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok());
+    }
+    if block.is_none() {
+        block = std::env::var("LYREL_BLOCK_ID")
+            .ok()
+            .and_then(|v| uuid::Uuid::parse_str(v.trim()).ok());
+    }
+
+    Ok(ParsedBrowserOpen {
+        url: normalized,
+        workspace,
+        block,
+        json,
+    })
+}
+
+fn run_next_browser_open(args: &[String]) -> i32 {
+    let parsed = match parse_browser_open_args(args) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("lyrel browser-open: {e}");
+            return 1;
+        }
+    };
+    let Some(dir) = next_runtime_state_dir() else {
+        eprintln!("lyrel browser-open: unable to locate Next runtime state directory");
+        return 1;
+    };
+    let delivered = match lyrel_client::PushClient::connect(&dir)
+        .and_then(|mut client| client.browser_open(parsed.workspace, parsed.block, parsed.url.clone()))
+    {
+        Ok(delivered) => delivered,
+        Err(err) => {
+            eprintln!("lyrel browser-open: {err:#}");
+            return 1;
+        }
+    };
+    if parsed.json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "url": parsed.url,
+                "workspace": parsed.workspace,
+                "block": parsed.block,
+                "delivered": delivered,
+            })
+        );
+    }
+    if delivered {
+        0
+    } else {
+        eprintln!("lyrel browser-open: no desktop window is attached to receive the URL");
+        1
+    }
+}
+
+fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
+    let Some(state_dir) = next_runtime_state_dir() else {
+        return;
+    };
+    let (tx, rx) = smol::channel::unbounded::<lyrel_wire::push::WorkspaceEvent>();
+    std::thread::Builder::new()
+        .name("next-app-events".into())
+        .spawn(move || {
+            loop {
+                match lyrel_client::PushClient::connect(&state_dir) {
+                    Ok(mut client) => {
+                        if let Err(err) = client.subscribe_app_events() {
+                            log::debug!("next app-events subscribe failed: {err:#}");
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                            continue;
+                        }
+                        loop {
+                            match client.next(std::time::Duration::from_millis(250)) {
+                                Ok(Some(lyrel_client::PushNotice::WorkspaceEvent(ev))) => {
+                                    if tx.try_send(ev).is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    log::debug!("next app-events stream disconnected: {err:#}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+                if tx.is_closed() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+        })
+        .ok();
+
+    cx.spawn(async move |cx| {
+        while let Ok(event) = rx.recv().await {
+            let _ = cx.update(|cx| dispatch_next_app_event(event, cx));
+        }
+    })
+    .detach();
+}
+
+fn dispatch_next_app_event(event: lyrel_wire::push::WorkspaceEvent, cx: &mut gpui_kit::App) {
+    use lyrel_wire::push::WorkspaceEvent;
+    match event {
+        WorkspaceEvent::GuiOpen {
+            workspace: Some(remote_workspace),
+            machine: Some(machine),
+            ..
+        } => {
+            if let Ok(ws) = remote_workspace
+                .to_string()
+                .parse::<lyrel_foundation::core::session::WorkspaceId>()
+            {
+                crate::ui::windows::open_remote_workspace_from_cli(cx, &machine, ws);
+            }
+        }
+        WorkspaceEvent::GuiOpen {
+            workspace: Some(workspace),
+            ..
+        } => {
+            if let Ok(ws) = workspace
+                .to_string()
+                .parse::<lyrel_foundation::core::session::WorkspaceId>()
+            {
+                crate::ui::windows::open_named_workspace_from_cli(cx, ws);
+            }
+        }
+        WorkspaceEvent::GuiOpen { path, .. } => {
+            crate::ui::windows::open_from_cli(cx, path.map(std::path::PathBuf::from));
+        }
+        WorkspaceEvent::BrowserOpen {
+            workspace,
+            block: _,
+            url,
+        } => {
+            let ws_str = workspace
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+            crate::ui::remote_workspace::deliver_next_browser_open(cx, &ws_str, url);
+        }
+        WorkspaceEvent::Preview {
+            workspace,
+            block: _,
+            url,
+            file,
+        } => {
+            let ws_str = workspace
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| uuid::Uuid::nil().to_string());
+            crate::ui::remote_workspace::deliver_next_preview(cx, &ws_str, url, file);
+        }
+        WorkspaceEvent::LayoutUpdated { .. } => {}
+    }
 }
 
 #[cfg(unix)]
@@ -757,7 +1013,7 @@ pub fn run() {
                 .skip(1)
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let code = lyrel_core::daemon::browser_handoff::run_browser_open(&rest);
+            let code = run_next_browser_open(&rest);
             std::process::exit(code);
         }
     }
@@ -1025,6 +1281,7 @@ pub fn run() {
         lyrel_ui_base::presets::load_registry(cx);
         crate::ui::theme::apply_cursor_hide_mode(cx);
         spawn_config_watcher(cx);
+        spawn_next_app_events_listener(cx);
         crate::core::update::spawn_check(cx);
         crate::core::update::install_image_client(cx);
         let launch_commands = cx.global::<Config>().agent_launch.clone();
@@ -1454,8 +1711,8 @@ mod tests {
 mod argument_tests {
     use super::{
         config_dir_from, explorer_menu_action_from, forward_open_path_with, open_path_from,
+        parse_browser_open_args,
     };
-    use lyrel_core::daemon::control::ReplyOk;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -1544,50 +1801,31 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, None, "a pathless request carries no wire path");
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             },
         );
         assert!(delivered, "a GUI accepted the surface request");
 
-        assert!(!forward_open_path_with(
-            None,
-            || false,
-            |_| Ok(ReplyOk::Bool(false))
-        ));
-        assert!(!forward_open_path_with(
-            None,
-            || false,
-            |_| Ok(ReplyOk::Unit)
-        ));
-        assert!(!forward_open_path_with(
-            None,
-            || false,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "daemon is not running",
-                ))
-            }
-        ));
+        assert!(!forward_open_path_with(None, || false, |_| Ok(false)));
+        assert!(!forward_open_path_with(None, || false, |_| {
+            Err(anyhow::anyhow!("runtime is not running"))
+        }));
     }
 
     #[test]
     fn early_dispatch_is_skipped_when_the_recorded_daemon_is_dead() {
-        // A dead recorded daemon cannot be routing for a registered GUI, so the
-        // probe must not run — the connect would only wait out the OS's refusal
-        // delay on the stale control port before `ensure_running` clears it.
         assert!(!forward_open_path_with(
             None,
             || true,
-            |_| -> std::io::Result<ReplyOk> {
-                panic!("the probe must not dispatch when the daemon is dead")
+            |_| -> anyhow::Result<bool> {
+                panic!("the probe must not dispatch when the runtime is absent")
             },
         ));
         assert!(!forward_open_path_with(
             Some(std::path::Path::new("/work")),
             || true,
-            |_| -> std::io::Result<ReplyOk> {
-                panic!("the probe must not dispatch when the daemon is dead")
+            |_| -> anyhow::Result<bool> {
+                panic!("the probe must not dispatch when the runtime is absent")
             },
         ));
     }
@@ -1601,31 +1839,15 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, Some(expected));
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             },
         );
 
         assert!(delivered);
-        assert!(!forward_open_path_with(
-            Some(&path),
-            || false,
-            |_| Ok(ReplyOk::Bool(false))
-        ));
-        assert!(!forward_open_path_with(
-            Some(&path),
-            || false,
-            |_| Ok(ReplyOk::Unit)
-        ));
-        assert!(!forward_open_path_with(
-            Some(&path),
-            || false,
-            |_| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionRefused,
-                    "daemon is not running",
-                ))
-            }
-        ));
+        assert!(!forward_open_path_with(Some(&path), || false, |_| Ok(false)));
+        assert!(!forward_open_path_with(Some(&path), || false, |_| {
+            Err(anyhow::anyhow!("runtime is not running"))
+        }));
     }
 
     #[test]
@@ -1643,9 +1865,27 @@ mod argument_tests {
             || false,
             |actual| {
                 assert_eq!(actual, Some(expected));
-                Ok(ReplyOk::Bool(true))
+                Ok(true)
             }
         ));
+    }
+
+    #[test]
+    fn browser_open_parser_normalizes_loopback_and_rejects_non_http_urls() {
+        let ws = uuid::Uuid::new_v4();
+        let parsed = parse_browser_open_args(&[
+            "http://127.0.0.1:3000/callback".into(),
+            "--workspace".into(),
+            ws.to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.url, "http://127.0.0.1:3000/callback");
+        assert_eq!(parsed.workspace, Some(ws));
+        assert!(parsed.json);
+
+        assert!(parse_browser_open_args(&["javascript:alert(1)".into()]).is_err());
+        assert!(parse_browser_open_args(&[]).is_err());
     }
 
     #[cfg(unix)]

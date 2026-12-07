@@ -497,6 +497,128 @@ impl PushClient {
         }
     }
 
+    /// Subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) on `WORKSPACE_EVENTS` (v4+).
+    pub fn subscribe_app_events(&mut self) -> Result<()> {
+        self.wire.send(CONTROL, &Command::SubscribeAppEvents)?;
+        match self.control()? {
+            Control::AppEventsSubscribed => Ok(()),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventsSubscribed reply")
+            }
+            _ => bail!("expected AppEventsSubscribed reply"),
+        }
+    }
+
+    /// Unsubscribe from desktop app callbacks (v4+).
+    pub fn unsubscribe_app_events(&mut self) -> Result<()> {
+        self.wire.send(CONTROL, &Command::UnsubscribeAppEvents)?;
+        match self.control()? {
+            Control::AppEventsUnsubscribed => Ok(()),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventsUnsubscribed reply")
+            }
+            _ => bail!("expected AppEventsUnsubscribed reply"),
+        }
+    }
+
+    /// Deliver a single-instance desktop open/activate request (`GuiOpen`) through `lyrel-runtime`.
+    pub fn gui_open(
+        &mut self,
+        path: Option<String>,
+        workspace: Option<WorkspaceId>,
+        machine: Option<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::GuiOpen {
+                path,
+                workspace,
+                machine,
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Deliver a `$BROWSER` / `forward open` URL hand-off to an attached desktop client.
+    pub fn browser_open(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        block: Option<BlockId>,
+        url: impl Into<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::BrowserOpen {
+                workspace,
+                block,
+                url: url.into(),
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Deliver a Side Panel preview request (`lyrel preview`) to an attached desktop client.
+    pub fn preview(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        block: Option<BlockId>,
+        url: impl Into<String>,
+        file: Option<String>,
+    ) -> Result<bool> {
+        self.wire.send(
+            CONTROL,
+            &Command::Preview {
+                workspace,
+                block,
+                url: url.into(),
+                file,
+            },
+        )?;
+        match self.control()? {
+            Control::AppEventDelivered { delivered } => Ok(delivered),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected AppEventDelivered reply")
+            }
+            _ => bail!("expected AppEventDelivered reply"),
+        }
+    }
+
+    /// Query runtime process status and diagnostics (`lyrel status` / `lyrel doctor`).
+    pub fn runtime_status(&mut self) -> Result<lyrel_wire::push::RuntimeStatusInfo> {
+        self.wire.send(CONTROL, &Command::RuntimeStatus)?;
+        match self.control()? {
+            Control::RuntimeStatus(info) => Ok(info),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected RuntimeStatus reply")
+            }
+            _ => bail!("expected RuntimeStatus reply"),
+        }
+    }
+
     pub fn agent_request(&mut self, request: AgentRequest) -> Result<AgentResponse> {
         self.wire.send(CONTROL, &Command::Agent(request))?;
         match self.control()? {

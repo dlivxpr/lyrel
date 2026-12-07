@@ -55,24 +55,6 @@ pub struct Cli {
 }
 
 #[derive(Debug, Args)]
-pub struct LegacyArgs {
-    #[arg(long, value_name = "DIR", help = "v0.5.x configuration directory")]
-    pub legacy_dir: Option<std::path::PathBuf>,
-    #[command(subcommand)]
-    pub command: LegacyCmd,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum LegacyCmd {
-    #[command(about = "List surviving terminals")]
-    List,
-    #[command(about = "Show the retained screen of an existing terminal")]
-    Open { pane: u64 },
-    #[command(about = "Take control of an existing terminal and submit one line")]
-    TakeControl { pane: u64, line: String },
-}
-
-#[derive(Debug, Args)]
 pub struct ApiArgs {
     #[command(subcommand)]
     pub command: ApiCmd,
@@ -325,9 +307,6 @@ pub struct McpArgs {
 pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
     Ls,
-
-    #[command(about = "Observe an existing v0.5.x terminal without starting a server")]
-    Legacy(LegacyArgs),
 
     #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
     Api(ApiArgs),
@@ -790,6 +769,7 @@ pub struct SendArgs {
 /// about a shell that was midway through a build. Saying "no agent is
 /// reporting here" is both true and the thing a caller needs in order to
 /// switch to `Free`.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum WaitState {
     Idle,
@@ -816,6 +796,7 @@ pub enum WaitState {
     Unknown,
 }
 
+#[allow(dead_code)]
 impl WaitState {
     /// The wire spelling: what `--until` accepts and what `--json` reports.
     /// Written out rather than derived from the variant name so renaming a
@@ -1258,8 +1239,8 @@ pub enum SkillAgent {
 }
 
 impl SkillAgent {
-    pub fn into_hook_agent(self) -> lyrel_protocol::core::agent_hooks::HookAgent {
-        use lyrel_protocol::core::agent_hooks::HookAgent;
+    pub fn into_hook_agent(self) -> lyrel_foundation::core::agent_hooks::HookAgent {
+        use lyrel_foundation::core::agent_hooks::HookAgent;
         match self {
             SkillAgent::Omp => HookAgent::OhMyPi,
             SkillAgent::Kimi => HookAgent::Kimi,

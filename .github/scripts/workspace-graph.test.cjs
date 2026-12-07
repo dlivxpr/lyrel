@@ -17,7 +17,7 @@ function graph() {
     packages: [
       { name: 'lyrel', features: {}, dependencies: [dep('rusqlite', 'dev'), dep('lyrel-updater')] },
       { name: 'lyrel-server', dependencies: [workspaceDep('lyrel-core'), workspaceDep('lyrel-insights', 'dev')] },
-      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-client'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
+      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-wire'), workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-foundation', dependencies: [] },
       { name: 'lyrel-host', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), workspaceDep('lyrel-sftp')] },
@@ -44,7 +44,7 @@ function graph() {
     ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
-      ['lyrel-cli', new Set(['lyrel-protocol', 'lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
+      ['lyrel-cli', new Set(['lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
       ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
       ['lyrel-core', new Set(['lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
       ['lyrel-protocol', new Set(['lyrel-foundation'])],
@@ -155,12 +155,12 @@ test('ordinary CLI registry dependencies and renamed workspace edges pass', () =
 test('a same-name external crate cannot replace either workspace production edge', () => {
   const input = graph();
   const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
-  cli.dependencies[0] = { ...workspaceDep('lyrel-protocol'), path: path.resolve('elsewhere', 'lyrel-protocol') };
+  cli.dependencies[0] = { ...workspaceDep('lyrel-wire'), path: path.resolve('elsewhere', 'lyrel-wire') };
   const server = input.packages.find(pkg => pkg.name === 'lyrel-server');
   server.dependencies[0] = { ...dep('lyrel-core'), source: 'registry+https://github.com/rust-lang/crates.io-index' };
   assert.deepEqual(check(input), [
-    'lyrel-cli must depend on workspace lyrel-protocol in production',
-    'lyrel-cli declares a production dependency on lyrel-protocol outside its workspace protocol boundary',
+    'lyrel-cli must depend on workspace lyrel-wire in production',
+    'lyrel-cli declares a production dependency on lyrel-wire outside its workspace protocol boundary',
     'lyrel-server must depend only on workspace lyrel-core in production; found: lyrel-core',
   ]);
 });
@@ -374,6 +374,26 @@ test('forbids lyrel-updater from depending on lyrel-core, lyrel-protocol, or L1 
     'lyrel-updater reaches lyrel-core through normal dependencies',
     'lyrel-updater reaches lyrel-protocol through normal dependencies',
     'lyrel-updater reaches lyrel-runtime through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('forbids lyrel-cli from depending on lyrel-protocol, lyrel-core, or rio-vt in prod or dev', () => {
+  const input = graph();
+  const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
+  cli.dependencies.push(workspaceDep('lyrel-protocol'));
+  cli.dependencies.push(workspaceDep('lyrel-core', 'dev'));
+  cli.dependencies.push(dep('rio-vt', 'dev'));
+  input.normal.get('lyrel-cli').add('lyrel-protocol');
+  input.normal.get('lyrel-cli').add('rio-vt');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-cli declares a dependency on forbidden legacy crate lyrel-protocol',
+    'lyrel-cli declares a dependency on forbidden legacy crate lyrel-core',
+    'lyrel-cli declares a dependency on forbidden legacy crate rio-vt',
+    'lyrel-cli reaches lyrel-protocol through normal dependencies',
+    'lyrel-cli reaches rio-vt through normal dependencies',
   ]) {
     assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
   }

@@ -223,7 +223,7 @@ impl Workspaces {
         }
     }
 
-    fn list(&self) -> Vec<WorkspaceSummary> {
+    pub(crate) fn list(&self) -> Vec<WorkspaceSummary> {
         let mut out: Vec<WorkspaceSummary> = self
             .entries
             .values()
