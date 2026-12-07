@@ -1,6 +1,9 @@
 //! Whole-window GPUI tests running directly on real `lyrel-runtime + lyrel-holder`
 //! endpoints with `next_terminal::enabled()` removed (#629).
 #[cfg(test)]
+mod whole_window;
+
+#[cfg(test)]
 mod next_whole_window {
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
