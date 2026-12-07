@@ -87,12 +87,7 @@ pub(in crate::ui) fn register_document_route(
     window: &Window,
     cx: &mut App,
 ) {
-    let route = &view.read(cx).route;
-    #[cfg(feature = "test-support")]
-    let fixture = matches!(route, Route::Fixture { .. });
-    #[cfg(not(feature = "test-support"))]
-    let fixture = false;
-    if !matches!(route, Route::Managed { .. }) && !fixture {
+    if !matches!(&view.read(cx).route, Route::Fixture { .. }) {
         return;
     }
     let key = (window.window_handle().window_id(), host);

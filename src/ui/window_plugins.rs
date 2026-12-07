@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::{App, Global};
 use lyrel_luau::manifest::PLUGINS_DIR_NAME;
-use lyrel_luau::window::{
-    FrameBudget, WindowPanelRender, WindowPluginHost, WindowPluginStatus, WindowRpcHandler,
-};
+use lyrel_luau::window::{FrameBudget, WindowPluginHost, WindowRpcHandler};
+#[cfg(test)]
+use lyrel_luau::window::{WindowPanelRender, WindowPluginStatus};
 use lyrel_wire::layout::ShellLayout;
 use serde_json::{Value, json};
 
@@ -32,6 +32,7 @@ impl Default for ShellRpcSnapshot {
 }
 
 /// Rendered state of a declared `plugin:<plugin_id>:<panel_id>` layout slot.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginSlotContent {
     Rendered(WindowPanelRender),
@@ -42,7 +43,6 @@ pub enum PluginSlotContent {
 /// Process-wide window-half Luau plugin runtime stored as a GPUI Global.
 pub struct WindowPluginRuntime {
     host: Arc<Mutex<WindowPluginHost>>,
-    shell_snapshot: Arc<Mutex<ShellRpcSnapshot>>,
 }
 
 impl Global for WindowPluginRuntime {}
@@ -174,25 +174,19 @@ impl WindowPluginRuntime {
         let shared = Arc::new(Mutex::new(host));
         if cx.has_global::<ShellLayoutRuntime>() {
             let teardown_host = Arc::clone(&shared);
+            let teardown_snapshot = Arc::clone(&shell_snapshot);
             cx.global_mut::<ShellLayoutRuntime>()
                 .register_escape_hook(Arc::new(move |_trigger| {
                     if let Ok(mut guard) = teardown_host.lock() {
                         guard.cancel_and_unload_all();
                     }
+                    if let Ok(mut guard) = teardown_snapshot.lock() {
+                        guard.active_layout = ShellLayout::builtin_default();
+                        guard.safe_mode = true;
+                    }
                 }));
         }
-        cx.set_global(Self {
-            host: shared,
-            shell_snapshot,
-        });
-    }
-
-    /// Keep the read-only shell RPC snapshot synchronized with `ShellLayoutRuntime`.
-    pub fn sync_shell_snapshot(&self, layout: &ShellLayout, safe_mode: bool) {
-        if let Ok(mut guard) = self.shell_snapshot.lock() {
-            guard.active_layout = layout.clone();
-            guard.safe_mode = safe_mode;
-        }
+        cx.set_global(Self { host: shared });
     }
 
     #[cfg(test)]
@@ -200,10 +194,12 @@ impl WindowPluginRuntime {
         self.host.lock().unwrap().active_count()
     }
 
+    #[cfg(test)]
     pub fn status(&self, plugin_id: &str) -> Option<WindowPluginStatus> {
         self.host.lock().unwrap().status(plugin_id)
     }
 
+    #[cfg(test)]
     pub fn render_panel(
         &self,
         plugin_id: &str,
@@ -215,6 +211,7 @@ impl WindowPluginRuntime {
 
     /// Resolve a declared `plugin:<plugin_id>:<panel_id>` layout slot for rendering,
     /// returning a clear quarantined or unavailable notice when the plugin cannot render.
+    #[cfg(test)]
     pub fn render_slot_content(
         &self,
         plugin_id: &str,

@@ -9,20 +9,16 @@ use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Window, div, prelude::*, px,
 };
 use lyrel_ui_base::config::Config;
-use lyrel_ui_base::session::WorkspaceId;
 use uuid::Uuid;
 
 use crate::ui::block_view::RoamingWorkspace;
 use crate::ui::next_terminal::{self, NextTerminal, Route};
-use crate::ui::surface_coordinator::SurfaceCoordinator;
 
 /// Main Next desktop window entity backed by `RoamingWorkspace` + `BlockView`.
 pub struct LyrelApp {
-    pub(crate) workspace: WorkspaceId,
     focus: FocusHandle,
     roaming: Entity<RoamingWorkspace>,
     pending_open_paths: Vec<PathBuf>,
-    pub(crate) surfaces: SurfaceCoordinator,
     font_size: f32,
 }
 
@@ -31,16 +27,7 @@ impl LyrelApp {
         let _ = cx;
     }
 
-    pub fn for_workspace(
-        workspace: WorkspaceId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::for_workspace_at(workspace, None, window, cx)
-    }
-
     pub fn for_workspace_at(
-        workspace: WorkspaceId,
         cwd: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -91,17 +78,11 @@ impl LyrelApp {
         }
         let focus = cx.focus_handle();
         Self {
-            workspace,
             focus,
             roaming,
             pending_open_paths,
-            surfaces: SurfaceCoordinator::default(),
             font_size,
         }
-    }
-
-    pub fn workspace_id(&self) -> WorkspaceId {
-        self.workspace
     }
 
     pub fn apply_config(&mut self, config: &Config, cx: &mut Context<Self>) {
@@ -114,29 +95,6 @@ impl LyrelApp {
     pub fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.pending_open_paths.push(path);
         cx.notify();
-    }
-
-    pub fn sync_browser_surfaces(&mut self, cx: &mut Context<Self>) {
-        cx.notify();
-    }
-
-    pub(crate) fn agent_rows(&self, _cx: &App) -> Vec<crate::ui::tray::AgentRow> {
-        Vec::new()
-    }
-
-    pub(crate) fn owns_leaf(&self, _leaf: u64) -> bool {
-        false
-    }
-
-    pub(crate) fn handle_tray_action(
-        &mut self,
-        action: crate::ui::tray::TrayAction,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(action, crate::ui::tray::TrayAction::Quit) {
-            cx.quit();
-        }
     }
 }
 

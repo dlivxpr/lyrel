@@ -71,23 +71,6 @@ impl WindowRegistry {
             .map(|entry| entry.app.clone())
     }
 
-    pub(crate) fn app_for_window(cx: &App, window: WindowId) -> Option<Entity<LyrelApp>> {
-        cx.try_global::<Self>()?
-            .windows
-            .get(&window)
-            .and_then(|entry| entry.app.upgrade())
-    }
-
-    pub(crate) fn live_apps(cx: &App) -> Vec<Entity<LyrelApp>> {
-        let Some(reg) = cx.try_global::<Self>() else {
-            return Vec::new();
-        };
-        reg.windows
-            .values()
-            .filter_map(|entry| entry.app.upgrade())
-            .collect()
-    }
-
     pub fn activate_workspace(cx: &mut App, workspace: WorkspaceId) -> bool {
         let handle = Self::window_for(cx, workspace);
         if let Some(handle) = handle {
@@ -178,7 +161,12 @@ pub fn open_at(cx: &mut App, workspace: Option<WorkspaceId>, open_path: Option<P
     };
     let mut created: Option<Entity<LyrelApp>> = None;
     let opened = cx.open_window(options, |window, cx| {
-        let app = cx.new(|cx| LyrelApp::for_workspace_at(workspace, open_path, window, cx));
+        let window_id = window.window_handle().window_id();
+        let app = cx.new(|cx| LyrelApp::for_workspace_at(open_path, window, cx));
+        cx.observe_release(&app, move |_, cx| {
+            WindowRegistry::unregister(cx, window_id);
+        })
+        .detach();
         created = Some(app.clone());
         cx.new(|cx| Root::new(app, window, cx))
     });

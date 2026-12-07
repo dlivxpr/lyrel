@@ -7,31 +7,24 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
-use lyrel_foundation::ssh_spec::NativeSshSpec;
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
+#[cfg(feature = "test-support")]
+use lyrel_wire::terminal::ManagedSsh;
 use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
-    Screen, Size, SshHost, Terminal, WriteOutcome,
+    ClientRequest, ClientResponse, DrainingConnection, Launch, ResourceContent, Row, Screen, Size,
+    Terminal, WriteOutcome,
 };
 use smol::channel::{Receiver, Sender};
 
 use super::INITIAL_SIZE;
+#[cfg(feature = "test-support")]
 use super::document::{Save, SaveOutcome, SaveReceipt};
 use super::graphics::Graphics;
 
 #[derive(Clone)]
 pub(crate) enum Route {
     Local,
-    Bare {
-        spec: Box<NativeSshSpec>,
-        host: SshHost,
-    },
-    Managed {
-        #[allow(dead_code)]
-        spec: Box<NativeSshSpec>,
-        host: SshHost,
-    },
     #[cfg(feature = "test-support")]
     Fixture {
         runtime: PathBuf,
@@ -44,12 +37,7 @@ impl Route {
         cfg!(windows) && matches!(self, Self::Local)
     }
 
-    fn connect(
-        &self,
-        after_transfer: bool,
-        terminal: Option<Terminal>,
-        managed: &mut Option<ManagedSsh>,
-    ) -> Result<TerminalClient> {
+    fn connect(&self, after_transfer: bool, terminal: Option<Terminal>) -> Result<TerminalClient> {
         let state = lyrel_foundation::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
@@ -58,7 +46,7 @@ impl Route {
             Self::Fixture { runtime, managed } => PushClient::prefer_managed(runtime, managed)?
                 .map(TerminalClient::Push)
                 .context("Fixture requires a v2 endpoint"),
-            Self::Local | Self::Bare { .. } => {
+            Self::Local => {
                 let legacy = connect_local(&state, after_transfer)?;
                 let push = match terminal {
                     Some(terminal) => PushClient::prefer_local(&state, terminal)?,
@@ -66,33 +54,12 @@ impl Route {
                 };
                 Ok(push.map_or(TerminalClient::Legacy(legacy), TerminalClient::Push))
             }
-            Self::Managed { spec: _, host } => {
-                if after_transfer || managed.is_none() {
-                    *managed = Some(ManagedSsh {
-                        host: host.clone(),
-                        runtime: String::new(),
-                        state: String::new(),
-                    });
-                }
-                let (runtime, _) = helpers(&state)?;
-                let spec = managed.as_ref().unwrap();
-                if let Some(client) = PushClient::prefer_managed_bootstrap(&runtime, spec, None)? {
-                    return Ok(TerminalClient::Push(client));
-                }
-                Client::connect_managed_bootstrap(&runtime, spec, None)
-                    .map(TerminalClient::Legacy)
-                    .context("Connecting to the managed Next terminal Runtime")
-            }
         }
     }
 
     fn open(&self, launch: Launch) -> ClientRequest {
         match self {
-            Self::Bare { host, .. } => ClientRequest::OpenSsh {
-                host: host.clone(),
-                launch,
-            },
-            Self::Local | Self::Managed { .. } => ClientRequest::Open(launch),
+            Self::Local => ClientRequest::Open(launch),
             #[cfg(feature = "test-support")]
             Self::Fixture { .. } => ClientRequest::Open(launch),
         }
@@ -159,16 +126,15 @@ pub(super) enum Command {
         geometry_rev: u64,
         bytes: Vec<u8>,
     },
-    Run(String),
     Resize(Size),
     History(u64, u16),
     TakeControl,
     Handover,
     DisconnectDraining(Vec<Terminal>),
-    Close,
-    Hibernate(Launch),
     Wake,
+    #[cfg(feature = "test-support")]
     Save(Save),
+    #[cfg(feature = "test-support")]
     FileRequest {
         request: lyrel_wire::file::Request,
         done: Sender<Result<lyrel_wire::file::Reply>>,
@@ -177,7 +143,6 @@ pub(super) enum Command {
         surface_id: String,
         event: serde_json::Value,
     },
-    SurfaceVisibility(bool),
     RespondPtyConfirm {
         confirm_id: uuid::Uuid,
         approved: bool,
@@ -192,7 +157,6 @@ pub(super) enum Event {
     SurfaceSnapshot(Vec<u8>),
     PatchApplied(PatchApplyResult),
     History(Vec<Row>),
-    Closed,
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
     Error(String),
     Disconnected(String),
@@ -222,12 +186,11 @@ fn serve(
     commands: Receiver<Command>,
     updates: &Sender<Event>,
 ) -> Result<()> {
-    let mut managed = None;
     let requested = match &entry {
         Entry::Attach(terminal) => Some(*terminal),
         Entry::Open(_) => None,
     };
-    let mut client = route.connect(false, requested, &mut managed)?;
+    let mut client = route.connect(false, requested)?;
     let (mut terminal, fresh) = match entry {
         Entry::Open(launch) => match client.request(route.open(launch))? {
             ClientResponse::Opened(terminal) => (terminal, true),
@@ -249,6 +212,7 @@ fn serve(
     publish(&mut client, updates, &mut previous, &painted, None)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
+    #[cfg(feature = "test-support")]
     let mut save = None;
     loop {
         if commands.is_closed() && commands.is_empty() {
@@ -267,9 +231,9 @@ fn serve(
         if let Some(client) = &mut pending {
             let mut replace = false;
             if let Some(command) = command {
-                let closing = matches!(command, Command::Close);
                 let disconnecting = matches!(command, Command::DisconnectDraining(_));
                 let request = match command {
+                    #[cfg(feature = "test-support")]
                     Command::Save(request) => {
                         if let TerminalClient::Push(client) = client {
                             if save.is_some() {
@@ -304,6 +268,7 @@ fn serve(
                         ))?;
                         continue;
                     }
+                    #[cfg(feature = "test-support")]
                     Command::FileRequest { request, done } => {
                         let reply =
                             client
@@ -331,12 +296,6 @@ fn serve(
                             && let Err(error) = client.respond_pty_confirm(confirm_id, approved)
                         {
                             updates.send_blocking(Event::Error(format!("{error:#}")))?;
-                        }
-                        continue;
-                    }
-                    Command::SurfaceVisibility(visible) => {
-                        if let TerminalClient::Push(client) = client {
-                            let _ = client.set_surface_visibility(visible);
                         }
                         continue;
                     }
@@ -368,10 +327,6 @@ fn serve(
                         geometry_rev,
                         bytes,
                     },
-                    Command::Run(mut line) => {
-                        line.push('\r');
-                        ClientRequest::Input(line.into_bytes())
-                    }
                     Command::Resize(next) => {
                         size = next;
                         ClientRequest::Resize(next)
@@ -388,8 +343,6 @@ fn serve(
                     Command::DisconnectDraining(terminals) => {
                         ClientRequest::DisconnectDraining { terminals }
                     }
-                    Command::Close => ClientRequest::Close,
-                    Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
                     Command::Wake => ClientRequest::Wake {
                         terminal: client
                             .screen()
@@ -400,20 +353,17 @@ fn serve(
                 let response = if matches!(
                     request,
                     ClientRequest::Handover | ClientRequest::DisconnectDraining { .. }
-                ) && !matches!(route, Route::Managed { .. })
-                {
+                ) {
                     // This view can be attached directly to the draining Runtime.
                     // Handover and disconnection decisions belong to the current one.
-                    route
-                        .connect(false, None, &mut managed)
-                        .and_then(|mut current| {
-                            let response = current.request(request)?;
-                            if disconnecting && response == ClientResponse::Done {
-                                current.request(ClientRequest::Handover)
-                            } else {
-                                Ok(response)
-                            }
-                        })
+                    route.connect(false, None).and_then(|mut current| {
+                        let response = current.request(request)?;
+                        if disconnecting && response == ClientResponse::Done {
+                            current.request(ClientRequest::Handover)
+                        } else {
+                            Ok(response)
+                        }
+                    })
                 } else {
                     match (request, &mut *client) {
                         (ClientRequest::Input(bytes), TerminalClient::Push(push)) => {
@@ -426,13 +376,9 @@ fn serve(
                     }
                 };
                 match response {
-                    Ok(ClientResponse::Done) if closing => {
-                        updates.send_blocking(Event::Closed)?;
-                        return Ok(());
-                    }
                     Ok(ClientResponse::Opened(replacement)) => {
                         terminal = replacement;
-                        *client = route.connect(false, Some(terminal), &mut managed)?;
+                        *client = route.connect(false, Some(terminal))?;
                         painted = Arc::default();
                         resume = None;
                         attach(client, terminal, size, &mut resume)?;
@@ -464,18 +410,31 @@ fn serve(
                 }
             }
             if replace {
-                save = None;
+                #[cfg(feature = "test-support")]
+                {
+                    save = None;
+                }
                 pending = None;
                 previous = None;
                 updates.send_blocking(Event::Disconnected("Switching terminal Runtime…".into()))?;
-                if let Err(error) = route.connect(true, None, &mut managed) {
+                if let Err(error) = route.connect(true, None) {
                     updates.send_blocking(Event::Error(format!("{error:#}")))?;
                 }
             } else if matches!(client, TerminalClient::Push(_)) || Instant::now() >= next_frame {
-                match update(client, updates, &mut resume, &painted, &mut save) {
+                match update(
+                    client,
+                    updates,
+                    &mut resume,
+                    &painted,
+                    #[cfg(feature = "test-support")]
+                    &mut save,
+                ) {
                     Ok(image) => publish(client, updates, &mut previous, &painted, image)?,
                     Err(error) => {
-                        save = None;
+                        #[cfg(feature = "test-support")]
+                        {
+                            save = None;
+                        }
                         pending = None;
                         previous = None;
                         updates.send_blocking(Event::Disconnected(format!("{error:#}")))?;
@@ -491,31 +450,20 @@ fn serve(
         } else {
             match command {
                 Some(Command::Resize(next)) => size = next,
+                #[cfg(feature = "test-support")]
                 Some(Command::Save(request)) => {
                     request.reject("Reconnect the managed terminal before saving")
                 }
                 _ => {}
             }
-            match route
-                .connect(false, Some(terminal), &mut managed)
-                .or_else(|error| {
-                    if matches!(route, Route::Managed { .. }) {
-                        route.connect(true, Some(terminal), &mut managed)
-                    } else {
-                        Err(error)
-                    }
-                })
-                .and_then(|mut client| {
-                    attach(&mut client, terminal, size, &mut resume)?;
-                    Ok(client)
-                }) {
-                Ok(mut client) => {
-                    updates.send_blocking(Event::Reconnected)?;
-                    painted = Arc::default();
-                    publish(&mut client, updates, &mut previous, &painted, None)?;
-                    pending = Some(client);
-                }
-                Err(_) => {}
+            if let Ok(mut client) = route.connect(false, Some(terminal)).and_then(|mut client| {
+                attach(&mut client, terminal, size, &mut resume)?;
+                Ok(client)
+            }) {
+                updates.send_blocking(Event::Reconnected)?;
+                painted = Arc::default();
+                publish(&mut client, updates, &mut previous, &painted, None)?;
+                pending = Some(client);
             }
             next_frame = Instant::now() + Duration::from_millis(300);
         }
@@ -560,7 +508,7 @@ fn update(
     updates: &Sender<Event>,
     resume: &mut Option<EventCursor>,
     painted: &Painted,
-    save: &mut Option<(uuid::Uuid, Sender<SaveOutcome>)>,
+    #[cfg(feature = "test-support")] save: &mut Option<(uuid::Uuid, Sender<SaveOutcome>)>,
 ) -> Result<Option<(lyrel_wire::terminal::ImageRef, ResourceContent)>> {
     let client = match client {
         TerminalClient::Legacy(client) => {
@@ -601,10 +549,11 @@ fn update(
             image,
             outcome: Ok(content),
         }) => return Ok(Some((image, content))),
+        #[cfg(feature = "test-support")]
         Some(PushNotice::Save {
             id,
             outcome,
-            peak_in_flight: _peak_in_flight,
+            peak_in_flight,
         }) => {
             let (expected, done) = save.take().context("No tracked file transfer")?;
             if expected != id {
@@ -613,8 +562,7 @@ fn update(
             let outcome = match outcome {
                 Ok(reply) => SaveOutcome::Finished(SaveReceipt {
                     reply,
-                    #[cfg(feature = "test-support")]
-                    peak_in_flight: _peak_in_flight,
+                    peak_in_flight,
                 }),
                 Err(error) => SaveOutcome::Unconfirmed(error),
             };
@@ -708,6 +656,9 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
     if packaged {
         return stage_windows(state, install, [runtime, holder]);
     }
+    #[cfg(not(windows))]
+    let _ = (state, packaged);
+    #[cfg(windows)]
     let _ = state;
     Ok((runtime, holder))
 }

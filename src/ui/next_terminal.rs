@@ -1,6 +1,7 @@
 //! Native view for the Runtime's revisioned viewport. It never interprets PTY output.
 
 mod connection;
+#[cfg(feature = "test-support")]
 mod document;
 mod graphics;
 mod grid;
@@ -9,8 +10,6 @@ mod input;
 pub(crate) mod transport_gate;
 pub(crate) mod tsp;
 
-pub(super) use self::connection::connect_local;
-pub(super) use self::document::{document_writer, register_document_route};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,9 +18,8 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
-    Context, EventEmitter, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use lyrel_terminal::input::{KeyEventType, KeyFlags, key_event_to_bytes, key_release_to_bytes};
 use lyrel_terminal::view::PasteText;
@@ -33,15 +31,6 @@ use smol::channel::Sender;
 
 pub(crate) use self::connection::Route;
 use self::connection::{Command, Entry, Event};
-
-pub(crate) struct Opened(pub(crate) Terminal);
-impl EventEmitter<Opened> for NextTerminal {}
-
-pub(crate) struct Closed;
-impl EventEmitter<Closed> for NextTerminal {}
-
-pub(crate) struct SleepChanged(pub(crate) bool);
-impl EventEmitter<SleepChanged> for NextTerminal {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingPtyConfirm {
@@ -56,7 +45,6 @@ pub struct NextTerminal {
     commands: Sender<Command>,
     identity: Option<Terminal>,
     route: Route,
-    recipe: Option<Launch>,
     live: Option<(Screen, Arc<[Row]>)>,
     painted: Option<Arc<connection::Painted>>,
     #[cfg(feature = "test-support")]
@@ -79,7 +67,6 @@ pub struct NextTerminal {
     error: Option<String>,
     marked_text: String,
     connected: bool,
-    closed: bool,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -95,7 +82,6 @@ impl NextTerminal {
     ) -> Self {
         let (commands, receive) = smol::channel::bounded(64);
         let (send, events) = smol::channel::bounded(2);
-        let recipe = launch.as_ref().ok().cloned();
         let start = match identity {
             Some(terminal) => Ok(Entry::Attach(terminal)),
             None => launch.map(Entry::Open),
@@ -122,7 +108,6 @@ impl NextTerminal {
             commands,
             identity,
             route,
-            recipe,
             live: None,
             painted: None,
             #[cfg(feature = "test-support")]
@@ -145,8 +130,12 @@ impl NextTerminal {
             error,
             marked_text: String::new(),
             connected: false,
-            closed: false,
         }
+    }
+
+    pub(crate) fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
+        self.font_size = font_size;
+        cx.notify();
     }
 
     pub(crate) fn set_draft_conflict_checker(&mut self, checker: tsp::DraftConflictChecker) {
@@ -154,7 +143,7 @@ impl NextTerminal {
     }
 
     fn handle_patch_action(&mut self, action: tsp::PatchAction, cx: &mut Context<Self>) {
-        let bare_ssh = matches!(self.route, Route::Bare { .. });
+        let bare_ssh = false;
         let controlling = self.controller();
         match action {
             tsp::PatchAction::Approve(request) => {
@@ -217,15 +206,7 @@ impl NextTerminal {
         cx.notify();
     }
 
-    pub(crate) fn focus(&self) -> &FocusHandle {
-        &self.focus
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_surface_visibility(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.send(Command::SurfaceVisibility(visible), cx);
-    }
-
+    #[cfg(feature = "test-support")]
     pub(crate) fn identity(&self) -> Option<Terminal> {
         self.identity
     }
@@ -314,23 +295,6 @@ impl NextTerminal {
         self.resize(metrics.size);
     }
 
-    pub(crate) fn launch_source(&self) -> (&Route, Option<&Launch>) {
-        (&self.route, self.recipe.as_ref())
-    }
-
-    pub(crate) fn bare_files(
-        &self,
-    ) -> Option<(
-        &lyrel_foundation::ssh_spec::NativeSshSpec,
-        &lyrel_wire::terminal::SshHost,
-    )> {
-        let Route::Bare { spec, host } = &self.route else {
-            return None;
-        };
-        let (screen, _) = self.live.as_ref()?;
-        (self.connected && matches!(screen.process, Process::SshConnected)).then_some((spec, host))
-    }
-
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Frame(screen, rows, graphics, painted) => {
@@ -341,7 +305,6 @@ impl NextTerminal {
                 }
                 if self.identity.is_none() {
                     self.identity = Some(screen.terminal);
-                    cx.emit(Opened(screen.terminal));
                 }
                 self.connected = true;
                 let was_hibernated = self
@@ -351,7 +314,6 @@ impl NextTerminal {
                 if screen.hibernated != was_hibernated {
                     self.history = Arc::from([]);
                     self.history_pending = false;
-                    cx.emit(SleepChanged(screen.hibernated));
                 }
                 self.live = Some((screen, rows));
             }
@@ -411,11 +373,6 @@ impl NextTerminal {
             }
             Event::PatchApplied(result) => {
                 self.tsp.record_patch_result(result);
-            }
-            Event::Closed => {
-                self.closed = true;
-                self.connected = false;
-                cx.emit(Closed);
             }
             Event::History(older) => {
                 self.history_pending = false;
@@ -520,10 +477,6 @@ impl NextTerminal {
         }
     }
 
-    pub(crate) fn run(&mut self, command: String, cx: &mut Context<Self>) {
-        self.send(Command::Run(command), cx);
-    }
-
     fn read_history(&mut self, cx: &mut Context<Self>) {
         if self.history_pending || !self.connected {
             return;
@@ -540,53 +493,8 @@ impl NextTerminal {
         }
     }
 
-    pub(crate) fn can_hibernate(&self) -> bool {
-        !matches!(self.route, Route::Bare { .. })
-            && self.recipe.is_some()
-            && self.controller()
-            && self
-                .live
-                .as_ref()
-                .is_some_and(|(screen, _)| matches!(screen.process, Process::Running { .. }))
-    }
-
-    pub(crate) fn hibernate(&mut self, cx: &mut Context<Self>) {
-        if self.can_hibernate()
-            && let Some(mut recipe) = self.recipe.clone()
-        {
-            recipe.size = self.size;
-            self.send(Command::Hibernate(recipe), cx);
-        }
-    }
-
     pub(crate) fn wake(&mut self, cx: &mut Context<Self>) -> bool {
         self.send(Command::Wake, cx)
-    }
-
-    /// Ask the controller to end the original process before its layout is removed.
-    pub(crate) fn close_is_pending(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.closed
-            || self.live.as_ref().is_some_and(|(screen, _)| {
-                matches!(
-                    screen.process,
-                    Process::Exited { .. }
-                        | Process::HolderLost { .. }
-                        | Process::SshDisconnected { .. }
-                )
-            })
-        {
-            return false;
-        }
-        if self.controller() {
-            self.send(Command::Close, cx);
-        } else {
-            self.error = Some(message(
-                "Take control before closing this terminal.",
-                "请先接管控制权，再关闭终端。",
-            ));
-            cx.notify();
-        }
-        true
     }
 }
 
@@ -1037,7 +945,7 @@ impl Render for NextTerminal {
                         this.handle_patch_action(action, cx);
                     });
                 });
-                let bare_ssh = matches!(self.route, Route::Bare { .. });
+                let bare_ssh = false;
                 view.child(tsp::render_tsp_surfaces(
                     &self.tsp,
                     controlling,
@@ -1145,7 +1053,6 @@ mod tests {
             commands: commands_tx,
             identity: None,
             route: Route::Local,
-            recipe: None,
             live: Some((test_screen(false), Arc::from([]))),
             painted: None,
             #[cfg(feature = "test-support")]
@@ -1168,7 +1075,6 @@ mod tests {
             error: None,
             marked_text: String::new(),
             connected: true,
-            closed: false,
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.

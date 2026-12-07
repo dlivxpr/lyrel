@@ -50,6 +50,7 @@ use crate::ui::window_plugins::WindowPluginRuntime;
 ///
 /// Closing or moving any sibling block (such as a remote staged `core.diff`
 /// block) never mutates or discards this draft or its remote save target.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DocumentDraft {
     pub(crate) host_id: Option<HostId>,
@@ -63,14 +64,19 @@ pub(crate) struct DocumentDraft {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientLocalViewState {
     pub(crate) focused_block: Option<BlockId>,
+    #[cfg(test)]
     pub(crate) scroll_offsets: BTreeMap<BlockId, f32>,
+    #[cfg(test)]
     pub(crate) selections: BTreeMap<BlockId, (usize, usize)>,
+    #[cfg(test)]
     pub(crate) folded_ranges: BTreeMap<BlockId, Vec<(usize, usize)>>,
+    #[cfg(test)]
     pub(crate) document_drafts: BTreeMap<(Option<HostId>, String), DocumentDraft>,
     dirty_index: Arc<RwLock<BTreeMap<(Option<HostId>, String), bool>>>,
 }
 
 impl ClientLocalViewState {
+    #[cfg(test)]
     pub(crate) fn set_draft(
         &mut self,
         host_id: Option<HostId>,
@@ -98,13 +104,22 @@ impl ClientLocalViewState {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
         self.document_drafts
             .get(&(host_id.map(str::to_owned), path.to_owned()))
     }
 
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
-        self.draft(host_id, path).is_some_and(|d| d.dirty)
+        self.dirty_index
+            .read()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(&(host_id.map(str::to_owned), path.to_owned()))
+                    .copied()
+            })
+            .unwrap_or(false)
     }
 
     /// Returns a thread-safe `DraftConflictChecker` backed by this window's
@@ -453,6 +468,11 @@ impl RoamingWorkspace {
 
     pub(crate) fn set_font_size(&mut self, font_size: f32, cx: &mut Context<Self>) {
         self.font_size = font_size;
+        for view in self.views.values() {
+            if let BlockView::Terminal { view } = view {
+                view.update(cx, |term, cx| term.set_font_size(font_size, cx));
+            }
+        }
         cx.notify();
     }
 

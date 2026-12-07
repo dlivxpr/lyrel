@@ -3,12 +3,10 @@ pub mod assets;
 #[cfg(target_os = "windows")]
 pub mod backdrop;
 pub(crate) mod block_view;
-pub(crate) mod caffeine;
 pub(crate) mod ime;
 pub mod keymap;
 pub(crate) mod motion;
 pub(crate) mod next_terminal;
-pub mod notice;
 pub(crate) mod notification_history;
 #[cfg(target_os = "macos")]
 pub mod platform;
@@ -16,11 +14,11 @@ pub(crate) mod shell_layout;
 pub(crate) mod surface_coordinator;
 pub mod theme;
 pub(crate) mod theme_transition;
-pub mod tray;
 mod window_chrome;
 pub(crate) mod window_plugins;
 pub mod windows;
 
+#[cfg(test)]
 pub(crate) use lyrel_ui_base::dialog::confirm_answers;
 
 #[cfg(test)]

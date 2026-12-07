@@ -198,6 +198,12 @@ fn apply_reloaded_config(
     // it can change from — and the inventory that carries it to the new-tab
     // menu is cached per window.
     crate::ui::windows::WindowRegistry::refresh_shells(cx);
+    let config_snapshot = cx.global::<Config>().clone();
+    for (_, weak_app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
+        if let Some(app) = weak_app.upgrade() {
+            app.update(cx, |app, cx| app.apply_config(&config_snapshot, cx));
+        }
+    }
     // A hand-edited keybinding shows up in the settings list off the live
     // global immediately; without this it never reaches the keymap gpui
     // actually dispatches against, so the key looks bound and does nothing
@@ -366,21 +372,6 @@ fn open_path_from(
             return Some(path.into());
         }
         if arg == std::ffi::OsStr::new("--open-path") {
-            return args.next().map(Into::into);
-        }
-    }
-    None
-}
-
-/// The directory an installer is about to replace, from
-/// `--stop-daemon --update-install-dir <dir>`. Meaningful only next to
-/// `--stop-daemon`; the caller checks that flag first.
-#[cfg(windows)]
-fn update_install_dir_from(
-    mut args: impl Iterator<Item = std::ffi::OsString>,
-) -> Option<std::path::PathBuf> {
-    while let Some(arg) = args.next() {
-        if arg == std::ffi::OsStr::new("--update-install-dir") {
             return args.next().map(Into::into);
         }
     }
@@ -835,7 +826,7 @@ fn read_path_from_shell(shell: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(unix)]
 fn enrich_path_from_login_shell() {
-    let shell = crate::core::shells::login_shell();
+    let shell = lyrel_foundation::core::shells::login_shell();
     let fish = crate::core::shell_quote::shell_base_name(&shell).eq_ignore_ascii_case("fish");
     let cmd = if fish {
         format!("printf '{PATH_MARKER}%s{PATH_MARKER}' (string join ':' $PATH)")
@@ -1463,7 +1454,7 @@ mod config_reload_tests {
             original
         );
 
-        let mut profile = crate::core::ssh_profile::SshProfile::new("symlink-fixture");
+        let mut profile = lyrel_foundation::core::ssh_profile::SshProfile::new("symlink-fixture");
         profile.host = "fixture.invalid".to_string();
         let servers = serde_json::to_string(&serde_json::json!({
             "ssh_profiles": [profile]

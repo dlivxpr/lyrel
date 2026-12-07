@@ -160,7 +160,6 @@ pub struct UpdateStatus {
     /// The last failure, carried across restarts. A failure that evaporates
     /// when the app closes is one the user can neither act on nor report.
     pub failure: Option<FailureRecord>,
-    pub(crate) interrupted_install: Option<String>,
     check_generation: u64,
     download_generation: u64,
     download_intent: DownloadIntent,
@@ -170,7 +169,7 @@ impl Global for UpdateStatus {}
 pub fn spawn_check(cx: &mut App) {
     // Surface interrupted replacement even with automatic checking turned off.
     #[cfg(target_os = "windows")]
-    let finished_backups = reconcile_portable_backups(cx);
+    let finished_backups = reconcile_portable_backups();
     #[cfg(not(target_os = "windows"))]
     let finished_backups: Vec<PathBuf> = Vec::new();
     // Before the config gate: a package staged by an earlier run, or a failure
@@ -198,10 +197,6 @@ pub fn spawn_check(cx: &mut App) {
     }
     spawn_check_inner(false, cx);
     spawn_recheck_loop(cx);
-}
-
-pub fn spawn_check_forced(cx: &mut App) {
-    spawn_check_inner(true, cx);
 }
 
 /// Republishes what the last run left on disk. Without this the UI opens
@@ -555,51 +550,6 @@ pub(crate) fn prompt_update(
     .detach();
 }
 
-/// Shows the platform-accurate pre-install confirmation prompt before
-/// installing an available or staged update from Settings (#566).
-///
-/// Postponing (`Later`, Escape, or closing the window) never installs or
-/// restarts. Non-installable updates open the release page directly.
-pub fn confirm_install_available(window: &mut Window, cx: &mut App) {
-    let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
-    let offer = if let Some(pending) = status
-        .ready
-        .as_ref()
-        .filter(|p| p.is_usable() && is_update_available(&p.version, current_version()))
-    {
-        AvailableUpdate {
-            version: pending.version.clone(),
-            installable: true,
-            install_hint: None,
-            #[cfg(target_os = "windows")]
-            needs_elevation: pending.needs_elevation,
-            asset: None,
-        }
-    } else if let Some(update) = status.available.clone() {
-        if !update.installable {
-            open_releases_page();
-            return;
-        }
-        update
-    } else {
-        return;
-    };
-    let content = build_update_prompt_content(UpdatePromptPlatform::CURRENT, &offer, false);
-    let answer = window.prompt(
-        PromptLevel::Info,
-        &content.title,
-        Some(&content.detail),
-        &content.buttons,
-        cx,
-    );
-    cx.spawn(async move |cx| {
-        if matches!(answer.await, Ok(0)) {
-            cx.update(install_available);
-        }
-    })
-    .detach();
-}
-
 /// Pushes this version's next prompt out by `REMIND_LATER` instead of retiring
 /// it. Any background download already under way is left alone: the package
 /// being ready costs nothing and turns the next prompt into one keystroke.
@@ -609,28 +559,10 @@ fn remind_later() {
     state.save();
 }
 
-/// Abandons the transfer. The staging directory is removed by the download
-/// thread as it unwinds, so nothing is left to collect.
-pub fn cancel_download(cx: &mut App) {
-    if !cx.try_global::<UpdateStatus>().is_some_and(|status| {
-        matches!(
-            status.phase,
-            UpdatePhase::Downloading { .. } | UpdatePhase::Verifying
-        )
-    }) {
-        return;
-    }
-    let generation = next_download_generation();
-    update_status(cx, |status| {
-        status.download_generation = generation;
-        status.download_intent = DownloadIntent::Stage;
-        status.phase = UpdatePhase::Idle;
-    });
-}
-
 /// Install as soon as there is something to install: now if the package is
 /// already staged, otherwise when the download in flight finishes.
-pub fn install_available(cx: &mut App) {
+#[cfg(target_os = "windows")]
+fn install_available(cx: &mut App) {
     let status = cx.try_global::<UpdateStatus>().cloned().unwrap_or_default();
     if let Some(pending) = status.ready.clone()
         && pending.is_usable()
@@ -697,29 +629,6 @@ fn arm_pending(mut pending: PendingUpdate, cx: &mut App) {
     state.pending = Some(pending.clone());
     state.save();
     update_status(cx, |status| status.ready = Some(pending));
-}
-
-/// Throws away a staged package and its staging directory.
-pub fn discard_pending(cx: &mut App) {
-    let mut state = UpdateState::load();
-    if let Some(pending) = state.pending.take() {
-        let _ = std::fs::remove_dir_all(&pending.stage);
-    }
-    state.save();
-    update_status(cx, |status| status.ready = None);
-}
-
-/// Clears the recorded failure once the user has seen it.
-pub fn dismiss_failure(cx: &mut App) {
-    let mut state = UpdateState::load();
-    state.last_failure = None;
-    state.save();
-    update_status(cx, |status| {
-        status.failure = None;
-        if matches!(status.phase, UpdatePhase::Failed(_)) {
-            status.phase = UpdatePhase::Idle;
-        }
-    });
 }
 
 fn spawn_download(update: AvailableUpdate, intent: DownloadIntent, cx: &mut App) {
@@ -1232,24 +1141,19 @@ fn is_stage_name(name: &str) -> bool {
 /// A completed backup is swept in the background. Active and interrupted
 /// replacements keep their backups, and only the latter need a warning.
 #[cfg(target_os = "windows")]
-fn reconcile_portable_backups(cx: &mut App) -> Vec<PathBuf> {
+fn reconcile_portable_backups() -> Vec<PathBuf> {
     let Some(WindowsUpdateLayout::Portable(dir)) = current_windows_update_layout() else {
         return Vec::new();
     };
     let (interrupted, finished, _) = scan_portable_backups(&dir);
-    let detail = (!interrupted.is_empty()).then(|| {
+    if !interrupted.is_empty() {
         let preserved = interrupted
             .iter()
             .map(|backup| backup.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
         log::warn!("interrupted portable update, recovery files: {preserved}");
-        t_fmt(
-            L10nKey::SettingsUpdateInterruptedDetail,
-            &[("backups", &preserved)],
-        )
-    });
-    update_status(cx, |status| status.interrupted_install = detail);
+    }
     finished
 }
 
@@ -1380,43 +1284,6 @@ fn scan_portable_backups(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>, bool) {
     (interrupted, finished, active)
 }
 
-pub(crate) fn localized_update_phase(phase: &UpdatePhase) -> Option<String> {
-    match phase {
-        UpdatePhase::Idle => None,
-        UpdatePhase::Checking => Some(t(L10nKey::SettingsUpdateChecking).to_string()),
-        UpdatePhase::UpToDate => Some(t(L10nKey::SettingsUpdateUpToDate).to_string()),
-        UpdatePhase::Downloading { received, total } => Some(match total {
-            // A percentage needs both ends; GitHub occasionally serves the
-            // asset without a usable content-length, and "42%" of an unknown
-            // whole is worse than an honest byte count.
-            Some(total) if *total > 0 => t_fmt(
-                L10nKey::SettingsUpdateDownloadingPercent,
-                &[
-                    (
-                        "percent",
-                        &(received.saturating_mul(100) / total).min(100).to_string(),
-                    ),
-                    ("size", &human_bytes(*total)),
-                ],
-            ),
-            _ => t_fmt(
-                L10nKey::SettingsUpdateDownloadingBytes,
-                &[("received", &human_bytes(*received))],
-            ),
-        }),
-        UpdatePhase::Verifying => Some(t(L10nKey::SettingsUpdateVerifying).to_string()),
-        UpdatePhase::Installing => Some(t(L10nKey::SettingsUpdateInstalling).to_string()),
-        UpdatePhase::Failed(failure) => {
-            let (key, error) = match failure {
-                UpdateFailure::Check(error) => (L10nKey::SettingsUpdateCheckFailed, error),
-                UpdateFailure::Prepare(error) => (L10nKey::SettingsUpdatePrepareFailed, error),
-                UpdateFailure::Launch(error) => (L10nKey::SettingsUpdateLaunchFailed, error),
-            };
-            Some(t_fmt(key, &[("error", error)]))
-        }
-    }
-}
-
 pub(crate) fn localized_update_install_hint(hint: &UpdateInstallHint) -> String {
     match hint {
         #[cfg(target_os = "macos")]
@@ -1438,11 +1305,6 @@ pub(crate) fn localized_update_install_hint(hint: &UpdateInstallHint) -> String 
             t(L10nKey::SettingsUpdateMissingChecksums).to_string()
         }
     }
-}
-
-fn human_bytes(bytes: u64) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
-    format!("{:.1} MB", bytes as f64 / MB)
 }
 
 /// The shape of a persisted [`PendingUpdate`]. A plan written by a build
