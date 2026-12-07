@@ -13,6 +13,8 @@ pub mod outcome;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_verify;
 #[cfg(target_os = "windows")]
 pub mod markers;
 #[cfg(target_os = "windows")]
@@ -36,34 +38,140 @@ use std::path::PathBuf;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub const HEALTH_FILE_ARG: &str = "--update-health-file";
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const LEGACY_NEXT_ENDPOINT_FILE: &str = "terminal-runtime-v1.json";
+
+/// Candidate local Next runtime state directories for the current configuration.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn next_runtime_state_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
+        && !env_dir.is_empty()
+    {
+        dirs.push(PathBuf::from(env_dir));
+    }
+    if let Some(base) = lyrel_foundation::core::config::config_dir_path() {
+        for candidate in [base.join("next-terminal"), base.join("next"), base] {
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn has_runtime_endpoint(state_dir: &Path) -> bool {
+    state_dir.join(PUSH_ENDPOINT_FILE).is_file()
+        || state_dir.join(LEGACY_NEXT_ENDPOINT_FILE).is_file()
+}
+
+/// Verifies that the Next `lyrel-runtime` serving `state_dir` accepts a
+/// compatible `lyrel-client` connection and answers `ClientRequest::List`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn check_runtime_health(state_dir: &Path) -> Result<(), String> {
+    use lyrel_wire::terminal::{ClientRequest, ClientResponse};
+
+    let response = match lyrel_client::PushClient::connect(state_dir) {
+        Ok(mut client) => client.request(ClientRequest::List),
+        Err(push_err) => match lyrel_client::Client::connect(state_dir) {
+            Ok(mut client) => client.request(ClientRequest::List),
+            Err(legacy_err) => {
+                return Err(format!(
+                    "connecting to Next runtime at {}: {push_err} (fallback: {legacy_err})",
+                    state_dir.display()
+                ));
+            }
+        },
+    };
+    match response {
+        Ok(ClientResponse::Listed(_)) => Ok(()),
+        Ok(other) => Err(format!("unexpected Next runtime health reply: {other:?}")),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Triggers a planned handover on the Next `lyrel-runtime` serving `state_dir`
+/// so it persists its transfer record and exits while keeping all live
+/// `lyrel-holder` processes running and locked on disk.
+///
+/// Returns `Ok(true)` if a running runtime completed handover, or `Ok(false)`
+/// if no live runtime endpoint was active in `state_dir`.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
+    use lyrel_wire::terminal::{ClientRequest, ClientResponse};
+    use std::time::{Duration, Instant};
+
+    if !has_runtime_endpoint(state_dir) {
+        return Ok(false);
+    }
+
+    let response = match lyrel_client::PushClient::connect(state_dir) {
+        Ok(mut client) => client.request(ClientRequest::Handover),
+        Err(_) => match lyrel_client::Client::connect(state_dir) {
+            Ok(mut client) => client.request(ClientRequest::Handover),
+            // A stale endpoint file left by a previously exited runtime does
+            // not hold any live runtime process.
+            Err(_) => return Ok(false),
+        },
+    };
+
+    match response {
+        Ok(ClientResponse::Transferred { .. }) => {
+            // Wait briefly for the retiring runtime to remove its endpoint
+            // before the replacement app launches and claims live Holders.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while has_runtime_endpoint(state_dir) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(true)
+        }
+        Ok(ClientResponse::HandoverBlocked { blockers }) => Err(format!(
+            "Next runtime planned handover blocked by {} issue(s)",
+            blockers.len()
+        )),
+        Ok(other) => Err(format!(
+            "unexpected Next runtime handover reply: {other:?}"
+        )),
+        Err(error) => Err(format!("requesting Next runtime handover: {error}")),
+    }
+}
+
+/// Triggers planned handover on any live local Next `lyrel-runtime` under the
+/// active configuration directory.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn request_local_runtime_handover() -> Result<bool, String> {
+    let mut handed_over = false;
+    for dir in next_runtime_state_dirs() {
+        if request_runtime_handover(&dir)? {
+            handed_over = true;
+        }
+    }
+    Ok(handed_over)
+}
+
 /// Called by the replacement GUI after opening its window. The running GUI
-/// speaks the release's own dialect. It can reuse a compatible older daemon.
+/// speaks the release's own Next protocol and verifies the local `lyrel-runtime`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn report_launch_health(path: &Path) {
-    use lyrel_core::daemon::{control, protocol};
+    let candidates = next_runtime_state_dirs();
+    let active = candidates.iter().find(|dir| has_runtime_endpoint(dir));
+    let health = match active {
+        Some(dir) => check_runtime_health(dir),
+        None => match candidates.first() {
+            Some(dir) => check_runtime_health(dir),
+            None => Err("Next runtime configuration directory is unavailable".to_string()),
+        },
+    };
+    write_health_receipt(path, health);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn write_health_receipt(path: &Path, health: Result<(), String>) {
     use std::io::Write as _;
 
-    let hello = control::ControlHello::host_rpc(protocol::process_instance(), "this computer");
-    let health = (|| -> Result<(), String> {
-        let client =
-            lyrel_core::client::ControlClient::connect(&hello).map_err(|e| e.to_string())?;
-        let result = match client.request(control::ControlRequest::Status) {
-            Ok(control::ReplyOk::Status(status))
-                if status.control_version == control::CONTROL_VERSION
-                    && status.protocol_version == protocol::PROTOCOL_VERSION =>
-            {
-                Ok(())
-            }
-            Ok(control::ReplyOk::Status(status)) => Err(format!(
-                "daemon build {} uses control v{} and pane protocol v{}",
-                status.build, status.control_version, status.protocol_version
-            )),
-            Ok(_) => Err("unexpected daemon status reply".into()),
-            Err(error) => Err(error.to_string()),
-        };
-        client.close();
-        result
-    })();
     let receipt = outcome::UpdateOutcome {
         version: env!("CARGO_PKG_VERSION").to_string(),
         ok: health.is_ok(),
@@ -230,7 +338,7 @@ impl TailOptions {
 /// relaunched app above all.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn apply_config_dir(dir: &Path) {
-    lyrel_core::core::config::set_config_dir(dir.to_path_buf());
+    lyrel_foundation::core::config::set_config_dir(dir.to_path_buf());
     // Re-exported so children of this process keep answering for the same
     // config directory. Safe here: argument parsing runs before any thread
     // exists.
@@ -381,5 +489,22 @@ mod tests {
         // Each flag stands alone; a machine with no resolvable config dir
         // simply passes neither, which is the updater's default.
         assert!(TailOptions::default().argv().is_empty());
+    }
+
+    #[test]
+    fn runtime_handover_is_a_no_op_without_a_live_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(request_runtime_handover(dir.path()).unwrap(), false);
+
+        // A stale endpoint file pointing to nothing also succeeds as a no-op.
+        std::fs::write(dir.path().join(PUSH_ENDPOINT_FILE), b"{}").unwrap();
+        assert_eq!(request_runtime_handover(dir.path()).unwrap(), false);
+    }
+
+    #[test]
+    fn runtime_health_check_fails_when_no_runtime_is_listening() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = check_runtime_health(dir.path()).unwrap_err();
+        assert!(err.contains("connecting to Next runtime"), "{err}");
     }
 }

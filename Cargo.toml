@@ -47,6 +47,7 @@ lyrel-updater = { path = "crates/lyrel-updater" }
 # client used only to *download* a `lyrel-server` onto a remote machine
 # (decision D5). The server binary is the thing being downloaded, so it can
 # never take that path; the GUI, which is the client that pushes it, can.
+lyrel-foundation = { path = "crates/lyrel-foundation" }
 lyrel-core = { path = "crates/lyrel-core", features = ["gssapi", "remote-install"] }
 
 # The shared GPUI desktop foundation: the config global wrapper, keybinding

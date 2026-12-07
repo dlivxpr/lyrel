@@ -17,6 +17,7 @@ path = "src/main.rs"
 
 [dependencies]
 # The synchronous wire clients, base LocalHost and shared width helpers.
+lyrel-foundation = { path = "../lyrel-foundation" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-client = { path = "../lyrel-client" }

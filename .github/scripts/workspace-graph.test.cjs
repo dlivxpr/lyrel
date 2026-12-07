@@ -54,6 +54,7 @@ function graph() {
       ['lyrel-holder', new Set(['lyrel-conpty', 'lyrel-transport', 'lyrel-wire', 'hmac', 'portable-pty'])],
       ['lyrel-runtime', new Set(['lyrel-foundation', 'lyrel-sftp', 'lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
       ['lyrel-sftp', new Set(['lyrel-foundation', 'russh-sftp'])],
+      ['lyrel-updater', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-conpty'])],
       ['lyrel-vt', new Set(['lyrel-wire', 'rio-vt'])],
       ['lyrel-tsp', new Set()],
       ['lyrel-luau', new Set()],
@@ -325,6 +326,21 @@ test('forbids lyrel-runtime, lyrel-sftp, and lyrel-ui-base from depending on lyr
     'lyrel-sftp reaches lyrel-core through normal dependencies',
     'lyrel-ui-base reaches lyrel-protocol through normal dependencies',
     'lyrel-ui-base reaches lyrel-core through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('forbids lyrel-updater from depending on lyrel-core, lyrel-protocol, or L1 kernel crates', () => {
+  const input = graph();
+  input.normal.get('lyrel-updater').add('lyrel-core');
+  input.normal.get('lyrel-updater').add('lyrel-protocol');
+  input.normal.get('lyrel-updater').add('lyrel-runtime');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-updater reaches lyrel-core through normal dependencies',
+    'lyrel-updater reaches lyrel-protocol through normal dependencies',
+    'lyrel-updater reaches lyrel-runtime through normal dependencies',
   ]) {
     assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
   }

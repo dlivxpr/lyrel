@@ -646,12 +646,23 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
     let install = app
         .parent()
         .context("The application directory is unavailable")?;
+    #[cfg(windows)]
+    {
+        let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+            install,
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
     let names = ["lyrel-runtime", "lyrel-holder"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let package = install.join("server").join("next");
-    let packaged = package.is_dir();
-    let source = if packaged { &package } else { install };
-    let [runtime, holder] = names.map(|name| source.join(name));
+    let (packaged, runtime, holder) = if let Some((runtime, holder)) =
+        lyrel_foundation::next_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
+    {
+        (true, runtime, holder)
+    } else {
+        let [runtime, holder] = names.map(|name| install.join(name));
+        (false, runtime, holder)
+    };
     for binary in [&runtime, &holder] {
         anyhow::ensure!(
             binary.is_file(),

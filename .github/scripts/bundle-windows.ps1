@@ -1,4 +1,4 @@
-# 在仓库根目录运行：& ./.github/scripts/bundle-windows.ps1 <target-triple> <arch-label>
+﻿# 在仓库根目录运行：& ./.github/scripts/bundle-windows.ps1 <target-triple> <arch-label>
 # Package the release binary twice from one staged payload:
 #   dist/lyrel-<version>-windows-<arch>.zip        portable (unzip anywhere)
 #   dist/lyrel-<version>-windows-<arch>-setup.exe  Inno Setup installer
@@ -76,11 +76,13 @@ if (-not (Test-Path -LiteralPath $ServerSrc -PathType Leaf)) {
 }
 New-Item -ItemType Directory -Force -Path "$Stage/server" | Out-Null
 Copy-Item $ServerSrc "$Stage/server/$ServerAsset"
-# Keep the helpers under the existing managed server tree. The preceding
-# portable updater already recognizes that root.
-New-Item -ItemType Directory -Force -Path "$Stage/server/next" | Out-Null
+# Deploy Next helper executables into a versioned subdirectory under
+# server/next/<version>/ so live lyrel-holder.exe processes remain running and
+# image-locked in their previous generation during in-place upgrades.
+$NextHelperDir = "$Stage/server/next/$Version"
+New-Item -ItemType Directory -Force -Path $NextHelperDir | Out-Null
 foreach ($Helper in 'lyrel-runtime.exe', 'lyrel-holder.exe') {
-    Copy-Item "target/$Target/release/$Helper" "$Stage/server/next/$Helper"
+    Copy-Item "target/$Target/release/$Helper" "$NextHelperDir/$Helper"
 }
 Write-Host "OK bundled $ServerAsset"
 

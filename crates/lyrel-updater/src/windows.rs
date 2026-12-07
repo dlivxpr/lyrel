@@ -30,11 +30,9 @@ use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
-// Authenticated installer metadata. Older installers still need the full
-// outer lock check because they unconditionally replace the ConPTY DLL.
-const INNO_CONPTY_PREFLIGHT_DESCRIPTION: &str = "lyrel Setup (ConPTY preflight v1)";
 const PORTABLE_PAYLOAD_DIR: &str = "portable-payload";
 const PORTABLE_CONPTY_ROOT: &str = "conpty";
+const PORTABLE_SERVER_ROOT: &str = "server";
 const PORTABLE_CONPTY_MANIFEST: &str = "ConPTY-manifest.json";
 const CONPTY_DLL: &str = "conpty.dll";
 const PORTABLE_CONPTY_FILES: [&str; 3] = [CONPTY_DLL, "OpenConsole.exe", "LICENSE-ConPTY.txt"];
@@ -849,24 +847,16 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
         return recover_from_failed_update(plan, error, completion);
     }
 
-    // Setup's own PrepareToInstall repeats this, but doing it here first
-    // means a directory that cannot be cleared fails with a named cause in
-    // this log instead of Inno's bare "DeleteFile failed; code 5" — and the
-    // previous app is relaunched instead of being left half-replaced.
     log_line(
         &plan.log,
-        "stopping the lyrel daemon and clearing installed-file locks",
+        "requesting Next runtime planned handover (keeping live lyrel-holder processes running)",
     );
     // From here until the relaunch, a `lyrel` CLI call or a manual launch
-    // must not spawn a daemon that relocks the files Setup is replacing.
+    // must not spawn a competing runtime while Setup is replacing files.
     // Every path out of this function releases the guard — `launch_app`
     // on the relaunch-here paths, an explicit clear on the elevated ones.
-    lyrel_core::daemon::update_guard::hold();
-    let installer_checks_conpty = version_string(&plan.installer, "FileDescription")
-        .is_ok_and(|description| description.trim_end() == INNO_CONPTY_PREFLIGHT_DESCRIPTION);
-    if let Err(error) =
-        lyrel_core::daemon::spawn::stop_for_update(&plan.install_dir, !installer_checks_conpty)
-    {
+    hold_update_guard();
+    if let Err(error) = crate::request_local_runtime_handover() {
         return recover_from_failed_update(plan, error, completion);
     }
 
@@ -893,7 +883,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
         // Clear the daemon spawn guard before writing the outcome file: the
         // watcher relaunches `lyrel-app.exe` as soon as the outcome lands, and
         // a guard still on disk would make that launch fail to start its daemon.
-        lyrel_core::daemon::update_guard::clear();
+        clear_update_guard();
         report_outcome(
             plan.result_file.as_deref(),
             &plan.log,
@@ -937,7 +927,7 @@ fn recover_from_failed_update(
         let result = Err(error);
         // Clear the guard before writing the outcome so the watcher's relaunch
         // does not race a still-active `update.lock`.
-        lyrel_core::daemon::update_guard::clear();
+        clear_update_guard();
         report_outcome(
             plan.result_file.as_deref(),
             &plan.log,
@@ -1232,8 +1222,8 @@ fn pin_helper_to_installed(staged: &Path, install_dir: &Path) -> Result<(), Stri
 
 fn file_digest(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|error| format!("reading {}: {error}", path.display()))?;
-    Ok(lyrel_core::daemon::install::checksums::hex(
-        &lyrel_core::daemon::install::checksums::sha256(&bytes),
+    Ok(lyrel_foundation::checksums::hex(
+        &lyrel_foundation::checksums::sha256(&bytes),
     ))
 }
 
@@ -1601,15 +1591,11 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
 
     log_line(
         &plan.log,
-        "stopping the lyrel daemon before replacing portable files",
+        "requesting Next runtime planned handover before replacing portable files",
     );
-    // Held for the whole replacement, exactly as in `install`; the pid it
-    // records must be this process's — the payload child below exits
-    // immediately, and a guard naming a dead writer holds nothing.
-    lyrel_core::daemon::update_guard::hold();
-    if let Err(error) =
-        stop_daemon_from_payload(&payload, &plan.install_dir, private_conpty.is_some())
-    {
+    // Held for the whole replacement, exactly as in `install`.
+    hold_update_guard();
+    if let Err(error) = crate::request_local_runtime_handover() {
         return recover_without_replacement(
             &plan.log,
             &plan.install_dir,
@@ -2392,7 +2378,7 @@ fn verify_archive(archive: &Path, checksums: &Path, asset_name: &str) -> Result<
         fs::read(archive).map_err(|error| format!("reading {}: {error}", archive.display()))?;
     let manifest = fs::read_to_string(checksums)
         .map_err(|error| format!("reading {}: {error}", checksums.display()))?;
-    lyrel_core::daemon::install::checksums::verify(&manifest, asset_name, &bytes)
+    lyrel_foundation::checksums::verify(&manifest, asset_name, &bytes)
         .map_err(|error| error.to_string())
 }
 
@@ -2421,35 +2407,162 @@ fn run_installer(
         .map_err(|error| format!("starting {}: {error}", installer.display()))
 }
 
-fn stop_daemon_from_payload(
-    payload: &Path,
-    install_dir: &Path,
-    leave_legacy_conpty: bool,
-) -> Result<(), String> {
-    let executable = payload.join("lyrel-app.exe");
-    let mut command = Command::new(&executable);
-    command
-        .arg("--stop-daemon")
-        .arg("--update-install-dir")
-        .arg(install_dir);
-    if leave_legacy_conpty {
-        command.arg("--leave-legacy-conpty");
+fn hold_update_guard() {
+    let Some(path) = lyrel_foundation::core::config::config_path("update.lock") else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
-    let status = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| {
-            format!(
-                "stopping the lyrel daemon with {}: {error}",
-                executable.display()
-            )
-        })?;
-    if status.success() {
+    let _ = fs::write(&path, std::process::id().to_string());
+}
+
+fn clear_update_guard() {
+    if let Some(path) = lyrel_foundation::core::config::config_path("update.lock") {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Publishes versioned Next helper directories (`server/next/<version>/`) from
+/// `payload` into `install_dir` without touching any earlier versioned
+/// directories, so running `lyrel-holder.exe` processes remain locked on disk
+/// without causing `ERROR_SHARING_VIOLATION`.
+fn publish_versioned_next_helpers(install_dir: &Path, payload: &Path) -> Result<(), String> {
+    let source_next = payload.join(PORTABLE_SERVER_ROOT).join("next");
+    let Ok(entries) = fs::read_dir(&source_next) else {
+        return Ok(());
+    };
+    let dest_next = install_dir.join(PORTABLE_SERVER_ROOT).join("next");
+    fs::create_dir_all(&dest_next)
+        .map_err(|error| format!("creating {}: {error}", dest_next.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| format!("reading {}: {error}", source_next.display()))?;
+        let source_path = entry.path();
+        let meta = fs::symlink_metadata(&source_path)
+            .map_err(|error| format!("reading {}: {error}", source_path.display()))?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            continue;
+        }
+        let dest_dir = dest_next.join(entry.file_name());
+        if dest_dir.exists() {
+            continue;
+        }
+        let staged = tempfile::Builder::new()
+            .prefix(".lyrel-next-")
+            .tempdir_in(&dest_next)
+            .map_err(|error| format!("staging Next helpers under {}: {error}", dest_next.display()))?;
+        for child in fs::read_dir(&source_path)
+            .map_err(|error| format!("reading {}: {error}", source_path.display()))?
+        {
+            let child = child
+                .map_err(|error| format!("reading {}: {error}", source_path.display()))?;
+            copy_path(&child.path(), &staged.path().join(child.file_name()))?;
+        }
+        let from = wide_path(staged.path());
+        let to = wide_path(&dest_dir);
+        // SAFETY: both paths are NUL-terminated UTF-16 strings on the same volume.
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if !dest_dir.exists() {
+                return Err(format!("publishing {}: {error}", dest_dir.display()));
+            }
+        } else {
+            let _ = staged.keep();
+        }
+    }
+    Ok(())
+}
+
+/// Replaces non-`next` entries under `server/` (such as bundled WSL binaries)
+/// while leaving `server/next/<old-version>/` untouched for live Holders.
+fn replace_server_non_next_entries(
+    install_dir: &Path,
+    payload: &Path,
+    backup: &Path,
+) -> Result<Vec<OsString>, String> {
+    let install_server = install_dir.join(PORTABLE_SERVER_ROOT);
+    let payload_server = payload.join(PORTABLE_SERVER_ROOT);
+    let backup_server = backup.join(PORTABLE_SERVER_ROOT);
+    let mut moved = Vec::new();
+
+    if install_server.is_dir() {
+        for entry in fs::read_dir(&install_server)
+            .map_err(|error| format!("reading {}: {error}", install_server.display()))?
+        {
+            let entry = entry
+                .map_err(|error| format!("reading {}: {error}", install_server.display()))?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case("next") {
+                continue;
+            }
+            fs::create_dir_all(&backup_server)
+                .map_err(|error| format!("creating {}: {error}", backup_server.display()))?;
+            let from = entry.path();
+            let to = backup_server.join(&name);
+            fs::rename(&from, &to).map_err(|error| {
+                format!("moving {} into the update backup: {error}", from.display())
+            })?;
+            moved.push(name);
+        }
+    }
+
+    if payload_server.is_dir() {
+        fs::create_dir_all(&install_server)
+            .map_err(|error| format!("creating {}: {error}", install_server.display()))?;
+        for entry in fs::read_dir(&payload_server)
+            .map_err(|error| format!("reading {}: {error}", payload_server.display()))?
+        {
+            let entry = entry
+                .map_err(|error| format!("reading {}: {error}", payload_server.display()))?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case("next") {
+                continue;
+            }
+            copy_path(&entry.path(), &install_server.join(&name))?;
+        }
+    }
+
+    Ok(moved)
+}
+
+fn restore_server_non_next_entries(
+    install_dir: &Path,
+    backup: &Path,
+    moved: &[OsString],
+) -> Result<(), String> {
+    let install_server = install_dir.join(PORTABLE_SERVER_ROOT);
+    let backup_server = backup.join(PORTABLE_SERVER_ROOT);
+    let mut errors = Vec::new();
+    if install_server.is_dir()
+        && let Ok(entries) = fs::read_dir(&install_server)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case("next") {
+                continue;
+            }
+            if let Err(error) = remove_path(&entry.path()) {
+                errors.push(error);
+            }
+        }
+    }
+    for name in moved {
+        let from = backup_server.join(name);
+        let to = install_server.join(name);
+        if from.exists()
+            && let Err(error) = fs::rename(&from, &to)
+        {
+            errors.push(format!(
+                "restoring {} from the update backup: {error}",
+                to.display()
+            ));
+        }
+    }
+    if errors.is_empty() {
         Ok(())
     } else {
-        Err(format!("stopping the lyrel daemon exited with {status}"))
+        Err(errors.join("; "))
     }
 }
 
@@ -2470,11 +2583,18 @@ fn replace_portable_and_relaunch(
         report(&Err(cause.clone()));
         return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
     }
+    if let Err(cause) = publish_versioned_next_helpers(install_dir, payload) {
+        report(&Err(cause.clone()));
+        return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
+    }
     // An external legacy DLL may still launch OpenConsole from this root.
     // The new GUI retires the entire flat runtime after activation.
-    let roots = PORTABLE_MANAGED_ROOTS
-        .into_iter()
-        .filter(|root| private_conpty.is_none() || !PORTABLE_CONPTY_FILES.contains(root));
+    // `server` is handled separately so versioned `server/next/<old>/`
+    // directories stay intact for live locked `lyrel-holder.exe` processes.
+    let roots = PORTABLE_MANAGED_ROOTS.into_iter().filter(|root| {
+        *root != PORTABLE_SERVER_ROOT
+            && (private_conpty.is_none() || !PORTABLE_CONPTY_FILES.contains(root))
+    });
     // An in-tree backup keeps moves on the same volume. If rollback
     // itself fails, keep it as the only remaining copy of the old files.
     let backup = match tempfile::Builder::new()
@@ -2553,11 +2673,28 @@ fn replace_portable_and_relaunch(
             &backup,
             marker,
             roots,
+            &[],
             error,
             &relaunch_previous,
             report,
         );
     }
+
+    let moved_server = match replace_server_non_next_entries(install_dir, payload, &backup) {
+        Ok(moved_server) => moved_server,
+        Err(error) => {
+            return rollback_portable_failure(
+                install_dir,
+                &backup,
+                marker,
+                roots,
+                &[],
+                error,
+                &relaunch_previous,
+                report,
+            );
+        }
+    };
 
     if let Err(error) = activate_replacement(install_dir) {
         return rollback_portable_failure(
@@ -2565,6 +2702,7 @@ fn replace_portable_and_relaunch(
             &backup,
             marker,
             roots,
+            &moved_server,
             error,
             &relaunch_previous,
             report,
@@ -2588,12 +2726,15 @@ fn rollback_portable_failure(
     backup: &Path,
     marker: fs::File,
     roots: impl Iterator<Item = &'static str>,
+    moved_server: &[OsString],
     cause: String,
     relaunch_previous: &impl Fn(&Path) -> Result<(), String>,
     report: &impl Fn(&Result<(), String>),
 ) -> Result<(), String> {
     report(&Err(cause.clone()));
-    let restore = restore_portable_backup(install_dir, backup, roots);
+    let restore = restore_portable_backup(install_dir, backup, roots).and_then(|()| {
+        restore_server_non_next_entries(install_dir, backup, moved_server)
+    });
     if restore.is_ok() {
         let _ = fs::remove_file(backup.join(PORTABLE_BACKUP_INCOMPLETE));
     }
@@ -2735,9 +2876,9 @@ fn installer_arguments(log: &Path) -> Vec<OsString> {
 
 fn launch_app(install_dir: &Path, check: Option<(&str, &Path)>) -> Result<(), String> {
     // Every relaunch — success, failure recovery, rollback — is a point
-    // where the installation is no longer being replaced, so the daemon
-    // spawn guard ends here, before the app comes up and asks for one.
-    lyrel_core::daemon::update_guard::clear();
+    // where the installation is no longer being replaced, so the update
+    // guard ends here, before the app comes up.
+    clear_update_guard();
     let executable = install_dir.join("lyrel-app.exe");
     crate::launch_and_check(
         Command::new(&executable)
@@ -3248,8 +3389,8 @@ mod tests {
             &manifest,
             format!(
                 "{}  {}\n",
-                lyrel_core::daemon::install::checksums::hex(
-                    &lyrel_core::daemon::install::checksums::sha256(b"published bytes")
+                lyrel_foundation::checksums::hex(
+                    &lyrel_foundation::checksums::sha256(b"published bytes")
                 ),
                 installer.file_name().unwrap().to_string_lossy()
             ),
@@ -3284,8 +3425,8 @@ mod tests {
             &manifest,
             format!(
                 "{}  {asset_name}\n",
-                lyrel_core::daemon::install::checksums::hex(
-                    &lyrel_core::daemon::install::checksums::sha256(&bytes)
+                lyrel_foundation::checksums::hex(
+                    &lyrel_foundation::checksums::sha256(&bytes)
                 )
             ),
         )
@@ -3733,8 +3874,8 @@ mod tests {
             .map(|(name, bytes)| {
                 (
                     *name,
-                    lyrel_core::daemon::install::checksums::hex(
-                        &lyrel_core::daemon::install::checksums::sha256(bytes),
+                    lyrel_foundation::checksums::hex(
+                        &lyrel_foundation::checksums::sha256(bytes),
                     ),
                 )
             })
@@ -4335,7 +4476,7 @@ mod tests {
 
     #[test]
     fn portable_replacement_keeps_the_portable_data_folder() {
-        let data_dir = lyrel_core::core::config::PORTABLE_DATA_DIR;
+        let data_dir = lyrel_foundation::core::config::PORTABLE_DATA_DIR;
 
         let install = tempfile::tempdir().unwrap();
         let payload = tempfile::tempdir().unwrap();
@@ -4538,14 +4679,98 @@ mod tests {
         fs::write(path, bytes).unwrap();
     }
 
+    #[test]
+    fn portable_replacement_publishes_versioned_next_helpers_while_old_holder_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let install = tempfile::tempdir().unwrap();
+        let payload = tempfile::tempdir().unwrap();
+
+        fs::write(install.path().join("lyrel-app.exe"), b"old app").unwrap();
+        fs::write(
+            install.path().join(PORTABLE_MARKER),
+            PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
+        let old_next = install.path().join("server/next/0.5.5");
+        fs::create_dir_all(&old_next).unwrap();
+        fs::write(old_next.join("lyrel-runtime.exe"), b"old runtime").unwrap();
+        fs::write(old_next.join("lyrel-holder.exe"), b"old holder").unwrap();
+        fs::write(
+            install.path().join("server/lyrel-server-linux-x86_64-musl"),
+            b"old wsl",
+        )
+        .unwrap();
+
+        fs::write(payload.path().join("lyrel-app.exe"), b"new app").unwrap();
+        fs::write(
+            payload.path().join(PORTABLE_MARKER),
+            PORTABLE_MARKER_CONTENT,
+        )
+        .unwrap();
+        let new_next = payload.path().join("server/next/0.5.6");
+        fs::create_dir_all(&new_next).unwrap();
+        fs::write(new_next.join("lyrel-runtime.exe"), b"new runtime").unwrap();
+        fs::write(new_next.join("lyrel-holder.exe"), b"new holder").unwrap();
+        fs::write(
+            payload.path().join("server/lyrel-server-linux-x86_64-musl"),
+            b"new wsl",
+        )
+        .unwrap();
+
+        // Hold an exclusive Windows file lock on the running old lyrel-holder.exe.
+        let holder_lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(old_next.join("lyrel-holder.exe"))
+            .unwrap();
+
+        replace_portable_and_relaunch(
+            install.path(),
+            payload.path(),
+            None,
+            |_| Ok(()),
+            |_| Ok(()),
+            &|_| (),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(install.path().join("lyrel-app.exe")).unwrap(), b"new app");
+        assert_eq!(
+            fs::read(install.path().join("server/lyrel-server-linux-x86_64-musl")).unwrap(),
+            b"new wsl"
+        );
+        assert_eq!(
+            fs::read(install.path().join("server/next/0.5.6/lyrel-runtime.exe")).unwrap(),
+            b"new runtime"
+        );
+        assert_eq!(
+            fs::read(install.path().join("server/next/0.5.6/lyrel-holder.exe")).unwrap(),
+            b"new holder"
+        );
+        assert!(old_next.join("lyrel-holder.exe").is_file());
+
+        // Startup cleanup while locked keeps 0.5.5 intact; once exited, reclaims it.
+        let first_reclaim = lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+        assert_eq!(first_reclaim.still_in_use, vec![old_next.clone()]);
+        assert!(old_next.exists());
+
+        drop(holder_lock);
+        let second_reclaim = lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+        assert_eq!(second_reclaim.reclaimed, vec![old_next.clone()]);
+        assert!(!old_next.exists());
+        assert!(install.path().join("server/next/0.5.6").is_dir());
+    }
+
     fn write_manifest(archive: &Path, manifest: &Path, asset_name: &str) {
         let bytes = fs::read(archive).unwrap();
         fs::write(
             manifest,
             format!(
                 "{}  {asset_name}\n",
-                lyrel_core::daemon::install::checksums::hex(
-                    &lyrel_core::daemon::install::checksums::sha256(&bytes)
+                lyrel_foundation::checksums::hex(
+                    &lyrel_foundation::checksums::sha256(&bytes)
                 )
             ),
         )

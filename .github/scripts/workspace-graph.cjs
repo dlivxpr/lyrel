@@ -38,6 +38,7 @@ const forbidden = {
   'lyrel-holder': ['lyrel-runtime', 'lyrel-client', 'lyrel-protocol', 'lyrel-core', 'rio-vt'],
   'lyrel-runtime': ['lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'portable-pty'],
   'lyrel-sftp': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-server', terminal, 'lyrel-client', contentDiff, 'rio-vt'],
+  'lyrel-updater': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-server', 'rio-vt'],
   'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-transport', 'lyrel-tsp', 'portable-pty'],
   'lyrel-tsp': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
   'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
