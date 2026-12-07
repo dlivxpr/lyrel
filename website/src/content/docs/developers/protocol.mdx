@@ -6,23 +6,23 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
-import { controlVersion, paneVersion, remoteServerName } from '../../../lib/documented-protocol.mjs';
+import { pushVersion, holderVersion, remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 
-GUI、CLI 与 Session Daemon 之间经 `lyrel-protocol` 通信。修改 IPC 前必须先读 [`crates/lyrel-protocol/src/daemon/control.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/control.rs) 与 [`crates/lyrel-protocol/src/daemon/protocol.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-protocol/src/daemon/protocol.rs)——两份文件的顶部注释分别是两套协议的权威版本史。进程拓扑与状态归属见[项目架构](/developers/architecture/)。
+GUI、CLI 与 `lyrel-runtime` 之间经 `lyrel-wire` 通信。修改线缆协议前必须先读 [`crates/lyrel-wire/src/push.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/push.rs) 与 [`crates/lyrel-wire/src/holder.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/holder.rs)。进程拓扑与状态归属见[项目架构](/developers/architecture/)。
 
 <a id="current-versions"></a>
 ## 两套协议、三个版本标识
 
-应用版本、control 版本和 pane 版本是三个独立标识；更名或发版不重置协议版本。
+应用版本、push 协议版本和 holder 协议版本是三个独立标识；更名或发版不重置协议版本。
 
 | 协议 | 源码常量 | 当前版本 | 协商时机 |
 | --- | --- | ---: | --- |
-| control | `control.rs` 的 `CONTROL_VERSION` | {controlVersion} | HELLO 在请求循环前核对版本与 features |
-| pane | `protocol.rs` 的 `PROTOCOL_VERSION` | {paneVersion} | 实际 endpoint 上先协商版本与图形容量，再创建／附着会话 |
+| push | `push.rs` 的 `VERSION` | {pushVersion} | 客户端连接时通过 `Hello { capabilities }` 协商（兼容 `VERSION_V3 = 3` 回退） |
+| holder | `holder.rs` 的 `VERSION_V2` | {holderVersion} | `lyrel-runtime` 启动或计划交接认领 `lyrel-holder` 时校验 |
 
-传输层：本地 Unix 使用私有 Unix socket，Windows 使用经认证的 loopback TCP；远端经 SSH／stdio 桥接同样的字节流。帧格式为小端 `u32` 长度 + 一字节 kind + payload，`MAX_FRAME` 为 64 MiB。
+传输层：本地使用经认证的 loopback 多路复用通道，远端经 SSH 通道转发同一字节流。
 
-远端 server 文件名遵循 `lyrel-server-c{control}p{pane}`。本文档对应构建的文件名为 <code>{remoteServerName}</code>，Windows 上为 <code>{remoteServerName + '.exe'}</code>。客户端会信任同一文件名下已安装的二进制，daemon 侧修复需要新文件名才能送达远端（见 control v10 的注释）。
+远端运行时二进制为 <code>{remoteRuntimeName}</code>，Windows 上为 <code>{remoteRuntimeName + '.exe'}</code>（配套 <code>lyrel-holder</code>）。
 
 ## 版本演进规则
 

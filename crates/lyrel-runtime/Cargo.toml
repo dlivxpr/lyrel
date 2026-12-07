@@ -5,8 +5,7 @@ edition.workspace = true
 publish = false
 
 [features]
-default = ["next-format-v2", "logical-handover"]
-next-format-v2 = []
+default = ["logical-handover"]
 logical-handover = []
 cold-test-hooks = []
 

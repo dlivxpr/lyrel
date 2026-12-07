@@ -1,17 +1,53 @@
 use gpui_kit::{App, Global, KeyBinding, Keystroke, Modifiers};
 
-use crate::ui::palette;
-use crate::ui::search::CommandGroup;
-use crate::ui::settings::humanize_action;
 use crate::ui::theme::set_menus;
-use lyrel_core::core::config::KeybindingOverride;
-use crate::legacy_terminal::view::{
-    AlternatePaste, ClearScrollback, CopyText, InsertNewline, InsertNewlineFallback, PasteText,
-    RunReverseSearchSelection, ToggleComposer,
-};
+use lyrel_foundation::core::config::KeybindingOverride;
+pub(crate) use lyrel_terminal::clipboard::{ClearScrollback, PasteText};
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
+
+gpui_kit::actions!(
+    terminal_keymap,
+    [
+        AlternatePaste,
+        CopyText,
+        CutText,
+        InsertNewline,
+        InsertNewlineFallback,
+        RedoEdit,
+        RunReverseSearchSelection,
+        SelectAll,
+        ToggleComposer,
+        UndoEdit,
+    ]
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandGroup {
+    Application,
+    TabsPanes,
+    Workspaces,
+    Agents,
+    Terminal,
+    Editor,
+    Navigation,
+    Panels,
+    View,
+    Ssh,
+    Git,
+}
+
+fn humanize_action(action: &str) -> String {
+    let mut out = String::with_capacity(action.len() + 4);
+    for (idx, ch) in action.chars().enumerate() {
+        if idx > 0 && ch.is_uppercase() {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
 
 /// 原生桌面配置的纯解析路径遵循编译目标的键盘约定。
 fn native_os() -> gpui_kit::OperatingSystem {
@@ -67,7 +103,6 @@ pub fn init(cx: &mut App) {
     // gpui runs the window's bubble phase first and returns before the global
     // one, so the two never both fire.
     cx.on_action(|_: &NewWindow, cx: &mut App| crate::ui::windows::open(cx, None));
-    palette::init(cx);
     set_menus(cx);
 }
 
@@ -121,7 +156,7 @@ fn fixed_bindings(cx: &App) -> Vec<KeyBinding> {
     // Tab walks the search's tabs. Bound on the search's own context for the
     // switcher's reason: Root's focus walker would otherwise take it out of
     // the modal, onto whichever chrome tile is behind it, ring and all.
-    let search = Some(crate::ui::search::KEY_CONTEXT);
+    let search = Some("SearchModal");
     bindings.push(load_binding("tab", SearchNextTab, search, cx));
     bindings.push(load_binding("shift-tab", SearchPrevTab, search, cx));
     if cx
@@ -707,16 +742,6 @@ pub(crate) fn default_bindings() -> Vec<(&'static str, &'static str)> {
     // One slot per agent, unbound: the palette's `Agent: …` rows are what these
     // run, and each takes a key the same way any other action does. Right
     // after the other agent actions, so the Keybindings page keeps them together.
-    let at = bindings
-        .iter()
-        .position(|(action, _)| *action == "NewAgentTab")
-        .map_or(bindings.len(), |i| i + 1);
-    bindings.splice(
-        at..at,
-        crate::ui::agent_launch::launch_action_names()
-            .iter()
-            .map(|(_, name)| (name.as_str(), "")),
-    );
     bindings
 }
 
@@ -1132,15 +1157,6 @@ fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
         return Some((
             CommandGroup::TabsPanes,
             t_fmt(L10nKey::KeybindGoToTab, &[("n", n)]),
-        ));
-    }
-    if let Some(agent) = crate::ui::agent_launch::agent_for_launch_action(action) {
-        return Some((
-            CommandGroup::Agents,
-            t_fmt(
-                L10nKey::AppCmdAgentLaunchTitle,
-                &[("name", agent.display_name())],
-            ),
         ));
     }
     if let Some(n) = action.strip_prefix("SelectWorkspace") {
@@ -2445,9 +2461,6 @@ pub(crate) fn lookup_bindings_by_key(
 }
 
 fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
-    if let Some(agent) = crate::ui::agent_launch::agent_for_launch_action(action) {
-        return Some(load_binding(keystroke, LaunchAgent { agent }, None, cx));
-    }
     Some(match action {
         "NewTab" => load_binding(keystroke, NewTab, None, cx),
         "NewWorkspace" => load_binding(keystroke, NewWorkspace, None, cx),
@@ -3320,7 +3333,7 @@ mod tests {
             for chord in spec.split_whitespace() {
                 let ks =
                     Keystroke::parse_with_os(chord, native_os()).expect("default chords parse");
-                if crate::legacy_terminal::input::is_function_key(&ks.key) {
+                if ks.key.strip_prefix('f').is_some_and(|n| matches!(n.parse::<u8>(), Ok(1..=24))) {
                     bound.push((action, chord));
                 }
             }
@@ -3621,26 +3634,6 @@ mod tests {
         } else {
             assert_eq!(default, "", "Ctrl+Shift+A is select-all off macOS");
         }
-
-        // Each agent's own launch is a slot of its own, and a key bound to it
-        // dispatches that agent.
-        let name =
-            crate::ui::agent_launch::launch_action_name(lyrel_core::core::cli_agent::CLIAgent::Pi);
-        effective
-            .iter_mut()
-            .find(|(action, _)| action == name)
-            .expect("every agent has a keymap slot")
-            .1 = "ctrl-alt-shift-c".to_string();
-        let mut keymap = gpui_kit::Keymap::default();
-        keymap.add_bindings(action_bindings(&effective));
-        let typed = [Keystroke::parse_with_os("ctrl-alt-shift-c", native_os()).unwrap()];
-        let context = [gpui_kit::KeyContext::parse("Terminal").unwrap()];
-        let hits = keymap.bindings_for_input(&typed, &context).0;
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].action().partial_eq(&LaunchAgent {
-            agent: lyrel_core::core::cli_agent::CLIAgent::Pi,
-        }));
-        assert_eq!(action_entry(name).0, CommandGroup::Agents);
     }
 }
 

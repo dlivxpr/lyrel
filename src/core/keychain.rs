@@ -1,4 +1,4 @@
-pub use lyrel_core::core::keychain::{
+pub use lyrel_foundation::core::keychain::{
     CredentialKind, CredentialRef, SERVICE_KEY_PASSPHRASE, SERVICE_PASSWORD, endpoint_account,
     key_account_from_contents,
 };

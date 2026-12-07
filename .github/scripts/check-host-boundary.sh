@@ -119,6 +119,8 @@ crates/lyrel-terminal/src/search.rs|.is_absolute()
 
 # Clipboard-image paste stages the bytes into the OS temp dir so an agent TUI
 # can be handed a path. Always `std::env::temp_dir()` on this machine.
+crates/lyrel-terminal/src/clipboard.rs|std::fs::create_dir_all
+crates/lyrel-terminal/src/clipboard.rs|std::fs::write
 crates/lyrel-terminal/src/paste.rs|std::fs::create_dir_all
 crates/lyrel-terminal/src/paste.rs|std::fs::write
 # The source side of a paste/drop upload into a remote pane: the paths the

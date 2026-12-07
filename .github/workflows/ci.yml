@@ -282,19 +282,8 @@ jobs:
           fi
           env -i PATH=/usr/bin:/bin "$LYREL_LEGACY_PYTHON" --version
           export LYREL_LEGACY_PYTHON
-          export LYREL_LEGACY_RELEASES="$RUNNER_TEMP/lyrel-legacy-releases"
-          for version in 0.5.0 0.5.2 0.5.4 0.5.6; do
-            fixture="$LYREL_LEGACY_RELEASES/v$version"
-            asset="lyrel-$version-macos-arm64.zip"
-            mkdir -p "$fixture"
-            curl --fail --silent --show-error --location --output "$fixture/$asset" "https://github.com/dlivxpr/lyrel/releases/download/v$version/$asset"
-            curl --fail --silent --show-error --location --output "$fixture/checksums.txt" "https://github.com/dlivxpr/lyrel/releases/download/v$version/checksums.txt"
-            (cd "$fixture" && grep -F " $asset" checksums.txt | shasum -a 256 -c -)
-          done
           target="${{ matrix.target }}"
           cargo build --locked --target "$target" -p lyrel-cli -p lyrel-client -p lyrel-holder -p lyrel-runtime
-          export LYREL_NEXT_CLI="$PWD/target/$target/debug/lyrel"
-          cargo test --locked --target "$target" -p lyrel-server --test legacy_releases -- --ignored --nocapture
 
       # 包装器保证每个测试进程启动前 ConPTY 三件套就位，这段保真行为只能在真实
       # Windows runner 上验证；Ubuntu preflight 里被 skip 的用例不算 Windows 证据。
@@ -324,7 +313,7 @@ jobs:
       - name: Build Linux headless (reuse verification)
         if: runner.os == 'Linux' && needs.preflight.outputs.reuse == 'true'
         timeout-minutes: 30
-        run: cargo build --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }}
+        run: cargo build --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support --target ${{ matrix.target }}
 
       # A binary that imports VCRUNTIME140.dll cannot start on a Windows
       # machine that has never installed the Visual C++ Redistributable — the
@@ -347,7 +336,6 @@ jobs:
           & ./.github/scripts/assert-no-vcruntime.ps1 `
             "target/${{ matrix.target }}/debug/lyrel-app.exe" `
             "target/${{ matrix.target }}/debug/lyrel.exe" `
-            "target/${{ matrix.target }}/debug/lyrel-server.exe" `
             "target/${{ matrix.target }}/debug/lyrel-updater.exe" `
             "target/${{ matrix.target }}/debug/lyrel-runtime.exe" `
             "target/${{ matrix.target }}/debug/lyrel-holder.exe"
@@ -390,7 +378,7 @@ jobs:
         shell: pwsh
         run: |
           $bins = @()
-          foreach ($name in @("lyrel-app.exe", "lyrel.exe", "lyrel-server.exe", "lyrel-updater.exe")) {
+          foreach ($name in @("lyrel-app.exe", "lyrel.exe", "lyrel-runtime.exe", "lyrel-holder.exe", "lyrel-updater.exe")) {
             $p = "target/${{ matrix.target }}/debug/$name"
             if (Test-Path $p) { $bins += $p }
           }
@@ -497,18 +485,18 @@ jobs:
           read -r -a pkg_args <<< "${{ needs.preflight.outputs.linux_packages }}"
           cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
-            --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support \
+            --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support \
             --target ${{ matrix.target }} --profile ci --no-tests=fail -E 'not binary(cli_e2e)'
 
       - name: Test Linux headless doctests
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' }}
         timeout-minutes: 15
-        run: cargo test --doc --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }}
+        run: cargo test --doc --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support --target ${{ matrix.target }}
 
       - name: Test Linux CLI end-to-end harness
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' }}
         timeout-minutes: 15
-        run: cargo test --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-core/gssapi,lyrel-core/remote-install,lyrel-core/test-support,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support,lyrel-protocol/test-support --target ${{ matrix.target }} --test cli_e2e
+        run: cargo test --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support --target ${{ matrix.target }} --test cli_e2e
 
       # There is deliberately no post-mortem step here, and that is worth
       # recording, because an earlier version of this file had one: on failure it
@@ -538,7 +526,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-head-${{ needs.preflight.outputs.heavy_key || github.run_id }}-server-musl-${{ matrix.target }}
       queue: max
-    name: lyrel-server musl (${{ matrix.target }})
+    name: lyrel-next musl (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -587,29 +575,29 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
-      # 单独构建 server，避免 GUI 的 feature 统一启用 GSSAPI；musl 无法
-      # 链接依赖系统 MIT/Heimdal Kerberos 的 libgssapi。
-      - name: Build static lyrel-server
-        run: cargo zigbuild --release --locked -p lyrel-server --target ${{ matrix.target }}
+      - name: Build static lyrel-runtime and lyrel-holder
+        run: cargo zigbuild --release --locked -p lyrel-runtime -p lyrel-holder --target ${{ matrix.target }}
         env:
           # simdutf 的可选 Ice Lake backend 与 Zig 的 evex512 目标属性不兼容。
           # 仅对 x86_64 musl 使用上游配置，保留 AVX2/SSE/scalar 运行时分派。
           CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
 
-      - name: Assert the binary is static
-        run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-server"
+      - name: Assert lyrel-runtime and lyrel-holder are static
+        run: |
+          bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-runtime"
+          bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-holder"
 
-      - name: Build static lyrel-runtime (with vendored Luau)
-        run: cargo zigbuild --release --locked -p lyrel-runtime --target ${{ matrix.target }}
-        env:
-          CXXFLAGS_x86_64_unknown_linux_musl: -DSIMDUTF_IMPLEMENTATION_ICELAKE=0
-
-      - name: Assert lyrel-runtime is static
-        run: bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-runtime"
-
-      - name: Record verified server provenance
+      - name: Pack verified Next musl archive
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "target/${{ matrix.target }}/release/lyrel-server" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
+        run: |
+          stage="$RUNNER_TEMP/next-stage-${{ matrix.target }}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/lyrel-runtime" "$stage/lyrel-runtime"
+          cp "target/${{ matrix.target }}/release/lyrel-holder" "$stage/lyrel-holder"
+          cp LICENSE "$stage/LICENSE.txt"
+          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
+          node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -633,7 +621,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-head-${{ needs.preflight.outputs.heavy_key || github.run_id }}-server-macos-${{ matrix.target }}
       queue: max
-    name: lyrel-server macOS (${{ matrix.target }})
+    name: lyrel-next macOS (${{ matrix.target }})
     runs-on: macos-15
     timeout-minutes: 45
     strategy:
@@ -659,9 +647,17 @@ jobs:
       - name: Verify the standalone macOS server
         run: bash .github/scripts/build-macos-server.sh
 
-      - name: Record verified server provenance
+      - name: Record verified Next macOS provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "target/${{ matrix.target }}/release/lyrel-server" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
+        run: |
+          stage="$RUNNER_TEMP/next-stage-${{ matrix.target }}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/lyrel-runtime" "$stage/lyrel-runtime"
+          cp "target/${{ matrix.target }}/release/lyrel-holder" "$stage/lyrel-holder"
+          cp LICENSE "$stage/LICENSE.txt"
+          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
+          node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

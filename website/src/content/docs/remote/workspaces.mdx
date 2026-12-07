@@ -6,9 +6,9 @@ sidebar:
 ---
 
 import { Aside } from '@astrojs/starlight/components';
-import { remoteServerName } from '../../../lib/documented-protocol.mjs';
+import { remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 
-普通 SSH 窗格只运行远端 Shell；**远程工作区**让远端 `lyrel-server` 提供整个工作区。文件和仓库留在原机器，不会自动同步到桌面。
+普通 SSH 窗格只运行远端 Shell；**远程工作区**让远端 `lyrel-runtime` 与 `lyrel-holder` 提供整个工作区。文件和仓库留在原机器，不会自动同步到桌面。
 
 <a id="connecting"></a>
 ## 连接
@@ -25,8 +25,8 @@ import { remoteServerName } from '../../../lib/documented-protocol.mjs';
 
 | 项目 | 说明 |
 |---|---|
-| Unix／WSL | <code>{'~/.local/share/lyrel/bin/' + remoteServerName}</code> |
-| Windows OpenSSH | 用户目录下的 <code>{'AppData\\Local\\lyrel\\bin\\' + remoteServerName + '.exe'}</code> 与配套 ConPTY |
+| Unix／WSL | <code>{'~/.local/share/lyrel/bin/' + remoteRuntimeName}</code> |
+| Windows OpenSSH | 用户目录下的 <code>{'AppData\\Local\\lyrel\\bin\\' + remoteRuntimeName + '.exe'}</code> 与配套 ConPTY |
 | 权限 | 安装到用户目录，无需 sudo |
 | 支持主机 | Linux x86-64／aarch64、Apple 芯片 macOS、x64 Windows OpenSSH |
 

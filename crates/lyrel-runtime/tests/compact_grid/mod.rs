@@ -2,10 +2,10 @@ use std::io::{BufRead, Read, Write};
 
 use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::holder::{Event, Position, Request, Response};
+use lyrel_wire::holder::{Event, Position, Request, Response, VERSION_V2};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Color, Launch, ResourceId, Size};
 use lyrel_wire::terminal::{
-    Cursor, HOLDER_VERSION, Placement, ResourceContent, Row, Style, Terminal,
+    Cursor, Placement, ResourceContent, Row, Style, Terminal,
 };
 use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::AnsiColor;
@@ -229,7 +229,7 @@ impl Reference {
         let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
         let replies = Replies::default();
         Self {
-            trace: endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap(),
+            trace: endpoint.connect(VERSION_V2, PRIVATE).unwrap(),
             through: Position::INITIAL,
             parser: Processor::default(),
             terminal: Crosswords::new(

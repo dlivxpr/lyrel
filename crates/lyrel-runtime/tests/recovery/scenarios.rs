@@ -1,7 +1,8 @@
 use super::*;
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
 use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
-use lyrel_wire::terminal::{HOLDER_VERSION, RecoveryReason, WriteOutcome};
+use lyrel_wire::holder::VERSION_V2;
+use lyrel_wire::terminal::{RecoveryReason, WriteOutcome};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 
 #[cfg(unix)]
@@ -149,7 +150,7 @@ impl Drop for RecoveryState {
             let Ok(endpoint) = serde_json::from_value::<Endpoint>(entry["endpoint"].clone()) else {
                 continue;
             };
-            let Ok(mut wire) = endpoint.connect(HOLDER_VERSION, PRIVATE) else {
+            let Ok(mut wire) = endpoint.connect(VERSION_V2, PRIVATE) else {
                 continue;
             };
             for owner in [target, owner].into_iter().flatten() {
@@ -204,7 +205,7 @@ fn holder(state: &Path, terminal: Terminal) -> (Wire, Writer) {
         })
         .unwrap();
     let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
-    let mut wire = endpoint.connect(HOLDER_VERSION, PRIVATE).unwrap();
+    let mut wire = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
     let owner = serde_json::from_value(catalog["owner"].clone()).unwrap();
     let Response::Claimed { writer, .. } = rpc(&mut wire, Request::Owner { owner }) else {
         panic!("expected authenticated Holder owner");

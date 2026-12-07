@@ -16,12 +16,9 @@ function graph() {
   return {
     packages: [
       { name: 'lyrel', features: {}, dependencies: [dep('rusqlite', 'dev'), dep('lyrel-updater')] },
-      { name: 'lyrel-server', dependencies: [workspaceDep('lyrel-core'), workspaceDep('lyrel-insights', 'dev')] },
       { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-wire'), workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), dep('clap')] },
-      { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-foundation', dependencies: [] },
       { name: 'lyrel-host', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), workspaceDep('lyrel-sftp')] },
-      { name: 'lyrel-protocol', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-conpty', dependencies: [] },
       { name: 'lyrel-wire', dependencies: [] },
       { name: 'lyrel-transport', dependencies: [workspaceDep('lyrel-wire'), dep('hmac')] },
@@ -45,9 +42,6 @@ function graph() {
     normal: new Map([
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
       ['lyrel-cli', new Set(['lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
-      ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
-      ['lyrel-core', new Set(['lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
-      ['lyrel-protocol', new Set(['lyrel-foundation'])],
       ['lyrel-foundation', new Set()],
       ['lyrel-host', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-sftp', 'rusqlite'])],
       ['lyrel-wire', new Set()],
@@ -66,7 +60,7 @@ function graph() {
       ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'lyrel-foundation', 'lyrel-host', 'wry'])],
       ['lyrel-insights', new Set(['lyrel-foundation', 'lyrel-host'])],
     ]),
-    headless: new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
+    headless: new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
   };
 }
 
@@ -113,25 +107,23 @@ test('flags a removed engine and an unclassified replacement workspace member', 
   ]);
 });
 
-test('rejects a transitive daemon dependency in the CLI and transitive insights in server', () => {
+test('rejects a transitive daemon dependency in the CLI', () => {
   const input = graph();
   input.normal.get('lyrel-cli').add('tokio');
-  input.normal.get('lyrel-server').add('lyrel-insights');
   const violations = check(input);
   assert.ok(violations.some(line => /lyrel-cli.*tokio/.test(line)), violations);
-  assert.ok(violations.some(line => /lyrel-server.*lyrel-insights/.test(line)), violations);
 });
 
 test('keeps content diff and its document decoders out of Host and CLI consumers', () => {
   const input = graph();
-  for (const consumer of ['lyrel-cli', 'lyrel-server', 'lyrel-protocol']) {
+  for (const consumer of ['lyrel-cli', 'lyrel-host', 'lyrel-foundation']) {
     input.normal.get(consumer).add('lyrel-content-diff');
   }
   input.normal.get('lyrel-content-diff').add('gpui-kit');
   assert.deepEqual(check(input), [
     'lyrel-cli reaches lyrel-content-diff through normal dependencies',
-    'lyrel-server reaches lyrel-content-diff through normal dependencies',
-    'lyrel-protocol reaches lyrel-content-diff through normal dependencies',
+    'lyrel-foundation reaches lyrel-content-diff through normal dependencies',
+    'lyrel-host reaches lyrel-content-diff through normal dependencies',
     'lyrel-content-diff reaches gpui-kit through normal dependencies',
   ]);
 });
@@ -147,21 +139,16 @@ test('ordinary CLI registry dependencies and renamed workspace edges pass', () =
   const input = graph();
   const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
   cli.dependencies[0].rename = 'wire';
-  const server = input.packages.find(pkg => pkg.name === 'lyrel-server');
-  server.dependencies[0].rename = 'daemon';
   assert.deepEqual(check(input), []);
 });
 
-test('a same-name external crate cannot replace either workspace production edge', () => {
+test('a same-name external crate cannot replace the CLI workspace production edge', () => {
   const input = graph();
   const cli = input.packages.find(pkg => pkg.name === 'lyrel-cli');
   cli.dependencies[0] = { ...workspaceDep('lyrel-wire'), path: path.resolve('elsewhere', 'lyrel-wire') };
-  const server = input.packages.find(pkg => pkg.name === 'lyrel-server');
-  server.dependencies[0] = { ...dep('lyrel-core'), source: 'registry+https://github.com/rust-lang/crates.io-index' };
   assert.deepEqual(check(input), [
     'lyrel-cli must depend on workspace lyrel-wire in production',
     'lyrel-cli declares a production dependency on lyrel-wire outside its workspace protocol boundary',
-    'lyrel-server must depend only on workspace lyrel-core in production; found: lyrel-core',
   ]);
 });
 
@@ -176,14 +163,14 @@ test('CLI cannot acquire another workspace crate even through an optional or tra
   ]);
 });
 
-test('core and protocol remain free of GPUI independently of the CLI and server feature selections', () => {
+test('foundation and host remain free of GPUI across all dependency kinds', () => {
   const input = graph();
-  input.normal.get('lyrel-core').add('gpui-fast');
-  const protocol = input.packages.find(pkg => pkg.name === 'lyrel-protocol');
-  protocol.dependencies.push({ ...dep('gpui-kit', 'dev', 'ui'), target: 'cfg(target_arch = "riscv64")' });
+  input.normal.get('lyrel-host').add('gpui-fast');
+  const foundation = input.packages.find(pkg => pkg.name === 'lyrel-foundation');
+  foundation.dependencies.push({ ...dep('gpui-kit', 'dev', 'ui'), target: 'cfg(target_arch = "riscv64")' });
   assert.deepEqual(check(input), [
-    'lyrel-protocol declares a dependency on GPUI framework gpui-kit',
-    'lyrel-core reaches gpui-fast through normal dependencies',
+    'lyrel-foundation declares a dependency on GPUI framework gpui-kit',
+    'lyrel-host reaches gpui-fast through normal dependencies',
   ]);
 });
 
@@ -220,14 +207,12 @@ test('permits Windows browser bindings and keeps wry in the editor', () => {
   assert.deepEqual(check(input), ['lyrel declares a direct production dependency on wry']);
 });
 
-test('keeps the server one edge deep and detects renamed direct GUI engine dependencies', () => {
+test('detects renamed direct GUI engine dependencies and removed updater feature', () => {
   const input = graph();
-  input.packages.find(pkg => pkg.name === 'lyrel-server').dependencies.push(dep('log'));
   const root = input.packages.find(pkg => pkg.name === 'lyrel');
   root.dependencies.push(dep('webview2-com', null, 'web_surface'));
   root.features.updater = [];
   const violations = check(input);
-  assert.ok(violations.some(line => /lyrel-server.*log/.test(line)), violations);
   assert.ok(violations.some(line => /lyrel.*webview2-com/.test(line)), violations);
   assert.ok(violations.some(line => /lyrel.*updater.*feature|lyrel.*feature.*updater/.test(line)), violations);
 });
@@ -389,11 +374,29 @@ test('forbids lyrel-cli from depending on lyrel-protocol, lyrel-core, or rio-vt 
   input.normal.get('lyrel-cli').add('rio-vt');
   const violations = check(input);
   for (const expected of [
-    'lyrel-cli declares a dependency on forbidden legacy crate lyrel-protocol',
-    'lyrel-cli declares a dependency on forbidden legacy crate lyrel-core',
+    'lyrel-cli declares a dependency on retired legacy crate lyrel-protocol',
+    'lyrel-cli declares a dependency on retired legacy crate lyrel-core',
     'lyrel-cli declares a dependency on forbidden legacy crate rio-vt',
     'lyrel-cli reaches lyrel-protocol through normal dependencies',
     'lyrel-cli reaches rio-vt through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('bans re-introducing retired legacy crates anywhere and bans client rio-vt production deps', () => {
+  const input = graph();
+  input.packages.push({ name: 'lyrel-server', dependencies: [], manifest_path: manifestPath('lyrel-server') });
+  const root = input.packages.find(pkg => pkg.name === 'lyrel');
+  root.dependencies.push(dep('rio-vt'));
+  root.dependencies.push(dep('lyrel-core', 'dev'));
+  input.normal.get('lyrel').add('rio-vt');
+  const violations = check(input);
+  for (const expected of [
+    'Unexpected workspace member: lyrel-server',
+    'lyrel declares a dependency on retired legacy crate lyrel-core',
+    'lyrel declares a direct production dependency on rio-vt',
+    'lyrel reaches rio-vt through normal dependencies',
   ]) {
     assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
   }

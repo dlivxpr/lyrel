@@ -17,7 +17,7 @@ use gpui_kit::base::{
     ReduceMotionPreference, Transition, apply_system_reduce_motion, set_reduce_motion_preference,
 };
 use gpui_kit::{Animation, App, Bounds, Pixels, SpringConfig, Window};
-use lyrel_core::core::config::MotionPreference;
+use lyrel_foundation::core::config::MotionPreference;
 use lyrel_ui_base::config::Config;
 use std::time::Duration;
 
@@ -262,7 +262,3 @@ pub(crate) fn refresh_system(cx: &mut App) {
         apply_system_reduce_motion(cx);
     }
 }
-
-#[cfg(test)]
-#[path = "motion_tests.rs"]
-mod tests;

@@ -451,10 +451,10 @@ for (const page of contentPages) {
 
 console.log('\n[11] Published protocol versions');
 {
-  const daemonSource = new URL('../../crates/lyrel-protocol/src/daemon/', import.meta.url);
-  const control = readProtocolVersion(fs.readFileSync(new URL('control.rs', daemonSource), 'utf8'), 'CONTROL_VERSION');
-  const pane = readProtocolVersion(fs.readFileSync(new URL('protocol.rs', daemonSource), 'utf8'), 'PROTOCOL_VERSION');
-  const serverName = `lyrel-server-c${control}p${pane}`;
+  const wireSource = new URL('../../crates/lyrel-wire/src/', import.meta.url);
+  const push = readProtocolVersion(fs.readFileSync(new URL('push.rs', wireSource), 'utf8'), 'VERSION');
+  const holder = readProtocolVersion(fs.readFileSync(new URL('holder.rs', wireSource), 'utf8'), 'VERSION_V2');
+  const runtimeName = 'lyrel-runtime';
   const protocolRoutes = new Set(['/developers/architecture/', '/developers/protocol/', '/remote/workspaces/', '/cli/reference/']);
   const previousFailures = failures;
 
@@ -470,24 +470,20 @@ console.log('\n[11] Published protocol versions');
       case '/developers/protocol/': {
         const protocolPage = page.route === '/developers/protocol/';
         const column = protocolPage ? 2 : 1;
-        for (const [dialect, version] of [['control', control], ['pane', pane]]) {
+        for (const [dialect, version] of [['push', push], ['holder', holder]]) {
           const row = body.find('table tr').filter((_, el) => $(el).children('td').first().text() === dialect);
           check(row.length === 1 && row.children('td').eq(column).text() === version,
             `${label}: expected the current ${dialect} version ${version}`);
         }
-        check(code.includes(serverName), `${label}: missing current server name ${serverName}`);
+        check(code.includes(runtimeName), `${label}: missing current runtime name ${runtimeName}`);
         if (protocolPage) {
-          check(code.includes(`${serverName}.exe`), `${label}: missing current Windows server name ${serverName}.exe`);
-          const example = body.find('code').filter((_, el) => $(el).text().includes('speaks protocol v18, this build speaks v19'));
-          const historicalLabel = page.locale === 'en' ? 'Historical example' : '历史示例';
-          check(example.length === 1 && example.parent().text().includes(historicalLabel),
-            `${label}: the older version-refusal example must be marked historical`);
+          check(code.includes(`${runtimeName}.exe`), `${label}: missing current Windows runtime name ${runtimeName}.exe`);
         }
         break;
       }
       case '/remote/workspaces/':
-        check(code.includes(`~/.local/share/lyrel/bin/${serverName}`), `${label}: missing current Unix/WSL install path`);
-        check(code.includes(`AppData\\Local\\lyrel\\bin\\${serverName}.exe`), `${label}: missing current Windows install path`);
+        check(code.includes(`~/.local/share/lyrel/bin/${runtimeName}`), `${label}: missing current Unix/WSL install path`);
+        check(code.includes(`AppData\\Local\\lyrel\\bin\\${runtimeName}.exe`), `${label}: missing current Windows install path`);
         break;
       case '/cli/reference/': {
         const href = `${localeBase(page.locale)}/developers/protocol/#current-versions`;
@@ -497,7 +493,7 @@ console.log('\n[11] Published protocol versions');
     }
   }
   if (failures === previousFailures) {
-    ok(`checked protocol references in both locales against control ${control}, pane ${pane}, and ${serverName}`);
+    ok(`checked protocol references in both locales against push ${push}, holder ${holder}, and ${runtimeName}`);
   }
 }
 

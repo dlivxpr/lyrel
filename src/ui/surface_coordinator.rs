@@ -167,7 +167,7 @@ pub(crate) fn popup_menu_open_for_window(id: WindowId, cx: &mut App) -> bool {
 /// closes or is dropped.
 fn notify_live_apps(cx: &mut App) {
     cx.defer(|cx| {
-        let apps: Vec<_> = crate::ui::windows::WindowRegistry::live_apps(cx).collect();
+        let apps = crate::ui::windows::WindowRegistry::live_apps(cx);
         for app in apps {
             app.update(cx, |app, cx| app.sync_browser_surfaces(cx));
         }

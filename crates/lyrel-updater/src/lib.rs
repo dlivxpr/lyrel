@@ -40,8 +40,6 @@ pub const HEALTH_FILE_ARG: &str = "--update-health-file";
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-const LEGACY_NEXT_ENDPOINT_FILE: &str = "terminal-runtime-v1.json";
 
 /// Candidate local Next runtime state directories for the current configuration.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -65,7 +63,6 @@ fn next_runtime_state_dirs() -> Vec<PathBuf> {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn has_runtime_endpoint(state_dir: &Path) -> bool {
     state_dir.join(PUSH_ENDPOINT_FILE).is_file()
-        || state_dir.join(LEGACY_NEXT_ENDPOINT_FILE).is_file()
 }
 
 /// Verifies that the Next `lyrel-runtime` serving `state_dir` accepts a
@@ -76,15 +73,12 @@ pub fn check_runtime_health(state_dir: &Path) -> Result<(), String> {
 
     let response = match lyrel_client::PushClient::connect(state_dir) {
         Ok(mut client) => client.request(ClientRequest::List),
-        Err(push_err) => match lyrel_client::Client::connect(state_dir) {
-            Ok(mut client) => client.request(ClientRequest::List),
-            Err(legacy_err) => {
-                return Err(format!(
-                    "connecting to Next runtime at {}: {push_err} (fallback: {legacy_err})",
-                    state_dir.display()
-                ));
-            }
-        },
+        Err(push_err) => {
+            return Err(format!(
+                "connecting to Next runtime at {}: {push_err}",
+                state_dir.display()
+            ));
+        }
     };
     match response {
         Ok(ClientResponse::Listed(_)) => Ok(()),
@@ -110,12 +104,9 @@ pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
 
     let response = match lyrel_client::PushClient::connect(state_dir) {
         Ok(mut client) => client.request(ClientRequest::Handover),
-        Err(_) => match lyrel_client::Client::connect(state_dir) {
-            Ok(mut client) => client.request(ClientRequest::Handover),
-            // A stale endpoint file left by a previously exited runtime does
-            // not hold any live runtime process.
-            Err(_) => return Ok(false),
-        },
+        // A stale endpoint file left by a previously exited runtime does
+        // not hold any live runtime process.
+        Err(_) => return Ok(false),
     };
 
     match response {

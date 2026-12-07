@@ -167,7 +167,7 @@ fn managed_remote_retains_foreground_grid_history_and_control() {
         ClientResponse::Transferred { .. }
     ));
     remote_shell(&format!(
-        "while test -e '{state}/terminal-runtime-v1.json'; do sleep 0.02; done"
+        "while test -e '{state}/terminal-runtime-v2.json'; do sleep 0.02; done"
     ));
     start();
     let mut resumed = await_managed();
@@ -272,7 +272,7 @@ fn handover(state: &Path) {
             .unwrap(),
         ClientResponse::Transferred { .. }
     ));
-    same_host_wait(|| (!state.join(lyrel_transport::ENDPOINT).exists()).then_some(()));
+    same_host_wait(|| (!state.join(lyrel_transport::PUSH_ENDPOINT).exists()).then_some(()));
 }
 
 #[test]
@@ -282,14 +282,14 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let state = temp.path().join("next");
     let mut first = LocalRuntime::start(&state);
     let (a, mut original, pid) = bare_job(&state);
-    let source = Endpoint::runtime(&state).unwrap();
+    let source = Endpoint::push_runtime(&state).unwrap();
     handover(&state);
     let mut second = LocalRuntime::start(&state);
     let (b, mut replacement, pid_b) = bare_job(&state);
     assert_ne!(a, b);
     assert_ne!(pid, pid_b);
     let mut current = local_client(&state);
-    let mut wrong = Endpoint::runtime(&state)
+    let mut wrong = Endpoint::push_runtime(&state)
         .unwrap()
         .connect(CLIENT_VERSION, PUBLIC)
         .unwrap();
@@ -514,7 +514,7 @@ fn release_sftp_and_wait_for_handover(
         transfer.join().unwrap(),
         ClientResponse::Transferred { .. }
     ));
-    same_host_wait(|| (!state.join(lyrel_transport::ENDPOINT).exists()).then_some(()));
+    same_host_wait(|| (!state.join(lyrel_transport::PUSH_ENDPOINT).exists()).then_some(()));
 }
 
 #[test]
@@ -586,13 +586,13 @@ fn desktop_writer_rereads_after_losing_a_successful_save_reply() {
     };
     remote_shell(&format!("printf baseline > '{}'", target.path));
 
-    let real = Endpoint::runtime(&state).unwrap();
+    let real = Endpoint::push_runtime(&state).unwrap();
     let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let bridge = Endpoint {
         address: relay.local_addr().unwrap(),
         key: real.key,
     };
-    let client_state = temp.path().join(lyrel_transport::ENDPOINT);
+    let client_state = temp.path().join(lyrel_transport::PUSH_ENDPOINT);
     std::fs::write(&client_state, serde_json::to_vec(&bridge).unwrap()).unwrap();
     let fixture = std::thread::spawn(move || {
         fn frame(source: &mut TcpStream) -> Vec<u8> {
@@ -913,7 +913,7 @@ fn managed_save_reconciles_lost_confirmation_and_external_change_across_upgrades
             "nohup '{runtime}' '{state}' </dev/null >'{dir}/runtime.log' 2>&1 &"
         ));
         remote_shell(&format!(
-            "timeout 5 sh -c 'while test ! -e \"{state}/terminal-runtime-v1.json\"; do sleep 0.02; done'"
+            "timeout 5 sh -c 'while test ! -e \"{state}/terminal-runtime-v2.json\"; do sleep 0.02; done'"
         ));
     };
     let dial =
@@ -959,7 +959,7 @@ fn managed_save_reconciles_lost_confirmation_and_external_change_across_upgrades
             ClientResponse::Transferred { .. }
         ));
         remote_shell(&format!(
-            "timeout 5 sh -c 'while test -e \"{state}/terminal-runtime-v1.json\"; do sleep 0.02; done'"
+            "timeout 5 sh -c 'while test -e \"{state}/terminal-runtime-v2.json\"; do sleep 0.02; done'"
         ));
         if conflict {
             remote_shell(&format!("printf independent > '{dir}/file'"));

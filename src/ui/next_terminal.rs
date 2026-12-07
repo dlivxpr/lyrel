@@ -258,7 +258,7 @@ impl NextTerminal {
     pub(crate) fn bare_files(
         &self,
     ) -> Option<(
-        &crate::daemon::protocol::NativeSshSpec,
+        &lyrel_foundation::ssh_spec::NativeSshSpec,
         &lyrel_wire::terminal::SshHost,
     )> {
         let Route::Bare { spec, host } = &self.route else {
@@ -906,7 +906,7 @@ pub(crate) fn launch(
 ) -> anyhow::Result<Launch> {
     let (program, args) = shell.unwrap_or_else(|| {
         #[cfg(windows)]
-        let program = lyrel_core::core::shells::windows_default_shell().to_owned();
+        let program = lyrel_foundation::core::shells::windows_default_shell().to_owned();
         #[cfg(not(windows))]
         let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (program, Vec::new())

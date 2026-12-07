@@ -147,17 +147,6 @@ Filename: "{app}\lyrel-app.exe"; Parameters: "--register-explorer-menu"; Tasks: 
 Filename: "{app}\lyrel-app.exe"; Description: "{cm:LaunchProgram,lyrel}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-; Stop the daemon before the uninstaller deletes lyrel-app.exe — the running daemon
-; is the locked image of that file, so removing it fails otherwise. Naming {app}
-; widens the stop the same way PrepareToInstall's does: ConPTY hosts orphaned by
-; a daemon that never got to shut down keep the installed images open, and their
-; DeleteFile fails an uninstall exactly as it fails an upgrade. (The stop excludes
-; the calling process itself, so the binary running this step is safe.) This runs
-; at the start of uninstallation, before any files are removed. The installed
-; binary is this version, which understands the flags; runhidden suppresses any
-; flash and the call returns without opening a window. RunOnceId keys the entry
-; so a repeated uninstall doesn't run it twice.
-Filename: "{app}\lyrel-app.exe"; Parameters: "--stop-daemon --update-install-dir ""{app}"""; Flags: runhidden waituntilterminated; RunOnceId: "StopDaemon"
 ; Unconditional, and deliberately not gated on the task: an install that had the
 ; menu registered and was later upgraded without the box ticked still holds the
 ; keys, and verbs pointing at a deleted exe are worse than a no-op. Removing keys
@@ -274,12 +263,9 @@ begin
     Result := 'The ConPTY runtime at "' + RuntimeDir + '" is incomplete or damaged. Close Lyrel and remove this version directory before retrying.';
     exit;
   end;
-  Args := '--stop-daemon --leave-legacy-conpty --update-install-dir "' + Dir + '"';
-  Log('Starting installation replacement preflight: ' + Args);
-  ExtractTemporaryFile('lyrel-app.exe');
-  if not Exec(ExpandConstant('{tmp}\lyrel-app.exe'), Args, '',
-              SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
-    Result := 'Could not prepare the lyrel installation for replacement. Close applications using files in "' + Dir + '" and try again.';
+  ; Versioned Next helpers (server\next\<version>\lyrel-{runtime,holder}.exe)
+  ; live in generation-isolated directories excluded from CloseApplications so
+  ; live Holders survive upgrades without image-lock conflicts.
 end;
 
 (* Take {app} back out of the user's PATH.

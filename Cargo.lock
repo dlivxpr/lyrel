@@ -809,7 +809,7 @@ dependencies = [
  "anyhow",
  "arrayvec",
  "log",
- "nom 8.0.0",
+ "nom",
  "num-rational",
  "v_frame",
 ]
@@ -909,26 +909,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
 dependencies = [
  "serde",
-]
-
-[[package]]
-name = "bindgen"
-version = "0.71.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f58bf3d7db68cfbac37cfc485a8d711e87e064c3d0fe0435b92f7a407f9d6b3"
-dependencies = [
- "bitflags 2.13.2",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.3",
- "shlex 1.3.0",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -1373,7 +1353,7 @@ dependencies = [
  "find-msvc-tools",
  "jobserver",
  "libc",
- "shlex 2.0.1",
+ "shlex",
 ]
 
 [[package]]
@@ -1381,15 +1361,6 @@ name = "cesu8"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
-
-[[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom 7.1.3",
-]
 
 [[package]]
 name = "cfg-expr"
@@ -1504,17 +1475,6 @@ dependencies = [
  "crypto-common 0.2.2",
  "inout 0.2.2",
  "zeroize",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
-dependencies = [
- "glob",
- "libc",
- "libloading 0.8.9",
 ]
 
 [[package]]
@@ -6208,27 +6168,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libgssapi"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e440a6151f5ef06571612e4121709aed90cfc0c40f8161f9090c71656758086d"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "libgssapi-sys",
-]
-
-[[package]]
-name = "libgssapi-sys"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5103ac4557eacd36ff678b654b943f8966d3db9688fbd180a0b4c5464759ce17"
-dependencies = [
- "bindgen",
- "pkg-config",
-]
-
-[[package]]
 name = "libloading"
 version = "0.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6451,14 +6390,12 @@ dependencies = [
  "lyrel-client",
  "lyrel-conpty",
  "lyrel-content-diff",
- "lyrel-core",
  "lyrel-document",
  "lyrel-foundation",
  "lyrel-host",
  "lyrel-insights",
  "lyrel-luau",
  "lyrel-markdown-editor",
- "lyrel-protocol",
  "lyrel-terminal",
  "lyrel-test-support",
  "lyrel-transport",
@@ -6479,8 +6416,6 @@ dependencies = [
  "regex",
  "resvg 0.49.0",
  "rio-graphics",
- "rio-unicode",
- "rio-vt",
  "rusqlite 0.42.0",
  "semver",
  "serde",
@@ -6601,51 +6536,6 @@ dependencies = [
  "ttf-parser",
  "wuff",
  "zip 9.9.0",
-]
-
-[[package]]
-name = "lyrel-core"
-version = "0.5.6"
-dependencies = [
- "anyhow",
- "async_zip",
- "base64 0.23.1",
- "core-foundation 0.10.1",
- "getrandom 0.4.3",
- "image",
- "libc",
- "libgssapi",
- "log",
- "lyrel-conpty",
- "lyrel-core",
- "lyrel-foundation",
- "lyrel-protocol",
- "lyrel-sftp",
- "lyrel-test-support",
- "md5",
- "memchr",
- "miniz_oxide 0.9.1",
- "png 0.18.1",
- "portable-pty",
- "rio-graphics",
- "rio-unicode",
- "rio-vt",
- "rusqlite 0.43.0",
- "russh",
- "russh-sftp",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smol",
- "sysinfo 0.40.4",
- "system-configuration 0.8.0",
- "system-configuration-sys",
- "tempfile",
- "tokio",
- "ureq",
- "uuid",
- "windows-sys 0.61.2",
- "winreg 0.56.0",
 ]
 
 [[package]]
@@ -6825,37 +6715,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lyrel-protocol"
-version = "0.5.6"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "getrandom 0.4.3",
- "gix-discover",
- "hmac 0.13.0",
- "http",
- "ignore",
- "libc",
- "log",
- "lyrel-foundation",
- "memchr",
- "notify",
- "regex",
- "rio-grapheme-width",
- "rio-unicode",
- "rio-vt",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "smallvec",
- "smol",
- "tempfile",
- "toml_edit 0.25.21+spec-1.1.0",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "lyrel-runtime"
 version = "0.5.6"
 dependencies = [
@@ -6884,25 +6743,6 @@ dependencies = [
  "tempfile",
  "tern-sdk",
  "tokio",
- "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "lyrel-server"
-version = "0.5.6"
-dependencies = [
- "chrono",
- "libc",
- "lyrel-core",
- "lyrel-insights",
- "lyrel-test-support",
- "png 0.18.1",
- "serde",
- "serde_json",
- "socket2",
- "sysinfo 0.40.4",
- "tempfile",
  "uuid",
  "windows-sys 0.61.2",
 ]
@@ -6953,10 +6793,12 @@ dependencies = [
 name = "lyrel-test-support"
 version = "0.5.6"
 dependencies = [
+ "anyhow",
  "fs2",
  "libc",
- "lyrel-conpty",
- "lyrel-core",
+ "lyrel-client",
+ "lyrel-transport",
+ "lyrel-wire",
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
@@ -7377,12 +7219,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "minimal-lexical"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
-
-[[package]]
 name = "miniz_oxide"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7614,16 +7450,6 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
-
-[[package]]
-name = "nom"
-version = "7.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
-dependencies = [
- "memchr",
- "minimal-lexical",
-]
 
 [[package]]
 name = "nom"
@@ -9155,16 +8981,6 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
-
-[[package]]
-name = "prettyplease"
-version = "0.2.37"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "479ca8adacdd7ce8f1fb39ce9ecccbfe93a3f1344b3d0d97f20bc0196208f62b"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "primefield"
@@ -11061,12 +10877,6 @@ dependencies = [
 
 [[package]]
 name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
-
-[[package]]
-name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
@@ -12005,7 +11815,6 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

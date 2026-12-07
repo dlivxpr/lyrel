@@ -11,8 +11,9 @@ const contentDiff = 'lyrel-content-diff';
 // and the shell is its only consumer. It is excluded from the headless build
 // with the other desktop-only packages.
 const desktopMembers = ['lyrel', 'lyrel-updater', 'lyrel-ui-base', 'lyrel-markdown-editor', terminal, editor, contentDiff];
+const retiredLegacyCrates = ['lyrel-protocol', 'lyrel-core', 'lyrel-server'];
 const workspaceMembers = new Set([
-  'lyrel-foundation', 'lyrel-host', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli',
+  'lyrel-foundation', 'lyrel-host', 'lyrel-cli',
   'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau',
   'lyrel-conpty', 'lyrel-sftp',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
@@ -20,37 +21,35 @@ const workspaceMembers = new Set([
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
-const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-server', 'lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'lyrel-host', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-foundation', 'lyrel-host', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
 const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
 const cliAllowedDirectWorkspaceDeps = new Set(['lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-luau']);
 const cliAllowedTransitiveWorkspaceDeps = new Set(['lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport', 'lyrel-luau']);
 const l1KernelCrates = ['lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp'];
-const cliForbiddenAllKinds = ['lyrel-protocol', 'lyrel-core', 'rio-vt'];
+const cliForbiddenAllKinds = [...retiredLegacyCrates, 'rio-vt'];
+const clientNoRioVtCrates = ['lyrel', 'lyrel-cli', terminal, 'lyrel-client'];
 const forbidden = {
-  'lyrel': [...l1KernelCrates],
-  'lyrel-cli': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'rio-vt', 'lyrel-conpty', 'lyrel-sftp', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
-  'lyrel-server': ['lyrel-insights', contentDiff],
-  'lyrel-core': [],
-  'lyrel-protocol': [contentDiff],
-  'lyrel-foundation': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', terminal, 'lyrel-client', contentDiff, 'rio-vt'],
-  'lyrel-host': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', terminal, contentDiff, 'rio-vt'],
-  'lyrel-wire': ['lyrel-foundation', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty', 'hmac'],
-  'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'rio-vt', 'portable-pty'],
-  'lyrel-client': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-conpty', 'rio-vt', 'portable-pty'],
-  'lyrel-holder': ['lyrel-runtime', 'lyrel-client', 'lyrel-protocol', 'lyrel-core', 'rio-vt'],
-  'lyrel-runtime': ['lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'portable-pty'],
-  'lyrel-sftp': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-server', terminal, 'lyrel-client', contentDiff, 'rio-vt'],
-  'lyrel-updater': [...l1KernelCrates, 'lyrel-core', 'lyrel-protocol', 'lyrel-server', 'rio-vt'],
-  'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-transport', 'lyrel-tsp', 'portable-pty'],
-  'lyrel-tsp': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
-  'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-core', 'lyrel-protocol', 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
-  [contentDiff]: ['gpui-kit', 'lyrel-protocol', 'lyrel-core'],
-  'lyrel-ui-base': ['lyrel', 'lyrel-core', 'lyrel-protocol', terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
-  [terminal]: ['lyrel', 'lyrel-core', 'lyrel-protocol', 'rio-vt', editor, ...editorEngines],
+  'lyrel': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt'],
+  'lyrel-cli': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt', 'lyrel-conpty', 'lyrel-sftp', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
+  'lyrel-foundation': [...l1KernelCrates, ...retiredLegacyCrates, terminal, 'lyrel-client', contentDiff, 'rio-vt'],
+  'lyrel-host': [...l1KernelCrates, ...retiredLegacyCrates, terminal, contentDiff, 'rio-vt'],
+  'lyrel-wire': ['lyrel-foundation', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'rio-vt', 'portable-pty', 'hmac'],
+  'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'rio-vt', 'portable-pty'],
+  'lyrel-client': [...l1KernelCrates, ...retiredLegacyCrates, 'lyrel-conpty', 'rio-vt', 'portable-pty'],
+  'lyrel-holder': ['lyrel-runtime', 'lyrel-client', ...retiredLegacyCrates, 'rio-vt'],
+  'lyrel-runtime': ['lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'portable-pty'],
+  'lyrel-sftp': [...l1KernelCrates, ...retiredLegacyCrates, terminal, 'lyrel-client', contentDiff, 'rio-vt'],
+  'lyrel-updater': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt'],
+  'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-tsp', 'portable-pty'],
+  'lyrel-tsp': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
+  'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
+  [contentDiff]: ['gpui-kit', ...retiredLegacyCrates],
+  'lyrel-ui-base': ['lyrel', ...retiredLegacyCrates, terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
+  [terminal]: ['lyrel', ...retiredLegacyCrates, 'rio-vt', editor, ...editorEngines],
   // The Markdown image proxy resolver is injected by the desktop shell, so
   // the workbench links none of the installer's archive machinery.
-  [editor]: [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel', terminal, 'async_zip'],
-  'lyrel-insights': [...l1KernelCrates, 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel', terminal, editor, 'async_zip'],
+  [editor]: [...l1KernelCrates, ...retiredLegacyCrates, 'lyrel', terminal, 'async_zip'],
+  'lyrel-insights': [...l1KernelCrates, ...retiredLegacyCrates, 'lyrel', terminal, editor, 'async_zip'],
 };
 const shellEngines = [
   'rusqlite', 'rusty-leveldb', 'aes-gcm', ...editorEngines, 'lsp-types', 'tree-sitter',
@@ -70,6 +69,14 @@ function graphViolations(packages, normal, headless) {
     if (dependencies.some(dep => dep.name === 'lyrel-test-support' && dep.kind !== 'dev')) {
       violations.push(`${name} declares a non-dev dependency on lyrel-test-support`);
     }
+    for (const dep of dependencies) {
+      if (retiredLegacyCrates.includes(dep.name)) {
+        violations.push(`${name} declares a dependency on retired legacy crate ${dep.name}`);
+      }
+    }
+    if (clientNoRioVtCrates.includes(name) && dependencies.some(dep => dep.name === 'rio-vt' && dep.kind === null)) {
+      violations.push(`${name} declares a direct production dependency on rio-vt`);
+    }
   }
   // Check declarations independently of the selected Cargo target matrix. A
   // registry or foreign path can advertise the same name as a workspace crate.
@@ -77,7 +84,7 @@ function graphViolations(packages, normal, headless) {
     dependency.path != null && path.relative(path.dirname(byName.get(name).manifest_path), dependency.path) === '';
   const cliAllDeps = byName.get('lyrel-cli').dependencies;
   for (const dep of cliAllDeps) {
-    if (cliForbiddenAllKinds.includes(dep.name)) {
+    if (cliForbiddenAllKinds.includes(dep.name) && !retiredLegacyCrates.includes(dep.name)) {
       violations.push(`lyrel-cli declares a dependency on forbidden legacy crate ${dep.name}`);
     }
   }
@@ -97,13 +104,9 @@ function graphViolations(packages, normal, headless) {
       violations.push(`lyrel-cli declares a production dependency on ${dep.name} outside its workspace protocol boundary`);
     }
   }
-  const server = byName.get('lyrel-server').dependencies.filter(dep => dep.kind === null);
-  if (server.length === 0 || !server.every(dep => isWorkspaceEdge(dep, 'lyrel-core'))) {
-    violations.push(`lyrel-server must depend only on workspace lyrel-core in production; found: ${server.map(dep => dep.name).join(', ') || '(none)'}`);
-  }
   for (const name of guiFreeRoots) {
     for (const dep of byName.get(name).dependencies) {
-      if (gpuiFrameworks.has(dep.name) && (dep.kind === null || name === 'lyrel-core' || name === 'lyrel-protocol' || name === 'lyrel-foundation' || name === 'lyrel-host')) {
+      if (gpuiFrameworks.has(dep.name) && (dep.kind === null || name === 'lyrel-foundation' || name === 'lyrel-host')) {
         violations.push(`${name} declares a dependency on GPUI framework ${dep.name}`);
       }
     }
@@ -138,7 +141,7 @@ function graphViolations(packages, normal, headless) {
   // the desktop shell; enabling lyrel-host's installer feature would compile
   // the downloader back into the editor's dependency graph.
   for (const dependency of byName.get(editor).dependencies) {
-    if ((dependency.name === 'lyrel-host' || dependency.name === 'lyrel-core') && dependency.features?.includes('remote-install')) {
+    if (dependency.name === 'lyrel-host' && dependency.features?.includes('remote-install')) {
       violations.push(`${editor} must not enable the remote-install feature on ${dependency.name}`);
     }
   }

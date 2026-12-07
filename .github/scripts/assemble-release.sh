@@ -24,10 +24,6 @@ EXPECTED=(
   "lyrel-$VERSION-macos-arm64.zip"
   "lyrel-$VERSION-windows-x86_64-setup.exe"
   "lyrel-$VERSION-windows-x86_64.zip"
-  lyrel-server-linux-aarch64-musl
-  lyrel-server-linux-x86_64-musl
-  lyrel-server-macos-aarch64
-  lyrel-server-windows-x86_64.zip
   lyrel-next-linux-aarch64-musl.zip
   lyrel-next-linux-x86_64-musl.zip
   lyrel-next-macos-aarch64.zip

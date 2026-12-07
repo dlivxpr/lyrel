@@ -22,7 +22,7 @@ use gpui_kit::{
     AnimationExt as _, AnyElement, App, Context, Div, ElementId, FontWeight, Hsla, Pixels,
     TestSupportExt as _, Window, div, prelude::*, px,
 };
-use lyrel_core::core::config::NotificationPosition;
+use lyrel_foundation::core::config::NotificationPosition;
 
 /// Retained visual snapshot of a floating connection notice used only during
 /// its `NOTICE_EXIT_MS` downward fade-out after dismissal or resolution.

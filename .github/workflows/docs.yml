@@ -11,14 +11,12 @@ on:
     branches: [main]
     paths:
       - 'website/**'
-      - 'crates/lyrel-protocol/src/daemon/control.rs'
-      - 'crates/lyrel-protocol/src/daemon/protocol.rs'
+      - 'crates/lyrel-wire/src/**'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
       - 'website/**'
-      - 'crates/lyrel-protocol/src/daemon/control.rs'
-      - 'crates/lyrel-protocol/src/daemon/protocol.rs'
+      - 'crates/lyrel-wire/src/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 

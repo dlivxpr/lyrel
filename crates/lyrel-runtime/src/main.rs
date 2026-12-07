@@ -34,7 +34,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bare::Bare;
 use local::Local;
-use lyrel_transport::{ENDPOINT, Endpoint, PUBLIC, PUSH_ENDPOINT, PublicEndpoints};
+use lyrel_transport::{Endpoint, PUSH_ENDPOINT};
 use lyrel_wire::holder::{Decision, Request, Response, TRANSFER_FILE};
 use lyrel_wire::terminal::{
     CLIENT_VERSION, ClientRequest, ClientResponse, Frame, Launch, Process, RecoveryIssue, Row,
@@ -595,38 +595,6 @@ fn written(response: Response) -> Result<ClientResponse> {
     Ok(ClientResponse::Written(outcome))
 }
 
-fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
-    let id = Uuid::new_v4();
-    let mut view = None;
-    let serve = || -> Result<()> {
-        let mut wire = endpoint.accept(stream, CLIENT_VERSION, PUBLIC)?;
-        wire.idle_read()?;
-        loop {
-            let request = wire.recv::<ClientRequest>()?;
-            let shutdown = matches!(request, ClientRequest::Shutdown);
-            runtime.operations.fetch_add(1, Ordering::AcqRel);
-            let response = runtime
-                .handle(id, &mut view, request)
-                .unwrap_or_else(|error| {
-                    Runtime::error("TerminalOperationFailed", format!("{error:#}"))
-                });
-            let stop = shutdown && matches!(response, ClientResponse::Done);
-            let result = wire.send(&response);
-            runtime.operations.fetch_sub(1, Ordering::AcqRel);
-            if stop {
-                runtime.stopping.store(true, Ordering::Release);
-            }
-            result?;
-            if stop {
-                return Ok(());
-            }
-        }
-    };
-    let _ = (serve)();
-    runtime.release(id, view.as_ref());
-    runtime.clients.fetch_sub(1, Ordering::AcqRel);
-}
-
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let root = PathBuf::from(
@@ -653,9 +621,6 @@ fn run() -> Result<()> {
     );
     let mut lock = Some(store::lock(&root)?);
     let root = root.canonicalize()?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
-    let endpoint = Endpoint::new(listener.local_addr()?);
     let push_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     push_listener.set_nonblocking(true)?;
     let push_endpoint = Endpoint::new(push_listener.local_addr()?);
@@ -854,7 +819,7 @@ fn run() -> Result<()> {
         limit,
         retained_bytes,
         reliable_bytes: env_limit("LYREL_NEXT_RELIABLE_BYTES", 4096, 512..=8192)?,
-        endpoint: endpoint.clone(),
+        endpoint: push_endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
         patches: Mutex::new(patches),
@@ -890,18 +855,9 @@ fn run() -> Result<()> {
         }
     }
     store::write(&runtime.root, PUSH_ENDPOINT, &push_endpoint)?;
-    store::write(
-        &runtime.root,
-        ENDPOINT,
-        &PublicEndpoints {
-            legacy: endpoint.clone(),
-            push: Some(push_endpoint.clone()),
-        },
-    )?;
     while !runtime.stopping.load(Ordering::Acquire) {
         if runtime.transferred.load(Ordering::Acquire) {
             if lock.is_some() {
-                std::fs::remove_file(runtime.root.join(ENDPOINT))?;
                 std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
                 drop(lock.take());
                 runtime.terminals.lock().unwrap().clear();
@@ -910,14 +866,12 @@ fn run() -> Result<()> {
                 break;
             }
         }
-        let legacy = accept(&runtime, &listener, &endpoint, connection)?;
         let push = accept(&runtime, &push_listener, &push_endpoint, push::connection)?;
-        if !legacy && !push {
+        if !push {
             thread::sleep(Duration::from_millis(5));
         }
     }
     if lock.is_some() {
-        std::fs::remove_file(runtime.root.join(ENDPOINT))?;
         std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
     }
     Ok(())

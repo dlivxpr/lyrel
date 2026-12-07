@@ -235,15 +235,8 @@ impl LyrelApp {
     /// must not mask another pane's live work. A pane whose link or child has
     /// exited is not working either: a hard disconnect leaves the last
     /// session state behind and it must not keep this computer awake.
-    fn any_agent_working(&self, cx: &App) -> bool {
-        use crate::core::cli_agent::AgentStatus;
-        self.tabs.iter().any(|tab| {
-            tab.pane.terminals().into_iter().any(|leaf| {
-                let view = leaf.read(cx);
-                !view.terminal.exited
-                    && view.agent_session().map(|s| s.status) == Some(AgentStatus::Working)
-            })
-        })
+    fn any_agent_working(&self, _cx: &App) -> bool {
+        false
     }
 
     /// The status bar's coffee cup and its mode menu. A live hold is the

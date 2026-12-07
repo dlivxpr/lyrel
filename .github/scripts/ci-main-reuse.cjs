@@ -28,10 +28,10 @@ const RELEASE_JOBS = [
   'build (aarch64-apple-darwin)',
   'pack (x86_64-pc-windows-msvc)',
   'pack (aarch64-apple-darwin)',
-  'server-musl (x86_64-unknown-linux-musl, lyrel-server-linux-x86_64-musl)',
-  'server-musl (aarch64-unknown-linux-musl, lyrel-server-linux-aarch64-musl)',
-  'server-macos (aarch64-apple-darwin, arm64, lyrel-server-macos-aarch64)',
-  'server-windows (x86_64-pc-windows-msvc, lyrel-server-windows-x86_64.zip)',
+  'next-linux-musl (x86_64-unknown-linux-musl, lyrel-next-linux-x86_64-musl.zip)',
+  'next-linux-musl (aarch64-unknown-linux-musl, lyrel-next-linux-aarch64-musl.zip)',
+  'next-macos (aarch64-apple-darwin, arm64, lyrel-next-macos-aarch64.zip)',
+  'next-windows (x86_64-pc-windows-msvc, lyrel-next-windows-x86_64.zip)',
 ].map(name => `release-validation / ${name}`);
 // 有界复用近期完整门禁；这不是 runner 镜像或工具链版本相同的证明。
 const EVIDENCE_MAX_AGE_MS = 72 * 60 * 60 * 1000;

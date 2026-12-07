@@ -28,7 +28,7 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
     throw "verify-windows-package: expected a stable version (got '$Version')"
 }
 $ServerAsset = @{
-    'x86_64' = 'lyrel-server-linux-x86_64-musl'
+    'x86_64' = 'lyrel-next-linux-x86_64-musl.zip'
 }[$Arch]
 if (-not $ServerAsset) { throw "unsupported Windows package architecture: $Arch" }
 $nextTools = @("server/next/$Version/lyrel-runtime.exe", "server/next/$Version/lyrel-holder.exe")

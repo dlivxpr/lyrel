@@ -5,7 +5,7 @@ use native::Backend;
 
 use crate::core::cli_agent::AgentStatus;
 use gpui_kit::{App, AppContext};
-use lyrel_core::core::config::NotifyMode;
+use lyrel_foundation::core::config::NotifyMode;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
 
@@ -276,13 +276,8 @@ fn dispatch(action: TrayAction, cx: &mut App) {
             // the app — but every other action wanted the window it failed to
             // get.
             None if matches!(action, TrayAction::Quit) => {
-                log::warn!("no window to confirm the quit in; stopping the server anyway");
-                cx.spawn(async move |cx| {
-                    cx.background_spawn(async { crate::daemon::spawn::stop() })
-                        .await;
-                    cx.update(|cx| cx.quit());
-                })
-                .detach();
+                log::warn!("no window to confirm the quit in; quitting app");
+                cx.quit();
             }
             None => {}
         }
@@ -292,7 +287,7 @@ fn dispatch(action: TrayAction, cx: &mut App) {
 }
 
 /// Hand an action to the window that owns `workspace`.
-fn deliver(action: TrayAction, workspace: lyrel_core::core::session::WorkspaceId, cx: &mut App) {
+fn deliver(action: TrayAction, workspace: lyrel_foundation::core::session::WorkspaceId, cx: &mut App) {
     use crate::ui::windows::WindowRegistry;
 
     let (Some(handle), Some(weak)) = (

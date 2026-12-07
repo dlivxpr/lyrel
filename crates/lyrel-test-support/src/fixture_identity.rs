@@ -12,8 +12,12 @@ use std::path::{Path, PathBuf};
 
 use sha2::Digest as _;
 
-/// Daemon and protocol packages whose complete sources shape the fixture.
-pub const FIXTURE_IDENTITY_CRATES: &[&str] = &["crates/lyrel-core", "crates/lyrel-protocol"];
+/// Next protocol/client packages whose complete sources shape the fixture.
+pub const FIXTURE_IDENTITY_CRATES: &[&str] = &[
+    "crates/lyrel-wire",
+    "crates/lyrel-transport",
+    "crates/lyrel-client",
+];
 
 /// Additional files that define the fixture's observable behavior or build.
 /// The daemon and protocol packages are hashed recursively.
@@ -124,8 +128,9 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, b"fixture input").unwrap();
         }
-        std::fs::create_dir_all(root.join("crates/lyrel-core")).unwrap();
-        let protocol = root.join("crates/lyrel-protocol/src/daemon/protocol.rs");
+        std::fs::create_dir_all(root.join("crates/lyrel-transport")).unwrap();
+        std::fs::create_dir_all(root.join("crates/lyrel-client")).unwrap();
+        let protocol = root.join("crates/lyrel-wire/src/push.rs");
         std::fs::create_dir_all(protocol.parent().unwrap()).unwrap();
         std::fs::write(&protocol, b"original wire implementation").unwrap();
         protocol

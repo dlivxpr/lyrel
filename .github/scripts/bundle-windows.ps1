@@ -64,10 +64,10 @@ Copy-PinnedConptyFiles -Directory $Stage -Files $ConptyFiles
 # The release archive checksum authenticates the target pin at the package root.
 Copy-Item 'assets/windows/conpty/manifest.json' "$Stage/ConPTY-manifest.json"
 
-# WSL 只使用随包提供的同架构 Linux musl server，不回退下载。
-# 包内路径必须是 server/<asset>，与 daemon::install::wsl 的发现契约一致。
+# WSL 只使用随包提供的同架构 Linux musl Next runtime + holder 归档，不回退下载。
+# 包内路径必须是 server/<asset>，与 lyrel-host::install::wsl 的发现契约一致。
 $ServerAsset = @{
-    'x86_64-pc-windows-msvc'  = 'lyrel-server-linux-x86_64-musl'
+    'x86_64-pc-windows-msvc'  = 'lyrel-next-linux-x86_64-musl.zip'
 }[$Target]
 if (-not $ServerAsset) { throw "no bundled WSL server asset known for $Target" }
 $ServerSrc = "bundled-server/$ServerAsset"

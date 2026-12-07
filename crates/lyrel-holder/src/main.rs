@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
-use lyrel_transport::{Endpoint, HolderEndpoints, PRIVATE};
+use lyrel_transport::{Endpoint, PRIVATE};
 use lyrel_wire::holder::{
     Bootstrap, Checkpoint, Evidence, LogicalCheckpoint, MEMORY_HANDOVER_BUDGET_BYTES,
     MEMORY_HANDOVER_CHUNK_BYTES, MEMORY_STATE_VERSION, MemoryStateMeta, Position, RecoveryMaterial,
     Request, Response, VERSION_V2, Writer,
 };
-use lyrel_wire::terminal::{HOLDER_VERSION, Process, Size, Terminal, WriteOutcome};
+use lyrel_wire::terminal::{Process, Size, Terminal, WriteOutcome};
 use native::Native;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -688,9 +688,6 @@ fn serve() -> Result<()> {
     let initial_size = init.launch.size;
     let resume_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
     let rex_token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
-    listener.set_nonblocking(true)?;
-    let endpoint = Endpoint::new(listener.local_addr()?);
     let v2_listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
     v2_listener.set_nonblocking(true)?;
     let v2_endpoint = Endpoint::new(v2_listener.local_addr()?);
@@ -776,11 +773,7 @@ fn serve() -> Result<()> {
         native: Some(native),
     }));
     let stdout = io::stdout();
-    let advertised = HolderEndpoints {
-        legacy: endpoint.clone(),
-        holder_v2: Some(v2_endpoint.clone()),
-    };
-    serde_json::to_writer(stdout.lock(), &Ok::<_, String>(&advertised))?;
+    serde_json::to_writer(stdout.lock(), &Ok::<_, String>(&v2_endpoint))?;
     writeln!(stdout.lock())?;
     use std::sync::atomic::{AtomicUsize, Ordering};
     let peers = Arc::new(AtomicUsize::new(0));
@@ -788,12 +781,7 @@ fn serve() -> Result<()> {
         if holder.try_lock().is_ok_and(|mut holder| holder.tick()) {
             return Ok(());
         }
-        let (connection, endpoint, version) = match v2_listener.accept() {
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                (listener.accept(), &endpoint, HOLDER_VERSION)
-            }
-            result => (result, &v2_endpoint, VERSION_V2),
-        };
+        let (connection, endpoint, version) = (v2_listener.accept(), &v2_endpoint, VERSION_V2);
         match connection {
             Ok((stream, _)) if peers.load(Ordering::Relaxed) < 8 => {
                 let holder = Arc::clone(&holder);

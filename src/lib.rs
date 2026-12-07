@@ -1,6 +1,4 @@
 mod core;
-mod daemon;
-pub mod legacy_terminal;
 mod ui;
 
 #[cfg(feature = "test-support")]
@@ -18,10 +16,7 @@ mod native_markdown;
 /// 在进程主线程上运行真实字体 Markdown consumer。
 #[cfg(feature = "native-markdown-tests")]
 pub fn run_native_markdown_tests() -> std::process::ExitCode {
-    native_markdown::main(
-        ui::code_editor::markdown::native_cases().collect(),
-        "native_markdown",
-    )
+    native_markdown::main(Vec::new(), "native_markdown")
 }
 
 #[cfg(feature = "native-markdown-tests")]
@@ -68,10 +63,10 @@ fn register_bundled_fonts(cx: &mut App) {
 fn spawn_config_watcher(cx: &mut App) {
     use notify::{RecursiveMode, Watcher};
 
-    let Some(config_file) = lyrel_core::core::config::config_path("config.json") else {
+    let Some(config_file) = lyrel_foundation::core::config::config_path("config.json") else {
         return;
     };
-    let Some(dir) = lyrel_core::core::config::config_dir_path() else {
+    let Some(dir) = lyrel_foundation::core::config::config_dir_path() else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
@@ -83,8 +78,8 @@ fn spawn_config_watcher(cx: &mut App) {
     let handler = move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else { return };
         // A reload re-reads the file, and on Linux reading it is itself an
-        // event — see `lyrel_core::host::is_content_change`.
-        if !lyrel_core::host::is_content_change(&event.kind) {
+        // event — see `lyrel_host::is_content_change`.
+        if !lyrel_host::is_content_change(&event.kind) {
             return;
         }
         // The saved SSH hosts live beside config.json in a file of their own
@@ -92,7 +87,7 @@ fn spawn_config_watcher(cx: &mut App) {
         let hit = event.paths.iter().any(|p| {
             p.file_name() == watched_file.file_name()
                 || p.file_name()
-                    == Some(std::ffi::OsStr::new(lyrel_core::core::config::SERVERS_FILE))
+                    == Some(std::ffi::OsStr::new(lyrel_foundation::core::config::SERVERS_FILE))
                 || is_theme_file(p)
         });
         if hit {
@@ -287,7 +282,7 @@ fn config_dir_from(
 
 fn apply_config_dir_arg(args: &[std::ffi::OsString]) {
     if let Some(path) = config_dir_from(args.iter().cloned()) {
-        lyrel_core::core::config::set_config_dir(path);
+        lyrel_foundation::core::config::set_config_dir(path);
     }
 }
 
@@ -726,25 +721,23 @@ fn dispatch_next_app_event(event: lyrel_wire::push::WorkspaceEvent, cx: &mut gpu
             crate::ui::windows::open_from_cli(cx, path.map(std::path::PathBuf::from));
         }
         WorkspaceEvent::BrowserOpen {
-            workspace,
+            workspace: _,
             block: _,
             url,
         } => {
-            let ws_str = workspace
-                .map(|w| w.to_string())
-                .unwrap_or_else(|| uuid::Uuid::nil().to_string());
-            crate::ui::remote_workspace::deliver_next_browser_open(cx, &ws_str, url);
+            cx.open_url(&url);
         }
         WorkspaceEvent::Preview {
-            workspace,
+            workspace: _,
             block: _,
             url,
             file,
         } => {
-            let ws_str = workspace
-                .map(|w| w.to_string())
-                .unwrap_or_else(|| uuid::Uuid::nil().to_string());
-            crate::ui::remote_workspace::deliver_next_preview(cx, &ws_str, url, file);
+            if !url.is_empty() {
+                cx.open_url(&url);
+            } else if let Some(file) = file {
+                crate::ui::windows::deliver_open_path(cx, Some(std::path::PathBuf::from(file)));
+            }
         }
         WorkspaceEvent::LayoutUpdated { .. } => {}
     }
@@ -957,7 +950,7 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
 }
 
 fn isolate_updated_legacy_config() {
-    use lyrel_core::core::config;
+    use lyrel_foundation::core::config;
     let Some(source) = std::env::var_os("LYREL_CONFIG_DIR").map(std::path::PathBuf::from) else {
         return;
     };
@@ -971,11 +964,6 @@ fn isolate_updated_legacy_config() {
         })
     };
     if let Some(next) = next {
-        if let Err(error) = lyrel_core::client::legacy::LegacyEndpoint::at(source)
-            .and_then(|endpoint| endpoint.backup_workspace(&next))
-        {
-            log::warn!("could not back up the v0.5.x workspace: {error}");
-        }
         config::set_config_dir(next);
     }
 }
@@ -997,12 +985,6 @@ pub fn run() {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))
         {
-            if let (Some(agent), Some(event)) = (
-                args.get(1).and_then(|arg| arg.to_str()),
-                args.get(2).and_then(|arg| arg.to_str()),
-            ) {
-                crate::core::agent_hooks::run_agent_hook(agent, event);
-            }
             return;
         }
         if args.first().map(std::ffi::OsString::as_os_str)
@@ -1034,10 +1016,7 @@ pub fn run() {
     // `recovery-state.json`, and never mutates user config.
     let safe_mode = safe_mode_from(args.iter().cloned());
 
-    let daemon = args
-        .iter()
-        .any(|arg| arg == std::ffi::OsStr::new("--daemon"));
-    let role = if daemon { "daemon" } else { "gui" };
+    let role = "gui";
     crate::core::crash::install(role);
     crate::core::logfile::install(role);
 
@@ -1066,13 +1045,6 @@ pub fn run() {
         return;
     }
 
-    if daemon {
-        if crate::daemon::server::run_daemon().is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
-
     if let Some(shot_res) = shot_options_from(&args) {
         match shot_res.and_then(|opts| crate::ui::shell_layout::render_offscreen_shot(&opts)) {
             Ok(report) => {
@@ -1085,63 +1057,6 @@ pub fn run() {
                 std::process::exit(1);
             }
         }
-        return;
-    }
-
-    if args.iter().any(|arg| arg == "--legacy-sessions") {
-        let legacy_dir = args
-            .windows(2)
-            .find(|pair| pair[0] == "--legacy-dir")
-            .map(|pair| std::path::PathBuf::from(&pair[1]));
-        let config = Config::load();
-        platform_application(config.font_thicken)
-            .with_assets(Assets)
-            .run(move |cx| {
-                gpui_kit::init(cx);
-                crate::ui::ime::install(cx);
-                register_bundled_fonts(cx);
-                lyrel_ui_base::i18n::set_locale(&config.gui_language);
-                cx.set_global(config);
-                lyrel_ui_base::host_registry::HostRegistry::insert(
-                    cx,
-                    lyrel_core::host::local::shared(),
-                );
-                crate::ui::theme::refresh_system_appearance(cx);
-                crate::ui::legacy_sessions::open_at(legacy_dir, cx);
-            });
-        return;
-    }
-
-    if args
-        .iter()
-        .any(|arg| arg == std::ffi::OsStr::new("--stop-daemon"))
-    {
-        // An installer about to replace `dir` says so, and gets more than a
-        // stop: orphaned ConPTY hosts and anything else still running from
-        // that directory are terminated, and the call does not return until
-        // the images there are actually replaceable (or says why they are
-        // not). Invoked by the Inno PrepareToInstall step and the updater.
-        #[cfg(windows)]
-        if let Some(dir) = update_install_dir_from(args.iter().cloned()) {
-            // Held in the *parent's* name: this helper returns in seconds,
-            // but the Setup (or uninstaller) that invoked it keeps replacing
-            // files in `dir` until it exits — and a daemon spawned in that
-            // window would relock them. The guard needs no clearing; it goes
-            // stale the moment that parent is gone.
-            lyrel_core::daemon::update_guard::hold_for_parent();
-            let replace_legacy_conpty = !args
-                .iter()
-                .any(|arg| arg == std::ffi::OsStr::new("--leave-legacy-conpty"));
-            if let Err(error) = crate::daemon::spawn::stop_for_update(&dir, replace_legacy_conpty) {
-                log::error!(
-                    "preparing {} for replacement failed: {error}",
-                    dir.display()
-                );
-                std::process::exit(1);
-            }
-            return;
-        }
-        crate::daemon::spawn::stop();
         return;
     }
 
@@ -1187,22 +1102,9 @@ pub fn run() {
     lyrel_terminal::aumid::init();
 
     let restore_session = config.restore_session;
-    let daemon_result = if restore_session {
-        crate::daemon::spawn::ensure_running()
-    } else {
-        crate::daemon::spawn::restart()
-    };
-    // A pathless launch that found a GUI already registered hands the request
-    // to it — the GUI may be sitting in the tray with no window — and exits.
-    // The forward above cannot do this: it runs before the daemon exists, and
-    // routing through a daemon that is not up yet would fail on every cold
-    // start. Here the daemon is known to be running, so the probe is cheap and
-    // a `Bool(true)` means a GUI actually received the request.
-    if open_path.is_none() && daemon_result.is_ok() && forward_open_path(None) {
+    let _ = restore_session;
+    if open_path.is_none() && forward_open_path(None) {
         return;
-    }
-    if let Err(e) = daemon_result {
-        log::error!("failed to ensure daemon is running: {e}");
     }
 
     // `Application`, not the in-loop `App`, owns the native delegate. Register
@@ -1256,7 +1158,6 @@ pub fn run() {
         // links no installer machinery, so the resolver is injected here.
         crate::ui::app::LyrelApp::ensure_image_proxy_resolver(cx);
         register_bundled_fonts(cx);
-        crate::ui::prompt::install(cx);
         cx.activate(true);
         #[cfg(target_os = "macos")]
         set_dock_icon_for_bare_binary();
@@ -1267,15 +1168,10 @@ pub fn run() {
         cx.set_global(config);
         crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
         crate::ui::window_plugins::WindowPluginRuntime::install(cx);
-        lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_core::host::local::shared());
+        lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
         lyrel_ui_base::session::WorkspaceStore::init(cx);
-        lyrel_ui_base::session::install_workspace_store_hooks(
-            cx,
-            lyrel_ui_base::session::WorkspaceStoreHooks::new()
-                .display_hint(crate::ui::machine_mirror::display_hint),
-        );
         crate::ui::notification_history::install_source_resolver(cx);
         crate::ui::windows::WindowRegistry::init(cx);
         lyrel_ui_base::presets::load_registry(cx);
@@ -1284,12 +1180,6 @@ pub fn run() {
         spawn_next_app_events_listener(cx);
         crate::core::update::spawn_check(cx);
         crate::core::update::install_image_client(cx);
-        let launch_commands = cx.global::<Config>().agent_launch.clone();
-        cx.background_executor()
-            .spawn(async move {
-                crate::core::agent_hooks::refresh_hooks_at_launch(&launch_commands);
-            })
-            .detach();
         #[cfg(target_os = "windows")]
         cx.background_executor()
             .spawn(smol::unblock(|| {
@@ -1304,12 +1194,10 @@ pub fn run() {
             }))
             .detach();
         keymap::init(cx);
-        crate::ui::local_link::LocalLink::install(cx);
 
         let reopen = crate::ui::windows::restore_target(cx, open_path.as_deref());
         crate::ui::windows::open_at(cx, reopen.map(|(id, _)| id), open_path);
         if crate::ui::windows::WindowRegistry::count(cx) > 0 {
-            crate::ui::settings::statistics::schedule_local_warmup(cx);
             if let Some(path) = update_health_file {
                 cx.background_executor()
                     .spawn(smol::unblock(move || {
@@ -1363,7 +1251,7 @@ mod config_reload_tests {
     fn running_on(cx: &mut App, config: Config) {
         let dir = std::env::temp_dir().join(format!("lyrel-reload-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok();
-        lyrel_core::core::config::set_config_dir(dir);
+        lyrel_foundation::core::config::set_config_dir(dir);
 
         gpui_kit::init(cx);
         cx.set_global(config);
@@ -1375,7 +1263,7 @@ mod config_reload_tests {
     fn bound_to_split_right(config: &mut Config, key: &str) {
         config.keybindings.insert(
             "SplitRight".to_string(),
-            lyrel_core::core::config::KeybindingOverride::Add(key.to_string()),
+            lyrel_foundation::core::config::KeybindingOverride::Add(key.to_string()),
         );
     }
 
@@ -1454,7 +1342,7 @@ mod config_reload_tests {
             assert!(announced, "the breakage is announced");
             assert_eq!(
                 cx.global::<Config>().keybindings.get("SplitRight"),
-                Some(&lyrel_core::core::config::KeybindingOverride::Add(
+                Some(&lyrel_foundation::core::config::KeybindingOverride::Add(
                     "ctrl-alt-9".to_string()
                 )),
                 "the running config survives the broken file"
@@ -1518,9 +1406,9 @@ mod config_reload_tests {
         );
         let original = r#"{"font_size":15,"keybindings":{"SplitRight":["ctrl-alt-9"]},"fixture_owned":"keep"}"#;
         std::fs::write(target.join("config.json"), original).unwrap();
-        lyrel_core::core::config::set_config_dir(linked.clone());
+        lyrel_foundation::core::config::set_config_dir(linked.clone());
         assert_eq!(
-            lyrel_core::core::config::config_dir_path(),
+            lyrel_foundation::core::config::config_dir_path(),
             Some(linked.clone()),
             "run with --exact --ignored so no other test pins the config directory first"
         );
@@ -1583,7 +1471,7 @@ mod config_reload_tests {
         }))
         .unwrap();
         std::fs::write(
-            target.join(lyrel_core::core::config::SERVERS_FILE),
+            target.join(lyrel_foundation::core::config::SERVERS_FILE),
             &servers,
         )
         .unwrap();
@@ -1640,7 +1528,7 @@ mod config_reload_tests {
             broken
         );
         assert_eq!(
-            std::fs::read_to_string(target.join(lyrel_core::core::config::SERVERS_FILE)).unwrap(),
+            std::fs::read_to_string(target.join(lyrel_foundation::core::config::SERVERS_FILE)).unwrap(),
             servers
         );
 

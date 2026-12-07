@@ -873,13 +873,16 @@ impl PushClient {
         holder: Option<&str>,
     ) -> Result<Option<Self>> {
         let (endpoints, tunnel) = managed_endpoint(runtime, spec, true, bootstrap, holder)?;
-        let endpoints: lyrel_transport::PublicEndpoints = serde_json::from_slice(&endpoints)
+        let value: serde_json::Value = serde_json::from_slice(&endpoints)
             .context("managed Runtime endpoint unavailable or incompatible")?;
-        endpoints
-            .push
-            .as_ref()
-            .map(|endpoint| Self::dial(endpoint, Some(tunnel)))
-            .transpose()
+        let endpoint: Endpoint = if let Some(push) = value.get("push").filter(|v| !v.is_null()) {
+            serde_json::from_value(push.clone())
+                .context("managed Runtime endpoint unavailable or incompatible")?
+        } else {
+            serde_json::from_value(value)
+                .context("managed Runtime endpoint unavailable or incompatible")?
+        };
+        Self::dial(&endpoint, Some(tunnel)).map(Some)
     }
 
     fn dial(endpoint: &Endpoint, tunnel: Option<Tunnel>) -> Result<Self> {

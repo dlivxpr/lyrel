@@ -37,20 +37,8 @@ required-features = ["native-markdown-tests"]
 # `lyrel-updater` executable, which lives in `crates/lyrel-updater`. GPUI-free,
 # like everything else at this seam.
 lyrel-updater = { path = "crates/lyrel-updater" }
-# The framework-free daemon and Host execution behind the protocol facade.
-# `gssapi` is off in lyrel-core's defaults (a static musl `lyrel-server` cannot
-# link the system krb5 it binds); the GUI, which builds against a real desktop
-# toolchain, turns it on so managed SSH connections keep offering
-# `gssapi-with-mic` exactly as before.
-#
-# `remote-install` is off there for the same shape of reason: it pulls an HTTPS
-# client used only to *download* a `lyrel-server` onto a remote machine
-# (decision D5). The server binary is the thing being downloaded, so it can
-# never take that path; the GUI, which is the client that pushes it, can.
 lyrel-foundation = { path = "crates/lyrel-foundation" }
-lyrel-host = { path = "crates/lyrel-host" }
-lyrel-protocol = { path = "crates/lyrel-protocol" }
-lyrel-core = { path = "crates/lyrel-core", features = ["gssapi", "remote-install"] }
+lyrel-host = { path = "crates/lyrel-host", features = ["remote-install"] }
 
 # The shared GPUI desktop foundation: the config global wrapper, keybinding
 # actions, workspace store, off-thread Host execution, theme presets, i18n,
@@ -136,10 +124,6 @@ image = "0.25"
 gpui-pre-reqwest-client = "=0.3.15"
 ureq = { version = "3", default-features = false, features = ["rustls", "win-system-proxy", "socks-proxy"] }
 
-# See `[workspace.dependencies]`: the pin is shared with lyrel-cli, which parses
-# `capture` output through the same grid.
-rio-vt.workspace = true
-rio-unicode.workspace = true
 rio-graphics.workspace = true
 parking_lot = "0.13"
 memchr = "2"
@@ -327,7 +311,6 @@ futures-channel = "0.3"
 # The Kit test-support feature enables its real App/Window test harness.
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-lyrel-core = { path = "crates/lyrel-core", features = ["test-support"] }
 lyrel-insights = { path = "crates/lyrel-insights", features = ["test-support"] }
 # Test builds turn the foundation's scratch-config guards on (the
 # cross-crate `test-guards` feature); release builds never see them.
@@ -366,11 +349,9 @@ rusqlite = { version = "0.42.0", features = ["bundled"] }
 workspace = true
 
 [features]
-next-format-v2 = ["lyrel-core/next-format-v2"]
 default = []
 test-support = [
     "dep:hex",
-    "lyrel-core/test-support",
     "gpui-kit/test-support",
     "lyrel-terminal/test-support",
 ]
@@ -391,7 +372,7 @@ native-markdown-tests = [
 members = ["crates/*"]
 # 默认成员面向 Windows/macOS；此清单不随构建目标变化。
 # Linux headless 用 CI 与安装指南中的 --workspace --exclude 显式选包。
-default-members = [".", "crates/lyrel-foundation", "crates/lyrel-host", "crates/lyrel-ui-base", "crates/lyrel-terminal", "crates/lyrel-workbench-editor", "crates/lyrel-markdown-editor", "crates/lyrel-content-diff", "crates/lyrel-document", "crates/lyrel-insights", "crates/lyrel-protocol", "crates/lyrel-core", "crates/lyrel-server", "crates/lyrel-cli", "crates/lyrel-updater", "crates/lyrel-runtime", "crates/lyrel-holder", "crates/lyrel-tsp", "crates/lyrel-luau"]
+default-members = [".", "crates/lyrel-foundation", "crates/lyrel-host", "crates/lyrel-ui-base", "crates/lyrel-terminal", "crates/lyrel-workbench-editor", "crates/lyrel-markdown-editor", "crates/lyrel-content-diff", "crates/lyrel-document", "crates/lyrel-insights", "crates/lyrel-cli", "crates/lyrel-updater", "crates/lyrel-runtime", "crates/lyrel-holder", "crates/lyrel-tsp", "crates/lyrel-luau"]
 
 [workspace.package]
 edition = "2024"
@@ -412,9 +393,6 @@ gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-fa
 # Sugarloaf renderer stay out (`default-features = false`), and the keyboard
 # mode stacks the daemon folds for replay stay in `lyrel-protocol`'s `term_modes`.
 rio-vt = { version = "=0.5.32", default-features = false }
-# Unicode segmentation and width primitives match the pinned Rio grid.
-rio-unicode = "=0.5.32"
-rio-grapheme-width = "=0.5.32"
 # Types plus the released `glyf` outline decoder and registry. `glyph` adds
 # skrifa/parking_lot only — no Rio renderer, PTY or image stack. The daemon
 # validates and retains registrations with it; the GUI decodes accepted bodies

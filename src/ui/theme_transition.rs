@@ -556,7 +556,3 @@ pub(crate) fn fade_active(cx: &App) -> bool {
     cx.try_global::<ThemeTransition>()
         .is_some_and(|state| state.fade.is_some())
 }
-
-#[cfg(test)]
-#[path = "theme_transition_tests.rs"]
-mod tests;

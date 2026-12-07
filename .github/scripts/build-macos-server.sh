@@ -2,10 +2,12 @@
 set -euo pipefail
 
 target=aarch64-apple-darwin
-binary="target/$target/release/lyrel-server"
+runtime="target/$target/release/lyrel-runtime"
+holder="target/$target/release/lyrel-holder"
 
-# Build only the server so Cargo does not enable the desktop's GSSAPI feature.
-cargo build --release --locked -p lyrel-server --target "$target"
+cargo build --release --locked -p lyrel-runtime -p lyrel-holder --target "$target"
 # arm64 requires a signature. Ad-hoc signing needs no credentials.
-codesign --force --sign - "$binary"
-bash .github/scripts/assert-macho.sh "$binary" arm64
+codesign --force --sign - "$runtime"
+codesign --force --sign - "$holder"
+bash .github/scripts/assert-macho.sh "$runtime" arm64
+bash .github/scripts/assert-macho.sh "$holder" arm64

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
-use lyrel_core::daemon::protocol::NativeSshSpec;
+use lyrel_foundation::ssh_spec::NativeSshSpec;
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
 use lyrel_wire::terminal::{
@@ -50,7 +50,7 @@ impl Route {
         terminal: Option<Terminal>,
         managed: &mut Option<ManagedSsh>,
     ) -> Result<TerminalClient> {
-        let state = lyrel_core::core::config::config_dir_path()
+        let state = lyrel_foundation::core::config::config_dir_path()
             .context("No configuration directory for the Next terminal Runtime")?
             .join("next-terminal");
         match self {
@@ -623,7 +623,7 @@ pub(in crate::ui) fn connect_local(state: &Path, after_transfer: bool) -> Result
     if after_transfer {
         // The retiring Runtime removes its endpoint on exit before a new one publishes.
         let deadline = Instant::now() + Duration::from_secs(3);
-        while state.join(lyrel_transport::ENDPOINT).exists() {
+        while state.join(lyrel_transport::PUSH_ENDPOINT).exists() {
             if Instant::now() >= deadline {
                 bail!("The old Runtime has not released its endpoint");
             }

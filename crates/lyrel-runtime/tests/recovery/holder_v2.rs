@@ -121,7 +121,7 @@ fn v2(state: &Path, terminal: Terminal) -> (Wire, Writer) {
         })
         .unwrap();
     let endpoint: Endpoint = serde_json::from_value(entry["holder_v2"].clone()).unwrap();
-    assert!(endpoint.connect(HOLDER_VERSION, PRIVATE).is_err());
+    assert!(endpoint.connect(1, PRIVATE).is_err());
     let mut link = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
     let owner = serde_json::from_value(record["owner"].clone()).unwrap();
     let Response::Claimed { writer, .. } = rpc(&mut link, Request::Owner { owner }) else {

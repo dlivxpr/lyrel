@@ -94,7 +94,7 @@ impl ShellLayoutRuntime {
     /// user layout or plugin.
     pub fn install(cx: &mut App, safe_mode_boot: bool) {
         let config_dir =
-            lyrel_core::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
+            lyrel_foundation::core::config::config_dir_path().unwrap_or_else(|| PathBuf::from("."));
         let runtime = Self::load_for_dir(config_dir, safe_mode_boot);
         cx.set_global(runtime);
     }
@@ -110,7 +110,7 @@ impl ShellLayoutRuntime {
     /// Default in-memory runtime for existing GPUI tests that do not care about
     /// custom disk layouts.
     pub fn builtin_for_tests() -> Self {
-        let config_dir = lyrel_core::core::config::config_dir_path()
+        let config_dir = lyrel_foundation::core::config::config_dir_path()
             .unwrap_or_else(|| std::env::temp_dir().join("lyrel-shell-layout-test"));
         Self {
             config_dir,
@@ -427,7 +427,7 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
     let config_dir = opts
         .config_dir
         .clone()
-        .or_else(lyrel_core::core::config::config_dir_path)
+        .or_else(lyrel_foundation::core::config::config_dir_path)
         .unwrap_or_else(|| PathBuf::from("."));
 
     // 1. Resolve layout through real `ShellLayoutRuntime` semantics (or explicit `--layout`).

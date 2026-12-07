@@ -1,6 +1,6 @@
 use gpui_kit::{Bounds, Pixels, point, px};
 
-pub use lyrel_core::core::window_state::WindowState;
+pub use lyrel_foundation::core::window_state::WindowState;
 
 pub trait WindowGeometry: Sized {
     fn from_bounds(bounds: Bounds<Pixels>) -> Self;

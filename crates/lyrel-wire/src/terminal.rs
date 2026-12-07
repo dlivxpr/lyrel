@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const CLIENT_VERSION: u16 = 1;
-pub const HOLDER_VERSION: u16 = 1;
 pub const STATE_VERSION: u16 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

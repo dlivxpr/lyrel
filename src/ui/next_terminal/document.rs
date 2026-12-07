@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use gpui_kit::{App, Entity, Global, WeakEntity, Window, WindowId};
-use lyrel_core::host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline};
+use lyrel_host::{DocumentVersion, DocumentWrite, HostId, WriteBaseline};
 use lyrel_wire::file::{Baseline, Host, Reply, Request, Target, Version};
 use lyrel_wire::push::MAX_STREAMED_FILE;
 use lyrel_workbench_editor::code_editor::DocumentWriter;

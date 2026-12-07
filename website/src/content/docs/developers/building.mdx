@@ -110,8 +110,8 @@ Host 边界脚本要求 LF 工作树；遇到 `$'\r': command not found` 或 `in
 
 CI 的 `workspace-graph.cjs` 核对 workspace 成员、跨目标的直接依赖声明和选定目标的传递生产依赖，保证分层不被悄悄破坏：
 
-- `lyrel-protocol` 与 `lyrel-core` 不依赖 GPUI；CLI 生产路径只依赖 protocol，不链接 SSH、Tokio、SQLite 或 PTY 引擎。
-- `lyrel-server` 的唯一生产依赖是 `lyrel-core`。
+- `lyrel-wire`、`lyrel-foundation` 与 `lyrel-host` 不依赖 GPUI；CLI 生产路径仅通过 `lyrel-wire` / `lyrel-client` 通信，不链接 SSH、Tokio、SQLite 或 PTY 引擎。
+- `lyrel-runtime` 与 `lyrel-holder` 为独立的无头运行时组件。
 - 终端与文档工作台不相互依赖；工作台不引入安装器专用的 `async_zip`。
 - `check-host-boundary.sh` 扫描桌面四个 Host 消费者（根包、UI base、terminal、workbench editor），防止绕过 `Host` 抽象直接触碰文件系统。
 
