@@ -569,6 +569,31 @@ methods! {
             }
         }),
     },
+    "patch.apply" => {
+        summary: "Validate Baseline Fingerprints and normalized patch_sha256 under the file write lock and apply a zero-fuzz Patch Approval Card atomically",
+        capabilities: ["v4", "patch"],
+        permissions: [PermissionScope::MutateWorkspace],
+        idempotency: Idempotency::OpId,
+        params: json!({
+            "type": "object",
+            "required": ["op_id", "surface_id", "node_id", "patch_sha256", "files"],
+            "properties": {
+                "op_id": { "type": "string", "format": "uuid" },
+                "surface_id": { "type": "string" },
+                "node_id": { "type": "string" },
+                "terminal": { "type": ["string", "null"], "format": "uuid" },
+                "target_host_id": { "type": ["string", "null"] },
+                "workspace_root": { "type": ["string", "null"] },
+                "patch_sha256": { "type": "string" },
+                "files": { "type": "array", "items": { "type": "object" } },
+                "confirmed_sensitive": { "type": "boolean" }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["status", "op_id", "surface_id", "node_id", "patch_sha256", "message"]
+        }),
+    },
 }
 
 pub fn list() -> Vec<MethodDescriptor> {
@@ -640,6 +665,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         | Command::ReadSurfaceSnapshot { .. }
         | Command::ReadBlob { .. } => "terminal.list",
         Command::StartSave { .. } | Command::FinishSave(_) => "terminal.open",
+        Command::ApplyPatch(_) => "patch.apply",
         Command::Workspace(req) => match req {
             WorkspaceRequest::List => "workspace.list",
             WorkspaceRequest::Snapshot { .. } => "workspace.snapshot",
@@ -722,6 +748,7 @@ pub fn default_capabilities() -> Vec<String> {
         "pty-auth".into(),
         "resume".into(),
         "plugin".into(),
+        "patch".into(),
     ]
 }
 

@@ -14,12 +14,20 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, Styled as _, div, prelude::FluentBuilder as _,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, div, prelude::FluentBuilder as _,
+};
+use lyrel_wire::patch::{
+    PatchApplyRequest, PatchApplyResult, PatchApplyStatus, PatchBaseline, PatchEdit, PatchFileEdit,
+    SensitivePathWarning, compute_patch_sha256,
 };
 use lyrel_wire::push::SurfaceFrame;
+use lyrel_workbench_editor::code_editor::markdown::{
+    EditorState as MarkdownEditorState, new_readonly_markdown_view,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,10 +89,53 @@ fn default_true() -> bool {
     true
 }
 
+/// Client-side state for a `lyrel.ast_diff` Patch Approval Card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PatchCardState {
+    Idle,
+    DraftConflict {
+        dirty_paths: Vec<String>,
+        pending_request: PatchApplyRequest,
+    },
+    ConfirmationRequired {
+        reasons: Vec<SensitivePathWarning>,
+        pending_request: PatchApplyRequest,
+    },
+    Applying {
+        request: PatchApplyRequest,
+    },
+    Completed(PatchApplyResult),
+}
+
+/// Outcome of client-side pre-flight checks before dispatching `Command::ApplyPatch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PatchDispatchDecision {
+    Dispatch(PatchApplyRequest),
+    InterceptedDraftConflict(Vec<String>),
+    Blocked(&'static str),
+}
+
+/// Callback checking whether the desktop client holds an unsaved Document Draft
+/// for `(target_host_id, document_path)`.
+pub(crate) type DraftConflictChecker = Arc<dyn Fn(Option<&str>, &str) -> bool + Send + Sync>;
+
+/// Patch Approval Card UI action routed strictly through `CONTROL` (never `SURFACE`).
+#[derive(Clone, Debug)]
+pub(crate) enum PatchAction {
+    Approve(PatchApplyRequest),
+    ConfirmDraftConflict { surface_id: String, node_id: String },
+    ConfirmSensitive { surface_id: String, node_id: String },
+    CancelPrompt { surface_id: String, node_id: String },
+}
+
+pub(crate) type PatchActionSink = Arc<dyn Fn(PatchAction, &mut App)>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TspSurfaceStore {
     surfaces: BTreeMap<String, RenderedSurface>,
     unfolded_lenses: HashSet<String>,
+    patch_states: BTreeMap<(String, String), PatchCardState>,
+    markdown_views: BTreeMap<(String, String), (String, Entity<MarkdownEditorState>)>,
 }
 
 impl TspSurfaceStore {
@@ -94,6 +145,167 @@ impl TspSurfaceStore {
 
     pub(crate) fn surfaces(&self) -> &BTreeMap<String, RenderedSurface> {
         &self.surfaces
+    }
+
+    pub(crate) fn patch_state(&self, surface_id: &str, node_id: &str) -> &PatchCardState {
+        self.patch_states
+            .get(&(surface_id.to_owned(), node_id.to_owned()))
+            .unwrap_or(&PatchCardState::Idle)
+    }
+
+    /// Ensures every `lyrel.markdown` node has a cached read-only `lyrel-markdown-editor` view.
+    pub(crate) fn prepare_markdown_views(&mut self, cx: &mut App) {
+        let mut live_keys = HashSet::new();
+        for surface in self.surfaces.values() {
+            if surface.tombstone || surface.suspended {
+                continue;
+            }
+            for region in [&surface.main, &surface.dock, &surface.layer] {
+                collect_markdown_views(
+                    &surface.id,
+                    region,
+                    &mut self.markdown_views,
+                    &mut live_keys,
+                    cx,
+                );
+            }
+        }
+        self.markdown_views.retain(|k, _| live_keys.contains(k));
+    }
+
+    pub(crate) fn markdown_view(
+        &self,
+        surface_id: &str,
+        node_id: &str,
+    ) -> Option<&Entity<MarkdownEditorState>> {
+        self.markdown_views
+            .get(&(surface_id.to_owned(), node_id.to_owned()))
+            .map(|(_, view)| view)
+    }
+
+    /// Pre-flight check for Patch Approval Card execution:
+    /// - Degrades Bare SSH terminals and read-only observers to read-only review.
+    /// - Intercepts unsaved client Document Drafts on `(HostId, DocumentKey)` before dispatching.
+    pub(crate) fn begin_patch_approval(
+        &mut self,
+        request: PatchApplyRequest,
+        bare_ssh: bool,
+        controlling: bool,
+        draft_checker: Option<&DraftConflictChecker>,
+    ) -> PatchDispatchDecision {
+        if bare_ssh {
+            return PatchDispatchDecision::Blocked(
+                "Bare SSH terminals degrade Patch Approval Cards to read-only review",
+            );
+        }
+        if !controlling {
+            return PatchDispatchDecision::Blocked(
+                "Read-only observers cannot approve Patch Approval Cards",
+            );
+        }
+        let key = (request.surface_id.clone(), request.node_id.clone());
+        if let Some(checker) = draft_checker {
+            let dirty: Vec<String> = request
+                .files
+                .iter()
+                .filter(|f| checker(request.target_host_id.as_deref(), &f.path))
+                .map(|f| f.path.clone())
+                .collect();
+            if !dirty.is_empty() {
+                self.patch_states.insert(
+                    key,
+                    PatchCardState::DraftConflict {
+                        dirty_paths: dirty.clone(),
+                        pending_request: request,
+                    },
+                );
+                return PatchDispatchDecision::InterceptedDraftConflict(dirty);
+            }
+        }
+        self.patch_states.insert(
+            key,
+            PatchCardState::Applying {
+                request: request.clone(),
+            },
+        );
+        PatchDispatchDecision::Dispatch(request)
+    }
+
+    pub(crate) fn confirm_draft_conflict(
+        &mut self,
+        surface_id: &str,
+        node_id: &str,
+    ) -> Option<PatchApplyRequest> {
+        let key = (surface_id.to_owned(), node_id.to_owned());
+        let state = self.patch_states.remove(&key)?;
+        if let PatchCardState::DraftConflict {
+            pending_request, ..
+        } = state
+        {
+            self.patch_states.insert(
+                key,
+                PatchCardState::Applying {
+                    request: pending_request.clone(),
+                },
+            );
+            Some(pending_request)
+        } else {
+            self.patch_states.insert(key, state);
+            None
+        }
+    }
+
+    pub(crate) fn confirm_sensitive_patch(
+        &mut self,
+        surface_id: &str,
+        node_id: &str,
+    ) -> Option<PatchApplyRequest> {
+        let key = (surface_id.to_owned(), node_id.to_owned());
+        let state = self.patch_states.remove(&key)?;
+        if let PatchCardState::ConfirmationRequired {
+            mut pending_request,
+            ..
+        } = state
+        {
+            pending_request.confirmed_sensitive = true;
+            self.patch_states.insert(
+                key,
+                PatchCardState::Applying {
+                    request: pending_request.clone(),
+                },
+            );
+            Some(pending_request)
+        } else {
+            self.patch_states.insert(key, state);
+            None
+        }
+    }
+
+    pub(crate) fn cancel_patch_prompt(&mut self, surface_id: &str, node_id: &str) {
+        self.patch_states
+            .remove(&(surface_id.to_owned(), node_id.to_owned()));
+    }
+
+    pub(crate) fn record_patch_result(&mut self, result: PatchApplyResult) {
+        let key = (result.surface_id.clone(), result.node_id.clone());
+        let pending_req = match self.patch_states.get(&key) {
+            Some(PatchCardState::Applying { request }) => Some(request.clone()),
+            _ => None,
+        };
+        if result.status == PatchApplyStatus::ConfirmationRequired
+            && let Some(pending_request) = pending_req
+        {
+            self.patch_states.insert(
+                key,
+                PatchCardState::ConfirmationRequired {
+                    reasons: result.sensitive_reasons,
+                    pending_request,
+                },
+            );
+        } else {
+            self.patch_states
+                .insert(key, PatchCardState::Completed(result));
+        }
     }
 
     /// Toggles "View raw terminal output" for a Command Lens surface.
@@ -422,11 +634,14 @@ pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 /// Renders all active TSP surfaces (`inline`, `screen`, `flow`) with their
 /// `main`, `dock`, and `layer` regions. Interactive controls emit events ONLY
 /// when `controlling == true`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tsp_surfaces(
     store: &TspSurfaceStore,
     controlling: bool,
+    bare_ssh: bool,
     on_event: SurfaceEventSink,
     on_toggle_raw: Option<LensToggleSink>,
+    on_patch_action: Option<PatchActionSink>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -445,12 +660,15 @@ pub(crate) fn render_tsp_surfaces(
         let is_lens = surface.lens_id.is_some() && surface.fold_start.is_some();
         let folded = store.is_lens_folded(&surface.id);
         container = container.child(render_single_surface(
+            store,
             surface,
             controlling,
+            bare_ssh,
             is_lens,
             folded,
             on_event.clone(),
             on_toggle_raw.clone(),
+            on_patch_action.clone(),
             theme,
             cx,
         ));
@@ -460,12 +678,15 @@ pub(crate) fn render_tsp_surfaces(
 
 #[allow(clippy::too_many_arguments)]
 fn render_single_surface(
+    store: &TspSurfaceStore,
     surface: &RenderedSurface,
     controlling: bool,
+    bare_ssh: bool,
     is_lens: bool,
     folded: bool,
     on_event: SurfaceEventSink,
     on_toggle_raw: Option<LensToggleSink>,
+    on_patch_action: Option<PatchActionSink>,
     theme: &gpui_kit::component::Theme,
     cx: &App,
 ) -> AnyElement {
@@ -563,6 +784,16 @@ fn render_single_surface(
         return card.into_any_element();
     }
 
+    let ctx = RenderCtx {
+        store,
+        controlling,
+        bare_ssh,
+        tombstone: surface.tombstone,
+        on_event,
+        on_patch_action,
+        theme,
+    };
+
     // Region 1: `main`
     if !surface.main.is_empty() {
         let mut main_el = div()
@@ -575,14 +806,7 @@ fn render_single_surface(
             .flex_col()
             .gap_1();
         for node in &surface.main {
-            main_el = main_el.child(render_node(
-                &surface.id,
-                node,
-                controlling,
-                on_event.clone(),
-                theme,
-                cx,
-            ));
+            main_el = main_el.child(render_node(&surface.id, node, &ctx, cx));
         }
         card = card.child(main_el);
     }
@@ -603,14 +827,7 @@ fn render_single_surface(
             .items_center()
             .gap_2();
         for node in &surface.dock {
-            dock_el = dock_el.child(render_node(
-                &surface.id,
-                node,
-                controlling,
-                on_event.clone(),
-                theme,
-                cx,
-            ));
+            dock_el = dock_el.child(render_node(&surface.id, node, &ctx, cx));
         }
         card = card.child(dock_el);
     }
@@ -632,14 +849,7 @@ fn render_single_surface(
             .flex_col()
             .gap_1();
         for node in &surface.layer {
-            layer_el = layer_el.child(render_node(
-                &surface.id,
-                node,
-                controlling,
-                on_event.clone(),
-                theme,
-                cx,
-            ));
+            layer_el = layer_el.child(render_node(&surface.id, node, &ctx, cx));
         }
         card = card.child(layer_el);
     }
@@ -647,27 +857,156 @@ fn render_single_surface(
     card.into_any_element()
 }
 
+struct RenderCtx<'a> {
+    store: &'a TspSurfaceStore,
+    controlling: bool,
+    bare_ssh: bool,
+    tombstone: bool,
+    on_event: SurfaceEventSink,
+    on_patch_action: Option<PatchActionSink>,
+    theme: &'a gpui_kit::component::Theme,
+}
+
+fn collect_markdown_views(
+    surface_id: &str,
+    nodes: &[RenderedNode],
+    views: &mut BTreeMap<(String, String), (String, Entity<MarkdownEditorState>)>,
+    live_keys: &mut HashSet<(String, String)>,
+    cx: &mut App,
+) {
+    for node in nodes {
+        if node.k == "lyrel.markdown" {
+            let text = node
+                .p
+                .get("markdown")
+                .or_else(|| node.p.get("md"))
+                .or_else(|| node.p.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let key = (surface_id.to_owned(), node.id.clone());
+            live_keys.insert(key.clone());
+            let needs_create = views
+                .get(&key)
+                .is_none_or(|(cached, _)| cached.as_str() != text);
+            if needs_create {
+                let entity = new_readonly_markdown_view(text, cx);
+                views.insert(key, (text.to_owned(), entity));
+            }
+        }
+        if !node.c.is_empty() {
+            collect_markdown_views(surface_id, &node.c, views, live_keys, cx);
+        }
+    }
+}
+
+pub(crate) fn parse_ast_diff_request(
+    surface_id: &str,
+    node: &RenderedNode,
+) -> Option<PatchApplyRequest> {
+    let target_host_id = node
+        .p
+        .get("target_host_id")
+        .or_else(|| node.p.get("host_id"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let workspace_root = node
+        .p
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    let files: Vec<PatchFileEdit> = if let Some(arr) = node.p.get("files").and_then(Value::as_array)
+    {
+        arr.iter()
+            .filter_map(|item| serde_json::from_value::<PatchFileEdit>(item.clone()).ok())
+            .collect()
+    } else {
+        let path = node.p.get("path").and_then(Value::as_str)?.to_owned();
+        let baseline = node
+            .p
+            .get("baseline")
+            .and_then(Value::as_str)
+            .and_then(PatchBaseline::parse)
+            .unwrap_or(PatchBaseline::Absent);
+        let edit = if let Some(diff) = node.p.get("diff").and_then(Value::as_str) {
+            PatchEdit::UnifiedDiff {
+                diff: diff.to_owned(),
+            }
+        } else if let Some(content) = node.p.get("new_text").and_then(Value::as_str) {
+            PatchEdit::CreateFile {
+                content: content.to_owned(),
+            }
+        } else {
+            return None;
+        };
+        vec![PatchFileEdit {
+            path,
+            baseline,
+            edit,
+        }]
+    };
+    if files.is_empty() {
+        return None;
+    }
+    let patch_sha256 = node
+        .p
+        .get("patch_sha256")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| compute_patch_sha256(&files));
+    Some(PatchApplyRequest {
+        op_id: Uuid::new_v4(),
+        surface_id: surface_id.to_owned(),
+        node_id: node.id.clone(),
+        terminal: None,
+        target_host_id,
+        workspace_root,
+        patch_sha256,
+        files,
+        confirmed_sensitive: false,
+    })
+}
+
 fn render_node(
     surface_id: &str,
     node: &RenderedNode,
-    controlling: bool,
-    on_event: SurfaceEventSink,
-    theme: &gpui_kit::component::Theme,
+    ctx: &RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
+    let theme = ctx.theme;
+    let controlling = ctx.controlling;
+    let on_event = ctx.on_event.clone();
     let elem_id = ElementId::Name(SharedString::from(format!("tsp-{surface_id}-{}", node.id)));
     match node.k.as_str() {
+        "lyrel.markdown" => {
+            let mut box_el = div()
+                .id(elem_id)
+                .w_full()
+                .p_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background);
+            if let Some(view) = ctx.store.markdown_view(surface_id, &node.id) {
+                box_el = box_el.child(view.clone());
+            } else {
+                let text = node
+                    .p
+                    .get("markdown")
+                    .or_else(|| node.p.get("md"))
+                    .or_else(|| node.p.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                box_el = box_el.text_sm().text_color(theme.foreground).child(text);
+            }
+            box_el.into_any_element()
+        }
+        "lyrel.ast_diff" => render_ast_diff_card(surface_id, node, ctx),
         "row" | "buttons" | "status" | "tabs" => {
             let mut row = div().id(elem_id).flex().flex_row().items_center().gap_2();
             for child in &node.c {
-                row = row.child(render_node(
-                    surface_id,
-                    child,
-                    controlling,
-                    on_event.clone(),
-                    theme,
-                    cx,
-                ));
+                row = row.child(render_node(surface_id, child, ctx, cx));
             }
             row.into_any_element()
         }
@@ -685,14 +1024,7 @@ fn render_node(
                 );
             }
             for child in &node.c {
-                col = col.child(render_node(
-                    surface_id,
-                    child,
-                    controlling,
-                    on_event.clone(),
-                    theme,
-                    cx,
-                ));
+                col = col.child(render_node(surface_id, child, ctx, cx));
             }
             col.into_any_element()
         }
@@ -795,18 +1127,305 @@ fn render_node(
                 .text_color(theme.foreground)
                 .child(text);
             for child in &node.c {
-                el = el.child(render_node(
-                    surface_id,
-                    child,
-                    controlling,
-                    on_event.clone(),
-                    theme,
-                    cx,
-                ));
+                el = el.child(render_node(surface_id, child, ctx, cx));
             }
             el.into_any_element()
         }
     }
+}
+
+/// Computes AST-aware structural diff summary on the client via `lyrel-content-diff`
+/// (keeping `lyrel-runtime` free of `lyrel-content-diff` per ADR-0012) and renders
+/// the Patch Approval Card with `CONTROL`-channel approval, Bare SSH degradation,
+/// Draft Conflict interception, and Secondary Confirmation prompts.
+fn render_ast_diff_card(
+    surface_id: &str,
+    node: &RenderedNode,
+    ctx: &RenderCtx<'_>,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let elem_id = ElementId::Name(SharedString::from(format!(
+        "tsp-ast-diff-{surface_id}-{}",
+        node.id
+    )));
+    let path = node
+        .p
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("(multi-file patch)");
+    let old_text = node.p.get("old_text").and_then(Value::as_str);
+    let new_text = node.p.get("new_text").and_then(Value::as_str);
+    let diff_text = node.p.get("diff").and_then(Value::as_str);
+
+    // Client-side AST diff computation using `lyrel-content-diff`.
+    let ast_summary = if let (Some(old), Some(new), Some(lang)) = (
+        old_text,
+        new_text,
+        lyrel_content_diff::language_for_path(path),
+    ) {
+        match lyrel_content_diff::structured_diff(
+            old,
+            new,
+            lang,
+            lyrel_content_diff::PaintingPreset::default(),
+        ) {
+            Ok(diff) => Some(format!(
+                "AST diff ({lang}) · {} structural change(s)",
+                diff.operations.len()
+            )),
+            Err(_) => Some(format!("Line diff ({lang})")),
+        }
+    } else {
+        None
+    };
+
+    let mut card = div()
+        .id(elem_id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary);
+
+    // Header row
+    let mut header = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .child(format!("Patch Approval · {path}"));
+    if let Some(summary) = ast_summary {
+        header = header.child(summary);
+    }
+    card = card.child(header);
+
+    // Diff preview lines (bounded for inline readability)
+    if let Some(diff) = diff_text {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .p_1()
+            .rounded_sm()
+            .bg(theme.background)
+            .text_xs();
+        for line in diff.lines().take(40) {
+            let color = if line.starts_with('+') && !line.starts_with("+++") {
+                theme.success
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                theme.danger
+            } else if line.starts_with("@@") {
+                theme.info
+            } else {
+                theme.muted_foreground
+            };
+            body = body.child(div().text_color(color).child(line.to_owned()));
+        }
+        card = card.child(body);
+    }
+
+    // Footer: Bare SSH / Read-only / Interactive Patch Approval Card controls
+    let footer = if ctx.bare_ssh {
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("Bare SSH · Read-only review (no remote lyrel-runtime)")
+            .into_any_element()
+    } else if !ctx.controlling || ctx.tombstone {
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child("Read-only review")
+            .into_any_element()
+    } else {
+        match ctx.store.patch_state(surface_id, &node.id) {
+            PatchCardState::Idle => {
+                let mut row = div().flex().items_center().gap_2();
+                if let Some(req) = parse_ast_diff_request(surface_id, node)
+                    && let Some(sink) = ctx.on_patch_action.clone()
+                {
+                    let btn_id = ElementId::Name(SharedString::from(format!(
+                        "tsp-patch-approve-{surface_id}-{}",
+                        node.id
+                    )));
+                    row = row.child(
+                        Button::new(btn_id)
+                            .primary()
+                            .xsmall()
+                            .label("Approve Patch")
+                            .on_click(move |_, _, cx| {
+                                sink(PatchAction::Approve(req.clone()), cx);
+                            }),
+                    );
+                }
+                row.into_any_element()
+            }
+            PatchCardState::DraftConflict { dirty_paths, .. } => {
+                let sf = surface_id.to_owned();
+                let nid = node.id.clone();
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme.warning)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.warning)
+                            .child(format!(
+                                "Unsaved Document Draft detected for: {}",
+                                dirty_paths.join(", ")
+                            )),
+                    );
+                if let Some(sink) = ctx.on_patch_action.clone() {
+                    let sink_cancel = sink.clone();
+                    let sf_c = sf.clone();
+                    let nid_c = nid.clone();
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tsp-patch-draft-confirm-{surface_id}-{}",
+                                    node.id
+                                ))))
+                                .danger()
+                                .xsmall()
+                                .label("Apply Anyway")
+                                .on_click(move |_, _, cx| {
+                                    sink(
+                                        PatchAction::ConfirmDraftConflict {
+                                            surface_id: sf.clone(),
+                                            node_id: nid.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tsp-patch-draft-cancel-{surface_id}-{}",
+                                    node.id
+                                ))))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| {
+                                    sink_cancel(
+                                        PatchAction::CancelPrompt {
+                                            surface_id: sf_c.clone(),
+                                            node_id: nid_c.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    );
+                }
+                row.into_any_element()
+            }
+            PatchCardState::ConfirmationRequired { reasons, .. } => {
+                let sf = surface_id.to_owned();
+                let nid = node.id.clone();
+                let summary: Vec<String> = reasons
+                    .iter()
+                    .map(|w| format!("{:?} ({})", w.reason, w.path))
+                    .collect();
+                let mut row = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(theme.danger)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!(
+                                "Secondary confirmation required: {}",
+                                summary.join(", ")
+                            )),
+                    );
+                if let Some(sink) = ctx.on_patch_action.clone() {
+                    let sink_cancel = sink.clone();
+                    let sf_c = sf.clone();
+                    let nid_c = nid.clone();
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tsp-patch-sec-confirm-{surface_id}-{}",
+                                    node.id
+                                ))))
+                                .danger()
+                                .xsmall()
+                                .label("Confirm Sensitive Write")
+                                .on_click(move |_, _, cx| {
+                                    sink(
+                                        PatchAction::ConfirmSensitive {
+                                            surface_id: sf.clone(),
+                                            node_id: nid.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                Button::new(ElementId::Name(SharedString::from(format!(
+                                    "tsp-patch-sec-cancel-{surface_id}-{}",
+                                    node.id
+                                ))))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| {
+                                    sink_cancel(
+                                        PatchAction::CancelPrompt {
+                                            surface_id: sf_c.clone(),
+                                            node_id: nid_c.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            ),
+                    );
+                }
+                row.into_any_element()
+            }
+            PatchCardState::Applying { .. } => div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("Applying patch…")
+                .into_any_element(),
+            PatchCardState::Completed(res) => {
+                let color = if res.status == PatchApplyStatus::Applied {
+                    theme.success
+                } else {
+                    theme.danger
+                };
+                div()
+                    .text_xs()
+                    .text_color(color)
+                    .child(format!("{}: {}", res.status.as_str(), res.message))
+                    .into_any_element()
+            }
+        }
+    };
+    card.child(footer).into_any_element()
 }
 
 #[cfg(test)]
@@ -835,7 +1454,7 @@ mod gpui_tests {
             let paintable = self.store.paintable_seqs();
             let painted = self.painted.clone();
             painted.lock().unwrap().extend(paintable);
-            render_tsp_surfaces(&self.store, self.controlling, sink, None, cx)
+            render_tsp_surfaces(&self.store, self.controlling, false, sink, None, None, cx)
         }
     }
 
@@ -1013,5 +1632,138 @@ mod gpui_tests {
         let alt_rows = store.visible_rows(&raw_rows, true);
         let alt_anchors: Vec<u64> = alt_rows.iter().map(|r| r.anchor).collect();
         assert_eq!(alt_anchors, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[gpui_kit::test]
+    fn renders_lyrel_ast_diff_and_lyrel_markdown_natively_and_intercepts_unsaved_drafts(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| gpui_kit::component::init(cx));
+
+        let mut store = TspSurfaceStore::default();
+        let old_src = "fn greet() {\n    println!(\"old\");\n}\n";
+        let new_src = "fn greet() {\n    println!(\"new\");\n}\n";
+        let diff_str =
+            "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n";
+        let baseline = PatchBaseline::of_bytes(Some(old_src.as_bytes())).as_fingerprint();
+
+        store.apply_frame(SurfaceFrame::Ops {
+            surface_id: "m4-sf".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": {
+                    "id": "m4-sf",
+                    "mode": "flow",
+                    "title": "M4 Multimodal Card",
+                    "listen": true,
+                    "anchor": 5,
+                    "open": true,
+                    "seq": 1,
+                    "main": [
+                        {
+                            "id": "md-1",
+                            "k": "lyrel.markdown",
+                            "p": { "markdown": "# Heading\n\nNative **Markdown** view with `code`." }
+                        },
+                        {
+                            "id": "diff-1",
+                            "k": "lyrel.ast_diff",
+                            "p": {
+                                "path": "src/lib.rs",
+                                "target_host_id": "local",
+                                "baseline": baseline,
+                                "old_text": old_src,
+                                "new_text": new_src,
+                                "diff": diff_str
+                            }
+                        }
+                    ]
+                }
+            }),
+        });
+
+        // 1. Prepare native `lyrel-markdown-editor` read-only view for `lyrel.markdown`.
+        cx.update(|cx| store.prepare_markdown_views(cx));
+        assert!(
+            store.markdown_view("m4-sf", "md-1").is_some(),
+            "lyrel.markdown must materialize a native lyrel-markdown-editor view"
+        );
+
+        // 2. Render both `lyrel.markdown` and `lyrel.ast_diff` in a real headless GPUI window.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let painted = Arc::new(Mutex::new(Vec::new()));
+        let _window = cx.add_window(|_, _| SurfaceHarness {
+            store: store.clone(),
+            controlling: true,
+            events: events.clone(),
+            painted,
+        });
+        cx.run_until_parked();
+
+        // 3. Parse Patch Approval Card request and verify Bare SSH + Read-Only degradation.
+        let diff_node = &store.surfaces()["m4-sf"].main[1];
+        let req = parse_ast_diff_request("m4-sf", diff_node).expect("parse lyrel.ast_diff");
+        assert_eq!(req.files.len(), 1);
+        assert_eq!(req.files[0].path, "src/lib.rs");
+
+        assert!(matches!(
+            store.begin_patch_approval(req.clone(), true, true, None),
+            PatchDispatchDecision::Blocked(_)
+        ));
+        assert!(matches!(
+            store.begin_patch_approval(req.clone(), false, false, None),
+            PatchDispatchDecision::Blocked(_)
+        ));
+
+        // 4. Unsaved client Document Draft on `(HostId, DocumentKey)` intercepts before dispatch!
+        let dirty_checker: DraftConflictChecker = Arc::new(|host, path| {
+            host == Some("local") && path == "src/lib.rs"
+        });
+        let intercepted =
+            store.begin_patch_approval(req.clone(), false, true, Some(&dirty_checker));
+        assert_eq!(
+            intercepted,
+            PatchDispatchDecision::InterceptedDraftConflict(vec!["src/lib.rs".into()])
+        );
+        assert!(matches!(
+            store.patch_state("m4-sf", "diff-1"),
+            PatchCardState::DraftConflict { .. }
+        ));
+
+        // Explicit user confirmation proceeds to dispatch.
+        let confirmed_req = store
+            .confirm_draft_conflict("m4-sf", "diff-1")
+            .expect("confirm draft conflict");
+        assert_eq!(confirmed_req.node_id, "diff-1");
+
+        // 5. Secondary confirmation flow when runtime returns ConfirmationRequired.
+        store.record_patch_result(PatchApplyResult {
+            status: PatchApplyStatus::ConfirmationRequired,
+            op_id: confirmed_req.op_id,
+            surface_id: "m4-sf".into(),
+            node_id: "diff-1".into(),
+            patch_sha256: confirmed_req.patch_sha256.clone(),
+            idempotent_replay: false,
+            files: Vec::new(),
+            sensitive_reasons: vec![SensitivePathWarning {
+                path: ".vscode/tasks.json".into(),
+                reason: lyrel_wire::patch::SensitiveReason::VscodeTasks,
+            }],
+            message: "secondary confirmation required".into(),
+            trusted_event_delivered: false,
+        });
+        assert!(matches!(
+            store.patch_state("m4-sf", "diff-1"),
+            PatchCardState::ConfirmationRequired { .. }
+        ));
+        let re_dispatched = store
+            .confirm_sensitive_patch("m4-sf", "diff-1")
+            .expect("confirm sensitive patch");
+        assert!(re_dispatched.confirmed_sensitive);
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "Patch Approval Card must never emit raw SURFACE channel events"
+        );
     }
 }

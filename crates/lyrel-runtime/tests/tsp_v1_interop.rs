@@ -173,12 +173,12 @@ fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_b
     assert_eq!(result["has_web"], false, "web must not be advertised");
     assert_eq!(result["has_media"], false, "media must not be advertised");
     assert_eq!(
-        result["has_ast_diff"], false,
-        "lyrel.ast_diff deferred to M4"
+        result["has_ast_diff"], true,
+        "lyrel.ast_diff must be advertised in M4"
     );
     assert_eq!(
-        result["has_markdown"], false,
-        "lyrel.markdown deferred to M4"
+        result["has_markdown"], true,
+        "lyrel.markdown must be advertised in M4"
     );
     let blob_id = result["blob_id"].as_str().unwrap();
     assert_eq!(result["blobs_have"], json!([blob_id]));

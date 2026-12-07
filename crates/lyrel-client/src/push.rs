@@ -14,6 +14,7 @@ use lyrel_wire::agent::{
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
 use lyrel_wire::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
+use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, ImageHeader,
@@ -387,6 +388,20 @@ impl PushClient {
                 bail!("expected workspace unsubscription reply")
             }
             _ => bail!("expected workspace unsubscription reply"),
+        }
+    }
+
+    /// Execute a `CONTROL`-channel `MutateWorkspace`-gated Patch Approval Card on the runtime.
+    pub fn apply_patch(&mut self, request: PatchApplyRequest) -> Result<PatchApplyResult> {
+        self.wire.send(CONTROL, &Command::ApplyPatch(request))?;
+        match self.control()? {
+            Control::PatchApplied(result) => Ok(result),
+            Control::Error { code, message } => bail!("{code}: {message}"),
+            Control::Reply(response) => {
+                check_response(response)?;
+                bail!("expected PatchApplied response")
+            }
+            _ => bail!("expected PatchApplied response"),
         }
     }
 

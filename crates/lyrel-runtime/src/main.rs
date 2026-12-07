@@ -9,6 +9,7 @@ mod image_mapping;
 mod image_transfer;
 mod lens;
 mod local;
+mod patch;
 mod program_status;
 mod push;
 mod resources;
@@ -52,6 +53,7 @@ struct Runtime {
     endpoint: Endpoint,
     bare: Mutex<HashMap<Terminal, Arc<Bare>>>,
     saves: Mutex<saves::Saves>,
+    patches: Mutex<patch::PatchHistory>,
     workspaces: Mutex<workspace::Workspaces>,
     workspace_seq: std::sync::atomic::AtomicU64,
     agent: Arc<agent::AgentHub>,
@@ -840,6 +842,7 @@ fn run() -> Result<()> {
         8192..=64 * 1024 * 1024,
     )?;
     let saves = saves::Saves::load(&root)?;
+    let patches = patch::PatchHistory::load(&root)?;
     let runtime = Arc::new(Runtime {
         root,
         holder,
@@ -849,6 +852,7 @@ fn run() -> Result<()> {
         endpoint: endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),
+        patches: Mutex::new(patches),
         workspaces: Mutex::new(workspaces),
         workspace_seq: std::sync::atomic::AtomicU64::new(0),
         agent,
