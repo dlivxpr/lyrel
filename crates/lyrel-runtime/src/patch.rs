@@ -485,11 +485,15 @@ fn collect_sensitive_reasons(
     let canon_root_plain = canon_root.as_deref().map(strip_verbatim_prefix);
 
     let relative_below_root: Option<(PathBuf, PathBuf)> = workspace_root.and_then(|root| {
-        if let Some(tail) = strip_prefix_ci(normalized, root) {
+        let root_plain = strip_verbatim_prefix(root);
+        let normalized_plain = strip_verbatim_prefix(normalized);
+        if let Some(tail) = strip_prefix_ci(normalized, root)
+            .or_else(|| strip_prefix_ci(&normalized_plain, &root_plain))
+        {
             let base = canon_root.as_deref().unwrap_or(root).to_path_buf();
             Some((base, tail))
         } else if let Some(canon_plain) = canon_root_plain.as_deref()
-            && let Some(tail) = strip_prefix_ci(normalized, canon_plain)
+            && let Some(tail) = strip_prefix_ci(&normalized_plain, canon_plain)
         {
             let base = canon_root.as_deref().unwrap_or(canon_plain).to_path_buf();
             Some((base, tail))
@@ -989,7 +993,9 @@ mod tests {
         );
 
         // Absolute path pointing at the canonicalized workspace path must also pass cleanly.
-        let target_canonical = normalize_lexical(&real_workspace.join("demo.rs"));
+        let canon_workspace_raw = fs::canonicalize(&real_workspace).unwrap();
+        let canonical_workspace = strip_verbatim_prefix(&canon_workspace_raw);
+        let target_canonical = normalize_lexical(&canonical_workspace.join("demo.rs"));
         collect_sensitive_reasons(
             "demo.rs",
             &target_canonical,
@@ -1000,6 +1006,21 @@ mod tests {
             reasons.is_empty(),
             "canonical path inside symlinked workspace should have no warnings, got: {reasons:?}"
         );
+
+        #[cfg(windows)]
+        {
+            let target_verbatim = canon_workspace_raw.join("demo.rs");
+            collect_sensitive_reasons(
+                "demo.rs",
+                &target_verbatim,
+                Some(&workspace_via_link),
+                &mut reasons,
+            );
+            assert!(
+                reasons.is_empty(),
+                "verbatim canonical path inside symlinked workspace should have no warnings, got: {reasons:?}"
+            );
+        }
 
         // 2. A symlink INSIDE the workspace MUST still trigger SymlinkTraversal.
         let internal_link = real_workspace.join("linked_dir");

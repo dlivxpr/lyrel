@@ -350,22 +350,6 @@ impl SqliteService {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.inner
-            .views
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
-
-    /// Run one sweep now. The background reaper uses the same path; tests call
-    /// it directly so a short limit does not need a sleep race.
-    #[cfg(test)]
-    pub(crate) fn sweep_now(&self) {
-        self.inner.sweep();
-    }
-
     fn live_view(&self, view: u64, cancel: &SqliteCancel) -> io::Result<Arc<ViewHandle>> {
         cancel.check()?;
         let handle = {
