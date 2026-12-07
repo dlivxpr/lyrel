@@ -571,7 +571,7 @@ fn managed_remote_pane_with_per_pane_history_seeds_pane_and_shell_history(cx: &m
     };
     use lyrel_ui_base::host_ops::HostId;
     use lyrel_ui_base::host_registry::HostRegistry;
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{RemoteTarget, WorkspaceId};
     use std::io;
     use std::path::{Path, PathBuf};

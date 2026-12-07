@@ -2143,7 +2143,7 @@ fn reconnect_replay_replaces_an_open_picture_without_inheriting_its_hold(cx: &mu
         view.adopt_relink(
             client,
             Vec::new(),
-            &lyrel_ui_base::route::PaneRoute::Local,
+            &crate::route::PaneRoute::Local,
             crate::remote::RelinkLayout {
                 size: TermSize::new(80, 24),
                 cell_w: 10,
@@ -2289,7 +2289,7 @@ fn synchronized_resize_consumer(cx: &mut TestAppContext, finish_before_size: Opt
         view.adopt_relink(
             client,
             Vec::new(),
-            &lyrel_ui_base::route::PaneRoute::Remote {
+            &crate::route::PaneRoute::Remote {
                 header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
                     "resize-fixture",
                 )),
@@ -2714,7 +2714,7 @@ fn synchronized_relink_first_hold_uses_new_empty_surface_geometry(cx: &mut TestA
         TermSize::new(80, 24),
         PtySource::Raw,
     );
-    let route = lyrel_ui_base::route::PaneRoute::Remote {
+    let route = crate::route::PaneRoute::Remote {
         header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
             "first-hold-fixture",
         )),
@@ -3130,7 +3130,7 @@ fn remote_agent_resize_holds_previous_frame_until_redraw_or_timeout(cx: &mut Tes
         view.adopt_relink(
             client,
             Vec::new(),
-            &lyrel_ui_base::route::PaneRoute::Remote {
+            &crate::route::PaneRoute::Remote {
                 header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
                     "ssh-agent-resize",
                 )),

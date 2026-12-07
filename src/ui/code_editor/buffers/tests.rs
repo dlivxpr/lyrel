@@ -532,7 +532,7 @@ fn terminal_citation_click_opens_the_editor(cx: &mut TestAppContext, output: &st
     let pane = app.read_with(&vcx, |app, _| app.tabs[0].pane.terminals()[0].clone());
     let (cwd, expected_path, expected_host) = if remote {
         use lyrel_ui_base::host_registry::HostRegistry;
-        use lyrel_ui_base::route::PaneWorkspace;
+        use lyrel_terminal::route::PaneWorkspace;
         use lyrel_ui_base::session::{
             RemoteRef, RemoteTarget, WindowView, WorkspaceId, WorkspaceStore,
         };

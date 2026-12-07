@@ -26,7 +26,7 @@ use crate::ui::right_panel::{
 use crate::ui::window_chrome::{CONTENT_INSET, TILE_GLYPH_SM, TILE_SIZE_SM, tile_trailing_inset};
 use lyrel_terminal::sftp_client::SftpEndpoint;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
-use lyrel_ui_base::route::SftpRoute;
+use lyrel_terminal::route::SftpRoute;
 
 mod revalidation;
 mod selection;
@@ -86,7 +86,7 @@ pub(super) fn next_files_pane_id(entity: gpui_kit::EntityId) -> u64 {
 
 pub(crate) struct SftpPanelState {
     pub(crate) open_pane_id: Option<u64>,
-    pub(crate) open_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    pub(crate) open_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
     file_only: Option<SftpEndpoint>,
     open_host: Option<lyrel_ui_base::host_ops::SharedHost>,
     pub(crate) cwd: String,
@@ -534,7 +534,7 @@ impl LyrelApp {
         pane_id: u64,
         window: &Window,
         cx: &App,
-    ) -> Option<lyrel_ui_base::route::PaneWorkspace> {
+    ) -> Option<lyrel_terminal::route::PaneWorkspace> {
         let leaf = self
             .tabs
             .get(self.tabs.active_index())?

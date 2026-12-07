@@ -93,7 +93,7 @@ impl TerminalView {
         }
         self.native_history_seed_pending = false;
         let load = self.history.seed_load();
-        let route = lyrel_ui_base::route::SftpRoute::new(self.pane_id, self.workspace.clone());
+        let route = crate::route::SftpRoute::new(self.pane_id, self.workspace.clone());
         cx.spawn(async move |this, cx| {
             let seed = cx
                 .background_spawn(async move { native_shell_history_seed(&route) })
@@ -445,7 +445,7 @@ fn discover_wsl_shell_history_sources(
 
 // 0ef08cf: a native shell channel owns its SSH/SFTP connection even while
 // its desktop HostId is local. Never substitute the workspace Host here.
-fn native_shell_history_seed(route: &lyrel_ui_base::route::SftpRoute) -> crate::history::History {
+fn native_shell_history_seed(route: &crate::route::SftpRoute) -> crate::history::History {
     use lyrel_core::daemon::protocol::{SftpOp, SftpOpResult};
     let home = match SftpClient::op(route, SftpOp::Realpath { path: ".".into() }) {
         SftpOpResult::Link(home) => home,

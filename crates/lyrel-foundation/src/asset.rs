@@ -1,6 +1,12 @@
 use std::fmt;
 
 pub const ASSET_LINUX_X86_64: &str = "lyrel-server-linux-x86_64-musl";
+
+/// Legacy remote-server dialect numbers used during M4a transition before
+/// `lyrel-server` is retired in M4c. Checked against `lyrel-protocol` by a
+/// compile-time assertion.
+pub const LEGACY_REMOTE_CONTROL_VERSION: u32 = 32;
+pub const LEGACY_REMOTE_PROTOCOL_VERSION: u32 = 21;
 pub const ASSET_LINUX_AARCH64: &str = "lyrel-server-linux-aarch64-musl";
 
 /// The macOS server carries no libc suffix because there is nothing to choose:

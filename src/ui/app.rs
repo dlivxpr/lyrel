@@ -35,7 +35,7 @@ use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::host_registry::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt, t_plural};
-use lyrel_ui_base::route::ForwardRoute;
+use lyrel_terminal::route::ForwardRoute;
 use lyrel_ui_base::session::{Session, SessionTab, WorkspaceId, WorkspaceStore};
 mod actions;
 mod composition;
@@ -2107,7 +2107,7 @@ impl LyrelApp {
                         ("protocol", &info.protocol.to_string()),
                     ],
                 ))
-                .pane(workspace, pane, &route),
+                .pane(workspace, pane, route.is_local()),
                 cx,
             );
         }
@@ -4514,7 +4514,7 @@ impl LyrelApp {
         }
         let worktree_cwd = self.tab_host_cwd(index, window, cx);
         let snapshot = tab_to_session(&self.tabs[index], cx);
-        let leaves: Vec<(u64, lyrel_ui_base::route::PaneRoute, bool)> = self.tabs[index]
+        let leaves: Vec<(u64, lyrel_terminal::route::PaneRoute, bool)> = self.tabs[index]
             .pane
             .terminals()
             .iter()
@@ -4547,7 +4547,7 @@ impl LyrelApp {
             let retiring = crate::ui::tree_sync::Retiring {
                 tab: closing,
                 panes: held.iter().map(|(id, _)| *id).collect(),
-                route: lyrel_ui_base::route::PaneRoute::for_workspace(
+                route: lyrel_terminal::route::PaneRoute::for_workspace(
                     self.window_workspace(cx).as_ref(),
                 ),
                 pending,
@@ -5272,7 +5272,7 @@ impl LyrelApp {
         &mut self,
         host: lyrel_ui_base::host_ops::SharedHost,
         cwd: std::path::PathBuf,
-        source_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5325,7 +5325,7 @@ impl LyrelApp {
     /// no pane and no external operation on a stale route.
     pub(crate) fn worktree_launch_route_current(
         &self,
-        source_workspace: Option<&lyrel_ui_base::route::PaneWorkspace>,
+        source_workspace: Option<&lyrel_terminal::route::PaneWorkspace>,
         host: HostId,
         cx: &App,
     ) -> bool {
@@ -5347,7 +5347,7 @@ impl LyrelApp {
         &mut self,
         wt: crate::core::worktree::NewWorktree,
         first: Option<String>,
-        source_workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        source_workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         host: HostId,
         window: &mut Window,
         cx: &mut Context<Self>,

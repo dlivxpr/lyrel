@@ -2,19 +2,39 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Global};
 use lyrel_core::host::{Host as _, HostId, remote::RemoteHost};
+use lyrel_terminal::route::PaneRoute;
 use lyrel_ui_base::desktop_lookups::publish_remote_home;
 use lyrel_ui_base::host_registry::HostRegistry;
+use lyrel_ui_base::session::WorkspaceId;
 
 pub use lyrel_ui_base::desktop_lookups::{
     HostChoice, WorkspaceMirror, available_hosts, filter_hosts, home_for_host,
-    install_accepts_input, install_pane_muted, install_pane_route_for, label_from_hosts,
-    local_home, pane_ids, pane_route_for, publish_host_mirror, route_label, sweep_wsl,
-    target_label,
+    install_accepts_input, install_pane_muted, label_from_hosts, local_home, pane_ids,
+    publish_host_mirror, route_label, sweep_wsl, target_label,
 };
+
+static PANE_ROUTE: Mutex<Option<fn(&App, WorkspaceId) -> PaneRoute>> = Mutex::new(None);
+
+/// Install the pane-route rule. Called once, at startup, by the workbench.
+pub fn install_pane_route_for(rule: fn(&App, WorkspaceId) -> PaneRoute) {
+    if let Ok(mut slot) = PANE_ROUTE.lock() {
+        *slot = Some(rule);
+    }
+}
+
+/// The route a workspace's panes would attach over, or `Local` when no rule
+/// has been installed (a headless test, an early probe).
+pub fn pane_route_for(cx: &App, workspace: WorkspaceId) -> PaneRoute {
+    PANE_ROUTE
+        .lock()
+        .ok()
+        .and_then(|rule| rule.map(|rule| rule(cx, workspace)))
+        .unwrap_or_default()
+}
 // Consumed by this package's own tests (the machine mirror suite and the
 // whole-window terminal consumers), never by production code.
 #[cfg(test)]

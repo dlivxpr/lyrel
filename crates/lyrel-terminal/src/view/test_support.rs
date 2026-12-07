@@ -234,7 +234,7 @@ pub fn bind_to_a_disconnected_remote_workspace(
     view: &mut TerminalView,
     cx: &mut Context<TerminalView>,
 ) -> lyrel_ui_base::session::WorkspaceId {
-    use lyrel_ui_base::route::PaneWorkspace;
+    use crate::route::PaneWorkspace;
     use lyrel_ui_base::session::{
         RemoteRef, RemoteTarget, WindowViews, WorkspaceId, WorkspaceStore,
     };

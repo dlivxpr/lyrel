@@ -4,7 +4,7 @@ use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
-use lyrel_protocol::core::program_resume::{
+use lyrel_foundation::core::program_resume::{
     AcceptedResumeReport, AuthorizedResumeExec, MAX_OSC_7577_PAYLOAD, PaneResumeToken,
     RESUME_RULES_FILENAME, ResumeRefusal, ResumeTrustConfig, StoreDecision, StoredResumeRecord,
     authorize_accept, authorize_execute, authorize_store, parse_osc_7577,

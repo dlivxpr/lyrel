@@ -403,7 +403,7 @@ impl LyrelApp {
     pub(crate) fn window_workspace(
         &self,
         cx: &gpui_kit::App,
-    ) -> Option<lyrel_ui_base::route::PaneWorkspace> {
+    ) -> Option<lyrel_terminal::route::PaneWorkspace> {
         pane_workspace_for(cx, self.workspace)
     }
 
@@ -1049,7 +1049,7 @@ fn resolve_status(
 pub(crate) fn pane_workspace_for(
     cx: &gpui_kit::App,
     workspace: WorkspaceId,
-) -> Option<lyrel_ui_base::route::PaneWorkspace> {
+) -> Option<lyrel_terminal::route::PaneWorkspace> {
     let host = WorkspaceStore::remote_ref(cx, workspace)?;
     let spec = remote_connect::public_spec_for(&host.target, cx)
         .ok()
@@ -1073,7 +1073,7 @@ pub(crate) fn pane_workspace_for(
         .or_else(|| Some(desktop_lookups::route_label(cx, &host)))
         .map(|l| l.trim().to_string())
         .filter(|l| !l.is_empty());
-    let pane = lyrel_ui_base::route::PaneWorkspace {
+    let pane = lyrel_terminal::route::PaneWorkspace {
         workspace,
         target: host.target,
         spec,
@@ -1089,14 +1089,14 @@ pub(crate) fn pane_workspace_for(
 pub(crate) fn pane_route_for(
     cx: &gpui_kit::App,
     workspace: WorkspaceId,
-) -> lyrel_ui_base::route::PaneRoute {
-    lyrel_ui_base::route::PaneRoute::for_workspace(pane_workspace_for(cx, workspace).as_ref())
+) -> lyrel_terminal::route::PaneRoute {
+    lyrel_terminal::route::PaneRoute::for_workspace(pane_workspace_for(cx, workspace).as_ref())
 }
 
 pub(crate) fn pane_route_for_target(
     cx: &gpui_kit::App,
     target: &RemoteTarget,
-) -> lyrel_ui_base::route::PaneRoute {
+) -> lyrel_terminal::route::PaneRoute {
     let spec = remote_connect::public_spec_for(target, cx)
         .ok()
         .map(|spec| Box::new(spec.without_secrets()));
@@ -1105,7 +1105,7 @@ pub(crate) fn pane_route_for_target(
         target.host_id(),
         crate::daemon::protocol::FEATURE_RESIZE_ECHO,
     );
-    let pane = lyrel_ui_base::route::PaneWorkspace {
+    let pane = lyrel_terminal::route::PaneWorkspace {
         workspace: WorkspaceId::new(),
         target: target.clone(),
         spec,
@@ -1115,7 +1115,7 @@ pub(crate) fn pane_route_for_target(
     if let Ok(header) = pane.route_header() {
         remote_connect::note_origin(&header.target, &pane.target);
     }
-    lyrel_ui_base::route::PaneRoute::for_workspace(Some(&pane))
+    lyrel_terminal::route::PaneRoute::for_workspace(Some(&pane))
 }
 
 pub(crate) const PUMP_TICK: Duration = Duration::from_millis(250);
@@ -1416,7 +1416,7 @@ impl RemoteLinks {
             if let Some(route) = panes_of(cx, workspace).into_iter().find_map(|view| {
                 let v = view.read(cx);
                 let ws = v.workspace().cloned()?;
-                Some(lyrel_ui_base::route::ForwardRoute::new(v.pane_id, Some(ws)))
+                Some(lyrel_terminal::route::ForwardRoute::new(v.pane_id, Some(ws)))
             }) {
                 cx.background_executor()
                     .spawn(async move {
@@ -2299,7 +2299,7 @@ fn finish_attempt(
 
 fn relink_panes(cx: &mut gpui_kit::App, workspace: WorkspaceId) {
     let route = pane_route_for(cx, workspace);
-    if matches!(route, lyrel_ui_base::route::PaneRoute::Local) {
+    if matches!(route, lyrel_terminal::route::PaneRoute::Local) {
         return;
     }
     let panes = panes_of(cx, workspace);

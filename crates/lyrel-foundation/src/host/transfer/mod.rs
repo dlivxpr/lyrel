@@ -180,7 +180,6 @@ mod tests {
 
     const _: () = {
         assert!(SEGMENT_BYTES <= SEGMENT_BYTES_MAX);
-        assert!(SEGMENT_BYTES_MAX < crate::daemon::protocol::MAX_FRAME as u64);
     };
 
     #[test]

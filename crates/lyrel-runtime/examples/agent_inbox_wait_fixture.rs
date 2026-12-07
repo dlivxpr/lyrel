@@ -4,7 +4,7 @@ use std::io::{self, BufRead, Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use lyrel_protocol::core::program_resume::{PaneResumeToken, format_osc_7577_set};
+use lyrel_foundation::core::program_resume::{PaneResumeToken, format_osc_7577_set};
 use sha2::{Digest, Sha256};
 
 fn unix_now_secs() -> u64 {

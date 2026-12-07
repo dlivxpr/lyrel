@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::daemon::protocol::NativeSshSpec;
+use crate::ssh_spec::NativeSshSpec;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum SessionAxis {
@@ -22,7 +22,7 @@ pub enum SessionPane {
         /// back on whatever the default shell is, which is how a bash pane
         /// turns into a PowerShell one.
         #[serde(default)]
-        shell: Option<crate::daemon::protocol::ShellSpec>,
+        shell: Option<crate::shell_spec::ShellSpec>,
         #[serde(default)]
         ssh_spec: Option<Box<NativeSshSpec>>,
         #[serde(default)]

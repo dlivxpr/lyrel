@@ -1,9 +1,9 @@
-pub use lyrel_protocol::core::session::{
+pub use lyrel_foundation::core::session::{
     RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane, SessionTab, WindowView,
     WindowViews, WorkspaceId,
 };
-pub use lyrel_protocol::core::window_state::WindowState;
-pub use lyrel_protocol::host::HostId;
+pub use lyrel_foundation::core::window_state::WindowState;
+pub use lyrel_foundation::host::HostId;
 
 /// Shell-installed reads the store needs but cannot take with it: the machine
 /// mirror that computes a workspace's display hint lives above this crate, so
@@ -198,7 +198,7 @@ impl WorkspaceStore {
     pub fn record_agent_seen(
         cx: &mut gpui_kit::App,
         id: WorkspaceId,
-        agent: lyrel_protocol::core::cli_agent::CLIAgent,
+        agent: lyrel_foundation::core::cli_agent::CLIAgent,
     ) {
         let Some(store) = Self::try_store(cx) else {
             return;
@@ -222,7 +222,7 @@ impl WorkspaceStore {
     pub fn record_tool_layout(
         cx: &mut gpui_kit::App,
         id: WorkspaceId,
-        layout: &lyrel_protocol::core::session::ToolLayoutState,
+        layout: &lyrel_foundation::core::session::ToolLayoutState,
     ) {
         let Some(store) = Self::try_store(cx) else {
             return;
@@ -414,7 +414,7 @@ mod tests {
     fn restore_one_keeps_one_window_and_reports_the_rest(cx: &mut gpui_kit::TestAppContext) {
         let _views = VIEWS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // `restore_one` saves, and a test has no business writing the real views.
-        lyrel_protocol::core::config::set_config_dir(
+        lyrel_foundation::core::config::set_config_dir(
             std::env::temp_dir().join(format!("lyrel-session-test-{}", std::process::id())),
         );
         cx.update(|cx| {
@@ -449,7 +449,7 @@ mod tests {
     ) {
         let _views = VIEWS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // `claim` saves, and a test has no business writing the real views.
-        lyrel_protocol::core::config::set_config_dir(
+        lyrel_foundation::core::config::set_config_dir(
             std::env::temp_dir().join(format!("lyrel-session-test-{}", std::process::id())),
         );
         cx.update(|cx| {
@@ -483,12 +483,12 @@ mod tests {
         // #485: the snapshot is written at creation, refreshed on every
         // re-open while the profile still exists, and — once the profile is
         // gone — kept as the last name the entry has.
-        lyrel_protocol::core::config::set_config_dir(
+        lyrel_foundation::core::config::set_config_dir(
             std::env::temp_dir().join(format!("lyrel-session-test-{}", std::process::id())),
         );
         cx.update(|cx| {
             let profile_id = uuid::Uuid::new_v4();
-            let mut profile = lyrel_protocol::core::ssh_profile::SshProfile::new("lager");
+            let mut profile = lyrel_foundation::core::ssh_profile::SshProfile::new("lager");
             profile.id = profile_id;
             profile.user = "qhw".into();
             profile.host = "222.29.101.16".into();
@@ -561,7 +561,7 @@ mod tests {
     fn connect_time_sync_mirrors_the_machines_listing(cx: &mut gpui_kit::TestAppContext) {
         let _views = VIEWS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // `sync_remote` saves; a test has no business writing the real views.
-        lyrel_protocol::core::config::set_config_dir(
+        lyrel_foundation::core::config::set_config_dir(
             std::env::temp_dir().join(format!("lyrel-session-test-{}", std::process::id())),
         );
         cx.update(|cx| {
@@ -636,13 +636,13 @@ mod tests {
         let _views = VIEWS_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // `record_tool_layout` saves, and a test has no business writing the
         // real views.
-        lyrel_protocol::core::config::set_config_dir(
+        lyrel_foundation::core::config::set_config_dir(
             std::env::temp_dir().join(format!("lyrel-session-test-{}", std::process::id())),
         );
-        use lyrel_protocol::core::config::RightPanelTab::{Files, Info, Scm};
-        use lyrel_protocol::core::session::{TabEntryState, TabSelectionState};
-        let layout = lyrel_protocol::core::session::ToolLayoutState {
-            version: lyrel_protocol::core::session::ToolLayoutState::CURRENT_VERSION,
+        use lyrel_foundation::core::config::RightPanelTab::{Files, Info, Scm};
+        use lyrel_foundation::core::session::{TabEntryState, TabSelectionState};
+        let layout = lyrel_foundation::core::session::ToolLayoutState {
+            version: lyrel_foundation::core::session::ToolLayoutState::CURRENT_VERSION,
             order: [Info, Files, Scm]
                 .into_iter()
                 .map(TabEntryState::Tool)
@@ -683,7 +683,7 @@ mod tests {
 
         // An unchanged layout does not rewrite the file; a changed one does.
         let path =
-            lyrel_protocol::core::config::config_path("views.json").expect("a pinned test dir");
+            lyrel_foundation::core::config::config_path("views.json").expect("a pinned test dir");
         std::fs::remove_file(&path).unwrap();
         cx.update(|cx| WorkspaceStore::record_tool_layout(cx, ws, &layout));
         assert!(!path.exists(), "writing the same layout again is a no-op");

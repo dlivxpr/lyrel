@@ -488,7 +488,7 @@ fn a_turn_that_finished_while_the_link_was_down_still_badges(cx: &mut TestAppCon
         pane.adopt_relink(
             new_client,
             Vec::new(),
-            &lyrel_ui_base::route::PaneRoute::Local,
+            &crate::route::PaneRoute::Local,
             crate::remote::RelinkLayout {
                 size: TermSize::new(80, 24),
                 cell_w: 8,

@@ -6,10 +6,10 @@
 //! name, never by glob, so `Config` below cannot shadow (or be shadowed by)
 //! another `Config` arriving through a wildcard.
 
-use lyrel_protocol::core::config::FontFeatures;
+use lyrel_foundation::core::config::FontFeatures;
 
-pub use lyrel_protocol::core::config::Config as CoreConfig;
-pub use lyrel_protocol::core::config::LoadOutcome;
+pub use lyrel_foundation::core::config::Config as CoreConfig;
+pub use lyrel_foundation::core::config::LoadOutcome;
 
 #[derive(Debug, Clone, Default)]
 pub struct Config(pub CoreConfig);
@@ -71,16 +71,16 @@ static WRITE_LOCK: std::sync::LazyLock<parking_lot::ReentrantMutex<()>> =
 
 #[cfg(any(test, feature = "test-guards"))]
 fn is_real_user_config_dir(dir: Option<&std::path::Path>) -> bool {
-    dir.is_some() && dir == lyrel_protocol::core::config::default_config_dir().as_deref()
+    dir.is_some() && dir == lyrel_foundation::core::config::default_config_dir().as_deref()
 }
 
 #[cfg(any(test, feature = "test-guards"))]
 fn assert_scratch_config_dir(what: &str) {
     assert!(
-        !is_real_user_config_dir(lyrel_protocol::core::config::config_dir_path().as_deref()),
+        !is_real_user_config_dir(lyrel_foundation::core::config::config_dir_path().as_deref()),
         "{what} in a test would touch the real user config dir ({}). \
          Call `pin_test_config_dir()` at the top of the test/harness first.",
-        lyrel_protocol::core::config::config_dir_path()
+        lyrel_foundation::core::config::config_dir_path()
             .unwrap_or_default()
             .display(),
     );
@@ -96,7 +96,7 @@ pub fn pin_test_config_dir() {
             .prefix("lyrel-covtest-")
             .tempdir()
             .expect("create isolated GUI test config directory");
-        lyrel_protocol::core::config::set_config_dir(dir.keep());
+        lyrel_foundation::core::config::set_config_dir(dir.keep());
     });
 }
 
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn the_real_config_dir_is_the_only_one_the_guard_rejects() {
-        if let Some(real) = lyrel_protocol::core::config::default_config_dir() {
+        if let Some(real) = lyrel_foundation::core::config::default_config_dir() {
             assert!(is_real_user_config_dir(Some(&real)));
             assert!(!is_real_user_config_dir(Some(&real.join("scratch"))));
         }
@@ -188,7 +188,7 @@ mod tests {
     fn pinning_lands_outside_the_real_config_dir() {
         pin_test_config_dir();
         assert!(!is_real_user_config_dir(
-            lyrel_protocol::core::config::config_dir_path().as_deref()
+            lyrel_foundation::core::config::config_dir_path().as_deref()
         ));
     }
 

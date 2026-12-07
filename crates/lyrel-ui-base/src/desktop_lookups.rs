@@ -30,9 +30,8 @@ use gpui_kit::{App, AppContext as _, BorrowAppContext as _, EntityId, Global, Wi
 
 use crate::config::Config;
 use crate::i18n::{L10nKey, t};
-use crate::route::PaneRoute;
 use crate::session::{RemoteRef, RemoteTarget, WorkspaceId, WorkspaceStore};
-use lyrel_protocol::host::HostId;
+use lyrel_foundation::host::HostId;
 
 #[derive(Default)]
 struct RemoteHomes(HashMap<HostId, PathBuf>);
@@ -205,7 +204,7 @@ fn live_label(cx: &App, target: &RemoteTarget) -> Option<String> {
 
 /// What a profile calls itself in a host listing: its name, or the address
 /// when it was saved without one.
-fn profile_label(profile: &lyrel_protocol::core::ssh_profile::SshProfile) -> String {
+fn profile_label(profile: &lyrel_foundation::core::ssh_profile::SshProfile) -> String {
     if profile.name.trim().is_empty() {
         profile.host.clone()
     } else {
@@ -298,7 +297,7 @@ pub fn sweep_wsl(cx: &mut App) {
     cx.update_global::<WslDistros, _>(|state, _| state.in_flight = true);
     cx.spawn(async move |cx| {
         let probed = cx
-            .background_spawn(async { lyrel_protocol::core::shells::wsl_distros_probed() })
+            .background_spawn(async { lyrel_foundation::core::shells::wsl_distros_probed() })
             .await;
         cx.update(|cx| {
             cx.update_global::<WslDistros, _>(|state, _| adopt_probe(state, probed));
@@ -382,7 +381,7 @@ pub fn publish_host_mirror(
 
 fn mirror_of<'a>(
     cx: &'a App,
-    entry: &lyrel_protocol::core::session::WindowView,
+    entry: &lyrel_foundation::core::session::WindowView,
 ) -> Option<&'a WorkspaceMirror> {
     let views = cx.try_global::<MirrorViews>()?;
     let machine_ws = entry.host.as_ref().map(|r| r.workspace).unwrap_or(entry.id);
@@ -397,7 +396,7 @@ fn mirror_of<'a>(
 /// liveness probe asks the daemon about. `None` when the machine has never
 /// been pulled; a pulled machine that never heard of the workspace answers
 /// `Some(Vec::new())`, the same two answers the mirror itself gave.
-pub fn pane_ids(cx: &App, entry: &lyrel_protocol::core::session::WindowView) -> Option<Vec<u64>> {
+pub fn pane_ids(cx: &App, entry: &lyrel_foundation::core::session::WindowView) -> Option<Vec<u64>> {
     let host = entry.host_id();
     match mirror_of(cx, entry) {
         Some(mirror) => Some(mirror.pane_ids.clone()),
@@ -425,34 +424,6 @@ pub fn display_name_for(cx: &App, client_ws: WorkspaceId) -> Option<String> {
         ),
         None => entry.label.clone(),
     }
-}
-
-// ---------------------------------------------------------------------------
-// Narrow callback: the route a workspace's panes attach over.
-// ---------------------------------------------------------------------------
-
-/// The route question has no bounded write set — the answer is rebuilt from
-/// the store, the keychain, the link table and the config every time — so it
-/// is a rule the workbench installs, not a snapshot it publishes. The rule
-/// lives in `crate::ui::remote_workspace`; installed once at startup.
-static PANE_ROUTE: Mutex<Option<fn(&App, WorkspaceId) -> PaneRoute>> = Mutex::new(None);
-
-/// Install the pane-route rule. Called once, at startup, by the workbench.
-pub fn install_pane_route_for(rule: fn(&App, WorkspaceId) -> PaneRoute) {
-    if let Ok(mut slot) = PANE_ROUTE.lock() {
-        *slot = Some(rule);
-    }
-}
-
-/// The route a workspace's panes would attach over, or `Local` when no rule
-/// has been installed (a headless test, an early probe) — the same answer
-/// `PaneRoute::for_workspace` gave for a workspace nobody built.
-pub fn pane_route_for(cx: &App, workspace: WorkspaceId) -> PaneRoute {
-    PANE_ROUTE
-        .lock()
-        .ok()
-        .and_then(|rule| rule.map(|rule| rule(cx, workspace)))
-        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

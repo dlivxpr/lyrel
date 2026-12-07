@@ -22,7 +22,7 @@ use lyrel_ui_base::web_preview::{
 };
 
 type EnsureLoopbackFn = std::sync::Arc<
-    dyn Fn(&lyrel_ui_base::route::ForwardRoute, &str, u16) -> anyhow::Result<u16> + Send + Sync,
+    dyn Fn(&crate::route::ForwardRoute, &str, u16) -> anyhow::Result<u16> + Send + Sync,
 >;
 
 #[cfg(test)]
@@ -66,7 +66,11 @@ impl TerminalView {
                 ),
                 &reason,
             )
-            .pane(self.owner_workspace(), self.pane_id, &self.pane_route()),
+            .pane(
+                self.owner_workspace(),
+                self.pane_id,
+                self.pane_route().is_local(),
+            ),
             cx,
         );
     }
@@ -456,7 +460,7 @@ impl TerminalView {
             lyrel_ui_base::notification_history::Notification::info(message).pane(
                 self.owner_workspace(),
                 self.pane_id,
-                &self.pane_route(),
+                self.pane_route().is_local(),
             ),
             cx,
         );
@@ -468,7 +472,7 @@ impl TerminalView {
             lyrel_ui_base::notification_history::Notification::info(message).pane(
                 self.owner_workspace(),
                 self.pane_id,
-                &self.pane_route(),
+                self.pane_route().is_local(),
             ),
             cx,
         );

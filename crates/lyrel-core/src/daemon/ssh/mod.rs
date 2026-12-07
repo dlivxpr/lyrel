@@ -1,6 +1,6 @@
 pub mod broker;
 pub mod forward;
-pub mod known_hosts;
+pub use lyrel_foundation::known_hosts;
 pub mod session;
 pub mod sftp;
 pub mod workspace;

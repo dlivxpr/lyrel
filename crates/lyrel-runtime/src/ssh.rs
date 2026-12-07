@@ -365,7 +365,7 @@ pub(crate) fn managed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_protocol::host::{DocumentVersion, DocumentWrite, WriteBaseline};
+    use lyrel_foundation::host::{DocumentVersion, DocumentWrite, WriteBaseline};
 
     #[test]
     #[ignore = "requires the isolated OpenSSH fixture"]

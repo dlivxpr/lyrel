@@ -8,8 +8,8 @@
 //! always blocked at this boundary.
 
 use gpui_kit::{App, PromptButton, PromptLevel, Window};
-use lyrel_protocol::core::config::ExternalLinkPolicy;
-use lyrel_protocol::core::web::{WebRoute, classify};
+use lyrel_foundation::core::config::ExternalLinkPolicy;
+use lyrel_foundation::core::web::{WebRoute, classify};
 
 use crate::config::Config;
 use crate::i18n::{L10nKey, t, t_fmt};

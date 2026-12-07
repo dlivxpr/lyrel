@@ -95,7 +95,7 @@ impl SessionLifecycle {
     pub(crate) fn wake(
         tabs: &mut TabSet,
         index: usize,
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
         window: &mut Window,
@@ -127,7 +127,7 @@ impl SessionLifecycle {
 /// One restore attempt owns its route and liveness evidence. A failed listing
 /// is not an empty listing, and client-local SSH never borrows remote IDs.
 pub(crate) struct SessionRestore {
-    workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+    workspace: Option<lyrel_terminal::route::PaneWorkspace>,
     owner: WorkspaceId,
     font_size: f32,
     alive: Option<HashMap<u64, Option<String>>>,
@@ -135,11 +135,11 @@ pub(crate) struct SessionRestore {
 
 impl SessionRestore {
     fn new(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
     ) -> Self {
-        let alive = alive_panes_on(&lyrel_ui_base::route::PaneRoute::for_workspace(
+        let alive = alive_panes_on(&lyrel_terminal::route::PaneRoute::for_workspace(
             workspace.as_ref(),
         ));
         Self {
@@ -151,7 +151,7 @@ impl SessionRestore {
     }
 
     pub(crate) fn reopen(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
         mut snapshot: SessionTab,
@@ -172,7 +172,7 @@ impl SessionRestore {
     }
 
     pub(crate) fn reopen_pane(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         font_size: f32,
         pane_snapshot: &SessionPane,
@@ -338,9 +338,9 @@ fn pane_to_session(pane: &Pane, cx: &App) -> SessionPane {
 /// shells over all of them — the same destruction-by-inference this file's
 /// restore path is built to avoid.
 fn alive_panes_on(
-    route: &lyrel_ui_base::route::PaneRoute,
+    route: &lyrel_terminal::route::PaneRoute,
 ) -> Option<std::collections::HashMap<u64, Option<String>>> {
-    if !matches!(route, lyrel_ui_base::route::PaneRoute::Local) {
+    if !matches!(route, lyrel_terminal::route::PaneRoute::Local) {
         return Some(std::collections::HashMap::new());
     }
     match lyrel_terminal::RemoteTerminal::try_list_panes_on(route) {
@@ -410,7 +410,7 @@ fn pane_free_for(
 
 impl SessionRestore {
     pub(crate) fn tabs(
-        workspace: Option<lyrel_ui_base::route::PaneWorkspace>,
+        workspace: Option<lyrel_terminal::route::PaneWorkspace>,
         owner: WorkspaceId,
         session: Option<Session>,
         font_size: f32,
@@ -586,16 +586,16 @@ fn remap_presentation_slot(
 /// ended from here. Without `remote_window` every pane is the machine's.
 pub(crate) fn split_machine_held(
     remote_window: bool,
-    leaves: &[(u64, lyrel_ui_base::route::PaneRoute, bool)],
+    leaves: &[(u64, lyrel_terminal::route::PaneRoute, bool)],
 ) -> (
-    Vec<(u64, lyrel_ui_base::route::PaneRoute)>,
-    Vec<(u64, lyrel_ui_base::route::PaneRoute)>,
+    Vec<(u64, lyrel_terminal::route::PaneRoute)>,
+    Vec<(u64, lyrel_terminal::route::PaneRoute)>,
 ) {
     let (held, here): (Vec<_>, Vec<_>) = leaves
         .iter()
         .cloned()
         .partition(|(_, _, native_ssh)| leaf_shares_the_window_daemon(remote_window, *native_ssh));
-    let strip = |v: Vec<(u64, lyrel_ui_base::route::PaneRoute, bool)>| {
+    let strip = |v: Vec<(u64, lyrel_terminal::route::PaneRoute, bool)>| {
         v.into_iter().map(|(id, route, _)| (id, route)).collect()
     };
     (strip(held), strip(here))

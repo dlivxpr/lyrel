@@ -12,12 +12,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 /// Bounded event channel capacity for a single managed stdio child process on
-/// `LocalHost`. Combined with [`crate::daemon::control::STDIO_CHUNK_BYTES`],
+/// `LocalHost`. Combined with [`crate::STDIO_CHUNK_BYTES`],
 /// this bounds in-memory unread output to ~2 MiB per process and applies OS
 /// pipe backpressure to the child when the consumer slows down.
 pub const STDIO_EVENT_CHANNEL_CAP: usize = 64;
 
-/// Which standard output stream a [`crate::daemon::control::ControlEvent::StdioOutput`]
+/// Which standard output stream a stdio output event carries.
 /// chunk originated from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -541,7 +541,7 @@ pub(crate) fn spawn_local_stdio(spec: StdioProcessSpec) -> io::Result<StdioProce
     });
 
     let (tx, rx) = smol::channel::bounded(STDIO_EVENT_CHANNEL_CAP);
-    let chunk_size = crate::daemon::control::STDIO_CHUNK_BYTES;
+    let chunk_size = crate::STDIO_CHUNK_BYTES;
 
     let out_thread = stdout.map(|mut reader| {
         let tx = tx.clone();

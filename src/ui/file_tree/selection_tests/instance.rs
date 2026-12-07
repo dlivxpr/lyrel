@@ -7,7 +7,7 @@ use crate::ui::app::test_window::harness_with_pane;
 use crate::ui::file_tree::read_probe::{InstanceTicket, Landing};
 use lyrel_core::core::config::RightPanelTab;
 use lyrel_ui_base::file_search::FileList;
-use lyrel_ui_base::route::PaneWorkspace;
+use lyrel_terminal::route::PaneWorkspace;
 use lyrel_ui_base::session::{RemoteRef, RemoteTarget, WindowView, WorkspaceId, WorkspaceStore};
 use std::time::{Duration, Instant};
 

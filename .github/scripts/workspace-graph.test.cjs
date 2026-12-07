@@ -19,47 +19,50 @@ function graph() {
       { name: 'lyrel-server', dependencies: [workspaceDep('lyrel-core'), workspaceDep('lyrel-insights', 'dev')] },
       { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-protocol'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-client'), workspaceDep('lyrel-core', 'dev'), dep('clap')] },
       { name: 'lyrel-core', dependencies: [dep('lyrel-protocol')] },
-      { name: 'lyrel-protocol', dependencies: [] },
+      { name: 'lyrel-foundation', dependencies: [] },
+      { name: 'lyrel-protocol', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-conpty', dependencies: [] },
       { name: 'lyrel-wire', dependencies: [] },
       { name: 'lyrel-transport', dependencies: [workspaceDep('lyrel-wire'), dep('hmac')] },
       { name: 'lyrel-client', dependencies: [workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire')] },
       { name: 'lyrel-holder', dependencies: [workspaceDep('lyrel-conpty'), workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), dep('portable-pty')] },
-      { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-vt'), workspaceDep('lyrel-tsp'), workspaceDep('lyrel-luau')] },
+      { name: 'lyrel-runtime', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-transport'), workspaceDep('lyrel-wire'), workspaceDep('lyrel-vt'), workspaceDep('lyrel-tsp'), workspaceDep('lyrel-luau')] },
       { name: 'lyrel-vt', dependencies: [workspaceDep('lyrel-wire'), dep('rio-vt')] },
       { name: 'lyrel-tsp', dependencies: [] },
       { name: 'lyrel-luau', dependencies: [] },
-      { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-protocol'), dep('russh-sftp')] },
+      { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-foundation'), dep('russh-sftp')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
       { name: 'lyrel-insights', dependencies: [dep('lyrel-protocol')] },
       { name: 'lyrel-updater', dependencies: [] },
       { name: 'lyrel-markdown-editor', dependencies: [dep('lyrel-document')] },
       { name: 'lyrel-test-support', dependencies: [] },
-      { name: 'lyrel-ui-base', dependencies: [] },
+      { name: 'lyrel-ui-base', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-terminal', dependencies: [dep('lyrel-ui-base')] },
       { name: 'lyrel-workbench-editor', dependencies: [dep('lyrel-ui-base'), dep('lyrel-document'), dep('lyrel-core')] },
     ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
-      ['lyrel-cli', new Set(['lyrel-protocol', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
-      ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'rusqlite'])],
-      ['lyrel-core', new Set(['lyrel-protocol', 'rusqlite'])],
-      ['lyrel-protocol', new Set()],
+      ['lyrel-cli', new Set(['lyrel-protocol', 'lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
+      ['lyrel-server', new Set(['lyrel-core', 'lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
+      ['lyrel-core', new Set(['lyrel-protocol', 'lyrel-foundation', 'rusqlite'])],
+      ['lyrel-protocol', new Set(['lyrel-foundation'])],
+      ['lyrel-foundation', new Set()],
       ['lyrel-wire', new Set()],
       ['lyrel-transport', new Set(['lyrel-wire', 'hmac'])],
       ['lyrel-client', new Set(['lyrel-transport', 'lyrel-wire', 'hmac'])],
       ['lyrel-holder', new Set(['lyrel-conpty', 'lyrel-transport', 'lyrel-wire', 'hmac', 'portable-pty'])],
-      ['lyrel-runtime', new Set(['lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
+      ['lyrel-runtime', new Set(['lyrel-foundation', 'lyrel-sftp', 'lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
+      ['lyrel-sftp', new Set(['lyrel-foundation', 'russh-sftp'])],
       ['lyrel-vt', new Set(['lyrel-wire', 'rio-vt'])],
       ['lyrel-tsp', new Set()],
       ['lyrel-luau', new Set()],
       ['lyrel-content-diff', new Set(['tree-sitter', 'lyrel-document'])],
-      ['lyrel-ui-base', new Set(['lyrel-protocol', 'lsp-types'])],
+      ['lyrel-ui-base', new Set(['lyrel-foundation', 'lsp-types'])],
       ['lyrel-terminal', new Set(['lyrel-ui-base', 'lyrel-core', 'russh', 'lsp-types'])],
       ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'wry'])],
     ]),
-    headless: new Set(['lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
+    headless: new Set(['lyrel-foundation', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
   };
 }
 
@@ -283,4 +286,46 @@ test('keeps shared fixtures out of production and build dependency declarations'
     'lyrel declares a non-dev dependency on lyrel-test-support',
     'lyrel-cli declares a non-dev dependency on lyrel-test-support',
   ].sort());
+});
+
+test('locks lyrel-foundation boundaries and keeps lyrel-wire strictly L0', () => {
+  const input = graph();
+  for (const forbiddenDep of ['lyrel-runtime', 'lyrel-protocol', 'lyrel-core', 'lyrel-server', 'lyrel-terminal', 'lyrel-client', 'gpui-kit']) {
+    input.normal.get('lyrel-foundation').add(forbiddenDep);
+  }
+  input.packages.find(pkg => pkg.name === 'lyrel-foundation').dependencies.push(dep('gpui', 'dev'));
+  input.normal.get('lyrel-wire').add('lyrel-foundation');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-foundation declares a dependency on GPUI framework gpui',
+    'lyrel-foundation reaches lyrel-runtime through normal dependencies',
+    'lyrel-foundation reaches lyrel-protocol through normal dependencies',
+    'lyrel-foundation reaches lyrel-core through normal dependencies',
+    'lyrel-foundation reaches lyrel-server through normal dependencies',
+    'lyrel-foundation reaches lyrel-terminal through normal dependencies',
+    'lyrel-foundation reaches lyrel-client through normal dependencies',
+    'lyrel-foundation reaches gpui-kit through normal dependencies',
+    'lyrel-wire reaches lyrel-foundation through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('forbids lyrel-runtime, lyrel-sftp, and lyrel-ui-base from depending on lyrel-protocol or lyrel-core', () => {
+  const input = graph();
+  input.normal.get('lyrel-runtime').add('lyrel-protocol');
+  input.normal.get('lyrel-sftp').add('lyrel-protocol');
+  input.normal.get('lyrel-sftp').add('lyrel-core');
+  input.normal.get('lyrel-ui-base').add('lyrel-protocol');
+  input.normal.get('lyrel-ui-base').add('lyrel-core');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-runtime reaches lyrel-protocol through normal dependencies',
+    'lyrel-sftp reaches lyrel-protocol through normal dependencies',
+    'lyrel-sftp reaches lyrel-core through normal dependencies',
+    'lyrel-ui-base reaches lyrel-protocol through normal dependencies',
+    'lyrel-ui-base reaches lyrel-core through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
 });

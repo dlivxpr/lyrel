@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::core::cli_agent::CLIAgent;
 use crate::core::group_key::{AutoKey, GroupId, WorkspaceGroups};
 use crate::core::session::WorkspaceId;
-use crate::daemon::protocol::{NativeSshSpec, ShellSpec};
+use crate::shell_spec::ShellSpec;
+use crate::ssh_spec::NativeSshSpec;
 
 use super::layout::{Axis, PipPane, Side, Tab, TabId};
 

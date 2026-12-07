@@ -1195,7 +1195,7 @@ fn reading_ordered_resize_harness(
     );
     let (client, sender) = test_stream_pair();
     view.update(cx, |view, cx| {
-        view.adopt_relink(client, Vec::new(), &lyrel_ui_base::route::PaneRoute::Remote {
+        view.adopt_relink(client, Vec::new(), &crate::route::PaneRoute::Remote {
             header: Box::new(lyrel_core::daemon::router::RouteHeader::wsl(
                 "reading-resize-fixture",
             )),

@@ -41,12 +41,11 @@ pub type MetricsSampler = fn() -> io::Result<HostMetrics>;
 pub type LyrelUsageSampler = fn() -> io::Result<crate::host::lyrel_usage::LyrelUsage>;
 
 /// How a full local Host answers [`Host::host_procs`].
-pub type HostProcsSampler = fn() -> io::Result<crate::daemon::protocol::HostProcs>;
+pub type HostProcsSampler = fn() -> io::Result<crate::host::procs::HostProcs>;
 
 /// How a full local Host answers [`Host::host_end_process`].
-pub type HostEndProcessHandler = fn(
-    crate::daemon::protocol::ProcIdentity,
-) -> io::Result<crate::daemon::protocol::EndProcessOutcome>;
+pub type HostEndProcessHandler =
+    fn(crate::host::procs::ProcIdentity) -> io::Result<crate::host::procs::EndProcessOutcome>;
 
 /// What every git we spawn runs with, on top of what `git_output_with_env`
 /// already sets: nothing may stop and ask a human anything.
@@ -250,7 +249,7 @@ impl Host for LocalHost {
         self.lyrel_usage.is_some()
     }
 
-    fn host_procs(&self) -> io::Result<crate::daemon::protocol::HostProcs> {
+    fn host_procs(&self) -> io::Result<crate::host::procs::HostProcs> {
         guard_off_ui();
         let Some(sampler) = self.host_procs else {
             return Err(io::Error::new(
@@ -267,8 +266,8 @@ impl Host for LocalHost {
 
     fn host_end_process(
         &self,
-        target: crate::daemon::protocol::ProcIdentity,
-    ) -> io::Result<crate::daemon::protocol::EndProcessOutcome> {
+        target: crate::host::procs::ProcIdentity,
+    ) -> io::Result<crate::host::procs::EndProcessOutcome> {
         guard_off_ui();
         let Some(handler) = self.host_end_process else {
             return Err(io::Error::new(
