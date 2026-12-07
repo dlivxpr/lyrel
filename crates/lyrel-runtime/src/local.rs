@@ -37,6 +37,8 @@ pub(crate) struct Entry {
     pub(crate) disk_history: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) hibernated_from: Option<Terminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cwd: Option<String>,
 }
 
 impl Entry {
@@ -83,6 +85,8 @@ struct MemoryHandoverPayload {
     program_status: crate::program_status::ProgramStatusStore,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox_payload: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    patch_approvals_payload: Option<Vec<u8>>,
 }
 
 struct SafeMemoryCut {
@@ -135,6 +139,7 @@ pub(crate) struct Local {
     pub(crate) surface_journal: VecDeque<(u64, lyrel_tsp::SurfaceUpdate)>,
     pub(crate) surface_seq: u64,
     pub(crate) program_status: crate::program_status::ProgramStatusStore,
+    pub(crate) memory_patches: crate::patch::PatchHistory,
     lens_registry: Arc<RwLock<crate::lens::CommandLensRegistry>>,
     command_phase: CommandPhase,
     lens_seq: u64,
@@ -160,7 +165,7 @@ pub(crate) struct Local {
     replay_end: Option<u64>,
     rendered: Position,
     sealed: u64,
-    closed: bool,
+    pub(crate) closed: bool,
 }
 
 impl Local {
@@ -182,6 +187,7 @@ impl Local {
             generation: Uuid::new_v4(),
         };
         let initial_size = launch.size;
+        let initial_cwd = launch.cwd.clone();
         let mut command = Command::new(holder);
         detach(&mut command)?;
         let mut process = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting Holder. Check the lyrel-holder installation, available process slots, and host job child-process policy")?;
@@ -252,6 +258,7 @@ impl Local {
                 pid: 0,
                 disk_history,
                 hibernated_from: None,
+                cwd: initial_cwd,
             },
             dir,
             owner,
@@ -341,6 +348,7 @@ impl Local {
             surface_journal: VecDeque::new(),
             surface_seq: 0,
             program_status: crate::program_status::ProgramStatusStore::default(),
+            memory_patches: crate::patch::PatchHistory::default(),
             lens_registry,
             command_phase: CommandPhase::Idle,
             lens_seq: 0,
@@ -445,7 +453,8 @@ impl Local {
                 || !self.program_status.is_empty()
                 || !self.splitter.is_ground()
                 || self.tsp.has_open_chunk()
-                || self.agent.has_inbox_for_terminal(self.entry.terminal))
+                || self.agent.has_inbox_for_terminal(self.entry.terminal)
+                || !self.memory_patches.is_empty())
     }
 
     pub(crate) fn memory_handover_payload(
@@ -487,6 +496,7 @@ impl Local {
             tsp,
             program_status,
             inbox_payload: self.agent.export_inbox_for_terminal(self.entry.terminal),
+            patch_approvals_payload: self.memory_patches.export_bytes(),
         };
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return Err(RecoveryReason::CheckpointQuota);
@@ -899,6 +909,11 @@ impl Local {
             self.program_status = payload.program_status;
             if let Some(inbox_bytes) = &payload.inbox_payload {
                 self.agent.restore_inbox_payload(inbox_bytes);
+            }
+            if let Some(patch_bytes) = &payload.patch_approvals_payload
+                && let Some(restored) = crate::patch::PatchHistory::import_bytes(patch_bytes)
+            {
+                self.memory_patches = restored;
             }
             if let Err(err) = self.tsp.restore_state(payload.tsp) {
                 let reason = match err {

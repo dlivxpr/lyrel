@@ -577,6 +577,10 @@ pub struct Config {
     pub notify_threshold_secs: u64,
     #[serde(default = "default_true")]
     pub restore_session: bool,
+    /// Persist encrypted terminal cold history (`cold-v1.bin`) and allow terminal
+    /// hibernation. Set to `false` for strict memory-only privacy mode.
+    #[serde(default = "default_true")]
+    pub disk_history: bool,
     /// When closing a tab or a pane asks first — see [`ConfirmClose`].
     #[serde(default, deserialize_with = "de_lenient")]
     pub confirm_close: ConfirmClose,
@@ -1395,6 +1399,7 @@ impl Default for Config {
             gui_language: default_gui_language(),
             notify_threshold_secs: default_notify_threshold_secs(),
             restore_session: true,
+            disk_history: true,
             confirm_close: ConfirmClose::WhenBusy,
             show_tray_icon: true,
             toolbar: ToolbarVisibility::default(),
@@ -3579,6 +3584,7 @@ mod tests {
     fn new_terminal_prefs_default_and_parse_leniently() {
         let cfg = Config::default();
         assert!(cfg.restore_session);
+        assert!(cfg.disk_history);
         assert!(cfg.mouse_reporting);
         assert!(cfg.prompt_editor);
         assert!(cfg.tab_completion);
@@ -3588,12 +3594,16 @@ mod tests {
 
         let cfg: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
         assert!(cfg.restore_session);
+        assert!(cfg.disk_history);
         assert!(cfg.mouse_reporting);
         assert!(cfg.prompt_editor);
         assert!(cfg.tab_completion);
         assert!(cfg.history_search);
         assert_eq!(cfg.notify_threshold_secs, 10);
         assert_eq!(cfg.bell, BellMode::None);
+
+        let cfg: Config = serde_json::from_str(r#"{"disk_history": false}"#).unwrap();
+        assert!(!cfg.disk_history);
 
         let cfg: Config = serde_json::from_str(r#"{"tab_completion": false}"#).unwrap();
         assert!(!cfg.tab_completion);

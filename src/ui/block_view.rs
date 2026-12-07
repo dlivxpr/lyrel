@@ -21,12 +21,18 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    IntoElement, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
+    Window, div,
 };
 use lyrel_client::PushClient;
+use lyrel_foundation::core::machine::TabId;
+use lyrel_foundation::core::session::WorkspaceId as SessionWorkspaceId;
+use lyrel_foundation::host::{
+    DocumentVersion, DocumentWrite, HostId as FoundationHostId, SharedHost, WriteBaseline,
+};
 use lyrel_luau::window::FrameBudget;
 use lyrel_wire::push::WorkspaceEvent;
 use lyrel_wire::workspace::{
@@ -37,9 +43,11 @@ use lyrel_wire::workspace::{
 use lyrel_workbench_editor::code_editor::markdown::{
     EditorState as MarkdownEditorState, new_readonly_markdown_view,
 };
+use lyrel_workbench_editor::code_editor::{BufferId, EditorPanelState, TabCode};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::ui::browser::{BrowserView, RouteGuard};
 use crate::ui::next_terminal::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
 };
@@ -50,7 +58,6 @@ use crate::ui::window_plugins::WindowPluginRuntime;
 ///
 /// Closing or moving any sibling block (such as a remote staged `core.diff`
 /// block) never mutates or discards this draft or its remote save target.
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DocumentDraft {
     pub(crate) host_id: Option<HostId>,
@@ -64,19 +71,14 @@ pub(crate) struct DocumentDraft {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientLocalViewState {
     pub(crate) focused_block: Option<BlockId>,
-    #[cfg(test)]
     pub(crate) scroll_offsets: BTreeMap<BlockId, f32>,
-    #[cfg(test)]
     pub(crate) selections: BTreeMap<BlockId, (usize, usize)>,
-    #[cfg(test)]
     pub(crate) folded_ranges: BTreeMap<BlockId, Vec<(usize, usize)>>,
-    #[cfg(test)]
     pub(crate) document_drafts: BTreeMap<(Option<HostId>, String), DocumentDraft>,
     dirty_index: Arc<RwLock<BTreeMap<(Option<HostId>, String), bool>>>,
 }
 
 impl ClientLocalViewState {
-    #[cfg(test)]
     pub(crate) fn set_draft(
         &mut self,
         host_id: Option<HostId>,
@@ -104,10 +106,13 @@ impl ClientLocalViewState {
         );
     }
 
-    #[cfg(test)]
     pub(crate) fn draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
         self.document_drafts
             .get(&(host_id.map(str::to_owned), path.to_owned()))
+    }
+
+    pub(crate) fn dirty_draft_count(&self) -> usize {
+        self.document_drafts.values().filter(|d| d.dirty).count()
     }
 
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
@@ -141,6 +146,70 @@ impl ClientLocalViewState {
     }
 }
 
+/// Embedded `lyrel-workbench-editor` (`EditorPanelState`) host view for rich
+/// multimodal document formats (PDF, EPUB, SQLite, CSV, Draw.io, SVG, Image,
+/// structured JSON/TOML/YAML/XML, Markdown).
+pub(crate) struct WorkbenchDocumentView {
+    panel: Entity<EditorPanelState>,
+    code: TabCode,
+    tab: TabId,
+    buffer: BufferId,
+}
+
+impl WorkbenchDocumentView {
+    fn try_open(
+        host: SharedHost,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        // `EditorPanelState` reads desktop `Config` / `Presets` globals; in
+        // minimal headless unit tests without full desktop bootstrap, fall back
+        // cleanly to the lightweight viewer.
+        if !cx.has_global::<lyrel_ui_base::config::Config>()
+            || !cx.has_global::<lyrel_ui_base::presets::Surfaces>()
+        {
+            return None;
+        }
+        let tab = TabId::new();
+        let workspace = SessionWorkspaceId::new();
+        let code = TabCode::new();
+        let window_host = host.id();
+        let panel = cx.new(|cx| EditorPanelState::new(window, cx));
+        let buffer = panel.update(cx, |panel, cx| {
+            panel.open_on_host_at(
+                host,
+                path,
+                None,
+                None,
+                workspace,
+                tab,
+                Some(code.group),
+                window_host,
+                window,
+                cx,
+            )
+        })?;
+        Some(cx.new(|_| Self {
+            panel,
+            code,
+            tab,
+            buffer,
+        }))
+    }
+}
+
+impl Render for WorkbenchDocumentView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let buffer = self.buffer;
+        let tab = self.tab;
+        let code = &self.code;
+        self.panel.update(cx, |panel, cx| {
+            panel.render_body(buffer, 0, tab, code, window, cx)
+        })
+    }
+}
+
 /// Unified client-side `BlockView` adapter for all six native multimodal Block
 /// kinds plus programmable `Plugin` Blocks and forward-compatible `Unknown`.
 pub(crate) enum BlockView {
@@ -150,12 +219,18 @@ pub(crate) enum BlockView {
     Diff {
         block: DiffBlock,
         structural_hunks: usize,
+        structural_summary: Vec<String>,
         preview_lines: Vec<(char, String)>,
+        side_by_side: bool,
     },
     Code {
         block: CodeBlock,
         editor: Entity<EditorState>,
         remote_save_target: (Option<HostId>, String),
+        baseline: WriteBaseline,
+        save_conflict: bool,
+        save_status: Option<String>,
+        _subscription: Option<Subscription>,
     },
     Markdown {
         block: MarkdownBlock,
@@ -163,10 +238,12 @@ pub(crate) enum BlockView {
     },
     Document {
         block: DocumentBlock,
+        workbench: Option<Entity<WorkbenchDocumentView>>,
         preview: Option<Entity<EditorState>>,
     },
     Webview {
         block: WebviewBlock,
+        browser: Entity<BrowserView>,
     },
     Plugin {
         block: PluginBlock,
@@ -176,32 +253,70 @@ pub(crate) enum BlockView {
     },
 }
 
-fn load_local_text_if_safe(host_id: Option<&str>, path: &str) -> Option<String> {
-    if host_id.is_some_and(|h| h != "local" && h != "local-host") {
-        return None;
+fn is_local_host(host_id: Option<&str>) -> bool {
+    host_id.is_none_or(|h| h.is_empty() || h == "local" || h == "local-host")
+}
+
+fn resolve_block_host(
+    host_id: Option<&str>,
+    state_dir: Option<&std::path::Path>,
+) -> Option<SharedHost> {
+    if is_local_host(host_id) {
+        return Some(lyrel_host::local::shared());
     }
-    let host = lyrel_foundation::host::local::LocalHost::new();
-    let bytes = lyrel_foundation::host::Host::read_file(
-        host.as_ref(),
-        std::path::Path::new(path),
-        2 * 1024 * 1024,
+    let dir = state_dir?;
+    let client = PushClient::connect(dir).ok()?;
+    let remote = lyrel_host::next_remote::NextRemoteHost::from_push_client(
+        FoundationHostId::from_connection_key(host_id.unwrap_or("remote")),
+        client,
     )
     .ok()?;
-    String::from_utf8(bytes).ok()
+    Some(Arc::new(remote))
+}
+
+fn load_text_and_baseline(
+    host_id: Option<&str>,
+    path: &str,
+    state_dir: Option<&std::path::Path>,
+) -> (Option<String>, WriteBaseline) {
+    let Some(host) = resolve_block_host(host_id, state_dir) else {
+        return (None, WriteBaseline::Missing);
+    };
+    match host.read_file(std::path::Path::new(path), 2 * 1024 * 1024) {
+        Ok(bytes) => {
+            let version = DocumentVersion::of_bytes(&bytes);
+            (
+                String::from_utf8(bytes).ok(),
+                WriteBaseline::Version(version),
+            )
+        }
+        Err(_) => (None, WriteBaseline::Missing),
+    }
+}
+
+fn load_text_for_block(
+    host_id: Option<&str>,
+    path: &str,
+    state_dir: Option<&std::path::Path>,
+) -> Option<String> {
+    load_text_and_baseline(host_id, path, state_dir).0
 }
 
 fn build_code_editor_state(
     code: &CodeBlock,
+    state_dir: Option<&std::path::Path>,
     window: &mut Window,
     cx: &mut App,
-) -> Entity<EditorState> {
+) -> (Entity<EditorState>, WriteBaseline) {
     let lang = code
         .language
         .clone()
         .or_else(|| lyrel_content_diff::language_for_path(&code.path).map(str::to_owned))
         .unwrap_or_else(|| "text".into());
-    let initial = load_local_text_if_safe(code.host_id.as_deref(), &code.path).unwrap_or_default();
-    cx.new(|cx| {
+    let (initial_opt, baseline) =
+        load_text_and_baseline(code.host_id.as_deref(), &code.path, state_dir);
+    let initial = initial_opt.unwrap_or_default();
+    let editor = cx.new(|cx| {
         let mut state = EditorState::new(window, cx)
             .language(lang)
             .line_number(true);
@@ -209,7 +324,8 @@ fn build_code_editor_state(
             state.set_value(initial, window, cx);
         }
         state
-    })
+    });
+    (editor, baseline)
 }
 
 fn compute_diff_preview_lines(diff: &DiffBlock) -> Vec<(char, String)> {
@@ -217,20 +333,68 @@ fn compute_diff_preview_lines(diff: &DiffBlock) -> Vec<(char, String)> {
     else {
         return Vec::new();
     };
-    let mut lines = Vec::new();
-    for line in orig.lines().take(40) {
-        lines.push(('-', line.to_owned()));
+    let old_lines: Vec<&str> = orig.lines().collect();
+    let new_lines: Vec<&str> = modif.lines().collect();
+    let equal_ranges = lyrel_content_diff::aligned_lines(&old_lines, &new_lines);
+    let mut out = Vec::new();
+    let mut old_pos = 0usize;
+    let mut new_pos = 0usize;
+    const MAX_RENDER_LINES: usize = 200;
+
+    for (eq_old, eq_new) in equal_ranges {
+        for line in &old_lines[old_pos..eq_old.start] {
+            out.push(('-', (*line).to_owned()));
+            if out.len() >= MAX_RENDER_LINES {
+                return out;
+            }
+        }
+        for line in &new_lines[new_pos..eq_new.start] {
+            out.push(('+', (*line).to_owned()));
+            if out.len() >= MAX_RENDER_LINES {
+                return out;
+            }
+        }
+        // Keep up to 2 context lines around each changed hunk.
+        let eq_len = eq_old.end.saturating_sub(eq_old.start);
+        if eq_len <= 4 {
+            for line in &old_lines[eq_old.clone()] {
+                out.push((' ', (*line).to_owned()));
+                if out.len() >= MAX_RENDER_LINES {
+                    return out;
+                }
+            }
+        } else {
+            for line in &old_lines[eq_old.start..eq_old.start + 2] {
+                out.push((' ', (*line).to_owned()));
+            }
+            out.push((' ', format!("... ({} unchanged lines) ...", eq_len - 4)));
+            for line in &old_lines[eq_old.end - 2..eq_old.end] {
+                out.push((' ', (*line).to_owned()));
+            }
+        }
+        old_pos = eq_old.end;
+        new_pos = eq_new.end;
     }
-    for line in modif.lines().take(40) {
-        lines.push(('+', line.to_owned()));
+    for line in &old_lines[old_pos..] {
+        out.push(('-', (*line).to_owned()));
+        if out.len() >= MAX_RENDER_LINES {
+            return out;
+        }
     }
-    lines
+    for line in &new_lines[new_pos..] {
+        out.push(('+', (*line).to_owned()));
+        if out.len() >= MAX_RENDER_LINES {
+            return out;
+        }
+    }
+    out
 }
 
 impl BlockView {
     pub(crate) fn from_wire(
         block: &Block,
         route: &Route,
+        state_dir: Option<&std::path::Path>,
         font_size: f32,
         draft_checker: DraftConflictChecker,
         window: &mut Window,
@@ -257,24 +421,33 @@ impl BlockView {
                 Self::Terminal { view }
             }
             Block::Diff(diff) => {
-                let structural_hunks = compute_structural_diff_count(diff);
+                let (structural_hunks, structural_summary) = compute_structural_diff_summary(diff);
                 let preview_lines = compute_diff_preview_lines(diff);
                 Self::Diff {
                     block: diff.clone(),
                     structural_hunks,
+                    structural_summary,
                     preview_lines,
+                    side_by_side: false,
                 }
             }
-            Block::Code(code) => Self::Code {
-                remote_save_target: (code.host_id.clone(), code.path.clone()),
-                editor: build_code_editor_state(code, window, cx),
-                block: code.clone(),
-            },
+            Block::Code(code) => {
+                let (editor, baseline) = build_code_editor_state(code, state_dir, window, cx);
+                Self::Code {
+                    remote_save_target: (code.host_id.clone(), code.path.clone()),
+                    editor,
+                    baseline,
+                    save_conflict: false,
+                    block: code.clone(),
+                    save_status: None,
+                    _subscription: None,
+                }
+            }
             Block::Markdown(md) => {
                 let content = md.content.clone().or_else(|| {
                     md.path
                         .as_deref()
-                        .and_then(|p| load_local_text_if_safe(md.host_id.as_deref(), p))
+                        .and_then(|p| load_text_for_block(md.host_id.as_deref(), p, state_dir))
                 });
                 let readonly_view = content
                     .as_deref()
@@ -285,20 +458,43 @@ impl BlockView {
                 }
             }
             Block::Document(doc) => {
-                let preview =
-                    load_local_text_if_safe(doc.host_id.as_deref(), &doc.path).map(|text| {
+                let workbench =
+                    resolve_block_host(doc.host_id.as_deref(), state_dir).and_then(|host| {
+                        WorkbenchDocumentView::try_open(
+                            host,
+                            std::path::Path::new(&doc.path),
+                            window,
+                            cx,
+                        )
+                    });
+                let preview = if workbench.is_none() {
+                    load_text_for_block(doc.host_id.as_deref(), &doc.path, state_dir).map(|text| {
                         cx.new(|cx| {
                             let mut state = EditorState::new(window, cx).line_number(true);
                             state.set_value(text, window, cx);
                             state
                         })
-                    });
+                    })
+                } else {
+                    None
+                };
                 Self::Document {
                     block: doc.clone(),
+                    workbench,
                     preview,
                 }
             }
-            Block::Webview(web) => Self::Webview { block: web.clone() },
+            Block::Webview(web) => {
+                let host_id = FoundationHostId::LOCAL;
+                let url = web.url.clone();
+                let title = web.title.clone();
+                let browser = cx
+                    .new(|cx| BrowserView::new(host_id, url, title, RouteGuard::Open, window, cx));
+                Self::Webview {
+                    block: web.clone(),
+                    browser,
+                }
+            }
             Block::Plugin(plugin) => Self::Plugin {
                 block: plugin.clone(),
             },
@@ -318,12 +514,16 @@ impl BlockView {
                 Self::Diff {
                     block: existing,
                     structural_hunks,
+                    structural_summary,
                     preview_lines,
+                    ..
                 },
                 Block::Diff(updated),
             ) => {
                 *existing = updated.clone();
-                *structural_hunks = compute_structural_diff_count(updated);
+                let (count, summary) = compute_structural_diff_summary(updated);
+                *structural_hunks = count;
+                *structural_summary = summary;
                 *preview_lines = compute_diff_preview_lines(updated);
             }
             (
@@ -360,7 +560,12 @@ impl BlockView {
             ) => {
                 *existing = updated.clone();
             }
-            (Self::Webview { block: existing }, Block::Webview(updated)) => {
+            (
+                Self::Webview {
+                    block: existing, ..
+                },
+                Block::Webview(updated),
+            ) => {
                 *existing = updated.clone();
             }
             (Self::Plugin { block: existing }, Block::Plugin(updated)) => {
@@ -373,7 +578,6 @@ impl BlockView {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, &str)> {
         match self {
             Self::Code {
@@ -385,22 +589,30 @@ impl BlockView {
     }
 }
 
-fn compute_structural_diff_count(diff: &DiffBlock) -> usize {
+fn compute_structural_diff_summary(diff: &DiffBlock) -> (usize, Vec<String>) {
     let (Some(orig), Some(modif)) = (diff.original_text.as_deref(), diff.modified_text.as_deref())
     else {
-        return 0;
+        return (0, Vec::new());
     };
     let Some(lang) = lyrel_content_diff::language_for_path(&diff.path) else {
-        return 0;
+        return (0, Vec::new());
     };
-    lyrel_content_diff::structured_diff(
+    let Ok(doc) = lyrel_content_diff::structured_diff(
         lang,
         orig,
         modif,
         lyrel_content_diff::PaintingPreset::Minimal,
-    )
-    .map(|doc| doc.operations.len())
-    .unwrap_or(0)
+    ) else {
+        return (0, Vec::new());
+    };
+    let count = doc.operations.len();
+    let summary = doc
+        .operations
+        .iter()
+        .take(12)
+        .map(|op| format!("{op:?}"))
+        .collect();
+    (count, summary)
 }
 
 /// Callback invoked when a `Plugin` Block TSP button emits an interaction event.
@@ -482,39 +694,120 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_path_on_host(Some("local".into()), path, window, cx);
+    }
+
+    pub(crate) fn open_path_on_host(
+        &mut self,
+        host_id: Option<HostId>,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let path_str = path.to_string_lossy().into_owned();
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
+        if matches!(ext.as_deref(), Some("html" | "htm" | "xhtml"))
+            && cx.has_global::<crate::ui::browser::HtmlPreviewService>()
+            && let Some(host) = resolve_block_host(host_id.as_deref(), self.state_dir.as_deref())
+        {
+            let svc = cx
+                .global::<crate::ui::browser::HtmlPreviewService>()
+                .clone();
+            if let Ok(mount) = svc.mount_in_app(host, &path) {
+                let url = mount.url().to_owned();
+                let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                let block_id = self.open_webview_url(url, title, window, cx);
+                if let Some(BlockView::Webview { browser, .. }) = self.views.get(&block_id) {
+                    browser.update(cx, |b, _| b.set_html_mount(mount));
+                }
+                return;
+            }
+        }
         let block = match ext.as_deref() {
             Some("md" | "markdown") => {
                 let mut md = MarkdownBlock::new(Some(path_str.clone()));
-                md.host_id = Some("local".into());
+                md.host_id = host_id;
                 md.title = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 Block::Markdown(md)
             }
-            Some("pdf" | "csv" | "drawio" | "sqlite" | "db") => {
+            Some(
+                "pdf" | "epub" | "csv" | "tsv" | "drawio" | "sqlite" | "sqlite3" | "db" | "svg"
+                | "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "json" | "toml"
+                | "yaml" | "yml" | "xml",
+            ) => {
                 let mut doc = DocumentBlock::new(path_str.clone());
-                doc.host_id = Some("local".into());
+                doc.host_id = host_id;
                 doc.mime = ext.clone();
                 Block::Document(doc)
             }
             _ => {
                 let mut code = CodeBlock::new(path_str.clone());
-                code.host_id = Some("local".into());
+                code.host_id = host_id;
                 code.language = lyrel_content_diff::language_for_path(&path_str).map(str::to_owned);
                 Block::Code(code)
             }
         };
+        self.insert_block(block, WireAxis::Horizontal, 5000, window, cx);
+    }
+
+    pub(crate) fn open_diff_block(
+        &mut self,
+        path: impl Into<String>,
+        staged: bool,
+        original_text: Option<String>,
+        modified_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        let mut diff = DiffBlock::new(path);
+        diff.staged = staged;
+        diff.original_text = original_text;
+        diff.modified_text = modified_text;
+        self.insert_block(Block::Diff(diff), WireAxis::Horizontal, 5000, window, cx)
+    }
+
+    pub(crate) fn open_new_terminal(
+        &mut self,
+        axis: WireAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
         let block_id = Uuid::new_v4();
         let checker = self.local.draft_conflict_checker();
-        let view = BlockView::from_wire(&block, &self.route, self.font_size, checker, window, cx);
-        self.layout.blocks.insert(block_id, block);
-        self.views.insert(block_id, view);
+        let term = cx.new(|cx| {
+            let mut t = NextTerminal::new(
+                self.route.clone(),
+                Ok(lyrel_wire::terminal::Launch {
+                    argv: Vec::new(),
+                    cwd: None,
+                    size: next_terminal::INITIAL_SIZE,
+                }),
+                None,
+                self.font_size,
+                window,
+                cx,
+            );
+            t.set_draft_conflict_checker(checker);
+            t
+        });
+        let terminal_id = lyrel_wire::terminal::Terminal {
+            id: Uuid::new_v4(),
+            generation: Uuid::new_v4(),
+        };
+        self.layout.blocks.insert(
+            block_id,
+            Block::Terminal {
+                terminal: terminal_id,
+            },
+        );
+        self.views
+            .insert(block_id, BlockView::Terminal { view: term });
         self.layout.root = Some(match self.layout.root.take() {
             Some(existing) => LayoutNode::Split {
-                axis: WireAxis::Horizontal,
+                axis,
                 ratio_bps: 5000,
                 first: Box::new(existing),
                 second: Box::new(LayoutNode::Leaf { block_id }),
@@ -523,24 +816,311 @@ impl RoamingWorkspace {
         });
         self.local.focused_block = Some(block_id);
         cx.notify();
+        block_id
     }
 
-    #[cfg(test)]
+    pub(crate) fn close_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) -> bool {
+        if self.views.remove(&block_id).is_none() {
+            return false;
+        }
+        self.layout.blocks.remove(&block_id);
+        self.layout.root = self
+            .layout
+            .root
+            .take()
+            .and_then(|root| remove_block_from_node(root, block_id));
+        if self.local.focused_block == Some(block_id) {
+            self.local.focused_block = self.views.keys().next().copied();
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn focused_terminal(&self) -> Option<Entity<NextTerminal>> {
+        if let Some(focused) = self.local.focused_block
+            && let Some(BlockView::Terminal { view }) = self.views.get(&focused)
+        {
+            return Some(view.clone());
+        }
+        self.views.values().find_map(|view| match view {
+            BlockView::Terminal { view } => Some(view.clone()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn block_summaries(&self) -> Vec<(BlockId, String, bool)> {
+        self.views
+            .iter()
+            .map(|(id, view)| {
+                let label = match view {
+                    BlockView::Terminal { .. } => "Terminal".to_string(),
+                    BlockView::Diff { block, .. } => format!("Diff · {}", block.path),
+                    BlockView::Code { block, .. } => {
+                        let dirty = self
+                            .local
+                            .has_dirty_draft(block.host_id.as_deref(), &block.path);
+                        let name = std::path::Path::new(&block.path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| block.path.clone());
+                        if dirty { format!("{name} *") } else { name }
+                    }
+                    BlockView::Markdown { block, .. } => block
+                        .title
+                        .clone()
+                        .or_else(|| block.path.clone())
+                        .unwrap_or_else(|| "Markdown".into()),
+                    BlockView::Document { block, .. } => std::path::Path::new(&block.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| block.path.clone()),
+                    BlockView::Webview { block, .. } => block
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("Web · {}", block.url)),
+                    BlockView::Plugin { block } => block.title.clone(),
+                    BlockView::Unknown { block } => block.kind.clone(),
+                };
+                (*id, label, self.local.focused_block == Some(*id))
+            })
+            .collect()
+    }
+
+    pub(crate) fn focus_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
+        if self.views.contains_key(&block_id) {
+            self.local.focused_block = Some(block_id);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn route(&self) -> &Route {
+        &self.route
+    }
+
+    pub(crate) fn state_dir(&self) -> Option<&std::path::Path> {
+        self.state_dir.as_deref()
+    }
+
+    fn insert_block(
+        &mut self,
+        block: Block,
+        axis: WireAxis,
+        ratio_bps: u16,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        let block_id = Uuid::new_v4();
+        let checker = self.local.draft_conflict_checker();
+        let mut view = BlockView::from_wire(
+            &block,
+            &self.route,
+            self.state_dir.as_deref(),
+            self.font_size,
+            checker,
+            window,
+            cx,
+        );
+        self.wire_code_draft_subscription(&mut view, cx);
+        self.layout.blocks.insert(block_id, block);
+        self.views.insert(block_id, view);
+        self.layout.root = Some(match self.layout.root.take() {
+            Some(existing) => LayoutNode::Split {
+                axis,
+                ratio_bps,
+                first: Box::new(existing),
+                second: Box::new(LayoutNode::Leaf { block_id }),
+            },
+            None => LayoutNode::Leaf { block_id },
+        });
+        self.local.focused_block = Some(block_id);
+        cx.notify();
+        block_id
+    }
+
+    pub(crate) fn open_webview_url(
+        &mut self,
+        url: String,
+        title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        let mut web = WebviewBlock::new(url);
+        web.title = title;
+        self.insert_block(Block::Webview(web), WireAxis::Horizontal, 5500, window, cx)
+    }
+
+    fn wire_code_draft_subscription(&self, view: &mut BlockView, cx: &mut Context<Self>) {
+        match view {
+            BlockView::Code {
+                block,
+                editor,
+                _subscription,
+                ..
+            } if !block.read_only => {
+                let host_id = block.host_id.clone();
+                let path = block.path.clone();
+                *_subscription = Some(cx.subscribe(editor, move |this, editor, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let content = editor.read(cx).value().to_string();
+                        this.local
+                            .set_draft(host_id.clone(), path.clone(), content, true);
+                        cx.notify();
+                    }
+                }));
+            }
+            BlockView::Webview { browser, .. } => {
+                let weak_ws = cx.entity().downgrade();
+                browser.update(cx, |b, _| {
+                    b.set_share_handler(Arc::new(move |payload, cx| {
+                        let _ = weak_ws.update(cx, |ws, cx| {
+                            if let Some(term) = ws.focused_terminal() {
+                                term.update(cx, |t, cx| t.send_text(&payload, cx));
+                            }
+                        });
+                    }));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn save_code_block(
+        &mut self,
+        block_id: BlockId,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        self.save_code_block_with_policy(block_id, false, cx)
+    }
+
+    /// Saves a Code block through `Host::write_document` (which runs conditional
+    /// `StartSave` + `BULK` + `FinishSave` on `NextRemoteHost` and SHA-256
+    /// baseline verification on `LocalHost`). Pass `force = true` only after
+    /// the user explicitly acknowledges an on-disk conflict.
+    pub(crate) fn save_code_block_with_policy(
+        &mut self,
+        block_id: BlockId,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (host_id, path, content, baseline) = match self.views.get(&block_id) {
+            Some(BlockView::Code {
+                block,
+                editor,
+                remote_save_target,
+                baseline,
+                ..
+            }) => {
+                if block.read_only {
+                    anyhow::bail!("code block {} is read-only", block.path);
+                }
+                (
+                    remote_save_target.0.clone(),
+                    remote_save_target.1.clone(),
+                    editor.read(cx).value().to_string(),
+                    *baseline,
+                )
+            }
+            _ => anyhow::bail!("block {block_id} is not a code block"),
+        };
+        let host = resolve_block_host(host_id.as_deref(), self.state_dir.as_deref())
+            .ok_or_else(|| anyhow::anyhow!("host {:?} is unavailable for save", host_id))?;
+        let effective_baseline = if force {
+            WriteBaseline::Overwrite
+        } else {
+            baseline
+        };
+        match host
+            .write_document(
+                std::path::Path::new(&path),
+                content.as_bytes(),
+                effective_baseline,
+            )
+            .map_err(|err| anyhow::anyhow!("failed to save {path}: {err}"))?
+        {
+            DocumentWrite::Saved { version, .. } => {
+                self.local.set_draft(host_id, path, content, false);
+                if let Some(BlockView::Code {
+                    baseline: stored,
+                    save_conflict,
+                    save_status,
+                    ..
+                }) = self.views.get_mut(&block_id)
+                {
+                    *stored = WriteBaseline::Version(version);
+                    *save_conflict = false;
+                    *save_status = Some("Saved".into());
+                }
+                cx.notify();
+                Ok(())
+            }
+            DocumentWrite::Conflict { .. } => {
+                if let Some(BlockView::Code {
+                    save_conflict,
+                    save_status,
+                    ..
+                }) = self.views.get_mut(&block_id)
+                {
+                    *save_conflict = true;
+                    *save_status = Some("Conflict: file changed on disk".into());
+                }
+                cx.notify();
+                anyhow::bail!("save conflict: {path} changed on disk since last load")
+            }
+        }
+    }
+
+    pub(crate) fn reload_code_block(
+        &mut self,
+        block_id: BlockId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (host_id, path, editor) = match self.views.get(&block_id) {
+            Some(BlockView::Code {
+                remote_save_target,
+                editor,
+                ..
+            }) => (
+                remote_save_target.0.clone(),
+                remote_save_target.1.clone(),
+                editor.clone(),
+            ),
+            _ => anyhow::bail!("block {block_id} is not a code block"),
+        };
+        let (text, new_baseline) =
+            load_text_and_baseline(host_id.as_deref(), &path, self.state_dir.as_deref());
+        let text = text.unwrap_or_default();
+        editor.update(cx, |ed, cx| {
+            ed.set_value(text.clone(), window, cx);
+        });
+        self.local.set_draft(host_id, path, text, false);
+        if let Some(BlockView::Code {
+            baseline,
+            save_conflict,
+            save_status,
+            ..
+        }) = self.views.get_mut(&block_id)
+        {
+            *baseline = new_baseline;
+            *save_conflict = false;
+            *save_status = Some("Reloaded".into());
+        }
+        cx.notify();
+        Ok(())
+    }
+
     pub(crate) fn layout(&self) -> &WorkspaceLayout {
         &self.layout
     }
 
-    #[cfg(test)]
     pub(crate) fn views(&self) -> &BTreeMap<BlockId, BlockView> {
         &self.views
     }
 
-    #[cfg(test)]
     pub(crate) fn local(&self) -> &ClientLocalViewState {
         &self.local
     }
 
-    #[cfg(test)]
     pub(crate) fn local_mut(&mut self) -> &mut ClientLocalViewState {
         &mut self.local
     }
@@ -598,8 +1178,16 @@ impl RoamingWorkspace {
                 existing.update_from_wire(block, cx);
             } else {
                 let checker = self.local.draft_conflict_checker();
-                let view =
-                    BlockView::from_wire(block, &self.route, self.font_size, checker, window, cx);
+                let mut view = BlockView::from_wire(
+                    block,
+                    &self.route,
+                    self.state_dir.as_deref(),
+                    self.font_size,
+                    checker,
+                    window,
+                    cx,
+                );
+                self.wire_code_draft_subscription(&mut view, cx);
                 self.views.insert(*block_id, view);
             }
         }
@@ -806,58 +1394,263 @@ impl RoamingWorkspace {
             BlockView::Diff {
                 block,
                 structural_hunks,
+                structural_summary,
                 preview_lines,
+                side_by_side,
             } => {
-                let mut container = div().size_full().flex().flex_col().gap_1().p_2().child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "AST Diff · {} (staged={}, structural changes={})",
-                            block.path, block.staged, structural_hunks
-                        )),
-                );
+                let header = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "AST Diff · {} (staged={}, structural changes={})",
+                                block.path, block.staged, structural_hunks
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "diff-mode-{block_id}"
+                            ))))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(BlockView::Diff { side_by_side, .. }) =
+                                        this.views.get_mut(&block_id)
+                                    {
+                                        *side_by_side = !*side_by_side;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(if *side_by_side { "Unified" } else { "Split" }),
+                    );
+                let mut container = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .child(header);
+                if !structural_summary.is_empty() {
+                    container = container.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.info)
+                            .child(format!("AST ops: {}", structural_summary.join(" · "))),
+                    );
+                }
                 if !preview_lines.is_empty() {
-                    let mut diff_body = div()
-                        .flex()
-                        .flex_col()
-                        .p_1()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .text_xs();
-                    for (prefix, line) in preview_lines {
-                        let color = if *prefix == '+' {
-                            theme.success
-                        } else {
-                            theme.danger
-                        };
-                        diff_body = diff_body
-                            .child(div().text_color(color).child(format!("{prefix}{line}")));
+                    if *side_by_side {
+                        let mut left = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(theme.secondary)
+                            .text_xs();
+                        let mut right = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(theme.secondary)
+                            .text_xs();
+                        for (prefix, line) in preview_lines {
+                            match *prefix {
+                                '-' => {
+                                    left = left.child(
+                                        div().text_color(theme.danger).child(format!("-{line}")),
+                                    );
+                                }
+                                '+' => {
+                                    right = right.child(
+                                        div().text_color(theme.success).child(format!("+{line}")),
+                                    );
+                                }
+                                _ => {
+                                    left = left.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(" {line}")),
+                                    );
+                                    right = right.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(" {line}")),
+                                    );
+                                }
+                            }
+                        }
+                        container = container.child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(left)
+                                .child(right),
+                        );
+                    } else {
+                        let mut diff_body = div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .text_xs();
+                        for (prefix, line) in preview_lines {
+                            let color = match *prefix {
+                                '+' => theme.success,
+                                '-' => theme.danger,
+                                _ => theme.muted_foreground,
+                            };
+                            diff_body = diff_body
+                                .child(div().text_color(color).child(format!("{prefix}{line}")));
+                        }
+                        container = container.child(diff_body);
                     }
-                    container = container.child(diff_body);
                 }
                 container.into_any_element()
             }
-            BlockView::Code { block, editor, .. } => {
+            BlockView::Code {
+                block,
+                editor,
+                save_conflict,
+                save_status,
+                ..
+            } => {
                 let dirty = self
                     .local
                     .has_dirty_draft(block.host_id.as_deref(), &block.path);
+                let host_tag = block
+                    .host_id
+                    .as_deref()
+                    .filter(|h| !is_local_host(Some(h)))
+                    .map(|h| format!(" [{h}]"))
+                    .unwrap_or_default();
+                let status_suffix = save_status
+                    .as_deref()
+                    .map(|s| format!(" · {s}"))
+                    .unwrap_or_default();
+                let mut actions = div().flex().flex_row().items_center().gap_1();
+                if *save_conflict {
+                    actions = actions
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "force-save-code-{block_id}"
+                                ))))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.danger)
+                                .text_color(theme.danger_foreground)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        let _ =
+                                            this.save_code_block_with_policy(block_id, true, cx);
+                                    }),
+                                )
+                                .child("Force Save"),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "reload-code-{block_id}"
+                                ))))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.secondary)
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        let _ = this.reload_code_block(block_id, window, cx);
+                                    }),
+                                )
+                                .child("Reload"),
+                        );
+                } else if !block.read_only && dirty {
+                    actions = actions.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "save-code-{block_id}"
+                            ))))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(theme.primary)
+                            .text_color(theme.primary_foreground)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) = this.save_code_block(block_id, cx)
+                                        && let Some(BlockView::Code {
+                                            save_conflict,
+                                            save_status,
+                                            ..
+                                        }) = this.views.get_mut(&block_id)
+                                        && !*save_conflict
+                                    {
+                                        *save_status = Some(format!("Save error: {err}"));
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child("Save"),
+                    );
+                }
+                let header = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "Code · {}{}{}{}",
+                                block.path,
+                                host_tag,
+                                if dirty { " *" } else { "" },
+                                status_suffix
+                            )),
+                    )
+                    .child(actions);
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .p_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "Code · {}{}",
-                                block.path,
-                                if dirty { " *" } else { "" }
-                            )),
-                    )
+                    .child(header)
                     .child(
                         div()
                             .flex_1()
@@ -884,7 +1677,11 @@ impl RoamingWorkspace {
                 }
                 box_el.into_any_element()
             }
-            BlockView::Document { block, preview } => {
+            BlockView::Document {
+                block,
+                workbench,
+                preview,
+            } => {
                 let mut box_el = div().size_full().flex().flex_col().gap_1().p_2().child(
                     div()
                         .text_xs()
@@ -899,7 +1696,9 @@ impl RoamingWorkspace {
                                 .unwrap_or_default()
                         )),
                 );
-                if let Some(state) = preview {
+                if let Some(wb) = workbench {
+                    box_el = box_el.child(div().flex_1().min_h_0().child(wb.clone()));
+                } else if let Some(state) = preview {
                     box_el = box_el.child(
                         div()
                             .flex_1()
@@ -909,27 +1708,7 @@ impl RoamingWorkspace {
                 }
                 box_el.into_any_element()
             }
-            BlockView::Webview { block } => div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .child(
-                    div().text_xs().text_color(theme.muted_foreground).child(
-                        block
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| format!("Webview · {}", block.url)),
-                    ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.info)
-                        .child(block.url.clone()),
-                )
-                .into_any_element(),
+            BlockView::Webview { browser, .. } => browser.clone().into_any_element(),
             BlockView::Plugin { block } => {
                 let surface_id = format!("plugin-{block_id}");
                 let tx = self.plugin_events_tx.clone();
@@ -975,6 +1754,37 @@ impl RoamingWorkspace {
             .text_color(theme.foreground)
             .child(body)
             .into_any_element()
+    }
+}
+
+fn remove_block_from_node(node: LayoutNode, target: BlockId) -> Option<LayoutNode> {
+    match node {
+        LayoutNode::Leaf { block_id } => {
+            if block_id == target {
+                None
+            } else {
+                Some(LayoutNode::Leaf { block_id })
+            }
+        }
+        LayoutNode::Split {
+            axis,
+            ratio_bps,
+            first,
+            second,
+        } => {
+            let left = remove_block_from_node(*first, target);
+            let right = remove_block_from_node(*second, target);
+            match (left, right) {
+                (Some(a), Some(b)) => Some(LayoutNode::Split {
+                    axis,
+                    ratio_bps,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(only), None) | (None, Some(only)) => Some(only),
+                (None, None) => None,
+            }
+        }
     }
 }
 
@@ -1353,6 +2163,151 @@ mod tests {
                 assert_eq!(block.payload["last_event"]["ev"], "deploy");
             }
             _ => panic!("expected updated Plugin block after button click dispatch"),
+        });
+    }
+
+    #[gpui_kit::test]
+    fn code_block_tracks_live_draft_and_saves_to_disk(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.rs");
+        std::fs::write(&file_path, "fn main() {}\n").unwrap();
+
+        let workspace_id = Uuid::new_v4();
+        let (ws, cx) = cx.add_window_view(|_window, _cx| {
+            RoamingWorkspace::new(workspace_id, "local".into(), None, Route::Local, 14.0)
+        });
+
+        let (block_id, editor) = ws.update_in(cx, |this, window, cx| {
+            this.open_local_path(file_path.clone(), window, cx);
+            let bid = *this.views().keys().next().expect("opened code block");
+            let editor = match this.views().get(&bid) {
+                Some(BlockView::Code { editor, .. }) => editor.clone(),
+                _ => panic!("expected Code block"),
+            };
+            (bid, editor)
+        });
+        cx.run_until_parked();
+
+        // Mutate the editor OUTSIDE `ws.update_in` using `replace` (matching real user
+        // edit, unlike `set_value` which is programmatic load) so `InputEvent::Change` fires.
+        editor.update_in(cx, |ed, window, cx| {
+            ed.replace("fn main() { println!(\"saved\"); }\n", window, cx);
+        });
+        cx.run_until_parked();
+
+        let path_str = file_path.to_string_lossy().into_owned();
+        ws.read_with(cx, |this, _| {
+            assert!(
+                this.local().has_dirty_draft(Some("local"), &path_str),
+                "editing a Code block must live-mark client-local DocumentDraft as dirty"
+            );
+        });
+
+        ws.update(cx, |this, cx| {
+            this.save_code_block(block_id, cx).unwrap();
+        });
+
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "fn main() { println!(\"saved\"); }\nfn main() {}\n"
+        );
+        ws.read_with(cx, |this, _| {
+            assert!(
+                !this.local().has_dirty_draft(Some("local"), &path_str),
+                "saving must clear dirty draft flag"
+            );
+        });
+    }
+
+    #[test]
+    fn diff_preview_uses_real_aligned_hunks_with_context() {
+        let mut diff = DiffBlock::new("src/lib.rs");
+        diff.original_text = Some("line1\nline2\nold_line\nline4\n".into());
+        diff.modified_text = Some("line1\nline2\nnew_line\nline4\n".into());
+        let lines = compute_diff_preview_lines(&diff);
+        assert!(lines.contains(&(' ', "line1".into())));
+        assert!(lines.contains(&('-', "old_line".into())));
+        assert!(lines.contains(&('+', "new_line".into())));
+        assert!(lines.contains(&(' ', "line4".into())));
+    }
+
+    #[gpui_kit::test]
+    fn code_block_conditional_save_detects_external_disk_conflict(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("conflict.rs");
+        std::fs::write(&file_path, "fn v1() {}\n").unwrap();
+
+        let workspace_id = Uuid::new_v4();
+        let (ws, cx) = cx.add_window_view(|_window, _cx| {
+            RoamingWorkspace::new(workspace_id, "local".into(), None, Route::Local, 14.0)
+        });
+
+        let (block_id, editor) = ws.update_in(cx, |this, window, cx| {
+            this.open_local_path(file_path.clone(), window, cx);
+            let bid = *this.views().keys().next().expect("opened code block");
+            let editor = match this.views().get(&bid) {
+                Some(BlockView::Code { editor, .. }) => editor.clone(),
+                _ => panic!("expected Code block"),
+            };
+            (bid, editor)
+        });
+        cx.run_until_parked();
+
+        // Simulate concurrent external modification on disk.
+        std::fs::write(&file_path, "fn external_edit() {}\n").unwrap();
+
+        editor.update_in(cx, |ed, window, cx| {
+            ed.replace("fn local_edit() {}\n", window, cx);
+        });
+        cx.run_until_parked();
+
+        let err = ws
+            .update(cx, |this, cx| this.save_code_block(block_id, cx))
+            .expect_err("conditional save must reject when disk version changed");
+        assert!(err.to_string().contains("conflict"), "err={err}");
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "fn external_edit() {}\n",
+            "conflicting conditional save must not overwrite disk file"
+        );
+
+        // Explicit Force Save (`WriteBaseline::Overwrite`) succeeds and updates baseline.
+        ws.update(cx, |this, cx| {
+            this.save_code_block_with_policy(block_id, true, cx)
+                .unwrap();
+        });
+        assert!(
+            std::fs::read_to_string(&file_path)
+                .unwrap()
+                .contains("local_edit")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn structured_and_binary_extensions_route_to_document_blocks(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("settings.json");
+        let csv_path = dir.path().join("data.csv");
+        std::fs::write(&json_path, r#"{"k":"v"}"#).unwrap();
+        std::fs::write(&csv_path, "a,b\n1,2\n").unwrap();
+
+        let workspace_id = Uuid::new_v4();
+        let (ws, cx) = cx.add_window_view(|_window, _cx| {
+            RoamingWorkspace::new(workspace_id, "local".into(), None, Route::Local, 14.0)
+        });
+        ws.update_in(cx, |this, window, cx| {
+            this.open_local_path(json_path, window, cx);
+            this.open_local_path(csv_path, window, cx);
+            assert_eq!(this.views().len(), 2);
+            assert!(
+                this.views()
+                    .values()
+                    .all(|v| matches!(v, BlockView::Document { .. })),
+                "JSON and CSV files must route to Document blocks (lyrel-workbench-editor)"
+            );
         });
     }
 }

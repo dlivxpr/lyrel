@@ -6,14 +6,14 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
     version,
     about = "A terminal workbench, from the command line",
     long_about = "One name, three artifacts: this CLI, the lyrel GUI (lyrel-app), and\n\
-                  lyrel-server.\n\n\
-                  The GUI and this CLI are both clients of the server on each machine —\n\
+                  lyrel-runtime.\n\n\
+                  The GUI and this CLI are both clients of lyrel-runtime on each machine —\n\
                   neither needs the other to be running. This CLI is built for coding\n\
                   agents: every verb is non-interactive, and --json makes the output\n\
                   machine-readable.\n\n\
-                  An agent reaches the server through this binary, not through a wire\n\
+                  An agent reaches the runtime through this binary, not through a wire\n\
                   protocol of its own. Inside a lyrel shell, $LYREL_CONFIG_DIR points at\n\
-                  the server, and $LYREL_PANE / $LYREL_WS let the address-taking verbs run\n\
+                  the runtime config, and $LYREL_BLOCK_ID / $LYREL_WS let the address-taking verbs run\n\
                   with no address given."
 )]
 pub struct Cli {
@@ -449,7 +449,7 @@ pub enum Command {
     )]
     Machine(MachineCmd),
 
-    #[command(subcommand, about = "The lyrel-server process on this machine")]
+    #[command(subcommand, about = "The lyrel-runtime process on this machine")]
     Server(ServerCmd),
 
     #[command(

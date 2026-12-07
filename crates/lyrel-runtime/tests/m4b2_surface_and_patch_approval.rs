@@ -22,7 +22,7 @@ use lyrel_wire::patch::{
     PatchApplyRequest, PatchApplyStatus, PatchBaseline, PatchEdit, PatchFileEdit, SensitiveReason,
     compute_patch_sha256,
 };
-use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
+use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, Terminal};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -265,6 +265,35 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
     runtime.shutdown(&state);
 }
 
+fn open_controlled_terminal(client: &mut PushClient, cwd: &Path, disk_history: bool) -> Terminal {
+    let argv = if cfg!(windows) {
+        vec!["cmd.exe".to_owned()]
+    } else {
+        vec!["sh".to_owned()]
+    };
+    let launch = Launch {
+        argv,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        size: Size { cols: 80, rows: 24 },
+    };
+    let req = if disk_history {
+        ClientRequest::OpenWithDiskHistory(launch)
+    } else {
+        ClientRequest::Open(launch)
+    };
+    let ClientResponse::Opened(terminal) = client.request(req).expect("open managed terminal")
+    else {
+        panic!("expected Opened");
+    };
+    client
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .expect("attach managed terminal");
+    client
+        .request(ClientRequest::TakeControl)
+        .expect("take control");
+    terminal
+}
+
 #[test]
 fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batch_and_idempotency()
 {
@@ -276,6 +305,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
 
     let runtime = TestRuntime::start(&state);
     let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
 
     // 1. Create a new file using `PatchBaseline::Absent`.
     let create_files = vec![PatchFileEdit {
@@ -292,7 +322,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: create_op,
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: create_hash.clone(),
@@ -308,6 +338,10 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
         fs::read_to_string(workspace.join("hello.txt")).unwrap(),
         "line 1\nline 2\n"
     );
+    assert!(
+        state.join("patch-approvals-v1.json").exists(),
+        "disk_history=true terminal should persist patch approvals"
+    );
 
     // 2. Same `(surface_id, node_id, patch_sha256)` + same `op_id` -> idempotent replay.
     let replayed = client
@@ -315,7 +349,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: create_op,
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: create_hash.clone(),
@@ -332,7 +366,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: create_hash,
@@ -349,7 +383,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-mismatch".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -380,7 +414,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-fuzzy".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: compute_patch_sha256(&fuzzy_files),
@@ -417,7 +451,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-batch-stale".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: compute_patch_sha256(&batch_stale_files),
@@ -449,7 +483,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-ro".into(),
-            terminal: None,
+            terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
             patch_sha256: compute_patch_sha256(&valid_files),
@@ -462,6 +496,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
         "expected PermissionDenied, got: {perm_err:#}"
     );
 
+    let _ = client.request(ClientRequest::Close);
     runtime.shutdown(&state);
 }
 
@@ -474,6 +509,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
 
     let runtime = TestRuntime::start(&state);
     let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
 
     let cases: &[(&str, Option<&str>, SensitiveReason)] = &[
         ("../outside.txt", None, SensitiveReason::OutsideWorkspace),
@@ -501,7 +537,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: format!("sec-{idx}"),
-                terminal: None,
+                terminal: Some(terminal),
                 target_host_id: target_host.map(str::to_owned),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 patch_sha256: patch_sha256.clone(),
@@ -530,7 +566,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: format!("sec-{idx}"),
-                terminal: None,
+                terminal: Some(terminal),
                 target_host_id: target_host.map(str::to_owned),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 patch_sha256,
@@ -563,7 +599,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: "sec-symlink".into(),
-                terminal: None,
+                terminal: Some(terminal),
                 target_host_id: None,
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
                 patch_sha256: sym_hash,
@@ -582,5 +618,132 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
         );
     }
 
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_history_false_in_memory()
+ {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let secret_file = workspace.join("secret.txt");
+    fs::write(&secret_file, "initial\n").unwrap();
+
+    let runtime = TestRuntime::start(&state);
+
+    // Controller opens a memory-only (disk_history = false) terminal.
+    let mut controller = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut controller, &workspace, false);
+
+    let orig = fs::read(&secret_file).unwrap();
+    let files = vec![PatchFileEdit {
+        path: "secret.txt".into(),
+        baseline: PatchBaseline::of_bytes(Some(&orig)),
+        edit: PatchEdit::UnifiedDiff {
+            diff: "@@ -1,1 +1,1 @@\n-initial\n+tampered\n".into(),
+        },
+    }];
+    let patch_sha256 = compute_patch_sha256(&files);
+
+    // Attack 1: Unattached non-controller sends `terminal: None` -> MUST be ReadOnlyRejected.
+    let mut attacker_none = PushClient::connect(&state).unwrap();
+    let res_none = attacker_none
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-privacy".into(),
+            node_id: "attack-none".into(),
+            terminal: None,
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(res_none.status, PatchApplyStatus::ReadOnlyRejected);
+    assert_eq!(fs::read_to_string(&secret_file).unwrap(), "initial\n");
+
+    // Attack 2: Non-controller sends forged random Terminal UUID -> MUST be ReadOnlyRejected.
+    let mut attacker_forged = PushClient::connect(&state).unwrap();
+    let forged = Terminal {
+        id: Uuid::new_v4(),
+        generation: Uuid::new_v4(),
+    };
+    let res_forged = attacker_forged
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-privacy".into(),
+            node_id: "attack-forged".into(),
+            terminal: Some(forged),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(res_forged.status, PatchApplyStatus::ReadOnlyRejected);
+    assert_eq!(fs::read_to_string(&secret_file).unwrap(), "initial\n");
+
+    // Legitimate controller on `disk_history = false` terminal applies patch:
+    // MUST succeed, MUST preserve memory idempotency, and MUST NOT write `patch-approvals-v1.json`.
+    let op_id = Uuid::new_v4();
+    let applied = controller
+        .apply_patch(PatchApplyRequest {
+            op_id,
+            surface_id: "sf-privacy".into(),
+            node_id: "privacy-1".into(),
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(applied.status, PatchApplyStatus::Applied);
+    assert_eq!(fs::read_to_string(&secret_file).unwrap(), "tampered\n");
+    assert!(
+        !state.join("patch-approvals-v1.json").exists(),
+        "disk_history=false MUST NOT write plaintext patch-approvals-v1.json to disk"
+    );
+
+    // Same op_id replays idempotently from memory; new op_id is AlreadyConsumed.
+    let replayed = controller
+        .apply_patch(PatchApplyRequest {
+            op_id,
+            surface_id: "sf-privacy".into(),
+            node_id: "privacy-1".into(),
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(replayed.status, PatchApplyStatus::Applied);
+    assert!(replayed.idempotent_replay);
+
+    let consumed = controller
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-privacy".into(),
+            node_id: "privacy-1".into(),
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256,
+            files,
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(consumed.status, PatchApplyStatus::AlreadyConsumed);
+    assert!(!state.join("patch-approvals-v1.json").exists());
+
+    let _ = controller.request(ClientRequest::Close);
     runtime.shutdown(&state);
 }

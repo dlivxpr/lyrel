@@ -3458,8 +3458,8 @@ mod tests {
         );
         assert!(payload.join("completions/powershell.json").is_file());
         assert_eq!(
-            fs::read(payload.join("server/lyrel-server-linux-x86_64-musl")).unwrap(),
-            b"x86 server"
+            fs::read(payload.join("server/lyrel-next-linux-x86_64-musl.zip")).unwrap(),
+            b"x86 next bundle"
         );
         // The bundled ConPTY has to arrive byte-identical to the pinned
         // manifest: a portable update that dropped or swapped it would
@@ -3799,8 +3799,8 @@ mod tests {
             (PORTABLE_MARKER, PORTABLE_MARKER_CONTENT.to_vec()),
             ("completions/powershell.json", b"{}".to_vec()),
             (
-                "server/lyrel-server-linux-x86_64-musl",
-                b"x86 server".to_vec(),
+                "server/lyrel-next-linux-x86_64-musl.zip",
+                b"x86 next bundle".to_vec(),
             ),
             ("LICENSE.txt", b"license".to_vec()),
             ("README.md", b"readme".to_vec()),
@@ -4696,7 +4696,9 @@ mod tests {
         fs::write(old_next.join("lyrel-runtime.exe"), b"old runtime").unwrap();
         fs::write(old_next.join("lyrel-holder.exe"), b"old holder").unwrap();
         fs::write(
-            install.path().join("server/lyrel-server-linux-x86_64-musl"),
+            install
+                .path()
+                .join("server/lyrel-next-linux-x86_64-musl.zip"),
             b"old wsl",
         )
         .unwrap();
@@ -4712,7 +4714,9 @@ mod tests {
         fs::write(new_next.join("lyrel-runtime.exe"), b"new runtime").unwrap();
         fs::write(new_next.join("lyrel-holder.exe"), b"new holder").unwrap();
         fs::write(
-            payload.path().join("server/lyrel-server-linux-x86_64-musl"),
+            payload
+                .path()
+                .join("server/lyrel-next-linux-x86_64-musl.zip"),
             b"new wsl",
         )
         .unwrap();
@@ -4740,7 +4744,12 @@ mod tests {
             b"new app"
         );
         assert_eq!(
-            fs::read(install.path().join("server/lyrel-server-linux-x86_64-musl")).unwrap(),
+            fs::read(
+                install
+                    .path()
+                    .join("server/lyrel-next-linux-x86_64-musl.zip")
+            )
+            .unwrap(),
             b"new wsl"
         );
         assert_eq!(

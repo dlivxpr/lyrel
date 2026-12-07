@@ -851,6 +851,44 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     }),
                                     bulk_bytes: None,
                                 });
+                            } else if op == "terminal_list_info" {
+                                if !allowed_scopes.contains(&PermissionScope::ReadStatus) {
+                                    reply = Some(Control::Host {
+                                        result: Err(lyrel_wire::push::HostRpcError {
+                                            kind: lyrel_wire::push::HostRpcErrorKind::PermissionDenied,
+                                            message: "host op `terminal_list_info` requires ReadStatus scope".into(),
+                                        }),
+                                        bulk_bytes: None,
+                                    });
+                                } else {
+                                    let handles: Vec<_> = runtime
+                                        .terminals
+                                        .lock()
+                                        .unwrap()
+                                        .values()
+                                        .cloned()
+                                        .collect();
+                                    let mut infos = Vec::with_capacity(handles.len());
+                                    for handle in handles {
+                                        let local = handle.lock().unwrap();
+                                        let alive = !local.closed
+                                            && matches!(
+                                                local.process,
+                                                lyrel_wire::terminal::Process::Running { .. }
+                                            );
+                                        infos.push(serde_json::json!({
+                                            "id": local.entry.terminal.id,
+                                            "generation": local.entry.terminal.generation,
+                                            "cwd": local.entry.cwd,
+                                            "disk_history": local.entry.disk_history,
+                                            "alive": alive,
+                                        }));
+                                    }
+                                    reply = Some(Control::Host {
+                                        result: Ok(serde_json::Value::Array(infos)),
+                                        bulk_bytes: None,
+                                    });
+                                }
                             } else {
                                 let (result, bulk) =
                                     runtime.host_rpc.dispatch(&op, params, &allowed_scopes);

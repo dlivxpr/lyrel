@@ -92,7 +92,9 @@ fn ws_new(
             rows: 40,
         },
     };
-    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(launch))? else {
+    let ClientResponse::Opened(terminal) =
+        client.request(next::open_terminal_request(launch, None))?
+    else {
         bail!("unexpected response opening terminal for new workspace");
     };
     let block_id = Uuid::new_v4();
@@ -138,7 +140,9 @@ pub(super) fn new_workspace(
             rows: 40,
         },
     };
-    let ClientResponse::Opened(terminal) = client.request(ClientRequest::Open(launch))? else {
+    let ClientResponse::Opened(terminal) =
+        client.request(next::open_terminal_request(launch, None))?
+    else {
         bail!("unexpected response opening terminal for new workspace");
     };
     let block_id = Uuid::new_v4();

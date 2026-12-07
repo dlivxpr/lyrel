@@ -350,3 +350,127 @@ fn cp_remote_m_targeting_preview_forward_launch_skill_and_worktree_run_end_to_en
     );
     assert_eq!(wt_rm["removed"], true);
 }
+
+#[test]
+fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_history_by_default() {
+    let tmp = TempDir::new().unwrap();
+    let rt = LiveRuntime::start(tmp.path(), "wt-rt", "local-host");
+
+    // 1. Open an unrelated terminal outside any worktree via production CLI `ws new`.
+    let outside_dir = tmp.path().join("unrelated-project");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let ws_new = run_json(&rt.state, &["new", outside_dir.to_str().unwrap()], &[]);
+    assert!(ws_new["workspace_id"].as_str().is_some());
+
+    // Verify production CLI opened the terminal with `disk_history = true` by default!
+    let mut client = PushClient::connect(&rt.state).unwrap();
+    let (infos, _) = client
+        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .unwrap()
+        .unwrap();
+    let arr = infos.as_array().expect("terminal_list_info array");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0]["disk_history"], true,
+        "production CLI must open terminals with disk_history=true by default"
+    );
+    let unrelated_id = arr[0]["id"].as_str().unwrap().to_owned();
+
+    // 2. Create a real Git repo and worktree.
+    let repo_dir = tmp.path().join("git-repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@lyrel.dev"]);
+    git(&["config", "user.name", "Lyrel Test"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    // Invalid `--agent` MUST fail before creating any worktree.
+    let bad_agent = run_lyrel(
+        &rt.state,
+        &[
+            "--json",
+            "worktree",
+            "new",
+            "bad-wt",
+            "--agent",
+            "nonexistent-agent-slug",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(!bad_agent.status.success(), "unknown --agent must fail");
+
+    // Create a real worktree (spawns a terminal with cwd inside the worktree).
+    let wt_new = run_json(
+        &rt.state,
+        &[
+            "worktree",
+            "new",
+            "feat-isolated",
+            "--from",
+            "main",
+            "--no-setup",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(wt_new["name"], "feat-isolated");
+
+    // Now there should be 2 live terminals: the unrelated one + the worktree one.
+    let (infos_before, _) = client
+        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .unwrap()
+        .unwrap();
+    assert_eq!(infos_before.as_array().unwrap().len(), 2);
+
+    // 3. Remove the worktree with `--close-panes` -> MUST close ONLY the worktree
+    //    terminal and keep the unrelated terminal 100% alive!
+    let wt_rm = run_json(
+        &rt.state,
+        &[
+            "worktree",
+            "rm",
+            "feat-isolated",
+            "--force",
+            "--close-panes",
+            "--repo",
+            repo_dir.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(wt_rm["removed"], true);
+    assert_eq!(wt_rm["closed_terminals"], 1);
+
+    let (infos_after, _) = client
+        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .unwrap()
+        .unwrap();
+    let alive_remaining: Vec<_> = infos_after
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["alive"] == true)
+        .collect();
+    assert_eq!(
+        alive_remaining.len(),
+        1,
+        "only the unrelated terminal outside the worktree MUST remain alive, got: {infos_after}"
+    );
+    assert_eq!(alive_remaining[0]["id"].as_str().unwrap(), unrelated_id);
+}

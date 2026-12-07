@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui_kit::{App, Global};
 use lyrel_luau::manifest::PLUGINS_DIR_NAME;
-use lyrel_luau::window::{FrameBudget, WindowPluginHost, WindowRpcHandler};
-#[cfg(test)]
-use lyrel_luau::window::{WindowPanelRender, WindowPluginStatus};
+use lyrel_luau::window::{
+    FrameBudget, WindowPanelRender, WindowPluginHost, WindowPluginStatus, WindowRpcHandler,
+};
 use lyrel_wire::layout::ShellLayout;
 use serde_json::{Value, json};
 
@@ -32,7 +32,6 @@ impl Default for ShellRpcSnapshot {
 }
 
 /// Rendered state of a declared `plugin:<plugin_id>:<panel_id>` layout slot.
-#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PluginSlotContent {
     Rendered(WindowPanelRender),
@@ -189,17 +188,14 @@ impl WindowPluginRuntime {
         cx.set_global(Self { host: shared });
     }
 
-    #[cfg(test)]
     pub fn active_count(&self) -> usize {
         self.host.lock().unwrap().active_count()
     }
 
-    #[cfg(test)]
     pub fn status(&self, plugin_id: &str) -> Option<WindowPluginStatus> {
         self.host.lock().unwrap().status(plugin_id)
     }
 
-    #[cfg(test)]
     pub fn render_panel(
         &self,
         plugin_id: &str,
@@ -211,7 +207,6 @@ impl WindowPluginRuntime {
 
     /// Resolve a declared `plugin:<plugin_id>:<panel_id>` layout slot for rendering,
     /// returning a clear quarantined or unavailable notice when the plugin cannot render.
-    #[cfg(test)]
     pub fn render_slot_content(
         &self,
         plugin_id: &str,

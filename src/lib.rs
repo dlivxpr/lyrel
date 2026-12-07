@@ -632,6 +632,101 @@ fn run_next_browser_open(args: &[String]) -> i32 {
     }
 }
 
+fn map_hook_event_to_lifecycle(event: &str) -> (lyrel_wire::agent::BlockActivityState, bool) {
+    use lyrel_wire::agent::BlockActivityState;
+    match event.trim().to_ascii_lowercase().as_str() {
+        "stop"
+        | "turn-complete"
+        | "turn-completed"
+        | "after-agent-response"
+        | "task-complete"
+        | "idle"
+        | "done" => (BlockActivityState::Done, true),
+        "notification" | "permission-request" | "question-asked" | "blocked" | "waiting"
+        | "needs-input" => (BlockActivityState::Blocked, false),
+        "error" | "failed" | "tool-error" => (BlockActivityState::Error, false),
+        "session-end" | "exit" | "exited" => (BlockActivityState::Exited, false),
+        _ => (BlockActivityState::Working, false),
+    }
+}
+
+/// Forwards an external agent hook callback (`lyrel-app agent-hook <agent> <event>`)
+/// into `lyrel-runtime`'s authoritative lifecycle state machine via `AgentRequest::ReportHook`.
+pub fn run_next_agent_hook_with(
+    agent: &str,
+    event: &str,
+    stdin_json: &str,
+    state_dir: Option<&std::path::Path>,
+    block_id: Option<uuid::Uuid>,
+) -> Option<&'static str> {
+    let passive_stdout = if agent == "antigravity" {
+        let upstream =
+            lyrel_foundation::core::agent_hooks::antigravity_upstream_event(event, stdin_json);
+        Some(lyrel_foundation::core::agent_hooks::antigravity_response(
+            &upstream,
+        ))
+    } else {
+        None
+    };
+
+    let Some(effective) =
+        lyrel_foundation::core::agent_hooks::effective_event(agent, event, stdin_json)
+    else {
+        return passive_stdout;
+    };
+
+    let payload =
+        lyrel_foundation::core::agent_hooks::build_hook_payload(agent, effective, stdin_json);
+    let message = payload
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    let exit_code = payload
+        .get("exit_code")
+        .and_then(|v| v.as_i64())
+        .and_then(|n| i32::try_from(n).ok());
+    let (state, turn_completed) = map_hook_event_to_lifecycle(effective);
+
+    let target_block = block_id.or_else(|| {
+        std::env::var("LYREL_BLOCK_ID")
+            .ok()
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            .or_else(|| {
+                std::env::var("LYREL_TERMINAL_ID")
+                    .ok()
+                    .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            })
+    });
+    let dir = state_dir
+        .map(std::path::Path::to_path_buf)
+        .or_else(next_runtime_state_dir);
+
+    if let (Some(block_id), Some(dir)) = (target_block, dir)
+        && let Ok(mut client) = lyrel_client::PushClient::connect(&dir)
+    {
+        let _ = client.report_hook(block_id, state, message, exit_code, turn_completed);
+    }
+
+    passive_stdout
+}
+
+fn run_next_agent_hook(args: &[std::ffi::OsString]) {
+    use std::io::Read as _;
+    let Some(agent) = args.get(1).and_then(|a| a.to_str()) else {
+        return;
+    };
+    let Some(event) = args.get(2).and_then(|a| a.to_str()) else {
+        return;
+    };
+    let mut stdin_json = String::new();
+    let _ = std::io::stdin()
+        .take(256 * 1024)
+        .read_to_string(&mut stdin_json);
+    if let Some(reply) = run_next_agent_hook_with(agent, event, &stdin_json, None, None) {
+        print!("{reply}");
+    }
+}
+
 fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
     let Some(state_dir) = next_runtime_state_dir() else {
         return;
@@ -715,7 +810,7 @@ fn dispatch_next_app_event(event: lyrel_wire::push::WorkspaceEvent, cx: &mut gpu
             block: _,
             url,
         } => {
-            cx.open_url(&url);
+            crate::ui::windows::open_browser_url(cx, url);
         }
         WorkspaceEvent::Preview {
             workspace: _,
@@ -724,7 +819,7 @@ fn dispatch_next_app_event(event: lyrel_wire::push::WorkspaceEvent, cx: &mut gpu
             file,
         } => {
             if !url.is_empty() {
-                cx.open_url(&url);
+                crate::ui::windows::open_browser_url(cx, url);
             } else if let Some(file) = file {
                 crate::ui::windows::deliver_open_path(cx, Some(std::path::PathBuf::from(file)));
             }
@@ -975,6 +1070,7 @@ pub fn run() {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))
         {
+            run_next_agent_hook(&args);
             return;
         }
         if args.first().map(std::ffi::OsString::as_os_str)
@@ -1158,6 +1254,10 @@ pub fn run() {
         cx.set_global(config);
         crate::ui::shell_layout::ShellLayoutRuntime::install(cx, safe_mode);
         crate::ui::window_plugins::WindowPluginRuntime::install(cx);
+        cx.set_global(crate::ui::browser::HtmlPreviewService::default());
+        crate::ui::caffeine::CaffeineState::init(cx);
+        let show_tray = cx.global::<lyrel_ui_base::config::Config>().show_tray_icon;
+        crate::ui::tray::TrayState::init(cx, show_tray);
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
@@ -1773,6 +1873,38 @@ mod argument_tests {
 
         assert!(parse_browser_open_args(&["javascript:alert(1)".into()]).is_err());
         assert!(parse_browser_open_args(&[]).is_err());
+    }
+
+    #[test]
+    fn agent_hook_maps_lifecycle_states_and_returns_antigravity_passive_response() {
+        use lyrel_wire::agent::BlockActivityState;
+        assert_eq!(
+            super::map_hook_event_to_lifecycle("stop"),
+            (BlockActivityState::Done, true)
+        );
+        assert_eq!(
+            super::map_hook_event_to_lifecycle("permission-request"),
+            (BlockActivityState::Blocked, false)
+        );
+        assert_eq!(
+            super::map_hook_event_to_lifecycle("session-end"),
+            (BlockActivityState::Exited, false)
+        );
+        assert_eq!(
+            super::map_hook_event_to_lifecycle("tool-start"),
+            (BlockActivityState::Working, false)
+        );
+        let reply = super::run_next_agent_hook_with(
+            "antigravity",
+            "post_agent_response",
+            r#"{"hookEventName":"post_agent_response","message":"done"}"#,
+            None,
+            None,
+        );
+        assert!(
+            reply.is_some(),
+            "antigravity hook must return passive stdout reply"
+        );
     }
 
     #[cfg(unix)]

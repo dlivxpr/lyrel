@@ -26,7 +26,7 @@ pub fn launch(path: Option<&Path>) -> Result<()> {
 pub fn find_executable() -> Result<PathBuf> {
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         bail!(
-            "lyrel desktop supports Windows and macOS only; use lyrel-server and CLI subcommands on this platform (`lyrel --help`)"
+            "lyrel desktop supports Windows and macOS only; use lyrel-runtime and CLI subcommands on this platform (`lyrel --help`)"
         );
     }
 

@@ -7,10 +7,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "Glyph 协议需要更新 lyrel 守护进程；当前窗格未改变"
         }
         L10nKey::TerminalTitleNeedsDaemonUpdate => {
-            "此机器尚未支持校验后的终端标题；更新 lyrel-server 前，其窗格标题可能被裁剪"
+            "此机器尚未支持校验后的终端标题；更新 lyrel-runtime 前，其窗格标题可能被裁剪"
         }
         L10nKey::PaneRestoreNeedsDaemonUpdate => {
-            "未恢复已保存的历史画面：此服务端（版本 {build}，协议 v{protocol}）不支持历史恢复；请更新 lyrel-server"
+            "未恢复已保存的历史画面：此服务端（版本 {build}，协议 v{protocol}）不支持历史恢复；请更新 lyrel-runtime"
         }
         L10nKey::TerminalReturnLive => "↓ {rows} 行 · 回到实时输出",
         L10nKey::NotificationInbox => "通知",
@@ -213,7 +213,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         }
         L10nKey::StatisticsOffline => "机器离线，请重新连接后刷新。缓存结果不是最新数据。",
         L10nKey::StatisticsReadError => {
-            "无法刷新原生历史，已有结果已过期。远端缺少智能体环境元数据时请升级 lyrel-server。{error}"
+            "无法刷新原生历史，已有结果已过期。远端缺少智能体环境元数据时请升级 lyrel-runtime。{error}"
         }
         L10nKey::StatisticsUpdated => "快照：{time} · 桌面时区：{zone}\n结果范围：{range}",
         L10nKey::StatisticsSnapshotTime => "更新于 {time}",
@@ -506,7 +506,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::PanelSearchNoMatches => "没有找到“{query}”。",
         L10nKey::PanelSearchBadPattern => "不是有效的正则表达式：{e}",
         L10nKey::PanelSearchServerTooOld => {
-            "这台机器上的 lyrel-server 版本过旧，无法搜索文件内容。"
+            "这台机器上的 lyrel-runtime 版本过旧，无法搜索文件内容。"
         }
         L10nKey::PanelSearchServerTooOldHint => "请更新该主机上的服务器后再使用搜索。",
         L10nKey::PanelSearchFailed => "搜索失败：{e}",
@@ -2036,10 +2036,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::EditorImagePixelSize => "{width} × {height}",
         L10nKey::EditorSqliteOpenFailed => "无法打开此 SQLite 数据库",
         L10nKey::EditorSqliteRequiresManagedRemote => {
-            "浏览远端 SQLite 数据库需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持。"
+            "浏览远端 SQLite 数据库需要托管远程工作区（lyrel-runtime），纯 SSH/SFTP 会话暂不支持。"
         }
         L10nKey::EditorSqliteRemoteUnsupported => {
-            "此远端服务不支持 sqlite-browse-v1，请更新该 Host 上的 lyrel-server 以浏览远端 SQLite 数据库。"
+            "此远端服务不支持 sqlite-browse-v1，请更新该 Host 上的 lyrel-runtime 以浏览远端 SQLite 数据库。"
         }
         L10nKey::EditorSqliteRefreshed => "读取视图 {view}",
         L10nKey::EditorSqliteCancelled => "已取消",
@@ -2742,10 +2742,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::LspCapsuleOffClickToStart => "LSP: 已关闭（点击启动）",
         L10nKey::LspCapsuleUnsupported => "LSP: 不支持",
         L10nKey::LspCapsuleUnsupportedHint => {
-            "远端服务不支持 lsp-process-v1，请更新 lyrel-server 以启用远端 LSP"
+            "远端服务不支持 lsp-process-v1，请更新 lyrel-runtime 以启用远端 LSP"
         }
         L10nKey::LspCapsuleRequiresManagedRemote => {
-            "远端 LSP 需要托管远程工作区（lyrel-server），纯 SSH/SFTP 会话暂不支持"
+            "远端 LSP 需要托管远程工作区（lyrel-runtime），纯 SSH/SFTP 会话暂不支持"
         }
         L10nKey::LspCapsuleUpdateRemoteServer => "更新远端服务",
         L10nKey::LspCapsuleEnableWorkspace => "为此工作区启用 LSP",
@@ -2960,7 +2960,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::PanelProcessesTotal => "合计",
         L10nKey::PanelPortsSubtitle => "端口",
         L10nKey::PanelLatency => "延迟",
-        L10nKey::PanelPortsUnsupported => "对端的 lyrel-server 太旧，列不出端口。",
+        L10nKey::PanelPortsUnsupported => "对端的 lyrel-runtime 太旧，列不出端口。",
         L10nKey::PanelPortsProbeFailed => "没能查出这个窗格在监听什么。",
         L10nKey::PanelPortsEmpty => "没有转发的端口",
         L10nKey::PanelPortsRestricted => "这里有以其他用户身份运行的进程，看不到它们的端口。",
@@ -3109,10 +3109,10 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::DiffContentOverBudget => "文件过大，内容感知视图无法比较，已显示行级差异。",
         L10nKey::DiffContentReadFailed => "无法读取此文件的两个版本，已显示行级差异。",
         L10nKey::DiffContentRemoteUnsupported => {
-            "此远程 Host 无法发送文件版本，内容感知视图不可用；请更新该 Host 上的 lyrel-server，或继续使用行级差异。"
+            "此远程 Host 无法发送文件版本，内容感知视图不可用；请更新该 Host 上的 lyrel-runtime，或继续使用行级差异。"
         }
         L10nKey::DiffContentRequiresManagedRemote => {
-            "内容感知视图需要托管远程工作区（lyrel-server），已显示行级差异。"
+            "内容感知视图需要托管远程工作区（lyrel-runtime），已显示行级差异。"
         }
         L10nKey::DiffContentMinimal => "精简",
         L10nKey::DiffContentFull => "完整",
@@ -3853,7 +3853,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::AppAgentHooksInstallFailed => "无法安装钩子：{error}",
         L10nKey::AppAgentHooksRemoveFailed => "无法移除钩子：{error}",
         L10nKey::AppAgentHooksAntigravityUpdateServer => {
-            "这台远程主机的 lyrel-server 版本过旧，无法运行 Antigravity 钩子；请更新该远程主机上的 lyrel-server 后重新安装。"
+            "这台远程主机的 lyrel-runtime 版本过旧，无法运行 Antigravity 钩子；请更新该远程主机上的 lyrel-runtime 后重新安装。"
         }
         L10nKey::AppKeybindingDisplacedNote => {
             "{action} 占用了原属于 {previous} 的快捷键，{previous} 现在没有快捷键了。"

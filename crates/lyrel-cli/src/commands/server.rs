@@ -47,11 +47,47 @@ pub(super) fn execute(
         ServerCmd::Restart { hard } => {
             if let Some(m) = machine {
                 let mut client = next::connect_required(runtime_dir, Some(m), config_dir)?;
-                let _ = client.request(ClientRequest::Shutdown)?;
-                report(
-                    format!("restarted Next runtime on '{m}'"),
-                    json!({ "restarted": true, "machine": m, "hard": hard }),
-                )
+                let previous_pid = client.runtime_status().ok().map(|s| s.pid);
+                match client.request(ClientRequest::Shutdown)? {
+                    ClientResponse::Done => {}
+                    ClientResponse::Error { code, message } => bail!("{code}: {message}"),
+                    other => bail!("unexpected Shutdown response: {other:?}"),
+                }
+                drop(client);
+
+                // Wait briefly for the remote runtime to exit, then re-bootstrap /
+                // reconnect and verify the new runtime is actually alive before
+                // reporting success.
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                loop {
+                    std::thread::sleep(Duration::from_millis(150));
+                    let last_err = match next::connect_required(runtime_dir, Some(m), config_dir)
+                        .and_then(|mut c| c.runtime_status())
+                    {
+                        Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
+                            return report(
+                                format!("restarted Next runtime on '{m}' (pid {})", st.pid),
+                                json!({
+                                    "restarted": true,
+                                    "machine": m,
+                                    "hard": hard,
+                                    "previous_pid": previous_pid,
+                                    "pid": st.pid,
+                                    "host_id": st.host_id,
+                                }),
+                            );
+                        }
+                        Ok(_) => anyhow::anyhow!(
+                            "remote runtime on '{m}' has not yet cycled past previous pid"
+                        ),
+                        Err(err) => err,
+                    };
+                    if std::time::Instant::now() >= deadline {
+                        bail!(
+                            "stopped remote Next runtime on '{m}' but failed to bring it back up: {last_err:#}"
+                        );
+                    }
+                }
             } else {
                 crate::server::restart(runtime_dir, config_dir, hard)
             }
@@ -209,9 +245,53 @@ pub(super) fn machine(
                 }),
             )
         }
-        MachineCmd::Disconnect { machine: name } => report(
-            format!("disconnected '{name}'"),
-            json!({ "machine": name, "disconnected": true }),
-        ),
+        MachineCmd::Disconnect { machine: name } => {
+            let profiles = lyrel_foundation::core::config::Config::load().ssh_profiles;
+            let matched_profile = profiles
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(&name) || p.host.eq_ignore_ascii_case(&name));
+
+            let mut disconnected_terminals = 0usize;
+            if let Ok(Some(mut client)) = next::maybe_connect(runtime_dir, None, config_dir)
+                && let Ok(ClientResponse::UpdateBlocked { connections, .. }) =
+                    client.request(ClientRequest::DrainingTerminals)
+            {
+                let target_host = matched_profile.map(|p| p.host.as_str()).unwrap_or(&name);
+                let matching: Vec<_> = connections
+                    .into_iter()
+                    .filter(|c| {
+                        c.destination
+                            .to_ascii_lowercase()
+                            .contains(&target_host.to_ascii_lowercase())
+                            || c.destination
+                                .to_ascii_lowercase()
+                                .contains(&name.to_ascii_lowercase())
+                    })
+                    .map(|c| c.terminal)
+                    .collect();
+                if !matching.is_empty() {
+                    let count = matching.len();
+                    let _ = client.request(ClientRequest::DisconnectDraining {
+                        terminals: matching,
+                    });
+                    disconnected_terminals = count;
+                }
+            }
+            if matched_profile.is_none() && disconnected_terminals == 0 {
+                bail!(
+                    "no configured SSH profile or active draining connections found for '{name}'"
+                );
+            }
+            report(
+                format!(
+                    "disconnected '{name}' ({disconnected_terminals} active draining connection(s) closed)"
+                ),
+                json!({
+                    "machine": name,
+                    "disconnected": true,
+                    "disconnected_connections": disconnected_terminals,
+                }),
+            )
+        }
     }
 }

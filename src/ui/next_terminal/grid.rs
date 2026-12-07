@@ -14,6 +14,7 @@ pub(super) struct GridMetrics {
     pub(super) size: Size,
     pub(super) origin: gpui_kit::Point<Pixels>,
     pub(super) cell: gpui_kit::Size<Pixels>,
+    pub(super) bounds: Bounds<Pixels>,
 }
 
 pub(super) fn canvas(
@@ -51,6 +52,7 @@ pub(super) fn canvas(
             (font, cell)
         },
         move |bounds, (font, cell), window, cx| {
+            let paint_start = std::time::Instant::now();
             let caret = cursor.map(|cursor| Bounds {
                 origin: point(
                     bounds.origin.x + cell.width * f32::from(cursor.col),
@@ -66,6 +68,7 @@ pub(super) fn canvas(
                     },
                     origin: bounds.origin,
                     cell,
+                    bounds,
                 },
                 caret,
                 window,
@@ -241,6 +244,9 @@ pub(super) fn canvas(
                 ));
             }
             painted(&rows);
+            if lyrel_terminal::fps::enabled() {
+                lyrel_terminal::fps::record(paint_start.elapsed());
+            }
         },
     )
     .flex_1()
