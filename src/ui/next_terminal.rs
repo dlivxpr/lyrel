@@ -1366,12 +1366,7 @@ impl Render for NextTerminal {
                 let spans = highlight_shell_line(&text);
                 let ghost = self.cmd_editor_ghost();
                 let suggestions = self.cmd_editor_suggestions();
-                let mut line_row = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_0p5()
-                    .text_xs();
+                let mut line_row = div().flex().flex_row().items_center().gap_0p5().text_xs();
                 line_row = line_row.child(div().text_color(theme.primary).child("❯ "));
                 for span in spans {
                     let color = match span.kind {
@@ -1386,11 +1381,8 @@ impl Render for NextTerminal {
                     line_row = line_row.child(div().text_color(color).child(span.text));
                 }
                 if let Some(ghost_text) = ghost {
-                    line_row = line_row.child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child(ghost_text),
-                    );
+                    line_row =
+                        line_row.child(div().text_color(theme.muted_foreground).child(ghost_text));
                 }
                 let mut bar = div()
                     .id("next-cmd-editor-bar")

@@ -120,7 +120,11 @@ impl ScmPanel {
         Ok(())
     }
 
-    pub(crate) fn unstage_path(&mut self, path: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
+    pub(crate) fn unstage_path(
+        &mut self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
         let root = self.require_repo_root()?;
         let out = self.host.git(&root, &["reset", "HEAD", "--", path])?;
         if !out.success() {
@@ -170,7 +174,10 @@ impl ScmPanel {
         let index_spec = format!(":{rel_path}");
         let original = self
             .host
-            .git(root, &["show", if staged { &head_spec } else { &index_spec }])
+            .git(
+                root,
+                &["show", if staged { &head_spec } else { &index_spec }],
+            )
             .ok()
             .filter(|o| o.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
@@ -329,7 +336,12 @@ impl Render for ScmPanel {
             .py_1()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().flex_1().min_w_0().child(Input::new(&self.commit_input)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.commit_input)),
+            )
             .child(
                 div()
                     .id("scm-commit-btn")
@@ -355,16 +367,13 @@ impl Render for ScmPanel {
 
         let mut changes = div().flex().flex_col().gap_0p5().p_2();
         if self.entries.is_empty() {
-            changes = changes.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(if self.repo_root.is_some() {
-                        "Working tree clean"
-                    } else {
-                        "No Git repository in current directory"
-                    }),
-            );
+            changes = changes.child(div().text_xs().text_color(theme.muted_foreground).child(
+                if self.repo_root.is_some() {
+                    "Working tree clean"
+                } else {
+                    "No Git repository in current directory"
+                },
+            ));
         } else {
             for (idx, entry) in self.entries.iter().enumerate() {
                 let path_for_diff = entry.path.clone();
@@ -373,7 +382,9 @@ impl Render for ScmPanel {
                 let badge = format!("{}{}", entry.index_status, entry.worktree_status);
                 changes = changes.child(
                     div()
-                        .id(ElementId::Name(SharedString::from(format!("scm-row-{idx}"))))
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "scm-row-{idx}"
+                        ))))
                         .flex()
                         .flex_row()
                         .items_center()
@@ -453,15 +464,12 @@ impl Render for ScmPanel {
                     .child("Recent Commits"),
             );
         for commit in &self.commits {
-            history = history.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{} {} ({})",
-                        commit.short_hash, commit.subject, commit.author
-                    )),
-            );
+            history = history.child(div().text_xs().text_color(theme.muted_foreground).child(
+                format!(
+                    "{} {} ({})",
+                    commit.short_hash, commit.subject, commit.author
+                ),
+            ));
         }
 
         let mut root = div()
@@ -485,7 +493,15 @@ impl Render for ScmPanel {
             );
         }
 
-        root.child(div().flex_1().min_h_0().flex().flex_col().child(changes).child(history))
+        root.child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(changes)
+                .child(history),
+        )
     }
 }
 

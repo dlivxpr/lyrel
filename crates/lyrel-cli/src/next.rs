@@ -429,10 +429,16 @@ pub(crate) fn capture_terminal_text(
 /// Builds the terminal open request honoring the user's `disk_history`
 /// privacy setting (default `true` -> `OpenWithDiskHistory`, enabling
 /// encrypted cold history and hibernation; `false` -> memory-only `Open`).
-pub(crate) fn open_terminal_request(launch: Launch, override_disk_history: Option<bool>) -> ClientRequest {
+pub(crate) fn open_terminal_request(
+    launch: Launch,
+    override_disk_history: Option<bool>,
+) -> ClientRequest {
     let enabled = override_disk_history.unwrap_or_else(|| {
         if let Ok(val) = std::env::var("LYREL_NEXT_DISK_HISTORY") {
-            return !matches!(val.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off");
+            return !matches!(
+                val.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            );
         }
         lyrel_foundation::core::config::Config::load().disk_history
     });

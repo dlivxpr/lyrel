@@ -67,13 +67,16 @@ impl FileTreePanel {
                 this.refresh(cx);
             }
         });
-        let new_entry_sub =
-            cx.subscribe_in(&new_entry_input, window, |this, input, event, window, cx| {
+        let new_entry_sub = cx.subscribe_in(
+            &new_entry_input,
+            window,
+            |this, input, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let name = input.read(cx).value().trim().to_string();
                     this.commit_create(&name, window, cx);
                 }
-            });
+            },
+        );
 
         let mut panel = Self {
             host,
@@ -122,7 +125,11 @@ impl FileTreePanel {
         self.refresh(cx);
     }
 
-    pub(crate) fn create_file(&mut self, rel_name: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+    pub(crate) fn create_file(
+        &mut self,
+        rel_name: &str,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
         let base = self.target_parent_dir();
         let target = self.host.join(&base, rel_name);
         self.host.create_file_new(&target)?;
@@ -131,7 +138,11 @@ impl FileTreePanel {
         Ok(())
     }
 
-    pub(crate) fn create_dir(&mut self, rel_name: &str, cx: &mut Context<Self>) -> std::io::Result<()> {
+    pub(crate) fn create_dir(
+        &mut self,
+        rel_name: &str,
+        cx: &mut Context<Self>,
+    ) -> std::io::Result<()> {
         let base = self.target_parent_dir();
         let target = self.host.join(&base, rel_name);
         self.host.create_dir(&target, true)?;
@@ -154,7 +165,12 @@ impl FileTreePanel {
     }
 
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        let filter = self.filter_input.read(cx).value().trim().to_ascii_lowercase();
+        let filter = self
+            .filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         self.rebuild_rows(&filter);
         cx.notify();
     }
@@ -204,9 +220,11 @@ impl FileTreePanel {
             return;
         };
         entries.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            b.is_dir.cmp(&a.is_dir).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
         });
         for Entry {
             name,
@@ -220,8 +238,7 @@ impl FileTreePanel {
             }
             let full = self.host.join(dir, &name);
             let expanded = is_dir && self.expanded.contains(&full);
-            let matches_filter =
-                filter.is_empty() || name.to_ascii_lowercase().contains(filter);
+            let matches_filter = filter.is_empty() || name.to_ascii_lowercase().contains(filter);
             if matches_filter || expanded {
                 self.rows.push(VisibleRow {
                     path: full.clone(),
@@ -316,7 +333,11 @@ impl Render for FileTreePanel {
                                     this.refresh(cx);
                                 }),
                             )
-                            .child(if self.show_hidden { "Dot:On" } else { "Dot:Off" }),
+                            .child(if self.show_hidden {
+                                "Dot:On"
+                            } else {
+                                "Dot:Off"
+                            }),
                     )
                     .child(
                         div()
@@ -432,7 +453,8 @@ mod tests {
         host.create_dir(&dir.path().join("src"), true).unwrap();
         host.write_file(&dir.path().join("src").join("main.rs"), b"fn main() {}")
             .unwrap();
-        host.write_file(&dir.path().join("README.md"), b"# Hi").unwrap();
+        host.write_file(&dir.path().join("README.md"), b"# Hi")
+            .unwrap();
 
         let root = dir.path().to_path_buf();
         let (panel, cx) =
@@ -449,11 +471,20 @@ mod tests {
             assert!(expanded.iter().any(|p| p.ends_with("main.rs")));
 
             this.create_file("notes.txt", cx).unwrap();
-            assert!(this.visible_paths().iter().any(|p| p.ends_with("notes.txt")));
+            assert!(
+                this.visible_paths()
+                    .iter()
+                    .any(|p| p.ends_with("notes.txt"))
+            );
 
             this.selected = Some(root.join("notes.txt"));
             this.remove_selected(cx).unwrap();
-            assert!(!this.visible_paths().iter().any(|p| p.ends_with("notes.txt")));
+            assert!(
+                !this
+                    .visible_paths()
+                    .iter()
+                    .any(|p| p.ends_with("notes.txt"))
+            );
         });
     }
 }

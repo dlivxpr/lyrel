@@ -4696,7 +4696,9 @@ mod tests {
         fs::write(old_next.join("lyrel-runtime.exe"), b"old runtime").unwrap();
         fs::write(old_next.join("lyrel-holder.exe"), b"old holder").unwrap();
         fs::write(
-            install.path().join("server/lyrel-next-linux-x86_64-musl.zip"),
+            install
+                .path()
+                .join("server/lyrel-next-linux-x86_64-musl.zip"),
             b"old wsl",
         )
         .unwrap();
@@ -4712,7 +4714,9 @@ mod tests {
         fs::write(new_next.join("lyrel-runtime.exe"), b"new runtime").unwrap();
         fs::write(new_next.join("lyrel-holder.exe"), b"new holder").unwrap();
         fs::write(
-            payload.path().join("server/lyrel-next-linux-x86_64-musl.zip"),
+            payload
+                .path()
+                .join("server/lyrel-next-linux-x86_64-musl.zip"),
             b"new wsl",
         )
         .unwrap();
@@ -4740,7 +4744,12 @@ mod tests {
             b"new app"
         );
         assert_eq!(
-            fs::read(install.path().join("server/lyrel-next-linux-x86_64-musl.zip")).unwrap(),
+            fs::read(
+                install
+                    .path()
+                    .join("server/lyrel-next-linux-x86_64-musl.zip")
+            )
+            .unwrap(),
             b"new wsl"
         );
         assert_eq!(

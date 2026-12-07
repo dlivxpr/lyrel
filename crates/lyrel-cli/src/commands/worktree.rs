@@ -313,25 +313,26 @@ fn worktree_rm(
         // Query terminal metadata (including `cwd`) and close ONLY terminals whose
         // working directory is strictly inside the target worktree — never kill
         // unrelated terminals on the same machine.
-        let matching_terminals: Vec<Terminal> = match client.host_rpc("terminal_list_info", json!({})) {
-            Ok(Ok((serde_json::Value::Array(items), _))) => items
-                .into_iter()
-                .filter_map(|item| {
-                    if !item.get("alive").and_then(|v| v.as_bool()).unwrap_or(true) {
-                        return None;
-                    }
-                    let cwd = item.get("cwd")?.as_str()?;
-                    if !path_within(Path::new(cwd), &found.path, sep) {
-                        return None;
-                    }
-                    let id: Uuid = serde_json::from_value(item.get("id")?.clone()).ok()?;
-                    let generation: Uuid =
-                        serde_json::from_value(item.get("generation")?.clone()).ok()?;
-                    Some(Terminal { id, generation })
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
+        let matching_terminals: Vec<Terminal> =
+            match client.host_rpc("terminal_list_info", json!({})) {
+                Ok(Ok((serde_json::Value::Array(items), _))) => items
+                    .into_iter()
+                    .filter_map(|item| {
+                        if !item.get("alive").and_then(|v| v.as_bool()).unwrap_or(true) {
+                            return None;
+                        }
+                        let cwd = item.get("cwd")?.as_str()?;
+                        if !path_within(Path::new(cwd), &found.path, sep) {
+                            return None;
+                        }
+                        let id: Uuid = serde_json::from_value(item.get("id")?.clone()).ok()?;
+                        let generation: Uuid =
+                            serde_json::from_value(item.get("generation")?.clone()).ok()?;
+                        Some(Terminal { id, generation })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
 
         for term in &matching_terminals {
             if let Ok(mut conn) = next::connect_required(runtime_dir, machine, config_dir)

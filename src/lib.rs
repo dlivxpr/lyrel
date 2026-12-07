@@ -632,9 +632,7 @@ fn run_next_browser_open(args: &[String]) -> i32 {
     }
 }
 
-fn map_hook_event_to_lifecycle(
-    event: &str,
-) -> (lyrel_wire::agent::BlockActivityState, bool) {
+fn map_hook_event_to_lifecycle(event: &str) -> (lyrel_wire::agent::BlockActivityState, bool) {
     use lyrel_wire::agent::BlockActivityState;
     match event.trim().to_ascii_lowercase().as_str() {
         "stop"
@@ -644,11 +642,7 @@ fn map_hook_event_to_lifecycle(
         | "task-complete"
         | "idle"
         | "done" => (BlockActivityState::Done, true),
-        "notification"
-        | "permission-request"
-        | "question-asked"
-        | "blocked"
-        | "waiting"
+        "notification" | "permission-request" | "question-asked" | "blocked" | "waiting"
         | "needs-input" => (BlockActivityState::Blocked, false),
         "error" | "failed" | "tool-error" => (BlockActivityState::Error, false),
         "session-end" | "exit" | "exited" => (BlockActivityState::Exited, false),
@@ -1907,7 +1901,10 @@ mod argument_tests {
             None,
             None,
         );
-        assert!(reply.is_some(), "antigravity hook must return passive stdout reply");
+        assert!(
+            reply.is_some(),
+            "antigravity hook must return passive stdout reply"
+        );
     }
 
     #[cfg(unix)]

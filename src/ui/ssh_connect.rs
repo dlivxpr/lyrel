@@ -169,7 +169,11 @@ impl Render for SshConnectPanel {
                     .flex_row()
                     .gap_1()
                     .child(div().flex_1().child(Input::new(&self.user_input)))
-                    .child(div().w(gpui_kit::px(64.0)).child(Input::new(&self.port_input))),
+                    .child(
+                        div()
+                            .w(gpui_kit::px(64.0))
+                            .child(Input::new(&self.port_input)),
+                    ),
             )
             .child(Input::new(&self.password_input))
             .child(
@@ -247,7 +251,9 @@ impl Render for SshConnectPanel {
             );
             list = list.child(
                 div()
-                    .id(ElementId::Name(SharedString::from(format!("ssh-prof-{idx}"))))
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "ssh-prof-{idx}"
+                    ))))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -343,9 +349,7 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
-    fn ssh_connect_stores_keychain_ref_and_builds_managed_and_bare_routes(
-        cx: &mut TestAppContext,
-    ) {
+    fn ssh_connect_stores_keychain_ref_and_builds_managed_and_bare_routes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::component::init);
         let store = InMemoryCredentialStore::new();
         let (panel, cx) = cx.add_window_view(SshConnectPanel::new);

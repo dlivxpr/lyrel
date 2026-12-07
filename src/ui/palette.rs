@@ -50,19 +50,24 @@ pub(crate) struct CommandPalette {
 impl CommandPalette {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type a command or block name (Enter to run)...")
+            InputState::new(window, cx)
+                .placeholder("Type a command or block name (Enter to run)...")
         });
         let query_sub =
-            cx.subscribe_in(&query_input, window, |this, input, event, window, cx| match event {
-                InputEvent::Change => {
-                    let q = input.read(cx).value().to_string();
-                    this.filter(&q, cx);
-                }
-                InputEvent::PressEnter { .. } => {
-                    this.execute_selected(window, cx);
-                }
-                _ => {}
-            });
+            cx.subscribe_in(
+                &query_input,
+                window,
+                |this, input, event, window, cx| match event {
+                    InputEvent::Change => {
+                        let q = input.read(cx).value().to_string();
+                        this.filter(&q, cx);
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.execute_selected(window, cx);
+                    }
+                    _ => {}
+                },
+            );
         let mut palette = Self {
             query_input,
             _query_sub: query_sub,
@@ -208,7 +213,8 @@ impl CommandPalette {
             .filter_map(|(idx, entry)| {
                 let label_score = lyrel_ui_base::fuzzy::fuzzy_score(trimmed, &entry.label);
                 let hay = format!("{} {}", entry.category, entry.label);
-                let base = label_score.or_else(|| lyrel_ui_base::fuzzy::fuzzy_score(trimmed, &hay))?;
+                let base =
+                    label_score.or_else(|| lyrel_ui_base::fuzzy::fuzzy_score(trimmed, &hay))?;
                 let bonus = if entry.label.to_ascii_lowercase().contains(&needle_lower) {
                     200
                 } else {
@@ -233,7 +239,9 @@ impl Render for CommandPalette {
             let active = pos == self.selected;
             rows = rows.child(
                 div()
-                    .id(ElementId::Name(SharedString::from(format!("palette-row-{pos}"))))
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "palette-row-{pos}"
+                    ))))
                     .flex()
                     .flex_row()
                     .items_center()
@@ -284,7 +292,13 @@ impl Render for CommandPalette {
             .border_color(theme.ring)
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(div().p_2().border_b_1().border_color(theme.border).child(Input::new(&self.query_input)))
+            .child(
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(Input::new(&self.query_input)),
+            )
             .child(rows)
     }
 }

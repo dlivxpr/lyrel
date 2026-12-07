@@ -232,8 +232,7 @@ impl LyrelApp {
 
         let roaming_for_search = roaming.clone();
         let search = cx.new(|cx| {
-            let mut panel =
-                GlobalSearchPanel::new(host.clone(), workbench_cwd.clone(), window, cx);
+            let mut panel = GlobalSearchPanel::new(host.clone(), workbench_cwd.clone(), window, cx);
             panel.set_open_handler(Arc::new(move |path, window, cx| {
                 roaming_for_search.update(cx, |ws, cx| ws.open_local_path(path, window, cx));
             }));
@@ -483,7 +482,9 @@ impl LyrelApp {
                     .border_color(theme.border)
                     .text_xs()
                     .text_color(theme.danger)
-                    .child(format!("Plugin {plugin_id}:{panel_id} quarantined: {reason}"))
+                    .child(format!(
+                        "Plugin {plugin_id}:{panel_id} quarantined: {reason}"
+                    ))
                     .into_any_element(),
                 PluginSlotContent::Unavailable(reason) => div()
                     .p_2()
@@ -516,7 +517,12 @@ impl LyrelApp {
         match region_id {
             ShellRegionId::Titlebar => {
                 let blocks = self.roaming.read(cx).block_summaries();
-                let mut tabs = div().flex().flex_row().items_center().gap_1().overflow_hidden();
+                let mut tabs = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .overflow_hidden();
                 for (block_id, label, focused) in blocks {
                     tabs = tabs.child(
                         div()
@@ -674,10 +680,12 @@ impl LyrelApp {
                             }),
                         ),
                     )
-                    .child(tool_btn("tb-palette", "⌘P", self.show_palette).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
-                    ))
+                    .child(
+                        tool_btn("tb-palette", "⌘P", self.show_palette).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.toggle_palette(cx)),
+                        ),
+                    )
                     .child(
                         tool_btn("tb-settings", "Settings", self.show_settings).on_mouse_down(
                             MouseButton::Left,
@@ -705,14 +713,9 @@ impl LyrelApp {
                             .flex_row()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!(
-                                        "Lyrel Next · ws {}",
-                                        &self.workspace_id.to_string()[..8]
-                                    )),
-                            )
+                            .child(div().font_weight(gpui_kit::FontWeight::SEMIBOLD).child(
+                                format!("Lyrel Next · ws {}", &self.workspace_id.to_string()[..8]),
+                            ))
                             .child(tabs),
                     )
                     .child(controls);
@@ -1020,10 +1023,7 @@ mod tests {
                 this.execute_palette_command(PaletteCommand::OpenSettings, window, cx);
                 assert!(this.show_settings);
                 this.execute_palette_command(PaletteCommand::ToggleCaffeine, window, cx);
-                assert_eq!(
-                    cx.global::<CaffeineState>().mode(),
-                    CaffeineMode::AlwaysOn
-                );
+                assert_eq!(cx.global::<CaffeineState>().mode(), CaffeineMode::AlwaysOn);
                 assert!(cx.global::<CaffeineState>().is_held());
                 cx.update_global::<CaffeineState, _>(|c, _| c.reset());
                 this.execute_palette_command(PaletteCommand::NewTerminal, window, cx);

@@ -176,14 +176,7 @@ pub(crate) fn open_with_route(
     let opened = cx.open_window(options, |window, cx| {
         let window_id = window.window_handle().window_id();
         let app = cx.new(|cx| {
-            LyrelApp::for_workspace_at(
-                workspace,
-                open_path,
-                route,
-                initial_command,
-                window,
-                cx,
-            )
+            LyrelApp::for_workspace_at(workspace, open_path, route, initial_command, window, cx)
         });
         cx.observe_release(&app, move |_, cx| {
             WindowRegistry::unregister(cx, window_id);

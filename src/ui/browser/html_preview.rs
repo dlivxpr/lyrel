@@ -831,11 +831,11 @@ fn mime_for_path(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lyrel_host::local::LocalHost;
     use lyrel_foundation::host::{
         ContentLimits, ContentQuery, ContentResults, Entry, Host, Meta, Output, SearchHit,
         ShellInventory, WatchSub,
     };
+    use lyrel_host::local::LocalHost;
 
     /// Simulated remote POSIX Host mapping `/...` onto a local tempdir while
     /// reporting `separator() == '/'` and a remote `HostId`.

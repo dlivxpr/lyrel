@@ -16,7 +16,11 @@ use crate::ui::window_plugins::WindowPluginRuntime;
 
 pub(super) fn boot_whole_window<'a>(
     cx: &'a mut TestAppContext,
-) -> (Entity<LyrelApp>, Entity<NextTerminal>, &'a mut VisualTestContext) {
+) -> (
+    Entity<LyrelApp>,
+    Entity<NextTerminal>,
+    &'a mut VisualTestContext,
+) {
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(|cx| {
         gpui_kit::init(cx);

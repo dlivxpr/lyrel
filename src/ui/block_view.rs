@@ -204,8 +204,9 @@ impl Render for WorkbenchDocumentView {
         let buffer = self.buffer;
         let tab = self.tab;
         let code = &self.code;
-        self.panel
-            .update(cx, |panel, cx| panel.render_body(buffer, 0, tab, code, window, cx))
+        self.panel.update(cx, |panel, cx| {
+            panel.render_body(buffer, 0, tab, code, window, cx)
+        })
     }
 }
 
@@ -256,7 +257,10 @@ fn is_local_host(host_id: Option<&str>) -> bool {
     host_id.is_none_or(|h| h.is_empty() || h == "local" || h == "local-host")
 }
 
-fn resolve_block_host(host_id: Option<&str>, state_dir: Option<&std::path::Path>) -> Option<SharedHost> {
+fn resolve_block_host(
+    host_id: Option<&str>,
+    state_dir: Option<&std::path::Path>,
+) -> Option<SharedHost> {
     if is_local_host(host_id) {
         return Some(lyrel_host::local::shared());
     }
@@ -281,7 +285,10 @@ fn load_text_and_baseline(
     match host.read_file(std::path::Path::new(path), 2 * 1024 * 1024) {
         Ok(bytes) => {
             let version = DocumentVersion::of_bytes(&bytes);
-            (String::from_utf8(bytes).ok(), WriteBaseline::Version(version))
+            (
+                String::from_utf8(bytes).ok(),
+                WriteBaseline::Version(version),
+            )
         }
         Err(_) => (None, WriteBaseline::Missing),
     }
@@ -451,16 +458,15 @@ impl BlockView {
                 }
             }
             Block::Document(doc) => {
-                let workbench = resolve_block_host(doc.host_id.as_deref(), state_dir).and_then(
-                    |host| {
+                let workbench =
+                    resolve_block_host(doc.host_id.as_deref(), state_dir).and_then(|host| {
                         WorkbenchDocumentView::try_open(
                             host,
                             std::path::Path::new(&doc.path),
                             window,
                             cx,
                         )
-                    },
-                );
+                    });
                 let preview = if workbench.is_none() {
                     load_text_for_block(doc.host_id.as_deref(), &doc.path, state_dir).map(|text| {
                         cx.new(|cx| {
@@ -482,9 +488,8 @@ impl BlockView {
                 let host_id = FoundationHostId::LOCAL;
                 let url = web.url.clone();
                 let title = web.title.clone();
-                let browser = cx.new(|cx| {
-                    BrowserView::new(host_id, url, title, RouteGuard::Open, window, cx)
-                });
+                let browser = cx
+                    .new(|cx| BrowserView::new(host_id, url, title, RouteGuard::Open, window, cx));
                 Self::Webview {
                     block: web.clone(),
                     browser,
@@ -708,7 +713,9 @@ impl RoamingWorkspace {
             && cx.has_global::<crate::ui::browser::HtmlPreviewService>()
             && let Some(host) = resolve_block_host(host_id.as_deref(), self.state_dir.as_deref())
         {
-            let svc = cx.global::<crate::ui::browser::HtmlPreviewService>().clone();
+            let svc = cx
+                .global::<crate::ui::browser::HtmlPreviewService>()
+                .clone();
             if let Ok(mount) = svc.mount_in_app(host, &path) {
                 let url = mount.url().to_owned();
                 let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
@@ -790,9 +797,12 @@ impl RoamingWorkspace {
             id: Uuid::new_v4(),
             generation: Uuid::new_v4(),
         };
-        self.layout
-            .blocks
-            .insert(block_id, Block::Terminal { terminal: terminal_id });
+        self.layout.blocks.insert(
+            block_id,
+            Block::Terminal {
+                terminal: terminal_id,
+            },
+        );
         self.views
             .insert(block_id, BlockView::Terminal { view: term });
         self.layout.root = Some(match self.layout.root.take() {
@@ -1427,7 +1437,13 @@ impl RoamingWorkspace {
                             )
                             .child(if *side_by_side { "Unified" } else { "Split" }),
                     );
-                let mut container = div().size_full().flex().flex_col().gap_1().p_2().child(header);
+                let mut container = div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .child(header);
                 if !structural_summary.is_empty() {
                     container = container.child(
                         div()
@@ -1438,19 +1454,45 @@ impl RoamingWorkspace {
                 }
                 if !preview_lines.is_empty() {
                     if *side_by_side {
-                        let mut left = div().flex_1().min_w_0().flex().flex_col().p_1().bg(theme.secondary).text_xs();
-                        let mut right = div().flex_1().min_w_0().flex().flex_col().p_1().bg(theme.secondary).text_xs();
+                        let mut left = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(theme.secondary)
+                            .text_xs();
+                        let mut right = div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(theme.secondary)
+                            .text_xs();
                         for (prefix, line) in preview_lines {
                             match *prefix {
                                 '-' => {
-                                    left = left.child(div().text_color(theme.danger).child(format!("-{line}")));
+                                    left = left.child(
+                                        div().text_color(theme.danger).child(format!("-{line}")),
+                                    );
                                 }
                                 '+' => {
-                                    right = right.child(div().text_color(theme.success).child(format!("+{line}")));
+                                    right = right.child(
+                                        div().text_color(theme.success).child(format!("+{line}")),
+                                    );
                                 }
                                 _ => {
-                                    left = left.child(div().text_color(theme.muted_foreground).child(format!(" {line}")));
-                                    right = right.child(div().text_color(theme.muted_foreground).child(format!(" {line}")));
+                                    left = left.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(" {line}")),
+                                    );
+                                    right = right.child(
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!(" {line}")),
+                                    );
                                 }
                             }
                         }
@@ -1526,7 +1568,8 @@ impl RoamingWorkspace {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        let _ = this.save_code_block_with_policy(block_id, true, cx);
+                                        let _ =
+                                            this.save_code_block_with_policy(block_id, true, cx);
                                     }),
                                 )
                                 .child("Force Save"),

@@ -59,8 +59,10 @@ impl SftpPanel {
             input.set_value(remote_dir.to_string_lossy().into_owned(), window, cx);
             input
         });
-        let remote_path_sub =
-            cx.subscribe_in(&remote_path_input, window, |this, input, event, _window, cx| {
+        let remote_path_sub = cx.subscribe_in(
+            &remote_path_input,
+            window,
+            |this, input, event, _window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let next = PathBuf::from(input.read(cx).value().trim());
                     if !next.as_os_str().is_empty() {
@@ -68,7 +70,8 @@ impl SftpPanel {
                         this.refresh(cx);
                     }
                 }
-            });
+            },
+        );
 
         let mut panel = Self {
             local_host,
@@ -171,9 +174,11 @@ impl SftpPanel {
 fn read_sorted(host: &SharedHost, dir: &Path) -> Vec<Entry> {
     let mut entries = host.read_dir(dir, None).unwrap_or_default();
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
     entries
 }
@@ -232,7 +237,11 @@ impl Render for SftpPanel {
                     .justify_between()
                     .text_xs()
                     .py_0p5()
-                    .child(format!("{} {}", if is_dir { "📁" } else { "📄" }, entry.name))
+                    .child(format!(
+                        "{} {}",
+                        if is_dir { "📁" } else { "📄" },
+                        entry.name
+                    ))
                     .child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -254,7 +263,8 @@ impl Render for SftpPanel {
                                         });
                                         this.refresh(cx);
                                     } else if let Err(err) = this.download_file(&name, cx) {
-                                        this.status_message = Some(format!("Download error: {err}"));
+                                        this.status_message =
+                                            Some(format!("Download error: {err}"));
                                         cx.notify();
                                     }
                                 }),
@@ -326,7 +336,12 @@ impl Render for SftpPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(header)
-            .child(div().px_2().py_1().child(Input::new(&self.remote_path_input)));
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .child(Input::new(&self.remote_path_input)),
+            );
 
         if let Some(status) = &self.status_message {
             root = root.child(

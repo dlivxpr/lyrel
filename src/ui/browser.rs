@@ -88,12 +88,13 @@ impl BrowserView {
             InputState::new(window, cx)
                 .placeholder("Optional annotation to send with screenshot to terminal/agent...")
         });
-        let address_sub = cx.subscribe_in(&address_input, window, |this, input, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                let raw = input.read(cx).value().to_string();
-                this.navigate_typed(&raw, window, cx);
-            }
-        });
+        let address_sub =
+            cx.subscribe_in(&address_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let raw = input.read(cx).value().to_string();
+                    this.navigate_typed(&raw, window, cx);
+                }
+            });
         let (events_tx, events_rx) = smol::channel::unbounded();
         let initial_title = title.unwrap_or_else(|| initial_url.clone());
 
@@ -273,7 +274,8 @@ impl BrowserView {
             }
             BrowserEvent::ElementPicked(picked) => {
                 self.element_picker_active = false;
-                self.status_message = Some(format!("Picked <{}> ({})", picked.tag, picked.selector));
+                self.status_message =
+                    Some(format!("Picked <{}> ({})", picked.tag, picked.selector));
                 self.last_picked = Some(picked);
             }
             BrowserEvent::ElementPickerCancelled => {
@@ -408,7 +410,12 @@ impl Render for BrowserView {
                     )
                     .child("↻"),
             )
-            .child(div().flex_1().min_w_0().child(Input::new(&self.address_input)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&self.address_input)),
+            )
             .child(
                 div()
                     .id("browser-capture")
@@ -553,7 +560,12 @@ impl Render for BrowserView {
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.feedback_input)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.feedback_input)),
+                    )
                     .child(
                         div()
                             .id("browser-share-send")

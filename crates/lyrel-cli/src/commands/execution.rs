@@ -33,7 +33,8 @@ pub(super) fn run(
             size,
         },
         None,
-    ))? else {
+    ))?
+    else {
         bail!("unexpected response opening Next terminal");
     };
     if !args.wait {

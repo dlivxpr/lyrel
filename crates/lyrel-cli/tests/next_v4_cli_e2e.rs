@@ -359,11 +359,7 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
     // 1. Open an unrelated terminal outside any worktree via production CLI `ws new`.
     let outside_dir = tmp.path().join("unrelated-project");
     std::fs::create_dir_all(&outside_dir).unwrap();
-    let ws_new = run_json(
-        &rt.state,
-        &["new", outside_dir.to_str().unwrap()],
-        &[],
-    );
+    let ws_new = run_json(&rt.state, &["new", outside_dir.to_str().unwrap()], &[]);
     assert!(ws_new["workspace_id"].as_str().is_some());
 
     // Verify production CLI opened the terminal with `disk_history = true` by default!

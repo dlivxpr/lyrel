@@ -16,9 +16,11 @@ impl BrowserSiteData {
     /// Returns the durable per-Host partition directory under the desktop
     /// config root so two Hosts never share cookies or `localStorage`.
     pub(crate) fn for_host(host_id: HostId) -> Self {
-        let base = lyrel_foundation::core::config::config_dir_path()
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join("browser").join(format!("host-{:016x}", host_id.0));
+        let base =
+            lyrel_foundation::core::config::config_dir_path().unwrap_or_else(std::env::temp_dir);
+        let dir = base
+            .join("browser")
+            .join(format!("host-{:016x}", host_id.0));
         Self { dir }
     }
 }
@@ -35,10 +37,7 @@ pub(crate) struct VerifiedForward {
 
 impl VerifiedForward {
     pub(crate) fn new(original_origin: String, local_port: u16) -> Self {
-        let scheme = original_origin
-            .split("://")
-            .next()
-            .unwrap_or("http");
+        let scheme = original_origin.split("://").next().unwrap_or("http");
         let forwarded_origin = format!("{scheme}://127.0.0.1:{local_port}");
         Self {
             original_origin,

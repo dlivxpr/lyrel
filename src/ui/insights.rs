@@ -195,90 +195,81 @@ impl Render for InsightsPanel {
                 .child("↻"),
         );
 
-        let body = match self.active_tab {
-            InsightsTab::GitHub => {
-                let mut col = div().flex().flex_col().gap_1().p_2().text_xs();
-                if self.github_remotes.is_empty() {
-                    col = col.child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child("No GitHub remotes detected in current repository"),
-                    );
-                } else {
-                    for r in &self.github_remotes {
+        let body =
+            match self.active_tab {
+                InsightsTab::GitHub => {
+                    let mut col = div().flex().flex_col().gap_1().p_2().text_xs();
+                    if self.github_remotes.is_empty() {
                         col = col.child(
                             div()
-                                .p_1p5()
-                                .rounded_sm()
-                                .bg(theme.secondary)
-                                .child(format!(
-                                    "{} → {}/{}",
-                                    r.remote, r.slug.owner, r.slug.name
-                                )),
+                                .text_color(theme.muted_foreground)
+                                .child("No GitHub remotes detected in current repository"),
                         );
+                    } else {
+                        for r in &self.github_remotes {
+                            col =
+                                col.child(div().p_1p5().rounded_sm().bg(theme.secondary).child(
+                                    format!("{} → {}/{}", r.remote, r.slug.owner, r.slug.name),
+                                ));
+                        }
                     }
+                    col
                 }
-                col
-            }
-            InsightsTab::Skills => {
-                let mut col = div().flex().flex_col().gap_1().p_2().text_xs().child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
+                InsightsTab::Skills => {
+                    let mut col = div().flex().flex_col().gap_1().p_2().text_xs().child(
+                        div().text_color(theme.muted_foreground).child(format!(
                             "Discovered Skills ({})",
                             self.discovered_skills.len()
                         )),
-                );
-                if self.discovered_skills.is_empty() {
-                    col = col.child(
-                        div()
-                            .text_color(theme.muted_foreground)
-                            .child("No skills installed for this Host/project"),
                     );
-                } else {
-                    for s in &self.discovered_skills {
+                    if self.discovered_skills.is_empty() {
                         col = col.child(
                             div()
-                                .p_1p5()
-                                .rounded_sm()
-                                .bg(theme.secondary)
-                                .child(format!("{} · {}", s.name, s.path)),
+                                .text_color(theme.muted_foreground)
+                                .child("No skills installed for this Host/project"),
                         );
+                    } else {
+                        for s in &self.discovered_skills {
+                            col = col.child(
+                                div()
+                                    .p_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .child(format!("{} · {}", s.name, s.path)),
+                            );
+                        }
                     }
+                    col
                 }
-                col
-            }
-            InsightsTab::Usage => {
-                let providers = [
-                    Provider::DeepSeek,
-                    Provider::Kimi,
-                    Provider::CommandCode,
-                    Provider::StepFun,
-                    Provider::MiMo,
-                ];
-                let mut col = div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .text_xs()
-                    .child(format!(
-                        "Window: {:?} · Pricing catalog: {}",
-                        self.active_period, self.pricing_catalog_url
-                    ));
-                for provider in providers {
-                    col = col.child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .child(format!("{} · Ready via lyrel-insights", provider.label())),
-                    );
+                InsightsTab::Usage => {
+                    let providers = [
+                        Provider::DeepSeek,
+                        Provider::Kimi,
+                        Provider::CommandCode,
+                        Provider::StepFun,
+                        Provider::MiMo,
+                    ];
+                    let mut col = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .p_2()
+                        .text_xs()
+                        .child(format!(
+                            "Window: {:?} · Pricing catalog: {}",
+                            self.active_period, self.pricing_catalog_url
+                        ));
+                    for provider in providers {
+                        col =
+                            col.child(
+                                div().px_2().py_1().rounded_sm().bg(theme.secondary).child(
+                                    format!("{} · Ready via lyrel-insights", provider.label()),
+                                ),
+                            );
+                    }
+                    col
                 }
-                col
-            }
-        };
+            };
 
         let mut root = div()
             .id("insights-panel")

@@ -45,15 +45,15 @@ impl GlobalSearchPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let query_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search files & contents (Enter)..."));
-        let query_sub =
-            cx.subscribe_in(&query_input, window, |this, input, event, _window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
-                    let q = input.read(cx).value().to_string();
-                    this.run_search(&q, cx);
-                }
-            });
+        let query_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search files & contents (Enter)...")
+        });
+        let query_sub = cx.subscribe_in(&query_input, window, |this, input, event, _window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
+                let q = input.read(cx).value().to_string();
+                this.run_search(&q, cx);
+            }
+        });
         Self {
             host,
             root,
@@ -122,7 +122,12 @@ impl GlobalSearchPanel {
         }
         if let Ok(file_hits) = self.host.search(&roots, trimmed, 25, 2000, false) {
             for hit in file_hits {
-                if !hit.is_dir && !self.results.iter().any(|r| r.path == hit.path && r.line.is_none()) {
+                if !hit.is_dir
+                    && !self
+                        .results
+                        .iter()
+                        .any(|r| r.path == hit.path && r.line.is_none())
+                {
                     self.results.push(SearchResultRow {
                         path: hit.path,
                         line: None,
@@ -224,10 +229,7 @@ impl Render for GlobalSearchPanel {
         let mut list = div().flex_1().min_h_0().flex().flex_col().gap_0p5().p_2();
         for (idx, row) in self.results.iter().take(100).enumerate() {
             let path = row.path.clone();
-            let loc = row
-                .line
-                .map(|l| format!(":{l}"))
-                .unwrap_or_default();
+            let loc = row.line.map(|l| format!(":{l}")).unwrap_or_default();
             let file_name = row
                 .path
                 .file_name()
@@ -235,7 +237,9 @@ impl Render for GlobalSearchPanel {
                 .unwrap_or_else(|| row.path.display().to_string());
             list = list.child(
                 div()
-                    .id(ElementId::Name(SharedString::from(format!("search-hit-{idx}"))))
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "search-hit-{idx}"
+                    ))))
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()

@@ -114,7 +114,10 @@ impl CredentialStore for OsCredentialStore {
                 let slice = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
                     &[]
                 } else {
-                    std::slice::from_raw_parts(cred.CredentialBlob, cred.CredentialBlobSize as usize)
+                    std::slice::from_raw_parts(
+                        cred.CredentialBlob,
+                        cred.CredentialBlobSize as usize,
+                    )
                 };
                 let text = String::from_utf8_lossy(slice).into_owned();
                 CredFree(cred_ptr.cast());

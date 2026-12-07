@@ -265,11 +265,7 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
     runtime.shutdown(&state);
 }
 
-fn open_controlled_terminal(
-    client: &mut PushClient,
-    cwd: &Path,
-    disk_history: bool,
-) -> Terminal {
+fn open_controlled_terminal(client: &mut PushClient, cwd: &Path, disk_history: bool) -> Terminal {
     let argv = if cfg!(windows) {
         vec!["cmd.exe".to_owned()]
     } else {
@@ -628,7 +624,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
 
 #[test]
 fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_history_false_in_memory()
-{
+ {
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state");
     let workspace = sandbox.path().join("workspace");

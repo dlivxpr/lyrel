@@ -145,7 +145,9 @@ fn establish_ssh_local_forward(
         .arg("-o")
         .arg("BatchMode=yes")
         .arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:{forward_host}:{remote_port}"));
+        .arg(format!(
+            "127.0.0.1:{local_port}:{forward_host}:{remote_port}"
+        ));
     if profile.port != 22 {
         cmd.arg("-p").arg(profile.port.to_string());
     }
@@ -186,7 +188,9 @@ fn establish_ssh_local_forward(
     }
     let _ = child.kill();
     let _ = child.wait();
-    bail!("timed out waiting for SSH local port forward 127.0.0.1:{local_port} -> {machine}:{remote_port}")
+    bail!(
+        "timed out waiting for SSH local port forward 127.0.0.1:{local_port} -> {machine}:{remote_port}"
+    )
 }
 
 fn share(

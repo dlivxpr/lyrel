@@ -77,7 +77,11 @@ impl SettingsView {
         }
         self.status_message = Some(format!(
             "Cold disk history {}",
-            if enabled { "enabled" } else { "disabled (RAM-only)" }
+            if enabled {
+                "enabled"
+            } else {
+                "disabled (RAM-only)"
+            }
         ));
         cx.notify();
         enabled

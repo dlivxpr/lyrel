@@ -66,10 +66,7 @@ pub(super) fn execute(
                     {
                         Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
                             return report(
-                                format!(
-                                    "restarted Next runtime on '{m}' (pid {})",
-                                    st.pid
-                                ),
+                                format!("restarted Next runtime on '{m}' (pid {})", st.pid),
                                 json!({
                                     "restarted": true,
                                     "machine": m,
@@ -281,7 +278,9 @@ pub(super) fn machine(
                 }
             }
             if matched_profile.is_none() && disconnected_terminals == 0 {
-                bail!("no configured SSH profile or active draining connections found for '{name}'");
+                bail!(
+                    "no configured SSH profile or active draining connections found for '{name}'"
+                );
             }
             report(
                 format!(
