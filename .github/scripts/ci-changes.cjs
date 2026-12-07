@@ -335,6 +335,13 @@ const HEADLESS_CRATES = new Set([
 const FULL_LINUX_EXCLUDE =
   '--workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor ' +
   '--exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff';
+const LINUX_CRATE_FEATURES = [
+  ['lyrel-host', 'lyrel-host/remote-install'],
+  ['lyrel-document', 'lyrel-document/formats'],
+  ['lyrel-document', 'lyrel-document/test-fixtures'],
+  ['lyrel-insights', 'lyrel-insights/test-support'],
+];
+const FULL_LINUX_FEATURES = LINUX_CRATE_FEATURES.map(([, feat]) => feat).join(',');
 
 function crateForFile(file) {
   if (file.startsWith('src/') || file.startsWith('assets/icons/') ||
@@ -351,6 +358,7 @@ function selectPackages(files, { allowNarrow }) {
     desktop_packages: '--workspace',
     desktop_features: 'native-markdown-tests,test-support',
     linux_packages: FULL_LINUX_EXCLUDE,
+    linux_features: FULL_LINUX_FEATURES,
     run_native_md: true,
     run_native_term: true,
     run_cli_e2e: true,
@@ -372,10 +380,15 @@ function selectPackages(files, { allowNarrow }) {
   const desktop_features = hasLyrel
     ? 'lyrel/native-markdown-tests,lyrel/test-support'
     : '';
+  const linuxSet = new Set(linuxList);
+  const linux_features = linuxList.length
+    ? LINUX_CRATE_FEATURES.filter(([crate]) => linuxSet.has(crate)).map(([, feat]) => feat).join(',')
+    : FULL_LINUX_FEATURES;
   return {
     desktop_packages: desktopList.map(name => `-p ${name}`).join(' '),
     desktop_features,
     linux_packages: linuxList.length ? linuxList.map(name => `-p ${name}`).join(' ') : FULL_LINUX_EXCLUDE,
+    linux_features,
     run_native_md: hasLyrel && (
       files.some(f => f.startsWith('src/ui/code_editor/') || f.startsWith('crates/lyrel-markdown-editor/') ||
         f.startsWith('crates/lyrel-workbench-editor/') || f.startsWith('crates/lyrel-document/') ||
