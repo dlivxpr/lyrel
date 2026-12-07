@@ -77,8 +77,10 @@ WizardStyle=modern
 ; it relaunch anything (the GUI respawns the daemon itself on next start).
 CloseApplications=yes
 ; PrepareToInstall checks the target version directory. Locks on a different
-; version or a legacy root DLL do not prevent writing the new payload.
-CloseApplicationsFilterExcludes=conpty.dll,OpenConsole.exe
+; version or a legacy root DLL do not prevent writing the new payload, and
+; versioned Next helpers (lyrel-runtime.exe, lyrel-holder.exe) stay alive
+; across planned handovers rather than being terminated by Restart Manager.
+CloseApplicationsFilterExcludes=conpty.dll,OpenConsole.exe,lyrel-runtime.exe,lyrel-holder.exe
 RestartApplications=no
 
 [Tasks]

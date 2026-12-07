@@ -8,6 +8,7 @@ use uuid::Uuid;
 use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
 use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
+use crate::patch::{PatchApplyRequest, PatchApplyResult};
 use crate::terminal::{
     ClientRequest, ClientResponse, Frame, Hyperlink, Process, Row, Screen, Size, Style, StyleRun,
     Terminal, ViewportResources,
@@ -98,6 +99,8 @@ pub enum Command {
         op: String,
         params: serde_json::Value,
     },
+    /// v4 Patch Approval Card execution (`CONTROL` channel, `MutateWorkspace`-gated).
+    ApplyPatch(PatchApplyRequest),
 }
 
 /// Structured host RPC error preserving `std::io::ErrorKind` across the wire.
@@ -182,6 +185,8 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bulk_bytes: Option<usize>,
     },
+    /// v4 result of a `CONTROL`-channel Patch Approval Card execution.
+    PatchApplied(PatchApplyResult),
 }
 
 /// Workspace-level push events streamed on `WORKSPACE_EVENTS` (v4+),

@@ -68,6 +68,7 @@ pub struct NextTerminal {
     gate: Option<Arc<std::sync::Mutex<transport_gate::PaintLog>>>,
     graphics: Arc<graphics::Graphics>,
     tsp: tsp::TspSurfaceStore,
+    draft_checker: Option<tsp::DraftConflictChecker>,
     program_status: Option<lyrel_wire::push::ProgramStatusSnapshot>,
     pending_pty_confirms: Vec<PendingPtyConfirm>,
     history: Arc<[Row]>,
@@ -127,6 +128,7 @@ impl NextTerminal {
             gate: None,
             graphics: Arc::default(),
             tsp: tsp::TspSurfaceStore::default(),
+            draft_checker: None,
             program_status: None,
             pending_pty_confirms: Vec::new(),
             history: Arc::from([]),
@@ -138,6 +140,57 @@ impl NextTerminal {
             connected: false,
             closed: false,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_draft_conflict_checker(&mut self, checker: tsp::DraftConflictChecker) {
+        self.draft_checker = Some(checker);
+    }
+
+    fn handle_patch_action(&mut self, action: tsp::PatchAction, cx: &mut Context<Self>) {
+        let bare_ssh = matches!(self.route, Route::Bare { .. });
+        let controlling = self.controller();
+        match action {
+            tsp::PatchAction::Approve(request) => {
+                match self.tsp.begin_patch_approval(
+                    request,
+                    bare_ssh,
+                    controlling,
+                    self.draft_checker.as_ref(),
+                ) {
+                    tsp::PatchDispatchDecision::Dispatch(req) => {
+                        self.send(Command::ApplyPatch(req), cx);
+                    }
+                    tsp::PatchDispatchDecision::InterceptedDraftConflict(_) => {}
+                    tsp::PatchDispatchDecision::Blocked(msg) => {
+                        self.error = Some(msg.to_owned());
+                    }
+                }
+            }
+            tsp::PatchAction::ConfirmDraftConflict {
+                surface_id,
+                node_id,
+            } => {
+                if let Some(req) = self.tsp.confirm_draft_conflict(&surface_id, &node_id) {
+                    self.send(Command::ApplyPatch(req), cx);
+                }
+            }
+            tsp::PatchAction::ConfirmSensitive {
+                surface_id,
+                node_id,
+            } => {
+                if let Some(req) = self.tsp.confirm_sensitive_patch(&surface_id, &node_id) {
+                    self.send(Command::ApplyPatch(req), cx);
+                }
+            }
+            tsp::PatchAction::CancelPrompt {
+                surface_id,
+                node_id,
+            } => {
+                self.tsp.cancel_patch_prompt(&surface_id, &node_id);
+            }
+        }
+        cx.notify();
     }
 
     fn respond_pty_confirm(
@@ -260,9 +313,14 @@ impl NextTerminal {
             | Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
+                self.tsp.prepare_markdown_views(cx);
             }
             Event::SurfaceSnapshot(bytes) => {
                 self.tsp.apply_snapshot_bytes(&bytes);
+                self.tsp.prepare_markdown_views(cx);
+            }
+            Event::PatchApplied(result) => {
+                self.tsp.record_patch_result(result);
             }
             Event::Closed => {
                 self.closed = true;
@@ -785,11 +843,20 @@ impl Render for NextTerminal {
                         cx.notify();
                     });
                 });
+                let entity_patch = cx.entity().downgrade();
+                let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
+                    let _ = entity_patch.update(cx, |this, cx| {
+                        this.handle_patch_action(action, cx);
+                    });
+                });
+                let bare_ssh = matches!(self.route, Route::Bare { .. });
                 view.child(tsp::render_tsp_surfaces(
                     &self.tsp,
                     controlling,
+                    bare_ssh,
                     sink,
                     Some(toggle_raw),
+                    Some(patch_sink),
                     cx,
                 ))
             })
@@ -897,6 +964,7 @@ mod tests {
             gate: None,
             graphics: Arc::default(),
             tsp: tsp::TspSurfaceStore::default(),
+            draft_checker: None,
             program_status: None,
             pending_pty_confirms: Vec::new(),
             history: Arc::from([]),

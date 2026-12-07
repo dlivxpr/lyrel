@@ -77,6 +77,14 @@ fn find_local_runtime_binary() -> Result<PathBuf> {
         return Ok(PathBuf::from(bin));
     }
     let exe = std::env::current_exe().context("locating current lyrel binary")?;
+    if let Some(install_dir) = exe.parent()
+        && let Some(packaged) = lyrel_foundation::next_helpers::resolve_runtime(
+            install_dir,
+            Some(env!("CARGO_PKG_VERSION")),
+        )
+    {
+        return Ok(packaged);
+    }
     let sibling = exe.with_file_name(format!("lyrel-runtime{}", std::env::consts::EXE_SUFFIX));
     if sibling.exists() {
         return Ok(sibling);

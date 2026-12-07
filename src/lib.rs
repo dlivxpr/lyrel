@@ -1032,6 +1032,19 @@ pub fn run() {
                 crate::core::agent_hooks::refresh_hooks_at_launch(&launch_commands);
             })
             .detach();
+        #[cfg(target_os = "windows")]
+        cx.background_executor()
+            .spawn(smol::unblock(|| {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(install_dir) = exe.parent()
+                {
+                    let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+                        install_dir,
+                        env!("CARGO_PKG_VERSION"),
+                    );
+                }
+            }))
+            .detach();
         keymap::init(cx);
         crate::ui::local_link::LocalLink::install(cx);
 

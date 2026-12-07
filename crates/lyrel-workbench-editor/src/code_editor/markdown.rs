@@ -35,6 +35,30 @@ pub fn configure(editor: &mut EditorState, cx: &mut Context<EditorState>) {
     table_code::configure(editor, cx);
 }
 
+/// Creates a lightweight read-only WYSIWYG Markdown view backed by `lyrel-markdown-editor`
+/// for inline TSP `lyrel.markdown` surfaces (ADR-0012).
+pub fn new_readonly_markdown_view(text: &str, cx: &mut App) -> Entity<EditorState> {
+    use gpui_kit::AppContext as _;
+
+    let document = cx.new(|_| {
+        lyrel_markdown_editor::Document::new(
+            text.to_owned(),
+            lyrel_document::text::TextFormat::default(),
+        )
+    });
+    cx.new(|cx| {
+        let mut view = EditorState::for_document(document, cx);
+        view.set_document_inset(0.5, 0.25);
+        view.set_presentation_style_provider(syntax_style);
+        let style = syntax_style(cx);
+        view.set_live_style(style.clone(), cx);
+        view.set_markdown_style(style, cx);
+        view.set_labels(labels(), cx);
+        view.set_soft_wrap(true, cx);
+        view
+    })
+}
+
 fn syntax_style(cx: &App) -> SyntaxStyle {
     let theme = cx.theme();
     let mut style = SyntaxStyle::default();

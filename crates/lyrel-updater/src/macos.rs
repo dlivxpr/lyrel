@@ -5,6 +5,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::macos_verify::{
+    SigningIdentity, parse_signing_identity, verify_bundle_layout, verify_signatures_with,
+};
+#[cfg(test)]
+use crate::macos_verify::designated_requirement;
 use crate::{log_line, next_path, next_pid, next_string, reject_extra, report_outcome};
 
 const PARENT_POLL: Duration = Duration::from_millis(100);
@@ -227,7 +232,7 @@ fn verify_archive(archive: &Path, checksums: &Path, asset_name: &str) -> Result<
         fs::read(archive).map_err(|error| format!("reading {}: {error}", archive.display()))?;
     let manifest = fs::read_to_string(checksums)
         .map_err(|error| format!("reading {}: {error}", checksums.display()))?;
-    lyrel_core::daemon::install::checksums::verify(&manifest, asset_name, &bytes)
+    lyrel_foundation::checksums::verify(&manifest, asset_name, &bytes)
         .map_err(|error| error.to_string())
 }
 
@@ -246,62 +251,44 @@ fn extract_archive(archive: &Path, stage: &Path) -> Result<PathBuf, String> {
 }
 
 fn verify_update(current: &Path, replacement: &Path, expected_version: &str) -> Result<(), String> {
-    let executable = replacement.join("Contents/MacOS/lyrel-app");
-    let updater = replacement.join("Contents/MacOS/lyrel-updater");
-    if !replacement.is_dir() || !executable.is_file() || !updater.is_file() {
-        return Err(
-            "the staged bundle is missing lyrel-app or lyrel-updater under Contents/MacOS"
-                .to_string(),
-        );
-    }
+    let helpers = verify_bundle_layout(replacement)?;
     let actual_version = bundle_version(replacement)?;
     if actual_version != expected_version {
         return Err(format!(
             "the staged app reports version {actual_version}, expected {expected_version}"
         ));
     }
-    run_checked(
-        Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(replacement),
-        "verifying the staged app's code signature",
-    )?;
-    let current_identity = signing_identity(current)?;
-    let replacement_identity = signing_identity(replacement)?;
-    if current_identity.identifier != replacement_identity.identifier {
-        return Err(format!(
-            "the staged app has a different code-signing identifier: current {:?}, staged {:?}",
-            current_identity.identifier, replacement_identity.identifier
-        ));
-    }
-    if current_identity.ad_hoc {
-        // Ad-hoc signatures have no publisher identity; their synthesized
-        // requirements pin a cdhash that changes on every release. The
-        // authenticated release download and archive checksum remain the
-        // trust boundary, with a sealed signature and stable bundle id.
-        if !replacement_identity.ad_hoc {
-            return Err("the staged app has a different code-signing posture".to_string());
-        }
-    } else {
-        if replacement_identity.ad_hoc {
-            return Err(
-                "the staged ad-hoc app cannot satisfy the current app's code-signing requirement"
-                    .to_string(),
-            );
-        }
-        // A displayed requirement is a claim, not evidence. Ask codesign
-        // to evaluate the installed identity against the replacement,
-        // retaining its certificate/anchor constraints instead of merely
-        // comparing the displayed requirement strings.
-        run_checked(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict", "-R"])
-                .arg(format!("={}", current_identity.requirement))
-                .arg(replacement),
-            "verifying the current app's code-signing requirement against the staged app",
-        )?;
-    }
-    Ok(())
+    verify_signatures_with(
+        current,
+        replacement,
+        &helpers,
+        |bundle| {
+            run_checked(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(bundle),
+                "verifying the staged app's code signature",
+            )
+        },
+        |bundle, requirement| {
+            run_checked(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict", "-R"])
+                    .arg(format!("={requirement}"))
+                    .arg(bundle),
+                "verifying the current app's code-signing requirement against the staged app",
+            )
+        },
+        |helper_name, helper_path| {
+            run_checked(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict"])
+                    .arg(helper_path),
+                &format!("verifying staged {helper_name} code signature"),
+            )
+        },
+        signing_identity,
+    )
 }
 
 fn bundle_version(app: &Path) -> Result<String, String> {
@@ -317,27 +304,6 @@ fn bundle_version(app: &Path) -> Result<String, String> {
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-/// codesign prints synthesized ad-hoc requirements as `# designated =>`
-/// and embedded requirements as `designated =>`, on either output stream.
-fn designated_requirement(stdout: &str, stderr: &str) -> Option<String> {
-    [stdout, stderr]
-        .into_iter()
-        .flat_map(str::lines)
-        .find_map(|line| {
-            line.strip_prefix("# ")
-                .unwrap_or(line)
-                .strip_prefix("designated => ")
-                .filter(|requirement| !requirement.is_empty())
-                .map(str::to_string)
-        })
-}
-
-struct SigningIdentity {
-    identifier: String,
-    requirement: String,
-    ad_hoc: bool,
 }
 
 fn signing_identity(app: &Path) -> Result<SigningIdentity, String> {
@@ -360,19 +326,7 @@ fn signing_identity(app: &Path) -> Result<SigningIdentity, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let mut lines = stdout.lines().chain(stderr.lines());
-    let identifier = lines
-        .clone()
-        .find_map(|line| line.strip_prefix("Identifier="))
-        .filter(|identifier| !identifier.is_empty())
-        .ok_or_else(|| "codesign did not report a code-signing identifier".to_string())?;
-    let requirement = designated_requirement(&stdout, &stderr)
-        .ok_or_else(|| "codesign did not report a designated requirement".to_string())?;
-    Ok(SigningIdentity {
-        identifier: identifier.to_string(),
-        requirement,
-        ad_hoc: lines.any(|line| line == "Signature=adhoc"),
-    })
+    parse_signing_identity(&stdout, &stderr)
 }
 
 fn replace_and_relaunch(
@@ -573,7 +527,12 @@ mod tests {
             ),
         )
         .unwrap();
-        for executable in ["lyrel-app", "lyrel-updater"] {
+        for executable in [
+            "lyrel-app",
+            "lyrel-updater",
+            "lyrel-runtime",
+            "lyrel-holder",
+        ] {
             fs::copy("/bin/ls", path.join("Contents/MacOS").join(executable)).unwrap();
         }
         run_checked(
@@ -794,6 +753,34 @@ mod tests {
     }
 
     #[test]
+    fn verify_rejects_a_bundle_missing_next_helpers_or_with_unsigned_helper() {
+        let root = tempfile::tempdir().unwrap();
+        let current = root.path().join("current.app");
+        let replacement = root.path().join("replacement.app");
+        signed_bundle(&current, "0.1.1", "io.github.dlivxpr.lyrel");
+        signed_bundle(&replacement, "0.1.2", "io.github.dlivxpr.lyrel");
+
+        // Remove signature from lyrel-holder alone.
+        run_checked(
+            Command::new("/usr/bin/codesign")
+                .arg("--remove-signature")
+                .arg(replacement.join("Contents/MacOS/lyrel-holder")),
+            "removing lyrel-holder signature",
+        )
+        .unwrap();
+        let error = verify_update(&current, &replacement, "0.1.2").unwrap_err();
+        assert!(
+            error.contains("code signature"),
+            "expected codesign rejection, got: {error}"
+        );
+
+        // Remove lyrel-runtime file completely.
+        fs::remove_file(replacement.join("Contents/MacOS/lyrel-runtime")).unwrap();
+        let error = verify_update(&current, &replacement, "0.1.2").unwrap_err();
+        assert!(error.contains("missing lyrel-runtime"), "{error}");
+    }
+
+    #[test]
     fn archive_verification_rejects_bytes_that_do_not_match_the_manifest() {
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("lyrel.zip");
@@ -803,8 +790,8 @@ mod tests {
             &manifest,
             format!(
                 "{}  lyrel.zip\n",
-                lyrel_core::daemon::install::checksums::hex(
-                    &lyrel_core::daemon::install::checksums::sha256(b"published bytes")
+                lyrel_foundation::checksums::hex(
+                    &lyrel_foundation::checksums::sha256(b"published bytes")
                 )
             ),
         )

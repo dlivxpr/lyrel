@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
 use lyrel_core::daemon::protocol::NativeSshSpec;
+use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
@@ -177,6 +178,7 @@ pub(super) enum Command {
         confirm_id: uuid::Uuid,
         approved: bool,
     },
+    ApplyPatch(PatchApplyRequest),
 }
 
 pub(super) enum Event {
@@ -184,6 +186,7 @@ pub(super) enum Event {
     Reliable(Change, Option<uuid::Uuid>),
     Surface(SurfaceFrame),
     SurfaceSnapshot(Vec<u8>),
+    PatchApplied(PatchApplyResult),
     History(Vec<Row>),
     Closed,
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
@@ -330,6 +333,26 @@ fn serve(
                     Command::SurfaceVisibility(visible) => {
                         if let TerminalClient::Push(client) = client {
                             let _ = client.set_surface_visibility(visible);
+                        }
+                        continue;
+                    }
+                    Command::ApplyPatch(mut request) => {
+                        if request.terminal.is_none() {
+                            request.terminal = Some(terminal);
+                        }
+                        if let TerminalClient::Push(client) = client {
+                            match client.apply_patch(request) {
+                                Ok(result) => {
+                                    updates.send_blocking(Event::PatchApplied(result))?;
+                                }
+                                Err(error) => {
+                                    updates.send_blocking(Event::Error(format!("{error:#}")))?;
+                                }
+                            }
+                        } else {
+                            updates.send_blocking(Event::Error(
+                                "Patch approval requires a Next Push v4 runtime".into(),
+                            ))?;
                         }
                         continue;
                     }
@@ -646,12 +669,23 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
     let install = app
         .parent()
         .context("The application directory is unavailable")?;
+    #[cfg(windows)]
+    {
+        let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+            install,
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
     let names = ["lyrel-runtime", "lyrel-holder"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    let package = install.join("server").join("next");
-    let packaged = package.is_dir();
-    let source = if packaged { &package } else { install };
-    let [runtime, holder] = names.map(|name| source.join(name));
+    let (packaged, runtime, holder) = if let Some((runtime, holder)) =
+        lyrel_foundation::next_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
+    {
+        (true, runtime, holder)
+    } else {
+        let [runtime, holder] = names.map(|name| install.join(name));
+        (false, runtime, holder)
+    };
     for binary in [&runtime, &holder] {
         anyhow::ensure!(
             binary.is_file(),

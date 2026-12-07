@@ -715,6 +715,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 result: requested.map_err(|error| error.to_string()),
                             });
                         }
+                        Command::ApplyPatch(request) => {
+                            let attached = view.as_ref().map(|v| v.terminal);
+                            reply = Some(match runtime.apply_patch(id, attached, request) {
+                                Ok(result) => Control::PatchApplied(result),
+                                Err(error) => Control::Reply(Runtime::error(
+                                    "PatchApplyFailed",
+                                    format!("{error:#}"),
+                                )),
+                            });
+                        }
                         Command::BulkCredit { received } => {
                             if bytes_download
                                 .as_mut()
@@ -826,13 +836,15 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 }
                             }
                             SurfaceFrame::Event { surface_id, event } => {
-                                let is_controller = local.controller == Some(id);
-                                if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
-                                    is_controller,
-                                    &surface_id,
-                                    event,
-                                ) {
-                                    let _ = local.write_pty_bytes(&ev_bytes);
+                                if allowed_scopes.contains(&PermissionScope::InjectPty) {
+                                    let is_controller = local.controller == Some(id);
+                                    if let Ok(ev_bytes) = local.tsp.encode_interaction_event(
+                                        is_controller,
+                                        &surface_id,
+                                        event,
+                                    ) {
+                                        let _ = local.write_pty_bytes(&ev_bytes);
+                                    }
                                 }
                             }
                             SurfaceFrame::Visibility { visible } => {
