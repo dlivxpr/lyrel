@@ -313,14 +313,14 @@ pub(crate) fn describe_github_error(
 
 /// Probe `gh auth token --hostname github.com` on a `SharedHost` when local
 /// credentials are absent and the host supports controlled stdio processes.
-fn resolve_token_from_host(host: &SharedHost, cwd: &PathBuf) -> Option<Zeroizing<String>> {
+fn resolve_token_from_host(host: &SharedHost, cwd: &std::path::Path) -> Option<Zeroizing<String>> {
     if !host.is_connected() || !host.supports_lsp_process() {
         return None;
     }
     let gh_path = host.resolve_executable("gh").ok().flatten()?;
     let spec = StdioProcessSpec::new(gh_path.to_string_lossy().into_owned())
         .args(["auth", "token", "--hostname", "github.com"])
-        .cwd(cwd.clone());
+        .cwd(cwd.to_path_buf());
     let handle = host.spawn_stdio(spec).ok()?;
     let mut stdout = Vec::new();
     let mut exit_code = None;
@@ -347,7 +347,7 @@ fn resolve_token_from_host(host: &SharedHost, cwd: &PathBuf) -> Option<Zeroizing
 
 fn resolve_github_auth(
     host: &SharedHost,
-    cwd: &PathBuf,
+    cwd: &std::path::Path,
     manual_proxy: Option<&str>,
 ) -> ResolvedGitHubAuth {
     let mk_proxy = || lyrel_foundation::proxy::resolve("https://api.github.com", manual_proxy);

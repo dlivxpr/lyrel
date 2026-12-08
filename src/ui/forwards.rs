@@ -177,12 +177,12 @@ impl ForwardManager {
     pub(crate) fn refresh_liveness(&mut self) -> bool {
         let mut changed = false;
         for entry in &mut self.entries {
-            if let Some(ref mut tunnel) = entry.tunnel {
-                if let Err(err) = tunnel.check_alive() {
-                    entry.tunnel = None;
-                    entry.error = Some(err.to_string());
-                    changed = true;
-                }
+            if let Some(ref mut tunnel) = entry.tunnel
+                && let Err(err) = tunnel.check_alive()
+            {
+                entry.tunnel = None;
+                entry.error = Some(err.to_string());
+                changed = true;
             }
         }
         changed

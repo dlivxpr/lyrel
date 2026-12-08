@@ -479,7 +479,7 @@ impl SettingsView {
         if cx.has_global::<Config>() {
             cx.update_global::<Config, _>(|cfg, _| {
                 f(cfg);
-                let _ = cfg.save();
+                cfg.save();
             });
             crate::ui::theme::apply_theme(Some(window), cx);
             let snapshot = cx.global::<Config>().clone();
@@ -499,7 +499,7 @@ impl SettingsView {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.disk_history = !cfg.disk_history;
                 enabled = cfg.disk_history;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         self.status_message = Some(format!(
@@ -519,7 +519,7 @@ impl SettingsView {
                     lyrel_foundation::core::config::FONT_SIZE_MAX,
                 );
                 next = cfg.font_size;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         self.status_message = Some(format!("Terminal font size: {next:.0}px"));
@@ -537,7 +537,7 @@ impl SettingsView {
                     _ => String::new(),
                 };
                 next = cfg.gui_language.clone();
-                let _ = cfg.save();
+                cfg.save();
             });
             lyrel_ui_base::i18n::set_locale(&next);
             crate::ui::theme::set_menus(cx);
@@ -979,7 +979,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        query_lower: &str,
         only_modified: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -993,8 +993,8 @@ impl SettingsView {
             if query_lower.is_empty() {
                 return true;
             }
-            title.to_ascii_lowercase().contains(query_lower.as_str())
-                || desc.to_ascii_lowercase().contains(query_lower.as_str())
+            title.to_ascii_lowercase().contains(query_lower)
+                || desc.to_ascii_lowercase().contains(query_lower)
         };
         let toggle_cfg =
             |id: &'static str, checked: bool, mutate: fn(&mut Config, bool), cx: &App| {
@@ -2450,7 +2450,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         _defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        query_lower: &str,
         only_modified: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -2463,8 +2463,8 @@ impl SettingsView {
             if query_lower.is_empty() {
                 return true;
             }
-            title.to_ascii_lowercase().contains(query_lower.as_str())
-                || desc.to_ascii_lowercase().contains(query_lower.as_str())
+            title.to_ascii_lowercase().contains(query_lower)
+                || desc.to_ascii_lowercase().contains(query_lower)
         };
         let toggle_cfg =
             |id: &'static str, checked: bool, mutate: fn(&mut Config, bool), cx: &App| {
@@ -3178,7 +3178,7 @@ impl SettingsView {
             let mut lsp_rows = v_flex().w_full().gap_1p5().mt_2();
             for (p_ix, preset) in BUILTIN_LSP_PRESETS.iter().enumerate() {
                 let srv_id = preset.id.to_string();
-                let enabled = cfg.lsp_servers.get(preset.id).map_or(true, |s| s.enabled);
+                let enabled = cfg.lsp_servers.get(preset.id).is_none_or(|s| s.enabled);
                 let weak_lsp = entity_weak.clone();
                 lsp_rows = lsp_rows.child(
                     h_flex()
@@ -3545,7 +3545,7 @@ impl SettingsView {
                             if let Some(dir) = lyrel_foundation::core::config::config_dir_path() {
                                 let path = dir.join("config.json");
                                 if !path.exists() {
-                                    let _ = Config::default().save();
+                                    Config::default().save();
                                 }
                                 crate::ui::open_external_path(&path);
                             }
@@ -3561,7 +3561,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         _defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        query_lower: &str,
         only_modified: bool,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -3603,9 +3603,9 @@ impl SettingsView {
                         continue;
                     }
                     if !query_lower.is_empty()
-                        && !label_str.to_lowercase().contains(query_lower.as_str())
-                        && !action_name.to_lowercase().contains(query_lower.as_str())
-                        && !group_tag.to_lowercase().contains(query_lower.as_str())
+                        && !label_str.to_lowercase().contains(query_lower)
+                        && !action_name.to_lowercase().contains(query_lower)
+                        && !group_tag.to_lowercase().contains(query_lower)
                     {
                         continue;
                     }
@@ -4709,7 +4709,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         _defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        query_lower: &str,
         _only_modified: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -4885,7 +4885,7 @@ impl SettingsView {
             let sk_q = if !self.skill_search.trim().is_empty() {
                 self.skill_search.trim().to_ascii_lowercase()
             } else {
-                query_lower.clone()
+                query_lower.to_owned()
             };
             let all_found = self.cached_skills.as_deref().unwrap_or(&[]);
             let filtered_skills: Vec<(usize, &(String, String, Option<String>))> = all_found
@@ -5847,74 +5847,70 @@ impl SettingsView {
                 .child(heatmap_card)
                 .child(h_flex().w_full().child(details_toggle));
 
-            if self.stats_show_details {
-                if let Some(an) = &analysis {
-                    let mut detail_box = v_flex()
-                        .w_full()
-                        .p_3()
-                        .gap_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary.opacity(0.22));
-                    if an.agents().is_empty() && an.models().is_empty() {
+            if self.stats_show_details
+                && let Some(an) = &analysis
+            {
+                let mut detail_box = v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.opacity(0.22));
+                if an.agents().is_empty() && an.models().is_empty() {
+                    detail_box = detail_box.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("当前时间范围内暂无细分记录"),
+                    );
+                } else {
+                    for (i, row) in an.agents().iter().take(12).enumerate() {
+                        let t_tok = row
+                            .totals()
+                            .tokens()
+                            .total()
+                            .or_else(|| row.totals().known_tokens())
+                            .unwrap_or(0);
                         detail_box = detail_box.child(
-                            div()
+                            h_flex()
+                                .id(("stats-ag-row", i))
+                                .w_full()
+                                .justify_between()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("当前时间范围内暂无细分记录"),
+                                .child(div().text_color(theme.foreground).child(format!(
+                                    "{} ({})",
+                                    row.agent(),
+                                    row.scope()
+                                )))
+                                .child(div().text_color(theme.muted_foreground).child(format!(
+                                    "{} tokens · {} sessions",
+                                    compact_num(t_tok),
+                                    row.totals().main_sessions()
+                                ))),
                         );
-                    } else {
-                        for (i, row) in an.agents().iter().take(12).enumerate() {
-                            let t_tok = row
-                                .totals()
-                                .tokens()
-                                .total()
-                                .or_else(|| row.totals().known_tokens())
-                                .unwrap_or(0);
-                            detail_box = detail_box.child(
-                                h_flex()
-                                    .id(("stats-ag-row", i))
-                                    .w_full()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(theme.foreground).child(format!(
-                                        "{} ({})",
-                                        row.agent(),
-                                        row.scope()
-                                    )))
-                                    .child(div().text_color(theme.muted_foreground).child(
-                                        format!(
-                                            "{} tokens · {} sessions",
-                                            compact_num(t_tok),
-                                            row.totals().main_sessions()
-                                        ),
-                                    )),
-                            );
-                        }
-                        for (i, row) in an.models().iter().take(12).enumerate() {
-                            let t_tok = row
-                                .totals()
-                                .tokens()
-                                .total()
-                                .or_else(|| row.totals().known_tokens())
-                                .unwrap_or(0);
-                            let lbl = row.label().unwrap_or(row.agent()).to_owned();
-                            detail_box = detail_box.child(
-                                h_flex()
-                                    .id(("stats-md-row", i))
-                                    .w_full()
-                                    .justify_between()
-                                    .text_xs()
-                                    .child(div().text_color(theme.foreground).truncate().child(lbl))
-                                    .child(
-                                        div().text_color(theme.accent).child(compact_num(t_tok)),
-                                    ),
-                            );
-                        }
                     }
-                    col = col.child(detail_box);
+                    for (i, row) in an.models().iter().take(12).enumerate() {
+                        let t_tok = row
+                            .totals()
+                            .tokens()
+                            .total()
+                            .or_else(|| row.totals().known_tokens())
+                            .unwrap_or(0);
+                        let lbl = row.label().unwrap_or(row.agent()).to_owned();
+                        detail_box = detail_box.child(
+                            h_flex()
+                                .id(("stats-md-row", i))
+                                .w_full()
+                                .justify_between()
+                                .text_xs()
+                                .child(div().text_color(theme.foreground).truncate().child(lbl))
+                                .child(div().text_color(theme.accent).child(compact_num(t_tok))),
+                        );
+                    }
                 }
+                col = col.child(detail_box);
             }
             col.into_any_element()
         }
@@ -5925,7 +5921,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         _defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        query_lower: &str,
         _only_modified: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -5957,7 +5953,7 @@ impl SettingsView {
             let sess_q = if !self.session_search.trim().is_empty() {
                 self.session_search.trim().to_lowercase()
             } else {
-                query_lower.clone()
+                query_lower.to_owned()
             };
             let all_sessions = self.cached_sessions.as_deref().unwrap_or(&[]);
             let filtered: Vec<(usize, &lyrel_foundation::core::agent_history::PastSession)> =

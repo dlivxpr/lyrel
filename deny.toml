@@ -1,0 +1,60 @@
+# Cargo supply-chain policy enforced by `cargo deny check advisories licenses sources`.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+unmaintained = "workspace"
+ignore = [
+    # Pre-existing transitive advisories in the locked dependency tree; tracked
+    # separately from CI pipeline refactoring so new advisories still fail closed.
+    "RUSTSEC-2023-0071", # rsa Marvin Attack (via russh -> ssh-key)
+    "RUSTSEC-2026-0192", # ttf-parser unmaintained (via gpui-kit / fontdb)
+    "RUSTSEC-2026-0258", # h2 unbounded empty DATA frames
+    "RUSTSEC-2026-0383", # webpki-roots distrusted emSign intermediates
+    "RUSTSEC-2026-0385", # non-constant-time mask generation / u128 comparisons
+    "RUSTSEC-2026-0387", # constant-time timing variability
+    "RUSTSEC-2026-0391", # zstd abandoned stream context reuse
+    "RUSTSEC-2026-0398", # ruzstd Seekable::decompress capacity
+    "RUSTSEC-2026-0403", # ruzstd legacy frame streaming decompression
+    "RUSTSEC-2026-0410", # wasm allocator shim
+    "RUSTSEC-2026-0543", # chrono unmaintained (tracked for jiff/time migration)
+    "RUSTSEC-2026-0555", # chrono-tz unmaintained (tracked for jiff/time migration)
+    "RUSTSEC-2026-0594", # private cookie nonces across fork
+    "RUSTSEC-2026-0620", # scalar multiplication AVX-512 backend
+    "RUSTSEC-2026-0649", # serde_json RawValue from Map validation
+    "RUSTSEC-2026-0650", # serde_json Value stack overflow
+    "RUSTSEC-2026-0659", # serde_json bool map key error UTF-8
+]
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "NCSA",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

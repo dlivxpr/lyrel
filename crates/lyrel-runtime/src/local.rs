@@ -236,7 +236,7 @@ impl Local {
                 rx.recv_timeout(Duration::from_secs(5))
                     .context("Holder launch did not complete within five seconds")
             })
-            .and_then(|result| Ok(result?.map_err(anyhow::Error::msg)?));
+            .and_then(|result| result?.map_err(anyhow::Error::msg));
         let endpoint = match announced {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -1080,13 +1080,11 @@ impl Local {
                 if skip < bytes.len() {
                     if let Some(resume) = &mut self.resume
                         && self.recovering_to.is_none()
-                    {
-                        if let Process::Running { pid }
+                        && let Process::Running { pid }
                         | Process::Exited { pid, .. }
                         | Process::HolderLost { last_pid: pid } = self.process
-                        {
-                            resume.feed(&bytes[skip..], pid);
-                        }
+                    {
+                        resume.feed(&bytes[skip..], pid);
                     }
                     self.feed_output(*start + skip as u64, &bytes[skip..], true);
                 }

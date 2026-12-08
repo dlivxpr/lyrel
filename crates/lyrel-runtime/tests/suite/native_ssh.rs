@@ -309,7 +309,7 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let (ch, payload) = wrong.receive().unwrap().unwrap();
     assert_eq!(ch, CONTROL);
     assert!(matches!(
-        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        serde_json::from_slice::<PushControl>(payload).unwrap(),
         PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
     let mut older = source.connect_push().unwrap();
@@ -325,7 +325,7 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let (ch, payload) = older.receive().unwrap().unwrap();
     assert_eq!(ch, CONTROL);
     assert!(matches!(
-        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        serde_json::from_slice::<PushControl>(payload).unwrap(),
         PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
     older
@@ -342,7 +342,7 @@ fn bare_ssh_endpoints_defer_drain_disconnect_and_report_owner_loss() {
     let (ch, payload) = older.receive().unwrap().unwrap();
     assert_eq!(ch, CONTROL);
     assert!(matches!(
-        serde_json::from_slice::<PushControl>(&payload).unwrap(),
+        serde_json::from_slice::<PushControl>(payload).unwrap(),
         PushControl::Reply(ClientResponse::Error { .. }) | PushControl::Error { .. }
     ));
     let mut reconnect = local_client(&state);
@@ -731,12 +731,13 @@ fn bare_sftp_policy_conflicts_and_reconciles_across_an_upgrade() {
     );
     assert_remote(&mut second, &target, b"a999z");
 
-    for (winner, loser, winning_draft, losing_draft) in [(
-        &mut first,
-        &mut second,
-        b"first client's full draft\n".as_slice(),
-        b"second client's full draft\n".as_slice(),
-    )] {
+    {
+        let (winner, loser, winning_draft, losing_draft) = (
+            &mut first,
+            &mut second,
+            b"first client's full draft\n".as_slice(),
+            b"second client's full draft\n".as_slice(),
+        );
         let base = Baseline::Version(Version::of(b"a999z"));
         assert_eq!(
             save(winner, &target_at("link"), base, winning_draft),

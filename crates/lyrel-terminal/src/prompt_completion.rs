@@ -10,10 +10,10 @@ pub fn ghost_completion(prefix: &str, candidates: &[&str]) -> Option<String> {
         return None;
     }
     for candidate in candidates {
-        if let Some(rest) = candidate.strip_prefix(prefix) {
-            if !rest.is_empty() {
-                return Some(rest.to_owned());
-            }
+        if let Some(rest) = candidate.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return Some(rest.to_owned());
         }
     }
     None
@@ -28,7 +28,7 @@ pub fn rank_completions<'a>(query: &str, candidates: &[&'a str]) -> Vec<&'a str>
         .iter()
         .filter_map(|&cand| match_line(cand, query).map(|m| (m.score, cand)))
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0));
+    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
     scored.into_iter().map(|(_, c)| c).collect()
 }
 

@@ -467,9 +467,7 @@ pub fn render_offscreen_shot(opts: &OffscreenShotOptions) -> anyhow::Result<Offs
                     let sx = x + (idx as u32) * (slot_w + gap);
                     fill_rect(buf, sx, y, slot_w.max(4), h, color);
                 } else {
-                    let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
-                        .min(48)
-                        .max(8);
+                    let slot_h = ((h.saturating_sub(gap * (count - 1))) / count).clamp(8, 48);
                     let sy = y + (idx as u32) * (slot_h + gap);
                     if sy + slot_h <= y + h {
                         fill_rect(buf, x, sy, w, slot_h, color);

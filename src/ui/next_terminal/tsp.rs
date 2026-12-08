@@ -1065,12 +1065,11 @@ pub(crate) fn parse_ast_diff_request(
             PatchEdit::UnifiedDiff {
                 diff: diff.to_owned(),
             }
-        } else if let Some(content) = node.p.get("new_text").and_then(Value::as_str) {
+        } else {
+            let content = node.p.get("new_text").and_then(Value::as_str)?;
             PatchEdit::CreateFile {
                 content: content.to_owned(),
             }
-        } else {
-            return None;
         };
         vec![PatchFileEdit {
             path,
@@ -1101,6 +1100,7 @@ pub(crate) fn parse_ast_diff_request(
     })
 }
 
+#[allow(clippy::only_used_in_recursion)]
 fn render_node(surface_id: &str, node: &RenderedNode, ctx: &RenderCtx<'_>, cx: &App) -> AnyElement {
     let theme = ctx.theme;
     let controlling = ctx.controlling;
@@ -1659,7 +1659,7 @@ mod gpui_tests {
         let painted = Arc::new(Mutex::new(Vec::new()));
         let painted_ref = painted.clone();
 
-        cx.update(|cx| gpui_kit::component::init(cx));
+        cx.update(gpui_kit::component::init);
         let _window = cx.add_window(|_, _| SurfaceHarness {
             store,
             controlling: true,
@@ -1735,7 +1735,7 @@ mod gpui_tests {
         // 2. Render in a real GPUI window.
         let events = Arc::new(Mutex::new(Vec::new()));
         let painted = Arc::new(Mutex::new(Vec::new()));
-        cx.update(|cx| gpui_kit::component::init(cx));
+        cx.update(gpui_kit::component::init);
         let _window = cx.add_window(|_, _| SurfaceHarness {
             store: store.clone(),
             controlling: true,
@@ -1763,7 +1763,7 @@ mod gpui_tests {
     fn renders_lyrel_ast_diff_and_lyrel_markdown_natively_and_intercepts_unsaved_drafts(
         cx: &mut TestAppContext,
     ) {
-        cx.update(|cx| gpui_kit::component::init(cx));
+        cx.update(gpui_kit::component::init);
 
         let mut store = TspSurfaceStore::default();
         let old_src = "fn greet() {\n    println!(\"old\");\n}\n";

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_foundation::core::agent_hooks::HookAgent;
@@ -37,19 +37,19 @@ fn resolve_target(target: &SkillTargetArgs, host: &dyn Host) -> Result<LyrelSkil
             project.clone()
         } else if host.id().is_local() {
             let cwd = std::env::current_dir().context("reading current working directory")?;
-            let joined = if project.as_os_str() == "." {
+
+            if project.as_os_str() == "." {
                 cwd
             } else {
                 cwd.join(project)
-            };
-            joined
+            }
         } else {
             bail!(
                 "relative --project path '{}' is not supported on a remote host; pass an absolute remote path",
                 project.display()
             );
         };
-        return Ok(LyrelSkillTarget::Project(PathBuf::from(resolved)));
+        return Ok(LyrelSkillTarget::Project(resolved));
     }
     Ok(LyrelSkillTarget::Shared)
 }

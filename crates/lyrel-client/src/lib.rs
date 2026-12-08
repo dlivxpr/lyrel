@@ -262,7 +262,7 @@ impl Client {
             if channel != CONTROL {
                 continue;
             }
-            match serde_json::from_slice::<PushControl>(&payload)? {
+            match serde_json::from_slice::<PushControl>(payload)? {
                 PushControl::Reply(ClientResponse::Error { code, message }) => {
                     bail!("{code}: {message}")
                 }

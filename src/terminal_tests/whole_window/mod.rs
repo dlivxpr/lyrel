@@ -14,12 +14,12 @@ use crate::ui::shell_layout::ShellLayoutRuntime;
 use crate::ui::tray::TrayState;
 use crate::ui::window_plugins::WindowPluginRuntime;
 
-pub(super) fn boot_whole_window<'a>(
-    cx: &'a mut TestAppContext,
+pub(super) fn boot_whole_window(
+    cx: &mut TestAppContext,
 ) -> (
     Entity<LyrelApp>,
     Entity<NextTerminal>,
-    &'a mut VisualTestContext,
+    &mut VisualTestContext,
 ) {
     lyrel_ui_base::config::pin_test_config_dir();
     cx.update(|cx| {

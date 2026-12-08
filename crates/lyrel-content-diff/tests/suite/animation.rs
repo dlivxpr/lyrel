@@ -188,7 +188,7 @@ fn a_panicking_animated_webp_degrades_to_a_decode_notice() {
     // Crafted ANMF+ALPH+zero-VP8 input from image-rs/image-webp#182 (with the
     // canvas clamped to the decode edge): image-webp 0.2.4 panics decoding
     // it, and the comparison must surface a notice instead.
-    let bytes = include_bytes!("fixtures/anmf-alph-zero-vp8.webp");
+    let bytes = include_bytes!("../fixtures/anmf-alph-zero-vp8.webp");
     let Some(ContentDiff::Notice(ContentNotice::DecodeFailed)) = compare_non_text(bytes, bytes)
     else {
         panic!("a poisoned animation must degrade to a notice, not panic");

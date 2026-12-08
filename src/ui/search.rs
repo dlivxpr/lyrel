@@ -85,13 +85,13 @@ pub(crate) struct GlobalSearchPanel {
 
 fn execute_host_search(
     host: &SharedHost,
-    root: &PathBuf,
+    root: &std::path::Path,
     trimmed: &str,
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
 ) -> (Vec<SearchResultRow>, bool, Option<String>) {
-    let roots = [root.clone()];
+    let roots = [root.to_path_buf()];
     let cq = ContentQuery {
         pattern: trimmed.to_string(),
         case_sensitive,

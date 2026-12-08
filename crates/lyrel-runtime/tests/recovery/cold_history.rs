@@ -133,7 +133,7 @@ fn launch() -> Launch {
         argv: vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "cold_history::foreground".into(),
+            "local_terminal::cold_history::foreground".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],

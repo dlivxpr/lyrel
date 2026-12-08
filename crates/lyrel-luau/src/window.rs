@@ -411,13 +411,13 @@ impl WindowPluginHost {
 
     fn enforce_global_memory_cap(&mut self, offender_id: &str) {
         let total = self.total_memory_bytes();
-        if total > self.global_memory_cap {
-            if let Some(offender) = self.plugins.get_mut(offender_id) {
-                offender.quarantine(format!(
-                    "global window plugin memory cap exceeded ({total} > {} bytes)",
-                    self.global_memory_cap
-                ));
-            }
+        if total > self.global_memory_cap
+            && let Some(offender) = self.plugins.get_mut(offender_id)
+        {
+            offender.quarantine(format!(
+                "global window plugin memory cap exceeded ({total} > {} bytes)",
+                self.global_memory_cap
+            ));
         }
     }
 }

@@ -191,7 +191,12 @@ impl Resume {
         mac.update(self.rex.as_bytes());
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut expected = [0; 64];
-        for (pair, byte) in expected.chunks_exact_mut(2).zip(mac.finalize()) {
+        for (pair, byte) in expected
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(mac.finalize())
+        {
             pair[0] = HEX[usize::from(byte >> 4)];
             pair[1] = HEX[usize::from(byte & 15)];
         }

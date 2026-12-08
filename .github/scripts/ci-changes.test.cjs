@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { execFile, execFileSync, spawnSync } = require('node:child_process');
-const { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } = require('node:fs');
+const { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } = require('node:fs');
 const { createServer } = require('node:http');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
@@ -403,8 +403,8 @@ for (const [name, files, expected] of [
   ['embedded skill guides are build inputs even when changed with project notes', { 'skills/lyrel/references/commands.md': '# Commands', '.agent/skills/build/SKILL.md': '# Build' }, [true, true, false, false]],
   ['shared binary assertions also validate the release pipeline', { '.github/scripts/assert-static.sh': 'exit 1' }, [true, true, true, true]],
   ['Mach-O assertions validate the standalone server and release packaging', { '.github/scripts/assert-macho.sh': 'exit 1' }, [true, true, true, true]],
-  ['standalone macOS server build changes trigger server validation', { '.github/scripts/build-macos-server.sh': 'exit 1' }, [true, true, true, false]],
-  ['desktop SDK selection also validates release packaging', { '.github/scripts/select-macos-sdk.sh': 'exit 1' }, [true, true, false, true]],
+  ['standalone macOS server build changes trigger server validation', { '.github/scripts/build-macos-server.sh': 'exit 1' }, [true, false, true, false]],
+  ['desktop SDK selection also validates release packaging', { '.github/scripts/select-macos-sdk.sh': 'exit 1' }, [true, false, false, true]],
   ['project skill markdown uses preflight', { '.agent/skills/build/SKILL.md': '# Build', '.agent/skills/build/references/linux.md': '# Linux' }, [false, false, false, false]],
   ['executable skill resources select both test platforms', { '.agent/skills/build/scripts/check.sh': 'exit 1' }, [true, true, false, false]],
   ['other agent configuration selects both test platforms', { '.agent/config.json': '{}' }, [true, true, false, false]],
@@ -429,9 +429,15 @@ for (const [name, files, expected] of [
     const { repo, event, merge } = pullRequest(t, { files, draft: false });
     const result = repo.classify(event, merge, 'pull_request');
     assert.deepEqual(scopes(result), expected);
-    assert.deepEqual(result.matrix.include.map(row => row.target), expected[0]
-      ? ['aarch64-apple-darwin', 'x86_64-pc-windows-msvc', ...(expected[1] ? ['x86_64-unknown-linux-gnu'] : [])]
-      : []);
+    const macosOnly = Object.keys(files).every(f =>
+      /^crates\/lyrel-updater\/src\/macos[^/]*\.rs$/.test(f) ||
+      /^\.github\/scripts\/[^/]*macos[^/]*\.sh$/.test(f));
+    const expectedTargets = !expected[0]
+      ? []
+      : macosOnly
+        ? ['aarch64-apple-darwin']
+        : ['aarch64-apple-darwin', 'x86_64-pc-windows-msvc', ...(expected[1] ? ['x86_64-unknown-linux-gnu'] : [])];
+    assert.deepEqual(result.matrix.include.map(row => row.target), expectedTargets);
   });
 }
 
@@ -567,7 +573,7 @@ test('main pushes keep the standalone server evidence even for preflight-only ch
   assert.equal(result.tier, 'full');
 });
 
-test('PR package selection narrows leaf and mid-layer crates via reverse-dependency DAG', () => {
+test('PR package selection narrows leaf and mid-layer crates via dynamic reverse-dependency DAG', () => {
   const { selectPackages } = require(script);
 
   const rootOnly = selectPackages(['src/ui/settings/mod.rs'], { allowNarrow: true });
@@ -583,30 +589,68 @@ test('PR package selection narrows leaf and mid-layer crates via reverse-depende
   assert.equal(termChange.run_native_md, false);
   assert.equal(termChange.run_cli_e2e, false);
 
+  // Runtime subprocess edges: lyrel-runtime must pull in lyrel-host, lyrel-cli, lyrel, lyrel-updater.
   const runtimeTestChange = selectPackages(['crates/lyrel-runtime/tests/native_ssh.rs'], { allowNarrow: true });
-  assert.equal(runtimeTestChange.desktop_packages, '-p lyrel-runtime -p lyrel-cli');
-  assert.equal(runtimeTestChange.desktop_features, '');
-  assert.equal(runtimeTestChange.linux_packages, '-p lyrel-runtime -p lyrel-cli');
-  assert.equal(runtimeTestChange.linux_features, '');
+  const runtimeDesktopPkgs = runtimeTestChange.desktop_packages.split(' ').filter(p => p !== '-p');
+  for (const expected of ['lyrel-runtime', 'lyrel-host', 'lyrel-cli', 'lyrel', 'lyrel-updater']) {
+    assert.ok(runtimeDesktopPkgs.includes(expected), `expected ${expected} in ${runtimeTestChange.desktop_packages}`);
+  }
+  assert.equal(runtimeTestChange.desktop_features, 'lyrel/native-markdown-tests,lyrel/test-support');
+  const runtimeLinuxPkgs = runtimeTestChange.linux_packages.split(' ').filter(p => p !== '-p');
+  assert.ok(runtimeLinuxPkgs.includes('lyrel-runtime'));
+  assert.ok(runtimeLinuxPkgs.includes('lyrel-host'));
+  assert.ok(runtimeLinuxPkgs.includes('lyrel-cli'));
+  assert.ok(runtimeTestChange.linux_features.includes('lyrel-host/remote-install'));
   assert.equal(runtimeTestChange.run_cli_e2e, true);
+
+  // lyrel-holder -> lyrel-runtime -> lyrel-host, lyrel-cli, lyrel, lyrel-updater.
+  const holderChange = selectPackages(['crates/lyrel-holder/src/lib.rs'], { allowNarrow: true });
+  assert.ok(holderChange.desktop_packages.includes('-p lyrel-runtime'));
+  assert.ok(holderChange.desktop_packages.includes('-p lyrel-host'));
+  assert.ok(holderChange.desktop_packages.includes('-p lyrel'));
+
+  // lyrel-vt -> lyrel-runtime -> lyrel triggers run_native_term.
+  const vtChange = selectPackages(['crates/lyrel-vt/src/lib.rs'], { allowNarrow: true });
+  assert.ok(vtChange.desktop_packages.includes('-p lyrel-runtime'));
+  assert.ok(vtChange.desktop_packages.includes('-p lyrel'));
+  assert.equal(vtChange.run_native_term, true);
+  assert.equal(vtChange.run_native_md, false);
+
+  // Native markdown & terminal trigger paths on current tree layout.
+  const blockViewChange = selectPackages(['src/ui/block_view.rs'], { allowNarrow: true });
+  assert.equal(blockViewChange.run_native_md, true);
+  assert.equal(blockViewChange.run_native_term, true);
+
+  const appChange = selectPackages(['src/ui/app.rs'], { allowNarrow: true });
+  assert.equal(appChange.run_native_md, true);
+  assert.equal(appChange.run_native_term, true);
+
+  const nextTermChange = selectPackages(['src/ui/next_terminal/connection.rs'], { allowNarrow: true });
+  assert.equal(nextTermChange.run_native_term, true);
+  assert.equal(nextTermChange.run_native_md, false);
+
+  const nativeMdTestChange = selectPackages(['tests/native_markdown.rs'], { allowNarrow: true });
+  assert.equal(nativeMdTestChange.desktop_packages, '-p lyrel');
+  assert.equal(nativeMdTestChange.run_native_md, true);
+  assert.equal(nativeMdTestChange.run_native_term, false);
 
   const docChange = selectPackages(['crates/lyrel-document/src/lib.rs'], { allowNarrow: true });
   assert.equal(docChange.linux_packages, '-p lyrel-document');
   assert.equal(docChange.linux_features, 'lyrel-document/formats,lyrel-document/test-fixtures');
+  assert.equal(docChange.run_native_md, true);
 
   const insightsChange = selectPackages(['crates/lyrel-insights/src/lib.rs'], { allowNarrow: true });
   assert.equal(insightsChange.linux_packages, '-p lyrel-insights');
   assert.equal(insightsChange.linux_features, 'lyrel-insights/test-support');
 
   const coreChange = selectPackages(['crates/lyrel-foundation/src/lib.rs'], { allowNarrow: true });
-  assert.equal(coreChange.desktop_packages, '--workspace');
-  assert.equal(coreChange.desktop_features, 'native-markdown-tests,test-support');
-  assert.equal(
-    coreChange.linux_features,
-    'lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support',
-  );
-  assert.equal(coreChange.run_native_md, true);
-  assert.equal(coreChange.run_native_term, true);
+  assert.ok(coreChange.desktop_packages.includes('-p lyrel-foundation'));
+  assert.ok(coreChange.desktop_packages.includes('-p lyrel-runtime'));
+  assert.ok(coreChange.desktop_packages.includes('-p lyrel-host'));
+  assert.ok(coreChange.desktop_packages.includes('-p lyrel'));
+  assert.equal(coreChange.desktop_features, 'lyrel/native-markdown-tests,lyrel/test-support');
+  assert.ok(coreChange.linux_features.includes('lyrel-host/remote-install'));
+  assert.ok(coreChange.linux_features.includes('lyrel-insights/test-support'));
   assert.equal(coreChange.run_cli_e2e, true);
 
   const manifestChange = selectPackages(['Cargo.toml'], { allowNarrow: true });
@@ -614,4 +658,74 @@ test('PR package selection narrows leaf and mid-layer crates via reverse-depende
 
   const mainPush = selectPackages(['src/ui/settings/mod.rs'], { allowNarrow: false });
   assert.equal(mainPush.desktop_packages, '--workspace');
+});
+
+test('Windows-only and macOS-only paths narrow the CI matrix to their target OS', (t) => {
+  for (const files of [
+    { 'crates/lyrel-conpty/src/lib.rs': 'pub fn pin() {}' },
+    { 'src/ui/browser/surface/windows_host.rs': 'pub fn host() {}' },
+    { 'scripts/cargo-windows.ps1': '# ps1' },
+    { 'scripts/prepare-conpty.ps1': '# ps1' },
+  ]) {
+    const { repo, event, merge } = pullRequest(t, { files, draft: false });
+    const result = repo.classify(event, merge, 'pull_request');
+    assert.deepEqual(result.matrix.include.map(row => row.runner), ['windows-latest'], JSON.stringify(files));
+  }
+
+  for (const files of [
+    { 'crates/lyrel-updater/src/macos.rs': 'pub fn update() {}' },
+    { '.github/scripts/select-macos-sdk.sh': '# sh' },
+  ]) {
+    const { repo, event, merge } = pullRequest(t, { files, draft: false });
+    const result = repo.classify(event, merge, 'pull_request');
+    assert.deepEqual(result.matrix.include.map(row => row.runner), ['macos-15'], JSON.stringify(files));
+  }
+
+  // Manifest changes under crates/lyrel-conpty still trigger all platforms.
+  const { repo, event, merge } = pullRequest(t, {
+    files: { 'crates/lyrel-conpty/Cargo.toml': '[package]\nname = "lyrel-conpty"' },
+    draft: false,
+  });
+  const manifestResult = repo.classify(event, merge, 'pull_request');
+  assert.equal(manifestResult.matrix.include.length, 3);
+});
+
+test('merge_group events validate changed scopes without release packaging', (t) => {
+  const repo = repository(t);
+  const head = repo.commit({ 'crates/lyrel-cli/src/main.rs': 'fn main() {}' });
+  const result = repo.classify(
+    { merge_group: { base_sha: repo.before, head_sha: head } },
+    head,
+    'merge_group',
+  );
+  assert.deepEqual(scopes(result), [true, true, false, false]);
+  assert.equal(result.tier, 'full');
+  assert.equal(result.production, false);
+  assert.equal(result.matrix.include.length, 3);
+  assert.equal(result.desktop_packages, '-p lyrel-cli');
+
+  // Incomplete merge_group payload fails closed (still without packaging).
+  const fallback = repo.classify({ merge_group: { base_sha: '0'.repeat(40), head_sha: head } }, head, 'merge_group');
+  assert.deepEqual(scopes(fallback), [true, true, true, false]);
+});
+
+test('anti-rot: classifier hardcoded paths exist in repo and dynamic DAG covers all workspace members', () => {
+  const { CLASSIFIER_STATIC_PATHS, buildReverseDeps } = require(script);
+  const repoRoot = path.resolve(__dirname, '../..');
+  for (const relPath of CLASSIFIER_STATIC_PATHS) {
+    const normalized = relPath.endsWith('/') ? relPath.slice(0, -1) : relPath;
+    assert.ok(
+      existsSync(path.join(repoRoot, normalized)),
+      `classifier path does not exist in repository: ${relPath}`,
+    );
+  }
+  const metadata = JSON.parse(execFileSync(
+    'cargo',
+    ['metadata', '--format-version', '1', '--locked', '--offline', '--no-deps'],
+    { cwd: repoRoot, encoding: 'utf8' },
+  ));
+  const memberIds = new Set(metadata.workspace_members);
+  const memberNames = metadata.packages.filter(p => memberIds.has(p.id)).map(p => p.name).sort();
+  const reverseDeps = buildReverseDeps(repoRoot);
+  assert.deepEqual(Object.keys(reverseDeps).sort(), memberNames);
 });

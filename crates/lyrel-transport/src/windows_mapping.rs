@@ -144,7 +144,9 @@ fn owns_connection(pid: u32, client: SocketAddr, server: SocketAddr) -> bool {
         }
         // MIB_TCPTABLE_OWNER_PID contains its row count followed by six DWORDs per row.
         return table[1..]
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .take(table[0] as usize)
             .any(|row| {
                 row[0] == MIB_TCP_STATE_ESTAB as u32

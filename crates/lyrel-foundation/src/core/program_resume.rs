@@ -418,12 +418,12 @@ pub fn parse_osc_7577(payload: &[u8]) -> Result<RawOsc7577Report, ResumeRejectRe
             Vec::new()
         }
     };
-    if let Some(cwd) = &wire.cwd {
-        if cwd.is_empty() || cwd.len() > MAX_ARG_BYTES || cwd.contains('\0') {
-            return Err(ResumeRejectReason::InvalidCwd(
-                "cwd is empty, too long, or contains NUL".into(),
-            ));
-        }
+    if let Some(cwd) = &wire.cwd
+        && (cwd.is_empty() || cwd.len() > MAX_ARG_BYTES || cwd.contains('\0'))
+    {
+        return Err(ResumeRejectReason::InvalidCwd(
+            "cwd is empty, too long, or contains NUL".into(),
+        ));
     }
     Ok(RawOsc7577Report {
         op,
@@ -1150,11 +1150,11 @@ fn first_positional_subcommand<'a>(args: &'a [String], rules: &[ArgRule]) -> Opt
         if arg == "--" {
             return args.get(i + 1).map(String::as_str);
         }
-        if let Some((_, consumed)) = match_arg_rule(args, i, rules) {
-            if arg.starts_with('-') {
-                i += consumed;
-                continue;
-            }
+        if let Some((_, consumed)) = match_arg_rule(args, i, rules)
+            && arg.starts_with('-')
+        {
+            i += consumed;
+            continue;
         }
         if arg.starts_with('-') {
             i += 1;

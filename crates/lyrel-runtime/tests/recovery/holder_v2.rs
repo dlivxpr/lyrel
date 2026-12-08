@@ -20,7 +20,7 @@ fn open_fixture(client: &mut Client, disk: bool) -> (Terminal, u32) {
         argv: vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "recovery::holder_v2::foreground_fixture".into(),
+            "local_terminal::recovery::holder_v2::foreground_fixture".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],

@@ -483,11 +483,11 @@ mod tests {
     #[test]
     fn runtime_handover_is_a_no_op_without_a_live_endpoint() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(request_runtime_handover(dir.path()).unwrap(), false);
+        assert!(!request_runtime_handover(dir.path()).unwrap());
 
         // A stale endpoint file pointing to nothing also succeeds as a no-op.
         std::fs::write(dir.path().join(PUSH_ENDPOINT_FILE), b"{}").unwrap();
-        assert_eq!(request_runtime_handover(dir.path()).unwrap(), false);
+        assert!(!request_runtime_handover(dir.path()).unwrap());
     }
 
     #[test]

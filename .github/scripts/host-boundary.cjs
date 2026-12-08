@@ -163,9 +163,16 @@ pending = [...production];
 while (pending.length) for (const [child, test] of edges.get(pending.pop())) if (!test && !production.has(child)) {
     production.add(child); pending.push(child);
 }
-const allow = process.env.HOST_BOUNDARY_ALLOW.split(/\r?\n/).filter(line => line && !line.startsWith('#')).map(line => {
+const allow = (process.env.HOST_BOUNDARY_ALLOW || '').split(/\r?\n/).filter(line => line && !line.startsWith('#')).map(line => {
     const split = line.indexOf('|'); return [line.slice(0, split), line.slice(split+1)];
 });
+const missingAllow = [...new Set(allow.map(([entry]) => entry))].filter(entry => !fs.existsSync(entry));
+if (missingAllow.length) {
+    for (const entry of missingAllow) {
+        console.error(`check-host-boundary: allowlist entry '${entry}' does not exist in working tree`);
+    }
+    process.exit(1);
+}
 const pattern = /std::fs::|Command::new\("git"\)|\.canonicalize\(\)|\.is_absolute\(\)/;
 let violations = 0;
 for (const file of [...production].sort()) {

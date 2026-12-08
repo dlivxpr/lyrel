@@ -94,9 +94,7 @@ pub fn play_activity_sound_with_volume(volume: f32) {
                 false
             }
         });
-        if captured {
-            return;
-        }
+        if captured {}
     }
     #[cfg(not(test))]
     {
@@ -582,7 +580,9 @@ mod notification_tests {
         assert_eq!(quiet.len(), loud.len());
         let peak = |wav: &[u8]| -> i32 {
             wav[44..]
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as i32)
                 .max()
                 .unwrap_or(0)

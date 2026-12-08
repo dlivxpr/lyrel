@@ -106,7 +106,7 @@ impl SshConnectPanel {
         if cx.has_global::<lyrel_ui_base::config::Config>() {
             cx.update_global::<lyrel_ui_base::config::Config, _>(|cfg, _| {
                 cfg.ssh_profiles.push(profile);
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         self.status_message = Some("Saved SSH profile".into());
@@ -349,7 +349,7 @@ impl Render for SshConnectPanel {
                                                         _,
                                                     >(|cfg, _| {
                                                         cfg.ssh_profiles = updated;
-                                                        let _ = cfg.save();
+                                                        cfg.save();
                                                     });
                                                 }
                                                 cx.notify();

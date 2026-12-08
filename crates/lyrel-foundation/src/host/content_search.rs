@@ -98,7 +98,7 @@ pub fn replace_in_text(
             }
             None => (rest, ""),
         };
-        let target_line = only_line.map_or(true, |wanted| wanted == line_no);
+        let target_line = only_line.is_none_or(|wanted| wanted == line_no);
         if target_line {
             let line_hits = re.find_iter(line_body).count();
             if line_hits > 0 {

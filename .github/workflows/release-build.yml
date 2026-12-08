@@ -58,18 +58,26 @@ jobs:
           path: lyrel
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-x86_64-pc-windows-msvc-desktop
+          shared-key: ci-v5-release-x86_64-pc-windows-msvc-desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
+      - name: Cache ConPTY
+        id: conpty-cache
+        uses: actions/cache@v4
+        with:
+          path: lyrel/.conpty
+          key: conpty-windows-${{ hashFiles('lyrel/assets/windows/conpty/manifest.json', 'lyrel/scripts/prepare-conpty.ps1') }}
+
       - name: Prepare ConPTY
+        if: steps.conpty-cache.outputs.cache-hit != 'true'
         working-directory: lyrel
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'
@@ -120,14 +128,14 @@ jobs:
         working-directory: lyrel
         run: bash .github/scripts/select-macos-sdk.sh
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-aarch64-apple-darwin-desktop
+          shared-key: ci-v5-release-aarch64-apple-darwin-desktop
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -204,7 +212,7 @@ jobs:
           $setup = @(Get-ChildItem -LiteralPath dist -Filter '*-setup.exe')
           $zip = @(Get-ChildItem -LiteralPath dist -Filter '*.zip')
           if ($setup.Count -ne 1 -or $zip.Count -ne 1) { throw 'Expected one candidate Setup and ZIP' }
-          & ./.github/scripts/verify-legacy-windows-install.ps1 -CandidateSetup $setup[0].FullName -CandidateZip $zip[0].FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'windows-install-evidence')
+          & ./.github/scripts/verify-windows-install.ps1 -CandidateSetup $setup[0].FullName -CandidateZip $zip[0].FullName -EvidenceDir (Join-Path $env:RUNNER_TEMP 'windows-install-evidence')
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -300,14 +308,23 @@ jobs:
           path: lyrel
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Zig virtualenv
+        id: zig-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/zig
+          key: ziglang-0.17.0.post0-${{ runner.os }}-${{ runner.arch }}
+
       - name: Install Zig
         run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ziglang==0.17.0.post0
+          if [ ! -x "$RUNNER_TEMP/zig/bin/python" ]; then
+            python3 -m venv "$RUNNER_TEMP/zig"
+            "$RUNNER_TEMP/zig/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ziglang==0.17.0.post0
+          fi
           "$RUNNER_TEMP/zig/bin/python" -m ziglang version
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/zig/bin/python" >> "$GITHUB_ENV"
 
@@ -318,7 +335,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-next-musl
+          shared-key: ci-v5-release-${{ matrix.target }}-next-musl
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -400,14 +417,14 @@ jobs:
           path: lyrel
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-next-macos
+          shared-key: ci-v5-release-${{ matrix.target }}-next-macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -495,19 +512,27 @@ jobs:
           path: lyrel
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: lyrel
-          shared-key: release-v2-${{ matrix.target }}-next-windows
+          shared-key: ci-v5-release-${{ matrix.target }}-next-windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
+      - name: Cache ConPTY
+        id: conpty-cache
+        uses: actions/cache@v4
+        with:
+          path: lyrel/.conpty
+          key: conpty-windows-${{ hashFiles('lyrel/assets/windows/conpty/manifest.json', 'lyrel/scripts/prepare-conpty.ps1') }}
+
       # Build against the same prepared ConPTY pin used by development and tests.
       - name: Prepare ConPTY
+        if: steps.conpty-cache.outputs.cache-hit != 'true'
         working-directory: lyrel
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'

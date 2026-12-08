@@ -63,7 +63,7 @@ impl SystemBadgeState {
 fn apply_native(label: Option<&str>, description: &str, cx: &mut App) -> bool {
     #[cfg(test)]
     {
-        return true;
+        true
     }
     #[cfg(all(not(test), target_os = "macos"))]
     {
@@ -78,7 +78,7 @@ fn apply_native(label: Option<&str>, description: &str, cx: &mut App) -> bool {
     }
     #[cfg(all(not(test), target_os = "windows"))]
     {
-        return win_badge::apply(label, description, cx);
+        win_badge::apply(label, description, cx)
     }
     #[cfg(all(not(test), not(any(target_os = "windows", target_os = "macos"))))]
     {
@@ -314,7 +314,7 @@ mod win_badge {
                 bits.cast::<u8>(),
                 BADGE_PX as usize * BADGE_PX as usize * 4,
             );
-            for px_rgba in pixels.chunks_exact_mut(4) {
+            for px_rgba in pixels.as_chunks_mut::<4>().0 {
                 let ink = (px_rgba[0] | px_rgba[1] | px_rgba[2]) != 0;
                 px_rgba[3] = if ink { 0xFF } else { 0 };
             }

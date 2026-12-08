@@ -2701,26 +2701,34 @@ mod tests {
             NotificationPosition::BottomCenter,
             NotificationPosition::BottomRight,
         ] {
-            let mut cfg = Config::default();
-            cfg.notification_position = pos;
+            let cfg = Config {
+                notification_position: pos,
+                ..Default::default()
+            };
             let json = serde_json::to_string(&cfg).unwrap();
             let parsed: Config = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed.notification_position, pos);
         }
 
         // Volume clamps into 0.0..=1.0 and recovers from non-finite values.
-        let mut high = Config::default();
-        high.notification_volume = 1.75;
+        let mut high = Config {
+            notification_volume: 1.75,
+            ..Default::default()
+        };
         high.sanitize();
         assert_eq!(high.notification_volume, 1.0);
 
-        let mut low = Config::default();
-        low.notification_volume = -0.5;
+        let mut low = Config {
+            notification_volume: -0.5,
+            ..Default::default()
+        };
         low.sanitize();
         assert_eq!(low.notification_volume, 0.0);
 
-        let mut nan = Config::default();
-        nan.notification_volume = f32::NAN;
+        let mut nan = Config {
+            notification_volume: f32::NAN,
+            ..Default::default()
+        };
         nan.sanitize();
         assert_eq!(nan.notification_volume, 1.0);
     }
