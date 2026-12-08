@@ -74,7 +74,7 @@ fn apply_native(label: Option<&str>, description: &str, cx: &mut App) -> bool {
             tile.setBadgeLabel(ns.as_deref());
             return true;
         }
-        return false;
+        false
     }
     #[cfg(all(not(test), target_os = "windows"))]
     {
