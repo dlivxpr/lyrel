@@ -32,11 +32,9 @@ pub(crate) fn resolve_runtime_dir(
         return Some(PathBuf::from(env_dir));
     }
     if let Some(cfg) = config_dir {
-        let base = PathBuf::from(cfg);
-        for candidate in [base.join("next-terminal"), base.join("next"), base.clone()] {
-            if candidate.join(PUSH_ENDPOINT_FILE).exists() {
-                return Some(candidate);
-            }
+        let dir = PathBuf::from(cfg).join("next-terminal");
+        if dir.join(PUSH_ENDPOINT_FILE).exists() {
+            return Some(dir);
         }
         return None;
     }
@@ -44,10 +42,9 @@ pub(crate) fn resolve_runtime_dir(
         return None;
     }
     if let Some(base) = lyrel_foundation::core::config::config_dir_path() {
-        for candidate in [base.join("next-terminal"), base.join("next"), base.clone()] {
-            if candidate.join(PUSH_ENDPOINT_FILE).exists() {
-                return Some(candidate);
-            }
+        let dir = base.join("next-terminal");
+        if dir.join(PUSH_ENDPOINT_FILE).exists() {
+            return Some(dir);
         }
     }
     None

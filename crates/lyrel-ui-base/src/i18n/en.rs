@@ -4098,7 +4098,6 @@ pub fn translate_en(key: L10nKey) -> &'static str {
         L10nKey::CmdSelectAll => "Select All",
         L10nKey::CmdSshAddConnection => "SSH: Add Connection",
         L10nKey::CmdSshManageProfiles => "SSH: Manage Profiles",
-        L10nKey::OpenLegacySessions => "Legacy sessions…",
         L10nKey::CmdSshReconnect => "SSH: Reconnect",
         L10nKey::CmdSshRemoteFiles => "SSH: Remote Files",
         L10nKey::CmdSshPortForwarding => "SSH: Port Forwarding",

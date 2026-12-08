@@ -147,23 +147,6 @@ impl fmt::Debug for LoadedBinary {
     }
 }
 
-/// Validated Windows server package layout kept for `package::unpack`.
-pub struct WindowsServerPackage {
-    pub server: Vec<u8>,
-    pub companions: Vec<(&'static str, Vec<u8>)>,
-}
-
-impl WindowsServerPackage {
-    pub fn total_bytes(&self) -> u64 {
-        self.server.len() as u64
-            + self
-                .companions
-                .iter()
-                .map(|(_, bytes)| bytes.len() as u64)
-                .sum::<u64>()
-    }
-}
-
 pub trait ServerBinarySource: Send + Sync {
     fn load(&self, version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError>;
 
@@ -371,13 +354,7 @@ impl<'a> NextDeployer<'a> {
     /// offline.
     pub fn ensure(&self, fetch: &dyn AssetFetcher) -> io::Result<DeployedRuntime> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
-        let (platform, server_asset) = self.detect_target(&home)?;
-        let package = asset::next_runtime_asset(server_asset).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "managed Next Runtime package unavailable for this platform",
-            )
-        })?;
+        let (platform, package) = self.detect_target(&home)?;
         let paths = asset::remote_paths_on(platform, &home, 0, 0);
         let root = format!("{}/{NEXT_ROOT}", paths.bin_dir);
         let release = format!("{root}/{}", self.version);

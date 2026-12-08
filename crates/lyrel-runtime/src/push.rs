@@ -12,8 +12,7 @@ use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, BlobHeader, CONTROL, Change, Command, Control, DISPLAY, Display,
     DisplayAck, EVENTS, Event, EventCursor, FRAGMENT_BYTES, Gap, RuntimeStatusInfo, SURFACE,
-    SURFACE_MAX_BYTES, SurfaceFrame, SurfaceSnapshotHeader, VERSION as PUSH_V4,
-    VERSION_V3 as PUSH_V3, WORKSPACE_EVENTS, WorkspaceEvent,
+    SURFACE_MAX_BYTES, SurfaceFrame, SurfaceSnapshotHeader, WORKSPACE_EVENTS, WorkspaceEvent,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Frame, ImageRef, Size};
 use lyrel_wire::workspace::{ReceiptOutcome, WorkspaceId, WorkspaceResponse};
@@ -363,7 +362,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 CONTROL => {
                     let command: Command = match decode_payload(payload) {
                         Ok(command) => command,
-                        Err(error) if protocol_version >= PUSH_V4 => {
+                        Err(error) => {
                             reply = Some(Control::Error {
                                 code: "UnknownCommand".into(),
                                 message: format!(
@@ -372,7 +371,6 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             });
                             continue;
                         }
-                        Err(error) => return Err(error.into()),
                     };
                     if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
                         && !allowed_scopes.contains(&scope)
@@ -401,15 +399,13 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         continue;
                     }
                     match command {
-                        Command::Hello { capabilities: _ } if protocol_version >= PUSH_V4 => {
+                        Command::Hello { capabilities: _ } => {
                             reply = Some(Control::Hello {
                                 protocol_version,
                                 capabilities: lyrel_wire::methods::default_capabilities(),
                             });
                         }
-                        Command::SubscribeWorkspace { workspace_id }
-                            if protocol_version >= PUSH_V4 =>
-                        {
+                        Command::SubscribeWorkspace { workspace_id } => {
                             let (seq, layout) =
                                 runtime.workspaces.lock().unwrap().subscribe(workspace_id);
                             if workspace_subs.is_empty() {
@@ -421,19 +417,17 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 layout,
                             });
                         }
-                        Command::UnsubscribeWorkspace { workspace_id }
-                            if protocol_version >= PUSH_V4 =>
-                        {
+                        Command::UnsubscribeWorkspace { workspace_id } => {
                             workspace_subs.remove(&workspace_id);
                             reply = Some(Control::WorkspaceUnsubscribed { workspace_id });
                         }
-                        Command::SubscribeAppEvents if protocol_version >= PUSH_V4 => {
+                        Command::SubscribeAppEvents => {
                             let (tx, rx) = std::sync::mpsc::channel();
                             runtime.app_event_subscribers.lock().unwrap().insert(id, tx);
                             app_events_rx = Some(rx);
                             reply = Some(Control::AppEventsSubscribed);
                         }
-                        Command::UnsubscribeAppEvents if protocol_version >= PUSH_V4 => {
+                        Command::UnsubscribeAppEvents => {
                             runtime.app_event_subscribers.lock().unwrap().remove(&id);
                             app_events_rx = None;
                             reply = Some(Control::AppEventsUnsubscribed);
@@ -442,7 +436,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             path,
                             workspace,
                             machine,
-                        } if protocol_version >= PUSH_V4 => {
+                        } => {
                             let delivered = broadcast_app_event(
                                 runtime,
                                 WorkspaceEvent::GuiOpen {
@@ -457,7 +451,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             workspace,
                             block,
                             url,
-                        } if protocol_version >= PUSH_V4 => {
+                        } => {
                             let delivered = broadcast_app_event(
                                 runtime,
                                 WorkspaceEvent::BrowserOpen {
@@ -473,7 +467,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             block,
                             url,
                             file,
-                        } if protocol_version >= PUSH_V4 => {
+                        } => {
                             let delivered = broadcast_app_event(
                                 runtime,
                                 WorkspaceEvent::Preview {
@@ -485,7 +479,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             );
                             reply = Some(Control::AppEventDelivered { delivered });
                         }
-                        Command::RuntimeStatus if protocol_version >= PUSH_V4 => {
+                        Command::RuntimeStatus => {
                             let terminals = runtime.terminals.lock().unwrap().len()
                                 + runtime.bare.lock().unwrap().len();
                             let workspaces = runtime.workspaces.lock().unwrap().list().len();
@@ -575,9 +569,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     limit: info.reliable_bytes as u64,
                                 });
                                 initial = Some(frame);
-                                if protocol_version >= PUSH_V3
-                                    && let Ok(handle) = runtime.terminal(attached.terminal)
-                                {
+                                if let Ok(handle) = runtime.terminal(attached.terminal) {
                                     let mut local = handle.lock().unwrap();
                                     local.tsp.set_window_visibility(id, true);
                                     surface_cursor = local.surface_seq;
@@ -939,13 +931,12 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 )),
                             });
                         }
-                        _ if protocol_version >= PUSH_V4 => {
+                        _ => {
                             reply = Some(Control::Error {
                                 code: "InvalidCommand".into(),
                                 message: "invalid terminal control request".into(),
                             });
                         }
-                        _ => bail!("invalid v2 terminal control request"),
                     }
                 }
                 DISPLAY if view.is_some() => match decode_payload(payload)? {
@@ -974,7 +965,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                         });
                     }
                 }
-                SURFACE if protocol_version >= PUSH_V3 => {
+                SURFACE => {
                     let surface: SurfaceFrame = decode_payload(payload)?;
                     if let Some(view) = view.as_ref()
                         && let Ok(handle) = runtime.terminal(view.terminal)
@@ -1077,40 +1068,37 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 bulk_due = false;
                 continue;
             }
-            if protocol_version >= PUSH_V4 {
-                if let Some(rx) = app_events_rx.as_ref() {
-                    while let Ok(event) = rx.try_recv() {
-                        pending_workspace_events.push_back(event);
-                    }
-                }
-                if !workspace_subs.is_empty()
-                    && pending_workspace_events.is_empty()
-                    && runtime.workspace_seq.load(Ordering::Acquire) > workspace_seq
-                {
-                    let (next_seq, updates) = runtime
-                        .workspaces
-                        .lock()
-                        .unwrap()
-                        .changes_since(&workspace_subs, workspace_seq);
-                    workspace_seq = next_seq;
-                    for layout in updates {
-                        if let Some(last_rev) = workspace_subs.get_mut(&layout.workspace_id)
-                            && layout.layout_rev > *last_rev
-                        {
-                            *last_rev = layout.layout_rev;
-                            pending_workspace_events
-                                .push_back(WorkspaceEvent::LayoutUpdated { layout });
-                        }
-                    }
-                }
-                if let Some(event) = pending_workspace_events.pop_front() {
-                    wire.queue(WORKSPACE_EVENTS, &event)?;
-                    bulk_due = true;
-                    continue;
+            if let Some(rx) = app_events_rx.as_ref() {
+                while let Ok(event) = rx.try_recv() {
+                    pending_workspace_events.push_back(event);
                 }
             }
-            if protocol_version >= PUSH_V3
-                && delivery.is_some()
+            if !workspace_subs.is_empty()
+                && pending_workspace_events.is_empty()
+                && runtime.workspace_seq.load(Ordering::Acquire) > workspace_seq
+            {
+                let (next_seq, updates) = runtime
+                    .workspaces
+                    .lock()
+                    .unwrap()
+                    .changes_since(&workspace_subs, workspace_seq);
+                workspace_seq = next_seq;
+                for layout in updates {
+                    if let Some(last_rev) = workspace_subs.get_mut(&layout.workspace_id)
+                        && layout.layout_rev > *last_rev
+                    {
+                        *last_rev = layout.layout_rev;
+                        pending_workspace_events
+                            .push_back(WorkspaceEvent::LayoutUpdated { layout });
+                    }
+                }
+            }
+            if let Some(event) = pending_workspace_events.pop_front() {
+                wire.queue(WORKSPACE_EVENTS, &event)?;
+                bulk_due = true;
+                continue;
+            }
+            if delivery.is_some()
                 && let Some(view) = view.as_ref()
             {
                 if pending_surface_frames.is_empty()

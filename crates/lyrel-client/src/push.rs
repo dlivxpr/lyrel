@@ -18,7 +18,7 @@ use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
-    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, VERSION_V3, WORKSPACE_EVENTS,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, WORKSPACE_EVENTS,
     WorkspaceEvent,
 };
 use lyrel_wire::terminal::{
@@ -128,14 +128,6 @@ pub struct PushClient {
 impl PushClient {
     pub fn connect(state: &Path) -> Result<Self> {
         Self::dial(&Endpoint::push_runtime(state)?, None)
-    }
-
-    pub fn connect_v3(state: &Path) -> Result<Self> {
-        let endpoint = Endpoint::push_runtime(state)?;
-        let wire = endpoint
-            .connect_push_version(VERSION_V3)
-            .context("v3 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
-        Ok(Self::from_wire(wire, None))
     }
 
     pub fn protocol_version(&self) -> u16 {

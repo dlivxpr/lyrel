@@ -3189,7 +3189,6 @@ impl RoamingWorkspace {
                                 }) = this.views.get_mut(&block_id)
                                 {
                                     block.modified_text = Some(reverted.clone());
-                                    block.mark_modified();
                                     let (sh, ss) = compute_structural_diff_summary(block);
                                     *structural_hunks = sh;
                                     *structural_summary = ss;

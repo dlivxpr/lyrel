@@ -402,8 +402,8 @@ fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
 /// GUI to surface itself — restore its most recent workspace, or activate the
 /// window it already has — which is what lets a second launch hand the tray
 /// its window back instead of opening a second process.
-/// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`,
-/// or `<config_dir>/next-terminal` / `<config_dir>/next`).
+/// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`
+/// or `<config_dir>/next-terminal`).
 fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
         && !dir.is_empty()
@@ -411,12 +411,6 @@ fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
         return Some(std::path::PathBuf::from(dir));
     }
     let cfg = lyrel_foundation::core::config::config_dir_path()?;
-    for name in ["next-terminal", "next"] {
-        let candidate = cfg.join(name);
-        if candidate.join("terminal-runtime-v2.json").exists() {
-            return Some(candidate);
-        }
-    }
     Some(cfg.join("next-terminal"))
 }
 

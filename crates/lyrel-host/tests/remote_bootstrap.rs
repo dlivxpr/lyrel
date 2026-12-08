@@ -91,7 +91,7 @@ fn wsl_bundled_musl_discovery_and_validation() {
     assert!(wsl::validate_distro("-bad").is_err());
 
     let dir = tempfile::tempdir().unwrap();
-    let asset_name = asset::next_runtime_asset(asset::ASSET_LINUX_X86_64).unwrap();
+    let asset_name = asset::ASSET_LINUX_X86_64;
     let zip_bytes = build_stored_zip(&[
         ("lyrel-runtime", b"elf-runtime"),
         ("lyrel-holder", b"elf-holder"),
@@ -319,7 +319,7 @@ mod windows_bootstrap {
         ]);
 
         let version = "0.5.6-test";
-        let next_asset = asset::next_runtime_asset(asset::ASSET_WINDOWS_X86_64).unwrap();
+        let next_asset = asset::ASSET_WINDOWS_X86_64;
         let checksums_txt = format!(
             "{}  {next_asset}\n",
             checksums::hex(&checksums::sha256(&zip_bytes))
