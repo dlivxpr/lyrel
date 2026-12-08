@@ -2,6 +2,7 @@ pub mod agent;
 pub mod file;
 pub mod frame;
 pub mod holder;
+pub mod host;
 pub mod layout;
 pub mod methods;
 pub mod patch;

@@ -15,6 +15,7 @@ hmac = "0.13.0"
 http = "1.5.0"
 ignore = "0.4"
 log.workspace = true
+lyrel-wire = { path = "../lyrel-wire" }
 memchr = "2"
 notify.workspace = true
 regex = "1"

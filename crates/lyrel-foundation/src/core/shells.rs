@@ -4,49 +4,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedShell {
-    pub label: String,
-    pub program: String,
-    pub args: Vec<String>,
-    /// Marks arguments supplied by lyrel's shell detection rather than by the user.
-    /// Older peers omit this field, and their inventory arguments were all treated
-    /// as lyrel defaults, so `true` preserves the previous protocol behavior.
-    #[serde(default = "default_true")]
-    pub args_are_lyrel_defaults: bool,
-    /// Marks a row the user wrote into `custom_shells` rather than one lyrel
-    /// found. Detection is what Settings offers to stand in for the platform
-    /// default; an entry the user added is a menu extra, and a picker that
-    /// carries only a program would quietly drop the arguments that make it
-    /// what it is. Older peers omit this field and had no such rows, so `false`
-    /// is the honest reading of their inventory.
-    #[serde(default)]
-    pub user_authored: bool,
-}
-
-impl DetectedShell {
-    fn bare(label: impl Into<String>, program: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            program: program.into(),
-            args: Vec::new(),
-            args_are_lyrel_defaults: true,
-            user_authored: false,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShellInventory {
-    pub shells: Vec<DetectedShell>,
-    pub default_name: String,
-}
+pub use lyrel_wire::host::{DetectedShell, ShellInventory};
 
 pub fn inventory() -> ShellInventory {
     // One read for both halves: `shell_command()` would open and parse
