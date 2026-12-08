@@ -99,6 +99,7 @@ pub(crate) fn start(
     }
     command.env("TERM", "xterm-256color");
     command.env("COLORTERM", "truecolor");
+    command.env("TERM_PROGRAM", "lyrel");
     command.env("LYREL_RESUME_TOKEN", resume);
     command.env("OSC7577_TOKEN", rex);
     let pty = portable_pty::native_pty_system()

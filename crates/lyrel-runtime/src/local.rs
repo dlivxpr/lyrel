@@ -16,7 +16,7 @@ use lyrel_wire::holder::{
 };
 use lyrel_wire::terminal::{
     HistoryRange, Launch, Precision, Process, RecoveryIssue, RecoveryReason, Size, Terminal,
-    TerminalModes,
+    TerminalModes, TerminalNotification, TerminalProgress,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -87,6 +87,12 @@ struct MemoryHandoverPayload {
     inbox_payload: Option<Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     patch_approvals_payload: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<TerminalProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_notification: Option<TerminalNotification>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prompt_anchors: Vec<u64>,
 }
 
 struct SafeMemoryCut {
@@ -94,6 +100,9 @@ struct SafeMemoryCut {
     grid_checkpoint: String,
     tsp: lyrel_tsp::TspStateSnapshot,
     program_status: crate::program_status::ProgramStatusStore,
+    progress: Option<TerminalProgress>,
+    last_notification: Option<TerminalNotification>,
+    prompt_anchors: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -451,6 +460,7 @@ impl Local {
         self.entry.holder_v2.is_some()
             && (!self.tsp.is_empty()
                 || !self.program_status.is_empty()
+                || self.grid.has_osc_state()
                 || !self.splitter.is_ground()
                 || self.tsp.has_open_chunk()
                 || self.agent.has_inbox_for_terminal(self.entry.terminal)
@@ -467,7 +477,15 @@ impl Local {
             && !self.tsp.has_open_chunk()
             && self.cut.ground()
             && self.grid.at_cut();
-        let (through, grid_checkpoint, tsp, program_status) = if parser_safe {
+        let (
+            through,
+            grid_checkpoint,
+            tsp,
+            program_status,
+            progress,
+            last_notification,
+            prompt_anchors,
+        ) = if parser_safe {
             let Some(grid_checkpoint) = self.grid.checkpoint() else {
                 return Err(RecoveryReason::CheckpointQuota);
             };
@@ -476,6 +494,9 @@ impl Local {
                 grid_checkpoint,
                 self.tsp.export_state(),
                 self.program_status.clone(),
+                self.grid.progress(),
+                self.grid.last_notification(),
+                self.grid.prompt_anchors(),
             )
         } else if let Some(cut) = &self.safe_memory_cut {
             (
@@ -483,13 +504,17 @@ impl Local {
                 cut.grid_checkpoint.clone(),
                 cut.tsp.clone(),
                 cut.program_status.clone(),
+                cut.progress,
+                cut.last_notification.clone(),
+                cut.prompt_anchors.clone(),
             )
         } else {
             return Err(RecoveryReason::CheckpointQuota);
         };
-        let Some(grid) = Grid::from_checkpoint(&grid_checkpoint) else {
+        let Some(mut grid) = Grid::from_checkpoint(&grid_checkpoint) else {
             return Err(RecoveryReason::CheckpointQuota);
         };
+        grid.restore_osc_state(progress, last_notification.clone(), prompt_anchors.clone());
         let payload = MemoryHandoverPayload {
             version: MEMORY_STATE_VERSION,
             grid_checkpoint,
@@ -497,6 +522,9 @@ impl Local {
             program_status,
             inbox_payload: self.agent.export_inbox_for_terminal(self.entry.terminal),
             patch_approvals_payload: self.memory_patches.export_bytes(),
+            progress,
+            last_notification,
+            prompt_anchors,
         };
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return Err(RecoveryReason::CheckpointQuota);
@@ -520,6 +548,9 @@ impl Local {
                 grid_checkpoint,
                 tsp: self.tsp.export_state(),
                 program_status: self.program_status.clone(),
+                progress: self.grid.progress(),
+                last_notification: self.grid.last_notification(),
+                prompt_anchors: self.grid.prompt_anchors(),
             });
         }
     }
@@ -623,6 +654,10 @@ impl Local {
                 crate::splitter::Segment::Osc133 { event, .. } => match event {
                     crate::splitter::Osc133Event::PromptStart => {
                         self.command_phase = CommandPhase::Idle;
+                        if !self.grid.modes().contains(TerminalModes::ALT_SCREEN) {
+                            let anchor = self.grid.cursor_row_anchor();
+                            self.grid.record_prompt_anchor(anchor);
+                        }
                     }
                     crate::splitter::Osc133Event::CommandStart { cmdline } => {
                         self.command_phase = CommandPhase::PromptInput {
@@ -644,7 +679,7 @@ impl Local {
                             }),
                             _ => None,
                         });
-                        let start_anchor = self.grid.cursor_anchor();
+                        let start_anchor = self.grid.cursor_row_anchor();
                         let in_alt = self.grid.modes().contains(TerminalModes::ALT_SCREEN);
                         self.command_phase = CommandPhase::Executing {
                             cmdline: resolved.unwrap_or_default(),
@@ -665,7 +700,7 @@ impl Local {
                             aborted_interactive,
                         } = prev
                         {
-                            let end_anchor = self.grid.cursor_anchor().max(start_anchor);
+                            let end_anchor = self.grid.cursor_row_anchor().max(start_anchor);
                             self.journal.push(lyrel_wire::push::Change::CommandBoundary(
                                 lyrel_wire::push::CommandBoundary {
                                     start_anchor,
@@ -729,6 +764,12 @@ impl Local {
                             }
                         }
                     }
+                }
+                crate::splitter::Segment::OscProgress { progress, .. } => {
+                    self.grid.set_progress(progress);
+                }
+                crate::splitter::Segment::OscNotification { title, body, .. } => {
+                    self.grid.record_notification(title, body);
                 }
                 crate::splitter::Segment::TspApc {
                     start: apc_start,
@@ -902,8 +943,13 @@ impl Local {
                         .is_none_or(|value| checkpoint.through.covers(value.through)))
         });
         if let Some((through, payload)) = memory_payload
-            && let Some(grid) = Grid::from_checkpoint(&payload.grid_checkpoint)
+            && let Some(mut grid) = Grid::from_checkpoint(&payload.grid_checkpoint)
         {
+            grid.restore_osc_state(
+                payload.progress,
+                payload.last_notification,
+                payload.prompt_anchors,
+            );
             self.position = through;
             self.grid = grid;
             self.program_status = payload.program_status;

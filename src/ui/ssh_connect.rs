@@ -11,7 +11,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     App, AppContext as _, BorrowAppContext as _, Context, ElementId, Entity,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    Styled as _, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use lyrel_foundation::core::ssh_profile::SshProfile;
 use lyrel_wire::terminal::{ManagedSsh, SshHost};
@@ -25,7 +25,7 @@ pub(crate) type LaunchSshHandler = Arc<dyn Fn(Route, &mut Window, &mut App) + Se
 /// Interactive SSH profile manager & quick-connect panel.
 pub(crate) struct SshConnectPanel {
     profiles: Vec<SshProfile>,
-    ssh_config_hosts: Vec<String>,
+    ssh_config_profiles: Vec<SshProfile>,
     name_input: Entity<InputState>,
     host_input: Entity<InputState>,
     user_input: Entity<InputState>,
@@ -41,10 +41,10 @@ impl SshConnectPanel {
             .try_global::<lyrel_ui_base::config::Config>()
             .map(|cfg| cfg.ssh_profiles.clone())
             .unwrap_or_default();
-        let ssh_config_hosts = lyrel_ui_base::ssh_config::import_profiles()
+        let ssh_config_profiles = lyrel_ui_base::ssh_config::import_profiles()
             .into_iter()
-            .map(|h| h.profile.name)
-            .take(24)
+            .map(|h| h.profile)
+            .take(40)
             .collect();
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Profile name"));
         let host_input =
@@ -62,7 +62,7 @@ impl SshConnectPanel {
         });
         Self {
             profiles,
-            ssh_config_hosts,
+            ssh_config_profiles,
             name_input,
             host_input,
             user_input,
@@ -234,13 +234,23 @@ impl Render for SshConnectPanel {
             form = form.child(div().text_xs().text_color(theme.info).child(status.clone()));
         }
 
-        let mut list = div().flex().flex_col().gap_1().p_2();
+        let mut list = div()
+            .id("ssh-profiles-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2();
         for (idx, profile) in self.profiles.iter().enumerate() {
             let managed = Self::build_managed_route(profile);
             let bare = Self::build_bare_route(profile);
+            let has_keychain = profile.credential_ref.is_some();
             let label = format!(
-                "{} ({}@{}:{})",
+                "{}{} ({}@{}:{})",
                 profile.name,
+                if has_keychain { " 🔑" } else { "" },
                 if profile.user.is_empty() {
                     "default"
                 } else {
@@ -254,6 +264,7 @@ impl Render for SshConnectPanel {
                     .id(ElementId::Name(SharedString::from(format!(
                         "ssh-prof-{idx}"
                     ))))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -263,7 +274,7 @@ impl Render for SshConnectPanel {
                     .rounded_sm()
                     .bg(theme.secondary)
                     .text_xs()
-                    .child(label)
+                    .child(div().flex_1().truncate().child(label))
                     .child(
                         div()
                             .flex()
@@ -311,23 +322,163 @@ impl Render for SshConnectPanel {
                                         }),
                                     )
                                     .child("Bare SSH"),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "ssh-del-{idx}"
+                                    ))))
+                                    .px_1()
+                                    .py_0p5()
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.danger))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if idx < this.profiles.len() {
+                                                this.profiles.remove(idx);
+                                                if cx.has_global::<lyrel_ui_base::config::Config>()
+                                                {
+                                                    let updated = this.profiles.clone();
+                                                    cx.update_global::<
+                                                        lyrel_ui_base::config::Config,
+                                                        _,
+                                                    >(|cfg, _| {
+                                                        cfg.ssh_profiles = updated;
+                                                        let _ = cfg.save();
+                                                    });
+                                                }
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("×"),
                             ),
                     ),
             );
         }
 
-        if !self.ssh_config_hosts.is_empty() {
+        if !self.ssh_config_profiles.is_empty() {
             list = list.child(
                 div()
+                    .flex_none()
                     .pt_2()
                     .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(theme.muted_foreground)
                     .child(format!(
-                        "~/.ssh/config hosts ({}): {}",
-                        self.ssh_config_hosts.len(),
-                        self.ssh_config_hosts.join(", ")
+                        "~/.ssh/config ({})",
+                        self.ssh_config_profiles.len()
                     )),
             );
+            for (c_ix, cfg_prof) in self.ssh_config_profiles.iter().enumerate() {
+                let managed = Self::build_managed_route(cfg_prof);
+                let bare = Self::build_bare_route(cfg_prof);
+                let import_prof = cfg_prof.clone();
+                let desc = format!(
+                    "{} ({}@{}:{})",
+                    cfg_prof.name,
+                    if cfg_prof.user.is_empty() {
+                        "default"
+                    } else {
+                        cfg_prof.user.as_str()
+                    },
+                    cfg_prof.host,
+                    cfg_prof.port
+                );
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "ssh-cfg-row-{c_ix}"
+                        ))))
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .p_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(theme.border.opacity(0.6))
+                        .text_xs()
+                        .child(div().flex_1().truncate().child(desc))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "ssh-cfg-import-{c_ix}"
+                                        ))))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.secondary)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let store = OsCredentialStore;
+                                                let _ = this.add_profile(
+                                                    import_prof.clone(),
+                                                    None,
+                                                    &store,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("+ Save"),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "ssh-cfg-managed-{c_ix}"
+                                        ))))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.primary)
+                                        .text_color(theme.primary_foreground)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                if let Some(handler) = this.on_launch.clone() {
+                                                    handler(managed.clone(), window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child("Managed"),
+                                )
+                                .child(
+                                    div()
+                                        .id(ElementId::Name(SharedString::from(format!(
+                                            "ssh-cfg-bare-{c_ix}"
+                                        ))))
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                if let Some(handler) = this.on_launch.clone() {
+                                                    handler(bare.clone(), window, cx);
+                                                }
+                                            }),
+                                        )
+                                        .child("Bare"),
+                                ),
+                        ),
+                );
+            }
         }
 
         div()
@@ -338,7 +489,7 @@ impl Render for SshConnectPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .child(form)
-            .child(div().flex_1().min_h_0().child(list))
+            .child(list)
     }
 }
 

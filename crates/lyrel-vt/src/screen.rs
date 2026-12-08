@@ -230,6 +230,10 @@ pub(crate) struct Terminal {
     #[serde(skip)]
     pub(crate) replies: Vec<Vec<u8>>,
     pub(crate) preceding: Option<char>,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    #[serde(default)]
+    pub(crate) cwd: Option<String>,
     #[serde(with = "crate::graphics::snapshot")]
     pub(crate) graphics: crate::graphics::Images,
 }
@@ -265,6 +269,8 @@ impl Terminal {
             shape: CursorShape::Block,
             charset: CharsetIndex::G0,
             preceding: None,
+            title: None,
+            cwd: None,
             replies: Vec::new(),
             graphics: crate::graphics::Images::default(),
         }

@@ -20,12 +20,14 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, MouseButton, ParentElement as _, Render, SharedString, Styled as _, Subscription,
-    Window, div,
+    Anchor, AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, Role, SharedString, Styled as _,
+    Subscription, Window, div, prelude::*, px,
 };
 use lyrel_client::PushClient;
 use lyrel_foundation::core::machine::TabId;
@@ -34,6 +36,8 @@ use lyrel_foundation::host::{
     DocumentVersion, DocumentWrite, HostId as FoundationHostId, SharedHost, WriteBaseline,
 };
 use lyrel_luau::window::FrameBudget;
+use lyrel_ui_base::actions::{CopyWorkingDirectory, SplitDown, SplitRight, ToggleMaximizePane};
+use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_wire::push::WorkspaceEvent;
 use lyrel_wire::workspace::{
     Axis as WireAxis, Block, BlockId, CodeBlock, DiffBlock, DocumentBlock, HostId, LayoutNode,
@@ -282,7 +286,7 @@ fn load_text_and_baseline(
     let Some(host) = resolve_block_host(host_id, state_dir) else {
         return (None, WriteBaseline::Missing);
     };
-    match host.read_file(std::path::Path::new(path), 2 * 1024 * 1024) {
+    match crate::ui::off_ui_thread(|| host.read_file(std::path::Path::new(path), 2 * 1024 * 1024)) {
         Ok(bytes) => {
             let version = DocumentVersion::of_bytes(&bytes);
             (
@@ -619,6 +623,9 @@ fn compute_structural_diff_summary(diff: &DiffBlock) -> (usize, Vec<String>) {
 pub(crate) type PluginBlockEventHandler =
     Arc<dyn Fn(BlockId, String, Value, &mut App) + Send + Sync>;
 
+/// Callback invoked when the user parks a terminal pane into the Parked Deck.
+pub(crate) type ParkTerminalHandler = Arc<dyn Fn(Entity<NextTerminal>, &mut Window, &mut App)>;
+
 /// Desktop workspace canvas backed by `lyrel-runtime` `Workspaces` authority
 /// and live v4 `WORKSPACE_EVENTS` streaming.
 pub(crate) struct RoamingWorkspace {
@@ -628,6 +635,14 @@ pub(crate) struct RoamingWorkspace {
     layout: WorkspaceLayout,
     views: BTreeMap<BlockId, BlockView>,
     local: ClientLocalViewState,
+    zoomed_block: Option<BlockId>,
+    pip_block: Option<BlockId>,
+    revealed_header_block: Option<BlockId>,
+    focus_history: Vec<BlockId>,
+    focus_history_cursor: usize,
+    active_split_drag: Option<(Vec<bool>, WireAxis, f32, f32, u16)>,
+    canvas_size: gpui_kit::Size<gpui_kit::Pixels>,
+    on_park_terminal: Option<ParkTerminalHandler>,
     on_plugin_event: Option<PluginBlockEventHandler>,
     plugin_events_tx: smol::channel::Sender<(BlockId, String, Value)>,
     plugin_events_rx: Option<smol::channel::Receiver<(BlockId, String, Value)>>,
@@ -655,10 +670,103 @@ impl RoamingWorkspace {
             },
             views: BTreeMap::new(),
             local: ClientLocalViewState::default(),
+            zoomed_block: None,
+            pip_block: None,
+            revealed_header_block: None,
+            focus_history: Vec::new(),
+            focus_history_cursor: 0,
+            active_split_drag: None,
+            canvas_size: gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(800.)),
+            on_park_terminal: None,
             on_plugin_event: None,
             plugin_events_tx,
             plugin_events_rx: Some(plugin_events_rx),
         }
+    }
+
+    pub(crate) fn set_park_handler(&mut self, handler: ParkTerminalHandler) {
+        self.on_park_terminal = Some(handler);
+    }
+
+    pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.zoomed_block.is_some() {
+            self.zoomed_block = None;
+            cx.notify();
+            return false;
+        }
+        if self.views.len() <= 1 {
+            return false;
+        }
+        let target = self
+            .local
+            .focused_block
+            .filter(|id| self.views.contains_key(id))
+            .or_else(|| self.views.keys().next().copied());
+        self.zoomed_block = target;
+        cx.notify();
+        self.zoomed_block.is_some()
+    }
+
+    pub(crate) fn is_zoomed(&self) -> bool {
+        self.zoomed_block
+            .is_some_and(|id| self.views.contains_key(&id))
+    }
+
+    pub(crate) fn park_block(
+        &mut self,
+        block_id: BlockId,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<NextTerminal>> {
+        let terminal = match self.views.get(&block_id) {
+            Some(BlockView::Terminal { view }) => view.clone(),
+            _ => return None,
+        };
+        if self.zoomed_block == Some(block_id) {
+            self.zoomed_block = None;
+        }
+        self.close_block(block_id, cx);
+        Some(terminal)
+    }
+
+    pub(crate) fn restore_parked_terminal(
+        &mut self,
+        terminal: Entity<NextTerminal>,
+        axis: WireAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        let block_id = Uuid::new_v4();
+        let term_id = terminal
+            .read(cx)
+            .identity_live()
+            .unwrap_or(lyrel_wire::terminal::Terminal {
+                id: block_id,
+                generation: Uuid::new_v4(),
+            });
+        let block = Block::Terminal { terminal: term_id };
+        self.views.insert(
+            block_id,
+            BlockView::Terminal {
+                view: terminal.clone(),
+            },
+        );
+        self.layout.blocks.insert(block_id, block);
+        self.layout.root = Some(match self.layout.root.take() {
+            None => LayoutNode::Leaf { block_id },
+            Some(existing) => LayoutNode::Split {
+                axis,
+                ratio_bps: 5000,
+                first: Box::new(existing),
+                second: Box::new(LayoutNode::Leaf { block_id }),
+            },
+        });
+        self.layout.layout_rev += 1;
+        self.zoomed_block = None;
+        self.local.focused_block = Some(block_id);
+        let focus = terminal.read(cx).terminal_focus_handle();
+        window.focus(&focus, cx);
+        cx.notify();
+        block_id
     }
 
     pub(crate) fn mount_initial_terminal(
@@ -805,15 +913,12 @@ impl RoamingWorkspace {
         );
         self.views
             .insert(block_id, BlockView::Terminal { view: term });
+        let anchor = self.local.focused_block;
         self.layout.root = Some(match self.layout.root.take() {
-            Some(existing) => LayoutNode::Split {
-                axis,
-                ratio_bps: 5000,
-                first: Box::new(existing),
-                second: Box::new(LayoutNode::Leaf { block_id }),
-            },
+            Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
             None => LayoutNode::Leaf { block_id },
         });
+        self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
         cx.notify();
         block_id
@@ -824,6 +929,16 @@ impl RoamingWorkspace {
             return false;
         }
         self.layout.blocks.remove(&block_id);
+        if self.pip_block == Some(block_id) {
+            self.pip_block = None;
+        }
+        if self.revealed_header_block == Some(block_id) {
+            self.revealed_header_block = None;
+        }
+        self.focus_history.retain(|id| *id != block_id);
+        self.focus_history_cursor = self
+            .focus_history_cursor
+            .min(self.focus_history.len().saturating_sub(1));
         self.layout.root = self
             .layout
             .root
@@ -888,9 +1003,488 @@ impl RoamingWorkspace {
 
     pub(crate) fn focus_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) {
         if self.views.contains_key(&block_id) {
+            self.record_focus_visit(block_id);
             self.local.focused_block = Some(block_id);
             cx.notify();
         }
+    }
+
+    pub(crate) fn focus_block_in_window(
+        &mut self,
+        block_id: BlockId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_target = self.views.get(&block_id).map(|view| match view {
+            BlockView::Terminal { view } => Some(view.read(cx).terminal_focus_handle()),
+            _ => None,
+        });
+        if let Some(maybe_fh) = focus_target {
+            self.record_focus_visit(block_id);
+            self.local.focused_block = Some(block_id);
+            if let Some(fh) = maybe_fh {
+                window.focus(&fh, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn record_focus_visit(&mut self, block_id: BlockId) {
+        if self.focus_history.get(self.focus_history_cursor) == Some(&block_id) {
+            return;
+        }
+        if self.focus_history_cursor + 1 < self.focus_history.len() {
+            self.focus_history.truncate(self.focus_history_cursor + 1);
+        }
+        if self.focus_history.last() != Some(&block_id) {
+            self.focus_history.push(block_id);
+        }
+        self.focus_history_cursor = self.focus_history.len().saturating_sub(1);
+    }
+
+    pub(crate) fn navigate_focus_back(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        while self.focus_history_cursor > 0 {
+            self.focus_history_cursor -= 1;
+            let target = self.focus_history[self.focus_history_cursor];
+            if self.views.contains_key(&target) {
+                self.local.focused_block = Some(target);
+                if let Some(BlockView::Terminal { view }) = self.views.get(&target) {
+                    let fh = view.read(cx).terminal_focus_handle();
+                    window.focus(&fh, cx);
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn navigate_focus_forward(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        while self.focus_history_cursor + 1 < self.focus_history.len() {
+            self.focus_history_cursor += 1;
+            let target = self.focus_history[self.focus_history_cursor];
+            if self.views.contains_key(&target) {
+                self.local.focused_block = Some(target);
+                if let Some(BlockView::Terminal { view }) = self.views.get(&target) {
+                    let fh = view.read(cx).terminal_focus_handle();
+                    window.focus(&fh, cx);
+                }
+                cx.notify();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn reveal_focused_pane_header(&mut self, cx: &mut Context<Self>) {
+        let target = self
+            .local
+            .focused_block
+            .or_else(|| self.views.keys().next().copied());
+        self.revealed_header_block = if self.revealed_header_block == target {
+            None
+        } else {
+            target
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn all_terminals(&self) -> Vec<Entity<NextTerminal>> {
+        self.views
+            .values()
+            .filter_map(|v| match v {
+                BlockView::Terminal { view } => Some(view.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn restart_focused_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self
+            .local
+            .focused_block
+            .or_else(|| self.views.keys().next().copied())
+        else {
+            return false;
+        };
+        let (cwd, shell) = match self.views.get(&target) {
+            Some(BlockView::Terminal { view }) => {
+                let term = view.read(cx);
+                let cwd = term.cwd().cloned();
+                let shell = term
+                    .shell_name()
+                    .map(|s| (s.to_owned(), Vec::new()))
+                    .or_else(|| {
+                        cx.try_global::<lyrel_ui_base::config::Config>()
+                            .and_then(|c| {
+                                c.shell
+                                    .as_ref()
+                                    .map(|s| (s.program.clone(), s.args.clone()))
+                            })
+                    });
+                (cwd, shell)
+            }
+            _ => return false,
+        };
+        let launch = next_terminal::launch(cwd, shell);
+        let checker = self.local.draft_conflict_checker();
+        let fresh = cx.new(|cx| {
+            let mut t =
+                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+            t.set_draft_conflict_checker(checker);
+            t
+        });
+        let fh = fresh.read(cx).terminal_focus_handle();
+        self.views
+            .insert(target, BlockView::Terminal { view: fresh });
+        window.focus(&fh, cx);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn extract_focused_terminal_for_tab(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<NextTerminal>> {
+        if self.views.len() <= 1 {
+            return None;
+        }
+        let target = self
+            .local
+            .focused_block
+            .or_else(|| self.views.keys().next().copied())?;
+        self.park_block(target, cx)
+    }
+
+    pub(crate) fn toggle_pip_focused(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pip_block.is_some() {
+            return self.restore_pip(cx);
+        }
+        if self.views.len() <= 1 {
+            return false;
+        }
+        let Some(target) = self
+            .local
+            .focused_block
+            .filter(|id| self.views.contains_key(id))
+        else {
+            return false;
+        };
+        self.layout.root = self
+            .layout
+            .root
+            .take()
+            .and_then(|root| remove_block_from_node(root, target));
+        self.pip_block = Some(target);
+        if self.zoomed_block == Some(target) {
+            self.zoomed_block = None;
+        }
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn restore_pip(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pip_id) = self.pip_block.take() else {
+            return false;
+        };
+        if !self.views.contains_key(&pip_id) {
+            return false;
+        }
+        self.layout.root = Some(match self.layout.root.take() {
+            Some(existing) => LayoutNode::Split {
+                axis: WireAxis::Horizontal,
+                ratio_bps: 5500,
+                first: Box::new(existing),
+                second: Box::new(LayoutNode::Leaf { block_id: pip_id }),
+            },
+            None => LayoutNode::Leaf { block_id: pip_id },
+        });
+        self.local.focused_block = Some(pip_id);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn open_new_pip_terminal(
+        &mut self,
+        cwd: Option<PathBuf>,
+        shell: Option<(String, Vec<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        if self.pip_block.is_some() {
+            let _ = self.restore_pip(cx);
+        }
+        let block_id = Uuid::new_v4();
+        let launch = next_terminal::launch(cwd, shell);
+        let checker = self.local.draft_conflict_checker();
+        let terminal = cx.new(|cx| {
+            let mut view =
+                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+            view.set_draft_conflict_checker(checker);
+            view
+        });
+        let fh = terminal.read(cx).terminal_focus_handle();
+        window.focus(&fh, cx);
+        self.layout.blocks.insert(
+            block_id,
+            Block::Terminal {
+                terminal: lyrel_wire::terminal::Terminal {
+                    id: Uuid::new_v4(),
+                    generation: Uuid::new_v4(),
+                },
+            },
+        );
+        self.views
+            .insert(block_id, BlockView::Terminal { view: terminal });
+        self.pip_block = Some(block_id);
+        self.record_focus_visit(block_id);
+        self.local.focused_block = Some(block_id);
+        cx.notify();
+        block_id
+    }
+
+    pub(crate) fn focus_cycle_block(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self.leaf_order();
+        if ids.len() <= 1 {
+            return;
+        }
+        let current = self
+            .local
+            .focused_block
+            .and_then(|id| ids.iter().position(|k| *k == id))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % ids.len()
+        } else {
+            (current + ids.len() - 1) % ids.len()
+        };
+        self.focus_block_in_window(ids[next], window, cx);
+    }
+
+    pub(crate) fn leaf_order(&self) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        if let Some(root) = &self.layout.root {
+            collect_leaf_order(root, &mut out);
+        }
+        if out.is_empty() {
+            out.extend(self.views.keys().copied());
+        }
+        out
+    }
+
+    pub(crate) fn focus_direction(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(root) = &self.layout.root else {
+            return false;
+        };
+        let mut rects = Vec::new();
+        collect_leaf_rects(root, 0.0, 0.0, 1.0, 1.0, &mut rects);
+        if rects.len() <= 1 {
+            return false;
+        }
+        let current_id = self
+            .local
+            .focused_block
+            .or_else(|| rects.first().map(|r| r.0))
+            .unwrap();
+        let Some(&(_, cx0, cy0, cx1, cy1)) = rects.iter().find(|r| r.0 == current_id) else {
+            return false;
+        };
+        let cmx = (cx0 + cx1) * 0.5;
+        let cmy = (cy0 + cy1) * 0.5;
+        let mut best: Option<(BlockId, f32)> = None;
+        for &(id, x0, y0, x1, y1) in &rects {
+            if id == current_id {
+                continue;
+            }
+            let mx = (x0 + x1) * 0.5;
+            let my = (y0 + y1) * 0.5;
+            let valid = if dx < 0 {
+                x1 <= cx0 + 0.01 && (y0 < cy1 && y1 > cy0)
+            } else if dx > 0 {
+                x0 >= cx1 - 0.01 && (y0 < cy1 && y1 > cy0)
+            } else if dy < 0 {
+                y1 <= cy0 + 0.01 && (x0 < cx1 && x1 > cx0)
+            } else {
+                y0 >= cy1 - 0.01 && (x0 < cx1 && x1 > cx0)
+            };
+            if !valid {
+                continue;
+            }
+            let dist = (mx - cmx).hypot(my - cmy);
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((id, dist));
+            }
+        }
+        if let Some((target, _)) = best {
+            self.zoomed_block = None;
+            self.focus_block_in_window(target, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn best_fit_axis(&self) -> WireAxis {
+        let Some(root) = &self.layout.root else {
+            return WireAxis::Horizontal;
+        };
+        let mut rects = Vec::new();
+        collect_leaf_rects(root, 0.0, 0.0, 1.0, 1.0, &mut rects);
+        let target = self
+            .local
+            .focused_block
+            .or_else(|| rects.first().map(|r| r.0));
+        if let Some(id) = target
+            && let Some(&(_, x0, y0, x1, y1)) = rects.iter().find(|r| r.0 == id)
+        {
+            let w = (x1 - x0) * self.canvas_size.width.as_f32().max(1.0);
+            let h = (y1 - y0) * self.canvas_size.height.as_f32().max(1.0);
+            return if w >= h {
+                WireAxis::Horizontal
+            } else {
+                WireAxis::Vertical
+            };
+        }
+        WireAxis::Horizontal
+    }
+
+    pub(crate) fn resize_focused_pane(
+        &mut self,
+        axis: WireAxis,
+        delta_bps: i32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target) = self.local.focused_block else {
+            return false;
+        };
+        let Some(root) = self.layout.root.as_mut() else {
+            return false;
+        };
+        if resize_ancestor_split(root, target, axis, delta_bps) {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn swap_focused_pane(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        let ids = self.leaf_order();
+        if ids.len() <= 1 {
+            return false;
+        }
+        let Some(cur_id) = self.local.focused_block else {
+            return false;
+        };
+        let Some(idx) = ids.iter().position(|id| *id == cur_id) else {
+            return false;
+        };
+        let other_idx = if forward {
+            (idx + 1) % ids.len()
+        } else {
+            (idx + ids.len() - 1) % ids.len()
+        };
+        let other_id = ids[other_idx];
+        if let Some(root) = self.layout.root.as_mut() {
+            swap_leaf_ids(root, cur_id, other_id);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn has_running_terminal(&self, cx: &gpui_kit::App) -> bool {
+        self.views.values().any(|v| match v {
+            BlockView::Terminal { view } => view.read(cx).is_running(),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn park_focused_block(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<NextTerminal>> {
+        let target = self
+            .local
+            .focused_block
+            .or_else(|| self.views.keys().next().copied())?;
+        self.park_block(target, cx)
+    }
+
+    pub(crate) fn close_focused_block(&mut self, cx: &mut Context<Self>) -> bool {
+        let target = self
+            .local
+            .focused_block
+            .or_else(|| self.views.keys().next().copied());
+        match target {
+            Some(id) => self.close_block(id, cx),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.views.is_empty()
+    }
+
+    pub(crate) fn open_new_terminal_with_shell(
+        &mut self,
+        axis: WireAxis,
+        cwd: Option<PathBuf>,
+        shell: Option<(String, Vec<String>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        let block_id = Uuid::new_v4();
+        let launch = next_terminal::launch(cwd, shell);
+        let terminal = cx.new(|cx| {
+            let mut view =
+                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+            view.set_draft_conflict_checker(self.local.draft_conflict_checker());
+            view
+        });
+        let fh = terminal.read(cx).terminal_focus_handle();
+        window.focus(&fh, cx);
+        let wire_block = Block::Terminal {
+            terminal: lyrel_wire::terminal::Terminal {
+                id: Uuid::new_v4(),
+                generation: Uuid::new_v4(),
+            },
+        };
+        self.layout.blocks.insert(block_id, wire_block);
+        self.views
+            .insert(block_id, BlockView::Terminal { view: terminal });
+        let anchor = self.local.focused_block;
+        self.layout.root = Some(match self.layout.root.take() {
+            None => LayoutNode::Leaf { block_id },
+            Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
+        });
+        self.zoomed_block = None;
+        self.local.focused_block = Some(block_id);
+        cx.notify();
+        block_id
     }
 
     pub(crate) fn route(&self) -> &Route {
@@ -923,15 +1517,12 @@ impl RoamingWorkspace {
         self.wire_code_draft_subscription(&mut view, cx);
         self.layout.blocks.insert(block_id, block);
         self.views.insert(block_id, view);
+        let anchor = self.local.focused_block;
         self.layout.root = Some(match self.layout.root.take() {
-            Some(existing) => LayoutNode::Split {
-                axis,
-                ratio_bps,
-                first: Box::new(existing),
-                second: Box::new(LayoutNode::Leaf { block_id }),
-            },
+            Some(existing) => split_leaf_in_node(existing, anchor, axis, ratio_bps, block_id),
             None => LayoutNode::Leaf { block_id },
         });
+        self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
         cx.notify();
         block_id
@@ -1339,36 +1930,185 @@ impl RoamingWorkspace {
             .detach();
     }
 
-    fn render_node(&self, node: &LayoutNode, cx: &Context<Self>) -> AnyElement {
+    fn render_node(
+        &self,
+        node: &LayoutNode,
+        path: Vec<bool>,
+        span_x: f32,
+        span_y: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
         match node {
             LayoutNode::Leaf { block_id } => self.render_block(*block_id, cx),
             LayoutNode::Split {
                 axis,
+                ratio_bps,
                 first,
                 second,
-                ..
             } => {
-                let mut container = div().size_full().flex();
-                container = match axis {
-                    WireAxis::Horizontal => container.flex_row(),
-                    WireAxis::Vertical => container.flex_col(),
+                let frac = (f32::from((*ratio_bps).clamp(1500, 8500))) / 10_000.0;
+                let rest = (1.0 - frac).max(0.15);
+                let drag_path = path.clone();
+                let reset_path = path.clone();
+                let split_axis = *axis;
+                let initial_ratio = *ratio_bps;
+                let container_span = match split_axis {
+                    WireAxis::Horizontal => self.canvas_size.width.as_f32().max(1.0) * span_x,
+                    WireAxis::Vertical => self.canvas_size.height.as_f32().max(1.0) * span_y,
                 };
-                container
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.render_node(first, cx)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.render_node(second, cx)),
-                    )
-                    .into_any_element()
+                let sash_id = ElementId::Name(SharedString::from(format!(
+                    "split-sash-{}",
+                    path.iter()
+                        .map(|b| if *b { '1' } else { '0' })
+                        .collect::<String>()
+                )));
+                let divider = match split_axis {
+                    WireAxis::Horizontal => div()
+                        .id(sash_id)
+                        .flex_none()
+                        .w(gpui_kit::px(5.0))
+                        .h_full()
+                        .cursor_col_resize()
+                        .flex()
+                        .justify_center()
+                        .hover(|s| s.bg(theme.primary.opacity(0.18)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    if let Some(root) = this.layout.root.as_mut() {
+                                        set_split_ratio_at(root, &reset_path, 5000);
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                this.active_split_drag = Some((
+                                    drag_path.clone(),
+                                    split_axis,
+                                    ev.position.x.as_f32(),
+                                    container_span,
+                                    initial_ratio,
+                                ));
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(div().w(gpui_kit::px(1.0)).h_full().bg(theme.border)),
+                    WireAxis::Vertical => div()
+                        .id(sash_id)
+                        .flex_none()
+                        .h(gpui_kit::px(5.0))
+                        .w_full()
+                        .cursor_row_resize()
+                        .flex()
+                        .items_center()
+                        .hover(|s| s.bg(theme.primary.opacity(0.18)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    if let Some(root) = this.layout.root.as_mut() {
+                                        set_split_ratio_at(root, &reset_path, 5000);
+                                        cx.notify();
+                                    }
+                                    return;
+                                }
+                                this.active_split_drag = Some((
+                                    drag_path.clone(),
+                                    split_axis,
+                                    ev.position.y.as_f32(),
+                                    container_span,
+                                    initial_ratio,
+                                ));
+                                cx.stop_propagation();
+                            }),
+                        )
+                        .child(div().h(gpui_kit::px(1.0)).w_full().bg(theme.border)),
+                };
+                let mut left_path = path.clone();
+                left_path.push(false);
+                let mut right_path = path;
+                right_path.push(true);
+                match split_axis {
+                    WireAxis::Horizontal => div()
+                        .size_full()
+                        .flex()
+                        .flex_row()
+                        .child(
+                            div()
+                                .w(gpui_kit::relative(frac))
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_node(
+                                    first,
+                                    left_path,
+                                    span_x * frac,
+                                    span_y,
+                                    cx,
+                                )),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .w(gpui_kit::relative(rest))
+                                .h_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_node(
+                                    second,
+                                    right_path,
+                                    span_x * rest,
+                                    span_y,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                    WireAxis::Vertical => div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .h(gpui_kit::relative(frac))
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_node(
+                                    first,
+                                    left_path,
+                                    span_x,
+                                    span_y * frac,
+                                    cx,
+                                )),
+                        )
+                        .child(divider)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(gpui_kit::relative(rest))
+                                .w_full()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_node(
+                                    second,
+                                    right_path,
+                                    span_x,
+                                    span_y * rest,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element(),
+                }
             }
         }
     }
@@ -1376,15 +2116,18 @@ impl RoamingWorkspace {
     fn render_block(&self, block_id: BlockId, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let focused = self.local.focused_block == Some(block_id);
-        let border = if focused { theme.ring } else { theme.border };
+        let multiple = self.views.len() > 1;
+        let dim_inactive = multiple
+            && !focused
+            && cx
+                .try_global::<lyrel_ui_base::config::Config>()
+                .is_some_and(|c| c.dim_inactive_panes);
         let Some(view) = self.views.get(&block_id) else {
             return div()
                 .id(ElementId::Name(SharedString::from(format!(
                     "block-missing-{block_id}"
                 ))))
                 .size_full()
-                .border_1()
-                .border_color(border)
                 .child("Missing block")
                 .into_any_element();
         };
@@ -1448,8 +2191,8 @@ impl RoamingWorkspace {
                     container = container.child(
                         div()
                             .text_xs()
-                            .text_color(theme.info)
-                            .child(format!("AST ops: {}", structural_summary.join(" · "))),
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} structural changes", structural_summary.len())),
                     );
                 }
                 if !preview_lines.is_empty() {
@@ -1743,17 +2486,619 @@ impl RoamingWorkspace {
                 .into_any_element(),
         };
 
-        div()
+        let is_terminal = matches!(view, BlockView::Terminal { .. });
+        let terminal_entity = match view {
+            BlockView::Terminal { view } => Some(view.clone()),
+            _ => None,
+        };
+        let is_zoomed = self.zoomed_block == Some(block_id);
+        let can_zoom = self.views.len() > 1 || is_zoomed;
+        let is_pip = self.pip_block == Some(block_id);
+        let can_pip = self.views.len() > 1 || is_pip;
+        let ws_weak = cx.entity().downgrade();
+        let park_cb = self.on_park_terminal.clone();
+        let pane_group = SharedString::from(format!("pane-group-{block_id}"));
+        let cfg_opt = cx.try_global::<lyrel_ui_base::config::Config>();
+        let header_vis = cfg_opt
+            .map(|c| c.pane_header_visibility)
+            .unwrap_or_default();
+        let header_revealed = self.revealed_header_block == Some(block_id)
+            || matches!(
+                header_vis,
+                lyrel_foundation::core::config::PaneHeaderVisibility::Always
+            );
+        let allow_hover_reveal = !matches!(
+            header_vis,
+            lyrel_foundation::core::config::PaneHeaderVisibility::Hidden
+        );
+        let edge_highlight =
+            multiple && focused && cfg_opt.is_some_and(|c| c.active_pane_edge_highlight);
+        let edge_color = cfg_opt
+            .and_then(|c| c.active_pane_edge_color.as_deref())
+            .and_then(parse_hex_rgb)
+            .unwrap_or(theme.ring)
+            .opacity(
+                cfg_opt
+                    .map_or(0.65, |c| c.active_pane_edge_opacity)
+                    .clamp(0.1, 1.0),
+            );
+
+        let pane_actions_pill: Option<AnyElement> = if is_terminal {
+            let ws_for_menu = ws_weak.clone();
+            let term_for_menu = terminal_entity.clone();
+            let park_for_menu = park_cb.clone();
+            let btn = Button::new(ElementId::Name(SharedString::from(format!(
+                "pane-actions-{block_id}"
+            ))))
+            .ghost()
+            .xsmall()
+            .rounded_lg()
+            .bg(theme.popover.opacity(0.92))
+            .border_1()
+            .border_color(theme.border.opacity(0.55))
+            .opacity(if header_revealed { 1.0 } else { 0.0 })
+            .when(allow_hover_reveal, |b| {
+                b.group_hover(pane_group.clone(), |s| s.opacity(1.0))
+            })
+            .icon(
+                Icon::empty()
+                    .path("icons/ellipsis.svg")
+                    .size(px(12.))
+                    .text_color(theme.muted_foreground),
+            )
+            .accessibility_label(t(L10nKey::PaneMenuTitle))
+            .tooltip(t(L10nKey::PaneMenuTitle))
+            .dropdown_menu_with_anchor(
+                Anchor::TopRight,
+                move |menu, _window, _cx| {
+                    build_pane_popup_menu(
+                        menu,
+                        block_id,
+                        ws_for_menu.clone(),
+                        term_for_menu.clone(),
+                        park_for_menu.clone(),
+                        is_zoomed,
+                        can_zoom,
+                        is_pip,
+                        can_pip,
+                    )
+                },
+            );
+            Some(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "pane-actions-wrap-{block_id}"
+                    ))))
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(6.))
+                    .p(px(4.))
+                    .child(btn)
+                    .into_any_element(),
+            )
+        } else {
+            let ws_close = ws_weak.clone();
+            Some(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "block-close-{block_id}"
+                    ))))
+                    .role(Role::Button)
+                    .aria_label(t(L10nKey::AppMenuClosePaneTab))
+                    .absolute()
+                    .top(px(6.))
+                    .right(px(8.))
+                    .size(px(20.))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.muted))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = ws_close.update(cx, |this, cx| {
+                            this.close_block(block_id, cx);
+                        });
+                    })
+                    .child(
+                        Icon::empty()
+                            .path("icons/close.svg")
+                            .size(px(11.))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .into_any_element(),
+            )
+        };
+
+        let mut frame = div()
             .id(ElementId::Name(SharedString::from(format!(
                 "block-{block_id}"
             ))))
+            .group(pane_group)
+            .relative()
             .size_full()
-            .border_1()
-            .border_color(border)
+            .flex()
+            .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
+            .when(edge_highlight, |d| d.border_1().border_color(edge_color))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_block_in_window(block_id, window, cx);
+                }),
+            )
             .child(body)
-            .into_any_element()
+            .children(pane_actions_pill);
+        if dim_inactive {
+            frame = frame.opacity(0.76);
+        }
+        if is_terminal {
+            let ws_ctx = ws_weak;
+            let term_ctx = terminal_entity;
+            let park_ctx = park_cb;
+            return frame
+                .context_menu(move |menu, _window, _cx| {
+                    build_pane_popup_menu(
+                        menu,
+                        block_id,
+                        ws_ctx.clone(),
+                        term_ctx.clone(),
+                        park_ctx.clone(),
+                        is_zoomed,
+                        can_zoom,
+                        is_pip,
+                        can_pip,
+                    )
+                })
+                .into_any_element();
+        }
+        frame.into_any_element()
+    }
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<gpui_kit::Hsla> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(gpui_kit::rgb(val).into())
+}
+
+fn build_pane_popup_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    block_id: BlockId,
+    ws: gpui_kit::WeakEntity<RoamingWorkspace>,
+    term: Option<Entity<NextTerminal>>,
+    park_cb: Option<ParkTerminalHandler>,
+    is_zoomed: bool,
+    can_zoom: bool,
+    is_pip: bool,
+    can_pip: bool,
+) -> gpui_kit::component::menu::PopupMenu {
+    let term_copy = term.clone();
+    let term_paste = term.clone();
+    let term_find = term.clone();
+    let term_composer = term.clone();
+    let term_clear = term.clone();
+    let term_copy_cwd = term.clone();
+    let term_hib = term.clone();
+    let term_split_r = term.clone();
+    let term_split_d = term.clone();
+    let ws_split_r = ws.clone();
+    let ws_split_d = ws.clone();
+    let ws_zoom = ws.clone();
+    let ws_pip = ws.clone();
+    let ws_park = ws.clone();
+    let ws_restart = ws.clone();
+    let ws_close = ws;
+    let is_zh = lyrel_ui_base::i18n::current_language_code() == "zh-CN";
+
+    menu.min_w(px(210.))
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuCopy)).on_click(move |_, _window, cx| {
+                if let Some(term) = term_copy.as_ref()
+                    && let Some(text) = term.read(cx).selected_text(cx)
+                {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuPaste)).on_click(move |_, _window, cx| {
+                if let Some(term) = term_paste.as_ref() {
+                    term.update(cx, |t, cx| t.paste_from_clipboard(cx));
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuFind)).on_click(move |_, _window, cx| {
+                if let Some(term) = term_find.as_ref() {
+                    term.update(cx, |t, cx| t.toggle_find(cx));
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new(if is_zh {
+                "命令编辑器"
+            } else {
+                "Command Composer"
+            })
+            .on_click(move |_, _window, cx| {
+                if let Some(term) = term_composer.as_ref() {
+                    term.update(cx, |t, cx| t.toggle_cmd_editor(cx));
+                }
+            }),
+        )
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuClearScrollback)).on_click(
+                move |_, _window, cx| {
+                    if let Some(term) = term_clear.as_ref() {
+                        term.update(cx, |t, cx| t.clear_scrollback(cx));
+                    }
+                },
+            ),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuSplitRight))
+                .action(Box::new(SplitRight))
+                .on_click(move |_, window, cx| {
+                    let cwd = term_split_r
+                        .as_ref()
+                        .and_then(|t| t.read(cx).cwd().cloned());
+                    let shell = cx
+                        .try_global::<lyrel_ui_base::config::Config>()
+                        .and_then(|c| {
+                            c.shell
+                                .as_ref()
+                                .map(|s| (s.program.clone(), s.args.clone()))
+                        });
+                    let _ = ws_split_r.update(cx, |this, cx| {
+                        this.focus_block(block_id, cx);
+                        this.open_new_terminal_with_shell(
+                            WireAxis::Horizontal,
+                            cwd,
+                            shell,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuSplitDown))
+                .action(Box::new(SplitDown))
+                .on_click(move |_, window, cx| {
+                    let cwd = term_split_d
+                        .as_ref()
+                        .and_then(|t| t.read(cx).cwd().cloned());
+                    let shell = cx
+                        .try_global::<lyrel_ui_base::config::Config>()
+                        .and_then(|c| {
+                            c.shell
+                                .as_ref()
+                                .map(|s| (s.program.clone(), s.args.clone()))
+                        });
+                    let _ = ws_split_d.update(cx, |this, cx| {
+                        this.focus_block(block_id, cx);
+                        this.open_new_terminal_with_shell(
+                            WireAxis::Vertical,
+                            cwd,
+                            shell,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+        )
+        .item(
+            PopupMenuItem::new(if is_zoomed {
+                t(L10nKey::CmdZoomPane)
+            } else {
+                t(L10nKey::AppMenuZoomPane)
+            })
+            .action(Box::new(ToggleMaximizePane))
+            .disabled(!can_zoom)
+            .on_click(move |_, _window, cx| {
+                let _ = ws_zoom.update(cx, |this, cx| {
+                    this.focus_block(block_id, cx);
+                    this.toggle_zoom(cx);
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new(t(L10nKey::PanePark))
+                .disabled(park_cb.is_none())
+                .on_click(move |_, window, cx| {
+                    let parked = ws_park
+                        .update(cx, |this, cx| this.park_block(block_id, cx))
+                        .ok()
+                        .flatten();
+                    if let (Some(terminal), Some(cb)) = (parked, park_cb.as_ref()) {
+                        cb(terminal, window, cx);
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new(if is_pip {
+                if is_zh {
+                    "退出画中画"
+                } else {
+                    "Restore from PiP"
+                }
+            } else if is_zh {
+                "画中画悬浮"
+            } else {
+                "Picture-in-Picture"
+            })
+            .disabled(!can_pip)
+            .on_click(move |_, _window, cx| {
+                let _ = ws_pip.update(cx, |this, cx| {
+                    this.focus_block(block_id, cx);
+                    if is_pip {
+                        this.restore_pip(cx);
+                    } else {
+                        this.toggle_pip_focused(cx);
+                    }
+                });
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuCopyWorkingDirectory))
+                .action(Box::new(CopyWorkingDirectory))
+                .on_click(move |_, _window, cx| {
+                    if let Some(term) = term_copy_cwd.as_ref()
+                        && let Some(cwd) = term.read(cx).cwd()
+                    {
+                        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                            cwd.to_string_lossy().into_owned(),
+                        ));
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new(if is_zh {
+                "重启终端 Shell"
+            } else {
+                "Restart Shell"
+            })
+            .on_click(move |_, window, cx| {
+                let _ = ws_restart.update(cx, |this, cx| {
+                    this.focus_block(block_id, cx);
+                    this.restart_focused_terminal(window, cx);
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new(if is_zh {
+                "休眠 / 唤醒终端"
+            } else {
+                "Hibernate / Wake"
+            })
+            .on_click(move |_, _window, cx| {
+                if let Some(term) = term_hib.as_ref() {
+                    term.update(cx, |t, cx| {
+                        if t.is_hibernated() {
+                            t.wake(cx);
+                        } else {
+                            t.hibernate(cx);
+                        }
+                    });
+                }
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(t(L10nKey::AppMenuClosePaneTab)).on_click(move |_, _window, cx| {
+                let _ = ws_close.update(cx, |this, cx| {
+                    this.close_block(block_id, cx);
+                });
+            }),
+        )
+}
+
+fn split_leaf_in_node(
+    node: LayoutNode,
+    target: Option<BlockId>,
+    axis: WireAxis,
+    ratio_bps: u16,
+    new_block_id: BlockId,
+) -> LayoutNode {
+    fn try_split(
+        node: LayoutNode,
+        target: BlockId,
+        axis: WireAxis,
+        ratio_bps: u16,
+        new_block_id: BlockId,
+    ) -> (LayoutNode, bool) {
+        match node {
+            LayoutNode::Leaf { block_id } if block_id == target => (
+                LayoutNode::Split {
+                    axis,
+                    ratio_bps,
+                    first: Box::new(LayoutNode::Leaf { block_id }),
+                    second: Box::new(LayoutNode::Leaf {
+                        block_id: new_block_id,
+                    }),
+                },
+                true,
+            ),
+            LayoutNode::Leaf { block_id } => (LayoutNode::Leaf { block_id }, false),
+            LayoutNode::Split {
+                axis: a,
+                ratio_bps: r,
+                first,
+                second,
+            } => {
+                let (left, hit) = try_split(*first, target, axis, ratio_bps, new_block_id);
+                if hit {
+                    return (
+                        LayoutNode::Split {
+                            axis: a,
+                            ratio_bps: r,
+                            first: Box::new(left),
+                            second,
+                        },
+                        true,
+                    );
+                }
+                let (right, hit) = try_split(*second, target, axis, ratio_bps, new_block_id);
+                (
+                    LayoutNode::Split {
+                        axis: a,
+                        ratio_bps: r,
+                        first: Box::new(left),
+                        second: Box::new(right),
+                    },
+                    hit,
+                )
+            }
+        }
+    }
+    if let Some(target_id) = target {
+        let (updated, hit) = try_split(node, target_id, axis, ratio_bps, new_block_id);
+        if hit {
+            return updated;
+        }
+        return LayoutNode::Split {
+            axis,
+            ratio_bps,
+            first: Box::new(updated),
+            second: Box::new(LayoutNode::Leaf {
+                block_id: new_block_id,
+            }),
+        };
+    }
+    LayoutNode::Split {
+        axis,
+        ratio_bps,
+        first: Box::new(node),
+        second: Box::new(LayoutNode::Leaf {
+            block_id: new_block_id,
+        }),
+    }
+}
+
+fn set_split_ratio_at(node: &mut LayoutNode, path: &[bool], ratio_bps: u16) {
+    match (node, path.split_first()) {
+        (LayoutNode::Split { ratio_bps: r, .. }, None) => {
+            *r = ratio_bps.clamp(1500, 8500);
+        }
+        (LayoutNode::Split { first, second, .. }, Some((&go_right, rest))) => {
+            if go_right {
+                set_split_ratio_at(second, rest, ratio_bps);
+            } else {
+                set_split_ratio_at(first, rest, ratio_bps);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_leaf_order(node: &LayoutNode, out: &mut Vec<BlockId>) {
+    match node {
+        LayoutNode::Leaf { block_id } => out.push(*block_id),
+        LayoutNode::Split { first, second, .. } => {
+            collect_leaf_order(first, out);
+            collect_leaf_order(second, out);
+        }
+    }
+}
+
+fn collect_leaf_rects(
+    node: &LayoutNode,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    out: &mut Vec<(BlockId, f32, f32, f32, f32)>,
+) {
+    match node {
+        LayoutNode::Leaf { block_id } => out.push((*block_id, x0, y0, x1, y1)),
+        LayoutNode::Split {
+            axis,
+            ratio_bps,
+            first,
+            second,
+        } => {
+            let frac = (f32::from((*ratio_bps).clamp(1500, 8500))) / 10_000.0;
+            match axis {
+                WireAxis::Horizontal => {
+                    let mid = x0 + (x1 - x0) * frac;
+                    collect_leaf_rects(first, x0, y0, mid, y1, out);
+                    collect_leaf_rects(second, mid, y0, x1, y1, out);
+                }
+                WireAxis::Vertical => {
+                    let mid = y0 + (y1 - y0) * frac;
+                    collect_leaf_rects(first, x0, y0, x1, mid, out);
+                    collect_leaf_rects(second, x0, mid, x1, y1, out);
+                }
+            }
+        }
+    }
+}
+
+fn contains_leaf(node: &LayoutNode, target: BlockId) -> bool {
+    match node {
+        LayoutNode::Leaf { block_id } => *block_id == target,
+        LayoutNode::Split { first, second, .. } => {
+            contains_leaf(first, target) || contains_leaf(second, target)
+        }
+    }
+}
+
+fn resize_ancestor_split(
+    node: &mut LayoutNode,
+    target: BlockId,
+    axis: WireAxis,
+    delta_bps: i32,
+) -> bool {
+    match node {
+        LayoutNode::Leaf { .. } => false,
+        LayoutNode::Split {
+            axis: a,
+            ratio_bps,
+            first,
+            second,
+        } => {
+            let in_first = contains_leaf(first, target);
+            let in_second = !in_first && contains_leaf(second, target);
+            if !in_first && !in_second {
+                return false;
+            }
+            if (in_first && resize_ancestor_split(first, target, axis, delta_bps))
+                || (in_second && resize_ancestor_split(second, target, axis, delta_bps))
+            {
+                return true;
+            }
+            if *a == axis {
+                let signed = if in_first { delta_bps } else { -delta_bps };
+                let next = (i32::from(*ratio_bps) + signed).clamp(1500, 8500) as u16;
+                *ratio_bps = next;
+                return true;
+            }
+            false
+        }
+    }
+}
+
+fn swap_leaf_ids(node: &mut LayoutNode, a: BlockId, b: BlockId) {
+    match node {
+        LayoutNode::Leaf { block_id } => {
+            if *block_id == a {
+                *block_id = b;
+            } else if *block_id == b {
+                *block_id = a;
+            }
+        }
+        LayoutNode::Split { first, second, .. } => {
+            swap_leaf_ids(first, a, b);
+            swap_leaf_ids(second, a, b);
+        }
     }
 }
 
@@ -1791,10 +3136,142 @@ fn remove_block_from_node(node: LayoutNode, target: BlockId) -> Option<LayoutNod
 impl Render for RoamingWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_plugin_event_loop(window, cx);
-        let Some(root) = &self.layout.root else {
-            return div().size_full().into_any_element();
+        let content = if let Some(zoomed) = self.zoomed_block
+            && self.views.contains_key(&zoomed)
+        {
+            self.render_block(zoomed, cx)
+        } else if let Some(root) = &self.layout.root {
+            self.render_node(root, Vec::new(), 1.0, 1.0, cx)
+        } else {
+            div().size_full().into_any_element()
         };
-        self.render_node(root, cx)
+        let pip_overlay = self
+            .pip_block
+            .filter(|id| self.views.contains_key(id))
+            .map(|pip_id| {
+                let theme = cx.theme();
+                let title = match self.views.get(&pip_id) {
+                    Some(BlockView::Terminal { view }) => view.read(cx).title().to_owned(),
+                    _ => "PiP".to_owned(),
+                };
+                div()
+                    .id("roaming-pip-overlay")
+                    .absolute()
+                    .bottom(px(14.))
+                    .right(px(16.))
+                    .w(px(380.))
+                    .h(px(240.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.ring)
+                    .bg(theme.popover)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(24.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .bg(theme.secondary)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_color(theme.foreground)
+                                    .child(format!("PiP · {title}")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("roaming-pip-restore")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("⤢")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.restore_pip(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("roaming-pip-close")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.close_block(pip_id, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(self.render_block(pip_id, cx)),
+                    )
+                    .into_any_element()
+            });
+        let weak = cx.weak_entity();
+        div()
+            .id("roaming-workspace-canvas")
+            .relative()
+            .size_full()
+            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+                let Some((ref path, axis, start_pos, span, initial_ratio)) = this.active_split_drag
+                else {
+                    return;
+                };
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.active_split_drag = None;
+                    return;
+                }
+                let cur = match axis {
+                    WireAxis::Horizontal => ev.position.x.as_f32(),
+                    WireAxis::Vertical => ev.position.y.as_f32(),
+                };
+                let delta_bps = (((cur - start_pos) / span.max(1.0)) * 10_000.0).round() as i32;
+                let next_ratio = (i32::from(initial_ratio) + delta_bps).clamp(1500, 8500) as u16;
+                let path = path.clone();
+                if let Some(root) = this.layout.root.as_mut() {
+                    set_split_ratio_at(root, &path, next_ratio);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.active_split_drag = None;
+                }),
+            )
+            .child(
+                gpui_kit::canvas(
+                    move |bounds, _, cx| {
+                        let size = bounds.size;
+                        let _ = weak.update(cx, |this, _| {
+                            if (this.canvas_size.width - size.width).abs() > gpui_kit::px(1.)
+                                || (this.canvas_size.height - size.height).abs() > gpui_kit::px(1.)
+                            {
+                                this.canvas_size = size;
+                            }
+                        });
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(content)
+            .children(pip_overlay)
+            .into_any_element()
     }
 }
 

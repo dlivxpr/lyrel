@@ -11,7 +11,8 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div,
 };
 use lyrel_foundation::host::{Entry, SharedHost};
 
@@ -40,7 +41,10 @@ pub(crate) struct SftpPanel {
     local_entries: Vec<Entry>,
     remote_entries: Vec<Entry>,
     remote_path_input: Entity<InputState>,
+    new_folder_input: Entity<InputState>,
+    creating_remote_folder: bool,
     _remote_path_sub: Subscription,
+    _new_folder_sub: Subscription,
     transfers: Vec<TransferRecord>,
     status_message: Option<String>,
 }
@@ -73,6 +77,34 @@ impl SftpPanel {
             },
         );
 
+        let new_folder_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("New remote folder name..."));
+        let new_folder_sub = cx.subscribe_in(
+            &new_folder_input,
+            window,
+            |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    let name = input.read(cx).value().trim().to_string();
+                    this.creating_remote_folder = false;
+                    if !name.is_empty() {
+                        let target = this.remote_host.join(&this.remote_dir, &name);
+                        let rh = this.remote_host.clone();
+                        match crate::ui::off_ui_thread(move || rh.create_dir(&target, true)) {
+                            Ok(()) => {
+                                this.status_message = Some(format!("Created {name}"));
+                                this.refresh(cx);
+                            }
+                            Err(e) => {
+                                this.status_message = Some(format!("mkdir failed: {e}"));
+                                cx.notify();
+                            }
+                        }
+                    }
+                    input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                }
+            },
+        );
+
         let mut panel = Self {
             local_host,
             remote_host,
@@ -81,7 +113,10 @@ impl SftpPanel {
             local_entries: Vec::new(),
             remote_entries: Vec::new(),
             remote_path_input,
+            new_folder_input,
+            creating_remote_folder: false,
             _remote_path_sub: remote_path_sub,
+            _new_folder_sub: new_folder_sub,
             transfers: Vec::new(),
             status_message: None,
         };
@@ -101,6 +136,17 @@ impl SftpPanel {
         self.remote_path_input.update(cx, |input, cx| {
             input.set_value(remote_dir.to_string_lossy().into_owned(), window, cx);
         });
+        self.refresh(cx);
+    }
+
+    pub(crate) fn set_remote_host_without_window(
+        &mut self,
+        remote_host: SharedHost,
+        remote_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_host = remote_host;
+        self.remote_dir = remote_dir;
         self.refresh(cx);
     }
 
@@ -125,18 +171,26 @@ impl SftpPanel {
     ) -> std::io::Result<TransferRecord> {
         let src = self.local_host.join(&self.local_dir, local_name);
         let dst = self.remote_host.join(&self.remote_dir, local_name);
-        let bytes = self.local_host.read_file(&src, 64 * 1024 * 1024)?;
-        self.remote_host.write_file(&dst, &bytes)?;
+        let lh = self.local_host.clone();
+        let rh = self.remote_host.clone();
+        let src_c = src.clone();
+        let dst_c = dst.clone();
+        let len = crate::ui::off_ui_thread(move || {
+            let bytes = lh.read_file(&src_c, 64 * 1024 * 1024)?;
+            let n = bytes.len();
+            rh.write_file(&dst_c, &bytes)?;
+            Ok::<usize, std::io::Error>(n)
+        })?;
         let record = TransferRecord {
             direction: TransferDirection::Upload,
             source: src,
             destination: dst,
-            bytes: bytes.len(),
-            status: "Completed".into(),
+            bytes: len,
+            status: "已完成".into(),
         };
         self.transfers.insert(0, record.clone());
         self.transfers.truncate(32);
-        self.status_message = Some(format!("Uploaded {local_name} ({} B)", record.bytes));
+        self.status_message = Some(format!("已上传 {local_name} ({} B)", record.bytes));
         self.refresh(cx);
         Ok(record)
     }
@@ -149,18 +203,26 @@ impl SftpPanel {
     ) -> std::io::Result<TransferRecord> {
         let src = self.remote_host.join(&self.remote_dir, remote_name);
         let dst = self.local_host.join(&self.local_dir, remote_name);
-        let bytes = self.remote_host.read_file(&src, 64 * 1024 * 1024)?;
-        self.local_host.write_file(&dst, &bytes)?;
+        let lh = self.local_host.clone();
+        let rh = self.remote_host.clone();
+        let src_c = src.clone();
+        let dst_c = dst.clone();
+        let len = crate::ui::off_ui_thread(move || {
+            let bytes = rh.read_file(&src_c, 64 * 1024 * 1024)?;
+            let n = bytes.len();
+            lh.write_file(&dst_c, &bytes)?;
+            Ok::<usize, std::io::Error>(n)
+        })?;
         let record = TransferRecord {
             direction: TransferDirection::Download,
             source: src,
             destination: dst,
-            bytes: bytes.len(),
-            status: "Completed".into(),
+            bytes: len,
+            status: "已完成".into(),
         };
         self.transfers.insert(0, record.clone());
         self.transfers.truncate(32);
-        self.status_message = Some(format!("Downloaded {remote_name} ({} B)", record.bytes));
+        self.status_message = Some(format!("已下载 {remote_name} ({} B)", record.bytes));
         self.refresh(cx);
         Ok(record)
     }
@@ -172,7 +234,10 @@ impl SftpPanel {
 }
 
 fn read_sorted(host: &SharedHost, dir: &Path) -> Vec<Entry> {
-    let mut entries = host.read_dir(dir, None).unwrap_or_default();
+    let host = host.clone();
+    let dir = dir.to_path_buf();
+    let mut entries =
+        crate::ui::off_ui_thread(move || host.read_dir(&dir, None).unwrap_or_default());
     entries.sort_by(|a, b| {
         b.is_dir.cmp(&a.is_dir).then_with(|| {
             a.name
@@ -217,64 +282,204 @@ impl Render for SftpPanel {
                     .child("↻"),
             );
 
-        let mut remote_list = div().flex().flex_col().gap_0p5().p_2().child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("Remote ({})", self.remote_dir.display())),
-        );
-        for (idx, entry) in self.remote_entries.iter().take(40).enumerate() {
+        let is_zh = lyrel_ui_base::i18n::current_language_code() == "zh-CN";
+        let mut remote_list = div()
+            .id("sftp-remote-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2()
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(format!(
+                                "{} ({})",
+                                if is_zh { "远端" } else { "Remote" },
+                                self.remote_dir.display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id("sftp-remote-mkdir")
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.creating_remote_folder =
+                                                !this.creating_remote_folder;
+                                            if this.creating_remote_folder {
+                                                this.new_folder_input.update(cx, |i, cx| {
+                                                    i.focus(window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("+ 📁"),
+                            )
+                            .child(
+                                div()
+                                    .id("sftp-remote-up")
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            if let Some(parent) = this.remote_dir.parent() {
+                                                this.remote_dir = parent.to_path_buf();
+                                                let next =
+                                                    this.remote_dir.to_string_lossy().into_owned();
+                                                this.remote_path_input.update(cx, |inp, cx| {
+                                                    inp.set_value(next, window, cx);
+                                                });
+                                                this.refresh(cx);
+                                            }
+                                        }),
+                                    )
+                                    .child(".."),
+                            ),
+                    ),
+            );
+        if self.creating_remote_folder {
+            remote_list = remote_list.child(
+                div()
+                    .flex_none()
+                    .py_1()
+                    .child(Input::new(&self.new_folder_input)),
+            );
+        }
+        for (idx, entry) in self.remote_entries.iter().enumerate() {
             let name = entry.name.clone();
+            let name_del = entry.name.clone();
             let is_dir = entry.is_dir;
             remote_list = remote_list.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "sftp-remote-{idx}"
                     ))))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .text_xs()
                     .py_0p5()
-                    .child(format!(
+                    .child(div().flex_1().min_w_0().truncate().child(format!(
                         "{} {}",
                         if is_dir { "📁" } else { "📄" },
                         entry.name
-                    ))
+                    )))
                     .child(
                         div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "sftp-dl-{idx}"
-                            ))))
-                            .px_1p5()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    if is_dir {
-                                        this.remote_dir =
-                                            this.remote_host.join(&this.remote_dir, &name);
-                                        let next = this.remote_dir.to_string_lossy().into_owned();
-                                        this.remote_path_input.update(cx, |inp, cx| {
-                                            inp.set_value(next, window, cx);
-                                        });
-                                        this.refresh(cx);
-                                    } else if let Err(err) = this.download_file(&name, cx) {
-                                        this.status_message =
-                                            Some(format!("Download error: {err}"));
-                                        cx.notify();
-                                    }
-                                }),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "sftp-dl-{idx}"
+                                    ))))
+                                    .px_1p5()
+                                    .rounded_sm()
+                                    .bg(theme.secondary)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            if is_dir {
+                                                this.remote_dir =
+                                                    this.remote_host.join(&this.remote_dir, &name);
+                                                let next =
+                                                    this.remote_dir.to_string_lossy().into_owned();
+                                                this.remote_path_input.update(cx, |inp, cx| {
+                                                    inp.set_value(next, window, cx);
+                                                });
+                                                this.refresh(cx);
+                                            } else if let Err(err) = this.download_file(&name, cx) {
+                                                this.status_message =
+                                                    Some(format!("Download error: {err}"));
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(if is_dir {
+                                        if is_zh { "打开" } else { "Open" }
+                                    } else if is_zh {
+                                        "↓ 下载"
+                                    } else {
+                                        "↓ Pull"
+                                    }),
                             )
-                            .child(if is_dir { "Open" } else { "↓ Pull" }),
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "sftp-rm-{idx}"
+                                    ))))
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .hover(|s| s.text_color(theme.danger))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            let target =
+                                                this.remote_host.join(&this.remote_dir, &name_del);
+                                            let rh = this.remote_host.clone();
+                                            match crate::ui::off_ui_thread(move || {
+                                                rh.remove(&target, is_dir)
+                                            }) {
+                                                Ok(()) => {
+                                                    this.status_message =
+                                                        Some(format!("Removed {name_del}"));
+                                                    this.refresh(cx);
+                                                }
+                                                Err(e) => {
+                                                    this.status_message =
+                                                        Some(format!("Remove error: {e}"));
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }),
+                                    )
+                                    .child("×"),
+                            ),
                     ),
             );
         }
 
         let mut local_list = div()
+            .id("sftp-local-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_0p5()
@@ -283,27 +488,62 @@ impl Render for SftpPanel {
             .border_color(theme.border)
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Local ({})", self.local_dir.display())),
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .truncate()
+                            .child(format!(
+                                "{} ({})",
+                                if is_zh { "本地" } else { "Local" },
+                                self.local_dir.display()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("sftp-local-up")
+                            .px_1p5()
+                            .rounded_sm()
+                            .bg(theme.secondary)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(parent) = this.local_dir.parent() {
+                                        this.local_dir = parent.to_path_buf();
+                                        this.refresh(cx);
+                                    }
+                                }),
+                            )
+                            .child(".."),
+                    ),
             );
-        for (idx, entry) in self.local_entries.iter().take(20).enumerate() {
-            if entry.is_dir {
-                continue;
-            }
+        for (idx, entry) in self.local_entries.iter().enumerate() {
             let name = entry.name.clone();
+            let is_dir = entry.is_dir;
             local_list = local_list.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "sftp-local-{idx}"
                     ))))
+                    .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .text_xs()
                     .py_0p5()
-                    .child(format!("📄 {}", entry.name))
+                    .child(div().flex_1().min_w_0().truncate().child(if is_dir {
+                        format!("📁 {}", entry.name)
+                    } else {
+                        format!("📄 {}", entry.name)
+                    }))
                     .child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -316,13 +556,23 @@ impl Render for SftpPanel {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this.upload_file(&name, cx) {
-                                        this.status_message = Some(format!("Upload error: {err}"));
+                                    if is_dir {
+                                        this.local_dir =
+                                            this.local_host.join(&this.local_dir, &name);
+                                        this.refresh(cx);
+                                    } else if let Err(err) = this.upload_file(&name, cx) {
+                                        this.status_message = Some(format!("上传失败：{err}"));
                                         cx.notify();
                                     }
                                 }),
                             )
-                            .child("↑ Push"),
+                            .child(if is_dir {
+                                if is_zh { "打开" } else { "Open" }
+                            } else if is_zh {
+                                "↑ 上传"
+                            } else {
+                                "↑ Push"
+                            }),
                     ),
             );
         }

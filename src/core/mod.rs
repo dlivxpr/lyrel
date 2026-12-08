@@ -1,6 +1,10 @@
 //! GUI-side core adapters and explicitly named shared core modules.
 
-pub use lyrel_foundation::core::shell_quote;
+#[allow(unused_imports)]
+pub use lyrel_foundation::core::{
+    agent_history, agent_hooks, cli_agent, git, group_key, machine, proc, shell_quote, shells,
+    ssh_profile, window_state, worktree,
+};
 
 pub mod cli_install;
 pub mod crash;

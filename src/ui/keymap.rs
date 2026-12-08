@@ -1,13 +1,10 @@
-#[cfg(test)]
-use gpui_kit::Modifiers;
-use gpui_kit::{App, Global, KeyBinding, Keystroke};
+use gpui_kit::{App, Global, KeyBinding, Keystroke, Modifiers};
 
 use crate::ui::theme::set_menus;
 use lyrel_foundation::core::config::KeybindingOverride;
 pub(crate) use lyrel_terminal::clipboard::{ClearScrollback, PasteText};
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
-#[cfg(test)]
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
 
 gpui_kit::actions!(
@@ -26,8 +23,7 @@ gpui_kit::actions!(
     ]
 );
 
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum CommandGroup {
     Application,
     TabsPanes,
@@ -39,8 +35,22 @@ pub(crate) enum CommandGroup {
     Git,
 }
 
-#[cfg(test)]
-fn humanize_action(action: &str) -> String {
+impl CommandGroup {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Application => t(L10nKey::CmdGroupApplication),
+            Self::TabsPanes => t(L10nKey::CmdGroupTabsPanes),
+            Self::Workspaces => t(L10nKey::CmdGroupWorkspaces),
+            Self::Agents => t(L10nKey::CmdGroupAgents),
+            Self::Terminal => t(L10nKey::CmdGroupTerminal),
+            Self::View => t(L10nKey::CmdGroupView),
+            Self::Ssh => t(L10nKey::CmdGroupSsh),
+            Self::Git => t(L10nKey::CmdGroupGit),
+        }
+    }
+}
+
+pub(crate) fn humanize_action(action: &str) -> String {
     let mut out = String::with_capacity(action.len() + 4);
     for (idx, ch) in action.chars().enumerate() {
         if idx > 0 && ch.is_uppercase() {
@@ -1131,7 +1141,6 @@ fn shipped_bindings() -> Vec<(&'static str, &'static str)> {
 /// palette and the docs ("Toggle Maximize Pane" for what everything else calls
 /// Zoom Pane). This routes both the name and the section through the strings
 /// the rest of the app already uses.
-#[cfg(test)]
 pub(crate) fn action_entry(action: &str) -> (CommandGroup, String) {
     authored_entry(action).unwrap_or_else(|| {
         // An action with no entry still renders, under Application and with its
@@ -1142,7 +1151,6 @@ pub(crate) fn action_entry(action: &str) -> (CommandGroup, String) {
     })
 }
 
-#[cfg(test)]
 fn authored_entry(action: &str) -> Option<(CommandGroup, String)> {
     // The numbered families are one row each in nine copies; a templated label
     // beats nine hand-written strings per locale.
@@ -1886,7 +1894,6 @@ fn tmux_preset(prefix: &str) -> Vec<(String, String)> {
     .collect()
 }
 
-#[cfg(test)]
 pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
     effective_bindings(cx)
         .into_iter()
@@ -1895,7 +1902,6 @@ pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-#[cfg(test)]
 pub(crate) fn tab_badge_hold(cx: &App) -> Option<Modifiers> {
     let spec = effective_key("ActivateTab1", cx)?;
     let mut chords = spec.split_whitespace();
@@ -2071,12 +2077,10 @@ pub(crate) fn same_chord(a: &str, b: &str) -> bool {
         || (folded_a.is_some() && folded_a == folded_b)
 }
 
-#[cfg(test)]
 pub(crate) fn key_chords(spec: &str) -> Vec<Vec<String>> {
     spec.split_whitespace().map(key_tokens).collect()
 }
 
-#[cfg(test)]
 pub(crate) fn key_tokens(spec: &str) -> Vec<String> {
     #[cfg(target_os = "macos")]
     const MODS: [(&str, &str); 6] = [
@@ -2125,7 +2129,6 @@ pub(crate) fn key_tokens(spec: &str) -> Vec<String> {
     tokens
 }
 
-#[cfg(test)]
 fn key_glyph(key: &str) -> String {
     match key {
         // The glyph every hint in the app already draws for Return; this one
@@ -2427,6 +2430,10 @@ fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
         "Quit" => load_binding(keystroke, Quit, None, cx),
         _ => return None,
     })
+}
+
+pub(crate) fn action_by_name(action: &str, cx: &App) -> Option<Box<dyn gpui_kit::Action>> {
+    make_binding(action, "enter", cx).map(|b| b.action().boxed_clone())
 }
 
 #[cfg(test)]

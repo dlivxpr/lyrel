@@ -173,6 +173,8 @@ objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "WKOpenPanelParameters",
 ] }
 block2 = "0.6"
+raw-window-handle = "0.6"
+core-foundation = "0.10.1"
 objc2 = { version = "0.6.5", features = ["disable-encoding-assertions"] }
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSResponder", "NSAppearance", "NSGraphics", "NSImage", "NSBitmapImageRep", "NSMenu", "NSMenuItem", "NSDockTile", "NSView", "NSWindow"] }
 # NSData feeds the runtime Dock icon for bare (non-bundled) binaries — see
