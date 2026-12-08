@@ -375,13 +375,27 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                     if let Some(scope) = lyrel_wire::methods::required_scope_for_command(&command)
                         && !allowed_scopes.contains(&scope)
                     {
-                        reply = Some(Control::Reply(Runtime::error(
-                            "PermissionDenied",
-                            format!(
-                                "connection does not hold required permission scope '{}'",
-                                scope.as_str()
-                            ),
-                        )));
+                        reply = Some(if let Command::Host(ref req) = command {
+                            Control::Host {
+                                result: Err(lyrel_wire::push::HostRpcError {
+                                    kind: lyrel_wire::push::HostRpcErrorKind::PermissionDenied,
+                                    message: format!(
+                                        "host op `{}` requires '{}' scope",
+                                        req.op_name(),
+                                        scope.as_str()
+                                    ),
+                                }),
+                                bulk_bytes: None,
+                            }
+                        } else {
+                            Control::Reply(Runtime::error(
+                                "PermissionDenied",
+                                format!(
+                                    "connection does not hold required permission scope '{}'",
+                                    scope.as_str()
+                                ),
+                            ))
+                        });
                         continue;
                     }
                     match command {
@@ -834,7 +848,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 bytes_download = None;
                             }
                         }
-                        Command::Host { op, params } => {
+                        Command::Host(req) => {
                             if download.is_some() || bytes_download.is_some() {
                                 reply = Some(Control::Host {
                                     result: Err(lyrel_wire::push::HostRpcError {
@@ -843,47 +857,40 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     }),
                                     bulk_bytes: None,
                                 });
-                            } else if op == "terminal_list_info" {
-                                if !allowed_scopes.contains(&PermissionScope::ReadStatus) {
-                                    reply = Some(Control::Host {
-                                        result: Err(lyrel_wire::push::HostRpcError {
-                                            kind: lyrel_wire::push::HostRpcErrorKind::PermissionDenied,
-                                            message: "host op `terminal_list_info` requires ReadStatus scope".into(),
-                                        }),
-                                        bulk_bytes: None,
-                                    });
-                                } else {
-                                    let handles: Vec<_> = runtime
-                                        .terminals
-                                        .lock()
-                                        .unwrap()
-                                        .values()
-                                        .cloned()
-                                        .collect();
-                                    let mut infos = Vec::with_capacity(handles.len());
-                                    for handle in handles {
-                                        let local = handle.lock().unwrap();
-                                        let alive = !local.closed
-                                            && matches!(
-                                                local.process,
-                                                lyrel_wire::terminal::Process::Running { .. }
-                                            );
-                                        infos.push(serde_json::json!({
-                                            "id": local.entry.terminal.id,
-                                            "generation": local.entry.terminal.generation,
-                                            "cwd": local.entry.cwd,
-                                            "disk_history": local.entry.disk_history,
-                                            "alive": alive,
-                                        }));
-                                    }
-                                    reply = Some(Control::Host {
-                                        result: Ok(serde_json::Value::Array(infos)),
-                                        bulk_bytes: None,
+                            } else if matches!(req, lyrel_wire::host::HostRequest::TerminalListInfo)
+                            {
+                                let handles: Vec<_> = runtime
+                                    .terminals
+                                    .lock()
+                                    .unwrap()
+                                    .values()
+                                    .cloned()
+                                    .collect();
+                                let mut infos = Vec::with_capacity(handles.len());
+                                for handle in handles {
+                                    let local = handle.lock().unwrap();
+                                    let alive = !local.closed
+                                        && matches!(
+                                            local.process,
+                                            lyrel_wire::terminal::Process::Running { .. }
+                                        );
+                                    infos.push(lyrel_wire::host::TerminalListInfo {
+                                        id: local.entry.terminal.id,
+                                        generation: local.entry.terminal.generation,
+                                        cwd: local.entry.cwd.clone(),
+                                        disk_history: local.entry.disk_history,
+                                        alive,
                                     });
                                 }
+                                reply = Some(Control::Host {
+                                    result: Ok(lyrel_wire::host::HostResponse::TerminalListInfo(
+                                        infos,
+                                    )),
+                                    bulk_bytes: None,
+                                });
                             } else {
                                 let (result, bulk) =
-                                    runtime.host_rpc.dispatch(&op, params, &allowed_scopes);
+                                    runtime.host_rpc.dispatch(req, &allowed_scopes);
                                 let bulk_bytes = bulk.as_ref().map(Vec::len);
                                 if let Some(data) = bulk
                                     && !data.is_empty()

@@ -771,12 +771,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             | ClientRequest::Shutdown
             | ClientRequest::File(_) => "terminal.open",
         },
-        Command::Host { op, .. } => match op.as_str() {
-            "write_file" | "create_file_new" | "create_dir" | "rename" | "remove" | "copy_path" => {
-                "terminal.open"
-            }
-            _ => "api.list",
-        },
+        Command::Host(req) => return Some(req.required_scope()),
         Command::SubscribeAppEvents | Command::UnsubscribeAppEvents | Command::RuntimeStatus => {
             "api.list"
         }

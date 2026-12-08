@@ -34,7 +34,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+pub use lyrel_wire::host::{
+    SqliteCellRead, SqliteColumns, SqliteObject, SqliteObjectKind, SqliteOpened, SqlitePage,
+    SqliteQuery, SqliteReply, SqliteRequest, SqliteValue,
+};
 
 /// Rows in one page. Glim's `reader-limits.json` value.
 pub const PAGE_ROWS: u64 = 500;
@@ -60,17 +63,6 @@ pub const VIEW_IDLE: Duration = Duration::from_secs(30);
 pub const VIEW_MAX_AGE: Duration = Duration::from_secs(180);
 /// Read views one process-wide service keeps open at once.
 pub const MAX_VIEWS: usize = 64;
-
-/// Which cell a read view returns and the byte window of the value: `row` and
-/// `column` select the cell; `offset` and `max_bytes` bound the chunk TEXT
-/// and BLOB values return (INTEGER and REAL ignore the window).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SqliteCellRead {
-    pub row: u32,
-    pub column: u32,
-    pub offset: u64,
-    pub max_bytes: u64,
-}
 
 /// The read-only SQLite browsing engine a full local Host carries.
 ///
@@ -103,183 +95,6 @@ pub trait SqliteEngine: Send + Sync {
     /// Close a read view early. Unknown ids are already closed; this must not
     /// block the caller and must never be a write.
     fn close(&self, view: u64);
-}
-
-/// The objects a SQLite schema can expose for browsing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqliteObjectKind {
-    Table,
-    View,
-}
-
-/// One table or view, with the SQL definition SQLite stores for it.
-///
-/// `sql` is empty for an implicit object such as `sqlite_sequence`; it is the
-/// definition as stored, not a reconstruction.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteObject {
-    pub name: String,
-    pub kind: SqliteObjectKind,
-    pub sql: String,
-}
-
-/// One opened read view and the schema it sees.
-///
-/// `view` is opaque and scoped to the Host service that opened it. The schema
-/// was read inside the same transaction as the pages that follow, so a table
-/// listed here always has that definition in this view.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteOpened {
-    pub view: u64,
-    pub objects: Vec<SqliteObject>,
-    /// `delete`, `wal`, or another journal mode as SQLite spells it.
-    pub journal_mode: String,
-    /// The bounded lifetime behind this view, so a client does not guess.
-    pub idle_millis: u64,
-    pub max_age_millis: u64,
-}
-
-/// The columns of one table, and the deterministic order used to page it.
-///
-/// `order` is the rowid alias where the table has one, otherwise its primary
-/// key columns in key order, otherwise every column. It is the stable
-/// tie-breaker a page query must send back with its own sort.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteColumns {
-    pub names: Vec<String>,
-    pub order: Vec<String>,
-}
-
-/// What one page asks for.
-///
-/// Every identifier here is checked against the view's own schema and quoted
-/// by the engine; the search text stays a bound parameter. There is no place
-/// for arbitrary SQL.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SqliteQuery {
-    pub table: String,
-    pub columns: Vec<String>,
-    pub order: Vec<String>,
-    /// One substring matched case-insensitively against every listed column.
-    pub search: String,
-    /// `(index into `columns`, descending)`.
-    pub sort: Option<(u32, bool)>,
-    pub page: u64,
-    pub start_column: u32,
-    pub seconds: u64,
-}
-
-/// One value with its SQLite storage class intact.
-///
-/// `Real` carries the IEEE-754 bit pattern: JSON has no NaN or infinity, and
-/// a display string would not round-trip every `f64`. `Text` and `Blob` keep
-/// raw bytes, not a lossy UTF-8 string; `total` is the full byte length, so a
-/// caller can tell a complete value from a bounded preview.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SqliteValue {
-    Null,
-    Integer {
-        value: i64,
-    },
-    Real {
-        bits: u64,
-    },
-    Text {
-        #[serde(with = "crate::host::b64")]
-        preview: Vec<u8>,
-        total: u64,
-    },
-    Blob {
-        #[serde(with = "crate::host::b64")]
-        preview: Vec<u8>,
-        total: u64,
-    },
-}
-
-impl SqliteValue {
-    /// Whether this preview is shorter than the value it came from.
-    pub fn is_truncated(&self) -> bool {
-        match self {
-            Self::Text { preview, total } | Self::Blob { preview, total } => {
-                (preview.len() as u64) < *total
-            }
-            _ => false,
-        }
-    }
-
-    pub fn real(bits: u64) -> Self {
-        Self::Real { bits }
-    }
-
-    /// The exact `f64` a `Real` carries.
-    pub fn real_value(&self) -> Option<f64> {
-        match self {
-            Self::Real { bits } => Some(f64::from_bits(*bits)),
-            _ => None,
-        }
-    }
-}
-
-/// One page of rows, with the identity that produced it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SqlitePage {
-    /// The page number actually read, after the request was clamped.
-    pub page: u64,
-    /// The first column actually read, after the request was clamped.
-    pub start_column: u32,
-    pub rows: Vec<Vec<SqliteValue>>,
-    /// Whether the table has at least one more row after this page.
-    pub more: bool,
-}
-
-/// One request on a read view.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum SqliteRequest {
-    /// Open `path` read-only and fix one read view; never writes or recovers.
-    Open {
-        path: String,
-    },
-    /// Close a view early. Also used for refresh's old view.
-    Close {
-        view: u64,
-    },
-    Columns {
-        view: u64,
-        table: String,
-    },
-    Count {
-        view: u64,
-        query: SqliteQuery,
-    },
-    Page {
-        view: u64,
-        query: SqliteQuery,
-    },
-    /// The complete value of one cell, in chunks of at most
-    /// [`VALUE_CHUNK_BYTES`]. `offset` applies to TEXT and BLOB.
-    Value {
-        view: u64,
-        query: SqliteQuery,
-        row: u32,
-        column: u32,
-        offset: u64,
-        max_bytes: u64,
-    },
-}
-
-/// One answer to a [`SqliteRequest`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SqliteReply {
-    Opened(SqliteOpened),
-    Closed,
-    Columns(SqliteColumns),
-    Count(u64),
-    Page(SqlitePage),
-    Value(SqliteValue),
 }
 
 /// A read view that was closed, replaced by a refresh, retired for idleness

@@ -314,21 +314,21 @@ fn worktree_rm(
         // working directory is strictly inside the target worktree — never kill
         // unrelated terminals on the same machine.
         let matching_terminals: Vec<Terminal> =
-            match client.host_rpc("terminal_list_info", json!({})) {
-                Ok(Ok((serde_json::Value::Array(items), _))) => items
+            match client.host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo) {
+                Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => items
                     .into_iter()
                     .filter_map(|item| {
-                        if !item.get("alive").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        if !item.alive {
                             return None;
                         }
-                        let cwd = item.get("cwd")?.as_str()?;
+                        let cwd = item.cwd.as_deref()?;
                         if !path_within(Path::new(cwd), &found.path, sep) {
                             return None;
                         }
-                        let id: Uuid = serde_json::from_value(item.get("id")?.clone()).ok()?;
-                        let generation: Uuid =
-                            serde_json::from_value(item.get("generation")?.clone()).ok()?;
-                        Some(Terminal { id, generation })
+                        Some(Terminal {
+                            id: item.id,
+                            generation: item.generation,
+                        })
                     })
                     .collect(),
                 _ => Vec::new(),
@@ -349,16 +349,15 @@ fn worktree_rm(
         if !closed_terminals.is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
-                let still_alive = match client.host_rpc("terminal_list_info", json!({})) {
-                    Ok(Ok((serde_json::Value::Array(items), _))) => items.iter().any(|item| {
-                        item.get("alive").and_then(|v| v.as_bool()).unwrap_or(false)
-                            && item
-                                .get("id")
-                                .and_then(|v| serde_json::from_value::<Uuid>(v.clone()).ok())
-                                .is_some_and(|id| closed_terminals.iter().any(|c| c.id == id))
-                    }),
-                    _ => false,
-                };
+                let still_alive =
+                    match client.host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo) {
+                        Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => {
+                            items.iter().any(|item| {
+                                item.alive && closed_terminals.iter().any(|c| c.id == item.id)
+                            })
+                        }
+                        _ => false,
+                    };
                 if !still_alive {
                     break;
                 }

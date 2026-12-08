@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::agent::{AgentRequest, AgentResponse, LifecycleEvent, SenderIdentity};
 use crate::file::{Baseline, Target, Version as FileVersion};
+use crate::host::{HostRequest, HostResponse};
 use crate::methods::{ApiCatalog, MethodDescriptor, PermissionScope};
 use crate::patch::{PatchApplyRequest, PatchApplyResult};
 use crate::terminal::{
@@ -92,11 +93,8 @@ pub enum Command {
     UnsubscribeWorkspace {
         workspace_id: WorkspaceId,
     },
-    /// v4 host RPC (file/dir/search/content_search/sqlite/git/run/session operations).
-    Host {
-        op: String,
-        params: serde_json::Value,
-    },
+    /// v4 host RPC (file/dir/search/content_search/sqlite/git/session operations).
+    Host(HostRequest),
     /// v4 Patch Approval Card execution (`CONTROL` channel, `MutateWorkspace`-gated).
     ApplyPatch(PatchApplyRequest),
     /// v4 subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) over `WORKSPACE_EVENTS`.
@@ -305,7 +303,7 @@ pub enum Control {
     /// v4 host RPC reply; when `bulk_bytes` is `Some(n)`, `n` payload bytes
     /// follow immediately over 16 KiB `BULK` fragments with `BulkCredit` flow control.
     Host {
-        result: Result<serde_json::Value, HostRpcError>,
+        result: Result<HostResponse, HostRpcError>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bulk_bytes: Option<usize>,
     },

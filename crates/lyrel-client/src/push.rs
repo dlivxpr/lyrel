@@ -265,24 +265,17 @@ impl PushClient {
         bail!("blob bulk transfer timed out")
     }
 
-    /// Executes a v4 Host RPC over `CONTROL` and, when the reply declares a
-    /// `bulk_bytes` payload, streams those bytes over 16 KiB `BULK` fragments
-    /// with `BulkCredit` flow control.
+    /// Executes a strongly typed v4 Host RPC over `CONTROL` and, when the reply
+    /// declares a `bulk_bytes` payload, streams those bytes over 16 KiB `BULK`
+    /// fragments with `BulkCredit` flow control.
     pub fn host_rpc(
         &mut self,
-        op: impl Into<String>,
-        params: serde_json::Value,
-    ) -> Result<Result<(serde_json::Value, Option<Vec<u8>>), HostRpcError>> {
+        request: lyrel_wire::host::HostRequest,
+    ) -> Result<Result<(lyrel_wire::host::HostResponse, Option<Vec<u8>>), HostRpcError>> {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire.send(
-            CONTROL,
-            &Command::Host {
-                op: op.into(),
-                params,
-            },
-        )?;
+        self.wire.send(CONTROL, &Command::Host(request))?;
         let (result, bulk_bytes) = match self.control()? {
             Control::Host { result, bulk_bytes } => (result, bulk_bytes),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -292,15 +285,15 @@ impl PushClient {
             }
             _ => bail!("expected host RPC reply"),
         };
-        let value = match result {
+        let response = match result {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
         };
         let Some(total_bytes) = bulk_bytes else {
-            return Ok(Ok((value, None)));
+            return Ok(Ok((response, None)));
         };
         if total_bytes == 0 {
-            return Ok(Ok((value, Some(Vec::new()))));
+            return Ok(Ok((response, Some(Vec::new()))));
         }
         if total_bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
             bail!("host RPC bulk payload exceeds 64 MiB limit");
@@ -316,7 +309,7 @@ impl PushClient {
             match incoming {
                 Incoming::ImageProgress => continue,
                 Incoming::BulkDone(BulkKind::HostPayload, data) => {
-                    return Ok(Ok((value, Some(data))));
+                    return Ok(Ok((response, Some(data))));
                 }
                 other => self.notices.push_back(other),
             }

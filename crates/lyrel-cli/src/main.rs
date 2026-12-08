@@ -4,7 +4,6 @@ mod commands;
 mod gui;
 mod keys;
 mod next;
-mod next_host;
 mod output;
 mod server;
 mod stdio;
