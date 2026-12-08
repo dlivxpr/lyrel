@@ -231,7 +231,7 @@ jobs:
       # cargo-windows.ps1 与 +crt-static MSVC 链路直通以避免 PDB/wrapper 冲突。
       - name: Setup sccache
         if: runner.os != 'Windows'
-        uses: Mozilla-Actions/sccache-action@v0.0.9
+        uses: Mozilla-Actions/sccache-action@v0.0.11
 
       - name: Configure sccache environment
         if: runner.os != 'Windows'
@@ -259,7 +259,7 @@ jobs:
       - name: Cache ConPTY
         id: conpty-cache
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .conpty
           key: conpty-windows-${{ hashFiles('assets/windows/conpty/manifest.json', 'scripts/prepare-conpty.ps1') }}
@@ -545,7 +545,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Setup sccache
-        uses: Mozilla-Actions/sccache-action@v0.0.9
+        uses: Mozilla-Actions/sccache-action@v0.0.11
 
       - name: Configure sccache environment
         run: |
@@ -554,7 +554,7 @@ jobs:
 
       - name: Cache Zig virtualenv
         id: zig-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/zig
           key: ziglang-0.17.0.post0-${{ runner.os }}-${{ runner.arch }}
