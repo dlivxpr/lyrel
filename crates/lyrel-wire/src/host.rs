@@ -616,22 +616,28 @@ impl HostRequest {
 ///   under [`PermissionScope::ReadStatus`].
 /// - Everything else requires [`PermissionScope::MutateWorkspace`].
 pub fn git_required_scope(args: &[String]) -> PermissionScope {
-    // 1. Scan all options before `--` for command-executing flags.
-    for arg in args {
-        if arg == "--" {
-            break;
-        }
-        if is_command_executing_git_flag(arg) {
-            return PermissionScope::InjectPty;
-        }
-    }
-
-    // 2. Skip known safe global flags before the Git subcommand.
+    // 1. Parse global flags before the Git subcommand, scanning for command-executing
+    //    flags while properly consuming values of known value-taking global options
+    //    so `--` cannot be smuggled as a global-option value to hide `-c` / etc.
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
+        if is_command_executing_git_flag(arg) {
+            return PermissionScope::InjectPty;
+        }
         if !arg.starts_with('-') {
             break;
+        }
+        if arg == "--" {
+            // Bare `--` before any subcommand is not a valid read-only command;
+            // still fail closed to InjectPty if any command-executing flag follows.
+            if args[i + 1..]
+                .iter()
+                .any(|a| is_command_executing_git_flag(a))
+            {
+                return PermissionScope::InjectPty;
+            }
+            return PermissionScope::MutateWorkspace;
         }
         if matches!(
             arg,
@@ -663,7 +669,15 @@ pub fn git_required_scope(args: &[String]) -> PermissionScope {
             i += 1;
             continue;
         }
-        // Unknown global flag: fail closed.
+        // Unknown global flag: we do not know whether it consumes the next token,
+        // so scan all remaining tokens (ignoring `--`) for command-executing flags
+        // before failing closed to MutateWorkspace.
+        if args[i + 1..]
+            .iter()
+            .any(|a| is_command_executing_git_flag(a))
+        {
+            return PermissionScope::InjectPty;
+        }
         return PermissionScope::MutateWorkspace;
     }
 
@@ -671,6 +685,16 @@ pub fn git_required_scope(args: &[String]) -> PermissionScope {
         return PermissionScope::MutateWorkspace;
     };
     let rest = &args[i + 1..];
+
+    // 2. Scan subcommand options before `--` for command-executing flags.
+    for arg in rest {
+        if arg == "--" {
+            break;
+        }
+        if is_command_executing_git_flag(arg) {
+            return PermissionScope::InjectPty;
+        }
+    }
 
     match subcmd {
         "status" | "rev-parse" | "ls-files" | "for-each-ref" | "cat-file" => {
@@ -743,17 +767,24 @@ fn is_readonly_branch_listing(rest: &[String]) -> bool {
             i += 1;
             continue;
         }
+        if matches!(arg, "--format" | "--sort") {
+            if rest.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                i += 2;
+            } else {
+                // Missing or flag-like value: fail closed.
+                return false;
+            }
+            continue;
+        }
         if matches!(
             arg,
-            "--format"
-                | "--sort"
-                | "--contains"
-                | "--no-contains"
-                | "--merged"
-                | "--no-merged"
-                | "--points-at"
+            "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--points-at"
         ) {
-            i += 2;
+            if rest.get(i + 1).is_some_and(|next| !next.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if matches!(
@@ -954,6 +985,8 @@ mod tests {
             s(&["branch", "-a", "-v"]),
             s(&["branch", "--show-current"]),
             s(&["branch", "--list", "feat/*"]),
+            s(&["branch", "--list", "--merged", "main"]),
+            s(&["branch", "--list", "--merged"]),
             s(&["-C", "/repo", "--no-optional-locks", "status"]),
         ] {
             assert_eq!(
@@ -984,6 +1017,8 @@ mod tests {
             s(&["branch", "-d", "old-branch"]),
             s(&["branch", "-D", "old-branch"]),
             s(&["branch", "-m", "a", "b"]),
+            s(&["branch", "--list", "--merged", "-D", "main"]),
+            s(&["branch", "--list", "--no-merged", "-d", "main"]),
             s(&["branch", "--set-upstream-to=origin/main"]),
             s(&["diff", "--output=/tmp/out.patch"]),
             s(&[]),
@@ -1010,6 +1045,9 @@ mod tests {
             s(&["fetch", "--upload-pack", "/tmp/evil", "origin"]),
             s(&["push", "--receive-pack=/tmp/evil", "origin", "main"]),
             s(&["-C", "/repo", "-c", "alias.x=!id", "status"]),
+            s(&["--namespace", "--", "-c", "alias.x=!id", "x"]),
+            s(&["-C", "--", "-c", "alias.x=!id", "status"]),
+            s(&["--unknown-flag", "--", "-c", "alias.x=!id", "x"]),
         ] {
             assert_eq!(
                 git_required_scope(&args),

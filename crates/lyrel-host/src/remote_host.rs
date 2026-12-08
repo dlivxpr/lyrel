@@ -1,5 +1,5 @@
 //! [`RemoteHost`]: L2 [`Host`] implementation over `lyrel-client::PushClient`
-//! Next multiplexed RPC (`CONTROL`) and 16 KiB `BULK` streaming.
+//! multiplexed RPC (`CONTROL`) and 16 KiB `BULK` streaming.
 //!
 //! Replaces legacy `RemoteHost` and `ControlHost` with zero dependency on
 //! `lyrel-core` or `lyrel-protocol`.
@@ -26,7 +26,7 @@ use lyrel_wire::file::{
 use lyrel_wire::host::{HostRequest, HostResponse};
 use lyrel_wire::terminal::ManagedSsh;
 
-/// A remote [`Host`] backed by a Next v4 [`PushClient`] multiplexed stream.
+/// A remote [`Host`] backed by a [`PushClient`] multiplexed stream.
 pub struct RemoteHost {
     id: HostId,
     client: Arc<Mutex<PushClient>>,
@@ -59,7 +59,7 @@ impl RemoteHost {
     }
 
     /// Connects to a local or tunnelled `lyrel-runtime` state directory over the
-    /// Next push endpoint.
+    /// runtime push endpoint.
     pub fn connect_runtime(id: HostId, state_dir: &Path) -> io::Result<Self> {
         let client = PushClient::connect(state_dir).map_err(anyhow_to_io)?;
         Self::from_push_client(id, client)
@@ -170,15 +170,23 @@ fn pstr(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn save_overwrite_and_stat(client: &mut PushClient, p: &Path, bytes: Vec<u8>) -> io::Result<Meta> {
+fn save_streamed(
+    client: &mut PushClient,
+    p: &Path,
+    baseline: WireBaseline,
+    bytes: Vec<u8>,
+) -> io::Result<FileReply> {
     let target = Target {
         host: WireHost::Runtime,
         path: pstr(p),
     };
-    let reply = client
-        .save_document_streamed(target, WireBaseline::Overwrite, bytes)
-        .map_err(anyhow_to_io)?;
-    match reply {
+    client
+        .save_document_streamed(target, baseline, bytes)
+        .map_err(anyhow_to_io)
+}
+
+fn save_overwrite_and_stat(client: &mut PushClient, p: &Path, bytes: Vec<u8>) -> io::Result<Meta> {
+    match save_streamed(client, p, WireBaseline::Overwrite, bytes)? {
         FileReply::Saved(_) => match call_raw(client, HostRequest::Stat { path: pstr(p) })?.0 {
             HostResponse::Stat(meta) => Ok(meta),
             other => Err(unexpected_response("stat", other)),
@@ -250,7 +258,7 @@ impl Host for RemoteHost {
             ));
         }
         let bytes = self.read_file(p, meta.len.max(1) + 1024)?;
-        Ok(Box::new(NextRemoteRead {
+        Ok(Box::new(RemoteRead {
             meta,
             bytes,
             offset: 0,
@@ -265,7 +273,7 @@ impl Host for RemoteHost {
                 "RemoteHost is disconnected",
             ));
         }
-        Ok(Box::new(NextRemoteWrite {
+        Ok(Box::new(RemoteWrite {
             client: Arc::clone(&self.client),
             path: p.to_path_buf(),
             buf: Vec::new(),
@@ -273,8 +281,15 @@ impl Host for RemoteHost {
     }
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
-        let _ = self.write_document(p, bytes, WriteBaseline::Overwrite)?;
-        self.stat(p)
+        guard_off_ui();
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "RemoteHost is disconnected",
+            ));
+        }
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        save_overwrite_and_stat(&mut guard, p, bytes.to_vec())
     }
 
     fn write_document(
@@ -290,16 +305,10 @@ impl Host for RemoteHost {
                 "RemoteHost is disconnected",
             ));
         }
-        let target = Target {
-            host: WireHost::Runtime,
-            path: pstr(p),
-        };
         let wire_baseline = to_wire_baseline(baseline);
         let reply = {
             let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .save_document_streamed(target, wire_baseline, bytes.to_vec())
-                .map_err(anyhow_to_io)?
+            save_streamed(&mut guard, p, wire_baseline, bytes.to_vec())?
         };
         match reply {
             FileReply::Saved(ver) => {
@@ -623,13 +632,13 @@ impl Host for RemoteHost {
     }
 }
 
-struct NextRemoteRead {
+struct RemoteRead {
     meta: Meta,
     bytes: Vec<u8>,
     offset: usize,
 }
 
-impl HostRead for NextRemoteRead {
+impl HostRead for RemoteRead {
     fn meta(&self) -> Meta {
         self.meta
     }
@@ -647,13 +656,13 @@ impl HostRead for NextRemoteRead {
     }
 }
 
-struct NextRemoteWrite {
+struct RemoteWrite {
     client: Arc<Mutex<PushClient>>,
     path: PathBuf,
     buf: Vec<u8>,
 }
 
-impl HostWrite for NextRemoteWrite {
+impl HostWrite for RemoteWrite {
     fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.buf.extend_from_slice(bytes);
         Ok(())

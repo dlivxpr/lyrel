@@ -414,3 +414,55 @@ fn remote_host_open_write_and_open_read_stream_over_bulk() {
     }
     assert_eq!(got, payload);
 }
+
+#[test]
+fn remote_host_bulk_save_permission_denial_does_not_wedge_client() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let seed_file = work.path().join("seed.txt");
+    let full_host =
+        RemoteHost::connect_runtime(HostId::from_connection_key("save-setup"), rt.state_dir())
+            .expect("connect full RemoteHost");
+    full_host
+        .write_file(&seed_file, b"seed content")
+        .expect("seed write_file");
+
+    let mut ro_client = lyrel_client::PushClient::connect(rt.state_dir()).expect("connect ro");
+    ro_client
+        .restrict_scopes(&[lyrel_wire::methods::PermissionScope::ReadStatus])
+        .expect("restrict to ReadStatus");
+    let ro_host =
+        RemoteHost::from_push_client(HostId::from_connection_key("save-ro"), ro_client)
+            .expect("ro RemoteHost");
+
+    // 1. write_file on ReadStatus-only connection returns PermissionDenied.
+    let err = ro_host
+        .write_file(&seed_file, b"blocked overwrite")
+        .expect_err("expected write_file to be denied");
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "expected PermissionDenied for write_file, got {err:?}"
+    );
+
+    // 2. Subsequent read operations still succeed (connection not wedged).
+    assert_eq!(
+        ro_host.read_file(&seed_file, 1024).expect("read_file after denial"),
+        b"seed content"
+    );
+    assert_eq!(ro_host.stat(&seed_file).expect("stat after denial").len, 12);
+
+    // 3. Subsequent write_document also cleanly returns PermissionDenied (not "another save is active").
+    let err2 = ro_host
+        .write_document(&seed_file, b"blocked doc", WriteBaseline::Overwrite)
+        .expect_err("expected write_document to be denied");
+    assert_eq!(
+        err2.kind(),
+        std::io::ErrorKind::PermissionDenied,
+        "expected PermissionDenied for second write_document, got {err2:?}"
+    );
+    assert!(
+        !err2.to_string().contains("another save is active"),
+        "upload state was wedged: {err2}"
+    );
+}

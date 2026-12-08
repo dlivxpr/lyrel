@@ -171,7 +171,7 @@ methods! {
     },
     "terminal.list" => {
         summary: "List active and draining terminals owned by this runtime",
-        capabilities: ["v3", "terminal"],
+        capabilities: ["terminal"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
         params: json!({

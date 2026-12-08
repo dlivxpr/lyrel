@@ -330,22 +330,28 @@ impl PushClient {
         let candidate = Version::of(&bytes);
         self.start_save(id, target, baseline, candidate, std::io::Cursor::new(bytes))?;
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))?
-                && let PushNotice::Save {
-                    id: got, outcome, ..
-                } = notice
-                && got == id
-            {
-                let reply = outcome?;
-                let _ = self.request(ClientRequest::File(
-                    lyrel_wire::file::Request::Acknowledge { id },
-                ));
-                return Ok(reply);
+        let result = (|| {
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))?
+                    && let PushNotice::Save {
+                        id: got, outcome, ..
+                    } = notice
+                    && got == id
+                {
+                    let reply = outcome?;
+                    let _ = self.request(ClientRequest::File(
+                        lyrel_wire::file::Request::Acknowledge { id },
+                    ));
+                    return Ok(reply);
+                }
             }
+            bail!("streamed document save timed out")
+        })();
+        if result.is_err() && self.upload.as_ref().is_some_and(|upload| upload.id == id) {
+            self.upload = None;
         }
-        bail!("streamed document save timed out")
+        result
     }
 
     pub fn api_list(&mut self) -> Result<ApiCatalog> {
@@ -1108,6 +1114,18 @@ impl PushClient {
                     peak_in_flight: upload.peak,
                 }))
             }
+            Control::Reply(response) if self.upload.is_some() => {
+                let upload = self.upload.take().unwrap();
+                let outcome = check_response(response).and_then(|response| match response {
+                    ClientResponse::File(reply) => Ok(reply),
+                    _ => bail!("invalid streamed save receipt"),
+                });
+                Ok(Some(PushNotice::Save {
+                    id: upload.id,
+                    outcome,
+                    peak_in_flight: upload.peak,
+                }))
+            }
             _ => bail!("unsolicited terminal control response"),
         }
     }
@@ -1487,6 +1505,12 @@ impl PushClient {
 
 fn check_response(response: ClientResponse) -> Result<ClientResponse> {
     match response {
+        ClientResponse::Error { code, message } if code == "PermissionDenied" => Err(
+            anyhow::Error::new(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{code}: {message}"),
+            )),
+        ),
         ClientResponse::Error { code, message } => bail!("{code}: {message}"),
         response => Ok(response),
     }

@@ -1695,6 +1695,34 @@ impl RoamingWorkspace {
         self.insert_block_at_line(block, WireAxis::Horizontal, 5000, line, window, cx)
     }
 
+    fn open_untitled_block(
+        &mut self,
+        build: impl FnOnce(usize) -> Block,
+        initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        self.untitled_seq += 1;
+        let block = build(self.untitled_seq);
+        let block_id = Uuid::new_v4();
+        if let Some(text) = initial_text
+            && !text.is_empty()
+        {
+            self.local
+                .set_untitled_draft(self.layout.workspace_id, block_id, text, true);
+        }
+        self.insert_block_with_id(
+            block_id,
+            block,
+            WireAxis::Horizontal,
+            5000,
+            None,
+            window,
+            cx,
+        );
+        block_id
+    }
+
     /// Creates a new untitled `Block::Code` (`path: None`) in the active
     /// roaming workspace, storing any initial text strictly in the client-local
     /// `DraftStore` keyed by `(WorkspaceId, BlockId)` (never in `WorkspaceLayout`).
@@ -1705,27 +1733,17 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BlockId {
-        self.untitled_seq += 1;
-        let mut code = CodeBlock::new(None);
-        code.host_id = host_id;
-        code.title = Some(format!("Untitled-{}", self.untitled_seq));
-        let block_id = Uuid::new_v4();
-        if let Some(text) = initial_text
-            && !text.is_empty()
-        {
-            self.local
-                .set_untitled_draft(self.layout.workspace_id, block_id, text, true);
-        }
-        self.insert_block_with_id(
-            block_id,
-            Block::Code(code),
-            WireAxis::Horizontal,
-            5000,
-            None,
+        self.open_untitled_block(
+            |seq| {
+                let mut code = CodeBlock::new(None);
+                code.host_id = host_id;
+                code.title = Some(format!("Untitled-{seq}"));
+                Block::Code(code)
+            },
+            initial_text,
             window,
             cx,
-        );
-        block_id
+        )
     }
 
     /// Creates a new untitled `Block::Markdown` (`path: None`, `content: None`)
@@ -1737,21 +1755,17 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BlockId {
-        self.untitled_seq += 1;
-        let mut md = MarkdownBlock::new(None);
-        md.host_id = host_id;
-        md.title = Some(format!("Untitled-{}.md", self.untitled_seq));
-        let block_id = Uuid::new_v4();
-        self.insert_block_with_id(
-            block_id,
-            Block::Markdown(md),
-            WireAxis::Horizontal,
-            5000,
+        self.open_untitled_block(
+            |seq| {
+                let mut md = MarkdownBlock::new(None);
+                md.host_id = host_id;
+                md.title = Some(format!("Untitled-{seq}.md"));
+                Block::Markdown(md)
+            },
             None,
             window,
             cx,
-        );
-        block_id
+        )
     }
 
     /// Returns the `WorkbenchDocumentView` for the currently focused block, if

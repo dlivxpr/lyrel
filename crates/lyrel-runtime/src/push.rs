@@ -389,6 +389,19 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 }),
                                 bulk_bytes: None,
                             }
+                        } else if let Command::StartSave { id, .. } | Command::FinishSave(id) =
+                            command
+                        {
+                            Control::SaveFinished {
+                                id,
+                                response: Runtime::error(
+                                    "PermissionDenied",
+                                    format!(
+                                        "connection does not hold required permission scope '{}'",
+                                        scope.as_str()
+                                    ),
+                                ),
+                            }
                         } else {
                             Control::Reply(Runtime::error(
                                 "PermissionDenied",

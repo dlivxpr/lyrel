@@ -16,7 +16,7 @@ name = "lyrel"
 path = "src/main.rs"
 
 [dependencies]
-# Thin Next v4 wire client, pure shared primitives, lightweight remote Host, and Luau plugin validator.
+# Thin runtime wire client, pure shared primitives, lightweight remote Host, and Luau plugin validator.
 lyrel-foundation = { path = "../lyrel-foundation" }
 lyrel-host = { path = "../lyrel-host", default-features = false }
 lyrel-wire = { path = "../lyrel-wire" }

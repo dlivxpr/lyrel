@@ -638,6 +638,16 @@ test('PR package selection narrows leaf and mid-layer crates via dynamic reverse
   assert.equal(nativeMdTestChange.run_native_md, true);
   assert.equal(nativeMdTestChange.run_native_term, false);
 
+  const nativeMdDirChange = selectPackages(['tests/native_markdown/cases.rs'], { allowNarrow: true });
+  assert.equal(nativeMdDirChange.desktop_packages, '-p lyrel');
+  assert.equal(nativeMdDirChange.run_native_md, true);
+  assert.equal(nativeMdDirChange.run_native_term, false);
+
+  const nativeTermDirChange = selectPackages(['tests/native_terminal/cases.rs'], { allowNarrow: true });
+  assert.equal(nativeTermDirChange.desktop_packages, '-p lyrel');
+  assert.equal(nativeTermDirChange.run_native_term, true);
+  assert.equal(nativeTermDirChange.run_native_md, false);
+
   const docChange = selectPackages(['crates/lyrel-document/src/lib.rs'], { allowNarrow: true });
   assert.equal(docChange.linux_packages, '-p lyrel-document');
   assert.equal(docChange.linux_features, 'lyrel-document/formats,lyrel-document/test-fixtures');
