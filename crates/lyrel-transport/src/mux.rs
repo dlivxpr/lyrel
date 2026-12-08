@@ -91,17 +91,10 @@ impl Mux {
         };
         match channel {
             push::BULK => Ok(push::FRAGMENT_BYTES),
-            push::SURFACE if self.version >= push::VERSION_V3 => Ok(push::SURFACE_MAX_BYTES),
-            push::SURFACE => Err(io::Error::new(
-                kind,
-                "surface channel requires push dialect v3",
-            )),
-            push::WORKSPACE_EVENTS if self.version >= push::VERSION => Ok(frame::MAX_FRAME),
-            push::WORKSPACE_EVENTS => Err(io::Error::new(
-                kind,
-                "workspace events channel requires push dialect v4",
-            )),
-            push::CONTROL | push::DISPLAY | push::EVENTS => Ok(frame::MAX_FRAME),
+            push::SURFACE => Ok(push::SURFACE_MAX_BYTES),
+            push::CONTROL | push::DISPLAY | push::EVENTS | push::WORKSPACE_EVENTS => {
+                Ok(frame::MAX_FRAME)
+            }
             _ => Err(io::Error::new(kind, "unknown push channel")),
         }
     }

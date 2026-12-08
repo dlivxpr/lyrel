@@ -1,5 +1,5 @@
-//! Public terminal dialect v4 (with v3 fallback for adjacent-version rollback).
-//! The v1 and Holder wire types remain independent.
+//! Public terminal dialect v4.
+//! The Holder wire types remain independent.
 use std::io;
 
 use serde::{Deserialize, Serialize};
@@ -17,8 +17,6 @@ use crate::workspace::{
     BlockId, WorkspaceId, WorkspaceLayout, WorkspaceRequest, WorkspaceResponse,
 };
 
-pub const VERSION_V2: u16 = 2;
-pub const VERSION_V3: u16 = 3;
 pub const VERSION: u16 = 4;
 pub const CONTROL: u32 = 0;
 pub const DISPLAY: u32 = 1;

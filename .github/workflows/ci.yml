@@ -258,18 +258,6 @@ jobs:
           "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-holder -p lyrel-client
           "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-runtime --test local_terminal
 
-      - name: Qualify M3 <-> M4 bidirectional compatibility and rollback
-        if: needs.preflight.outputs.reuse != 'true'
-        timeout-minutes: 25
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            pwsh -NoProfile -File scripts/qualify-next-rollbacks.ps1 -Target "${{ matrix.target }}"
-          else
-            bash scripts/qualify-next-rollbacks.sh --target "${{ matrix.target }}"
-          fi
-
       - name: Attach to released macOS terminal after removing its bundle
         if: runner.os == 'macOS' && needs.preflight.outputs.tier == 'full' && needs.preflight.outputs.reuse != 'true'
         timeout-minutes: 10

@@ -3643,7 +3643,6 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
         L10nKey::CmdSelectAll => "全选",
         L10nKey::CmdSshAddConnection => "SSH：添加连接",
         L10nKey::CmdSshManageProfiles => "SSH：管理主机配置",
-        L10nKey::OpenLegacySessions => "存量会话…",
         L10nKey::CmdSshReconnect => "SSH：重新连接",
         L10nKey::CmdSshRemoteFiles => "SSH：远程文件",
         L10nKey::CmdSshPortForwarding => "SSH：端口转发",

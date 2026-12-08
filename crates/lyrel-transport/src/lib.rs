@@ -52,36 +52,8 @@ impl Endpoint {
     }
 
     pub fn connect_push(&self) -> io::Result<Mux> {
-        match self.connect_push_version(lyrel_wire::push::VERSION) {
-            Ok(mux) => Ok(mux),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::InvalidData
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                self.connect_push_version(lyrel_wire::push::VERSION_V3)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn connect_push_version(&self, version: u16) -> io::Result<Mux> {
-        if !matches!(
-            version,
-            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported push dialect version",
-            ));
-        }
-        let wire = self.connect(version, PUBLIC)?;
-        Ok(Mux::with_version(wire.stream, version))
+        let wire = self.connect(lyrel_wire::push::VERSION, PUBLIC)?;
+        Ok(Mux::with_version(wire.stream, lyrel_wire::push::VERSION))
     }
 
     pub fn accept_push(&self, mut stream: TcpStream) -> io::Result<Mux> {
@@ -92,10 +64,7 @@ impl Endpoint {
         let mut header = [0; frame::HEADER_LEN];
         stream.read_exact(&mut header)?;
         let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
-        if !matches!(
-            version,
-            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
-        ) {
+        if version != lyrel_wire::push::VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported push dialect version",
@@ -107,12 +76,6 @@ impl Endpoint {
         wire.stream.read_exact(&mut wire.payload)?;
         let control: Uuid = frame::decode_payload(&wire.payload)?;
         self.finish_accept(&mut wire, control, version, PUBLIC)?;
-        wire.stream.set_nonblocking(true)?;
-        Ok(Mux::with_version(wire.stream, version))
-    }
-
-    pub fn accept_push_version(&self, stream: TcpStream, version: u16) -> io::Result<Mux> {
-        let wire = self.accept(stream, version, PUBLIC)?;
         wire.stream.set_nonblocking(true)?;
         Ok(Mux::with_version(wire.stream, version))
     }

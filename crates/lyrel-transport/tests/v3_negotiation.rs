@@ -6,8 +6,7 @@ use std::time::Duration;
 use lyrel_transport::Endpoint;
 use lyrel_wire::frame;
 use lyrel_wire::push::{
-    BULK, CONTROL, EVENTS, FRAGMENT_BYTES, SURFACE, SURFACE_MAX_BYTES, SurfaceFrame, VERSION,
-    VERSION_V3, WORKSPACE_EVENTS,
+    BULK, FRAGMENT_BYTES, SURFACE, SURFACE_MAX_BYTES, SurfaceFrame, VERSION, WORKSPACE_EVENTS,
 };
 
 fn loopback_server() -> (TcpListener, Endpoint) {
@@ -19,7 +18,6 @@ fn loopback_server() -> (TcpListener, Endpoint) {
 #[test]
 fn v4_negotiation_and_surface_64kib_and_bulk_16kib_and_workspace_events_caps() {
     assert_eq!(VERSION, 4);
-    assert_eq!(VERSION_V3, 3);
     assert_eq!(SURFACE, 4);
     assert_eq!(WORKSPACE_EVENTS, 5);
     assert_eq!(SURFACE_MAX_BYTES, 64 * 1024);
@@ -142,105 +140,38 @@ fn receiver_rejects_oversize_surface_frame_over_64kib() {
 }
 
 #[test]
-fn v3_client_connects_to_v4_server_can_use_surface_and_cannot_use_workspace_events() {
-    let (listener, endpoint) = loopback_server();
-    let server_endpoint = endpoint.clone();
-    let server = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut mux = server_endpoint.accept_push(stream).unwrap();
-        assert_eq!(mux.version(), VERSION_V3);
-        mux.read_timeout(Duration::from_secs(3)).unwrap();
-        let surface = loop {
-            if let Some((ch, bytes)) = mux.receive().unwrap() {
-                assert_eq!(ch, SURFACE);
-                break frame::decode_payload::<SurfaceFrame>(bytes).unwrap();
-            }
-            thread::sleep(Duration::from_millis(1));
-        };
-        assert_eq!(
-            surface,
-            SurfaceFrame::PaintAck {
-                surface_id: "s".into(),
-                seq: 1,
-            }
+fn server_rejects_legacy_v2_and_v3_push_handshakes() {
+    for legacy_version in [2u16, 3u16] {
+        let (listener, endpoint) = loopback_server();
+        let server_endpoint = endpoint.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let err = match server_endpoint.accept_push(stream) {
+                Ok(_) => panic!("legacy push v{legacy_version} must be rejected"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        });
+
+        let client_result = endpoint.connect(legacy_version, frame::PUBLIC);
+        assert!(
+            client_result.is_err(),
+            "legacy push v{legacy_version} client handshake must fail"
         );
-        let payload = loop {
-            if let Some((ch, bytes)) = mux.receive().unwrap() {
-                assert_eq!(ch, CONTROL);
-                break frame::decode_payload::<serde_json::Value>(bytes).unwrap();
-            }
-            thread::sleep(Duration::from_millis(1));
-        };
-        assert_eq!(payload, serde_json::json!({"ping": 1}));
-        mux.send(EVENTS, &serde_json::json!({"ok": true})).unwrap();
-    });
-
-    let mut client = endpoint.connect_push_version(VERSION_V3).unwrap();
-    assert_eq!(client.version(), VERSION_V3);
-    // WORKSPACE_EVENTS is forbidden on v3 connections.
-    let err = client
-        .send(WORKSPACE_EVENTS, &serde_json::json!({"ws": 1}))
-        .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-    // SURFACE = 4 remains allowed on v3 connections.
-    client
-        .send(
-            SURFACE,
-            &SurfaceFrame::PaintAck {
-                surface_id: "s".into(),
-                seq: 1,
-            },
-        )
-        .unwrap();
-
-    client
-        .send(CONTROL, &serde_json::json!({"ping": 1}))
-        .unwrap();
-    client.read_timeout(Duration::from_secs(3)).unwrap();
-    let reply = loop {
-        if let Some((ch, bytes)) = client.receive().unwrap() {
-            assert_eq!(ch, EVENTS);
-            break frame::decode_payload::<serde_json::Value>(bytes).unwrap();
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
-    assert_eq!(reply, serde_json::json!({"ok": true}));
-    server.join().unwrap();
+        server.join().unwrap();
+    }
 }
 
 #[test]
-fn v4_client_falls_back_cleanly_to_v3_only_server() {
+fn client_does_not_fall_back_to_v3_only_server() {
     let (listener, endpoint) = loopback_server();
     let server_endpoint = endpoint.clone();
     let server = thread::spawn(move || {
-        // First connection attempt is v4 -> v3-only server rejects it.
-        let (stream1, _) = listener.accept().unwrap();
-        assert!(
-            server_endpoint
-                .accept_push_version(stream1, VERSION_V3)
-                .is_err()
-        );
-        // Second connection attempt is v3 fallback -> v3-only server accepts it.
-        let (stream2, _) = listener.accept().unwrap();
-        let mut mux = server_endpoint
-            .accept_push_version(stream2, VERSION_V3)
-            .unwrap();
-        assert_eq!(mux.version(), VERSION_V3);
-        mux.send(CONTROL, &serde_json::json!({"rollback": "v3"}))
-            .unwrap();
+        // Server only accepts v3 -> v4 client attempt is rejected; client must NOT retry with v3.
+        let (stream, _) = listener.accept().unwrap();
+        assert!(server_endpoint.accept(stream, 3, frame::PUBLIC).is_err());
     });
 
-    let mut client = endpoint.connect_push().unwrap();
-    assert_eq!(client.version(), VERSION_V3);
-    client.read_timeout(Duration::from_secs(3)).unwrap();
-    let msg = loop {
-        if let Some((ch, bytes)) = client.receive().unwrap() {
-            assert_eq!(ch, CONTROL);
-            break frame::decode_payload::<serde_json::Value>(bytes).unwrap();
-        }
-        thread::sleep(Duration::from_millis(1));
-    };
-    assert_eq!(msg, serde_json::json!({"rollback": "v3"}));
+    assert!(endpoint.connect_push().is_err());
     server.join().unwrap();
 }

@@ -1,50 +1,12 @@
 use std::fmt;
 
-pub const ASSET_LINUX_X86_64: &str = "lyrel-server-linux-x86_64-musl";
+pub const ASSET_LINUX_X86_64: &str = "lyrel-next-linux-x86_64-musl.zip";
+pub const ASSET_LINUX_AARCH64: &str = "lyrel-next-linux-aarch64-musl.zip";
+pub const ASSET_MACOS_AARCH64: &str = "lyrel-next-macos-aarch64.zip";
+pub const ASSET_WINDOWS_X86_64: &str = "lyrel-next-windows-x86_64.zip";
 
-/// Legacy remote-server dialect numbers used during M4a transition before
-/// `lyrel-server` is retired in M4c. Checked against `lyrel-protocol` by a
-/// compile-time assertion.
-pub const LEGACY_REMOTE_CONTROL_VERSION: u32 = 32;
-pub const LEGACY_REMOTE_PROTOCOL_VERSION: u32 = 21;
-pub const ASSET_LINUX_AARCH64: &str = "lyrel-server-linux-aarch64-musl";
-
-/// The macOS server carries no libc suffix because there is nothing to choose:
-/// it links the system libSystem every macOS has, which is as portable there
-/// as static musl is on Linux. Same flat, version-free shape as the others —
-/// the tag in the download URL carries the version. Apple Silicon only, like
-/// the desktop app; Intel Macs are not a supported host.
-pub const ASSET_MACOS_AARCH64: &str = "lyrel-server-macos-aarch64";
-
-/// The Windows server publishes as a ZIP, not a bare executable: the daemon
-/// refuses to start a pane without the pinned ConPTY set beside the server
-/// (`daemon::conpty`), so the asset carries the whole set and the installer
-/// unpacks, validates and stages all of it. The architecture label and the
-/// checksums.txt lookup are unchanged — a checksum line is still looked up by
-/// exactly this name.
-pub const ASSET_WINDOWS_X86_64: &str = "lyrel-server-windows-x86_64.zip";
-
-const NEXT_LINUX_X86_64: &str = "lyrel-next-linux-x86_64-musl.zip";
-const NEXT_LINUX_AARCH64: &str = "lyrel-next-linux-aarch64-musl.zip";
-const NEXT_MACOS_AARCH64: &str = "lyrel-next-macos-aarch64.zip";
-const NEXT_WINDOWS_X86_64: &str = "lyrel-next-windows-x86_64.zip";
-
-/// A checked release package containing the matching Next Runtime and Holder.
-pub fn next_runtime_asset(server_asset: &str) -> Option<&'static str> {
-    match server_asset {
-        ASSET_LINUX_X86_64 => Some(NEXT_LINUX_X86_64),
-        ASSET_LINUX_AARCH64 => Some(NEXT_LINUX_AARCH64),
-        ASSET_MACOS_AARCH64 => Some(NEXT_MACOS_AARCH64),
-        ASSET_WINDOWS_X86_64 => Some(NEXT_WINDOWS_X86_64),
-        _ => None,
-    }
-}
-
-/// The server's own name inside the Windows ZIP. On the far end it is renamed
-/// to the dialect-named `lyrel-server-c{control}p{protocol}.exe`; the ZIP name
-/// only has to be stable between the release workflow and `install::package`'s
-/// reader, which lives in `lyrel-core` beside the rest of the installer.
-pub const WINDOWS_PACKAGE_EXE: &str = "lyrel-server.exe";
+/// Canonical runtime executable stem placed on remote hosts.
+pub const RUNTIME_BINARY_NAME: &str = "lyrel-runtime";
 
 /// Everything the Windows ZIP carries beside the server, in the order the
 /// installer stages it. The first three are the pinned ConPTY set the daemon
@@ -205,14 +167,10 @@ pub fn asset_for_windows_arch(arch: &str) -> Result<&'static str, UnsupportedTar
 
 pub fn interned(name: &str) -> &'static str {
     match name {
-        _ if name == ASSET_LINUX_X86_64 => ASSET_LINUX_X86_64,
-        _ if name == ASSET_LINUX_AARCH64 => ASSET_LINUX_AARCH64,
-        _ if name == ASSET_MACOS_AARCH64 => ASSET_MACOS_AARCH64,
-        _ if name == ASSET_WINDOWS_X86_64 => ASSET_WINDOWS_X86_64,
-        NEXT_LINUX_X86_64 => NEXT_LINUX_X86_64,
-        NEXT_LINUX_AARCH64 => NEXT_LINUX_AARCH64,
-        NEXT_MACOS_AARCH64 => NEXT_MACOS_AARCH64,
-        NEXT_WINDOWS_X86_64 => NEXT_WINDOWS_X86_64,
+        ASSET_LINUX_X86_64 => ASSET_LINUX_X86_64,
+        ASSET_LINUX_AARCH64 => ASSET_LINUX_AARCH64,
+        ASSET_MACOS_AARCH64 => ASSET_MACOS_AARCH64,
+        ASSET_WINDOWS_X86_64 => ASSET_WINDOWS_X86_64,
         _ => Box::leak(name.to_string().into_boxed_str()),
     }
 }
@@ -490,15 +448,15 @@ mod tests {
     fn download_urls_point_at_the_release_the_tag_names() {
         assert_eq!(
             download_url(&release_tag("26.7.5"), ASSET_LINUX_X86_64),
-            "https://github.com/dlivxpr/lyrel/releases/download/v26.7.5/lyrel-server-linux-x86_64-musl"
+            "https://github.com/dlivxpr/lyrel/releases/download/v26.7.5/lyrel-next-linux-x86_64-musl.zip"
         );
     }
 
     #[test]
     fn asset_names_are_the_ones_the_release_workflow_publishes() {
-        assert_eq!(ASSET_LINUX_X86_64, "lyrel-server-linux-x86_64-musl");
-        assert_eq!(ASSET_LINUX_AARCH64, "lyrel-server-linux-aarch64-musl");
-        assert_eq!(ASSET_MACOS_AARCH64, "lyrel-server-macos-aarch64");
+        assert_eq!(ASSET_LINUX_X86_64, "lyrel-next-linux-x86_64-musl.zip");
+        assert_eq!(ASSET_LINUX_AARCH64, "lyrel-next-linux-aarch64-musl.zip");
+        assert_eq!(ASSET_MACOS_AARCH64, "lyrel-next-macos-aarch64.zip");
 
         let all = [ASSET_LINUX_X86_64, ASSET_LINUX_AARCH64, ASSET_MACOS_AARCH64];
         for asset in all {
@@ -745,7 +703,7 @@ mod tests {
 
     #[test]
     fn windows_asset_names_are_distinct_and_intern_to_themselves() {
-        assert_eq!(ASSET_WINDOWS_X86_64, "lyrel-server-windows-x86_64.zip");
+        assert_eq!(ASSET_WINDOWS_X86_64, "lyrel-next-windows-x86_64.zip");
         let all = [
             ASSET_LINUX_X86_64,
             ASSET_LINUX_AARCH64,
@@ -760,12 +718,10 @@ mod tests {
         }
     }
 
-    /// The ZIP payload names are the contract the release workflow writes and
-    /// `install::package` (in `lyrel-core`) reads: flat files only, and no two
-    /// alike, or staging would be ambiguous.
+    /// The ZIP payload companion names are flat files only, with no duplicates.
     #[test]
     fn windows_package_layout_is_flat_and_unique() {
-        let mut all = vec![WINDOWS_PACKAGE_EXE];
+        let mut all = vec!["lyrel-runtime.exe", "lyrel-holder.exe"];
         all.extend(WINDOWS_PACKAGE_COMPANIONS);
         for (i, name) in all.iter().enumerate() {
             assert!(

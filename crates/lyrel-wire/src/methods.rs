@@ -790,8 +790,6 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
 pub fn default_capabilities() -> Vec<String> {
     vec![
         "v4".into(),
-        "v3-fallback".into(),
-        "v3".into(),
         "hello".into(),
         "workspace-events".into(),
         "app-callbacks".into(),

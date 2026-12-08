@@ -18,8 +18,7 @@
 
 use smol::io::AsyncReadExt as _;
 
-use super::asset;
-use super::{InstallError, WindowsServerPackage};
+use super::InstallError;
 
 /// One file may not expand past this. The real payload is tens of megabytes;
 /// the cap is what stands between a hostile archive and the client's memory.
@@ -35,19 +34,6 @@ fn reject(asset: &'static str, reason: impl Into<String>) -> InstallError {
         asset,
         reason: reason.into(),
     }
-}
-
-pub fn unpack(asset: &'static str, bytes: Vec<u8>) -> Result<WindowsServerPackage, InstallError> {
-    let mut names = Vec::from(asset::WINDOWS_PACKAGE_COMPANIONS);
-    names.push(asset::WINDOWS_PACKAGE_EXE);
-    let mut files = unpack_flat(asset, bytes, &names)?;
-    let (_, server) = files
-        .pop()
-        .expect("the expected set contains the executable");
-    Ok(WindowsServerPackage {
-        server,
-        companions: files,
-    })
 }
 
 pub fn unpack_flat(
@@ -178,9 +164,18 @@ pub fn unpack_flat(
 
 #[cfg(test)]
 mod tests {
+    use super::super::asset;
     use super::*;
 
-    const SERVER: &[u8] = b"MZ\x90\x00...lyrel-server.exe";
+    const RUNTIME_EXE: &str = "lyrel-runtime.exe";
+    const EXPECTED_NAMES: &[&str] = &[
+        "conpty.dll",
+        "OpenConsole.exe",
+        "LICENSE-ConPTY.txt",
+        "LICENSE.txt",
+        RUNTIME_EXE,
+    ];
+    const RUNTIME: &[u8] = b"MZ\x90\x00...lyrel-runtime.exe";
     const CONPTY_DLL: &[u8] = b"MZ\x90\x00...the pinned conpty.dll";
     const OPENCONSOLE: &[u8] = b"MZ\x90\x00...the pinned OpenConsole.exe";
     const CONPTY_LICENSE: &[u8] = b"MIT license notice for ConPTY";
@@ -208,7 +203,7 @@ mod tests {
 
     fn release_zip() -> Vec<u8> {
         zip_bytes(&[
-            (asset::WINDOWS_PACKAGE_EXE, SERVER),
+            (RUNTIME_EXE, RUNTIME),
             ("conpty.dll", CONPTY_DLL),
             ("OpenConsole.exe", OPENCONSOLE),
             ("LICENSE-ConPTY.txt", CONPTY_LICENSE),
@@ -218,28 +213,22 @@ mod tests {
 
     #[test]
     fn the_release_layout_unpacks_into_the_staging_order() {
-        let package = unpack(asset::ASSET_WINDOWS_X86_64, release_zip()).expect("the payload");
-        assert_eq!(package.server, SERVER);
-        let companions: Vec<(&str, &[u8])> = package
-            .companions
+        let files = unpack_flat(asset::ASSET_WINDOWS_X86_64, release_zip(), EXPECTED_NAMES)
+            .expect("the payload");
+        let unpacked: Vec<(&str, &[u8])> = files
             .iter()
             .map(|(name, bytes)| (*name, bytes.as_slice()))
             .collect();
         assert_eq!(
-            companions,
+            unpacked,
             vec![
                 ("conpty.dll", CONPTY_DLL),
                 ("OpenConsole.exe", OPENCONSOLE),
                 ("LICENSE-ConPTY.txt", CONPTY_LICENSE),
                 ("LICENSE.txt", LICENSE),
+                (RUNTIME_EXE, RUNTIME),
             ]
         );
-        let expected_total = SERVER.len()
-            + CONPTY_DLL.len()
-            + OPENCONSOLE.len()
-            + CONPTY_LICENSE.len()
-            + LICENSE.len();
-        assert_eq!(package.total_bytes(), expected_total as u64);
     }
 
     #[test]
@@ -249,7 +238,7 @@ mod tests {
             {
                 let mut writer = async_zip::base::write::ZipFileWriter::new(&mut output);
                 for (name, payload) in [
-                    (asset::WINDOWS_PACKAGE_EXE, SERVER),
+                    (RUNTIME_EXE, RUNTIME),
                     ("conpty.dll", CONPTY_DLL),
                     ("OpenConsole.exe", OPENCONSOLE),
                     ("LICENSE-ConPTY.txt", CONPTY_LICENSE),
@@ -265,24 +254,22 @@ mod tests {
             }
             output
         });
-        let package = unpack(asset::ASSET_WINDOWS_X86_64, bytes).expect("deflated payload");
-        assert_eq!(package.server, SERVER);
+        let files = unpack_flat(asset::ASSET_WINDOWS_X86_64, bytes, EXPECTED_NAMES)
+            .expect("deflated payload");
+        assert_eq!(files.last().unwrap().1, RUNTIME);
     }
 
     #[test]
     fn a_payload_corrupted_after_signing_fails_crc() {
         let mut bytes = release_zip();
-        // Stored entries keep the payload verbatim in the archive, so flipping
-        // a byte of the server's bytes leaves the central directory's CRC
-        // naming the original.
         let at = bytes
-            .windows(SERVER.len())
-            .position(|window| window == SERVER)
+            .windows(RUNTIME.len())
+            .position(|window| window == RUNTIME)
             .expect("the stored payload is findable");
         bytes[at] ^= 0xFF;
-        let err = unpack(asset::ASSET_WINDOWS_X86_64, bytes)
+        let err = unpack_flat(asset::ASSET_WINDOWS_X86_64, bytes, EXPECTED_NAMES)
             .err()
-            .expect("invalid Windows server package was accepted");
+            .expect("invalid Windows runtime package was accepted");
         assert!(matches!(err, InstallError::Package { .. }), "{err:?}");
         assert!(err.to_string().contains("CRC32"), "{err}");
     }
@@ -290,12 +277,13 @@ mod tests {
     #[test]
     fn an_escaping_path_is_refused_as_unsafe() {
         for name in ["../evil.exe", "..\\evil.exe", "sub/dir.exe", "C:\\evil.exe"] {
-            let err = unpack(
+            let err = unpack_flat(
                 asset::ASSET_WINDOWS_X86_64,
-                zip_bytes(&[(name, b"evil"), ("lyrel-server.exe", SERVER)]),
+                zip_bytes(&[(name, b"evil"), (RUNTIME_EXE, RUNTIME)]),
+                EXPECTED_NAMES,
             )
             .err()
-            .expect("invalid Windows server package was accepted");
+            .expect("invalid Windows runtime package was accepted");
             let InstallError::Package { reason, .. } = &err else {
                 panic!("{name}: expected a package refusal, got {err:?}");
             };
@@ -305,58 +293,65 @@ mod tests {
 
     #[test]
     fn an_unknown_file_is_refused() {
-        let err = unpack(
+        let err = unpack_flat(
             asset::ASSET_WINDOWS_X86_64,
             zip_bytes(&[
-                (asset::WINDOWS_PACKAGE_EXE, SERVER),
+                (RUNTIME_EXE, RUNTIME),
                 ("conpty.dll", CONPTY_DLL),
                 ("OpenConsole.exe", OPENCONSOLE),
                 ("LICENSE-ConPTY.txt", CONPTY_LICENSE),
                 ("LICENSE.txt", LICENSE),
                 ("payload.exe", b"MZ not from the release"),
             ]),
+            EXPECTED_NAMES,
         )
         .err()
-        .expect("invalid Windows server package was accepted");
+        .expect("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("payload.exe"), "{err}");
     }
 
     #[test]
     fn a_missing_file_is_named() {
-        let err = unpack(
+        let err = unpack_flat(
             asset::ASSET_WINDOWS_X86_64,
             zip_bytes(&[
-                (asset::WINDOWS_PACKAGE_EXE, SERVER),
+                (RUNTIME_EXE, RUNTIME),
                 ("conpty.dll", CONPTY_DLL),
                 ("LICENSE-ConPTY.txt", CONPTY_LICENSE),
                 ("LICENSE.txt", LICENSE),
             ]),
+            EXPECTED_NAMES,
         )
         .err()
-        .expect("invalid Windows server package was accepted");
+        .expect("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("OpenConsole.exe"), "{err}");
     }
 
     #[test]
     fn a_duplicate_file_is_refused() {
-        let err = unpack(
+        let err = unpack_flat(
             asset::ASSET_WINDOWS_X86_64,
             zip_bytes(&[
-                (asset::WINDOWS_PACKAGE_EXE, SERVER),
+                (RUNTIME_EXE, RUNTIME),
                 ("conpty.dll", CONPTY_DLL),
                 ("conpty.dll", b"MZ the other one"),
             ]),
+            EXPECTED_NAMES,
         )
         .err()
-        .expect("invalid Windows server package was accepted");
+        .expect("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("twice"), "{err}");
     }
 
     #[test]
     fn something_that_is_not_a_zip_is_refused() {
-        let err = unpack(asset::ASSET_WINDOWS_X86_64, b"MZ the bare exe".to_vec())
-            .err()
-            .expect("invalid Windows server package was accepted");
+        let err = unpack_flat(
+            asset::ASSET_WINDOWS_X86_64,
+            b"MZ the bare exe".to_vec(),
+            EXPECTED_NAMES,
+        )
+        .err()
+        .expect("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("not a readable ZIP"), "{err}");
     }
 }
