@@ -333,7 +333,7 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
     Assert-BinaryVersion (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-app.exe') 'the installed lyrel-app.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
-    foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $nextTools)) {
+    foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $runtimeTools)) {
         Assert-BinaryArchitecture (Join-Path $Stage $binary) "the installed $binary"
     }
     Assert-ConptyPair $Stage 'the Inno payload'
