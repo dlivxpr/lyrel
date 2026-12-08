@@ -508,7 +508,7 @@ fn rgba_to_render_image(width: u32, height: u32, rgba: &[u8]) -> Option<Arc<Rend
         return None;
     }
     let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
     }
     let img_buf = image::RgbaImage::from_raw(width, height, bgra)?;
@@ -528,7 +528,13 @@ fn render_picture(pic: &Picture) -> RenderedPictureDiff {
         .and_then(|s| rgba_to_render_image(w, h, s.rgba()));
     let onion_img = if let (Some(b), Some(a)) = (pic.before(), pic.after()) {
         let mut blended = Vec::with_capacity(b.rgba().len());
-        for (bp, ap) in b.rgba().chunks_exact(4).zip(a.rgba().chunks_exact(4)) {
+        for (bp, ap) in b
+            .rgba()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(a.rgba().as_chunks::<4>().0.iter())
+        {
             blended.push(((u16::from(bp[0]) + u16::from(ap[0])) / 2) as u8);
             blended.push(((u16::from(bp[1]) + u16::from(ap[1])) / 2) as u8);
             blended.push(((u16::from(bp[2]) + u16::from(ap[2])) / 2) as u8);

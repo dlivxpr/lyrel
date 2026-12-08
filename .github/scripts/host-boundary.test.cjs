@@ -16,9 +16,16 @@ function scanFixture(t) {
     fs.mkdirSync(path.join(root, 'src', 'terminal_tests'), { recursive: true });
     for (let ix = 0; ix < 10; ix++) fs.writeFileSync(path.join(ui, `shell_${ix}.rs`), '');
     for (const name of desktopCrates) fs.mkdirSync(path.join(root, 'crates', name, 'src'), { recursive: true });
-    const run = () => spawnSync(process.execPath, [scanner], { cwd: root, env: { ...process.env, HOST_BOUNDARY_ALLOW: '' }, encoding: 'utf8' });
+    const run = (allow = '') => spawnSync(process.execPath, [scanner], { cwd: root, env: { ...process.env, HOST_BOUNDARY_ALLOW: allow }, encoding: 'utf8' });
     return { root, run };
 }
+
+test('a nonexistent allowlist path fails closed instead of silently rotting', (t) => {
+    const { run } = scanFixture(t);
+    const result = run('src/ui/deleted_module.rs|std::fs::read\n');
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stderr, /allowlist entry 'src\/ui\/deleted_module\.rs' does not exist/);
+});
 
 test('a missing desktop crate cannot silently fall out of the Host scan', (t) => {
     const { root, run } = scanFixture(t);

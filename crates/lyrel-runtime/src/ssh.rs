@@ -66,13 +66,11 @@ pub(crate) async fn connect(host: SshHost) -> Result<client::Handle<Verify>> {
                 }
             }
         }
-        if !authenticated {
-            if let Some(pw) = password {
-                if session.authenticate_password(&user, pw).await?.success() {
-                    authenticated = true;
-                } else {
-                    bail!("SSH password authentication refused");
-                }
+        if !authenticated && let Some(pw) = password {
+            if session.authenticate_password(&user, pw).await?.success() {
+                authenticated = true;
+            } else {
+                bail!("SSH password authentication refused");
             }
         }
         if !authenticated {
@@ -190,7 +188,7 @@ pub(crate) fn probe(state: &Path) -> Result<()> {
         if channel != CONTROL {
             continue;
         }
-        if let Control::Reply(response) = serde_json::from_slice::<Control>(&payload)? {
+        if let Control::Reply(response) = serde_json::from_slice::<Control>(payload)? {
             match response {
                 ClientResponse::Listed(_) => println!("lyrel-next: ready"),
                 ClientResponse::Error { .. } => println!("lyrel-next: transferring"),

@@ -291,8 +291,10 @@ mod tests {
     #[gpui_kit::test]
     fn ask_first_prompts_and_opens_only_when_confirmed(cx: &mut TestAppContext) {
         cx.update(|cx| {
-            let mut cfg = Config::default();
-            cfg.external_link_policy = ExternalLinkPolicy::AskFirst;
+            let cfg = Config(lyrel_foundation::core::config::Config {
+                external_link_policy: ExternalLinkPolicy::AskFirst,
+                ..Default::default()
+            });
             cx.set_global(cfg);
         });
         let (_view, cx) = cx.add_window_view(|_, _| EmptyView);
@@ -338,8 +340,10 @@ mod tests {
 
         // Always opens immediately without prompting.
         cx.update(|_window, cx| {
-            let mut cfg = Config::default();
-            cfg.external_link_policy = ExternalLinkPolicy::Always;
+            let cfg = Config(lyrel_foundation::core::config::Config {
+                external_link_policy: ExternalLinkPolicy::Always,
+                ..Default::default()
+            });
             cx.set_global(cfg);
         });
         let outcome = cx.update(|window, cx| {
@@ -351,8 +355,10 @@ mod tests {
 
         // Never blocks without prompting or changing opened_url.
         cx.update(|_window, cx| {
-            let mut cfg = Config::default();
-            cfg.external_link_policy = ExternalLinkPolicy::Never;
+            let cfg = Config(lyrel_foundation::core::config::Config {
+                external_link_policy: ExternalLinkPolicy::Never,
+                ..Default::default()
+            });
             cx.set_global(cfg);
         });
         let outcome = cx.update(|window, cx| {

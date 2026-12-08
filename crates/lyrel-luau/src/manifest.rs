@@ -206,18 +206,18 @@ pub fn parse_manifest(raw: &str) -> Result<PluginManifest, Vec<PluginDiagnostic>
         ("entry.host", manifest.entry.host.as_deref()),
         ("entry.window", manifest.entry.window.as_deref()),
     ] {
-        if let Some(rel) = script {
-            if !is_safe_relative_script(rel) {
-                diags.push(PluginDiagnostic {
-                    code: "E_MANIFEST_ENTRY_PATH".to_owned(),
-                    severity: DiagnosticSeverity::Error,
-                    file: PLUGIN_MANIFEST_FILE.to_owned(),
-                    line: None,
-                    message: format!(
-                        "{field} path {rel:?} must be a relative .luau file inside the plugin directory"
-                    ),
-                });
-            }
+        if let Some(rel) = script
+            && !is_safe_relative_script(rel)
+        {
+            diags.push(PluginDiagnostic {
+                code: "E_MANIFEST_ENTRY_PATH".to_owned(),
+                severity: DiagnosticSeverity::Error,
+                file: PLUGIN_MANIFEST_FILE.to_owned(),
+                line: None,
+                message: format!(
+                    "{field} path {rel:?} must be a relative .luau file inside the plugin directory"
+                ),
+            });
         }
     }
 

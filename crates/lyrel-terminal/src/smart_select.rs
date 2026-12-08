@@ -79,7 +79,7 @@ pub fn pair_range(chars: &[char], idx: usize) -> Option<(usize, usize)> {
             for (i, &c) in chars.iter().enumerate() {
                 if c == ch {
                     if i == idx {
-                        if depth % 2 == 0 {
+                        if depth.is_multiple_of(2) {
                             let end = chars[i + 1..].iter().position(|&x| x == ch)?;
                             return Some((i, i + 1 + end));
                         } else {
@@ -263,10 +263,10 @@ pub fn smart_word_range(line: &str, byte_offset: usize) -> Option<(usize, usize)
     }
 
     // 2. Dictionary-based CJK segmentation.
-    if is_cjk(ch) {
-        if let Some(bounds) = cjk_word_bounds(line, byte_offset) {
-            return Some(bounds);
-        }
+    if is_cjk(ch)
+        && let Some(bounds) = cjk_word_bounds(line, byte_offset)
+    {
+        return Some(bounds);
     }
 
     // 3. Standard identifier/word boundaries.

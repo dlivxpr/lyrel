@@ -300,10 +300,10 @@ impl BrowserParentWindow {
         {
             let handle = raw_window_handle::HasWindowHandle::window_handle(window)
                 .map_err(|_| BrowserSurfaceError::Window)?;
-            return match handle.as_raw() {
+            match handle.as_raw() {
                 raw_window_handle::RawWindowHandle::AppKit(handle) => Ok(Self { view: handle }),
                 _ => Err(BrowserSurfaceError::Window),
-            };
+            }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -430,11 +430,9 @@ impl BrowserSurfaceHost {
         #[cfg(target_os = "macos")]
         {
             let _ = scale;
-            return macos_host::Host::start(parent, bounds, url, site, guard, events).map(|host| {
-                Self {
-                    inner: Inner::Macos(host),
-                }
-            });
+            macos_host::Host::start(parent, bounds, url, site, guard, events).map(|host| Self {
+                inner: Inner::Macos(host),
+            })
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {

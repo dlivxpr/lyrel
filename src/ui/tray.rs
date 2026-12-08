@@ -55,7 +55,7 @@ impl TrayState {
                 if let Some(rx) = rx {
                     cx.spawn(async move |cx| {
                         while let Ok(action) = rx.recv().await {
-                            let _ = cx.update(|cx| Self::dispatch(action, cx));
+                            cx.update(|cx| Self::dispatch(action, cx));
                         }
                     })
                     .detach();
@@ -327,7 +327,7 @@ mod win_native {
 
         let hinstance = unsafe { GetModuleHandleW(std::ptr::null()) };
         // Resource ID 1 is embedded by `winresource` in `build.rs`.
-        let mut hicon = unsafe { LoadIconW(hinstance, 1usize as *const u16) };
+        let mut hicon = unsafe { LoadIconW(hinstance, std::ptr::dangling::<u16>()) };
         if hicon.is_null() {
             hicon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
         }

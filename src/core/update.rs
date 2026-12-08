@@ -1960,7 +1960,7 @@ fn package_for_current_install(version: &str) -> Result<PackageOffer, UpdateInst
             return Err(UpdateInstallHint::UnsupportedMacos);
         }
         let suffix = MACOS_ARM64_ZIP_SUFFIX;
-        return Ok(PackageOffer::plain(format!("lyrel-{version}{suffix}")));
+        Ok(PackageOffer::plain(format!("lyrel-{version}{suffix}")))
     }
     #[cfg(target_os = "windows")]
     {
@@ -2038,7 +2038,7 @@ fn prepare_update(
     progress.verifying.store(true, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        return prepare_macos_update(version, &asset.name, &archive, &checksums);
+        prepare_macos_update(version, &asset.name, &archive, &checksums)
     }
     #[cfg(target_os = "windows")]
     {

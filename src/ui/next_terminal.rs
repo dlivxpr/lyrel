@@ -169,10 +169,16 @@ impl NextTerminal {
                 disk_history,
             }),
         };
-        let error = start
-            .and_then(|entry| connection::start(route.clone(), entry, receive, send))
-            .err()
-            .map(|error| format!("{error:#}"));
+        // Unit tests under GPUI's deterministic `TestScheduler` must not spawn
+        // real OS threads that wake the test executor across threads.
+        let error = if cfg!(test) {
+            start.err().map(|error| format!("{error:#}"))
+        } else {
+            start
+                .and_then(|entry| connection::start(route.clone(), entry, receive, send))
+                .err()
+                .map(|error| format!("{error:#}"))
+        };
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = events.recv().await {
                 if view
@@ -482,7 +488,7 @@ impl NextTerminal {
         }
         let trim_trailing = cx
             .try_global::<lyrel_ui_base::config::Config>()
-            .map_or(true, |c| c.clipboard_trim_trailing_spaces);
+            .is_none_or(|c| c.clipboard_trim_trailing_spaces);
         let mut lines = Vec::with_capacity(spans.len());
         for (row_idx, start_col, end_col) in spans {
             let Some(row) = rows.get(row_idx) else {
@@ -1049,7 +1055,7 @@ impl NextTerminal {
             .iter()
             .filter_map(|entry| fuzzy_match_line(&entry.0, q).map(|m| (m.score, entry.clone())))
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored.into_iter().take(12).map(|(_, e)| e).collect()
     }
 
@@ -1365,8 +1371,8 @@ impl NextTerminal {
             ),
             Some(&detail),
             &[
-                gpui_kit::PromptButton::cancel(&message("Postpone", "推迟")),
-                gpui_kit::PromptButton::ok(&message("Disconnect and hand over", "断开并交接")),
+                gpui_kit::PromptButton::cancel(message("Postpone", "推迟")),
+                gpui_kit::PromptButton::ok(message("Disconnect and hand over", "断开并交接")),
             ],
             cx,
         );
@@ -1965,11 +1971,11 @@ impl Render for NextTerminal {
                         return;
                     }
                     if this.selecting && event.pressed_button == Some(MouseButton::Left) {
-                        if let Some((row, col)) = this.cell_at(event.position) {
-                            if this.drag_end != Some((row, col)) {
-                                this.drag_end = Some((row, col));
-                                cx.notify();
-                            }
+                        if let Some((row, col)) = this.cell_at(event.position)
+                            && this.drag_end != Some((row, col))
+                        {
+                            this.drag_end = Some((row, col));
+                            cx.notify();
                         }
                         return;
                     }

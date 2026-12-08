@@ -228,13 +228,12 @@ fn install_pattern_backtracking_guards(lua: &Lua) -> LuaResult<()> {
                 // For string.find(s, pat, init, plain), if 4th arg is truthy plain search, skip pattern check.
                 let is_plain = fn_name == "find"
                     && matches!(args.get(3), Some(Value::Boolean(true)));
-                if !is_plain {
-                    if let Err(msg) = validate_safe_pattern(&pat_str) {
+                if !is_plain
+                    && let Err(msg) = validate_safe_pattern(&pat_str) {
                         return Err(LuaError::RuntimeError(format!(
                             "string.{fn_name} rejected: {msg}"
                         )));
                     }
-                }
             }
             orig.call::<mlua::MultiValue>(args)
         })?;

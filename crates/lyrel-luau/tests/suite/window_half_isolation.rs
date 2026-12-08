@@ -71,7 +71,7 @@ return M
         Some(WindowPluginStatus::Active)
     );
 
-    let mut budget = FrameBudget::new();
+    let mut budget = FrameBudget::with_budgets(Duration::from_secs(2), Duration::from_secs(1));
     let no_io = host
         .call_json("status-badge", "check_no_io", Value::Null, &mut budget)
         .expect("check_no_io should succeed");
@@ -131,7 +131,7 @@ return M
     .unwrap();
 
     let mut host = WindowPluginHost::load_from_dir(plugins_dir.path(), None);
-    let mut budget = FrameBudget::new();
+    let mut budget = FrameBudget::with_budgets(Duration::from_secs(2), Duration::from_secs(1));
 
     // > 1 KiB input rejected immediately.
     let huge = "x".repeat(1025);
@@ -218,7 +218,7 @@ fn window_plugin_enforces_2ms_callback_4ms_frame_16mib_oom_and_escape_hatch_unlo
     ));
 
     // 16 MiB memory cap quarantines `oom` individually.
-    let mut budget2 = FrameBudget::new();
+    let mut budget2 = FrameBudget::with_budgets(Duration::from_secs(2), Duration::from_secs(1));
     let err = host
         .call_json("oom", "blow", Value::Null, &mut budget2)
         .expect_err("memory bomb must hit 16 MiB cap");
@@ -232,7 +232,7 @@ fn window_plugin_enforces_2ms_callback_4ms_frame_16mib_oom_and_escape_hatch_unlo
     ));
 
     // Healthy sibling still works!
-    let mut budget3 = FrameBudget::new();
+    let mut budget3 = FrameBudget::with_budgets(Duration::from_secs(2), Duration::from_secs(1));
     let res = host
         .call_json("ok", "ping", Value::Null, &mut budget3)
         .expect("healthy sibling must still run");

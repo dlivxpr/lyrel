@@ -314,7 +314,7 @@ struct NextRpcRead {
 
 impl HostRead for NextRpcRead {
     fn meta(&self) -> Meta {
-        self.meta.clone()
+        self.meta
     }
 
     fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>> {

@@ -6,17 +6,31 @@
 # 这里只定义调度与超时策略；测试集合、特性和目标选择由 CI 命令行决定，
 # 本地与 CI 共用同一份 profile。
 
+[test-groups]
+# 拉起真实 lyrel-runtime / lyrel-holder / russh / ConPTY 多进程的集成测试
+# 限制最大并发度，避免 4 核 CI runner 满载进程争抢导致偶发握手超时。
+heavy-daemon = { max-threads = 4 }
+
 [profile.default]
 # 没有已证明 flaky 的用例：默认不重试。个别用例确有证据后再用
 # [[profile.default.overrides]] 精确加 retries，不整体放宽。
 retries = 0
 # 跑完全部用例再汇总，和原来的 --no-fail-fast 一致。
 fail-fast = false
-# 慢用例先告警，再等两倍周期后硬性终止；libtest 原本没有任何单用例超时，
-# 一个挂住的用例会把整个 job 拖到 GitHub 的六小时上限。
-slow-timeout = { period = "120s", terminate-after = 3, grace-period = "10s" }
+# 默认普通单测 30s 告警、60s 硬性终止，快速暴露死锁。
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.default.overrides]]
+filter = '(package(lyrel-runtime) | package(lyrel-cli) | package(lyrel-host)) & kind(test)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "90s", terminate-after = 2, grace-period = "10s" }
 
 [profile.ci]
 retries = 0
 fail-fast = false
-slow-timeout = { period = "120s", terminate-after = 3, grace-period = "10s" }
+slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+filter = '(package(lyrel-runtime) | package(lyrel-cli) | package(lyrel-host)) & kind(test)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "90s", terminate-after = 2, grace-period = "10s" }

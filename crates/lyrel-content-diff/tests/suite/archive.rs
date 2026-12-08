@@ -9,8 +9,8 @@ use zip::write::SimpleFileOptions;
 
 #[allow(dead_code)] // The shared fixture module serves several suites.
 mod fixture {
-    include!("fixtures/font.rs");
-    include!("fixtures/font_compress.rs");
+    include!("../fixtures/font.rs");
+    include!("../fixtures/font_compress.rs");
 }
 
 fn zip(members: &[(&str, &[u8])]) -> Vec<u8> {

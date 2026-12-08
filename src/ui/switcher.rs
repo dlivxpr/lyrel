@@ -87,10 +87,10 @@ impl WorkspaceSwitcher {
                         this.refilter(&q);
                         cx.notify();
                     }
-                    InputEvent::PressEnter { .. } => {
-                        if !this.creating && this.renaming_ws.is_none() {
-                            this.activate_selected(false, window, cx);
-                        }
+                    InputEvent::PressEnter { .. }
+                        if !this.creating && this.renaming_ws.is_none() =>
+                    {
+                        this.activate_selected(false, window, cx);
                     }
                     _ => {}
                 },

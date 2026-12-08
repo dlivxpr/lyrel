@@ -1187,9 +1187,9 @@ impl LyrelApp {
                 let mut tools: Vec<RightPanelTab> = tl
                     .order
                     .iter()
-                    .filter_map(|entry| match entry {
-                        TabEntryState::Tool(t) => Some(shown_tab(*t)),
-                        TabEntryState::Web(_) => Some(RightPanelTab::Browser),
+                    .map(|entry| match entry {
+                        TabEntryState::Tool(t) => shown_tab(*t),
+                        TabEntryState::Web(_) => RightPanelTab::Browser,
                     })
                     .fold(Vec::new(), |mut acc, t| {
                         if !acc.contains(&t) {
@@ -1376,7 +1376,7 @@ impl LyrelApp {
                     app.flush_pending_closed_terminals(cx);
                 });
                 cx.spawn(async move |cx| {
-                    let _ = cx.update(|cx| cx.quit());
+                    cx.update(|cx| cx.quit());
                 })
                 .detach();
             }
@@ -2115,7 +2115,7 @@ impl LyrelApp {
                         {
                             cx.update_global::<Config, _>(|cfg, _| {
                                 cfg.0.editor_soft_wrap = wrap;
-                                let _ = cfg.0.save();
+                                cfg.0.save();
                             });
                         }
                     }
@@ -3199,7 +3199,7 @@ impl LyrelApp {
         if cx.has_global::<Config>() {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.sidebar_collapsed = collapsed;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         cx.notify();
@@ -3215,7 +3215,7 @@ impl LyrelApp {
         if cx.has_global::<Config>() {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.right_panel_visible = open;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         self.persist_tool_layout(cx);
@@ -3704,7 +3704,7 @@ impl LyrelApp {
         let base_cmd = effective_agent_launch_command(session.agent, cx.global::<Config>());
         let launch_argv = lyrel_foundation::core::cli_agent::command_argv(&base_cmd);
         let req = lyrel_foundation::host::session_operations::SessionOperation {
-            expected_host: self.host_id.0.clone(),
+            expected_host: self.host_id.0,
             agent: session.agent,
             kind: lyrel_foundation::host::session_operations::SessionOperationKind::Resume,
             source_id: session.id.clone(),
@@ -3860,7 +3860,7 @@ impl LyrelApp {
                 cx.update_global::<Config, _>(|cfg, _| {
                     cfg.theme_preset = slug;
                     if commit {
-                        let _ = cfg.save();
+                        cfg.save();
                     }
                 });
                 crate::ui::theme::apply_theme(Some(window), cx);
@@ -3998,7 +3998,7 @@ impl LyrelApp {
         if cx.has_global::<Config>() {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.font_size = next;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         cx.notify();
@@ -4010,7 +4010,7 @@ impl LyrelApp {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.document_layout = DocumentLayout::Dock;
                 cfg.document_ratio = clamped;
-                let _ = cfg.save();
+                cfg.save();
             });
         }
         cx.notify();
@@ -5356,7 +5356,7 @@ impl LyrelApp {
                         DocumentLayout::Dock => DocumentLayout::Fill,
                         DocumentLayout::Fill => DocumentLayout::Dock,
                     };
-                    let _ = c.0.save();
+                    c.0.save();
                 });
                 cx.notify();
             }))
@@ -5389,7 +5389,7 @@ impl LyrelApp {
                 {
                     cx.update_global::<Config, _>(|c, _| {
                         c.0.editor_soft_wrap = wrap;
-                        let _ = c.0.save();
+                        c.0.save();
                     });
                     cx.notify();
                 }
@@ -5401,7 +5401,7 @@ impl LyrelApp {
                         DiffViewMode::Unified => DiffViewMode::Content,
                         DiffViewMode::Content => DiffViewMode::Split,
                     };
-                    let _ = c.0.save();
+                    c.0.save();
                 });
                 cx.notify();
             }))
@@ -5717,14 +5717,14 @@ impl Render for LyrelApp {
                     Rc::new(move |lay: DocumentLayout, _, cx| {
                         cx.update_global::<Config, _>(|c, _| {
                             c.0.document_layout = lay;
-                            let _ = c.0.save();
+                            c.0.save();
                         });
                         let _ = weak_bl.update(cx, |_, cx| cx.notify());
                     }),
                     Rc::new(move |window, cx| {
                         cx.update_global::<Config, _>(|c, _| {
                             c.0.document_layout = DocumentLayout::Dock;
-                            let _ = c.0.save();
+                            c.0.save();
                         });
                         let _ = weak_brt.update(cx, |this, cx| {
                             this.focus_active_terminal(window, cx);
@@ -5836,14 +5836,14 @@ impl Render for LyrelApp {
                         on_set_layout: Rc::new(move |lay: DocumentLayout, _, cx| {
                             cx.update_global::<Config, _>(|c, _| {
                                 c.0.document_layout = lay;
-                                let _ = c.0.save();
+                                c.0.save();
                             });
                             let _ = weak_l.update(cx, |_, cx| cx.notify());
                         }),
                         on_return_to_terminal: Rc::new(move |window, cx| {
                             cx.update_global::<Config, _>(|c, _| {
                                 c.0.document_layout = DocumentLayout::Dock;
-                                let _ = c.0.save();
+                                c.0.save();
                             });
                             let _ = weak_rt.update(cx, |this, cx| {
                                 this.focus_active_terminal(window, cx);
@@ -6338,7 +6338,7 @@ impl Render for LyrelApp {
                         cx.update_global::<Config, _>(|cfg, _| {
                             cfg.sidebar_width = sw;
                             cfg.right_panel_width = rw;
-                            let _ = cfg.save();
+                            cfg.save();
                         });
                     }
                 }),

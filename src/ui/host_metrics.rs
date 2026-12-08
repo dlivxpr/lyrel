@@ -112,8 +112,8 @@ impl HostMetricsSampler {
                 let is_open = monitor_bg.load(std::sync::atomic::Ordering::Relaxed);
                 let want_disk =
                     is_open && disk_dirty_bg.swap(false, std::sync::atomic::Ordering::AcqRel);
-                let fetch_procs = is_open && tick % 2 == 0;
-                let fetch_lyrel = is_open && tick % 3 == 0;
+                let fetch_procs = is_open && tick.is_multiple_of(2);
+                let fetch_lyrel = is_open && tick.is_multiple_of(3);
                 let result = cx
                     .background_executor()
                     .spawn(async move {

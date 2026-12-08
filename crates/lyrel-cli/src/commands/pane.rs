@@ -229,13 +229,12 @@ fn pane_close(
             for ws in client.list_workspaces()? {
                 let layout = client.workspace_snapshot(ws.workspace_id)?;
                 if let Some(block) = layout.blocks.get(&block_id) {
-                    if let Block::Terminal { terminal } = block {
-                        if client
+                    if let Block::Terminal { terminal } = block
+                        && client
                             .attach(*terminal, Size { cols: 80, rows: 24 }, None)
                             .is_ok()
-                        {
-                            let _ = client.request(ClientRequest::Close);
-                        }
+                    {
+                        let _ = client.request(ClientRequest::Close);
                     }
                     let _ = client.mutate_workspace(WorkspaceMutation {
                         workspace_id: ws.workspace_id,

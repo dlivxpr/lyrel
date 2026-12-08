@@ -147,14 +147,14 @@ mod platform {
         };
         let info = properties().expect("the system reports an active assertion");
         assert_eq!(
-            info.get(&CFString::new("AssertType"))
+            info.get(CFString::new("AssertType"))
                 .downcast::<CFString>()
                 .expect("assertion type")
                 .to_string(),
             "PreventUserIdleSystemSleep"
         );
         assert_eq!(
-            info.get(&CFString::new("AssertLevel"))
+            info.get(CFString::new("AssertLevel"))
                 .downcast::<CFNumber>()
                 .and_then(|level| level.to_i32()),
             Some(255)

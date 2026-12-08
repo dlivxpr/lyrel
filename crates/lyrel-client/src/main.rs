@@ -377,7 +377,7 @@ fn attach(mut client: TerminalClient) -> Result<()> {
                         }
                     }
                     _ => {
-                        ClientRequest::Input(line.into_bytes().into_iter().chain([b'\r']).collect())
+                        ClientRequest::Input(line.into_bytes().into_iter().chain(*b"\r").collect())
                     }
                 };
                 match client.request(request) {

@@ -580,10 +580,9 @@ fn pty_injection_fail_closed_tokens_controller_confirm_draft_wait_and_alt_screen
                     if let Change::PtyConfirmRequest {
                         confirm_id: cid, ..
                     } = ev.change
+                        && cid == confirm_id
                     {
-                        if cid == confirm_id {
-                            got_confirm_event = true;
-                        }
+                        got_confirm_event = true;
                     }
                 }
                 PushNotice::Display { .. } => {

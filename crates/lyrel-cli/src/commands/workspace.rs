@@ -230,13 +230,12 @@ fn ws_rm(
     let mut layout = client.workspace_snapshot(ws_id)?;
     let block_ids: Vec<Uuid> = layout.blocks.keys().copied().collect();
     for block_id in &block_ids {
-        if let Some(Block::Terminal { terminal }) = layout.blocks.get(block_id) {
-            if client
+        if let Some(Block::Terminal { terminal }) = layout.blocks.get(block_id)
+            && client
                 .attach(*terminal, Size { cols: 80, rows: 24 }, None)
                 .is_ok()
-            {
-                let _ = client.request(ClientRequest::Close);
-            }
+        {
+            let _ = client.request(ClientRequest::Close);
         }
         let receipt = client.mutate_workspace(WorkspaceMutation {
             workspace_id: ws_id,

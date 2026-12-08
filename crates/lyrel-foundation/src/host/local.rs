@@ -739,9 +739,7 @@ impl Host for LocalHost {
                         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                             // A dangling symlink also returns AlreadyExists, and
                             // must never be replaced or repeatedly retried.
-                            if let Err(missing) = fs::metadata(path) {
-                                return Err(missing);
-                            }
+                            fs::metadata(path)?;
                             continue;
                         }
                         Err(error) => return Err(error),

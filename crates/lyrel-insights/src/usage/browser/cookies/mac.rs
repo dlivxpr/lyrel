@@ -250,7 +250,7 @@ mod tests {
 
     fn fixture(hex: &str) -> Vec<u8> {
         let mut bytes = b"v10".to_vec();
-        for pair in hex.as_bytes().chunks_exact(2) {
+        for pair in hex.as_bytes().as_chunks::<2>().0 {
             bytes.push(u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap());
         }
         bytes

@@ -104,7 +104,7 @@ impl Runtime {
             if channel != CONTROL {
                 continue;
             }
-            if let PushControl::Reply(response) = serde_json::from_slice::<PushControl>(&payload)? {
+            if let PushControl::Reply(response) = serde_json::from_slice::<PushControl>(payload)? {
                 return Ok(response);
             }
         }

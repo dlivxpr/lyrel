@@ -536,15 +536,17 @@ impl Runtime {
                     }
                     let mut caught_up = participant.verified.covers(evidence.head);
                     let mut history_saturated = false;
-                    if participant.replay.is_some() && !saturated && caught_up {
-                        if participant.replay_through(evidence.head, deadline).is_err() {
-                            blockers.push(participant.issue(
-                                RecoveryReason::MissingOutput,
-                                Some(&evidence),
-                                None,
-                            ));
-                            continue;
-                        }
+                    if participant.replay.is_some()
+                        && !saturated
+                        && caught_up
+                        && participant.replay_through(evidence.head, deadline).is_err()
+                    {
+                        blockers.push(participant.issue(
+                            RecoveryReason::MissingOutput,
+                            Some(&evidence),
+                            None,
+                        ));
+                        continue;
                     }
                     if let Some(replay) = &mut participant.replay {
                         let used = replay.grid.history_pin_usage();

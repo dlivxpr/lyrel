@@ -968,9 +968,11 @@ mod tests {
 
     #[test]
     fn chunk_reassembly_and_timeout_and_limit() {
-        let mut limits = Limits::default();
-        limits.chunk_staging_bytes = 64;
-        limits.chunk_timeout = Duration::from_millis(50);
+        let limits = Limits {
+            chunk_staging_bytes: 64,
+            chunk_timeout: Duration::from_millis(50),
+            ..Default::default()
+        };
         let mut engine =
             TspEngine::with_limits(ReverseFraming::Apc, limits, GlobalBudget::default_shared());
         let t0 = Instant::now();
@@ -1006,8 +1008,10 @@ mod tests {
 
     #[test]
     fn evicting_settled_flow_surface_leaves_tombstone_at_anchor() {
-        let mut limits = Limits::default();
-        limits.settled_bytes = 1024;
+        let limits = Limits {
+            settled_bytes: 1024,
+            ..Default::default()
+        };
         let mut engine =
             TspEngine::with_limits(ReverseFraming::Apc, limits, GlobalBudget::default_shared());
         let now = Instant::now();
