@@ -2038,7 +2038,7 @@ fn prepare_update(
     progress.verifying.store(true, Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     {
-        return prepare_macos_update(version, &asset.name, &archive, &checksums);
+        prepare_macos_update(version, &asset.name, &archive, &checksums)
     }
     #[cfg(target_os = "windows")]
     {

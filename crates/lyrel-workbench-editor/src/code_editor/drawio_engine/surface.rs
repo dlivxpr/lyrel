@@ -146,10 +146,10 @@ impl ParentWindow {
         {
             let handle = raw_window_handle::HasWindowHandle::window_handle(window)
                 .map_err(|_| SurfaceError::Window)?;
-            return match handle.as_raw() {
+            match handle.as_raw() {
                 raw_window_handle::RawWindowHandle::AppKit(handle) => Ok(Self { view: handle }),
                 _ => Err(SurfaceError::Window),
-            };
+            }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
@@ -246,11 +246,9 @@ impl SurfaceHost {
         #[cfg(target_os = "macos")]
         {
             let _ = scale;
-            return macos_host::Host::start(parent, bounds, document, theme, events).map(|host| {
-                Self {
-                    inner: Inner::Macos(host),
-                }
-            });
+            macos_host::Host::start(parent, bounds, document, theme, events).map(|host| Self {
+                inner: Inner::Macos(host),
+            })
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
