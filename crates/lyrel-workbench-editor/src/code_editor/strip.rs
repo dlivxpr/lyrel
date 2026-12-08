@@ -25,12 +25,12 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable as _, SharedString, Subscription, Window};
 
-use super::{BufferId, EditorPanelState, OpenFile, StripNav, TabCode};
+use super::{BufferId, DocumentBufferGroup, EditorPanelState, OpenFile, StripNav};
 use lyrel_foundation::core::machine::TabId;
 use lyrel_ui_base::host_ops::HostId;
 use lyrel_ui_base::i18n::{L10nKey, t_fmt};
 
-pub use lyrel_ui_base::document_column::{
+pub use lyrel_ui_base::strip_header::{
     HEADER_CELL_H as CELL_H, HEADER_CELL_MAX_W as CELL_MAX_W, HEADER_CELL_RADIUS as CELL_RADIUS,
     HEADER_CELL_TEXT as CELL_TEXT,
 };
@@ -68,7 +68,7 @@ pub struct StripCell {
     pub count: usize,
 }
 
-impl TabCode {
+impl DocumentBufferGroup {
     /// The cell Enter or Space would activate among `visible` — the cells the
     /// strip draws now. The focused group's own remembered cell wins while it
     /// is still drawn and the group's front document is the one it was
@@ -105,7 +105,7 @@ impl TabCode {
     }
 }
 
-impl TabCode {
+impl DocumentBufferGroup {
     /// Every file in the strip, the one in front first and the rest by when
     /// they last were. Files that have never been in front follow in strip
     /// order.
@@ -184,15 +184,19 @@ pub struct PickerRow {
 /// and that tab's code state, which the rows are computed from.
 pub struct StripTarget<'a> {
     pub tab: TabId,
-    pub code: &'a mut TabCode,
+    pub code: &'a mut DocumentBufferGroup,
 }
 
 impl EditorPanelState {
     /// The cell Enter or Space would activate among `visible` — the focused
     /// group's remembered cell while it is still one of the cells on screen,
     /// otherwise the document in front, otherwise the first cell. See
-    /// [`TabCode::strip_target`].
-    pub fn strip_target(&self, code: Option<&TabCode>, visible: &[BufferId]) -> Option<BufferId> {
+    /// [`DocumentBufferGroup::strip_target`].
+    pub fn strip_target(
+        &self,
+        code: Option<&DocumentBufferGroup>,
+        visible: &[BufferId],
+    ) -> Option<BufferId> {
         code?.strip_target(visible)
     }
 
@@ -214,7 +218,7 @@ impl EditorPanelState {
     pub fn strip_key(
         &mut self,
         tab: TabId,
-        code: &mut TabCode,
+        code: &mut DocumentBufferGroup,
         visible: &[BufferId],
         ev: &gpui_kit::KeyDownEvent,
         window: &mut Window,
@@ -262,7 +266,7 @@ impl EditorPanelState {
     pub fn strip_activate(
         &mut self,
         tab: TabId,
-        code: &mut TabCode,
+        code: &mut DocumentBufferGroup,
         id: BufferId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -273,7 +277,12 @@ impl EditorPanelState {
 
     /// Brings a document to the front from the strip without moving the
     /// keyboard. Keyboard activation keeps the cells navigable.
-    pub fn strip_select(&mut self, code: &mut TabCode, id: BufferId, cx: &mut Context<Self>) {
+    pub fn strip_select(
+        &mut self,
+        code: &mut DocumentBufferGroup,
+        id: BufferId,
+        cx: &mut Context<Self>,
+    ) {
         let Some(pos) = code.files.iter().position(|file| *file == id) else {
             return;
         };
@@ -285,13 +294,13 @@ impl EditorPanelState {
 
     fn strip_rows(
         &self,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         local_host: HostId,
         _cx: &gpui_kit::App,
     ) -> Vec<PickerRow> {
-        let front = code.and_then(TabCode::active_id);
+        let front = code.and_then(DocumentBufferGroup::active_id);
         let roots = code.map_or(&[][..], |code| code.roots.as_slice());
-        let mut files = code.map_or_else(Vec::new, TabCode::by_recency);
+        let mut files = code.map_or_else(Vec::new, DocumentBufferGroup::by_recency);
         files.extend(
             self.buffers
                 .iter()
@@ -325,7 +334,7 @@ impl EditorPanelState {
     /// The rows the query leaves, in the order Up/Down walks them.
     pub fn strip_matches(
         &self,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         local_host: HostId,
         cap: usize,
         cx: &gpui_kit::App,
@@ -361,7 +370,7 @@ impl EditorPanelState {
     pub fn toggle_strip_picker(
         &mut self,
         tab: TabId,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         file_count: usize,
         from_keyboard: bool,
         window: &mut Window,
@@ -403,7 +412,7 @@ impl EditorPanelState {
     pub fn close_strip_picker(
         &mut self,
         tab: TabId,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -424,7 +433,7 @@ impl EditorPanelState {
     pub fn strip_pick(
         &mut self,
         tab: TabId,
-        code: &mut TabCode,
+        code: &mut DocumentBufferGroup,
         id: BufferId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -491,7 +500,11 @@ impl EditorPanelState {
 
     /// Every file in the strip but the one in front — only the saved ones
     /// when `saved_only`.
-    pub fn strip_others(&self, code: Option<&TabCode>, saved_only: bool) -> Vec<BufferId> {
+    pub fn strip_others(
+        &self,
+        code: Option<&DocumentBufferGroup>,
+        saved_only: bool,
+    ) -> Vec<BufferId> {
         let Some(code) = code else {
             return Vec::new();
         };
@@ -577,8 +590,8 @@ mod tests {
         (0..n).map(|_| BufferId::new()).collect()
     }
 
-    fn code(files: &[BufferId], active: usize) -> TabCode {
-        let mut code = TabCode::new();
+    fn code(files: &[BufferId], active: usize) -> DocumentBufferGroup {
+        let mut code = DocumentBufferGroup::new();
         code.files = files.to_vec();
         code.active = active;
         code

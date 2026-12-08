@@ -6,7 +6,6 @@ pub(crate) mod block_diff;
 pub(crate) mod block_view;
 pub(crate) mod browser;
 pub(crate) mod caffeine;
-pub(crate) mod document_column;
 pub(crate) mod file_tree;
 pub(crate) mod forwards;
 pub(crate) mod home;

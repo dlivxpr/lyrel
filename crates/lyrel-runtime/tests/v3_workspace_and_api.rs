@@ -594,7 +594,7 @@ fn m4_multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
 
     // 1. Insert a flat tagged Code Block and verify retrying the exact same op_id
     // is idempotent and does NOT trigger OpIdReused.
-    let mut code = CodeBlock::new("src/main.rs");
+    let mut code = CodeBlock::new(Some("src/main.rs".into()));
     code.host_id = Some("roam-host".into());
     let code_block = Block::Code(code);
     let encoded_code = serde_json::to_value(&code_block).unwrap();
@@ -714,7 +714,7 @@ fn m4_multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
     assert_eq!(layout_b.blocks.len(), 7);
     match layout_b.blocks.get(&code_id) {
         Some(Block::Code(c)) => {
-            assert_eq!(c.path, "src/main.rs");
+            assert_eq!(c.path.as_deref(), Some("src/main.rs"));
             assert_eq!(c.host_id.as_deref(), Some("roam-host"));
         }
         other => panic!("expected Code block, got {other:?}"),
@@ -798,7 +798,7 @@ fn m4_multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
             operation: WorkspaceOp::UpdateBlock {
                 block_id: term_id,
                 expected_block_rev: Some(0),
-                block: Block::Code(CodeBlock::new("hijack.rs")),
+                block: Block::Code(CodeBlock::new(Some("hijack.rs".into()))),
             },
         })
         .unwrap();

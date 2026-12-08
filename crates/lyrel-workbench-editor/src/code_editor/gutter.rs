@@ -26,7 +26,7 @@ use gpui_kit::{
     Window, anchored, canvas, deferred, div, fill, point, px, size,
 };
 
-use super::{BufferId, TabCode};
+use super::{BufferId, DocumentBufferGroup};
 use lyrel_document::text::TextFormat;
 use lyrel_ui_base::host_ops::HostOps;
 use lyrel_ui_base::i18n::{L10nKey, t, t_fmt};
@@ -392,7 +392,7 @@ impl EditorPanelState {
     /// The repository of the file in front, as its gutter's base read found
     /// it — for the SCM watch, which otherwise only knows the repositories
     /// terminals have been in.
-    pub fn gutter_root(&self, code: &TabCode) -> Option<&Path> {
+    pub fn gutter_root(&self, code: &DocumentBufferGroup) -> Option<&Path> {
         self.active_file(code)?.gutter.root()
     }
 
@@ -683,7 +683,7 @@ impl EditorPanelState {
     pub fn gutter_step(
         &mut self,
         forward: bool,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         tab: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -739,7 +739,7 @@ impl EditorPanelState {
     /// Put back the base lines of the change under the cursor, as one edit.
     pub fn gutter_revert_at_cursor(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         tab: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -870,7 +870,7 @@ impl EditorPanelState {
     /// caret on an unchanged line, go to the next change and show that.
     pub fn gutter_peek_at_cursor(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         tab: TabId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -941,7 +941,7 @@ impl EditorPanelState {
         &self,
         id: BufferId,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let group = code.group;

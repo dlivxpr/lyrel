@@ -25,7 +25,8 @@ use smallvec::{SmallVec, smallvec};
 
 use super::outline::{self, Outline};
 use super::{
-    BufferId, CURSOR_SCROLL_ATTEMPTS, EditorInput, EditorPanelState, TabCode, place_cursor,
+    BufferId, CURSOR_SCROLL_ATTEMPTS, DocumentBufferGroup, EditorInput, EditorPanelState,
+    place_cursor,
 };
 // test-only shell imports moved to the root anchor.
 use lyrel_ui_base::host_ops::{HostId, SharedHost};
@@ -553,7 +554,7 @@ impl EditorPanelState {
     /// Where the caret is in the buffer in front, if there is one.
     /// A picture shows nothing the caret could be at: it does not enter
     /// navigation history as a fake line 1.
-    fn nav_here(&self, tab: TabId, code: &TabCode, cx: &App) -> Option<Sample> {
+    fn nav_here(&self, tab: TabId, code: &DocumentBufferGroup, cx: &App) -> Option<Sample> {
         let f = self.active_file(code)?;
         let input = self.active_editor_input(tab, code)?;
         let text = input.text()?;
@@ -572,7 +573,12 @@ impl EditorPanelState {
     /// Samples the caret for jumps. Called whenever the editor draws, which
     /// every caret move and every edit makes it do. `tab`/`code` are the
     /// shell's active-tab answer, passed as values.
-    pub fn nav_tick(&mut self, tab: Option<TabId>, code: Option<&TabCode>, cx: &mut Context<Self>) {
+    pub fn nav_tick(
+        &mut self,
+        tab: Option<TabId>,
+        code: Option<&DocumentBufferGroup>,
+        cx: &mut Context<Self>,
+    ) {
         // The picker moving the caret around is looking, not jumping; the
         // jump it ends in is seen on the first draw after it closes.
         if self.nav.preview.is_some() {
@@ -633,7 +639,7 @@ impl EditorPanelState {
     pub fn navigate(
         &mut self,
         tab: TabId,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         forward: bool,
         cx: &mut Context<Self>,
     ) -> Option<NavOpen> {
@@ -856,7 +862,7 @@ impl EditorPanelState {
     /// Begins a preview in the file in front for a picker someone else
     /// filled — Find References (`ui::lsp`) — so arrowing through it moves
     /// the caret and closing it puts the caret back, as Go to Symbol does.
-    pub fn begin_preview(&mut self, tab: TabId, code: &TabCode, cx: &App) {
+    pub fn begin_preview(&mut self, tab: TabId, code: &DocumentBufferGroup, cx: &App) {
         let Some(f) = self.active_file(code) else {
             return;
         };
@@ -923,7 +929,7 @@ impl EditorPanelState {
     pub fn go_to_position(
         &mut self,
         tab: TabId,
-        code: Option<&TabCode>,
+        code: Option<&DocumentBufferGroup>,
         line: u32,
         column: u32,
         window: &mut Window,

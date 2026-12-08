@@ -160,7 +160,7 @@ mod next_whole_window {
         });
 
         // Window A mounts Terminal + Code + staged Diff + Plugin on the real runtime.
-        let mut code = CodeBlock::new("/repo/src/main.rs");
+        let mut code = CodeBlock::new(Some("/repo/src/main.rs".into()));
         code.host_id = Some("whole-window-host".into());
         let mut diff = DiffBlock::new("/repo/src/main.rs");
         diff.host_id = Some("whole-window-host".into());

@@ -52,7 +52,9 @@ use lyrel_wire::workspace::{
 use lyrel_workbench_editor::code_editor::markdown::{
     EditorState as MarkdownEditorState, new_readonly_markdown_view,
 };
-use lyrel_workbench_editor::code_editor::{BufferId, EditorPanelEvent, EditorPanelState, TabCode};
+use lyrel_workbench_editor::code_editor::{
+    BufferId, BufferKind, DocumentBufferGroup, EditorPanelEvent, EditorPanelState,
+};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -76,28 +78,28 @@ pub(crate) struct DocumentDraft {
     pub(crate) dirty: bool,
 }
 
-/// Strictly client-local per-window view state that is never synced to
-/// `lyrel-runtime` or overwritten by remote roaming layout events.
-#[allow(dead_code)]
+/// Client-local unsaved draft for an untitled (`path == None`) block, keyed by
+/// `(WorkspaceId, BlockId)` strictly inside this client instance (never
+/// serialized into `WorkspaceLayout` broadcasts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UntitledDraft {
+    pub(crate) workspace_id: WorkspaceId,
+    pub(crate) block_id: BlockId,
+    pub(crate) content: String,
+    pub(crate) dirty: bool,
+}
+
+/// Client-local store for both file-backed `(host_id, path)` drafts and
+/// untitled `(WorkspaceId, BlockId)` drafts.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ClientLocalViewState {
-    pub(crate) focused_block: Option<BlockId>,
-    pub(crate) scroll_offsets: BTreeMap<BlockId, f32>,
-    pub(crate) selections: BTreeMap<BlockId, (usize, usize)>,
-    pub(crate) folded_ranges: BTreeMap<BlockId, Vec<(usize, usize)>>,
-    pub(crate) document_drafts: BTreeMap<(Option<HostId>, String), DocumentDraft>,
+pub(crate) struct DraftStore {
+    pub(crate) file_drafts: BTreeMap<(Option<HostId>, String), DocumentDraft>,
+    pub(crate) untitled_drafts: BTreeMap<(WorkspaceId, BlockId), UntitledDraft>,
     dirty_index: Arc<RwLock<BTreeMap<(Option<HostId>, String), bool>>>,
 }
 
-fn normalize_draft_host_key(host_id: Option<&str>) -> Option<String> {
-    match host_id {
-        None | Some("") | Some("local") => None,
-        Some(other) => Some(other.to_owned()),
-    }
-}
-
-impl ClientLocalViewState {
-    pub(crate) fn set_draft(
+impl DraftStore {
+    pub(crate) fn set_file_draft(
         &mut self,
         host_id: Option<HostId>,
         path: impl Into<String>,
@@ -114,7 +116,7 @@ impl ClientLocalViewState {
                 index.remove(&key);
             }
         }
-        self.document_drafts.insert(
+        self.file_drafts.insert(
             key,
             DocumentDraft {
                 host_id,
@@ -125,14 +127,65 @@ impl ClientLocalViewState {
         );
     }
 
-    pub(crate) fn draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
+    pub(crate) fn file_draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
         let key = (normalize_draft_host_key(host_id), path.to_owned());
-        self.document_drafts.get(&key)
+        self.file_drafts.get(&key)
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn set_untitled_draft(
+        &mut self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+        content: impl Into<String>,
+        dirty: bool,
+    ) {
+        self.untitled_drafts.insert(
+            (workspace_id, block_id),
+            UntitledDraft {
+                workspace_id,
+                block_id,
+                content: content.into(),
+                dirty,
+            },
+        );
+    }
+
+    pub(crate) fn untitled_draft(
+        &self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+    ) -> Option<&UntitledDraft> {
+        self.untitled_drafts.get(&(workspace_id, block_id))
+    }
+
+    pub(crate) fn has_dirty_untitled_draft(
+        &self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+    ) -> bool {
+        self.untitled_drafts
+            .get(&(workspace_id, block_id))
+            .is_some_and(|d| d.dirty)
+    }
+
+    /// Migrates an untitled `(WorkspaceId, BlockId)` draft to a file-backed
+    /// `(host_id, path)` draft key after Save / Save As commits the path.
+    pub(crate) fn migrate_untitled_to_path(
+        &mut self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+        host_id: Option<HostId>,
+        path: impl Into<String>,
+        content: impl Into<String>,
+        dirty: bool,
+    ) {
+        self.untitled_drafts.remove(&(workspace_id, block_id));
+        self.set_file_draft(host_id, path, content, dirty);
+    }
+
     pub(crate) fn dirty_draft_count(&self) -> usize {
-        self.document_drafts.values().filter(|d| d.dirty).count()
+        self.file_drafts.values().filter(|d| d.dirty).count()
+            + self.untitled_drafts.values().filter(|d| d.dirty).count()
     }
 
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
@@ -144,8 +197,6 @@ impl ClientLocalViewState {
             .unwrap_or(false)
     }
 
-    /// Returns a thread-safe `DraftConflictChecker` backed by this window's
-    /// live unsaved `(HostId, DocumentKey)` Document Drafts (ADR-0012 §2).
     pub(crate) fn draft_conflict_checker(&self) -> DraftConflictChecker {
         let index = self.dirty_index.clone();
         Arc::new(move |host_id, path| {
@@ -163,6 +214,103 @@ impl ClientLocalViewState {
     }
 }
 
+/// Strictly client-local per-window view state that is never synced to
+/// `lyrel-runtime` or overwritten by remote roaming layout events.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClientLocalViewState {
+    pub(crate) focused_block: Option<BlockId>,
+    pub(crate) scroll_offsets: BTreeMap<BlockId, f32>,
+    pub(crate) selections: BTreeMap<BlockId, (usize, usize)>,
+    pub(crate) folded_ranges: BTreeMap<BlockId, Vec<(usize, usize)>>,
+    pub(crate) drafts: DraftStore,
+}
+
+fn normalize_draft_host_key(host_id: Option<&str>) -> Option<String> {
+    match host_id {
+        None | Some("") | Some("local") => None,
+        Some(other) => Some(other.to_owned()),
+    }
+}
+
+impl ClientLocalViewState {
+    pub(crate) fn set_draft(
+        &mut self,
+        host_id: Option<HostId>,
+        path: impl Into<String>,
+        content: impl Into<String>,
+        dirty: bool,
+    ) {
+        self.drafts.set_file_draft(host_id, path, content, dirty);
+    }
+
+    pub(crate) fn draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
+        self.drafts.file_draft(host_id, path)
+    }
+
+    pub(crate) fn set_untitled_draft(
+        &mut self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+        content: impl Into<String>,
+        dirty: bool,
+    ) {
+        self.drafts
+            .set_untitled_draft(workspace_id, block_id, content, dirty);
+    }
+
+    pub(crate) fn untitled_draft(
+        &self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+    ) -> Option<&UntitledDraft> {
+        self.drafts.untitled_draft(workspace_id, block_id)
+    }
+
+    pub(crate) fn has_dirty_untitled_draft(
+        &self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+    ) -> bool {
+        self.drafts.has_dirty_untitled_draft(workspace_id, block_id)
+    }
+
+    pub(crate) fn migrate_untitled_to_path(
+        &mut self,
+        workspace_id: WorkspaceId,
+        block_id: BlockId,
+        host_id: Option<HostId>,
+        path: impl Into<String>,
+        content: impl Into<String>,
+        dirty: bool,
+    ) {
+        self.drafts
+            .migrate_untitled_to_path(workspace_id, block_id, host_id, path, content, dirty);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn dirty_draft_count(&self) -> usize {
+        self.drafts.dirty_draft_count()
+    }
+
+    pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
+        self.drafts.has_dirty_draft(host_id, path)
+    }
+
+    /// Returns a thread-safe `DraftConflictChecker` backed by this window's
+    /// live unsaved `(HostId, DocumentKey)` Document Drafts (ADR-0012 §2).
+    pub(crate) fn draft_conflict_checker(&self) -> DraftConflictChecker {
+        self.drafts.draft_conflict_checker()
+    }
+}
+
+/// Callback invoked when a `WorkbenchDocumentView` buffer's text is edited.
+pub(crate) type WorkbenchEditedHandler = Arc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Callback invoked when a `WorkbenchDocumentView` buffer is saved to a path
+/// (including Save As on an untitled buffer).
+pub(crate) type WorkbenchSavedHandler = Arc<dyn Fn(PathBuf, String, &mut Window, &mut App)>;
+
 /// Embedded `lyrel-workbench-editor` (`EditorPanelState`) host view for rich
 /// code, Markdown (`lyrel-markdown-editor`), and multimodal document formats
 /// (PDF, EPUB, SQLite, CSV, Draw.io, SVG, Image, JSON/TOML/YAML/XML).
@@ -172,19 +320,45 @@ impl ClientLocalViewState {
 /// blocks, and `WriteBaseline` external-modification conflict banners work uniformly.
 pub(crate) struct WorkbenchDocumentView {
     panel: Entity<EditorPanelState>,
-    code: TabCode,
+    code: DocumentBufferGroup,
     tab: TabId,
     buffer: Option<BufferId>,
     pending_line: Option<u32>,
+    pending_initial_text: Option<String>,
+    on_edited: Option<WorkbenchEditedHandler>,
+    on_saved: Option<WorkbenchSavedHandler>,
     _sub: Subscription,
 }
 
 impl WorkbenchDocumentView {
+    fn has_desktop_globals(cx: &App) -> bool {
+        cx.has_global::<lyrel_ui_base::config::Config>()
+            && cx.has_global::<lyrel_ui_base::presets::Surfaces>()
+    }
+
+    fn apply_initial_text_to_buffer(
+        panel: &Entity<EditorPanelState>,
+        id: BufferId,
+        text: String,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let code_input = panel
+            .read(cx)
+            .buffers()
+            .get(id)
+            .and_then(|f| f.input.code().cloned());
+        if let Some(code_input) = code_input {
+            code_input.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
+    }
+
     fn try_open(
         shared_panel: Option<Entity<EditorPanelState>>,
         host: SharedHost,
         path: &std::path::Path,
         line: Option<u32>,
+        initial_draft: Option<String>,
         workspace: SessionWorkspaceId,
         window: &mut Window,
         cx: &mut App,
@@ -192,13 +366,11 @@ impl WorkbenchDocumentView {
         // `EditorPanelState` reads desktop `Config` / `Presets` globals; in
         // minimal headless unit tests without full desktop bootstrap, fall back
         // cleanly to the lightweight viewer.
-        if !cx.has_global::<lyrel_ui_base::config::Config>()
-            || !cx.has_global::<lyrel_ui_base::presets::Surfaces>()
-        {
+        if !Self::has_desktop_globals(cx) {
             return None;
         }
         let tab = TabId::new();
-        let mut code = TabCode::new();
+        let mut code = DocumentBufferGroup::new();
         code.visible = true;
         let window_host = host.id();
         let panel = shared_panel.unwrap_or_else(|| cx.new(|cx| EditorPanelState::new(window, cx)));
@@ -220,27 +392,107 @@ impl WorkbenchDocumentView {
                 cx,
             )
         });
-        if let Some(id) = immediate {
+        let pending_initial_text = if let Some(id) = immediate {
             code.show(id);
+            if let Some(draft_text) = initial_draft {
+                Self::apply_initial_text_to_buffer(&panel, id, draft_text, window, cx);
+            }
             panel.update(cx, |p, cx| {
                 if let Some(pos) = cursor {
                     p.go_to_position(tab, Some(&code), pos.line, pos.character, window, cx);
                 }
                 p.lsp_sync_buffers(cx);
             });
+            None
+        } else {
+            initial_draft
+        };
+        Some(Self::build_entity(
+            panel,
+            code,
+            tab,
+            immediate,
+            if immediate.is_some() { None } else { line },
+            pending_initial_text,
+            window,
+            cx,
+        ))
+    }
+
+    fn try_new_untitled(
+        shared_panel: Option<Entity<EditorPanelState>>,
+        host: SharedHost,
+        kind: BufferKind,
+        initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        if !Self::has_desktop_globals(cx) {
+            return None;
         }
-        let entity = cx.new(|cx| {
+        let tab = TabId::new();
+        let mut code = DocumentBufferGroup::new();
+        code.visible = true;
+        let panel = shared_panel.unwrap_or_else(|| cx.new(|cx| EditorPanelState::new(window, cx)));
+        let id = panel.update(cx, |panel, cx| match (kind, initial_text) {
+            (BufferKind::Text, Some(text)) if !text.is_empty() => {
+                panel.open_scrollback(text, host, window, cx)
+            }
+            (kind, initial_text) => {
+                let id = panel.new_untitled(host, kind, window, cx);
+                if let Some(text) = initial_text
+                    && !text.is_empty()
+                    && let Some(code_input) = panel
+                        .buffers()
+                        .get(id)
+                        .and_then(|f| f.input.code().cloned())
+                {
+                    code_input.update(cx, |st, cx| st.set_value(text, window, cx));
+                }
+                id
+            }
+        });
+        code.show(id);
+        panel.update(cx, |p, cx| {
+            p.focus_editor(tab, &code, window, cx);
+            p.lsp_sync_buffers(cx);
+        });
+        Some(Self::build_entity(
+            panel,
+            code,
+            tab,
+            Some(id),
+            None,
+            None,
+            window,
+            cx,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_entity(
+        panel: Entity<EditorPanelState>,
+        code: DocumentBufferGroup,
+        tab: TabId,
+        buffer: Option<BufferId>,
+        pending_line: Option<u32>,
+        pending_initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        cx.new(|cx| {
             let sub = cx.subscribe_in(
                 &panel,
                 window,
-                move |this: &mut Self, ed, event: &EditorPanelEvent, window, cx| {
-                    if let EditorPanelEvent::OpenCompleted {
+                move |this: &mut Self, ed, event: &EditorPanelEvent, window, cx| match event {
+                    EditorPanelEvent::OpenCompleted {
                         tab: ev_tab, id, ..
-                    } = event
-                        && *ev_tab == this.tab
-                    {
+                    } if *ev_tab == this.tab => {
                         this.buffer = Some(*id);
                         this.code.show(*id);
+                        if let Some(draft_text) = this.pending_initial_text.take() {
+                            Self::apply_initial_text_to_buffer(&ed, *id, draft_text, window, cx);
+                        }
                         if let Some(target_line) = this.pending_line.take() {
                             let tab_id = this.tab;
                             let code_ref = &this.code;
@@ -258,18 +510,91 @@ impl WorkbenchDocumentView {
                         ed.update(cx, |p, cx| p.lsp_sync_buffers(cx));
                         cx.notify();
                     }
+                    EditorPanelEvent::BufferEdited { id } if this.buffer == Some(*id) => {
+                        if let Some(cb) = this.on_edited.clone()
+                            && let Some(text) = this.text(cx)
+                        {
+                            cb(text, window, cx);
+                        }
+                    }
+                    EditorPanelEvent::BufferSaved { id, .. } if this.buffer == Some(*id) => {
+                        if let Some(cb) = this.on_saved.clone() {
+                            let saved_info = ed.read(cx).buffers().get(*id).and_then(|file| {
+                                if file.path.as_os_str().is_empty() {
+                                    None
+                                } else {
+                                    let text = file
+                                        .input
+                                        .text()
+                                        .map(|t| t.read(cx).text().to_string())
+                                        .unwrap_or_default();
+                                    Some((file.path.clone(), text))
+                                }
+                            });
+                            if let Some((saved_path, text)) = saved_info {
+                                cb(saved_path, text, window, cx);
+                            }
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             );
             Self {
                 panel,
                 code,
                 tab,
-                buffer: immediate,
-                pending_line: if immediate.is_some() { None } else { line },
+                buffer,
+                pending_line,
+                pending_initial_text,
+                on_edited: None,
+                on_saved: None,
                 _sub: sub,
             }
+        })
+    }
+
+    pub(crate) fn set_draft_callbacks(
+        &mut self,
+        on_edited: WorkbenchEditedHandler,
+        on_saved: WorkbenchSavedHandler,
+    ) {
+        self.on_edited = Some(on_edited);
+        self.on_saved = Some(on_saved);
+    }
+
+    pub(crate) fn panel(&self) -> &Entity<EditorPanelState> {
+        &self.panel
+    }
+
+    pub(crate) fn code_group(&self) -> &DocumentBufferGroup {
+        &self.code
+    }
+
+    pub(crate) fn tab_id(&self) -> TabId {
+        self.tab
+    }
+
+    pub(crate) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.tab;
+        let code = &self.code;
+        self.panel.update(cx, |p, cx| {
+            p.focus_editor(tab, code, window, cx);
         });
-        Some(entity)
+    }
+
+    pub(crate) fn text(&self, cx: &App) -> Option<String> {
+        let id = self.buffer?;
+        let file = self.panel.read(cx).buffers().get(id)?;
+        file.input.text().map(|t| t.read(cx).text().to_string())
+    }
+
+    pub(crate) fn set_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.buffer {
+            Self::apply_initial_text_to_buffer(&self.panel, id, text, window, cx);
+        } else {
+            self.pending_initial_text = Some(text);
+        }
     }
 
     pub(crate) fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,7 +629,19 @@ impl WorkbenchDocumentView {
         }
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn save_as(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.buffer {
+            self.panel.update(cx, |p, cx| {
+                p.save_as(id, root, window, cx);
+            });
+        }
+    }
+
     pub(crate) fn buffer_id(&self) -> Option<BufferId> {
         self.buffer
     }
@@ -339,6 +676,24 @@ impl Render for WorkbenchDocumentView {
     }
 }
 
+/// Mutually exclusive editing surface for `BlockView::Code`.
+///
+/// - [`CodeSurface::Workbench`] is used in normal desktop sessions where global
+///   `Config` and `Surfaces` are initialized, giving full LSP, diagnostics, and
+///   a single async disk read via `EditorPanelState`.
+/// - [`CodeSurface::Standalone`] is used only in isolated headless tests without
+///   desktop globals (or when a remote host is disconnected).
+pub(crate) enum CodeSurface {
+    Workbench(Entity<WorkbenchDocumentView>),
+    Standalone {
+        editor: Entity<EditorState>,
+        baseline: WriteBaseline,
+        save_conflict: bool,
+        save_status: Option<String>,
+        _subscription: Option<Subscription>,
+    },
+}
+
 /// Unified client-side `BlockView` adapter for all six native multimodal Block
 /// kinds plus programmable `Plugin` Blocks and forward-compatible `Unknown`.
 pub(crate) enum BlockView {
@@ -349,20 +704,12 @@ pub(crate) enum BlockView {
         block: DiffBlock,
         state: DiffBlockViewState,
         view_mode: DiffViewMode,
-        structural_hunks: usize,
-        structural_summary: Vec<String>,
-        preview_lines: Vec<(char, String)>,
     },
     Code {
         block: CodeBlock,
-        workbench: Option<Entity<WorkbenchDocumentView>>,
-        editor: Entity<EditorState>,
-        remote_save_target: (Option<HostId>, String),
-        baseline: WriteBaseline,
-        save_conflict: bool,
-        save_status: Option<String>,
+        surface: CodeSurface,
+        remote_save_target: (Option<HostId>, Option<String>),
         disconnected_host: Option<String>,
-        _subscription: Option<Subscription>,
     },
     Markdown {
         block: MarkdownBlock,
@@ -438,19 +785,31 @@ fn load_text_for_block(
     (text, disconnected)
 }
 
-fn build_code_editor_state(
+fn build_standalone_code_surface(
     code: &CodeBlock,
     existing_draft: Option<&str>,
+    read_disk: bool,
     window: &mut Window,
     cx: &mut App,
-) -> (Entity<EditorState>, WriteBaseline, Option<String>) {
+) -> (CodeSurface, Option<String>) {
     let lang = code
         .language
         .clone()
-        .or_else(|| lyrel_content_diff::language_for_path(&code.path).map(str::to_owned))
+        .or_else(|| {
+            code.path
+                .as_deref()
+                .and_then(lyrel_content_diff::language_for_path)
+                .map(str::to_owned)
+        })
         .unwrap_or_else(|| "text".into());
-    let (initial_opt, baseline, disconnected) =
-        load_text_and_baseline(code.host_id.as_deref(), &code.path, cx);
+    let (initial_opt, baseline, disconnected) = if read_disk {
+        match code.path.as_deref() {
+            Some(path) => load_text_and_baseline(code.host_id.as_deref(), path, cx),
+            None => (None, WriteBaseline::Missing, None),
+        }
+    } else {
+        (None, WriteBaseline::Missing, None)
+    };
     let initial = existing_draft
         .map(str::to_owned)
         .or(initial_opt)
@@ -464,69 +823,16 @@ fn build_code_editor_state(
         }
         state
     });
-    (editor, baseline, disconnected)
-}
-
-fn compute_diff_preview_lines(diff: &DiffBlock) -> Vec<(char, String)> {
-    let (Some(orig), Some(modif)) = (diff.original_text.as_deref(), diff.modified_text.as_deref())
-    else {
-        return Vec::new();
-    };
-    let old_lines: Vec<&str> = orig.lines().collect();
-    let new_lines: Vec<&str> = modif.lines().collect();
-    let equal_ranges = lyrel_content_diff::aligned_lines(&old_lines, &new_lines);
-    let mut out = Vec::new();
-    let mut old_pos = 0usize;
-    let mut new_pos = 0usize;
-    const MAX_RENDER_LINES: usize = 200;
-
-    for (eq_old, eq_new) in equal_ranges {
-        for line in &old_lines[old_pos..eq_old.start] {
-            out.push(('-', (*line).to_owned()));
-            if out.len() >= MAX_RENDER_LINES {
-                return out;
-            }
-        }
-        for line in &new_lines[new_pos..eq_new.start] {
-            out.push(('+', (*line).to_owned()));
-            if out.len() >= MAX_RENDER_LINES {
-                return out;
-            }
-        }
-        // Keep up to 2 context lines around each changed hunk.
-        let eq_len = eq_old.end.saturating_sub(eq_old.start);
-        if eq_len <= 4 {
-            for line in &old_lines[eq_old.clone()] {
-                out.push((' ', (*line).to_owned()));
-                if out.len() >= MAX_RENDER_LINES {
-                    return out;
-                }
-            }
-        } else {
-            for line in &old_lines[eq_old.start..eq_old.start + 2] {
-                out.push((' ', (*line).to_owned()));
-            }
-            out.push((' ', format!("... ({} unchanged lines) ...", eq_len - 4)));
-            for line in &old_lines[eq_old.end - 2..eq_old.end] {
-                out.push((' ', (*line).to_owned()));
-            }
-        }
-        old_pos = eq_old.end;
-        new_pos = eq_new.end;
-    }
-    for line in &old_lines[old_pos..] {
-        out.push(('-', (*line).to_owned()));
-        if out.len() >= MAX_RENDER_LINES {
-            return out;
-        }
-    }
-    for line in &new_lines[new_pos..] {
-        out.push(('+', (*line).to_owned()));
-        if out.len() >= MAX_RENDER_LINES {
-            return out;
-        }
-    }
-    out
+    (
+        CodeSurface::Standalone {
+            editor,
+            baseline,
+            save_conflict: false,
+            save_status: None,
+            _subscription: None,
+        },
+        disconnected,
+    )
 }
 
 impl BlockView {
@@ -565,8 +871,6 @@ impl BlockView {
                 Self::Terminal { view }
             }
             Block::Diff(diff) => {
-                let (structural_hunks, structural_summary) = compute_structural_diff_summary(diff);
-                let preview_lines = compute_diff_preview_lines(diff);
                 let view_mode = cx
                     .try_global::<lyrel_ui_base::config::Config>()
                     .map(|c| c.diff_view)
@@ -583,69 +887,91 @@ impl BlockView {
                     block: diff.clone(),
                     state,
                     view_mode,
-                    structural_hunks,
-                    structural_summary,
-                    preview_lines,
                 }
             }
             Block::Code(code) => {
-                let (editor, baseline, disconnected_host) =
-                    build_code_editor_state(code, existing_draft, window, cx);
-                let workbench = if disconnected_host.is_none() {
-                    resolve_block_host(code.host_id.as_deref(), cx).and_then(|host| {
-                        WorkbenchDocumentView::try_open(
+                let (surface, disconnected_host) = if let Some(host) =
+                    resolve_block_host(code.host_id.as_deref(), cx)
+                {
+                    let wb = match code.path.as_deref() {
+                        Some(path) => WorkbenchDocumentView::try_open(
                             shared_editor,
                             host,
-                            std::path::Path::new(&code.path),
+                            std::path::Path::new(path),
                             line,
+                            existing_draft.map(str::to_owned),
                             session_workspace,
                             window,
                             cx,
-                        )
-                    })
+                        ),
+                        None => WorkbenchDocumentView::try_new_untitled(
+                            shared_editor,
+                            host,
+                            BufferKind::Text,
+                            existing_draft.map(str::to_owned),
+                            window,
+                            cx,
+                        ),
+                    };
+                    if let Some(wb) = wb {
+                        (CodeSurface::Workbench(wb), None)
+                    } else {
+                        build_standalone_code_surface(code, existing_draft, true, window, cx)
+                    }
                 } else {
-                    None
+                    let missing = code.host_id.clone().unwrap_or_else(|| "remote".to_owned());
+                    let (surface, _) = build_standalone_code_surface(code, None, false, window, cx);
+                    (surface, Some(missing))
                 };
                 Self::Code {
                     remote_save_target: (code.host_id.clone(), code.path.clone()),
-                    workbench,
-                    editor,
-                    baseline,
-                    save_conflict: false,
+                    surface,
                     block: code.clone(),
-                    save_status: None,
                     disconnected_host,
-                    _subscription: None,
                 }
             }
             Block::Markdown(md) => {
                 let mut disconnected_host = None;
-                let workbench = md.path.as_deref().and_then(|p| {
-                    let Some(host) = resolve_block_host(md.host_id.as_deref(), cx) else {
+                let workbench = match resolve_block_host(md.host_id.as_deref(), cx) {
+                    Some(host) => match md.path.as_deref() {
+                        Some(p) => WorkbenchDocumentView::try_open(
+                            shared_editor,
+                            host,
+                            std::path::Path::new(p),
+                            line,
+                            existing_draft.map(str::to_owned),
+                            session_workspace,
+                            window,
+                            cx,
+                        ),
+                        None => WorkbenchDocumentView::try_new_untitled(
+                            shared_editor,
+                            host,
+                            BufferKind::Markdown,
+                            existing_draft.map(str::to_owned),
+                            window,
+                            cx,
+                        ),
+                    },
+                    None => {
                         disconnected_host =
                             Some(md.host_id.clone().unwrap_or_else(|| "remote".into()));
-                        return None;
-                    };
-                    WorkbenchDocumentView::try_open(
-                        shared_editor,
-                        host,
-                        std::path::Path::new(p),
-                        line,
-                        session_workspace,
-                        window,
-                        cx,
-                    )
-                });
+                        None
+                    }
+                };
                 let readonly_view = if workbench.is_none() && disconnected_host.is_none() {
-                    let content = md.content.clone().or_else(|| {
-                        md.path.as_deref().and_then(|p| {
-                            let (txt, disc) = load_text_for_block(md.host_id.as_deref(), p, cx);
-                            if disc.is_some() {
-                                disconnected_host = disc;
-                            }
-                            txt
-                        })
-                    });
+                    let content = existing_draft
+                        .map(str::to_owned)
+                        .or_else(|| md.content.clone())
+                        .or_else(|| {
+                            md.path.as_deref().and_then(|p| {
+                                let (txt, disc) = load_text_for_block(md.host_id.as_deref(), p, cx);
+                                if disc.is_some() {
+                                    disconnected_host = disc;
+                                }
+                                txt
+                            })
+                        });
                     content
                         .as_deref()
                         .map(|text| new_readonly_markdown_view(text, cx))
@@ -667,6 +993,7 @@ impl BlockView {
                         host,
                         std::path::Path::new(&doc.path),
                         line,
+                        None,
                         session_workspace,
                         window,
                         cx,
@@ -729,9 +1056,6 @@ impl BlockView {
                 Self::Diff {
                     block: existing,
                     state,
-                    structural_hunks,
-                    structural_summary,
-                    preview_lines,
                     ..
                 },
                 Block::Diff(updated),
@@ -742,10 +1066,6 @@ impl BlockView {
                     || existing.staged != updated.staged;
                 *existing = updated.clone();
                 if text_changed {
-                    let (count, summary) = compute_structural_diff_summary(updated);
-                    *structural_hunks = count;
-                    *structural_summary = summary;
-                    *preview_lines = compute_diff_preview_lines(updated);
                     if updated.original_text.is_some() || updated.modified_text.is_some() {
                         *state = DiffBlockViewState::from_texts(
                             state.repo_root.clone(),
@@ -814,41 +1134,52 @@ impl BlockView {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, &str)> {
+    pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, Option<&str>)> {
         match self {
             Self::Code {
                 remote_save_target: (host, path),
                 ..
-            } => Some((host, path.as_str())),
+            } => Some((host, path.as_deref())),
             _ => None,
         }
     }
-}
 
-fn compute_structural_diff_summary(diff: &DiffBlock) -> (usize, Vec<String>) {
-    let (Some(orig), Some(modif)) = (diff.original_text.as_deref(), diff.modified_text.as_deref())
-    else {
-        return (0, Vec::new());
-    };
-    let Some(lang) = lyrel_content_diff::language_for_path(&diff.path) else {
-        return (0, Vec::new());
-    };
-    let Ok(doc) = lyrel_content_diff::structured_diff(
-        lang,
-        orig,
-        modif,
-        lyrel_content_diff::PaintingPreset::Minimal,
-    ) else {
-        return (0, Vec::new());
-    };
-    let count = doc.operations.len();
-    let summary = doc
-        .operations
-        .iter()
-        .take(12)
-        .map(|op| format!("{op:?}"))
-        .collect();
-    (count, summary)
+    pub(crate) fn workbench_view(&self) -> Option<&Entity<WorkbenchDocumentView>> {
+        match self {
+            Self::Code {
+                surface: CodeSurface::Workbench(wb),
+                ..
+            } => Some(wb),
+            Self::Markdown {
+                workbench: Some(wb),
+                ..
+            }
+            | Self::Document {
+                workbench: Some(wb),
+                ..
+            } => Some(wb),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn code_text(&self, cx: &App) -> Option<String> {
+        match self {
+            Self::Code {
+                surface: CodeSurface::Workbench(wb),
+                ..
+            } => wb.read(cx).text(cx),
+            Self::Code {
+                surface: CodeSurface::Standalone { editor, .. },
+                ..
+            } => Some(editor.read(cx).value().to_string()),
+            Self::Markdown {
+                workbench: Some(wb),
+                ..
+            } => wb.read(cx).text(cx),
+            _ => None,
+        }
+    }
 }
 
 /// Callback invoked when a `Plugin` Block TSP button emits an interaction event.
@@ -889,6 +1220,7 @@ pub(crate) struct RoamingWorkspace {
     views: BTreeMap<BlockId, BlockView>,
     pending_terminal_ops: BTreeMap<BlockId, PendingTerminalBlock>,
     local: ClientLocalViewState,
+    untitled_seq: usize,
     zoomed_block: Option<BlockId>,
     pip_block: Option<BlockId>,
     revealed_header_block: Option<BlockId>,
@@ -931,6 +1263,7 @@ impl RoamingWorkspace {
             views: BTreeMap::new(),
             pending_terminal_ops: BTreeMap::new(),
             local: ClientLocalViewState::default(),
+            untitled_seq: 0,
             zoomed_block: None,
             pip_block: None,
             revealed_header_block: None,
@@ -1003,11 +1336,18 @@ impl RoamingWorkspace {
     ) {
         let mut matched_open_view = false;
         for view in self.views.values_mut() {
-            if let BlockView::Code { block, editor, .. } = view
-                && block.path == path
+            if let BlockView::Code { block, surface, .. } = view
+                && block.path.as_deref() == Some(path)
             {
                 matched_open_view = true;
-                editor.update(cx, |state, cx| state.set_value(text, window, cx));
+                match surface {
+                    CodeSurface::Workbench(wb) => {
+                        wb.update(cx, |w, cx| w.set_text(text.to_owned(), window, cx));
+                    }
+                    CodeSurface::Standalone { editor, .. } => {
+                        editor.update(cx, |state, cx| state.set_value(text, window, cx));
+                    }
+                }
             }
         }
         if matched_open_view
@@ -1283,7 +1623,9 @@ impl RoamingWorkspace {
         // If an open Code/Markdown/Document block already shows this exact `(host_id, path)`,
         // focus it (and jump to `line` if requested) instead of duplicating it.
         let existing = self.views.iter().find_map(|(&id, v)| match v {
-            BlockView::Code { block, .. } if block.path == path_str && block.host_id == host_id => {
+            BlockView::Code { block, .. }
+                if block.path.as_deref() == Some(path_str.as_str()) && block.host_id == host_id =>
+            {
                 Some(id)
             }
             BlockView::Markdown { block, .. }
@@ -1300,24 +1642,13 @@ impl RoamingWorkspace {
         });
         if let Some(existing_id) = existing {
             self.focus_block_in_window(existing_id, window, cx);
-            if let Some(target_line) = line {
-                match self.views.get(&existing_id) {
-                    Some(BlockView::Code {
-                        workbench: Some(wb),
-                        ..
-                    })
-                    | Some(BlockView::Markdown {
-                        workbench: Some(wb),
-                        ..
-                    })
-                    | Some(BlockView::Document {
-                        workbench: Some(wb),
-                        ..
-                    }) => {
-                        wb.update(cx, |w, cx| w.go_to_line(target_line, window, cx));
-                    }
-                    _ => {}
-                }
+            if let Some(target_line) = line
+                && let Some(wb) = self
+                    .views
+                    .get(&existing_id)
+                    .and_then(BlockView::workbench_view)
+            {
+                wb.update(cx, |w, cx| w.go_to_line(target_line, window, cx));
             }
             return existing_id;
         }
@@ -1361,13 +1692,82 @@ impl RoamingWorkspace {
                 Block::Document(doc)
             }
             _ => {
-                let mut code = CodeBlock::new(path_str.clone());
+                let mut code = CodeBlock::new(Some(path_str.clone()));
                 code.host_id = host_id;
                 code.language = lyrel_content_diff::language_for_path(&path_str).map(str::to_owned);
                 Block::Code(code)
             }
         };
         self.insert_block_at_line(block, WireAxis::Horizontal, 5000, line, window, cx)
+    }
+
+    /// Creates a new untitled `Block::Code` (`path: None`) in the active
+    /// roaming workspace, storing any initial text strictly in the client-local
+    /// `DraftStore` keyed by `(WorkspaceId, BlockId)` (never in `WorkspaceLayout`).
+    pub(crate) fn open_untitled_code_block(
+        &mut self,
+        host_id: Option<HostId>,
+        initial_text: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        self.untitled_seq += 1;
+        let mut code = CodeBlock::new(None);
+        code.host_id = host_id;
+        code.title = Some(format!("Untitled-{}", self.untitled_seq));
+        let block_id = Uuid::new_v4();
+        if let Some(text) = initial_text
+            && !text.is_empty()
+        {
+            self.local
+                .set_untitled_draft(self.layout.workspace_id, block_id, text, true);
+        }
+        self.insert_block_with_id(
+            block_id,
+            Block::Code(code),
+            WireAxis::Horizontal,
+            5000,
+            None,
+            window,
+            cx,
+        );
+        block_id
+    }
+
+    /// Creates a new untitled `Block::Markdown` (`path: None`, `content: None`)
+    /// in the active roaming workspace. Unsaved text stays strictly in the
+    /// client-local `DraftStore` keyed by `(WorkspaceId, BlockId)`.
+    pub(crate) fn open_untitled_markdown_block(
+        &mut self,
+        host_id: Option<HostId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        self.untitled_seq += 1;
+        let mut md = MarkdownBlock::new(None);
+        md.host_id = host_id;
+        md.title = Some(format!("Untitled-{}.md", self.untitled_seq));
+        let block_id = Uuid::new_v4();
+        self.insert_block_with_id(
+            block_id,
+            Block::Markdown(md),
+            WireAxis::Horizontal,
+            5000,
+            None,
+            window,
+            cx,
+        );
+        block_id
+    }
+
+    /// Returns the `WorkbenchDocumentView` for the currently focused block, if
+    /// it is a workbench-backed Code, Markdown, or Document block.
+    pub(crate) fn focused_workbench_view(&self) -> Option<Entity<WorkbenchDocumentView>> {
+        let focused = self.local.focused_block?;
+        self.views
+            .get(&focused)
+            .and_then(BlockView::workbench_view)
+            .cloned()
     }
 
     pub(crate) fn open_diff_block(
@@ -1411,22 +1811,14 @@ impl RoamingWorkspace {
         diff.modified_text = Some(state.modified_text.clone());
 
         if let Some(id) = existing_id {
-            let (structural_hunks, structural_summary) = compute_structural_diff_summary(&diff);
-            let preview_lines = compute_diff_preview_lines(&diff);
             if let Some(BlockView::Diff {
                 block,
                 state: existing_state,
-                structural_hunks: sh,
-                structural_summary: ss,
-                preview_lines: pl,
                 ..
             }) = self.views.get_mut(&id)
             {
                 *block = diff.clone();
                 *existing_state = state;
-                *sh = structural_hunks;
-                *ss = structural_summary;
-                *pl = preview_lines;
             }
             self.focus_block(id, cx);
             if self.state_dir.is_some()
@@ -1546,13 +1938,23 @@ impl RoamingWorkspace {
                     BlockView::Terminal { .. } => "Terminal".to_string(),
                     BlockView::Diff { block, .. } => format!("Diff · {}", block.path),
                     BlockView::Code { block, .. } => {
-                        let dirty = self
-                            .local
-                            .has_dirty_draft(block.host_id.as_deref(), &block.path);
-                        let name = std::path::Path::new(&block.path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| block.path.clone());
+                        let dirty = match block.path.as_deref() {
+                            Some(p) => self.local.has_dirty_draft(block.host_id.as_deref(), p),
+                            None => self
+                                .local
+                                .has_dirty_untitled_draft(self.layout.workspace_id, *id),
+                        };
+                        let name = block
+                            .path
+                            .as_deref()
+                            .and_then(|p| {
+                                std::path::Path::new(p)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                            })
+                            .or_else(|| block.title.clone())
+                            .or_else(|| block.path.clone())
+                            .unwrap_or_else(|| "Untitled".into());
                         if dirty { format!("{name} *") } else { name }
                     }
                     BlockView::Markdown { block, .. } => block
@@ -1590,18 +1992,22 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let focus_target = self.views.get(&block_id).map(|view| match view {
+        let Some(view) = self.views.get(&block_id) else {
+            return;
+        };
+        let term_fh = match view {
             BlockView::Terminal { view } => Some(view.read(cx).terminal_focus_handle()),
             _ => None,
-        });
-        if let Some(maybe_fh) = focus_target {
-            self.record_focus_visit(block_id);
-            self.local.focused_block = Some(block_id);
-            if let Some(fh) = maybe_fh {
-                window.focus(&fh, cx);
-            }
-            cx.notify();
+        };
+        let wb = view.workbench_view().cloned();
+        self.record_focus_visit(block_id);
+        self.local.focused_block = Some(block_id);
+        if let Some(fh) = term_fh {
+            window.focus(&fh, cx);
+        } else if let Some(wb) = wb {
+            wb.update(cx, |w, cx| w.focus(window, cx));
         }
+        cx.notify();
     }
 
     fn record_focus_visit(&mut self, block_id: BlockId) {
@@ -2110,12 +2516,44 @@ impl RoamingWorkspace {
         cx: &mut Context<Self>,
     ) -> BlockId {
         let block_id = Uuid::new_v4();
+        self.insert_block_with_id(block_id, block, axis, ratio_bps, line, window, cx);
+        block_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_block_with_id(
+        &mut self,
+        block_id: BlockId,
+        block: Block,
+        axis: WireAxis,
+        ratio_bps: u16,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let checker = self.local.draft_conflict_checker();
+        let workspace_id = self.layout.workspace_id;
         let existing_draft = match &block {
-            Block::Code(code) => self
-                .local
-                .draft(code.host_id.as_deref(), &code.path)
-                .map(|d| d.content.clone()),
+            Block::Code(code) => match code.path.as_deref() {
+                Some(path) => self
+                    .local
+                    .draft(code.host_id.as_deref(), path)
+                    .map(|d| d.content.clone()),
+                None => self
+                    .local
+                    .untitled_draft(workspace_id, block_id)
+                    .map(|d| d.content.clone()),
+            },
+            Block::Markdown(md) => match md.path.as_deref() {
+                Some(path) => self
+                    .local
+                    .draft(md.host_id.as_deref(), path)
+                    .map(|d| d.content.clone()),
+                None => self
+                    .local
+                    .untitled_draft(workspace_id, block_id)
+                    .map(|d| d.content.clone()),
+            },
             _ => None,
         };
         let mut view = BlockView::from_wire(
@@ -2161,7 +2599,6 @@ impl RoamingWorkspace {
             self.layout.blocks.insert(block_id, block);
         }
         cx.notify();
-        block_id
     }
 
     pub(crate) fn open_webview_url(
@@ -2176,6 +2613,162 @@ impl RoamingWorkspace {
         self.insert_block(Block::Webview(web), WireAxis::Horizontal, 5500, window, cx)
     }
 
+    fn wire_workbench_draft_callbacks(
+        &self,
+        block_id: BlockId,
+        wb: &Entity<WorkbenchDocumentView>,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_edit = cx.entity().downgrade();
+        let weak_save = cx.entity().downgrade();
+        wb.update(cx, |view, _| {
+            view.set_draft_callbacks(
+                Arc::new(move |content, _window, cx| {
+                    let _ = weak_edit.update(cx, |ws, cx| {
+                        ws.record_live_block_draft(block_id, content, cx);
+                    });
+                }),
+                Arc::new(move |saved_path, content, window, cx| {
+                    let _ = weak_save.update(cx, |ws, cx| {
+                        ws.handle_block_saved_to_path(block_id, saved_path, content, window, cx);
+                    });
+                }),
+            );
+        });
+    }
+
+    fn record_live_block_draft(
+        &mut self,
+        block_id: BlockId,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let target = match self.views.get(&block_id) {
+            Some(BlockView::Code { block, .. }) if !block.read_only => {
+                Some((block.host_id.clone(), block.path.clone()))
+            }
+            Some(BlockView::Markdown { block, .. }) if !block.read_only => {
+                Some((block.host_id.clone(), block.path.clone()))
+            }
+            _ => None,
+        };
+        let Some((host_id, path_opt)) = target else {
+            return;
+        };
+        match path_opt {
+            Some(path) => {
+                self.local.set_draft(host_id, path, content, true);
+            }
+            None => {
+                self.local
+                    .set_untitled_draft(self.layout.workspace_id, block_id, content, true);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Commits a saved path back to a `Block::Code` or `Block::Markdown` via
+    /// `MutateWorkspace` (`WorkspaceOp::UpdateBlock`) and migrates any untitled
+    /// `(WorkspaceId, BlockId)` draft key to `(host_id, saved_path)` without
+    /// disrupting focus or editor state.
+    pub(crate) fn handle_block_saved_to_path(
+        &mut self,
+        block_id: BlockId,
+        saved_path: PathBuf,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved_str = saved_path.to_string_lossy().into_owned();
+        let file_name = saved_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        let workspace_id = self.layout.workspace_id;
+        let existing_rev = self
+            .layout
+            .blocks
+            .get(&block_id)
+            .map(Block::block_rev)
+            .unwrap_or(0);
+
+        let (host_id, was_untitled, updated_wire_block) = match self.views.get_mut(&block_id) {
+            Some(BlockView::Code {
+                block,
+                remote_save_target,
+                ..
+            }) => {
+                let was_untitled = block.path.is_none();
+                let path_changed = block.path.as_deref() != Some(saved_str.as_str());
+                let host_id = block.host_id.clone();
+                if path_changed {
+                    block.set_path(Some(saved_str.clone()));
+                    if was_untitled || block.title.is_none() {
+                        block.title = file_name;
+                    }
+                    block.language =
+                        lyrel_content_diff::language_for_path(&saved_str).map(str::to_owned);
+                    block.set_block_rev(existing_rev.saturating_add(1));
+                    *remote_save_target = (host_id.clone(), Some(saved_str.clone()));
+                    (host_id, was_untitled, Some(Block::Code(block.clone())))
+                } else {
+                    (host_id, false, None)
+                }
+            }
+            Some(BlockView::Markdown { block, .. }) => {
+                let was_untitled = block.path.is_none();
+                let path_changed = block.path.as_deref() != Some(saved_str.as_str());
+                let host_id = block.host_id.clone();
+                if path_changed {
+                    block.set_path(Some(saved_str.clone()));
+                    if was_untitled || block.title.is_none() {
+                        block.title = file_name;
+                    }
+                    // Draft bytes never belong in WorkspaceLayout broadcasts.
+                    block.set_content(None);
+                    block.set_block_rev(existing_rev.saturating_add(1));
+                    (host_id, was_untitled, Some(Block::Markdown(block.clone())))
+                } else {
+                    (host_id, false, None)
+                }
+            }
+            _ => return,
+        };
+
+        if was_untitled {
+            self.local.migrate_untitled_to_path(
+                workspace_id,
+                block_id,
+                host_id,
+                saved_str,
+                content,
+                false,
+            );
+        } else {
+            self.local.set_draft(host_id, saved_str, content, false);
+        }
+
+        if let Some(wire_block) = updated_wire_block {
+            if self.state_dir.is_some() {
+                let _ = self.submit_mutation(
+                    WorkspaceMutation {
+                        workspace_id,
+                        op_id: Uuid::new_v4(),
+                        expected_layout_rev: self.layout.layout_rev,
+                        operation: WorkspaceOp::UpdateBlock {
+                            block_id,
+                            expected_block_rev: Some(existing_rev),
+                            block: wire_block.clone(),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            }
+            self.layout.blocks.insert(block_id, wire_block);
+        }
+        cx.notify();
+    }
+
     fn wire_code_draft_subscription(
         &self,
         source_block_id: BlockId,
@@ -2186,56 +2779,96 @@ impl RoamingWorkspace {
         match view {
             BlockView::Code {
                 block,
-                editor,
-                _subscription,
+                surface: CodeSurface::Workbench(wb),
                 ..
             } if !block.read_only => {
-                let host_id = block.host_id.clone();
-                let path = block.path.clone();
+                self.wire_workbench_draft_callbacks(source_block_id, wb, cx);
+            }
+            BlockView::Code {
+                block,
+                surface:
+                    CodeSurface::Standalone {
+                        editor,
+                        _subscription,
+                        ..
+                    },
+                ..
+            } if !block.read_only => {
                 *_subscription = Some(cx.subscribe_in(
                     editor,
                     window,
                     move |this, editor, event, window, cx| {
                         if matches!(event, InputEvent::Change) {
                             let content = editor.read(cx).value().to_string();
-                            this.local.set_draft(
-                                host_id.clone(),
-                                path.clone(),
-                                content.clone(),
-                                true,
-                            );
-                            // Synchronize sibling `BlockView::Code` fallback editors showing the
-                            // exact same `(host_id, path)` so split code blocks share one live draft.
-                            let siblings: Vec<Entity<EditorState>> = this
-                                .views
-                                .iter()
-                                .filter_map(|(&bid, v)| {
-                                    if bid == source_block_id {
-                                        return None;
-                                    }
-                                    match v {
-                                        BlockView::Code {
-                                            block: other,
-                                            editor: other_ed,
-                                            ..
-                                        } if other.host_id == host_id && other.path == path => {
-                                            Some(other_ed.clone())
+                            let (host_id, path_opt) = match this.views.get(&source_block_id) {
+                                Some(BlockView::Code { block, .. }) => {
+                                    (block.host_id.clone(), block.path.clone())
+                                }
+                                _ => return,
+                            };
+                            match path_opt {
+                                Some(path) => {
+                                    this.local.set_draft(
+                                        host_id.clone(),
+                                        path.clone(),
+                                        content.clone(),
+                                        true,
+                                    );
+                                    // Synchronize sibling `BlockView::Code` standalone editors
+                                    // showing the exact same `(host_id, path)`.
+                                    let siblings: Vec<Entity<EditorState>> = this
+                                        .views
+                                        .iter()
+                                        .filter_map(|(&bid, v)| {
+                                            if bid == source_block_id {
+                                                return None;
+                                            }
+                                            match v {
+                                                BlockView::Code {
+                                                    block: other,
+                                                    surface:
+                                                        CodeSurface::Standalone {
+                                                            editor: other_ed, ..
+                                                        },
+                                                    ..
+                                                } if other.host_id == host_id
+                                                    && other.path.as_deref()
+                                                        == Some(path.as_str()) =>
+                                                {
+                                                    Some(other_ed.clone())
+                                                }
+                                                _ => None,
+                                            }
+                                        })
+                                        .collect();
+                                    for sibling in siblings {
+                                        if sibling.read(cx).value().as_ref() != content.as_str() {
+                                            sibling.update(cx, |ed, cx| {
+                                                ed.set_value(content.clone(), window, cx);
+                                            });
                                         }
-                                        _ => None,
                                     }
-                                })
-                                .collect();
-                            for sibling in siblings {
-                                if sibling.read(cx).value().as_ref() != content.as_str() {
-                                    sibling.update(cx, |ed, cx| {
-                                        ed.set_value(content.clone(), window, cx);
-                                    });
+                                }
+                                None => {
+                                    this.local.set_untitled_draft(
+                                        this.layout.workspace_id,
+                                        source_block_id,
+                                        content,
+                                        true,
+                                    );
                                 }
                             }
                             cx.notify();
                         }
                     },
                 ));
+            }
+            BlockView::Markdown {
+                block,
+                workbench: Some(wb),
+                ..
+            } if !block.read_only => {
+                self.wire_workbench_draft_callbacks(source_block_id, wb, cx);
             }
             BlockView::Webview { browser, .. } => {
                 let weak_ws = cx.entity().downgrade();
@@ -2261,6 +2894,87 @@ impl RoamingWorkspace {
         self.save_code_block_with_policy(block_id, false, cx)
     }
 
+    /// Persists an untitled or file-backed `Block::Code` / `Block::Markdown` to
+    /// `target_path`, commits `path: Some(saved_path)` via `MutateWorkspace`,
+    /// and migrates any untitled `(WorkspaceId, BlockId)` draft key.
+    pub(crate) fn save_block_as(
+        &mut self,
+        block_id: BlockId,
+        target_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (host_id, content) = match self.views.get(&block_id) {
+            Some(BlockView::Code {
+                block,
+                surface: CodeSurface::Standalone { editor, .. },
+                ..
+            }) => {
+                if block.read_only {
+                    anyhow::bail!("code block is read-only");
+                }
+                (block.host_id.clone(), editor.read(cx).value().to_string())
+            }
+            Some(BlockView::Code {
+                block,
+                surface: CodeSurface::Workbench(wb),
+                ..
+            }) => {
+                if block.read_only {
+                    anyhow::bail!("code block is read-only");
+                }
+                let text = wb.read(cx).text(cx).unwrap_or_default();
+                (block.host_id.clone(), text)
+            }
+            Some(BlockView::Markdown {
+                block, workbench, ..
+            }) => {
+                if block.read_only {
+                    anyhow::bail!("markdown block is read-only");
+                }
+                let text = workbench
+                    .as_ref()
+                    .and_then(|wb| wb.read(cx).text(cx))
+                    .or_else(|| {
+                        self.local
+                            .untitled_draft(self.layout.workspace_id, block_id)
+                            .map(|d| d.content.clone())
+                    })
+                    .unwrap_or_default();
+                (block.host_id.clone(), text)
+            }
+            _ => anyhow::bail!("block {block_id} is not a savable code or markdown block"),
+        };
+        let host = resolve_block_host(host_id.as_deref(), cx)
+            .ok_or_else(|| anyhow::anyhow!("host {:?} is unavailable for save", host_id))?;
+        let path_for_write = target_path.clone();
+        let bytes = content.as_bytes().to_vec();
+        let write_res = crate::ui::off_ui_thread(move || {
+            host.write_document(&path_for_write, &bytes, WriteBaseline::Overwrite)
+        })
+        .map_err(|err| anyhow::anyhow!("failed to save {}: {err}", target_path.display()))?;
+        let DocumentWrite::Saved { version, .. } = write_res else {
+            anyhow::bail!("unexpected conflict during Save As");
+        };
+        if let Some(BlockView::Code {
+            surface:
+                CodeSurface::Standalone {
+                    baseline,
+                    save_conflict,
+                    save_status,
+                    ..
+                },
+            ..
+        }) = self.views.get_mut(&block_id)
+        {
+            *baseline = WriteBaseline::Version(version);
+            *save_conflict = false;
+            *save_status = Some("Saved".into());
+        }
+        self.handle_block_saved_to_path(block_id, target_path, content, window, cx);
+        Ok(())
+    }
+
     /// Saves a Code block through `Host::write_document` (which runs conditional
     /// `StartSave` + `BULK` + `FinishSave` on `NextRemoteHost` and SHA-256
     /// baseline verification on `LocalHost`). Pass `force = true` only after
@@ -2274,22 +2988,30 @@ impl RoamingWorkspace {
         let (host_id, path, content, baseline) = match self.views.get(&block_id) {
             Some(BlockView::Code {
                 block,
-                editor,
+                surface:
+                    CodeSurface::Standalone {
+                        editor, baseline, ..
+                    },
                 remote_save_target,
-                baseline,
                 ..
             }) => {
                 if block.read_only {
-                    anyhow::bail!("code block {} is read-only", block.path);
+                    anyhow::bail!(
+                        "code block {} is read-only",
+                        block.path.as_deref().unwrap_or("untitled")
+                    );
                 }
+                let Some(path) = remote_save_target.1.clone() else {
+                    anyhow::bail!("untitled code block requires Save As with a target path");
+                };
                 (
                     remote_save_target.0.clone(),
-                    remote_save_target.1.clone(),
+                    path,
                     editor.read(cx).value().to_string(),
                     *baseline,
                 )
             }
-            _ => anyhow::bail!("block {block_id} is not a code block"),
+            _ => anyhow::bail!("block {block_id} is not a standalone code block"),
         };
         let host = resolve_block_host(host_id.as_deref(), cx)
             .ok_or_else(|| anyhow::anyhow!("host {:?} is unavailable for save", host_id))?;
@@ -2308,9 +3030,13 @@ impl RoamingWorkspace {
             DocumentWrite::Saved { version, .. } => {
                 self.local.set_draft(host_id, path, content, false);
                 if let Some(BlockView::Code {
-                    baseline: stored,
-                    save_conflict,
-                    save_status,
+                    surface:
+                        CodeSurface::Standalone {
+                            baseline: stored,
+                            save_conflict,
+                            save_status,
+                            ..
+                        },
                     ..
                 }) = self.views.get_mut(&block_id)
                 {
@@ -2323,8 +3049,12 @@ impl RoamingWorkspace {
             }
             DocumentWrite::Conflict { .. } => {
                 if let Some(BlockView::Code {
-                    save_conflict,
-                    save_status,
+                    surface:
+                        CodeSurface::Standalone {
+                            save_conflict,
+                            save_status,
+                            ..
+                        },
                     ..
                 }) = self.views.get_mut(&block_id)
                 {
@@ -2346,14 +3076,15 @@ impl RoamingWorkspace {
         let (host_id, path, editor) = match self.views.get(&block_id) {
             Some(BlockView::Code {
                 remote_save_target,
-                editor,
+                surface: CodeSurface::Standalone { editor, .. },
                 ..
-            }) => (
-                remote_save_target.0.clone(),
-                remote_save_target.1.clone(),
-                editor.clone(),
-            ),
-            _ => anyhow::bail!("block {block_id} is not a code block"),
+            }) => {
+                let Some(path) = remote_save_target.1.clone() else {
+                    anyhow::bail!("cannot reload an untitled code block");
+                };
+                (remote_save_target.0.clone(), path, editor.clone())
+            }
+            _ => anyhow::bail!("block {block_id} is not a standalone code block"),
         };
         let (text, new_baseline, disconnected) =
             load_text_and_baseline(host_id.as_deref(), &path, cx);
@@ -2366,9 +3097,13 @@ impl RoamingWorkspace {
         });
         self.local.set_draft(host_id, path, text, false);
         if let Some(BlockView::Code {
-            baseline,
-            save_conflict,
-            save_status,
+            surface:
+                CodeSurface::Standalone {
+                    baseline,
+                    save_conflict,
+                    save_status,
+                    ..
+                },
             ..
         }) = self.views.get_mut(&block_id)
         {
@@ -2468,10 +3203,26 @@ impl RoamingWorkspace {
             } else {
                 let checker = self.local.draft_conflict_checker();
                 let existing_draft = match block {
-                    Block::Code(code) => self
-                        .local
-                        .draft(code.host_id.as_deref(), &code.path)
-                        .map(|d| d.content.clone()),
+                    Block::Code(code) => match code.path.as_deref() {
+                        Some(path) => self
+                            .local
+                            .draft(code.host_id.as_deref(), path)
+                            .map(|d| d.content.clone()),
+                        None => self
+                            .local
+                            .untitled_draft(layout.workspace_id, *block_id)
+                            .map(|d| d.content.clone()),
+                    },
+                    Block::Markdown(md) => match md.path.as_deref() {
+                        Some(path) => self
+                            .local
+                            .draft(md.host_id.as_deref(), path)
+                            .map(|d| d.content.clone()),
+                        None => self
+                            .local
+                            .untitled_draft(layout.workspace_id, *block_id)
+                            .map(|d| d.content.clone()),
+                    },
                     _ => None,
                 };
                 let mut view = BlockView::from_wire(
@@ -3179,20 +3930,10 @@ impl RoamingWorkspace {
                                 )
                             });
                             if saved {
-                                if let Some(BlockView::Diff {
-                                    block,
-                                    state,
-                                    structural_hunks,
-                                    structural_summary,
-                                    preview_lines,
-                                    ..
-                                }) = this.views.get_mut(&block_id)
+                                if let Some(BlockView::Diff { block, state, .. }) =
+                                    this.views.get_mut(&block_id)
                                 {
                                     block.modified_text = Some(reverted.clone());
-                                    let (sh, ss) = compute_structural_diff_summary(block);
-                                    *structural_hunks = sh;
-                                    *structural_summary = ss;
-                                    *preview_lines = compute_diff_preview_lines(block);
                                     *state = DiffBlockViewState::from_texts(
                                         state.repo_root.clone(),
                                         file_path,
@@ -3274,13 +4015,15 @@ impl RoamingWorkspace {
             }
             BlockView::Code {
                 block,
-                workbench,
-                editor,
-                save_conflict,
-                save_status,
+                surface,
                 disconnected_host,
                 ..
             } => {
+                let display_name = block
+                    .path
+                    .clone()
+                    .or_else(|| block.title.clone())
+                    .unwrap_or_else(|| "Untitled".into());
                 if let Some(missing_host) = disconnected_host {
                     return div()
                         .size_full()
@@ -3301,28 +4044,34 @@ impl RoamingWorkspace {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(block.path.clone()),
+                                .child(display_name),
                         )
                         .into_any_element();
                 }
-                let dirty = workbench
-                    .as_ref()
-                    .is_some_and(|wb| wb.read(cx).is_dirty(cx))
-                    || self
+                let (wb_opt, save_conflict, save_status) = match surface {
+                    CodeSurface::Workbench(wb) => (Some(wb), false, None),
+                    CodeSurface::Standalone {
+                        save_conflict,
+                        save_status,
+                        ..
+                    } => (None, *save_conflict, save_status.as_deref()),
+                };
+                let draft_dirty = match block.path.as_deref() {
+                    Some(p) => self.local.has_dirty_draft(block.host_id.as_deref(), p),
+                    None => self
                         .local
-                        .has_dirty_draft(block.host_id.as_deref(), &block.path);
+                        .has_dirty_untitled_draft(self.layout.workspace_id, block_id),
+                };
+                let dirty = wb_opt.is_some_and(|wb| wb.read(cx).is_dirty(cx)) || draft_dirty;
                 let host_tag = block
                     .host_id
                     .as_deref()
                     .filter(|h| !is_local_host(Some(h)))
                     .map(|h| format!(" [{h}]"))
                     .unwrap_or_default();
-                let status_suffix = save_status
-                    .as_deref()
-                    .map(|s| format!(" · {s}"))
-                    .unwrap_or_default();
+                let status_suffix = save_status.map(|s| format!(" · {s}")).unwrap_or_default();
                 let mut actions = div().flex().flex_row().items_center().gap_1();
-                if *save_conflict {
+                if save_conflict {
                     actions = actions
                         .child(
                             div()
@@ -3364,8 +4113,8 @@ impl RoamingWorkspace {
                                 )
                                 .child("Reload"),
                         );
-                } else if !block.read_only && dirty {
-                    let wb_for_save = workbench.clone();
+                } else if !block.read_only && (dirty || block.path.is_none()) {
+                    let wb_for_save = wb_opt.cloned();
                     actions = actions.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -3386,8 +4135,12 @@ impl RoamingWorkspace {
                                         wb.update(cx, |w, cx| w.save(&root, window, cx));
                                     } else if let Err(err) = this.save_code_block(block_id, cx)
                                         && let Some(BlockView::Code {
-                                            save_conflict,
-                                            save_status,
+                                            surface:
+                                                CodeSurface::Standalone {
+                                                    save_conflict,
+                                                    save_status,
+                                                    ..
+                                                },
                                             ..
                                         }) = this.views.get_mut(&block_id)
                                         && !*save_conflict
@@ -3414,25 +4167,24 @@ impl RoamingWorkspace {
                             .truncate()
                             .child(format!(
                                 "Code · {}{}{}{}",
-                                block.path,
+                                display_name,
                                 host_tag,
                                 if dirty { " *" } else { "" },
                                 status_suffix
                             )),
                     )
                     .child(actions);
-                let editor_body: AnyElement = if let Some(wb) = workbench {
-                    div()
+                let editor_body: AnyElement = match surface {
+                    CodeSurface::Workbench(wb) => div()
                         .flex_1()
                         .min_h_0()
                         .child(wb.clone())
-                        .into_any_element()
-                } else {
-                    div()
+                        .into_any_element(),
+                    CodeSurface::Standalone { editor, .. } => div()
                         .flex_1()
                         .min_h_0()
                         .child(Editor::new(editor).h_full().disabled(block.read_only))
-                        .into_any_element()
+                        .into_any_element(),
                 };
                 div()
                     .size_full()
@@ -4441,7 +5193,7 @@ mod tests {
             RoamingWorkspace::new(workspace_id, remote_host.clone(), None, Route::Local, 14.0)
         });
 
-        let mut code = CodeBlock::new(path.clone());
+        let mut code = CodeBlock::new(Some(path.clone()));
         code.host_id = Some(remote_host.clone());
         let mut diff = DiffBlock::new(path.clone());
         diff.host_id = Some(remote_host.clone());
@@ -4527,7 +5279,7 @@ mod tests {
                 .expect("code block must remain open");
             assert_eq!(
                 code_view.remote_save_target(),
-                Some((&Some(remote_host.clone()), path.as_str()))
+                Some((&Some(remote_host.clone()), Some(path.as_str())))
             );
             let draft = this
                 .local()
@@ -4638,7 +5390,10 @@ mod tests {
         });
 
         let mut blocks = BTreeMap::new();
-        blocks.insert(code_id, Block::Code(CodeBlock::new("src/app.rs")));
+        blocks.insert(
+            code_id,
+            Block::Code(CodeBlock::new(Some("src/app.rs".into()))),
+        );
         blocks.insert(
             md_id,
             Block::Markdown(MarkdownBlock::new(Some("NOTES.md".into()))),
@@ -4799,8 +5554,11 @@ mod tests {
             this.open_local_path(file_path.clone(), window, cx);
             let bid = *this.views().keys().next().expect("opened code block");
             let editor = match this.views().get(&bid) {
-                Some(BlockView::Code { editor, .. }) => editor.clone(),
-                _ => panic!("expected Code block"),
+                Some(BlockView::Code {
+                    surface: CodeSurface::Standalone { editor, .. },
+                    ..
+                }) => editor.clone(),
+                _ => panic!("expected standalone Code block"),
             };
             (bid, editor)
         });
@@ -4837,18 +5595,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn diff_preview_uses_real_aligned_hunks_with_context() {
-        let mut diff = DiffBlock::new("src/lib.rs");
-        diff.original_text = Some("line1\nline2\nold_line\nline4\n".into());
-        diff.modified_text = Some("line1\nline2\nnew_line\nline4\n".into());
-        let lines = compute_diff_preview_lines(&diff);
-        assert!(lines.contains(&(' ', "line1".into())));
-        assert!(lines.contains(&('-', "old_line".into())));
-        assert!(lines.contains(&('+', "new_line".into())));
-        assert!(lines.contains(&(' ', "line4".into())));
-    }
-
     #[gpui_kit::test]
     fn code_block_conditional_save_detects_external_disk_conflict(cx: &mut TestAppContext) {
         init_gpui(cx);
@@ -4865,8 +5611,11 @@ mod tests {
             this.open_local_path(file_path.clone(), window, cx);
             let bid = *this.views().keys().next().expect("opened code block");
             let editor = match this.views().get(&bid) {
-                Some(BlockView::Code { editor, .. }) => editor.clone(),
-                _ => panic!("expected Code block"),
+                Some(BlockView::Code {
+                    surface: CodeSurface::Standalone { editor, .. },
+                    ..
+                }) => editor.clone(),
+                _ => panic!("expected standalone Code block"),
             };
             (bid, editor)
         });
@@ -4925,6 +5674,113 @@ mod tests {
                     .all(|v| matches!(v, BlockView::Document { .. })),
                 "JSON and CSV files must route to Document blocks (lyrel-workbench-editor)"
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn untitled_code_and_markdown_drafts_stay_local_and_migrate_on_save_as(
+        cx: &mut TestAppContext,
+    ) {
+        init_gpui(cx);
+        let dir = tempfile::tempdir().unwrap();
+        let saved_code_path = dir.path().join("created.rs");
+        let saved_code_str = saved_code_path.to_string_lossy().into_owned();
+        let workspace_id = Uuid::new_v4();
+
+        let (ws, cx) = cx.add_window_view(|_window, _cx| {
+            RoamingWorkspace::new(workspace_id, "local".into(), None, Route::Local, 14.0)
+        });
+
+        let (code_id, md_id, editor) = ws.update_in(cx, |this, window, cx| {
+            let code_id = this.open_untitled_code_block(
+                Some("local".into()),
+                Some("initial secret draft".into()),
+                window,
+                cx,
+            );
+            let md_id = this.open_untitled_markdown_block(Some("local".into()), window, cx);
+            let editor = match this.views().get(&code_id) {
+                Some(BlockView::Code {
+                    block,
+                    surface: CodeSurface::Standalone { editor, .. },
+                    ..
+                }) => {
+                    assert!(
+                        block.path.is_none(),
+                        "untitled code block must have path: None"
+                    );
+                    editor.clone()
+                }
+                _ => panic!("expected standalone untitled Code block"),
+            };
+            match this.views().get(&md_id) {
+                Some(BlockView::Markdown { block, .. }) => {
+                    assert!(
+                        block.path.is_none(),
+                        "untitled markdown block must have path: None"
+                    );
+                    assert!(
+                        block.content.is_none(),
+                        "untitled markdown block must not store draft bytes in wire Block"
+                    );
+                }
+                _ => panic!("expected untitled Markdown block"),
+            }
+            (code_id, md_id, editor)
+        });
+        cx.run_until_parked();
+
+        // Mutate the untitled code block; draft must live strictly in client-local
+        // DraftStore keyed by (WorkspaceId, BlockId) and NEVER appear in WorkspaceLayout JSON.
+        editor.update_in(cx, |ed, window, cx| {
+            ed.replace("pub fn newly_saved() {}\n", window, cx);
+        });
+        cx.run_until_parked();
+
+        ws.read_with(cx, |this, _| {
+            let draft = this
+                .local()
+                .untitled_draft(workspace_id, code_id)
+                .expect("untitled draft must be keyed by (WorkspaceId, BlockId)");
+            assert!(draft.dirty);
+            assert!(draft.content.contains("newly_saved"));
+            let layout_json = serde_json::to_string(this.layout()).unwrap();
+            assert!(
+                !layout_json.contains("newly_saved")
+                    && !layout_json.contains("initial secret draft"),
+                "WorkspaceLayout must NEVER leak client-local untitled draft bytes: {layout_json}"
+            );
+            assert!(this.views().contains_key(&md_id));
+        });
+
+        // Save As persists the file, updates Block.path to Some(saved_path), and
+        // migrates DraftStore key from (WorkspaceId, BlockId) to (host_id, saved_path).
+        ws.update_in(cx, |this, window, cx| {
+            this.focus_block(code_id, cx);
+            this.save_block_as(code_id, saved_code_path.clone(), window, cx)
+                .unwrap();
+        });
+
+        let on_disk = std::fs::read_to_string(&saved_code_path).unwrap();
+        assert!(on_disk.contains("newly_saved"));
+
+        ws.read_with(cx, |this, _| {
+            assert_eq!(this.local().focused_block, Some(code_id));
+            assert!(
+                this.local().untitled_draft(workspace_id, code_id).is_none(),
+                "untitled DraftStore entry must be removed after Save As migration"
+            );
+            let migrated = this
+                .local()
+                .draft(Some("local"), &saved_code_str)
+                .expect("migrated file-backed DraftStore entry must exist");
+            assert!(!migrated.dirty, "saved draft must be clean");
+            match this.layout().blocks.get(&code_id) {
+                Some(Block::Code(c)) => {
+                    assert_eq!(c.path.as_deref(), Some(saved_code_str.as_str()));
+                }
+                other => panic!("expected updated Block::Code in layout, got {other:?}"),
+            }
         });
     }
 }
