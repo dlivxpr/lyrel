@@ -346,7 +346,7 @@ impl EditorPanelState {
     pub fn markdown_find_has_focus(
         &self,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &Window,
         cx: &App,
     ) -> bool {
@@ -363,7 +363,7 @@ impl EditorPanelState {
         forward: bool,
         panel_has_focus: bool,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -398,7 +398,7 @@ impl EditorPanelState {
         replace: bool,
         panel_has_focus: bool,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {

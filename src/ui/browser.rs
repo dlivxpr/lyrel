@@ -30,8 +30,8 @@ use lyrel_foundation::core::config::DocumentLayout;
 use lyrel_foundation::host::HostId;
 use lyrel_ui_base::i18n::{L10nKey, current_language_code, t};
 
-use crate::ui::document_column::{glyph_dock, glyph_fill, switch_cell, switch_ink, switch_track};
 use crate::ui::tab_sidebar::RESIZE_HANDLE_WIDTH;
+use crate::ui::window_chrome::{glyph_dock, glyph_fill, switch_cell, switch_ink, switch_track};
 
 pub(crate) use html_preview::{HtmlPreviewMount, HtmlPreviewService};
 pub(crate) use route::BrowserSiteData;

@@ -145,23 +145,6 @@ impl FileTreePanel {
         }
     }
 
-    pub(crate) fn reveal_path(&mut self, target: &Path, cx: &mut Context<Self>) {
-        if let Ok(rel) = target.strip_prefix(&self.root) {
-            let mut cur = self.root.clone();
-            if let Some(parent) = rel.parent() {
-                for comp in parent.components() {
-                    cur.push(comp);
-                    self.expanded.insert(cur.clone());
-                }
-            }
-            self.root_expanded = true;
-            self.selected = Some(target.to_path_buf());
-            self.selected_set.clear();
-            self.selected_set.insert(target.to_path_buf());
-            self.refresh(cx);
-        }
-    }
-
     fn git_badge_for(&self, path: &Path, is_dir: bool) -> Option<char> {
         let rel = path.strip_prefix(&self.root).ok()?;
         let rel_slash = rel.to_string_lossy().replace('\\', "/");

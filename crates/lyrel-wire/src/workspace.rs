@@ -93,7 +93,8 @@ impl DiffBlock {
 pub struct CodeBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
-    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,10 +106,10 @@ pub struct CodeBlock {
 }
 
 impl CodeBlock {
-    pub fn new(path: impl Into<String>) -> Self {
+    pub fn new(path: Option<String>) -> Self {
         Self {
             host_id: None,
-            path: path.into(),
+            path,
             title: None,
             language: None,
             read_only: false,
@@ -116,8 +117,8 @@ impl CodeBlock {
         }
     }
 
-    pub fn set_path(&mut self, path: impl Into<String>) {
-        self.path = path.into();
+    pub fn set_path(&mut self, path: Option<String>) {
+        self.path = path;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
@@ -152,6 +153,10 @@ impl MarkdownBlock {
             read_only: false,
             block_rev: 0,
         }
+    }
+
+    pub fn set_path(&mut self, path: Option<String>) {
+        self.path = path;
     }
 
     pub fn set_content(&mut self, content: Option<String>) {
@@ -658,7 +663,7 @@ mod tests {
                 BLOCK_KIND_DIFF,
             ),
             (
-                Block::Code(CodeBlock::new("src/main.rs")),
+                Block::Code(CodeBlock::new(Some("src/main.rs".into()))),
                 "code",
                 BLOCK_KIND_CODE,
             ),
@@ -762,5 +767,32 @@ mod tests {
             }
             other => panic!("expected Block::Unknown fallback, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn untitled_code_block_omits_path_and_roundtrips_after_save() {
+        let mut code = CodeBlock::new(None);
+        code.title = Some("Untitled-1".into());
+        let untitled = Block::Code(code);
+        let encoded = serde_json::to_value(&untitled).expect("encode untitled code block");
+        assert_eq!(encoded["type"], "code");
+        assert!(
+            encoded.get("path").is_none(),
+            "untitled CodeBlock must omit path in wire JSON: {encoded}"
+        );
+        let decoded: Block = serde_json::from_value(encoded).expect("decode untitled code block");
+        assert_eq!(decoded, untitled);
+
+        let mut saved = decoded;
+        if let Block::Code(ref mut c) = saved {
+            c.set_path(Some("src/new_file.rs".into()));
+            c.set_block_rev(1);
+        }
+        let saved_json = serde_json::to_value(&saved).expect("encode saved code block");
+        assert_eq!(saved_json["path"], "src/new_file.rs");
+        assert_eq!(
+            serde_json::from_value::<Block>(saved_json).expect("decode saved code block"),
+            saved
+        );
     }
 }

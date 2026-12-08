@@ -1,7 +1,7 @@
 //! The editor split in two: two groups of files side by side, each with a
 //! file in front, the way VS Code's ⌘\ splits an editor.
 //!
-//! **One group has the focus, and it is `TabCode`'s own `files`/`active`.**
+//! **One group has the focus, and it is `DocumentBufferGroup`'s own `files`/`active`.**
 //! The other one waits in [`OtherGroup`]. Moving the focus swaps the two, so
 //! everything that acts on "the file in front" — saving, go to line, the
 //! language servers, the change markers, multiple cursors, back/forward, the
@@ -25,7 +25,7 @@ use gpui_kit::Focusable as _;
 use gpui_kit::{Context, Window};
 use lyrel_foundation::core::machine::TabId;
 
-use super::{BufferId, EditorPanelState, TabCode};
+use super::{BufferId, DocumentBufferGroup, EditorPanelState};
 
 /// Retained identity follows a group through focus swaps and split collapse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -56,7 +56,7 @@ impl OtherGroup {
 }
 
 /// Takes `id` out of one group's strip, bringing its neighbour forward the
-/// way `TabCode::forget` does.
+/// way `DocumentBufferGroup::forget` does.
 fn remove(files: &mut Vec<BufferId>, active: &mut usize, id: BufferId) -> bool {
     let Some(pos) = files.iter().position(|f| *f == id) else {
         return false;
@@ -75,7 +75,7 @@ pub struct Side {
     pub focused: bool,
 }
 
-impl TabCode {
+impl DocumentBufferGroup {
     pub fn is_split(&self) -> bool {
         self.split.is_some()
     }
@@ -447,8 +447,8 @@ mod tests {
         (0..n).map(|_| BufferId::new()).collect()
     }
 
-    fn code(files: &[BufferId], active: usize) -> TabCode {
-        let mut code = TabCode::new();
+    fn code(files: &[BufferId], active: usize) -> DocumentBufferGroup {
+        let mut code = DocumentBufferGroup::new();
         code.files = files.to_vec();
         code.active = active;
         code

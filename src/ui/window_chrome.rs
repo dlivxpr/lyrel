@@ -6,10 +6,11 @@ use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar, h_flex,
+    v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Axis, ClickEvent, Pixels, Point, TestSupportExt as _, Window, img, point,
-    prelude::*, px, rems,
+    AnyElement, App, Axis, ClickEvent, Hsla, MouseButton, Pixels, Point, SharedString,
+    TestSupportExt as _, Window, div, img, point, prelude::*, px, rems,
 };
 
 use lyrel_ui_base::actions::{
@@ -451,4 +452,178 @@ impl WindowChrome {
             .child(right)
             .into_any_element()
     }
+}
+
+const SWITCH_CELL_W: f32 = 24.;
+const SWITCH_CELL_H: f32 = 22.;
+const SWITCH_FRAME_W: f32 = 14.;
+const SWITCH_FRAME_H: f32 = 11.;
+const SWITCH_EDGE: f32 = 2.;
+const SWITCH_GAP: f32 = 2.;
+const SWITCH_CELL_RADIUS: f32 = 5.;
+const SWITCH_TRACK_RADIUS: f32 = 7.;
+
+pub(crate) fn switch_ink(live: bool, cx: &App) -> Hsla {
+    let theme = cx.theme();
+    if live {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    }
+}
+
+fn switch_frame(ink: Hsla) -> gpui_kit::Div {
+    div()
+        .relative()
+        .w(px(SWITCH_FRAME_W))
+        .h(px(SWITCH_FRAME_H))
+        .border_1()
+        .border_color(ink)
+        .rounded(px(2.))
+}
+
+/// Dock: column beside the terminal.
+pub(crate) fn glyph_dock(ink: Hsla) -> AnyElement {
+    switch_frame(ink)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(4.))
+                .w(px(1.))
+                .bg(ink),
+        )
+        .into_any_element()
+}
+
+/// Fill: full workspace overlay.
+pub(crate) fn glyph_fill(ink: Hsla) -> AnyElement {
+    switch_frame(ink)
+        .child(
+            div()
+                .absolute()
+                .top(px(1.5))
+                .bottom(px(1.5))
+                .left(px(1.5))
+                .right(px(1.5))
+                .rounded(px(0.8))
+                .bg(ink),
+        )
+        .into_any_element()
+}
+
+/// Split: two side-by-side frames.
+pub(crate) fn glyph_split(ink: Hsla) -> AnyElement {
+    h_flex()
+        .w(px(SWITCH_FRAME_W))
+        .h(px(SWITCH_FRAME_H))
+        .gap(px(2.))
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .border_1()
+                .border_color(ink)
+                .rounded(px(1.5)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .border_1()
+                .border_color(ink)
+                .rounded(px(1.5)),
+        )
+        .into_any_element()
+}
+
+/// Unified: two stacked horizontal frames.
+pub(crate) fn glyph_unified(ink: Hsla) -> AnyElement {
+    v_flex()
+        .w(px(SWITCH_FRAME_W))
+        .h(px(SWITCH_FRAME_H))
+        .gap(px(1.5))
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .border_1()
+                .border_color(ink)
+                .rounded(px(1.2)),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex_1()
+                .border_1()
+                .border_color(ink)
+                .rounded(px(1.2)),
+        )
+        .into_any_element()
+}
+
+/// Content-aware: three structured horizontal bars of varying length.
+pub(crate) fn glyph_content(ink: Hsla) -> AnyElement {
+    v_flex()
+        .w(px(SWITCH_FRAME_W))
+        .h(px(SWITCH_FRAME_H))
+        .justify_center()
+        .gap(px(2.))
+        .child(div().w(px(10.)).h(px(1.5)).rounded_full().bg(ink))
+        .child(div().ml(px(3.)).w(px(9.)).h(px(1.5)).rounded_full().bg(ink))
+        .child(div().w(px(7.)).h(px(1.5)).rounded_full().bg(ink))
+        .into_any_element()
+}
+
+pub(crate) fn switch_track(
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &App,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .flex_none()
+        .items_center()
+        .gap(px(SWITCH_GAP))
+        .p(px(SWITCH_EDGE))
+        .rounded(px(SWITCH_TRACK_RADIUS))
+        .bg(theme.muted.opacity(0.65))
+        .border_1()
+        .border_color(theme.border.opacity(0.6))
+}
+
+pub(crate) fn switch_cell(
+    id: impl Into<gpui_kit::ElementId>,
+    active: bool,
+    tooltip: SharedString,
+    glyph: AnyElement,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(SWITCH_CELL_W))
+        .h(px(SWITCH_CELL_H))
+        .rounded(px(SWITCH_CELL_RADIUS))
+        .cursor_pointer()
+        .when(active, |d| {
+            d.bg(theme.background)
+                .border_1()
+                .border_color(theme.border.opacity(0.75))
+        })
+        .when(!active, |d| d.hover(|s| s.bg(theme.muted.opacity(0.5))))
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(glyph)
+        .into_any_element()
 }

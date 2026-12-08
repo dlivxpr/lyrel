@@ -507,6 +507,7 @@ fn whole_window_block_view_shared_code_drafts_and_ast_diff_interaction(cx: &mut 
     let dir = tempfile::tempdir().unwrap();
     let sample = dir.path().join("shared.rs");
     let sample_str = sample.to_string_lossy().into_owned();
+    let edited = "fn greet() -> &'static str {\n    \"hello-shared-draft\"\n}\n";
     lyrel_host::local::shared()
         .write_file(&sample, b"fn greet() -> &'static str {\n    \"hello\"\n}\n")
         .unwrap();
@@ -523,7 +524,6 @@ fn whole_window_block_view_shared_code_drafts_and_ast_diff_interaction(cx: &mut 
                 assert_ne!(b1, b2);
 
                 // Edit split A and update shared draft -> split B must mirror the draft!
-                let edited = "fn greet() -> &'static str {\n    \"hello-shared-draft\"\n}\n";
                 ws.sync_open_draft(None, &sample_str, edited, true, window, cx);
                 assert_eq!(
                     ws.lookup_open_draft(None, &sample_str),
@@ -541,12 +541,22 @@ fn whole_window_block_view_shared_code_drafts_and_ast_diff_interaction(cx: &mut 
 
                 // Re-opening restores the unsaved draft automatically!
                 ws.open_local_path(sample.clone(), window, cx);
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        app.update(cx, |this, cx| {
+            let roaming = this.roaming();
+            roaming.update(cx, |ws, cx| {
                 let b3 = ws
                     .local()
                     .focused_block
                     .expect("reopened code block focused");
                 let restored = match ws.views().get(&b3) {
-                    Some(BlockView::Code { editor, .. }) => editor.read(cx).value().to_string(),
+                    Some(view @ BlockView::Code { .. }) => {
+                        view.code_text(cx).expect("code block text loaded")
+                    }
                     _ => panic!("expected BlockView::Code"),
                 };
                 assert_eq!(restored, edited);
@@ -615,17 +625,25 @@ fn whole_window_remote_block_host_registry_isolation(cx: &mut TestAppContext) {
                     window,
                     cx,
                 );
+            });
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        app.update(cx, |this, cx| {
+            let roaming = this.roaming();
+            roaming.update(cx, |ws, cx| {
                 let b_remote = ws.local().focused_block.expect("remote block focused");
                 match ws.views().get(&b_remote) {
-                    Some(BlockView::Code {
-                        editor,
-                        disconnected_host,
-                        ..
-                    }) => {
+                    Some(
+                        view @ BlockView::Code {
+                            disconnected_host, ..
+                        },
+                    ) => {
                         assert!(disconnected_host.is_none());
                         assert_eq!(
-                            editor.read(cx).value().to_string(),
-                            "pub fn from_mock_remote_host() {}\n"
+                            view.code_text(cx).as_deref(),
+                            Some("pub fn from_mock_remote_host() {}\n")
                         );
                     }
                     _ => panic!("expected BlockView::Code"),
@@ -641,17 +659,20 @@ fn whole_window_remote_block_host_registry_isolation(cx: &mut TestAppContext) {
                 );
                 let b_offline = ws.local().focused_block.expect("offline block focused");
                 match ws.views().get(&b_offline) {
-                    Some(BlockView::Code {
-                        editor,
-                        disconnected_host,
-                        ..
-                    }) => {
+                    Some(
+                        view @ BlockView::Code {
+                            disconnected_host, ..
+                        },
+                    ) => {
                         assert!(
                             disconnected_host.is_some(),
                             "unregistered remote host must report disconnected error"
                         );
                         assert!(
-                            !editor.read(cx).value().contains("LOCAL_DISK_SECRET"),
+                            !view
+                                .code_text(cx)
+                                .unwrap_or_default()
+                                .contains("LOCAL_DISK_SECRET"),
                             "unregistered remote host must NEVER fall back to reading local disk"
                         );
                     }
@@ -841,4 +862,100 @@ fn whole_window_search_replace_palette_worktree_and_ssh_prompt_modals(cx: &mut T
             assert!(fwds[0].error.is_some());
         });
     });
+}
+
+/// W2-1 (#641): Creating untitled code and Markdown files routes directly into
+/// `BlockView` on the active roaming workspace with `path: None`, isolates unsaved
+/// drafts in the client-local `DraftStore` keyed by `(WorkspaceId, BlockId)`, and
+/// commits `path: Some(saved_path)` via `MutateWorkspace` + migrates the draft key on Save As.
+#[gpui_kit::test]
+fn whole_window_untitled_blocks_draft_store_isolation_and_save_as_commit(cx: &mut TestAppContext) {
+    let (app, _term, vcx) = boot_whole_window(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let saved_path = dir.path().join("saved_untitled.rs");
+    let saved_str = saved_path.to_string_lossy().into_owned();
+
+    let (workspace_id, code_block_id, md_block_id) = vcx.update(|window, cx| {
+        lyrel_ui_base::presets::load_registry(cx);
+        crate::ui::theme::apply_theme(Some(window), cx);
+        app.update(cx, |this, cx| {
+            let roaming = this.roaming();
+            roaming.update(cx, |ws, cx| {
+                let ws_id = ws.layout().workspace_id;
+                let code_id = ws.open_untitled_code_block(
+                    Some("local".into()),
+                    Some("fn untitled_draft() -> u32 { 42 }\n".into()),
+                    window,
+                    cx,
+                );
+                let md_id = ws.open_untitled_markdown_block(Some("local".into()), window, cx);
+                // Verify both blocks use the Workbench surface in full desktop sessions
+                // (single-track BlockView, no duplicate Standalone EditorState).
+                assert!(matches!(
+                    ws.views().get(&code_id),
+                    Some(BlockView::Code {
+                        block,
+                        surface: crate::ui::block_view::CodeSurface::Workbench(_),
+                        ..
+                    }) if block.path.is_none()
+                ));
+                assert!(matches!(
+                    ws.views().get(&md_id),
+                    Some(BlockView::Markdown {
+                        block,
+                        workbench: Some(_),
+                        ..
+                    }) if block.path.is_none() && block.content.is_none()
+                ));
+                // Client-local DraftStore holds the untitled draft; WorkspaceLayout never leaks it.
+                assert_eq!(
+                    ws.local()
+                        .untitled_draft(ws_id, code_id)
+                        .map(|d| (d.content.as_str(), d.dirty)),
+                    Some(("fn untitled_draft() -> u32 { 42 }\n", true))
+                );
+                let layout_json = serde_json::to_string(ws.layout()).unwrap();
+                assert!(
+                    !layout_json.contains("untitled_draft"),
+                    "WorkspaceLayout broadcast must not contain client-local draft text"
+                );
+                (ws_id, code_id, md_id)
+            })
+        })
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        app.update(cx, |this, cx| {
+            let roaming = this.roaming();
+            roaming.update(cx, |ws, cx| {
+                ws.focus_block(code_block_id, cx);
+                ws.save_block_as(code_block_id, saved_path.clone(), window, cx)
+                    .unwrap();
+                assert_eq!(ws.local().focused_block, Some(code_block_id));
+                assert!(
+                    ws.local()
+                        .untitled_draft(workspace_id, code_block_id)
+                        .is_none(),
+                    "untitled draft key must be removed after Save As"
+                );
+                let migrated = ws
+                    .local()
+                    .draft(Some("local"), &saved_str)
+                    .expect("migrated file-backed draft entry must exist");
+                assert!(!migrated.dirty);
+                assert!(ws.views().contains_key(&md_block_id));
+                match ws.layout().blocks.get(&code_block_id) {
+                    Some(lyrel_wire::workspace::Block::Code(c)) => {
+                        assert_eq!(c.path.as_deref(), Some(saved_str.as_str()));
+                    }
+                    other => panic!("expected updated Block::Code in layout, got {other:?}"),
+                }
+            });
+        });
+    });
+    assert_eq!(
+        std::fs::read_to_string(&saved_path).unwrap(),
+        "fn untitled_draft() -> u32 { 42 }\n"
+    );
 }

@@ -25,7 +25,7 @@ use lyrel_foundation::core::config::DiffViewMode;
 use lyrel_ui_base::i18n::{L10nKey, current_language_code, t};
 use smallvec::SmallVec;
 
-use crate::ui::document_column::{
+use crate::ui::window_chrome::{
     glyph_content, glyph_split, glyph_unified, switch_cell, switch_ink, switch_track,
 };
 
