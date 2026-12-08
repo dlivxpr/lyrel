@@ -1,19 +1,24 @@
-//! Desktop window registry and workspace window lifecycle for Next `LyrelApp`.
+//! Desktop window registry, geometry persistence, and workspace window lifecycle for Next `LyrelApp`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::Root;
+use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, WeakEntity, WindowBounds,
-    WindowId, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, TitlebarOptions, WeakEntity,
+    WindowBounds, WindowDecorations, WindowId, WindowOptions, point, px, size,
 };
 use lyrel_ui_base::config::Config;
-use lyrel_ui_base::session::{WorkspaceId, WorkspaceStore};
+use lyrel_ui_base::i18n::current_language_code;
+use lyrel_ui_base::notification_history::{Notification, NotificationWindowExt as _};
+use lyrel_ui_base::session::{WindowState, WorkspaceId, WorkspaceStore};
 use lyrel_wire::terminal::{ManagedSsh, SshHost};
 
-use crate::ui::app::LyrelApp;
+use crate::ui::app::{LyrelApp, WorkbenchTab};
 use crate::ui::next_terminal::Route;
+
+const DEFAULT_SIZE: (f32, f32) = (1440.0, 900.0);
+const MIN_SIZE: (f32, f32) = (720.0, 520.0);
 
 struct WindowEntry {
     workspace: WorkspaceId,
@@ -77,7 +82,17 @@ impl WindowRegistry {
     pub fn activate_workspace(cx: &mut App, workspace: WorkspaceId) -> bool {
         let handle = Self::window_for(cx, workspace);
         if let Some(handle) = handle {
+            WorkspaceStore::focus(cx, workspace);
             let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return true;
+        }
+        false
+    }
+
+    pub fn close_workspace_window(cx: &mut App, workspace: WorkspaceId) -> bool {
+        if let Some(handle) = Self::window_for(cx, workspace) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+            WorkspaceStore::close_window(cx, workspace);
             return true;
         }
         false
@@ -87,7 +102,13 @@ impl WindowRegistry {
         crate::ui::theme::set_menus(cx);
     }
 
-    pub fn refresh_shells(_cx: &mut App) {}
+    pub fn refresh_shells(cx: &mut App) {
+        for (_, weak_app) in Self::open_windows(cx) {
+            if let Some(app) = weak_app.upgrade() {
+                app.update(cx, |app, cx| app.refresh_shells(cx));
+            }
+        }
+    }
 
     pub fn register(
         cx: &mut App,
@@ -119,12 +140,33 @@ impl WindowRegistry {
     }
 }
 
-pub fn restore_target(cx: &App, _open_path: Option<&Path>) -> Option<(WorkspaceId, bool)> {
-    let store = WorkspaceStore::all(cx);
-    store.views.first().map(|ws| (ws.id, false))
+pub fn restore_target(cx: &mut App, _open_path: Option<&Path>) -> Option<(WorkspaceId, usize)> {
+    let restore_enabled = cx.try_global::<Config>().is_none_or(|c| c.restore_session);
+    if !restore_enabled {
+        return None;
+    }
+    WorkspaceStore::restore_one(cx)
 }
 
-pub fn announce_detached_at_launch(_cx: &mut App, _reopen: Option<(WorkspaceId, bool)>) {}
+pub fn announce_detached_at_launch(cx: &mut App, reopen: Option<(WorkspaceId, usize)>) {
+    let Some((ws, detached)) = reopen else {
+        return;
+    };
+    if detached == 0 {
+        return;
+    }
+    if let Some(handle) = WindowRegistry::window_for(cx, ws) {
+        let is_zh = current_language_code() == "zh-CN";
+        let msg = if is_zh {
+            format!("另有 {detached} 个工作区在后台保留，可通过工作区切换器重新打开")
+        } else {
+            format!("{detached} other workspace(s) remain saved in Workspace Switcher")
+        };
+        let _ = handle.update(cx, |_, window, cx| {
+            window.notify_app(Notification::info(msg), cx);
+        });
+    }
+}
 
 pub fn open(cx: &mut App, workspace: Option<WorkspaceId>) {
     open_at(cx, workspace, None);
@@ -134,7 +176,8 @@ pub fn reopen(cx: &mut App) {
     if let Some(ws) = WindowRegistry::most_recent(cx) {
         WindowRegistry::activate_workspace(cx, ws);
     } else {
-        open(cx, None);
+        let target = WorkspaceStore::restore_one(cx).map(|(id, _)| id);
+        open(cx, target);
     }
 }
 
@@ -158,6 +201,24 @@ pub fn open_at(cx: &mut App, workspace: Option<WorkspaceId>, open_path: Option<P
     open_with_route(cx, workspace, open_path, Route::Local, None);
 }
 
+fn resolved_window_bounds(workspace: WorkspaceId, cx: &App) -> WindowBounds {
+    let saved = WorkspaceStore::all(cx)
+        .get(workspace)
+        .and_then(|v| v.window)
+        .or_else(WindowState::load);
+    if let Some(st) = saved {
+        let w = st.width.max(MIN_SIZE.0);
+        let h = st.height.max(MIN_SIZE.1);
+        WindowBounds::Windowed(Bounds::new(point(px(st.x), px(st.y)), size(px(w), px(h))))
+    } else {
+        WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)),
+            cx,
+        ))
+    }
+}
+
 pub(crate) fn open_with_route(
     cx: &mut App,
     workspace: Option<WorkspaceId>,
@@ -165,18 +226,71 @@ pub(crate) fn open_with_route(
     route: Route,
     initial_command: Option<String>,
 ) {
+    open_full(cx, workspace, None, open_path, route, initial_command, None);
+}
+
+pub(crate) fn open_named_with_route(
+    cx: &mut App,
+    workspace: Option<WorkspaceId>,
+    custom_name: Option<String>,
+    open_path: Option<PathBuf>,
+    route: Route,
+) {
+    open_full(cx, workspace, custom_name, open_path, route, None, None);
+}
+
+pub(crate) fn open_with_transferred_tab(cx: &mut App, tab: WorkbenchTab, route: Route) {
+    let cwd = tab.cwd.clone();
+    open_full(cx, None, None, Some(cwd), route, None, Some(tab));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_full(
+    cx: &mut App,
+    workspace: Option<WorkspaceId>,
+    custom_name: Option<String>,
+    open_path: Option<PathBuf>,
+    route: Route,
+    initial_command: Option<String>,
+    transferred_tab: Option<WorkbenchTab>,
+) {
     WindowRegistry::init(cx);
-    let workspace = workspace.unwrap_or_else(WorkspaceId::new);
-    let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1100.0), px(720.0)), cx));
+    let workspace = if cx.has_global::<WorkspaceStore>() {
+        WorkspaceStore::claim(cx, workspace)
+    } else {
+        workspace.unwrap_or_else(WorkspaceId::new)
+    };
+    let bounds = resolved_window_bounds(workspace, cx);
     let options = WindowOptions {
         window_bounds: Some(bounds),
+        app_id: Some("io.github.dlivxpr.lyrel".to_owned()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("lyrel".into()),
+            traffic_light_position: Some(crate::ui::window_chrome::traffic_light_position()),
+            ..TitleBar::title_bar_options()
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: crate::ui::theme::background_appearance(cx),
+        window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         ..Default::default()
     };
     let mut created: Option<Entity<LyrelApp>> = None;
     let opened = cx.open_window(options, |window, cx| {
+        crate::ui::theme::apply_theme(Some(window), cx);
         let window_id = window.window_handle().window_id();
         let app = cx.new(|cx| {
-            LyrelApp::for_workspace_at(workspace, open_path, route, initial_command, window, cx)
+            let mut instance = LyrelApp::for_workspace_with_options(
+                workspace,
+                custom_name,
+                open_path,
+                route,
+                initial_command,
+                transferred_tab,
+                window,
+                cx,
+            );
+            instance.install_window_lifecycle_hooks(window, cx);
+            instance
         });
         cx.observe_release(&app, move |_, cx| {
             WindowRegistry::unregister(cx, window_id);

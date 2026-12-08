@@ -160,6 +160,8 @@ pub(super) enum Command {
     Handover,
     DisconnectDraining(Vec<Terminal>),
     Wake,
+    Hibernate(Launch),
+    Interrupt,
     #[cfg(feature = "test-support")]
     Save(Save),
     #[cfg(feature = "test-support")]
@@ -380,6 +382,8 @@ fn serve(
                             .context("attach the hibernated terminal first")?
                             .terminal,
                     },
+                    Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
+                    Command::Interrupt => ClientRequest::Interrupt,
                 };
                 let response = if matches!(
                     request,
@@ -436,6 +440,9 @@ fn serve(
                     Ok(ClientResponse::HandoverBlocked { blockers }) => updates.send_blocking(
                         Event::Error(format!("Runtime handover blocked: {blockers:?}")),
                     )?,
+                    Ok(ClientResponse::Done) => {
+                        publish(client, updates, &mut previous, &painted, None)?;
+                    }
                     Err(error) => updates.send_blocking(Event::Error(format!("{error:#}")))?,
                     _ => {}
                 }

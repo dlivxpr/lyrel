@@ -626,6 +626,26 @@ impl Handler for Terminal {
     fn glyph_clear(&mut self, cp: Option<u32>) {
         self.graphics.clear_glyph(cp);
     }
+    fn set_title(&mut self, title: Option<String>) {
+        self.title = title.filter(|s| !s.trim().is_empty());
+    }
+    fn set_current_directory(&mut self, path: Option<std::path::PathBuf>) {
+        self.cwd = path
+            .map(|p| {
+                let raw = p.to_string_lossy().into_owned();
+                let bytes = raw.as_bytes();
+                if bytes.len() >= 3
+                    && bytes[0] == b'/'
+                    && bytes[1].is_ascii_alphabetic()
+                    && bytes[2] == b':'
+                {
+                    raw[1..].replace('/', "\\")
+                } else {
+                    raw
+                }
+            })
+            .filter(|s| !s.trim().is_empty());
+    }
 }
 
 fn ansi_mode(mode: u16) -> Option<Bits> {

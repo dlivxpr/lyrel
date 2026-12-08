@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use anyhow::{Result, bail};
 use lyrel_vt::{EncodedPage, Position};
 use lyrel_wire::holder::HistorySpan;
@@ -7,10 +9,12 @@ use lyrel_wire::push::{
 };
 use lyrel_wire::terminal::{
     Cursor, HistoryRange, RecoveryReason, ResourceContent, ResourceId, Row, Size, TerminalModes,
-    ViewportResources,
+    TerminalNotification, TerminalProgress, ViewportResources,
 };
 
 use crate::cold::{ColdHistory, quota_spans};
+
+const MAX_PROMPT_ANCHORS: usize = 256;
 
 pub(crate) struct Grid {
     terminal: lyrel_vt::Grid,
@@ -19,6 +23,10 @@ pub(crate) struct Grid {
     pub(crate) cold: Option<ColdHistory>,
     pub(crate) missing: Option<RecoveryReason>,
     pub(crate) size: Size,
+    progress: Option<TerminalProgress>,
+    last_notification: Option<TerminalNotification>,
+    notification_seq: u64,
+    prompt_anchors: VecDeque<u64>,
 }
 
 impl Grid {
@@ -30,6 +38,10 @@ impl Grid {
             cold: None,
             missing: None,
             size,
+            progress: None,
+            last_notification: None,
+            notification_seq: 0,
+            prompt_anchors: VecDeque::new(),
         }
     }
 
@@ -70,6 +82,10 @@ impl Grid {
             cold: None,
             missing: None,
             size,
+            progress: None,
+            last_notification: None,
+            notification_seq: 0,
+            prompt_anchors: VecDeque::new(),
         })
     }
 
@@ -169,6 +185,14 @@ impl Grid {
             row.anchor = row.anchor.saturating_sub(origin) + prefix;
         }
         rows
+    }
+
+    pub(crate) fn title(&self) -> Option<&str> {
+        self.terminal.title()
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&str> {
+        self.terminal.cwd()
     }
 
     pub(crate) fn page(&self, before: u64, limit: u16) -> Vec<Row> {
@@ -400,8 +424,71 @@ impl Grid {
     pub(crate) fn cursor_anchor(&self) -> u64 {
         self.terminal.cursor_anchor()
     }
+    pub(crate) fn cursor_row_anchor(&self) -> u64 {
+        if self.modes().contains(TerminalModes::ALT_SCREEN) {
+            return u64::from(self.cursor(self.size).row);
+        }
+        self.history().end + u64::from(self.cursor(self.size).row)
+    }
     pub(crate) fn modes(&self) -> TerminalModes {
         self.terminal.modes()
+    }
+    pub(crate) fn progress(&self) -> Option<TerminalProgress> {
+        self.progress
+    }
+    pub(crate) fn set_progress(&mut self, progress: Option<TerminalProgress>) -> bool {
+        let changed = self.progress != progress;
+        self.progress = progress;
+        changed
+    }
+    pub(crate) fn last_notification(&self) -> Option<TerminalNotification> {
+        self.last_notification.clone()
+    }
+    pub(crate) fn record_notification(
+        &mut self,
+        title: String,
+        body: String,
+    ) -> TerminalNotification {
+        self.notification_seq = self.notification_seq.saturating_add(1);
+        let note = TerminalNotification {
+            seq: self.notification_seq,
+            title,
+            body,
+        };
+        self.last_notification = Some(note.clone());
+        note
+    }
+    pub(crate) fn prompt_anchors(&self) -> Vec<u64> {
+        self.prompt_anchors.iter().copied().collect()
+    }
+    pub(crate) fn record_prompt_anchor(&mut self, anchor: u64) -> bool {
+        if self.prompt_anchors.back().copied() == Some(anchor) {
+            return false;
+        }
+        self.prompt_anchors.push_back(anchor);
+        while self.prompt_anchors.len() > MAX_PROMPT_ANCHORS {
+            self.prompt_anchors.pop_front();
+        }
+        true
+    }
+    pub(crate) fn has_osc_state(&self) -> bool {
+        self.progress.is_some()
+            || self.last_notification.is_some()
+            || !self.prompt_anchors.is_empty()
+    }
+    pub(crate) fn restore_osc_state(
+        &mut self,
+        progress: Option<TerminalProgress>,
+        last_notification: Option<TerminalNotification>,
+        prompt_anchors: Vec<u64>,
+    ) {
+        self.progress = progress;
+        self.notification_seq = last_notification.as_ref().map_or(0, |n| n.seq);
+        self.last_notification = last_notification;
+        self.prompt_anchors.clear();
+        let skip = prompt_anchors.len().saturating_sub(MAX_PROMPT_ANCHORS);
+        self.prompt_anchors
+            .extend(prompt_anchors.into_iter().skip(skip));
     }
 }
 

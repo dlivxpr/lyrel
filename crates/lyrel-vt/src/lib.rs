@@ -63,6 +63,12 @@ impl Grid {
     pub fn modes(&self) -> TerminalModes {
         self.terminal.modes
     }
+    pub fn title(&self) -> Option<&str> {
+        self.terminal.title.as_deref()
+    }
+    pub fn cwd(&self) -> Option<&str> {
+        self.terminal.cwd.as_deref()
+    }
 
     pub fn earliest_history_position(&self) -> Option<Position> {
         self.history_position(self.history().first)

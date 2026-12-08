@@ -8,7 +8,7 @@ dev = "run -- --config-dir .lyrel-dev"
 t-check = "check --locked --workspace --all-targets --features native-markdown-tests,test-support"
 t-lib = "test --locked -p lyrel -p lyrel-ui-base -p lyrel-terminal -p lyrel-workbench-editor --features native-markdown-tests,test-support --lib"
 t-editor = "test --locked -p lyrel-markdown-editor"
-t-cli = "test --locked -p lyrel-cli --test cli_e2e"
+t-cli = "test --locked -p lyrel-cli --test next_v4_cli_e2e"
 t-native-md = "test --locked -p lyrel --features native-markdown-tests,test-support --test native_markdown"
 t-native-term = "test --locked -p lyrel --features native-markdown-tests,test-support --test native_terminal"
 

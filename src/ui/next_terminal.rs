@@ -16,11 +16,13 @@ use std::sync::Arc;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
 };
 use gpui_kit::{
-    Context, FocusHandle, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use lyrel_terminal::cmd_editor::CmdEditor;
 use lyrel_terminal::fuzzy::match_line as fuzzy_match_line;
@@ -30,9 +32,13 @@ use lyrel_terminal::prompt_completion::{ghost_completion, rank_completions};
 use lyrel_terminal::reverse_search::{Action as ReverseSearchAction, ReverseSearch};
 use lyrel_terminal::scrollbar::{GridScroll, TerminalScrollHandle};
 use lyrel_terminal::view::PasteText;
+use lyrel_ui_base::actions::{
+    FindNext, FindPrevious, JumpToNextPrompt, JumpToPreviousPrompt, SendBackTab, SendTab,
+};
 use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_wire::terminal::{
-    DrainingConnection, Launch, Precision, Process, Row, Screen, Size, Terminal, TerminalModes,
+    Color as WireColor, DrainingConnection, Launch, Process, Row, Screen, Size, Terminal,
+    TerminalModes, TerminalNotification, TerminalProgress, TerminalProgressState,
 };
 use smol::channel::Sender;
 
@@ -45,6 +51,22 @@ struct PendingPtyConfirm {
     sender_label: String,
     submit: bool,
     preview: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathPickerMode {
+    GoToDirectory,
+    InsertPath,
+}
+
+struct PathPickerState {
+    mode: PathPickerMode,
+    base_dir: PathBuf,
+    entries: Vec<(String, PathBuf, bool)>,
+    query: String,
+    selected: usize,
+    input: Entity<InputState>,
+    _sub: Subscription,
 }
 
 pub struct NextTerminal {
@@ -67,9 +89,17 @@ pub struct NextTerminal {
     grid_origin: gpui_kit::Point<gpui_kit::Pixels>,
     cell_size: gpui_kit::Size<gpui_kit::Pixels>,
     selection: Option<lyrel_terminal::smart_select::SelectionSpan>,
+    drag_anchor: Option<(usize, usize)>,
+    drag_end: Option<(usize, usize)>,
+    selecting: bool,
+    scroll_accum: f32,
     hovered_link: Option<lyrel_terminal::link::HoveredLink>,
     search_query: String,
     search_open: bool,
+    search_case_sensitive: bool,
+    search_index: usize,
+    search_input: Option<Entity<InputState>>,
+    _search_sub: Option<Subscription>,
     scroll_handle: TerminalScrollHandle,
     scroll_offset: usize,
     cmd_editor: CmdEditor,
@@ -82,10 +112,15 @@ pub struct NextTerminal {
     connected: bool,
     title: String,
     cwd: Option<PathBuf>,
+    shell_name: Option<String>,
     muted: bool,
     unread: bool,
     prompt_rows: Vec<usize>,
+    prompt_anchors: Vec<u64>,
+    progress: Option<TerminalProgress>,
     progress_percent: Option<u8>,
+    last_notification_seq: u64,
+    path_picker: Option<PathPickerState>,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -99,7 +134,7 @@ impl NextTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (commands, receive) = smol::channel::bounded(64);
+        let (commands, receive) = smol::channel::bounded(1024);
         let (send, events) = smol::channel::bounded(2);
         let disk_history = cx
             .try_global::<lyrel_ui_base::config::Config>()
@@ -107,6 +142,22 @@ impl NextTerminal {
                 || lyrel_foundation::core::config::Config::load().disk_history,
                 |cfg| cfg.disk_history,
             );
+        let initial_cwd = launch
+            .as_ref()
+            .ok()
+            .and_then(|l| l.cwd.as_deref())
+            .map(PathBuf::from);
+        let shell_name = launch
+            .as_ref()
+            .ok()
+            .and_then(|l| l.argv.first())
+            .map(|program| {
+                std::path::Path::new(program)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(program)
+                    .to_string()
+            });
         let start = match identity {
             Some(terminal) => Ok(Entry::Attach(terminal)),
             None => launch.map(|launch| Entry::Open {
@@ -131,6 +182,28 @@ impl NextTerminal {
         .detach();
         cx.on_release(|view, cx| view.graphics.retire(None, cx))
             .detach();
+        if matches!(route, Route::Local) {
+            let bg = cx
+                .background_executor()
+                .spawn(async move { load_local_shell_history(600) });
+            cx.spawn(async move |view, cx| {
+                let seeded = bg.await;
+                if !seeded.is_empty() {
+                    let _ = view.update(cx, |this, _| {
+                        if this.command_history.is_empty() {
+                            this.command_history = seeded;
+                        } else {
+                            let tail = std::mem::take(&mut this.command_history);
+                            this.command_history = seeded;
+                            for cmd in tail {
+                                this.record_command_history(cmd);
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         Self {
             focus: cx.focus_handle(),
             commands,
@@ -151,9 +224,17 @@ impl NextTerminal {
             grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
             cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
             selection: None,
+            drag_anchor: None,
+            drag_end: None,
+            selecting: false,
+            scroll_accum: 0.0,
             hovered_link: None,
             search_query: String::new(),
             search_open: false,
+            search_case_sensitive: false,
+            search_index: 0,
+            search_input: None,
+            _search_sub: None,
             scroll_handle: TerminalScrollHandle::default(),
             scroll_offset: 0,
             cmd_editor: CmdEditor::new(),
@@ -165,11 +246,16 @@ impl NextTerminal {
             marked_text: String::new(),
             connected: false,
             title: "Terminal".to_string(),
-            cwd: None,
+            cwd: initial_cwd,
+            shell_name,
             muted: false,
             unread: false,
             prompt_rows: Vec::new(),
+            prompt_anchors: Vec::new(),
+            progress: None,
             progress_percent: None,
+            last_notification_seq: 0,
+            path_picker: None,
         }
     }
 
@@ -252,6 +338,248 @@ impl NextTerminal {
         }
     }
 
+    pub(crate) fn terminal_focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        self.live.as_ref().and_then(|(s, _)| match s.process {
+            Process::Running { pid } => Some(pid),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn toggle_find(&mut self, cx: &mut Context<Self>) {
+        self.search_open = !self.search_open;
+        cx.notify();
+    }
+
+    pub(crate) fn clear_screen(&mut self, cx: &mut Context<Self>) {
+        self.clear_scrollback(cx);
+    }
+
+    pub(crate) fn clear_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.history = Arc::from([]);
+        self.scroll_offset = 0;
+        self.selection = None;
+        self.drag_anchor = None;
+        self.drag_end = None;
+        let alt = self
+            .live
+            .as_ref()
+            .is_some_and(|(s, _)| s.modes.contains(TerminalModes::ALT_SCREEN));
+        if alt {
+            self.send(Command::Input(b"\x0c".to_vec()), cx);
+        } else {
+            self.send(Command::Input(b"\x1b[2J\x1b[3J\x1b[H\x0c".to_vec()), cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.live.as_ref().is_some_and(|(s, _)| {
+            matches!(s.process, Process::Running { .. } | Process::SshConnected)
+        })
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selection.is_some()
+            || matches!((self.drag_anchor, self.drag_end), (Some(a), Some(b)) if a != b)
+    }
+
+    fn combined_rows(&self) -> Vec<Row> {
+        let alt_screen = self
+            .live
+            .as_ref()
+            .is_some_and(|(s, _)| s.modes.contains(TerminalModes::ALT_SCREEN));
+        let live_rows = self
+            .live
+            .as_ref()
+            .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone());
+        let live_visible = self.tsp.visible_rows(&live_rows, alt_screen);
+        if alt_screen || self.history.is_empty() {
+            return live_visible.to_vec();
+        }
+        let mut out = Vec::with_capacity(self.history.len() + live_visible.len());
+        out.extend(self.history.iter().cloned());
+        out.extend(live_visible.iter().cloned());
+        out
+    }
+
+    fn viewport_rows(&self) -> (Arc<[Row]>, usize) {
+        let combined = self.combined_rows();
+        let total = combined.len();
+        let screen_rows = usize::from(self.size.rows).max(1);
+        if total <= screen_rows {
+            return (Arc::from(combined), 0);
+        }
+        let max_offset = total.saturating_sub(screen_rows);
+        let offset = self.scroll_offset.min(max_offset);
+        let end = total - offset;
+        let start = end.saturating_sub(screen_rows);
+        (Arc::from(&combined[start..end]), start)
+    }
+
+    fn selection_spans_for(&self, rows: &[Row]) -> Vec<(usize, usize, usize)> {
+        if let Some(span) = self.selection {
+            if span.row < rows.len() {
+                return vec![(span.row, span.start_col, span.end_col)];
+            }
+            return Vec::new();
+        }
+        let (Some(a), Some(b)) = (self.drag_anchor, self.drag_end) else {
+            return Vec::new();
+        };
+        if a == b || rows.is_empty() {
+            return Vec::new();
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        let max_col = usize::from(self.size.cols).saturating_sub(1);
+        let mut out = Vec::new();
+        let last_row = end.0.min(rows.len().saturating_sub(1));
+        for r in start.0..=last_row {
+            let c0 = if r == start.0 { start.1 } else { 0 };
+            let c1 = if r == end.0 { end.1 } else { max_col };
+            if c0 <= c1 {
+                out.push((r, c0, c1));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn selected_text(&self, cx: &gpui_kit::App) -> Option<String> {
+        let (rows, _) = self.viewport_rows();
+        let spans = self.selection_spans_for(&rows);
+        if spans.is_empty() {
+            return None;
+        }
+        let trim_trailing = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .map_or(true, |c| c.clipboard_trim_trailing_spaces);
+        let mut lines = Vec::with_capacity(spans.len());
+        for (row_idx, start_col, end_col) in spans {
+            let Some(row) = rows.get(row_idx) else {
+                continue;
+            };
+            let (text, col_to_byte) = lyrel_terminal::smart_select::row_text_with_columns(row);
+            if text.is_empty() || start_col >= col_to_byte.len() {
+                lines.push(String::new());
+                continue;
+            }
+            let b0 = col_to_byte[start_col];
+            let b1 = if end_col + 1 < col_to_byte.len() {
+                col_to_byte[end_col + 1]
+            } else {
+                text.len()
+            };
+            let slice = text.get(b0..b1).unwrap_or("");
+            if trim_trailing {
+                lines.push(slice.trim_end().to_string());
+            } else {
+                lines.push(slice.to_string());
+            }
+        }
+        let joined = lines.join("\n");
+        if joined.is_empty() {
+            None
+        } else {
+            Some(joined)
+        }
+    }
+
+    pub(crate) fn copy_selection(&self, cx: &mut gpui_kit::App) -> bool {
+        if let Some(text) = self.selected_text(cx) {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn paste_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.controller() && !self.cmd_editor_open {
+            return;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let bracketed = self
+            .live
+            .as_ref()
+            .is_some_and(|(screen, _)| screen.modes.contains(TerminalModes::BRACKETED_PASTE));
+        let text = if let Some(text) = item.text() {
+            Some(text)
+        } else {
+            item.entries().iter().find_map(|entry| match entry {
+                gpui_kit::ClipboardEntry::Image(img) => {
+                    lyrel_terminal::clipboard::stage_clipboard_image(img.bytes(), img.format())
+                        .ok()
+                        .map(|path| path.to_string_lossy().into_owned())
+                }
+                _ => None,
+            })
+        };
+        if let Some(text) = text {
+            if self.cmd_editor_open {
+                self.cmd_editor.insert_pasted(&text);
+                cx.notify();
+                return;
+            }
+            self.scroll_offset = 0;
+            let bytes = if bracketed {
+                format!("\x1b[200~{text}\x1b[201~")
+            } else {
+                text
+            };
+            self.send(Command::Input(bytes.into_bytes()), cx);
+        }
+    }
+
+    fn scroll_to_search_match(
+        &mut self,
+        matches: &[lyrel_terminal::search::SearchMatch],
+        combined_len: usize,
+    ) {
+        if matches.is_empty() {
+            return;
+        }
+        let m = matches[self.search_index % matches.len()];
+        let screen_rows = usize::from(self.size.rows).max(1);
+        let max_offset = combined_len.saturating_sub(screen_rows);
+        let cur_end = combined_len.saturating_sub(self.scroll_offset.min(max_offset));
+        let cur_start = cur_end.saturating_sub(screen_rows);
+        if m.row < cur_start || m.row >= cur_end {
+            let target_end = (m.row + screen_rows / 2 + 1).min(combined_len);
+            self.scroll_offset = combined_len.saturating_sub(target_end).min(max_offset);
+        }
+    }
+
+    fn open_link_target(&self, target: &str) {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            crate::core::update::open_url(target);
+        } else {
+            let resolved = if is_abs_path_str(target) {
+                PathBuf::from(target)
+            } else if let Some(cwd) = &self.cwd {
+                cwd.join(target)
+            } else {
+                PathBuf::from(target)
+            };
+            crate::ui::open_external_path(&resolved);
+        }
+    }
+
+    fn shell_quote_path(path: &std::path::Path) -> String {
+        let s = path.to_string_lossy();
+        if s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')' | '&' | ';'))
+        {
+            format!("'{}'", s.replace('\'', "''"))
+        } else {
+            s.into_owned()
+        }
+    }
+
     pub(crate) fn identity_live(&self) -> Option<Terminal> {
         self.identity
     }
@@ -266,8 +594,8 @@ impl NextTerminal {
         row: usize,
         col: usize,
     ) -> Option<lyrel_terminal::smart_select::SelectionSpan> {
-        let (_, rows) = self.live.as_ref()?;
-        lyrel_terminal::smart_select::select_word_in_row(rows, row, col)
+        let (rows, _) = self.viewport_rows();
+        lyrel_terminal::smart_select::select_word_in_row(&rows, row, col)
     }
 
     pub(crate) fn search_matches(
@@ -275,10 +603,8 @@ impl NextTerminal {
         query: &str,
         case_sensitive: bool,
     ) -> Vec<lyrel_terminal::search::SearchMatch> {
-        let Some((_, rows)) = self.live.as_ref() else {
-            return Vec::new();
-        };
-        lyrel_terminal::search::find_matches(rows, query, case_sensitive)
+        let rows = self.combined_rows();
+        lyrel_terminal::search::find_matches(&rows, query, case_sensitive)
     }
 
     pub(crate) fn hovered_link_at(
@@ -286,8 +612,8 @@ impl NextTerminal {
         row: usize,
         col: usize,
     ) -> Option<lyrel_terminal::link::HoveredLink> {
-        let (_, rows) = self.live.as_ref()?;
-        lyrel_terminal::link::link_at(rows, row, col)
+        let (rows, _) = self.viewport_rows();
+        lyrel_terminal::link::link_at(&rows, row, col)
     }
 
     fn cell_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<(usize, usize)> {
@@ -339,7 +665,7 @@ impl NextTerminal {
         );
     }
 
-    fn update_grid_metrics(&mut self, metrics: grid::GridMetrics) {
+    fn update_grid_metrics(&mut self, metrics: grid::GridMetrics, cx: &mut Context<Self>) {
         self.grid_origin = metrics.origin;
         self.cell_size = metrics.cell;
         self.scroll_handle.set_viewport(metrics.bounds);
@@ -356,8 +682,16 @@ impl NextTerminal {
             screen_lines: usize::from(metrics.size.rows),
             line_height: metrics.cell.height.as_f32().max(1.0),
         });
-        if let Some(target_offset) = self.scroll_handle.take_pending() {
+        if let Some(target_offset) = self.scroll_handle.take_pending()
+            && target_offset != self.scroll_offset
+        {
+            let combined_len = self.combined_rows().len();
+            let screen_rows = usize::from(metrics.size.rows).max(1);
+            if target_offset + screen_rows > combined_len.saturating_sub(screen_rows) {
+                self.read_history(cx);
+            }
             self.scroll_offset = target_offset;
+            cx.notify();
         }
         self.resize(metrics.size);
     }
@@ -377,6 +711,10 @@ impl NextTerminal {
 
     pub(crate) fn cwd(&self) -> Option<&PathBuf> {
         self.cwd.as_ref()
+    }
+
+    pub(crate) fn shell_name(&self) -> Option<&str> {
+        self.shell_name.as_deref()
     }
 
     pub(crate) fn set_cwd(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
@@ -410,12 +748,68 @@ impl NextTerminal {
     }
 
     pub(crate) fn set_progress(&mut self, pct: Option<u8>, cx: &mut Context<Self>) {
-        self.progress_percent = pct.map(|p| p.min(100));
+        let clamped = pct.map(|p| p.min(100));
+        self.progress_percent = clamped;
+        self.progress = clamped.map(|p| TerminalProgress {
+            state: TerminalProgressState::Normal,
+            percent: Some(p),
+        });
         cx.notify();
     }
 
     pub(crate) fn progress_percent(&self) -> Option<u8> {
         self.progress_percent
+    }
+
+    pub(crate) fn progress(&self) -> Option<TerminalProgress> {
+        self.progress
+    }
+
+    pub(crate) fn is_hibernated(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|(screen, _)| screen.hibernated)
+    }
+
+    pub(crate) fn hibernate(&mut self, cx: &mut Context<Self>) -> bool {
+        let shell = self.shell_name.clone().map(|s| (s, Vec::new()));
+        let Ok(mut req) = launch(self.cwd.clone(), shell) else {
+            return false;
+        };
+        req.size = self.size;
+        self.send(Command::Hibernate(req), cx)
+    }
+
+    pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
+        self.send(Command::Interrupt, cx)
+    }
+
+    pub(crate) fn scrollback_plain_text(&self) -> String {
+        let rows = self.combined_rows();
+        let mut lines = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let (text, _) = lyrel_terminal::smart_select::row_text_with_columns(row);
+            lines.push(text.trim_end().to_owned());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
+    fn all_prompt_offsets(&self) -> Vec<usize> {
+        let mut offsets = self.prompt_rows.clone();
+        if let Some((screen, _)) = &self.live {
+            let end = screen.history.end;
+            for &anchor in &self.prompt_anchors {
+                if anchor <= end {
+                    offsets.push((end - anchor) as usize);
+                }
+            }
+        }
+        offsets.sort_unstable();
+        offsets.dedup();
+        offsets
     }
 
     pub(crate) fn record_prompt_row(&mut self, row: usize) {
@@ -426,12 +820,13 @@ impl NextTerminal {
 
     pub(crate) fn jump_to_previous_prompt(&mut self, cx: &mut Context<Self>) -> Option<usize> {
         let current = self.scroll_offset;
-        let target = self
-            .prompt_rows
-            .iter()
-            .copied()
-            .rev()
-            .find(|&r| r > current)?;
+        let offsets = self.all_prompt_offsets();
+        let target = offsets.into_iter().rev().find(|&r| r > current)?;
+        let combined_len = self.combined_rows().len();
+        let screen_rows = usize::from(self.size.rows).max(1);
+        if target + screen_rows > combined_len.saturating_sub(screen_rows) {
+            self.read_history(cx);
+        }
         self.scroll_offset = target;
         cx.notify();
         Some(target)
@@ -439,7 +834,8 @@ impl NextTerminal {
 
     pub(crate) fn jump_to_next_prompt(&mut self, cx: &mut Context<Self>) -> Option<usize> {
         let current = self.scroll_offset;
-        let target = self.prompt_rows.iter().copied().find(|&r| r < current)?;
+        let offsets = self.all_prompt_offsets();
+        let target = offsets.into_iter().find(|&r| r < current)?;
         self.scroll_offset = target;
         cx.notify();
         Some(target)
@@ -516,12 +912,157 @@ impl NextTerminal {
         if text.trim().is_empty() {
             return None;
         }
+        let pasted_or_multiline = self.cmd_editor.pasted() || text.contains('\n');
+        let bracketed = self
+            .live
+            .as_ref()
+            .is_some_and(|(screen, _)| screen.modes.contains(TerminalModes::BRACKETED_PASTE));
         self.record_command_history(&text);
-        let payload = format!("{text}\r");
+        let payload = if pasted_or_multiline && bracketed {
+            format!("\x1b[200~{text}\x1b[201~\r")
+        } else {
+            format!("{text}\r")
+        };
+        self.scroll_offset = 0;
         self.send(Command::Input(payload.into_bytes()), cx);
         self.cmd_editor.clear();
         cx.notify();
         Some(text)
+    }
+
+    pub(crate) fn open_goto_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_picker(PathPickerMode::GoToDirectory, window, cx);
+    }
+
+    pub(crate) fn open_insert_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_picker(PathPickerMode::InsertPath, window, cx);
+    }
+
+    fn open_path_picker(
+        &mut self,
+        mode: PathPickerMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let base_dir = self
+            .cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let placeholder = match mode {
+            PathPickerMode::GoToDirectory => {
+                message("Filter directories to cd…", "过滤目录以跳转 (cd)…")
+            }
+            PathPickerMode::InsertPath => message(
+                "Filter files or folders to insert…",
+                "过滤要插入的文件或目录…",
+            ),
+        };
+        let input = cx.new(|cx| {
+            let st = InputState::new(window, cx).placeholder(placeholder);
+            st.focus(window, cx);
+            st
+        });
+        let sub = cx.subscribe_in(&input, window, |this, inp, ev, window, cx| match ev {
+            InputEvent::Change => {
+                let q = inp.read(cx).value().to_string();
+                if let Some(picker) = this.path_picker.as_mut() {
+                    picker.query = q;
+                    picker.selected = 0;
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                this.accept_path_picker(window, cx);
+            }
+            _ => {}
+        });
+        self.path_picker = Some(PathPickerState {
+            mode,
+            base_dir: base_dir.clone(),
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            input,
+            _sub: sub,
+        });
+        let dirs_only = matches!(mode, PathPickerMode::GoToDirectory);
+        let bg = cx
+            .background_executor()
+            .spawn(async move { scan_local_paths(&base_dir, dirs_only, 400) });
+        cx.spawn(async move |view, cx| {
+            let entries = bg.await;
+            let _ = view.update(cx, |this, cx| {
+                if let Some(picker) = this.path_picker.as_mut() {
+                    picker.entries = entries;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_path_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.path_picker = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn filtered_path_entries(&self) -> Vec<(String, PathBuf, bool)> {
+        let Some(picker) = &self.path_picker else {
+            return Vec::new();
+        };
+        let q = picker.query.trim();
+        if q.is_empty() {
+            return picker.entries.iter().take(12).cloned().collect();
+        }
+        let mut scored: Vec<(i32, (String, PathBuf, bool))> = picker
+            .entries
+            .iter()
+            .filter_map(|entry| fuzzy_match_line(&entry.0, q).map(|m| (m.score, entry.clone())))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.into_iter().take(12).map(|(_, e)| e).collect()
+    }
+
+    fn accept_path_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let filtered = self.filtered_path_entries();
+        let Some(picker) = &self.path_picker else {
+            return;
+        };
+        let mode = picker.mode;
+        let idx = picker.selected.min(filtered.len().saturating_sub(1));
+        let chosen = filtered.get(idx).map(|(_, p, _)| p.clone()).or_else(|| {
+            let typed = picker.query.trim();
+            (!typed.is_empty()).then(|| {
+                if is_abs_path_str(typed) {
+                    PathBuf::from(typed)
+                } else {
+                    picker.base_dir.join(typed)
+                }
+            })
+        });
+        self.path_picker = None;
+        window.focus(&self.focus, cx);
+        if let Some(target) = chosen {
+            let quoted = Self::shell_quote_path(&target);
+            match mode {
+                PathPickerMode::GoToDirectory => {
+                    self.scroll_offset = 0;
+                    self.send_text(&format!("cd {quoted}\r"), cx);
+                }
+                PathPickerMode::InsertPath => {
+                    if self.cmd_editor_open {
+                        self.cmd_editor.insert_pasted(&quoted);
+                    } else {
+                        self.scroll_offset = 0;
+                        self.send_text(&quoted, cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_reverse_search(&mut self, cx: &mut Context<Self>) {
@@ -569,6 +1110,17 @@ impl NextTerminal {
             cx.notify();
             return true;
         }
+        if keystroke.key == "enter"
+            && (keystroke.modifiers.control || keystroke.modifiers.platform)
+            && let Some(line) = rs.selected_line(&self.command_history).map(str::to_owned)
+        {
+            self.reverse_search = None;
+            self.record_command_history(&line);
+            self.scroll_offset = 0;
+            self.send(Command::Input(format!("{line}\r").into_bytes()), cx);
+            cx.notify();
+            return true;
+        }
         match rs.handle_key(keystroke, &self.command_history, &frecency) {
             ReverseSearchAction::Redraw => {}
             ReverseSearchAction::Cancel => {
@@ -613,6 +1165,32 @@ impl NextTerminal {
                     self.history = Arc::from([]);
                     self.history_pending = false;
                 }
+                if let Some(title) = screen.title.as_deref().filter(|t| !t.trim().is_empty())
+                    && self.title != title
+                {
+                    self.title = title.to_string();
+                }
+                if let Some(cwd_str) = screen.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+                    let parsed = PathBuf::from(cwd_str);
+                    if self.cwd.as_ref() != Some(&parsed) {
+                        self.cwd = Some(parsed);
+                    }
+                }
+                self.progress = screen.progress;
+                self.progress_percent = screen.progress.and_then(|p| {
+                    p.percent.or_else(|| {
+                        matches!(p.state, TerminalProgressState::Indeterminate).then_some(50)
+                    })
+                });
+                if !screen.prompt_anchors.is_empty() {
+                    self.prompt_anchors = screen.prompt_anchors.clone();
+                }
+                if let Some(note) = screen.last_notification.clone()
+                    && note.seq > self.last_notification_seq
+                {
+                    self.last_notification_seq = note.seq;
+                    self.deliver_osc_notification(screen.terminal.id, note, window, cx);
+                }
                 self.live = Some((screen, rows));
             }
             Event::Reliable(lyrel_wire::push::Change::Process(process), _) => {
@@ -629,6 +1207,7 @@ impl NextTerminal {
                 }
             }
             Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
+                self.deliver_program_status_transition(&status, window, cx);
                 self.program_status = Some(status);
             }
             Event::Reliable(
@@ -659,8 +1238,13 @@ impl NextTerminal {
                     });
                 }
             }
-            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(_), _)
-            | Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
+            Event::Reliable(lyrel_wire::push::Change::CommandBoundary(boundary), _) => {
+                if !boundary.cmdline.trim().is_empty() {
+                    self.record_command_history(&boundary.cmdline);
+                }
+                self.deliver_command_boundary(&boundary, window, cx);
+            }
+            Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
                 self.tsp.prepare_markdown_views(cx);
@@ -675,7 +1259,23 @@ impl NextTerminal {
             Event::History(older) => {
                 self.history_pending = false;
                 if !older.is_empty() {
-                    self.history = older.into();
+                    if self.history.is_empty() {
+                        self.history = older.into();
+                    } else {
+                        let first_existing = self.history[0].anchor;
+                        let mut merged: Vec<Row> = older
+                            .into_iter()
+                            .filter(|r| r.anchor < first_existing)
+                            .collect();
+                        merged.extend(self.history.iter().cloned());
+                        // Cap client-side cached scrollback to avoid unbounded RAM.
+                        const MAX_CLIENT_HISTORY: usize = 20_000;
+                        if merged.len() > MAX_CLIENT_HISTORY {
+                            let trim = merged.len() - MAX_CLIENT_HISTORY;
+                            merged.drain(0..trim);
+                        }
+                        self.history = merged.into();
+                    }
                 }
             }
             Event::UpdateBlocked(terminals, connections) => {
@@ -743,6 +1343,9 @@ impl NextTerminal {
 
     fn send(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         if self.commands.try_send(command).is_ok() {
+            if self.error.is_some() {
+                self.error = None;
+            }
             return true;
         }
         self.error = Some(message(
@@ -794,6 +1397,234 @@ impl NextTerminal {
     pub(crate) fn wake(&mut self, cx: &mut Context<Self>) -> bool {
         self.send(Command::Wake, cx)
     }
+
+    fn deliver_osc_notification(
+        &mut self,
+        terminal_id: uuid::Uuid,
+        note: TerminalNotification,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.muted {
+            return;
+        }
+        let watched = self.focus.is_focused(window) && window.is_window_active();
+        if !watched {
+            self.unread = true;
+        }
+        let cfg = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .cloned()
+            .unwrap_or_default();
+        if !cfg.toolbar.notifications {
+            return;
+        }
+        let summary = if note.title.trim().is_empty() {
+            note.body.trim().to_owned()
+        } else if note.body.trim().is_empty() {
+            note.title.trim().to_owned()
+        } else {
+            format!("{} — {}", note.title.trim(), note.body.trim())
+        };
+        if summary.is_empty() {
+            return;
+        }
+        lyrel_ui_base::notification_history::ensure(cx);
+        let id = lyrel_ui_base::notification_history::stable_record_id(&format!(
+            "v1|osc|{terminal_id}|{}|{}",
+            note.seq, note.title
+        ));
+        let first_time = lyrel_ui_base::notification_history::history(cx)
+            .clone()
+            .update(cx, |inbox, cx| {
+                let inserted = inbox.append(lyrel_ui_base::notification_history::Record::event(
+                    id,
+                    lyrel_ui_base::notification_history::Severity::Info,
+                    summary.clone(),
+                    None,
+                ));
+                if inserted {
+                    cx.notify();
+                }
+                inserted
+            });
+        if first_time && cfg.notify_on_command_finish.allows(watched) {
+            if cfg.terminal_notifications.osc_desktop {
+                let title = (!note.title.trim().is_empty())
+                    .then_some(note.title.trim())
+                    .or(Some(self.title.as_str()));
+                let body = if note.body.trim().is_empty() {
+                    summary.as_str()
+                } else {
+                    note.body.trim()
+                };
+                lyrel_terminal::desktop_notification::notify_desktop_for_pane(
+                    title,
+                    body,
+                    Some(cx.entity_id()),
+                );
+            }
+            if cfg.notification_volume > 0.0 {
+                lyrel_terminal::desktop_notification::play_activity_sound_with_volume(
+                    cfg.notification_volume,
+                );
+            }
+        }
+    }
+
+    fn deliver_command_boundary(
+        &mut self,
+        boundary: &lyrel_wire::push::CommandBoundary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.muted {
+            return;
+        }
+        let Some(code) = boundary.exit_code.filter(|&c| c != 0) else {
+            return;
+        };
+        let cmd = boundary.cmdline.trim();
+        if cmd.is_empty() {
+            return;
+        }
+        let watched = self.focus.is_focused(window) && window.is_window_active();
+        if !watched {
+            self.unread = true;
+        }
+        let cfg = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .cloned()
+            .unwrap_or_default();
+        if !cfg.toolbar.notifications || !cfg.notify_on_command_finish.allows(watched) {
+            return;
+        }
+        let term_id = self.identity.map_or_else(uuid::Uuid::nil, |t| t.id);
+        let id = lyrel_ui_base::notification_history::stable_record_id(&format!(
+            "v1|cmd|{term_id}|{}|{}|{code}|{cmd}",
+            boundary.start_anchor, boundary.end_anchor
+        ));
+        let msg = format!("{cmd} (exit {code})");
+        lyrel_ui_base::notification_history::ensure(cx);
+        let first_time = lyrel_ui_base::notification_history::history(cx)
+            .clone()
+            .update(cx, |inbox, cx| {
+                let inserted = inbox.append(lyrel_ui_base::notification_history::Record::event(
+                    id,
+                    lyrel_ui_base::notification_history::Severity::Error,
+                    msg.clone(),
+                    None,
+                ));
+                if inserted {
+                    cx.notify();
+                }
+                inserted
+            });
+        if first_time && cfg.terminal_notifications.command_desktop {
+            lyrel_terminal::desktop_notification::notify_desktop_for_pane(
+                Some(&self.title),
+                &msg,
+                Some(cx.entity_id()),
+            );
+        }
+    }
+
+    fn deliver_program_status_transition(
+        &mut self,
+        next: &lyrel_wire::push::ProgramStatusSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.muted {
+            return;
+        }
+        let watched = self.focus.is_focused(window) && window.is_window_active();
+        let cfg = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .cloned()
+            .unwrap_or_default();
+        let term_id = self.identity.map_or_else(uuid::Uuid::nil, |t| t.id);
+        for rec in &next.records {
+            let prev_state = self
+                .program_status
+                .as_ref()
+                .and_then(|prev| prev.records.iter().find(|r| r.id == rec.id))
+                .map(|r| r.state);
+            if prev_state == Some(rec.state) {
+                continue;
+            }
+            let (sev, channels) = match rec.state {
+                lyrel_wire::push::ProgramState::Blocked => (
+                    lyrel_ui_base::notification_history::Severity::Warning,
+                    cfg.program_activity.waiting,
+                ),
+                lyrel_wire::push::ProgramState::Error => (
+                    lyrel_ui_base::notification_history::Severity::Error,
+                    cfg.program_activity.failed,
+                ),
+                lyrel_wire::push::ProgramState::Done
+                    if prev_state == Some(lyrel_wire::push::ProgramState::Working) =>
+                {
+                    (
+                        lyrel_ui_base::notification_history::Severity::Success,
+                        cfg.program_activity.ended,
+                    )
+                }
+                _ => continue,
+            };
+            if channels.tab && !watched {
+                self.unread = true;
+            }
+            if !cfg.toolbar.notifications {
+                continue;
+            }
+            let app = rec.app.as_deref().unwrap_or("Agent");
+            let detail =
+                rec.message
+                    .as_deref()
+                    .or(rec.title.as_deref())
+                    .unwrap_or(match rec.state {
+                        lyrel_wire::push::ProgramState::Blocked => "Waiting for input",
+                        lyrel_wire::push::ProgramState::Error => "Failed",
+                        _ => "Completed",
+                    });
+            let text = format!("{app} — {detail}");
+            let id = lyrel_ui_base::notification_history::stable_record_id(&format!(
+                "v1|prog|{term_id}|{}|{}|{:?}",
+                rec.id, rec.result_version, rec.state
+            ));
+            lyrel_ui_base::notification_history::ensure(cx);
+            let first_time = lyrel_ui_base::notification_history::history(cx)
+                .clone()
+                .update(cx, |inbox, cx| {
+                    let inserted =
+                        inbox.append(lyrel_ui_base::notification_history::Record::event(
+                            id,
+                            sev,
+                            text.clone(),
+                            None,
+                        ));
+                    if inserted {
+                        cx.notify();
+                    }
+                    inserted
+                });
+            if first_time && cfg.notify_on_command_finish.allows(watched) {
+                if channels.desktop {
+                    lyrel_terminal::desktop_notification::notify_desktop_for_pane(
+                        Some(app),
+                        detail,
+                        Some(cx.entity_id()),
+                    );
+                }
+                if channels.sound && cfg.notification_volume > 0.0 {
+                    lyrel_terminal::desktop_notification::play_activity_sound_with_volume(
+                        cfg.notification_volume,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn message(en: &str, zh: &str) -> String {
@@ -805,7 +1636,39 @@ fn message(en: &str, zh: &str) -> String {
 }
 
 impl Render for NextTerminal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.search_open && self.search_input.is_none() {
+            let input = cx.new(|cx| {
+                let st = InputState::new(window, cx).placeholder(t(L10nKey::PaneFindScrollback));
+                st.focus(window, cx);
+                st
+            });
+            let sub = cx.subscribe_in(&input, window, |this, inp, ev, _window, cx| match ev {
+                InputEvent::Change => {
+                    this.search_query = inp.read(cx).value().to_string();
+                    this.search_index = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, .. } => {
+                    let combined_len = this.combined_rows().len();
+                    let matches =
+                        this.search_matches(&this.search_query, this.search_case_sensitive);
+                    let total = matches.len();
+                    if total > 0 {
+                        if *secondary {
+                            this.search_index = (this.search_index + total - 1) % total;
+                        } else {
+                            this.search_index = (this.search_index + 1) % total;
+                        }
+                        this.scroll_to_search_match(&matches, combined_len);
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            });
+            self.search_input = Some(input);
+            self._search_sub = Some(sub);
+        }
         let owner = cx.weak_entity();
         let theme = cx.theme();
         let screen = self.live.as_ref().map(|(screen, _)| screen);
@@ -816,61 +1679,62 @@ impl Render for NextTerminal {
             )
         });
         let controlling = self.controller();
-        let viewing_history = !self.history.is_empty();
-        let (status, precision) = screen.map_or_else(
-            || (message("Connecting…", "正在连接…"), String::new()),
-            |screen| {
-                let process = if screen.hibernated {
-                    message("Hibernated", "已休眠")
-                } else {
-                    match screen.process {
-                        Process::Running { pid } => message(
-                            &format!("Running · PID {pid}"),
-                            &format!("运行中 · PID {pid}"),
-                        ),
-                        Process::Exited { code, .. } => message(
-                            &format!("Exited · code {code}"),
-                            &format!("已退出 · 状态码 {code}"),
-                        ),
-                        Process::HolderLost { .. } => {
-                            message("Holder unavailable", "终端进程持有者不可用")
-                        }
-                        Process::SshConnected => message("SSH connected", "SSH 已连接"),
-                        Process::SshDisconnected { .. } => {
-                            message("SSH disconnected", "SSH 已断开")
-                        }
-                    }
-                };
-                let precision = match &screen.precision {
-                    Precision::Exact => message("Exact screen", "画面精确"),
-                    Precision::Inexact { reason, .. } => message(
-                        &format!("Partial screen · {reason}"),
-                        &format!("画面不完整 · {reason}"),
-                    ),
-                };
-                (
-                    process,
-                    format!(
-                        "{precision} · {}–{}",
-                        screen.history.first, screen.history.end
-                    ),
-                )
-            },
-        );
-        let role = if controlling {
-            message("Controller", "控制者")
-        } else {
-            t(L10nKey::PaneReadOnlyObserver).to_string()
-        };
+        let viewing_history = self.scroll_offset > 0;
+        let hibernated = screen.is_some_and(|s| s.hibernated);
+        let disconnected_notice = screen.and_then(|screen| match screen.process {
+            Process::Exited { code, .. } => Some(message(
+                &format!("Exited · code {code}"),
+                &format!("已退出 · 状态码 {code}"),
+            )),
+            Process::HolderLost { .. } => {
+                Some(message("Holder unavailable", "终端进程持有者不可用"))
+            }
+            Process::SshDisconnected { .. } => Some(message("SSH disconnected", "SSH 已断开")),
+            _ => None,
+        });
+        let show_context_strip = hibernated
+            || viewing_history
+            || (alive && self.connected && !controlling)
+            || disconnected_notice.is_some();
         let alt_screen = screen.is_some_and(|s| s.modes.contains(TerminalModes::ALT_SCREEN));
-        let rows = if viewing_history {
-            self.history.clone()
+        let (rows, viewport_start) = self.viewport_rows();
+        let search_matches_all = if self.search_open && !self.search_query.is_empty() {
+            self.search_matches(&self.search_query, self.search_case_sensitive)
         } else {
-            let raw = self
-                .live
-                .as_ref()
-                .map_or_else(|| Arc::from([]), |(_, rows)| rows.clone());
-            self.tsp.visible_rows(&raw, alt_screen)
+            Vec::new()
+        };
+        let active_match_ix = if search_matches_all.is_empty() {
+            None
+        } else {
+            Some(self.search_index % search_matches_all.len())
+        };
+        let viewport_end = viewport_start + rows.len();
+        let search_spans: Vec<(usize, usize, usize, bool)> = search_matches_all
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, m)| {
+                if m.row >= viewport_start && m.row < viewport_end {
+                    Some((
+                        m.row - viewport_start,
+                        m.start_col,
+                        m.end_col,
+                        active_match_ix == Some(ix),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let selection_spans = self.selection_spans_for(&rows);
+        let hovered_link_span = self
+            .hovered_link
+            .as_ref()
+            .map(|l| (l.row, l.start_col, l.end_col));
+        let overlay = grid::GridOverlay {
+            selection_spans,
+            search_spans,
+            hovered_link: hovered_link_span,
+            marked_text: (!self.marked_text.is_empty()).then(|| self.marked_text.clone()),
         };
         let cursor = (!viewing_history)
             .then(|| screen.map(|screen| screen.cursor))
@@ -887,13 +1751,16 @@ impl Render for NextTerminal {
             .map(|painted| (self.tsp.paintable_seqs(), painted));
         #[cfg(feature = "test-support")]
         let gate = self.gate.clone();
+        let is_focused = self.focus.is_focused(window);
         let grid = grid::canvas(
-            rows,
+            rows.clone(),
             cursor,
             screen
                 .filter(|_| !viewing_history)
                 .map(|screen| (self.graphics.clone(), screen.history.end as i64)),
+            overlay,
             self.font_size,
+            is_focused,
             cx,
             move |metrics, caret, window, cx| {
                 if controlling && focus.is_focused(window) {
@@ -907,7 +1774,7 @@ impl Render for NextTerminal {
                     );
                 }
                 window.defer(cx, move |_, cx| {
-                    let _ = owner.update(cx, |view, _| view.update_grid_metrics(metrics));
+                    let _ = owner.update(cx, |view, cx| view.update_grid_metrics(metrics, cx));
                 });
             },
             move |_rows| {
@@ -923,16 +1790,53 @@ impl Render for NextTerminal {
                 }
             },
         );
+        let mut key_ctx = String::from("Terminal");
+        if alt_screen {
+            key_ctx.push_str(" alt_screen");
+        }
+        if screen.is_some_and(|s| s.modes.contains(TerminalModes::REPORT_EVENT_TYPES)) {
+            key_ctx.push_str(" keyboard_events");
+        }
+        if self.reverse_search.is_some() {
+            key_ctx.push_str(" reverse_search");
+        }
+        let fill_program_bg = alt_screen
+            && cx
+                .try_global::<lyrel_ui_base::config::Config>()
+                .is_some_and(|c| c.fill_padding_with_program_colors);
+        let surface_bg = if fill_program_bg {
+            dominant_edge_bg(&rows, cx).unwrap_or(theme.background)
+        } else {
+            theme.background
+        };
         div()
             .id("next-terminal-surface")
             .role(gpui_kit::Role::MultilineTextInput)
-            .key_context("Terminal")
+            .key_context(key_ctx.as_str())
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(theme.background)
+            .bg(surface_bg)
+            .on_drop::<gpui_kit::ExternalPaths>(cx.listener(
+                |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    if !this.controller() {
+                        return;
+                    }
+                    let joined = paths
+                        .paths()
+                        .iter()
+                        .map(|p| Self::shell_quote_path(p))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !joined.is_empty() {
+                        this.scroll_offset = 0;
+                        this.send_text(&joined, cx);
+                        window.focus(&this.focus, cx);
+                    }
+                },
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
@@ -941,13 +1845,44 @@ impl Render for NextTerminal {
                         this.send_pointer_sgr(geometry_rev, 0, event.position, true, cx);
                         return;
                     }
-                    if event.click_count >= 2
+                    // Ctrl+Click / Cmd+Click opens hovered hyperlink.
+                    if (event.modifiers.control || event.modifiers.platform)
                         && let Some((row, col)) = this.cell_at(event.position)
+                        && let Some(link) = this.hovered_link_at(row, col)
                     {
-                        this.selection = this.smart_select_at(row, col);
-                        cx.notify();
-                    } else if this.selection.is_some() {
+                        this.open_link_target(&link.target);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if let Some((row, col)) = this.cell_at(event.position) {
+                        if event.click_count >= 3 {
+                            this.drag_anchor = None;
+                            this.drag_end = None;
+                            this.selecting = false;
+                            this.selection = Some(lyrel_terminal::smart_select::SelectionSpan {
+                                row,
+                                start_col: 0,
+                                end_col: usize::from(this.size.cols).saturating_sub(1),
+                            });
+                            cx.notify();
+                        } else if event.click_count == 2 {
+                            this.drag_anchor = None;
+                            this.drag_end = None;
+                            this.selecting = false;
+                            this.selection = this.smart_select_at(row, col);
+                            cx.notify();
+                        } else {
+                            this.selection = None;
+                            this.drag_anchor = Some((row, col));
+                            this.drag_end = Some((row, col));
+                            this.selecting = true;
+                            cx.notify();
+                        }
+                    } else if this.has_selection() {
                         this.selection = None;
+                        this.drag_anchor = None;
+                        this.drag_end = None;
+                        this.selecting = false;
                         cx.notify();
                     }
                 }),
@@ -957,6 +1892,20 @@ impl Render for NextTerminal {
                 cx.listener(|this, event: &gpui_kit::MouseUpEvent, _, cx| {
                     if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
                         this.send_pointer_sgr(geometry_rev, 0, event.position, false, cx);
+                        return;
+                    }
+                    if this.selecting {
+                        this.selecting = false;
+                        if this.drag_anchor == this.drag_end {
+                            this.drag_anchor = None;
+                            this.drag_end = None;
+                        }
+                    }
+                    let copy_on_select = cx
+                        .try_global::<lyrel_ui_base::config::Config>()
+                        .is_some_and(|c| c.copy_on_select);
+                    if copy_on_select && this.has_selection() {
+                        let _ = this.copy_selection(cx);
                     }
                 }),
             )
@@ -976,6 +1925,15 @@ impl Render for NextTerminal {
                         }
                         return;
                     }
+                    if this.selecting && event.pressed_button == Some(MouseButton::Left) {
+                        if let Some((row, col)) = this.cell_at(event.position) {
+                            if this.drag_end != Some((row, col)) {
+                                this.drag_end = Some((row, col));
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
                     let next = this
                         .cell_at(event.position)
                         .and_then(|(row, col)| this.hovered_link_at(row, col));
@@ -986,20 +1944,21 @@ impl Render for NextTerminal {
                 }),
             )
             .on_key_down(
-                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                cx.listener(move |this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if event.prefer_character_input
                         || !this.focus.is_focused(window)
                         || !this.marked_text.is_empty()
                     {
                         return;
                     }
-                    // Ctrl+R opens or drives interactive fuzzy reverse history search.
+                    // Ctrl+R opens or drives interactive fuzzy reverse history search (only outside alt_screen!).
                     if this.reverse_search.is_some() {
                         if this.handle_reverse_search_key(&event.keystroke, cx) {
                             cx.stop_propagation();
                             return;
                         }
-                    } else if event.keystroke.modifiers.control
+                    } else if !alt_screen
+                        && event.keystroke.modifiers.control
                         && !event.keystroke.modifiers.shift
                         && event.keystroke.key == "r"
                     {
@@ -1007,10 +1966,11 @@ impl Render for NextTerminal {
                         cx.stop_propagation();
                         return;
                     }
-                    // Ctrl+Shift+E toggles the syntax-highlighted CmdEditor bar.
+                    // Ctrl+Shift+E / Ctrl+Shift+I toggles the syntax-highlighted CmdEditor bar.
                     if event.keystroke.modifiers.control
                         && event.keystroke.modifiers.shift
-                        && event.keystroke.key.eq_ignore_ascii_case("e")
+                        && (event.keystroke.key.eq_ignore_ascii_case("e")
+                            || event.keystroke.key.eq_ignore_ascii_case("i"))
                     {
                         this.toggle_cmd_editor(cx);
                         cx.stop_propagation();
@@ -1027,12 +1987,18 @@ impl Render for NextTerminal {
                         return;
                     }
                     if this.cmd_editor_open {
+                        let mods = &event.keystroke.modifiers;
                         match event.keystroke.key.as_str() {
                             "tab" => {
                                 if this.cmd_editor_accept_completion(cx) {
                                     cx.stop_propagation();
                                     return;
                                 }
+                            }
+                            "enter" if mods.shift => {
+                                this.cmd_editor_insert("\n", cx);
+                                cx.stop_propagation();
+                                return;
                             }
                             "enter" => {
                                 if this.cmd_editor_submit(cx).is_some() {
@@ -1041,8 +2007,94 @@ impl Render for NextTerminal {
                                 }
                             }
                             "backspace" => {
-                                this.cmd_editor.backspace();
+                                if mods.control || mods.alt {
+                                    this.cmd_editor.delete_word_left();
+                                } else {
+                                    this.cmd_editor.backspace();
+                                }
                                 cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "delete" => {
+                                if mods.control || mods.alt {
+                                    this.cmd_editor.delete_word_right();
+                                } else {
+                                    this.cmd_editor.delete();
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "left" => {
+                                if mods.control || mods.alt {
+                                    this.cmd_editor.move_word_left();
+                                } else {
+                                    this.cmd_editor.move_left();
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "right" => {
+                                if mods.control || mods.alt {
+                                    this.cmd_editor.move_word_right();
+                                } else if this.cmd_editor.cursor() == this.cmd_editor.len()
+                                    && this.cmd_editor_accept_completion(cx)
+                                {
+                                    cx.stop_propagation();
+                                    return;
+                                } else {
+                                    this.cmd_editor.move_right();
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "home" => {
+                                this.cmd_editor.move_home();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "end" => {
+                                this.cmd_editor.move_end();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "a" if mods.control || mods.platform => {
+                                this.cmd_editor.select_all();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "w" if mods.control => {
+                                this.cmd_editor.delete_path_component_left();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "u" if mods.control => {
+                                this.cmd_editor.delete_to_start();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "k" if mods.control => {
+                                this.cmd_editor.delete_to_end();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "y" if mods.control => {
+                                this.cmd_editor.yank();
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            "v" if mods.control || mods.platform => {
+                                this.paste_from_clipboard(cx);
                                 cx.stop_propagation();
                                 return;
                             }
@@ -1052,8 +2104,8 @@ impl Render for NextTerminal {
                                 cx.stop_propagation();
                                 return;
                             }
-                            "z" if event.keystroke.modifiers.control => {
-                                if event.keystroke.modifiers.shift {
+                            "z" if mods.control || mods.platform => {
+                                if mods.shift {
                                     this.cmd_editor.redo();
                                 } else {
                                     this.cmd_editor.undo();
@@ -1064,8 +2116,9 @@ impl Render for NextTerminal {
                             }
                             _ => {
                                 if let Some(ch) = event.keystroke.key_char.as_deref()
-                                    && !event.keystroke.modifiers.control
-                                    && !event.keystroke.modifiers.alt
+                                    && !mods.control
+                                    && !mods.alt
+                                    && !mods.platform
                                 {
                                     this.cmd_editor_insert(ch, cx);
                                     cx.stop_propagation();
@@ -1080,6 +2133,15 @@ impl Render for NextTerminal {
                     {
                         return;
                     }
+                    if this.search_open && event.keystroke.key == "escape" {
+                        this.search_open = false;
+                        this.search_input = None;
+                        this._search_sub = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.controller()
                         && let Some((bytes, _)) = key_event_to_bytes(
                             &event.keystroke,
@@ -1087,6 +2149,9 @@ impl Render for NextTerminal {
                             KeyEventType::Press,
                         )
                     {
+                        if this.scroll_offset > 0 {
+                            this.scroll_offset = 0;
+                        }
                         this.send(Command::Input(bytes), cx);
                         cx.stop_propagation();
                     }
@@ -1100,175 +2165,302 @@ impl Render for NextTerminal {
                     cx.stop_propagation();
                 }
             }))
-            .on_action(cx.listener(|this, _: &PasteText, _, cx| {
-                if !this.controller() {
-                    return;
-                }
-                let Some(item) = cx.read_from_clipboard() else {
-                    return;
-                };
-                let bracketed = this.live.as_ref().is_some_and(|(screen, _)| {
-                    screen.modes.contains(TerminalModes::BRACKETED_PASTE)
-                });
-                let text = if let Some(text) = item.text() {
-                    Some(text)
-                } else {
-                    item.entries().iter().find_map(|entry| match entry {
-                        gpui_kit::ClipboardEntry::Image(img) => {
-                            lyrel_terminal::clipboard::stage_clipboard_image(
-                                img.bytes(),
-                                img.format(),
-                            )
-                            .ok()
-                            .map(|path| path.to_string_lossy().into_owned())
-                        }
-                        _ => None,
-                    })
-                };
-                if let Some(text) = text {
-                    let bytes = if bracketed {
-                        format!("\x1b[200~{text}\x1b[201~")
-                    } else {
-                        text
-                    };
-                    this.send(Command::Input(bytes.into_bytes()), cx);
+            .on_action(cx.listener(|this, _: &crate::ui::keymap::CopyText, _, cx| {
+                if this.copy_selection(cx) {
+                    cx.notify();
                 }
             }))
+            .on_action(cx.listener(|this, _: &PasteText, _, cx| {
+                this.paste_from_clipboard(cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::ui::keymap::AlternatePaste, _, cx| {
+                    this.paste_from_clipboard(cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ui::keymap::SelectAll, _, cx| {
+                    let (rows, _) = this.viewport_rows();
+                    if !rows.is_empty() {
+                        this.selection = None;
+                        this.drag_anchor = Some((0, 0));
+                        this.drag_end = Some((
+                            rows.len().saturating_sub(1),
+                            usize::from(this.size.cols).saturating_sub(1),
+                        ));
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::ui::keymap::ClearScrollback, _, cx| {
+                    this.clear_scrollback(cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SendTab, _, cx| {
+                if this.controller() {
+                    this.scroll_offset = 0;
+                    this.send(Command::Input(b"\t".to_vec()), cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SendBackTab, _, cx| {
+                if this.controller() {
+                    this.scroll_offset = 0;
+                    this.send(Command::Input(b"\x1b[Z".to_vec()), cx);
+                }
+            }))
+            .on_action(
+                cx.listener(|this, _: &crate::ui::keymap::InsertNewline, _, cx| {
+                    if this.controller() {
+                        this.scroll_offset = 0;
+                        this.send(Command::Input(b"\n".to_vec()), cx);
+                    }
+                }),
+            )
+            .on_action(cx.listener(
+                |this, _: &crate::ui::keymap::InsertNewlineFallback, _, cx| {
+                    if this.controller() {
+                        this.scroll_offset = 0;
+                        this.send(Command::Input(b"\n".to_vec()), cx);
+                    }
+                },
+            ))
+            .on_action(
+                cx.listener(|this, _: &crate::ui::keymap::ToggleComposer, _, cx| {
+                    this.toggle_cmd_editor(cx);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| {
+                if !this.search_open || this.search_query.is_empty() {
+                    return;
+                }
+                let combined_len = this.combined_rows().len();
+                let matches = this.search_matches(&this.search_query, this.search_case_sensitive);
+                if !matches.is_empty() {
+                    this.search_index = (this.search_index + 1) % matches.len();
+                    this.scroll_to_search_match(&matches, combined_len);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| {
+                if !this.search_open || this.search_query.is_empty() {
+                    return;
+                }
+                let combined_len = this.combined_rows().len();
+                let matches = this.search_matches(&this.search_query, this.search_case_sensitive);
+                if !matches.is_empty() {
+                    this.search_index = (this.search_index + matches.len() - 1) % matches.len();
+                    this.scroll_to_search_match(&matches, combined_len);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &JumpToPreviousPrompt, _, cx| {
+                let _ = this.jump_to_previous_prompt(cx);
+            }))
+            .on_action(cx.listener(|this, _: &JumpToNextPrompt, _, cx| {
+                let _ = this.jump_to_next_prompt(cx);
+            }))
             .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                let delta = event.delta.pixel_delta(gpui_kit::px(this.font_size));
+                let cell_h = this.cell_size.height.as_f32().max(this.font_size).max(1.0);
+                let delta = event.delta.pixel_delta(gpui_kit::px(cell_h));
                 if let Some((geometry_rev, _)) = this.mouse_reporting_active() {
                     let button = if delta.y > gpui_kit::px(0.) { 64 } else { 65 };
                     this.send_pointer_sgr(geometry_rev, button, event.position, true, cx);
                     return;
                 }
-                if delta.y > gpui_kit::px(0.) {
-                    this.read_history(cx);
-                } else if delta.y < gpui_kit::px(0.) && !this.history.is_empty() {
-                    this.history = Arc::from([]);
+                let mult = cx
+                    .try_global::<lyrel_ui_base::config::Config>()
+                    .map_or(1.0_f32, |c| c.mouse_scroll_multiplier.clamp(0.25, 6.0));
+                let delta_lines = (delta.y.as_f32() / cell_h) * mult * 3.0;
+                this.scroll_accum += delta_lines;
+                let step = this.scroll_accum.trunc() as isize;
+                if step == 0 {
+                    return;
+                }
+                this.scroll_accum -= step as f32;
+                let combined_len = this.combined_rows().len();
+                let screen_rows = usize::from(this.size.rows).max(1);
+                let max_cached = combined_len.saturating_sub(screen_rows);
+                if step > 0 {
+                    let next = this.scroll_offset.saturating_add(step as usize);
+                    if next + screen_rows > max_cached {
+                        this.read_history(cx);
+                    }
+                    this.scroll_offset = next.min(max_cached.max(this.scroll_offset));
+                    cx.notify();
+                } else {
+                    let down = (-step) as usize;
+                    this.scroll_offset = this.scroll_offset.saturating_sub(down);
                     cx.notify();
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(status)
-                    .child(precision)
-                    .when(screen.is_some(), |bar| bar.child(role))
-                    .when(alive && self.connected && !controlling, |bar| {
-                        bar.child(
-                            Button::new("next-take-control")
-                                .ghost()
-                                .xsmall()
-                                .label(t(L10nKey::PaneTakeControl))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.send(Command::TakeControl, cx);
+            .when(show_context_strip, |view| {
+                view.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .when_some(disconnected_notice.clone(), |bar, text| bar.child(text))
+                        .when(alive && self.connected && !controlling, |bar| {
+                            bar.child(t(L10nKey::PaneReadOnlyObserver).to_string())
+                                .child(
+                                    Button::new("next-take-control")
+                                        .ghost()
+                                        .xsmall()
+                                        .label(t(L10nKey::PaneTakeControl))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send(Command::TakeControl, cx);
+                                            window.focus(&this.focus, cx);
+                                        })),
+                                )
+                        })
+                        .when(hibernated, |bar| {
+                            bar.child(message("Hibernated", "已休眠")).child(
+                                Button::new("next-wake")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(message("Wake terminal", "唤醒终端"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.wake(cx);
+                                    })),
+                            )
+                        })
+                        .when(viewing_history, |bar| {
+                            bar.child(
+                                Button::new("next-live")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(message("Return to live", "返回实时画面"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.scroll_offset = 0;
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when(self.search_open, |view| {
+                let total = search_matches_all.len();
+                let counter = if self.search_query.is_empty() {
+                    String::new()
+                } else if total == 0 {
+                    "0 / 0".to_string()
+                } else {
+                    format!("{} / {total}", (self.search_index % total) + 1)
+                };
+                let case_on = self.search_case_sensitive;
+                let input_el = self.search_input.as_ref().map(|inp| {
+                    div()
+                        .w(px(190.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(cx.listener(
+                            |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                                if ev.keystroke.key == "escape" {
+                                    this.search_open = false;
+                                    this.search_input = None;
+                                    this._search_sub = None;
                                     window.focus(&this.focus, cx);
-                                })),
-                        )
-                    })
-                    .when(screen.is_some_and(|screen| screen.hibernated), |bar| {
-                        bar.child(
-                            Button::new("next-wake")
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            },
+                        ))
+                        .child(Input::new(inp).xsmall())
+                });
+                view.child(
+                    div()
+                        .id("next-search-bar")
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .text_xs()
+                        .children(input_el)
+                        .when(!counter.is_empty(), |bar| {
+                            bar.child(
+                                div()
+                                    .px_1()
+                                    .text_color(theme.muted_foreground)
+                                    .child(counter),
+                            )
+                        })
+                        .child(
+                            Button::new("next-search-case")
                                 .ghost()
                                 .xsmall()
-                                .label(message("Wake terminal", "唤醒终端"))
+                                .label("Aa")
+                                .when(case_on, |b| b.bg(theme.muted))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.wake(cx);
-                                })),
-                        )
-                    })
-                    .when(alive && controlling, |bar| {
-                        bar.child(
-                            Button::new("next-handover")
-                                .ghost()
-                                .xsmall()
-                                .label(message("Hand over runtime", "交接运行时"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.send(Command::Handover, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("next-history")
-                            .ghost()
-                            .xsmall()
-                            .label(message("Earlier history", "更早的历史"))
-                            .on_click(cx.listener(|this, _, _, cx| this.read_history(cx))),
-                    )
-                    .when(viewing_history, |bar| {
-                        bar.child(
-                            Button::new("next-live")
-                                .ghost()
-                                .xsmall()
-                                .label(message("Return to live", "返回实时画面"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.history = Arc::from([]);
-                                    window.focus(&this.focus, cx);
+                                    this.search_case_sensitive = !this.search_case_sensitive;
+                                    this.search_index = 0;
                                     cx.notify();
                                 })),
                         )
-                    })
-                    .child(
-                        Button::new("next-cmd-editor-toggle")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.cmd_editor_open {
-                                "Cmd [ON]"
-                            } else {
-                                "Cmd"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_cmd_editor(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("next-reverse-search-toggle")
-                            .ghost()
-                            .xsmall()
-                            .label("History (Ctrl+R)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.reverse_search.is_some() {
-                                    this.close_reverse_search(cx);
-                                } else {
-                                    this.open_reverse_search(cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("next-search-toggle")
-                            .ghost()
-                            .xsmall()
-                            .label(if self.search_open {
-                                format!(
-                                    "Find ({})",
-                                    self.search_matches(&self.search_query, false).len()
-                                )
-                            } else {
-                                "Find".into()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.search_open = !this.search_open;
-                                cx.notify();
-                            })),
-                    )
-                    .when_some(self.hovered_link.as_ref(), |bar, link| {
-                        bar.child(div().text_color(theme.info).child(link.target.clone()))
-                    })
-                    .when_some(self.selection.as_ref(), |bar, span| {
-                        bar.child(div().text_color(theme.muted_foreground).child(format!(
-                            "Sel {}:{}..{}",
-                            span.row, span.start_col, span.end_col
-                        )))
-                    }),
-            )
+                        .child(
+                            Button::new("next-search-prev")
+                                .ghost()
+                                .xsmall()
+                                .label("↑")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let combined_len = this.combined_rows().len();
+                                    let matches = this.search_matches(
+                                        &this.search_query,
+                                        this.search_case_sensitive,
+                                    );
+                                    if !matches.is_empty() {
+                                        this.search_index =
+                                            (this.search_index + matches.len() - 1) % matches.len();
+                                        this.scroll_to_search_match(&matches, combined_len);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("next-search-next")
+                                .ghost()
+                                .xsmall()
+                                .label("↓")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let combined_len = this.combined_rows().len();
+                                    let matches = this.search_matches(
+                                        &this.search_query,
+                                        this.search_case_sensitive,
+                                    );
+                                    if !matches.is_empty() {
+                                        this.search_index = (this.search_index + 1) % matches.len();
+                                        this.scroll_to_search_match(&matches, combined_len);
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("next-search-close")
+                                .ghost()
+                                .xsmall()
+                                .label("×")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.search_open = false;
+                                    this.search_input = None;
+                                    this._search_sub = None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .when_some(self.error.clone(), |view, error| {
                 view.child(div().px_2().text_sm().text_color(theme.danger).child(error))
             })
@@ -1363,22 +2555,37 @@ impl Render for NextTerminal {
             })
             .when(self.cmd_editor_open, |view| {
                 let text = self.cmd_editor.text();
-                let spans = highlight_shell_line(&text);
-                let ghost = self.cmd_editor_ghost();
+                let cursor_byte = self.cmd_editor.cursor_byte().min(text.len());
+                let (before_caret, after_caret) = text.split_at(cursor_byte);
+                let ghost = (self.cmd_editor.cursor() == self.cmd_editor.len())
+                    .then(|| self.cmd_editor_ghost())
+                    .flatten();
                 let suggestions = self.cmd_editor_suggestions();
-                let mut line_row = div().flex().flex_row().items_center().gap_0p5().text_xs();
+                let mut line_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_0p5()
+                    .text_xs();
                 line_row = line_row.child(div().text_color(theme.primary).child("❯ "));
-                for span in spans {
-                    let color = match span.kind {
-                        TokenKind::Command => theme.primary,
-                        TokenKind::Flag => theme.info,
-                        TokenKind::Path => theme.success,
-                        TokenKind::StringLit => theme.warning,
-                        TokenKind::Operator => theme.danger,
-                        TokenKind::Comment => theme.muted_foreground,
-                        TokenKind::Arg | TokenKind::Whitespace => theme.foreground,
-                    };
-                    line_row = line_row.child(div().text_color(color).child(span.text));
+                let color_for = |kind: TokenKind| match kind {
+                    TokenKind::Command => theme.primary,
+                    TokenKind::Flag => theme.info,
+                    TokenKind::Path => theme.success,
+                    TokenKind::StringLit => theme.warning,
+                    TokenKind::Operator => theme.danger,
+                    TokenKind::Comment => theme.muted_foreground,
+                    TokenKind::Arg | TokenKind::Whitespace => theme.foreground,
+                };
+                for span in highlight_shell_line(before_caret) {
+                    line_row =
+                        line_row.child(div().text_color(color_for(span.kind)).child(span.text));
+                }
+                line_row = line_row.child(div().w(px(1.5)).h(px(14.)).bg(theme.caret).flex_none());
+                for span in highlight_shell_line(after_caret) {
+                    line_row =
+                        line_row.child(div().text_color(color_for(span.kind)).child(span.text));
                 }
                 if let Some(ghost_text) = ghost {
                     line_row =
@@ -1389,62 +2596,353 @@ impl Render for NextTerminal {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .px_2()
-                    .py_1()
+                    .px_3()
+                    .py_1p5()
                     .border_b_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(line_row);
-                if !suggestions.is_empty() {
-                    bar = bar.child(
+                    .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("Suggestions: {}", suggestions.join(" · "))),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(line_row)
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(message(
+                                        "Tab complete · Shift+Enter newline · Esc close",
+                                        "Tab 补全 · Shift+Enter 换行 · Esc 关闭",
+                                    )),
+                            ),
                     );
+                if !suggestions.is_empty() {
+                    bar = bar.child(div().text_xs().text_color(theme.muted_foreground).child(
+                        format!(
+                            "{}: {}",
+                            message("History", "历史补全"),
+                            suggestions.join(" · ")
+                        ),
+                    ));
                 }
                 view.child(bar)
             })
             .when_some(self.reverse_search.as_ref(), |view, rs| {
                 let query = rs.query().to_owned();
-                let selected = rs
-                    .selected_line(&self.command_history)
-                    .unwrap_or("(no match)")
-                    .to_owned();
-                let score_hint = if query.is_empty() {
-                    String::new()
+                let matches = rs.matches();
+                let total = matches.len();
+                let selected_ix = rs.selected();
+                let window_start = selected_ix.saturating_sub(3);
+                let visible_slice: Vec<(usize, String, Vec<usize>)> = matches
+                    .iter()
+                    .enumerate()
+                    .skip(window_start)
+                    .take(8)
+                    .map(|(ix, m)| {
+                        (
+                            ix,
+                            self.command_history
+                                .get(m.index)
+                                .cloned()
+                                .unwrap_or_default(),
+                            m.positions.clone(),
+                        )
+                    })
+                    .collect();
+                let mut list_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .max_h(px(180.))
+                    .overflow_hidden();
+                if visible_slice.is_empty() {
+                    list_box = list_box.child(
+                        div()
+                            .flex_none()
+                            .px_2()
+                            .py_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(message("No matching history commands", "无匹配的历史命令")),
+                    );
                 } else {
-                    fuzzy_match_line(&selected, &query)
-                        .map(|m| format!(" (score {})", m.score))
-                        .unwrap_or_default()
-                };
+                    for (ix, line, positions) in visible_slice {
+                        let is_sel = ix == selected_ix;
+                        let line_run = line.clone();
+                        let mut chars_el = div().flex().flex_row().items_center().truncate();
+                        for (c_ix, ch) in line.chars().enumerate() {
+                            let hit = positions.contains(&c_ix);
+                            chars_el = chars_el.child(
+                                div()
+                                    .text_color(if hit {
+                                        theme.primary
+                                    } else if is_sel {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(ch.to_string()),
+                            );
+                        }
+                        list_box = list_box.child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(gpui_kit::SharedString::from(
+                                    format!("next-rs-row-{ix}"),
+                                )))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .when(is_sel, |d| d.bg(theme.list_active))
+                                .hover(|d| d.bg(theme.list_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            this.reverse_search = None;
+                                            if ev.modifiers.control || ev.modifiers.platform {
+                                                this.record_command_history(&line_run);
+                                                this.scroll_offset = 0;
+                                                this.send(
+                                                    Command::Input(
+                                                        format!("{line_run}\r").into_bytes(),
+                                                    ),
+                                                    cx,
+                                                );
+                                            } else {
+                                                this.cmd_editor_open = true;
+                                                this.cmd_editor.clear();
+                                                this.cmd_editor.insert_str(&line_run);
+                                            }
+                                            cx.notify();
+                                        },
+                                    ),
+                                )
+                                .child(chars_el),
+                        );
+                    }
+                }
                 view.child(
                     div()
                         .id("next-reverse-search-bar")
                         .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_1p5()
                         .border_b_1()
                         .border_color(theme.ring)
-                        .bg(theme.secondary)
+                        .bg(theme.popover)
                         .text_xs()
-                        .child(format!(
-                            "Reverse Search ({} matches): `{query}` → {selected}{score_hint}",
-                            rs.matches().len()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_color(theme.primary)
+                                                .child(message("History Search:", "历史命令搜索:")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(theme.secondary)
+                                                .text_color(theme.foreground)
+                                                .child(if query.is_empty() {
+                                                    message("type to filter…", "输入关键字过滤…")
+                                                } else {
+                                                    query
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("({total})")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().text_color(theme.muted_foreground).child(
+                                            message(
+                                                "↑↓ select · Enter edit · Ctrl+Enter run · Esc",
+                                                "↑↓ 选择 · Enter 编辑 · Ctrl+Enter 执行 · Esc",
+                                            ),
+                                        ))
+                                        .child(
+                                            Button::new("next-reverse-search-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.close_reverse_search(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(list_box),
+                )
+            })
+            .when(self.path_picker.is_some(), |view| {
+                let entries = self.filtered_path_entries();
+                let Some(picker) = self.path_picker.as_ref() else {
+                    return view;
+                };
+                let mode_label = match picker.mode {
+                    PathPickerMode::GoToDirectory => message("Go to Directory", "跳转目录 (cd)"),
+                    PathPickerMode::InsertPath => message("Insert Path", "插入路径"),
+                };
+                let selected_ix = picker.selected.min(entries.len().saturating_sub(1));
+                let input_entity = picker.input.clone();
+                let mut rows_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .max_h(px(180.))
+                    .overflow_hidden();
+                for (ix, (rel, full_path, is_dir)) in entries.into_iter().enumerate() {
+                    let is_sel = ix == selected_ix;
+                    let target_path = full_path.clone();
+                    let mode = picker.mode;
+                    rows_box = rows_box.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(gpui_kit::SharedString::from(
+                                format!("next-path-row-{ix}"),
+                            )))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .when(is_sel, |d| d.bg(theme.list_active))
+                            .hover(|d| d.bg(theme.list_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.path_picker = None;
+                                    window.focus(&this.focus, cx);
+                                    let quoted = Self::shell_quote_path(&target_path);
+                                    match mode {
+                                        PathPickerMode::GoToDirectory => {
+                                            this.scroll_offset = 0;
+                                            this.send_text(&format!("cd {quoted}\r"), cx);
+                                        }
+                                        PathPickerMode::InsertPath => {
+                                            if this.cmd_editor_open {
+                                                this.cmd_editor.insert_pasted(&quoted);
+                                            } else {
+                                                this.scroll_offset = 0;
+                                                this.send_text(&quoted, cx);
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(if is_dir {
+                                        theme.primary
+                                    } else {
+                                        theme.foreground
+                                    })
+                                    .child(if is_dir { format!("{rel}/") } else { rel }),
+                            ),
+                    );
+                }
+                view.child(
+                    div()
+                        .id("next-path-picker-bar")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme.ring)
+                        .bg(theme.popover)
+                        .text_xs()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(cx.listener(
+                            |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "escape" => {
+                                        this.close_path_picker(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "up" => {
+                                        if let Some(p) = this.path_picker.as_mut() {
+                                            p.selected = p.selected.saturating_sub(1);
+                                            cx.notify();
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                    "down" => {
+                                        let max_ix =
+                                            this.filtered_path_entries().len().saturating_sub(1);
+                                        if let Some(p) = this.path_picker.as_mut() {
+                                            p.selected = (p.selected + 1).min(max_ix);
+                                            cx.notify();
+                                        }
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            },
                         ))
                         .child(
-                            Button::new("next-reverse-search-close")
-                                .ghost()
-                                .xsmall()
-                                .label("Close")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_reverse_search(cx);
-                                })),
-                        ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_1()
+                                        .child(div().text_color(theme.primary).child(mode_label))
+                                        .child(
+                                            div()
+                                                .w(px(260.))
+                                                .child(Input::new(&input_entity).xsmall()),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("next-path-picker-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .label("×")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_path_picker(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(rows_box),
                 )
             })
             .child(if self.tsp.has_active_screen() {
@@ -1459,8 +2957,45 @@ impl Render for NextTerminal {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .w_full()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .px_3()
+                    .py_1()
                     .child(grid)
+                    .when(screen.is_none() && self.error.is_none(), |container| {
+                        container.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(message(
+                                    "Connecting to local runtime…",
+                                    "正在连接本地运行时…",
+                                )),
+                        )
+                    })
+                    .when_some(self.hovered_link.as_ref(), |container, link| {
+                        container.child(
+                            div()
+                                .absolute()
+                                .bottom_1()
+                                .left_2()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(link.target.clone()),
+                        )
+                    })
                     .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
@@ -1471,13 +3006,34 @@ pub(crate) fn launch(
     cwd: Option<PathBuf>,
     shell: Option<(String, Vec<String>)>,
 ) -> anyhow::Result<Launch> {
-    let (program, args) = shell.unwrap_or_else(|| {
+    let (program, mut args) = shell.unwrap_or_else(|| {
         #[cfg(windows)]
         let program = lyrel_foundation::core::shells::windows_default_shell().to_owned();
         #[cfg(not(windows))]
         let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
         (program, Vec::new())
     });
+    let exe_lower = std::path::Path::new(&program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if args.is_empty()
+        && matches!(
+            exe_lower.as_str(),
+            "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
+        )
+    {
+        args.push("-NoLogo".to_owned());
+        args.push("-NoExit".to_owned());
+        args.push("-Command".to_owned());
+        // Wrap the active PowerShell prompt (including Starship/oh-my-posh) to
+        // emit OSC 7 so live CWD updates flow into lyrel-vt on every prompt.
+        args.push(
+            "$global:__lyrelOrigPrompt = $function:prompt; function global:prompt { $p = $executionContext.SessionState.Path.CurrentLocation.ProviderPath; if ($p) { $u = 'file:///' + ($p -replace '\\\\','/') -replace '%','%25'; [Console]::Write(([char]27) + ']7;' + $u + ([char]7)) }; if ($global:__lyrelOrigPrompt) { & $global:__lyrelOrigPrompt } else { \"PS $($executionContext.SessionState.Path.CurrentLocation)> \" } }"
+                .to_owned(),
+        );
+    }
     let cwd = cwd
         .map(|path| {
             path.into_os_string().into_string().map_err(|_| {
@@ -1490,6 +3046,134 @@ pub(crate) fn launch(
         cwd,
         size: INITIAL_SIZE,
     })
+}
+
+fn dominant_edge_bg(rows: &[Row], cx: &gpui_kit::App) -> Option<gpui_kit::Hsla> {
+    let first = rows.first()?;
+    let run = first.runs.first()?;
+    match run.style.bg {
+        WireColor::Rgb(r, g, b) => Some(gpui_kit::rgb(u32::from_be_bytes([0, r, g, b])).into()),
+        WireColor::Indexed(idx) | WireColor::Named(idx) if idx < 16 => cx
+            .try_global::<lyrel_ui_base::palette::ActivePalette>()
+            .map(|p| {
+                let [r, g, b] = p.ansi16()[usize::from(idx)];
+                gpui_kit::rgb(u32::from_be_bytes([0, r, g, b])).into()
+            }),
+        _ => None,
+    }
+}
+
+fn is_abs_path_str(s: &str) -> bool {
+    s.starts_with('/') || s.starts_with('\\') || (s.len() >= 2 && s.as_bytes()[1] == b':')
+}
+
+fn load_local_shell_history(limit: usize) -> Vec<String> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("PowerShell")
+                .join("PSReadLine")
+                .join("ConsoleHost_history.txt"),
+        );
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+    {
+        candidates.push(home.join(".zsh_history"));
+        candidates.push(home.join(".bash_history"));
+        candidates.push(home.join(".local/share/fish/fish_history"));
+    }
+    let mut out = Vec::new();
+    for path in candidates {
+        let path_c = path.clone();
+        let Ok(bytes) = crate::ui::off_ui_thread(move || {
+            lyrel_host::local::shared().read_file(&path_c, 4 * 1024 * 1024)
+        }) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        let is_fish = path.file_name().is_some_and(|n| n == "fish_history");
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cmd = if is_fish {
+                let Some(rest) = trimmed.strip_prefix("- cmd: ") else {
+                    continue;
+                };
+                rest.trim()
+            } else if let Some(rest) = trimmed.strip_prefix(": ")
+                && let Some((_, after_semi)) = rest.split_once(';')
+            {
+                after_semi.trim()
+            } else {
+                trimmed
+            };
+            if !cmd.is_empty() && out.last().map(String::as_str) != Some(cmd) {
+                out.push(cmd.to_owned());
+            }
+        }
+        if !out.is_empty() {
+            break;
+        }
+    }
+    if out.len() > limit {
+        out.drain(0..out.len() - limit);
+    }
+    out
+}
+
+fn scan_local_paths(
+    base_dir: &std::path::Path,
+    dirs_only: bool,
+    limit: usize,
+) -> Vec<(String, PathBuf, bool)> {
+    let mut out = Vec::new();
+    if dirs_only && let Some(parent) = base_dir.parent() {
+        out.push(("..".to_owned(), parent.to_path_buf(), true));
+    }
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((base_dir.to_path_buf(), String::new(), 0usize));
+    let host = lyrel_host::local::shared();
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(mut children) = host.read_dir(&dir, None) else {
+            continue;
+        };
+        children.sort_by(|a, b| a.name.cmp(&b.name));
+        for entry in children {
+            if out.len() >= limit {
+                break;
+            }
+            let name = entry.name;
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            let is_dir = entry.is_dir;
+            if dirs_only && !is_dir {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let full = dir.join(&name);
+            out.push((rel.clone(), full.clone(), is_dir));
+            if is_dir && depth < 2 && !name.starts_with('.') {
+                queue.push_back((full, rel, depth + 1));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1526,6 +3210,11 @@ mod tests {
             },
             modes: TerminalModes::default(),
             resume_verified: false,
+            title: None,
+            cwd: None,
+            progress: None,
+            last_notification: None,
+            prompt_anchors: Vec::new(),
         }
     }
 
@@ -1566,9 +3255,17 @@ mod tests {
             grid_origin: gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)),
             cell_size: gpui_kit::size(gpui_kit::px(8.), gpui_kit::px(16.)),
             selection: None,
+            drag_anchor: None,
+            drag_end: None,
+            selecting: false,
+            scroll_accum: 0.0,
             hovered_link: None,
             search_query: String::new(),
             search_open: false,
+            search_case_sensitive: false,
+            search_index: 0,
+            search_input: None,
+            _search_sub: None,
             scroll_handle: TerminalScrollHandle::default(),
             scroll_offset: 0,
             cmd_editor: CmdEditor::new(),
@@ -1581,10 +3278,15 @@ mod tests {
             connected: true,
             title: "Terminal".to_string(),
             cwd: None,
+            shell_name: None,
             muted: false,
             unread: false,
             prompt_rows: Vec::new(),
+            prompt_anchors: Vec::new(),
+            progress: None,
             progress_percent: None,
+            last_notification_seq: 0,
+            path_picker: None,
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.

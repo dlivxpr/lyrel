@@ -168,6 +168,29 @@ pub struct Cursor {
     pub shape: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalProgressState {
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalProgress {
+    pub state: TerminalProgressState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalNotification {
+    pub seq: u64,
+    pub title: String,
+    pub body: String,
+}
+
 /// Version 1 terminal modes. These bit positions are part of the numeric wire format.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -238,6 +261,16 @@ pub struct Screen {
     pub cursor: Cursor,
     pub modes: TerminalModes,
     pub resume_verified: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TerminalProgress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notification: Option<TerminalNotification>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_anchors: Vec<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

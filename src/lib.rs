@@ -199,6 +199,12 @@ fn apply_reloaded_config(
     // menu is cached per window.
     crate::ui::windows::WindowRegistry::refresh_shells(cx);
     let config_snapshot = cx.global::<Config>().clone();
+    if cx.has_global::<crate::ui::tray::TrayState>() {
+        let show_tray = config_snapshot.show_tray_icon;
+        cx.update_global::<crate::ui::tray::TrayState, _>(|tray, _| {
+            tray.set_enabled(show_tray);
+        });
+    }
     for (_, weak_app) in crate::ui::windows::WindowRegistry::open_windows(cx) {
         if let Some(app) = weak_app.upgrade() {
             app.update(cx, |app, cx| app.apply_config(&config_snapshot, cx));
@@ -1258,10 +1264,19 @@ pub fn run() {
         crate::ui::caffeine::CaffeineState::init(cx);
         let show_tray = cx.global::<lyrel_ui_base::config::Config>().show_tray_icon;
         crate::ui::tray::TrayState::init(cx, show_tray);
+        crate::ui::system_badge::SystemBadgeState::init(cx);
+        cx.on_app_quit(|cx| {
+            if cx.has_global::<crate::ui::tray::TrayState>() {
+                cx.update_global::<crate::ui::tray::TrayState, _>(|tray, _| tray.shutdown());
+            }
+            async {}
+        })
+        .detach();
         lyrel_ui_base::host_registry::HostRegistry::insert(cx, lyrel_host::local::shared());
         crate::ui::motion::apply(cx);
         crate::ui::theme::refresh_system_appearance(cx);
         lyrel_ui_base::session::WorkspaceStore::init(cx);
+        lyrel_ui_base::notification_history::ensure(cx);
         crate::ui::notification_history::install_source_resolver(cx);
         crate::ui::windows::WindowRegistry::init(cx);
         lyrel_ui_base::presets::load_registry(cx);

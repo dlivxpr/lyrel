@@ -12,7 +12,6 @@ use std::sync::Mutex;
 
 pub use lyrel_foundation::core::keychain::{
     CredentialKind, CredentialRef, SERVICE_KEY_PASSPHRASE, SERVICE_PASSWORD, endpoint_account,
-    key_account_from_contents,
 };
 use lyrel_insights::usage::accounts::{SecretVault, VaultError};
 
@@ -335,6 +334,7 @@ impl CredentialStore for InMemoryCredentialStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lyrel_foundation::core::keychain::key_account_from_contents;
 
     #[test]
     fn in_memory_store_get_set_delete_and_key_passphrase() {

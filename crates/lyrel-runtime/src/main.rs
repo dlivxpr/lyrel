@@ -534,6 +534,11 @@ impl View {
             cursor: terminal.grid.cursor(self.viewport),
             modes: terminal.grid.modes(),
             resume_verified: terminal.resume_verified,
+            title: terminal.grid.title().map(str::to_owned),
+            cwd: terminal.grid.cwd().map(str::to_owned),
+            progress: terminal.grid.progress(),
+            last_notification: terminal.grid.last_notification(),
+            prompt_anchors: terminal.grid.prompt_anchors(),
         };
         if unchanged {
             return Frame {

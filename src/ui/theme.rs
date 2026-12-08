@@ -1,5 +1,9 @@
 use crate::ui::theme_transition;
-use gpui_kit::{App, Menu, MenuItem, OsAction, SystemMenuType, Window, WindowBackgroundAppearance};
+use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::{
+    App, Background, FontFeatures, Hsla, Menu, MenuItem, OsAction, SystemMenuType, Window,
+    WindowBackgroundAppearance, linear_color_stop, linear_gradient, rgb,
+};
 
 use crate::ui::keymap::{
     ClearScrollback, CopyText, CutText, PasteText, RedoEdit, SelectAll, UndoEdit,
@@ -8,7 +12,7 @@ use lyrel_foundation::core::config::WindowBackdrop;
 use lyrel_ui_base::actions::*;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::i18n::{L10nKey, t};
-use lyrel_ui_base::presets;
+use lyrel_ui_base::presets::{self, Fill};
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
 
@@ -579,6 +583,113 @@ fn take_appearance_change(window: &Window, appearance: BackdropAppearance, cx: &
         return false;
     }
     record_applied_appearance(window, appearance, cx) != Some(appearance)
+}
+
+pub(crate) fn tabular_figures() -> FontFeatures {
+    FontFeatures(std::sync::Arc::new(vec![("tnum".to_string(), 1)]))
+}
+
+pub(crate) fn window_background(bg: &presets::ActiveBackground) -> Background {
+    window_background_with_alpha(bg, bg.opacity.unwrap_or(1.0))
+}
+
+pub(crate) fn window_background_opaque(bg: &presets::ActiveBackground) -> Background {
+    window_background_with_alpha(bg, 1.0)
+}
+
+pub(crate) fn workspace_background(cx: &App) -> Background {
+    match cx.try_global::<presets::ActiveBackground>() {
+        Some(bg) => window_background(bg),
+        None => cx.theme().background.into(),
+    }
+}
+
+pub(crate) fn overlay_background(cx: &App) -> Background {
+    match cx.try_global::<presets::ActiveBackground>() {
+        Some(bg) => window_background_opaque(bg),
+        None => cx.theme().background.alpha(1.0).into(),
+    }
+}
+
+fn window_background_with_alpha(bg: &presets::ActiveBackground, alpha: f32) -> Background {
+    let stop = |c: u32| -> Hsla {
+        let mut h: Hsla = rgb(c).into();
+        h.a = alpha;
+        h
+    };
+    match bg.fill {
+        Fill::Solid(c) => stop(c).into(),
+        Fill::Vertical { top, bottom } => linear_gradient(
+            180.,
+            linear_color_stop(stop(top), 0.),
+            linear_color_stop(stop(bottom), 1.),
+        ),
+        Fill::Horizontal { left, right } => linear_gradient(
+            90.,
+            linear_color_stop(stop(left), 0.),
+            linear_color_stop(stop(right), 1.),
+        ),
+    }
+}
+
+pub(crate) fn workspace_surface_color(cx: &App) -> Hsla {
+    translucent_surface(cx.theme().sidebar, cx)
+}
+
+pub(crate) fn rail_surface_color(cx: &App) -> Hsla {
+    let base: Hsla = cx
+        .try_global::<presets::Surfaces>()
+        .map(|s| rgb(s.rail.base).into())
+        .unwrap_or_else(|| cx.theme().sidebar);
+    translucent_surface(base, cx)
+}
+
+fn translucent_surface(base: Hsla, cx: &App) -> Hsla {
+    let Some(opacity) = cx
+        .try_global::<presets::ActiveBackground>()
+        .and_then(|bg| bg.opacity)
+        .filter(|opacity| *opacity < 1.0)
+    else {
+        return base;
+    };
+    let tint_alpha = if cfg!(target_os = "windows") {
+        0.15 * (1.0 - opacity)
+    } else {
+        0.15
+    };
+    base.alpha(tint_alpha)
+}
+
+pub(crate) fn resolved_window_backdrop(cx: &App) -> BackdropAppearance {
+    let config = cx.global::<Config>();
+    let theme = presets::by_id(cx, &lyrel_ui_base::presentation::effective_preset_id(cx));
+    let blur = config.window_blur.unwrap_or(theme.blur);
+    let opacity = effective_window_opacity(config, &theme, blur);
+    window_appearance(config.window_backdrop, blur, opacity)
+}
+
+pub(crate) fn background_appearance(cx: &App) -> WindowBackgroundAppearance {
+    resolved_window_backdrop(cx).as_gpui()
+}
+
+pub(crate) fn sync_window_backdrop(window: &Window, cx: &mut App) -> bool {
+    let appearance = resolved_window_backdrop(cx);
+    apply_backdrop_gated(window, appearance, cx)
+}
+
+pub(crate) fn replay_window_backdrop(window: &Window, cx: &mut App) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let appearance = resolved_window_backdrop(cx);
+        let _ = take_appearance_change(window, appearance, cx);
+        apply_window_backdrop(window, appearance);
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, cx);
+        false
+    }
 }
 
 pub(crate) fn apply_window_backdrop(window: &Window, appearance: BackdropAppearance) {
