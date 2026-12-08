@@ -172,7 +172,7 @@ pub(crate) fn probe(state: &Path) -> Result<()> {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
             ) =>
         {
-            println!("lyrel-next: offline");
+            println!("{}", lyrel_foundation::runtime_helpers::PROBE_OFFLINE);
             return Ok(());
         }
         Err(error) => {
@@ -190,8 +190,12 @@ pub(crate) fn probe(state: &Path) -> Result<()> {
         }
         if let Control::Reply(response) = serde_json::from_slice::<Control>(payload)? {
             match response {
-                ClientResponse::Listed(_) => println!("lyrel-next: ready"),
-                ClientResponse::Error { .. } => println!("lyrel-next: transferring"),
+                ClientResponse::Listed(_) => {
+                    println!("{}", lyrel_foundation::runtime_helpers::PROBE_READY)
+                }
+                ClientResponse::Error { .. } => {
+                    println!("{}", lyrel_foundation::runtime_helpers::PROBE_TRANSFERRING)
+                }
                 _ => bail!("incompatible managed Runtime response"),
             }
             break;
@@ -223,7 +227,10 @@ fn posix_runtime_preamble(runtime: &str, state: &str) -> String {
         format!("RT={}", quote(runtime))
     };
     let st_expr = if state.is_empty() {
-        "ST=\"$HOME/.config/lyrel/next-terminal\"".to_owned()
+        format!(
+            "ST=\"$HOME/.config/lyrel/{}\"",
+            lyrel_foundation::runtime_helpers::RUNTIME_STATE_SUBDIR
+        )
     } else {
         format!("ST={}", quote(state))
     };

@@ -24,10 +24,10 @@ EXPECTED=(
   "lyrel-$VERSION-macos-arm64.zip"
   "lyrel-$VERSION-windows-x86_64-setup.exe"
   "lyrel-$VERSION-windows-x86_64.zip"
-  lyrel-next-linux-aarch64-musl.zip
-  lyrel-next-linux-x86_64-musl.zip
-  lyrel-next-macos-aarch64.zip
-  lyrel-next-windows-x86_64.zip
+  lyrel-runtime-linux-aarch64-musl.zip
+  lyrel-runtime-linux-x86_64-musl.zip
+  lyrel-runtime-macos-aarch64.zip
+  lyrel-runtime-windows-x86_64.zip
 )
 printf '%s\n' "${EXPECTED[@]}" | LC_ALL=C sort > "$SCRATCH/expected-assets.txt"
 # checksums.txt 由同一入口重新生成，允许安全重跑本次组装。

@@ -42,14 +42,14 @@ impl LiveRuntime {
         let child = Command::new(&runtime_bin)
             .arg(&state)
             .arg(&holder_bin)
-            .env("LYREL_NEXT_HOST_ID", host_id)
+            .env("LYREL_RUNTIME_HOST_ID", host_id)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint at {}",
@@ -177,7 +177,7 @@ fn cp_remote_m_targeting_preview_forward_launch_skill_and_worktree_run_end_to_en
     let local_rt = LiveRuntime::start(tmp.path(), "local-rt", "local-host");
     let remote_rt = LiveRuntime::start(tmp.path(), "remote-rt", "remote-box");
     let remote_dir_str = remote_rt.state.to_string_lossy().into_owned();
-    let env_remote = [("LYREL_NEXT_MACHINE_DIR_DEVBOX", remote_dir_str.as_str())];
+    let env_remote = [("LYREL_RUNTIME_MACHINE_DIR_DEVBOX", remote_dir_str.as_str())];
 
     // 1. `-m devbox status` targets the remote Next runtime.
     let remote_status = run_json(&local_rt.state, &["-m", "devbox", "status"], &env_remote);

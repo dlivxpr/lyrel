@@ -104,7 +104,7 @@ pub(crate) fn run() -> Result<()> {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    window.set_window_title("Lyrel Next #610 transport gate");
+                    window.set_window_title("Lyrel #610 transport gate");
                     let config = Route::Fixture {
                         runtime: fixture.local_runtime.clone(),
                         managed: fixture.managed.clone(),

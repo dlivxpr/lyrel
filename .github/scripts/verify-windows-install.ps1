@@ -16,23 +16,18 @@ if ($candidateArchive.Name -notmatch '^lyrel-(\d+\.\d+\.\d+)-windows-x86_64\.zip
 }
 $version = $Matches[1]
 
-$legacyId = '{E57DD2B4-E65D-4F13-9E2E-8D929125780A}_is1'
-$sideId = '{9AD2869D-01BD-46A3-B607-4038FDEAF912}_is1'
+$appId = '{E57DD2B4-E65D-4F13-9E2E-8D929125780A}_is1'
 foreach ($hive in @('HKCU', 'HKLM')) {
-    foreach ($id in @($legacyId, $sideId)) {
-        if (Test-Path "${hive}:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$id") {
-            throw 'The runner already has a Lyrel registration.'
-        }
+    if (Test-Path "${hive}:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId") {
+        throw 'The runner already has a Lyrel registration.'
     }
 }
 
-$fixture = Join-Path $env:RUNNER_TEMP "lyrel-m4-win-$([Guid]::NewGuid().ToString('N'))"
+$fixture = Join-Path $env:RUNNER_TEMP "lyrel-win-$([Guid]::NewGuid().ToString('N'))"
 $installDir = Join-Path $fixture 'inno-program'
-$sideDir = Join-Path $fixture 'side-program'
 $portableDir = Join-Path $fixture 'portable-program'
 $prevState = Join-Path $fixture 'prev-state'
 $installState = Join-Path $fixture 'inno-state'
-$sideState = Join-Path $fixture 'side-state'
 $portableState = Join-Path $fixture 'portable-state'
 # Only create the fixture root and evidence directory; let lyrel-runtime.exe
 # create each state directory itself via store::windows::create_private so it
@@ -55,14 +50,14 @@ function Assert-VersionedHelpers([string]$Directory, [string]$Label) {
         'lyrel-app.exe',
         'lyrel.exe',
         'lyrel-updater.exe',
-        "server/next/$version/lyrel-runtime.exe",
-        "server/next/$version/lyrel-holder.exe"
+        "runtime/$version/lyrel-runtime.exe",
+        "runtime/$version/lyrel-holder.exe"
     )) {
         if (-not (Test-Path -LiteralPath (Join-Path $Directory $required) -PathType Leaf)) {
             throw "$Label is missing required binary: $required"
         }
     }
-    foreach ($flat in @('server/next/lyrel-runtime.exe', 'server/next/lyrel-holder.exe')) {
+    foreach ($flat in @('runtime/lyrel-runtime.exe', 'runtime/lyrel-holder.exe')) {
         if (Test-Path -LiteralPath (Join-Path $Directory $flat)) {
             throw "$Label carries retired flat helper path: $flat"
         }
@@ -82,7 +77,7 @@ function Run-Setup([string]$Setup, [string]$Directory, [string]$Label, [string[]
     return $log
 }
 
-function Start-NextRuntime([string]$HelperDir, [string]$StateDir) {
+function Start-LyrelRuntime([string]$HelperDir, [string]$StateDir) {
     $runtimeExe = Join-Path $HelperDir 'lyrel-runtime.exe'
     $holderExe = Join-Path $HelperDir 'lyrel-holder.exe'
     $info = [Diagnostics.ProcessStartInfo]::new($runtimeExe)
@@ -95,15 +90,15 @@ function Start-NextRuntime([string]$HelperDir, [string]$StateDir) {
     $runtime = [Diagnostics.Process]::Start($info)
     $stderrTask = $runtime.StandardError.ReadToEndAsync()
     $started.Add($runtime)
-    $endpoint = Join-Path $StateDir 'terminal-runtime-v2.json'
+    $endpoint = Join-Path $StateDir 'runtime-endpoint.json'
     $until = [DateTime]::UtcNow.AddSeconds(15)
     while (-not (Test-Path -LiteralPath $endpoint -PathType Leaf)) {
         if ($runtime.HasExited) {
             $errText = $stderrTask.GetAwaiter().GetResult().Trim()
-            throw "Next lyrel-runtime exited with code $($runtime.ExitCode) before binding terminal-runtime-v2.json in ${StateDir}: $errText"
+            throw "lyrel-runtime exited with code $($runtime.ExitCode) before binding runtime-endpoint.json in ${StateDir}: $errText"
         }
         if ([DateTime]::UtcNow -gt $until) {
-            throw "Next lyrel-runtime did not bind terminal-runtime-v2.json in $StateDir"
+            throw "lyrel-runtime did not bind runtime-endpoint.json in $StateDir"
         }
         Start-Sleep -Milliseconds 100
     }
@@ -118,8 +113,8 @@ function Invoke-Cli([string]$Cli, [string]$RuntimeDir, [string[]]$Arguments) {
 }
 
 try {
-    # 1. Fresh Inno Setup install with versioned server/next/<version>/ helpers.
-    $null = Run-Setup $CandidateSetup $installDir 'next-inno-install'
+    # 1. Fresh Inno Setup install with versioned runtime/<version>/ helpers.
+    $null = Run-Setup $CandidateSetup $installDir 'lyrel-inno-install'
     if (-not (Test-Path -LiteralPath (Join-Path $installDir '.lyrel-inno-install') -PathType Leaf)) {
         throw 'Inno install did not write .lyrel-inno-install marker'
     }
@@ -127,36 +122,36 @@ try {
         throw 'Inno install unexpectedly wrote .lyrel-portable marker'
     }
 
-    # 2. Simulate a running previous generation under server/next/0.0.0-prev/ with
+    # 2. Simulate a running previous generation under runtime/0.0.0-prev/ with
     #    a live, image-locked lyrel-holder.exe and foreground shell, then run an
     #    in-place Inno Setup upgrade over the same install directory.
-    $prevHelperDir = Join-Path $installDir 'server/next/0.0.0-prev'
+    $prevHelperDir = Join-Path $installDir 'runtime/0.0.0-prev'
     New-Item -ItemType Directory -Force -Path $prevHelperDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $installDir "server/next/$version/lyrel-runtime.exe") -Destination (Join-Path $prevHelperDir 'lyrel-runtime.exe')
-    Copy-Item -LiteralPath (Join-Path $installDir "server/next/$version/lyrel-holder.exe") -Destination (Join-Path $prevHelperDir 'lyrel-holder.exe')
+    Copy-Item -LiteralPath (Join-Path $installDir "runtime/$version/lyrel-runtime.exe") -Destination (Join-Path $prevHelperDir 'lyrel-runtime.exe')
+    Copy-Item -LiteralPath (Join-Path $installDir "runtime/$version/lyrel-holder.exe") -Destination (Join-Path $prevHelperDir 'lyrel-holder.exe')
 
-    $prevRuntime = Start-NextRuntime $prevHelperDir $prevState
+    $prevRuntime = Start-LyrelRuntime $prevHelperDir $prevState
     $installCli = Join-Path $installDir 'lyrel.exe'
     $prevStatus = (Invoke-Cli $installCli $prevState @('--json', 'status')) | ConvertFrom-Json
     if ([int]$prevStatus.protocol_version -ne 4) {
-        throw "Expected Next protocol_version 4 from previous-generation runtime, got $($prevStatus.protocol_version)"
+        throw "Expected protocol_version 4 from previous-generation runtime, got $($prevStatus.protocol_version)"
     }
 
     $processFile = Join-Path $fixture 'foreground-pid.txt'
     $holdCmd = "[IO.File]::WriteAllText('$processFile', `$PID); Start-Sleep -Seconds 120"
     $null = Invoke-Cli $installCli $prevState @('--json', 'run', '--wait=false', '--keep', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', $holdCmd)
-    Wait-For { Test-Path -LiteralPath $processFile -PathType Leaf } 'Kept Next foreground process did not start'
+    Wait-For { Test-Path -LiteralPath $processFile -PathType Leaf } 'Kept foreground process did not start'
     $foreground = Get-Process -Id ([int](Get-Content -LiteralPath $processFile))
 
-    $null = Run-Setup $CandidateSetup $installDir 'next-inno-upgrade'
+    $null = Run-Setup $CandidateSetup $installDir 'lyrel-inno-upgrade'
     if ($prevRuntime.HasExited -or $foreground.HasExited) {
         throw 'In-place Inno Setup upgrade terminated a running previous-generation lyrel-runtime/lyrel-holder session'
     }
 
-    $installRuntime = Start-NextRuntime (Join-Path $installDir "server/next/$version") $installState
-    $setupRun = Invoke-Cli $installCli $installState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-SETUP '' + $PID); Start-Sleep -Milliseconds 300')
-    if ($setupRun -notmatch 'NEXT-SETUP (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
-        throw 'Upgraded Inno Setup Next runtime did not execute a distinct foreground process'
+    $installRuntime = Start-LyrelRuntime (Join-Path $installDir "runtime/$version") $installState
+    $setupRun = Invoke-Cli $installCli $installState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''LYREL-SETUP '' + $PID); Start-Sleep -Milliseconds 300')
+    if ($setupRun -notmatch 'LYREL-SETUP (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
+        throw 'Upgraded Inno Setup runtime did not execute a distinct foreground process'
     }
     $setupPid = [int]$Matches[1]
     if ($env:GITHUB_STEP_SUMMARY) {
@@ -164,30 +159,7 @@ try {
     }
     Write-Output "Windows Inno Setup install & upgrade: prev_runtime=$($prevRuntime.Id) kept_foreground=$($foreground.Id) upgraded_runtime=$($installRuntime.Id) ran=$setupPid"
 
-    # 3. Side-by-side Inno Setup install (/SIDE-BY-SIDE=1) keeps existing runtime alive.
-    $sideLog = Run-Setup $CandidateSetup $sideDir 'next-side-by-side' @('/SIDE-BY-SIDE=1')
-    if (-not (Select-String -Quiet -LiteralPath $sideLog -SimpleMatch 'Your existing Lyrel installation and its running terminals stay available.')) {
-        throw 'Setup did not disclose the side-by-side consequence'
-    }
-    if (-not (Test-Path -LiteralPath (Join-Path $sideDir '.lyrel-side-by-side') -PathType Leaf)) {
-        throw 'Side-by-side Setup did not write .lyrel-side-by-side marker'
-    }
-    if ($prevRuntime.HasExited -or $foreground.HasExited) {
-        throw 'Side-by-side Setup stopped the running previous-generation session'
-    }
-    $sideRuntime = Start-NextRuntime (Join-Path $sideDir "server/next/$version") $sideState
-    $sideCli = Join-Path $sideDir 'lyrel.exe'
-    $sideRun = Invoke-Cli $sideCli $sideState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-SIDE '' + $PID); Start-Sleep -Milliseconds 300')
-    if ($sideRun -notmatch 'NEXT-SIDE (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
-        throw 'Side-by-side Next runtime did not execute a distinct foreground process'
-    }
-    $sidePid = [int]$Matches[1]
-    if ($env:GITHUB_STEP_SUMMARY) {
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows Inno Setup side-by-side kept foreground PID $($foreground.Id) alive; side-by-side runtime $($sideRuntime.Id) ran PID $sidePid."
-    }
-    Write-Output "Windows Inno Setup side-by-side: runtime=$($sideRuntime.Id) ran=$sidePid"
-
-    # 4. Portable ZIP extraction verifies versioned helpers and Next runtime binding.
+    # 3. Portable ZIP extraction verifies versioned helpers and runtime binding.
     Expand-Archive -LiteralPath $candidateArchive.FullName -DestinationPath $portableDir
     if (-not (Test-Path -LiteralPath (Join-Path $portableDir '.lyrel-portable') -PathType Leaf)) {
         throw 'Portable ZIP is missing .lyrel-portable marker'
@@ -196,19 +168,19 @@ try {
         throw 'Portable ZIP unexpectedly contains .lyrel-inno-install marker'
     }
     Assert-VersionedHelpers $portableDir 'Portable ZIP'
-    $portableRuntime = Start-NextRuntime (Join-Path $portableDir "server/next/$version") $portableState
+    $portableRuntime = Start-LyrelRuntime (Join-Path $portableDir "runtime/$version") $portableState
     $portableCli = Join-Path $portableDir 'lyrel.exe'
     $portableStatus = (Invoke-Cli $portableCli $portableState @('--json', 'status')) | ConvertFrom-Json
     if ([int]$portableStatus.protocol_version -ne 4) {
-        throw "Expected Next protocol_version 4 from portable runtime, got $($portableStatus.protocol_version)"
+        throw "Expected protocol_version 4 from portable runtime, got $($portableStatus.protocol_version)"
     }
-    $portableRun = Invoke-Cli $portableCli $portableState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''NEXT-PORTABLE '' + $PID); Start-Sleep -Milliseconds 300')
-    if ($portableRun -notmatch 'NEXT-PORTABLE (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
-        throw 'Portable Next runtime did not execute a distinct foreground process'
+    $portableRun = Invoke-Cli $portableCli $portableState @('run', '--', 'powershell.exe', '-NoLogo', '-NoProfile', '-Command', 'Write-Output (''LYREL-PORTABLE '' + $PID); Start-Sleep -Milliseconds 300')
+    if ($portableRun -notmatch 'LYREL-PORTABLE (\d+)' -or [int]$Matches[1] -eq $foreground.Id) {
+        throw 'Portable runtime did not execute a distinct foreground process'
     }
     $portablePid = [int]$Matches[1]
     if ($env:GITHUB_STEP_SUMMARY) {
-        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows portable ZIP bound terminal-runtime-v2.json on runtime $($portableRuntime.Id) and ran PID $portablePid."
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "- Windows portable ZIP bound runtime-endpoint.json on runtime $($portableRuntime.Id) and ran PID $portablePid."
     }
     Write-Output "Windows portable ZIP: runtime=$($portableRuntime.Id) ran=$portablePid"
 } finally {

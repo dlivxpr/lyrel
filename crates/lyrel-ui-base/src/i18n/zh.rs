@@ -1491,7 +1491,7 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "lyrel {version} 已发布，你现在是 {current}。安装会重启应用。协议兼容时会保留正在运行的会话；若不兼容，会询问你是保留还是重启 lyrel server。"
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} 已发布，你现在是 {current}。覆盖安装会停止 Lyrel 后台服务，结束正在运行的终端进程。若要保留这些进程，请将便携 ZIP 解压到单独目录，或使用 setup.exe /SIDE-BY-SIDE=1 安装。"
+            "lyrel {version} 已发布，你现在是 {current}。覆盖安装会停止 Lyrel 后台服务，结束正在运行的终端进程。若要保留这些进程，请将便携 ZIP 解压到单独目录。"
         }
         L10nKey::UpdateDialogDetailManual => "lyrel {version} 已发布，你现在是 {current}。{hint}",
         L10nKey::UpdateDialogCannotSelfUpdate => "当前安装方式不支持自动更新。",

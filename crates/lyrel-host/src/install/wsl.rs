@@ -1,4 +1,4 @@
-//! WSL distribution validation and bundled musl Next archive discovery.
+//! WSL distribution validation and bundled musl runtime archive discovery.
 //!
 //! When deploying `lyrel-runtime + lyrel-holder` into a WSL Linux distribution
 //! (or any offline Linux host), Lyrel ships the musl archive and `checksums.txt`
@@ -72,7 +72,7 @@ pub fn host_label(distro: &str) -> String {
     format!("wsl:{distro}")
 }
 
-/// Discovers bundled musl `lyrel-next-*.zip` archives shipped beside the
+/// Discovers bundled musl `lyrel-runtime-*.zip` archives shipped beside the
 /// desktop executable (e.g. `server/` next to `lyrel-app.exe`) or in
 /// `LYREL_BUNDLED_SERVER_DIR` for offline WSL injection.
 #[derive(Debug, Clone)]

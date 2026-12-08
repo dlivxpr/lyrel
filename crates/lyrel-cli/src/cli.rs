@@ -40,7 +40,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "DIR",
-        help = "Lyrel runtime state directory (defaults to $LYREL_NEXT_STATE_DIR or config dir)"
+        help = "Lyrel runtime state directory (defaults to $LYREL_RUNTIME_STATE_DIR or <config_dir>/runtime)"
     )]
     pub runtime_dir: Option<std::path::PathBuf>,
 

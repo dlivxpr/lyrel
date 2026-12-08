@@ -42,7 +42,7 @@ impl TestRuntime {
         }
         let mut child = cmd.spawn().expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             if let Ok(Some(status)) = child.try_wait() {
                 panic!("lyrel-runtime exited prematurely with {status}");
             }
@@ -888,7 +888,7 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
 
         // 1. Live-Holder skip: kill runtime1 while lyrel-holder is STILL ALIVE, start runtime2.
         runtime1.kill_immediately();
-        let _ = std::fs::remove_file(state.join("terminal-runtime-v2.json"));
+        let _ = std::fs::remove_file(state.join("runtime-endpoint.json"));
         let runtime2 = TestRuntime::start(&state, &[("LYREL_RESUME_RULES_PATH", &rules_str)]);
         let mut client2 = PushClient::connect(&state).expect("connect runtime2");
         let live_status = client2.resume_status(term).expect("resume_status live");
@@ -920,7 +920,7 @@ fn dual_stack_osc7577_cold_recovery_and_live_holder_skip() {
         client2.request(ClientRequest::Close).expect("close holder");
         drop(client2);
         runtime2.kill_immediately();
-        let _ = std::fs::remove_file(state.join("terminal-runtime-v2.json"));
+        let _ = std::fs::remove_file(state.join("runtime-endpoint.json"));
 
         // Start runtime3 for cold recovery: Holder is gone -> authorize_execute runs!
         let runtime3 = TestRuntime::start(&state, &[("LYREL_RESUME_RULES_PATH", &rules_str)]);

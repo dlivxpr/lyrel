@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd "${1:-dist}"
 shopt -s nullglob
-ASSETS=(lyrel-*.dmg lyrel-*.zip lyrel-*-setup.exe lyrel-next-*)
+ASSETS=(lyrel-*.dmg lyrel-*.zip lyrel-*-setup.exe)
 if [[ ${#ASSETS[@]} -eq 0 ]]; then
   echo "generate-checksums: no release assets found" >&2
   exit 1

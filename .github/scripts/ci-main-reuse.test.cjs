@@ -62,7 +62,7 @@ function evidence() {
     jobs: [
       { ...job, name: 'preflight' },
       ...PLATFORM_JOBS.map(name => ({ ...job, name })),
-      { ...job, name: 'lyrel-next musl (x86_64-unknown-linux-musl)', conclusion: 'skipped' },
+      { ...job, name: 'lyrel-runtime musl (x86_64-unknown-linux-musl)', conclusion: 'skipped' },
       { ...job, name: 'release-validation / build (x86_64-pc-windows-msvc)', conclusion: 'skipped' },
     ],
     merge: { commit: 'c'.repeat(40), base: BASE, head: HEAD, tree: TREE, baseGate: { ...gate } },
@@ -215,10 +215,10 @@ test('release-validation is reusable only when all release build and package job
   const release = [
     'build (x86_64-pc-windows-msvc)', 'build (aarch64-apple-darwin)',
     'pack (x86_64-pc-windows-msvc)', 'pack (aarch64-apple-darwin)',
-    'next-linux-musl (x86_64-unknown-linux-musl, lyrel-next-linux-x86_64-musl.zip)',
-    'next-linux-musl (aarch64-unknown-linux-musl, lyrel-next-linux-aarch64-musl.zip)',
-    'next-macos (aarch64-apple-darwin, arm64, lyrel-next-macos-aarch64.zip)',
-    'next-windows (x86_64-pc-windows-msvc, lyrel-next-windows-x86_64.zip)',
+    'runtime-linux-musl (x86_64-unknown-linux-musl, lyrel-runtime-linux-x86_64-musl.zip)',
+    'runtime-linux-musl (aarch64-unknown-linux-musl, lyrel-runtime-linux-aarch64-musl.zip)',
+    'runtime-macos (aarch64-apple-darwin, arm64, lyrel-runtime-macos-aarch64.zip)',
+    'runtime-windows (x86_64-pc-windows-msvc, lyrel-runtime-windows-x86_64.zip)',
   ].map(name => ({ ...value.jobs[0], name: `${prefix}${name}` }));
   value.jobs = value.jobs.filter(job => !job.name.startsWith(prefix));
   value.jobs.push(...release.slice(1));

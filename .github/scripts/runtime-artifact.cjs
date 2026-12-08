@@ -35,11 +35,11 @@ function createArtifact({ target, binary, directory, identity, contract }) {
     validateIdentity(identity);
     const bytes = readRegular(binary);
     requireValue(bytes.length > 0, 'empty server binary');
-    const manifest = { format: 1, target, identity, contract, binary: { name: 'lyrel-next.zip', size: bytes.length, sha256: digest(bytes) } };
+    const manifest = { format: 1, target, identity, contract, binary: { name: 'lyrel-runtime.zip', size: bytes.length, sha256: digest(bytes) } };
     const output = checkPath(directory);
     // Never merge with old artifacts or follow an existing directory supplied by a caller.
     fs.mkdirSync(output, { recursive: false });
-    fs.writeFileSync(path.join(output, 'lyrel-next.zip'), bytes, { flag: 'wx', mode: 0o644 });
+    fs.writeFileSync(path.join(output, 'lyrel-runtime.zip'), bytes, { flag: 'wx', mode: 0o644 });
     fs.writeFileSync(path.join(output, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, { flag: 'wx' });
     return manifest;
 }
@@ -49,14 +49,14 @@ function verifyArtifact({ target, directory, destination, identity, contract }) 
         validateIdentity(identity);
         const input = checkPath(directory);
         requireValue(fs.lstatSync(input).isDirectory(), 'artifact is not a directory');
-        requireValue(isDeepStrictEqual(fs.readdirSync(input).sort(), ['lyrel-next.zip', 'manifest.json']), 'artifact must contain exactly the two fixed regular files');
+        requireValue(isDeepStrictEqual(fs.readdirSync(input).sort(), ['lyrel-runtime.zip', 'manifest.json']), 'artifact must contain exactly the two fixed regular files');
         const manifestBytes = readRegular(path.join(input, 'manifest.json'));
         requireValue(manifestBytes.length <= 1024 * 1024, 'manifest is too large');
         const manifest = JSON.parse(manifestBytes.toString('utf8'));
         requireValue(manifest?.format === 1 && manifest.target === target && isDeepStrictEqual(manifest.identity, identity), 'artifact provenance mismatch');
         requireValue(isDeepStrictEqual(manifest.contract, contract), 'toolchain or build-input contract mismatch');
-        requireValue(manifest.binary?.name === 'lyrel-next.zip' && /^[0-9a-f]{64}$/.test(manifest.binary.sha256), 'invalid binary metadata');
-        const bytes = readRegular(path.join(input, 'lyrel-next.zip'));
+        requireValue(manifest.binary?.name === 'lyrel-runtime.zip' && /^[0-9a-f]{64}$/.test(manifest.binary.sha256), 'invalid binary metadata');
+        const bytes = readRegular(path.join(input, 'lyrel-runtime.zip'));
         requireValue(bytes.length > 0 && manifest.binary.size === bytes.length && digest(bytes) === manifest.binary.sha256, 'binary digest mismatch');
         const output = checkPath(destination);
         fs.mkdirSync(path.dirname(output), { recursive: true });
@@ -72,7 +72,7 @@ function buildContract(target, sourceSha) {
     const run = (file, args) => execFileSync(file, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
     requireValue(run('git', ['rev-parse', 'HEAD']) === sourceSha, 'checkout does not match immutable source SHA');
     const inputs = {};
-    const files = execFileSync('git', ['ls-files', '-z', '--', 'Cargo.lock', 'Cargo.toml', 'LICENSE', '.cargo', 'crates', '.github/workflows/ci.yml', '.github/workflows/release-build.yml', '.github/scripts/server-artifact.cjs'], { encoding: 'utf8' }).split('\0').filter(Boolean).sort();
+    const files = execFileSync('git', ['ls-files', '-z', '--', 'Cargo.lock', 'Cargo.toml', 'LICENSE', '.cargo', 'crates', '.github/workflows/ci.yml', '.github/workflows/release-build.yml', '.github/scripts/runtime-artifact.cjs'], { encoding: 'utf8' }).split('\0').filter(Boolean).sort();
     requireValue(['Cargo.lock', 'Cargo.toml', 'LICENSE'].every(file => files.includes(file)), 'missing workspace inputs');
     for (const file of files) inputs[file] = digest(readRegular(file));
     const musl = target.endsWith('-musl'), environment = {};
@@ -103,12 +103,12 @@ function identityFromEnvironment(create) {
 function main() {
     const [command, target, first, second, ...extra] = process.argv.slice(2);
     requireValue(['create', 'verify'].includes(command) && target && first && second && extra.length === 0,
-        'usage: server-artifact.cjs create <target> <binary> <directory> | verify <target> <directory> <destination>');
+        'usage: runtime-artifact.cjs create <target> <binary> <directory> | verify <target> <directory> <destination>');
     if (command === 'create') {
         const identity = identityFromEnvironment(true);
         validateIdentity(identity);
         createArtifact({ target, binary: first, directory: second, identity, contract: buildContract(target, identity.sha) });
-        console.log(`Created ci-server-${target} in ${second}`);
+        console.log(`Created ci-runtime-${target} in ${second}`);
     } else {
         let result;
         try {

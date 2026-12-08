@@ -32,7 +32,7 @@ impl Runtime {
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
                 .stdout(Stdio::null())
-                .env("LYREL_NEXT_EVENT_BYTES", event_bytes.to_string())
+                .env("LYREL_RUNTIME_EVENT_BYTES", event_bytes.to_string())
                 .spawn()
                 .unwrap(),
         )
@@ -42,7 +42,7 @@ impl Runtime {
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
-                .env("LYREL_NEXT_HOLDER_LIMIT", limit.to_string())
+                .env("LYREL_RUNTIME_HOLDER_LIMIT", limit.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -93,7 +93,7 @@ impl FixtureState {
 
 fn fixture_state() -> FixtureState {
     let sandbox = tempfile::Builder::new()
-        .prefix("lyrel-next-test-")
+        .prefix("lyrel-runtime-test-")
         .tempdir()
         .unwrap();
     let root = sandbox.path().join("next-state");

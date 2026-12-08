@@ -26,7 +26,7 @@ fn workbench_markdown_live_render_and_configure(cx: &mut TestAppContext) {
     cx.update(init_native_markdown_app);
 
     let sample = "\
-# Lyrel Next Native Markdown\n\
+# Lyrel Native Markdown\n\
 \n\
 ## Mixed Script & Inline Styling\n\
 \n\

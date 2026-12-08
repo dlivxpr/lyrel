@@ -3654,8 +3654,7 @@ mod tests {
         assert!(
             win_all
                 .iter()
-                .any(|s| s.contains("ends its running terminal processes")
-                    && s.contains("/SIDE-BY-SIDE=1")),
+                .any(|s| s.contains("ends its running terminal processes")),
             "Windows EN update prompt must state running processes will end: {win_all:?}"
         );
         assert!(

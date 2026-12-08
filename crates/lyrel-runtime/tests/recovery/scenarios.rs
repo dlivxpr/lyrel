@@ -18,7 +18,7 @@ fn adjacent_n1_to_n_reads_newer_artifact_and_claims_live_holder() {
             Command::new(package.join(format!("lyrel-runtime{}", std::env::consts::EXE_SUFFIX)))
                 .arg(state)
                 .arg(package.join(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)))
-                .env("LYREL_NEXT_EVENT_BYTES", "8192")
+                .env("LYREL_RUNTIME_EVENT_BYTES", "8192")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -180,12 +180,12 @@ fn start_with_dialect(state: &Path, retained: usize, logical: Option<&str>) -> R
     let mut command = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
     command
         .arg(state)
-        .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
+        .env("LYREL_RUNTIME_EVENT_BYTES", retained.to_string())
         .env("LYREL_RECOVERY_FIXTURE_DIR", state.parent().unwrap())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     if let Some(logical) = logical {
-        command.env("LYREL_NEXT_LOGICAL_HANDOVER", logical);
+        command.env("LYREL_RUNTIME_LOGICAL_HANDOVER", logical);
     }
     Runtime(command.spawn().unwrap())
 }

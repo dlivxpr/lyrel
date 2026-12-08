@@ -44,9 +44,8 @@ impl Route {
     }
 
     fn connect(&self, after_transfer: bool, terminal: Option<Terminal>) -> Result<TerminalClient> {
-        let state = lyrel_foundation::core::config::config_dir_path()
-            .context("No configuration directory for the Next terminal Runtime")?
-            .join("next-terminal");
+        let state = lyrel_foundation::runtime_helpers::runtime_state_dir()
+            .context("No configuration directory for the Lyrel terminal Runtime")?;
         match self {
             #[cfg(feature = "test-support")]
             Self::Fixture { runtime, managed } => PushClient::prefer_managed(runtime, managed)?
@@ -200,7 +199,7 @@ pub(super) fn start(
     updates: Sender<Event>,
 ) -> Result<()> {
     thread::Builder::new()
-        .name("desktop-next-terminal".into())
+        .name("desktop-terminal".into())
         .spawn(move || {
             if let Err(error) = serve(route, entry, commands, &updates) {
                 let _ = updates.send_blocking(Event::Disconnected(format!("{error:#}")));

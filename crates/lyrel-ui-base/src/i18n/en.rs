@@ -1688,7 +1688,7 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "lyrel {version} is available — you're on {current}. Installing restarts the app. Running sessions are kept when the protocol is compatible; if it is incompatible, you will be asked whether to keep or restart lyrel server."
         }
         L10nKey::UpdateDialogDetailWindows => {
-            "lyrel {version} is available — you're on {current}. Installing in place stops the Lyrel background service and ends its running terminal processes. To keep them running, install to a separate folder using the portable ZIP or setup.exe /SIDE-BY-SIDE=1."
+            "lyrel {version} is available — you're on {current}. Installing in place stops the Lyrel background service and ends its running terminal processes. To keep them running, install to a separate folder using the portable ZIP."
         }
         L10nKey::UpdateDialogDetailManual => {
             "lyrel {version} is available — you're on {current}. {hint}"

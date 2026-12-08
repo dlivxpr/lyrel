@@ -1850,7 +1850,7 @@ impl Render for TerminalView {
             theme.background
         };
         div()
-            .id("next-terminal-surface")
+            .id("terminal-surface")
             .role(gpui_kit::Role::MultilineTextInput)
             .key_context(key_ctx.as_str())
             .track_focus(&self.focus)

@@ -44,17 +44,17 @@ impl RuntimeProc {
         let mut cmd = Command::new(&runtime_exe);
         cmd.arg(state)
             .arg(&holder_exe)
-            .env("LYREL_NEXT_EVENT_BYTES", "262144")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "262144")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Some(id) = host_id {
-            cmd.env("LYREL_NEXT_HOST_ID", id);
+            cmd.env("LYREL_RUNTIME_HOST_ID", id);
         }
         let child = cmd
             .spawn()
             .unwrap_or_else(|err| panic!("spawn {}: {err}", runtime_exe.display()));
         let deadline = Instant::now() + Duration::from_secs(12);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime ({}) did not publish push endpoint in time",

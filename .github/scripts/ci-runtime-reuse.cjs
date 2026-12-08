@@ -1,9 +1,9 @@
 'use strict';
 
 const TARGET_JOBS = Object.freeze({
-    'x86_64-unknown-linux-musl': 'lyrel-next musl (x86_64-unknown-linux-musl)',
-    'aarch64-unknown-linux-musl': 'lyrel-next musl (aarch64-unknown-linux-musl)',
-    'aarch64-apple-darwin': 'lyrel-next macOS (aarch64-apple-darwin)'
+    'x86_64-unknown-linux-musl': 'lyrel-runtime musl (x86_64-unknown-linux-musl)',
+    'aarch64-unknown-linux-musl': 'lyrel-runtime musl (aarch64-unknown-linux-musl)',
+    'aarch64-apple-darwin': 'lyrel-runtime macOS (aarch64-apple-darwin)'
 });
 function requireValue(condition, reason) {
     if (!condition) throw Error(reason);
@@ -31,7 +31,7 @@ function selectServerArtifacts({ repository, sourceSha, workflow, run, jobs, art
     }
     const artifactIds = {};
     for (const target of Object.keys(TARGET_JOBS)) {
-        const matches = artifacts.filter(artifact => artifact.name === `ci-server-${target}`);
+        const matches = artifacts.filter(artifact => artifact.name === `ci-runtime-${target}`);
         requireValue(matches.length === 1, `missing or ambiguous server artifact: ${target}`);
         const artifact = matches[0], origin = artifact.workflow_run;
         requireValue(positiveId(artifact.id) && artifact.expired === false && artifact.size_in_bytes > 0 &&
