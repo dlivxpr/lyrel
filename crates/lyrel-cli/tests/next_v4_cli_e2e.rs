@@ -365,16 +365,18 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
     // Verify production CLI opened the terminal with `disk_history = true` by default!
     let mut client = PushClient::connect(&rt.state).unwrap();
     let (infos, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    let arr = infos.as_array().expect("terminal_list_info array");
+    let lyrel_wire::host::HostResponse::TerminalListInfo(arr) = infos else {
+        panic!("expected TerminalListInfo response, got {infos:?}");
+    };
     assert_eq!(arr.len(), 1);
-    assert_eq!(
-        arr[0]["disk_history"], true,
+    assert!(
+        arr[0].disk_history,
         "production CLI must open terminals with disk_history=true by default"
     );
-    let unrelated_id = arr[0]["id"].as_str().unwrap().to_owned();
+    let unrelated_id = arr[0].id;
 
     // 2. Create a real Git repo and worktree.
     let repo_dir = tmp.path().join("git-repo");
@@ -434,10 +436,13 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
 
     // Now there should be 2 live terminals: the unrelated one + the worktree one.
     let (infos_before, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    assert_eq!(infos_before.as_array().unwrap().len(), 2);
+    let lyrel_wire::host::HostResponse::TerminalListInfo(before_arr) = infos_before else {
+        panic!("expected TerminalListInfo response, got {infos_before:?}");
+    };
+    assert_eq!(before_arr.len(), 2);
 
     // 3. Remove the worktree with `--close-panes` -> MUST close ONLY the worktree
     //    terminal and keep the unrelated terminal 100% alive!
@@ -458,19 +463,17 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
     assert_eq!(wt_rm["closed_terminals"], 1);
 
     let (infos_after, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    let alive_remaining: Vec<_> = infos_after
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["alive"] == true)
-        .collect();
+    let lyrel_wire::host::HostResponse::TerminalListInfo(after_arr) = infos_after else {
+        panic!("expected TerminalListInfo response, got {infos_after:?}");
+    };
+    let alive_remaining: Vec<_> = after_arr.iter().filter(|item| item.alive).collect();
     assert_eq!(
         alive_remaining.len(),
         1,
-        "only the unrelated terminal outside the worktree MUST remain alive, got: {infos_after}"
+        "only the unrelated terminal outside the worktree MUST remain alive, got: {after_arr:?}"
     );
-    assert_eq!(alive_remaining[0]["id"].as_str().unwrap(), unrelated_id);
+    assert_eq!(alive_remaining[0].id, unrelated_id);
 }

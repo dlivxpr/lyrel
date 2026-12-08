@@ -1,19 +1,19 @@
 //! Next `lyrel-runtime` v4 connection, remote `-m` targeting, and helper layer for `lyrel-cli`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use lyrel_client::PushClient;
 use lyrel_foundation::host::local::LocalHost;
 use lyrel_foundation::host::{HostId, SharedHost};
+use lyrel_host::NextRemoteHost;
 use lyrel_wire::push::{HISTORY_BYTES, HISTORY_ROWS, HistoryItem, HistoryRequest};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Size, SshHost, Terminal,
 };
 use lyrel_wire::workspace::{Block, BlockId, WorkspaceId};
 use uuid::Uuid;
-
-use crate::next_host::NextRpcHost;
 
 pub(crate) const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
 
@@ -226,7 +226,7 @@ pub(crate) fn maybe_connect(
 }
 
 /// Returns a `Host` implementation for `machine` (`None` = local `LocalHost`,
-/// `Some(name)` = `NextRpcHost` over Next v4 `Command::Host` + 16 KiB `BULK`).
+/// `Some(name)` = `NextRemoteHost` over Next v4 `Command::Host` + 16 KiB `BULK`).
 pub(crate) fn host_for_machine(
     explicit_runtime_dir: Option<&Path>,
     machine: Option<&str>,
@@ -237,8 +237,9 @@ pub(crate) fn host_for_machine(
         Some(name) => {
             let client = connect_required(explicit_runtime_dir, Some(name), config_dir)?;
             let id = HostId::from_connection_key(name);
-            NextRpcHost::from_push_client(id, client)
-                .with_context(|| format!("initializing Next RPC host for '{name}'"))
+            let host = NextRemoteHost::from_push_client(id, client)
+                .with_context(|| format!("initializing Next RPC host for '{name}'"))?;
+            Ok(Arc::new(host))
         }
     }
 }

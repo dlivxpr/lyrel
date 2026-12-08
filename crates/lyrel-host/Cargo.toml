@@ -9,22 +9,22 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
-base64 = "0.23.1"
+base64 = { version = "0.23.1", optional = true }
 log.workspace = true
 lyrel-client = { path = "../lyrel-client" }
-lyrel-conpty = { path = "../lyrel-conpty" }
+lyrel-conpty = { path = "../lyrel-conpty", optional = true }
 lyrel-foundation = { path = "../lyrel-foundation" }
-lyrel-sftp = { path = "../lyrel-sftp" }
+lyrel-sftp = { path = "../lyrel-sftp", optional = true }
 lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
-russh = "=0.65.1"
-russh-sftp = "=3.0.1"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"], optional = true }
+russh = { version = "=0.65.1", optional = true }
+russh-sftp = { version = "=3.0.1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.1"
-smol.workspace = true
-sysinfo = { version = "=0.40.4", default-features = false, features = ["system", "network"] }
+smol = { workspace = true, optional = true }
+sysinfo = { version = "=0.40.4", default-features = false, features = ["system", "network"], optional = true }
 tempfile = "3"
 tokio = { version = "1.53.3", features = [
     "rt-multi-thread",
@@ -33,7 +33,7 @@ tokio = { version = "1.53.3", features = [
     "sync",
     "time",
     "macros",
-] }
+], optional = true }
 uuid = { version = "1.28.0", features = ["v4", "serde"] }
 
 # Optional automated remote deployment/upgrade (off by default so workbench-editor
@@ -78,9 +78,21 @@ windows-sys = { version = "0.61.2", features = [
 lyrel-host = { path = ".", features = ["remote-install", "test-support"] }
 
 [features]
-default = []
+default = ["native-backends"]
+native-backends = [
+    "dep:base64",
+    "dep:lyrel-conpty",
+    "dep:lyrel-sftp",
+    "dep:rusqlite",
+    "dep:russh",
+    "dep:russh-sftp",
+    "dep:smol",
+    "dep:sysinfo",
+    "dep:tokio",
+]
 test-support = []
 remote-install = [
+    "native-backends",
     "lyrel-foundation/proxy",
     "lyrel-foundation/known-hosts",
     "dep:ureq",

@@ -16,14 +16,14 @@ name = "lyrel"
 path = "src/main.rs"
 
 [dependencies]
-# Thin Next v4 wire client, pure shared primitives, and Luau plugin validator.
+# Thin Next v4 wire client, pure shared primitives, lightweight remote Host, and Luau plugin validator.
 lyrel-foundation = { path = "../lyrel-foundation" }
+lyrel-host = { path = "../lyrel-host", default-features = false }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-client = { path = "../lyrel-client" }
 lyrel-luau = { path = "../lyrel-luau" }
 
 anyhow.workspace = true
-base64 = "0.23.1"
 serde.workspace = true
 serde_json.workspace = true
 uuid = { version = "1.28.0", features = ["v4", "serde"] }

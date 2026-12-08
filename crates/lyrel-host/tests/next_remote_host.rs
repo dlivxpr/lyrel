@@ -269,3 +269,148 @@ fn next_remote_host_sqlite_inspection() {
 
     host.sqlite_close(opened.view);
 }
+
+#[test]
+fn next_remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path();
+
+    // Initialize a real git repository using a full-scope connection.
+    let full_host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("git-setup"), rt.state_dir())
+            .expect("connect full NextRemoteHost");
+    assert!(full_host.git(repo, &["init"]).unwrap().success());
+    assert!(
+        full_host
+            .git(repo, &["config", "user.email", "test@lyrel.dev"])
+            .unwrap()
+            .success()
+    );
+    assert!(
+        full_host
+            .git(repo, &["config", "user.name", "Lyrel Test"])
+            .unwrap()
+            .success()
+    );
+    full_host
+        .write_file(&repo.join("README.md"), b"hello git\n")
+        .unwrap();
+    assert!(full_host.git(repo, &["add", "."]).unwrap().success());
+    assert!(
+        full_host
+            .git(repo, &["commit", "-m", "initial"])
+            .unwrap()
+            .success()
+    );
+
+    // 1. ReadStatus-only connection: allowlisted read-only subcommands succeed;
+    //    mutating subcommands and command-executing flags are denied.
+    let mut ro_client = lyrel_client::PushClient::connect(rt.state_dir()).expect("connect ro");
+    ro_client
+        .restrict_scopes(&[lyrel_wire::methods::PermissionScope::ReadStatus])
+        .expect("restrict to ReadStatus");
+    let ro_host =
+        NextRemoteHost::from_push_client(HostId::from_connection_key("git-ro"), ro_client)
+            .expect("ro NextRemoteHost");
+
+    for args in [
+        &["status", "--porcelain"][..],
+        &["rev-parse", "--show-toplevel"][..],
+        &["log", "-n", "1", "--oneline"][..],
+        &["diff"][..],
+        &["worktree", "list", "--porcelain"][..],
+        &["branch", "--list"][..],
+    ] {
+        let out = ro_host
+            .git(repo, args)
+            .unwrap_or_else(|e| panic!("expected ReadStatus git {args:?} to succeed: {e}"));
+        assert!(out.success(), "git {args:?} failed: {}", out.stderr_trimmed());
+    }
+
+    for args in [
+        &["add", "."][..],
+        &["commit", "-m", "nope"][..],
+        &["checkout", "-b", "nope"][..],
+        &["reset"][..],
+        &["stash"][..],
+        &["clean", "-n"][..],
+        &["worktree", "add", "wt-nope"][..],
+        &["branch", "nope-branch"][..],
+    ] {
+        let err = ro_host
+            .git(repo, args)
+            .expect_err(&format!("expected ReadStatus git {args:?} to be denied"));
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied for ReadStatus git {args:?}, got {err:?}"
+        );
+    }
+
+    // 2. ReadStatus + MutateWorkspace connection (no InjectPty):
+    //    mutating subcommands succeed, but command-executing flags are still denied.
+    let mut rw_client = lyrel_client::PushClient::connect(rt.state_dir()).expect("connect rw");
+    rw_client
+        .restrict_scopes(&[
+            lyrel_wire::methods::PermissionScope::ReadStatus,
+            lyrel_wire::methods::PermissionScope::MutateWorkspace,
+        ])
+        .expect("restrict to ReadStatus + MutateWorkspace");
+    let rw_host =
+        NextRemoteHost::from_push_client(HostId::from_connection_key("git-rw"), rw_client)
+            .expect("rw NextRemoteHost");
+
+    assert!(
+        rw_host
+            .git(repo, &["branch", "allowed-branch"])
+            .expect("MutateWorkspace branch creation")
+            .success()
+    );
+
+    for args in [
+        &["-c", "core.pager=cat", "status"][..],
+        &["--config-env=core.pager=PAGER", "status"][..],
+        &["--exec-path=/tmp", "status"][..],
+        &["ls-remote", "--upload-pack=echo", "."][..],
+        &["push", "--receive-pack=echo", "."][..],
+    ] {
+        let err = rw_host
+            .git(repo, args)
+            .expect_err(&format!("expected non-InjectPty git {args:?} to be denied"));
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "expected PermissionDenied for non-InjectPty git {args:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn next_remote_host_open_write_and_open_read_stream_over_bulk() {
+    let rt = LiveRuntime::spawn();
+    let work = tempfile::tempdir().unwrap();
+    let host =
+        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-stream"), rt.state_dir())
+            .expect("connect NextRemoteHost");
+
+    let target = work.path().join("streamed.bin");
+    let payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 199) as u8).collect();
+    let mut writer = host.open_write(&target).expect("open_write");
+    for chunk in payload.chunks(8192) {
+        writer.write_segment(chunk).expect("write_segment");
+    }
+    let meta = writer.commit().expect("commit");
+    assert_eq!(meta.len, payload.len() as u64);
+
+    let mut reader = host.open_read(&target).expect("open_read");
+    let mut got = Vec::new();
+    loop {
+        let chunk = reader.read_segment(16 * 1024).expect("read_segment");
+        if chunk.is_empty() {
+            break;
+        }
+        got.extend_from_slice(&chunk);
+    }
+    assert_eq!(got, payload);
+}

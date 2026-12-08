@@ -7,10 +7,9 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use base64::Engine as _;
 use lyrel_client::PushClient;
 use lyrel_foundation::core::agent_history::PastSession;
 use lyrel_foundation::host::sqlite::{
@@ -18,20 +17,19 @@ use lyrel_foundation::host::sqlite::{
 };
 use lyrel_foundation::host::{
     ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host,
-    HostId, Meta, Output, SearchHit, ShellInventory, WatchSub, WriteBaseline, guard_off_ui,
-    path as host_path,
+    HostId, HostRead, HostWrite, Meta, Output, SearchHit, ShellInventory, WatchSub, WriteBaseline,
+    guard_off_ui, path as host_path,
 };
 use lyrel_wire::file::{
     Baseline as WireBaseline, Host as WireHost, Reply as FileReply, Target, Version as WireVersion,
 };
+use lyrel_wire::host::{HostRequest, HostResponse};
 use lyrel_wire::terminal::ManagedSsh;
-use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
 
 /// A remote [`Host`] backed by a Next v4 [`PushClient`] multiplexed stream.
 pub struct NextRemoteHost {
     id: HostId,
-    client: Mutex<PushClient>,
+    client: Arc<Mutex<PushClient>>,
     os: Option<String>,
     separator: char,
     connected: AtomicBool,
@@ -39,23 +37,23 @@ pub struct NextRemoteHost {
 
 impl NextRemoteHost {
     /// Wraps an already-connected [`PushClient`], querying the remote host's OS
-    /// and path separator over the `host_info` RPC.
+    /// and path separator over [`HostRequest::HostInfo`].
     pub fn from_push_client(id: HostId, mut client: PushClient) -> io::Result<Self> {
-        let (info, _) = call_raw(&mut client, "host_info", json!({}))?;
-        let os = info
-            .get("os")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let separator = info
-            .get("separator")
-            .and_then(Value::as_str)
-            .and_then(|s| s.chars().next())
-            .unwrap_or('/');
+        let (resp, _) = call_raw(&mut client, HostRequest::HostInfo)?;
+        let info = match resp {
+            HostResponse::HostInfo(info) => info,
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unexpected host_info reply: {other:?}"),
+                ));
+            }
+        };
         Ok(Self {
             id,
-            client: Mutex::new(client),
-            os,
-            separator,
+            client: Arc::new(Mutex::new(client)),
+            os: info.os,
+            separator: info.separator,
             connected: AtomicBool::new(true),
         })
     }
@@ -104,12 +102,7 @@ impl NextRemoteHost {
         self.connected.store(false, Ordering::Release);
     }
 
-    fn rpc_json<T: DeserializeOwned>(&self, op: &str, params: Value) -> io::Result<T> {
-        let (val, _) = self.rpc(op, params)?;
-        serde_json::from_value(val).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    }
-
-    fn rpc(&self, op: &str, params: Value) -> io::Result<(Value, Option<Vec<u8>>)> {
+    fn rpc(&self, req: HostRequest) -> io::Result<(HostResponse, Option<Vec<u8>>)> {
         guard_off_ui();
         if !self.connected.load(Ordering::Acquire) {
             return Err(io::Error::new(
@@ -118,7 +111,7 @@ impl NextRemoteHost {
             ));
         }
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
-        match call_raw(&mut guard, op, params) {
+        match call_raw(&mut guard, req) {
             Ok(out) => Ok(out),
             Err(err) => {
                 if matches!(
@@ -138,14 +131,20 @@ impl NextRemoteHost {
 
 fn call_raw(
     client: &mut PushClient,
-    op: &str,
-    params: Value,
-) -> io::Result<(Value, Option<Vec<u8>>)> {
-    match client.host_rpc(op, params) {
+    req: HostRequest,
+) -> io::Result<(HostResponse, Option<Vec<u8>>)> {
+    match client.host_rpc(req) {
         Ok(Ok(pair)) => Ok(pair),
         Ok(Err(rpc_err)) => Err(rpc_err.into_io()),
         Err(err) => Err(anyhow_to_io(err)),
     }
+}
+
+fn unexpected_response(op: &str, resp: HostResponse) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("unexpected host RPC reply for `{op}`: {resp:?}"),
+    )
 }
 
 fn anyhow_to_io(err: anyhow::Error) -> io::Error {
@@ -171,6 +170,25 @@ fn pstr(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+fn save_overwrite_and_stat(client: &mut PushClient, p: &Path, bytes: Vec<u8>) -> io::Result<Meta> {
+    let target = Target {
+        host: WireHost::Runtime,
+        path: pstr(p),
+    };
+    let reply = client
+        .save_document_streamed(target, WireBaseline::Overwrite, bytes)
+        .map_err(anyhow_to_io)?;
+    match reply {
+        FileReply::Saved(_) => match call_raw(client, HostRequest::Stat { path: pstr(p) })?.0 {
+            HostResponse::Stat(meta) => Ok(meta),
+            other => Err(unexpected_response("stat", other)),
+        },
+        other => Err(io::Error::other(format!(
+            "unexpected streamed overwrite reply: {other:?}"
+        ))),
+    }
+}
+
 impl Host for NextRemoteHost {
     fn id(&self) -> HostId {
         self.id
@@ -193,45 +211,70 @@ impl Host for NextRemoteHost {
     }
 
     fn read_dir(&self, dir: &Path, root: Option<&Path>) -> io::Result<Vec<Entry>> {
-        self.rpc_json(
-            "read_dir",
-            json!({
-                "dir": pstr(dir),
-                "root": root.map(pstr),
-            }),
-        )
+        match self
+            .rpc(HostRequest::ReadDir {
+                dir: pstr(dir),
+                root: root.map(pstr),
+            })?
+            .0
+        {
+            HostResponse::ReadDir(entries) => Ok(entries),
+            other => Err(unexpected_response("read_dir", other)),
+        }
     }
 
     fn stat(&self, p: &Path) -> io::Result<Meta> {
-        self.rpc_json("stat", json!({ "path": pstr(p) }))
+        match self.rpc(HostRequest::Stat { path: pstr(p) })?.0 {
+            HostResponse::Stat(meta) => Ok(meta),
+            other => Err(unexpected_response("stat", other)),
+        }
     }
 
     fn read_file(&self, p: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-        let (_, bulk) = self.rpc(
-            "read_file",
-            json!({
-                "path": pstr(p),
-                "max_bytes": max_bytes,
-            }),
-        )?;
-        Ok(bulk.unwrap_or_default())
+        let (resp, bulk) = self.rpc(HostRequest::ReadFile {
+            path: pstr(p),
+            max_bytes,
+        })?;
+        match resp {
+            HostResponse::ReadFile { .. } => Ok(bulk.unwrap_or_default()),
+            other => Err(unexpected_response("read_file", other)),
+        }
+    }
+
+    fn open_read(&self, p: &Path) -> io::Result<Box<dyn HostRead>> {
+        let meta = self.stat(p)?;
+        if meta.is_dir {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                format!("{} is a directory", p.display()),
+            ));
+        }
+        let bytes = self.read_file(p, meta.len.max(1) + 1024)?;
+        Ok(Box::new(NextRemoteRead {
+            meta,
+            bytes,
+            offset: 0,
+        }))
+    }
+
+    fn open_write(&self, p: &Path) -> io::Result<Box<dyn HostWrite>> {
+        guard_off_ui();
+        if !self.connected.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "NextRemoteHost is disconnected",
+            ));
+        }
+        Ok(Box::new(NextRemoteWrite {
+            client: Arc::clone(&self.client),
+            path: p.to_path_buf(),
+            buf: Vec::new(),
+        }))
     }
 
     fn write_file(&self, p: &Path, bytes: &[u8]) -> io::Result<Meta> {
-        // For payloads exceeding a single control frame threshold, stream via
-        // 16 KiB `BULK` `StartSave`/`FinishSave` (Overwrite) and stat.
-        if bytes.len() > 64 * 1024 {
-            let _ = self.write_document(p, bytes, WriteBaseline::Overwrite)?;
-            return self.stat(p);
-        }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        self.rpc_json(
-            "write_file",
-            json!({
-                "path": pstr(p),
-                "bytes_b64": b64,
-            }),
-        )
+        let _ = self.write_document(p, bytes, WriteBaseline::Overwrite)?;
+        self.stat(p)
     }
 
     fn write_document(
@@ -277,42 +320,76 @@ impl Host for NextRemoteHost {
     }
 
     fn create_file_new(&self, p: &Path) -> io::Result<()> {
-        let _: Value = self.rpc_json("create_file_new", json!({ "path": pstr(p) }))?;
-        Ok(())
+        match self.rpc(HostRequest::CreateFileNew { path: pstr(p) })?.0 {
+            HostResponse::Unit => Ok(()),
+            other => Err(unexpected_response("create_file_new", other)),
+        }
     }
 
     fn create_dir(&self, p: &Path, recursive: bool) -> io::Result<()> {
-        let _: Value = self.rpc_json(
-            "create_dir",
-            json!({ "path": pstr(p), "recursive": recursive }),
-        )?;
-        Ok(())
+        match self
+            .rpc(HostRequest::CreateDir {
+                path: pstr(p),
+                recursive,
+            })?
+            .0
+        {
+            HostResponse::Unit => Ok(()),
+            other => Err(unexpected_response("create_dir", other)),
+        }
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let _: Value = self.rpc_json("rename", json!({ "from": pstr(from), "to": pstr(to) }))?;
-        Ok(())
+        match self
+            .rpc(HostRequest::Rename {
+                from: pstr(from),
+                to: pstr(to),
+            })?
+            .0
+        {
+            HostResponse::Unit => Ok(()),
+            other => Err(unexpected_response("rename", other)),
+        }
     }
 
     fn remove(&self, p: &Path, recursive: bool) -> io::Result<()> {
-        let _: Value =
-            self.rpc_json("remove", json!({ "path": pstr(p), "recursive": recursive }))?;
-        Ok(())
+        match self
+            .rpc(HostRequest::Remove {
+                path: pstr(p),
+                recursive,
+            })?
+            .0
+        {
+            HostResponse::Unit => Ok(()),
+            other => Err(unexpected_response("remove", other)),
+        }
     }
 
     fn copy_path(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let _: Value = self.rpc_json("copy_path", json!({ "from": pstr(from), "to": pstr(to) }))?;
-        Ok(())
+        match self
+            .rpc(HostRequest::CopyPath {
+                from: pstr(from),
+                to: pstr(to),
+            })?
+            .0
+        {
+            HostResponse::Unit => Ok(()),
+            other => Err(unexpected_response("copy_path", other)),
+        }
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
-        let s: String = self.rpc_json("canonicalize", json!({ "path": pstr(p) }))?;
-        Ok(PathBuf::from(s))
+        match self.rpc(HostRequest::Canonicalize { path: pstr(p) })?.0 {
+            HostResponse::Path(s) => Ok(PathBuf::from(s)),
+            other => Err(unexpected_response("canonicalize", other)),
+        }
     }
 
     fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
-        let s: String = self.rpc_json("read_link", json!({ "path": pstr(p) }))?;
-        Ok(PathBuf::from(s))
+        match self.rpc(HostRequest::ReadLink { path: pstr(p) })?.0 {
+            HostResponse::Path(s) => Ok(PathBuf::from(s)),
+            other => Err(unexpected_response("read_link", other)),
+        }
     }
 
     fn search(
@@ -323,16 +400,19 @@ impl Host for NextRemoteHost {
         max_dirs: usize,
         show_hidden: bool,
     ) -> io::Result<Vec<SearchHit>> {
-        self.rpc_json(
-            "search",
-            json!({
-                "roots": roots,
-                "query": query,
-                "limit": limit,
-                "max_dirs": max_dirs,
-                "show_hidden": show_hidden,
-            }),
-        )
+        match self
+            .rpc(HostRequest::Search {
+                roots: roots.to_vec(),
+                query: query.to_string(),
+                limit,
+                max_dirs,
+                show_hidden,
+            })?
+            .0
+        {
+            HostResponse::Search(hits) => Ok(hits),
+            other => Err(unexpected_response("search", other)),
+        }
     }
 
     fn search_content(
@@ -341,74 +421,107 @@ impl Host for NextRemoteHost {
         query: &ContentQuery,
         limits: &ContentLimits,
     ) -> io::Result<ContentResults> {
-        self.rpc_json(
-            "search_content",
-            json!({
-                "roots": roots,
-                "query": query,
-                "limits": limits,
-            }),
-        )
+        match self
+            .rpc(HostRequest::SearchContent {
+                roots: roots.to_vec(),
+                query: query.clone(),
+                limits: *limits,
+            })?
+            .0
+        {
+            HostResponse::SearchContent(results) => Ok(results),
+            other => Err(unexpected_response("search_content", other)),
+        }
     }
 
     fn repo_root(&self, p: &Path) -> io::Result<Option<PathBuf>> {
-        let root: Option<String> = self.rpc_json("repo_root", json!({ "path": pstr(p) }))?;
-        Ok(root.map(PathBuf::from))
+        match self.rpc(HostRequest::RepoRoot { path: pstr(p) })?.0 {
+            HostResponse::OptionalPath(root) => Ok(root.map(PathBuf::from)),
+            other => Err(unexpected_response("repo_root", other)),
+        }
     }
 
     fn git(&self, cwd: &Path, args: &[&str]) -> io::Result<Output> {
-        self.rpc_json(
-            "git",
-            json!({
-                "cwd": pstr(cwd),
-                "args": args,
-            }),
-        )
+        match self
+            .rpc(HostRequest::Git {
+                cwd: pstr(cwd),
+                args: args.iter().map(|s| (*s).to_string()).collect(),
+            })?
+            .0
+        {
+            HostResponse::Git(out) => Ok(out),
+            other => Err(unexpected_response("git", other)),
+        }
     }
 
     fn git_blob(&self, cwd: &Path, spec: &str, max_bytes: u64) -> io::Result<Option<Vec<u8>>> {
-        let (val, bulk) = self.rpc(
-            "git_blob",
-            json!({
-                "cwd": pstr(cwd),
-                "spec": spec,
-                "max_bytes": max_bytes,
-            }),
-        )?;
-        let present = val.get("present").and_then(Value::as_bool).unwrap_or(false);
-        if present {
-            Ok(Some(bulk.unwrap_or_default()))
-        } else {
-            Ok(None)
+        let (resp, bulk) = self.rpc(HostRequest::GitBlob {
+            cwd: pstr(cwd),
+            spec: spec.to_string(),
+            max_bytes,
+        })?;
+        match resp {
+            HostResponse::GitBlob { present: true } => Ok(Some(bulk.unwrap_or_default())),
+            HostResponse::GitBlob { present: false } => Ok(None),
+            other => Err(unexpected_response("git_blob", other)),
         }
     }
 
     fn shells(&self) -> io::Result<ShellInventory> {
-        self.rpc_json("shells", json!({}))
+        match self.rpc(HostRequest::Shells)?.0 {
+            HostResponse::Shells(inv) => Ok(inv),
+            other => Err(unexpected_response("shells", other)),
+        }
     }
 
     fn agent_environment(&self) -> io::Result<BTreeMap<String, String>> {
-        self.rpc_json("agent_environment", json!({}))
+        match self.rpc(HostRequest::AgentEnvironment)?.0 {
+            HostResponse::AgentEnvironment(env) => Ok(env),
+            other => Err(unexpected_response("agent_environment", other)),
+        }
     }
 
     fn agent_sessions(&self, directory: Option<&Path>) -> io::Result<Vec<PastSession>> {
-        self.rpc_json(
-            "agent_sessions",
-            json!({ "directory": directory.map(pstr) }),
-        )
+        match self
+            .rpc(HostRequest::AgentSessions {
+                directory: directory.map(pstr),
+            })?
+            .0
+        {
+            HostResponse::AgentSessions(values) => values
+                .into_iter()
+                .map(|v| {
+                    serde_json::from_value(v)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+                })
+                .collect(),
+            other => Err(unexpected_response("agent_sessions", other)),
+        }
     }
 
     fn resolve_executable(&self, program: &str) -> io::Result<Option<PathBuf>> {
-        let resolved: Option<String> =
-            self.rpc_json("resolve_executable", json!({ "program": program }))?;
-        Ok(resolved.map(PathBuf::from))
+        match self
+            .rpc(HostRequest::ResolveExecutable {
+                program: program.to_string(),
+            })?
+            .0
+        {
+            HostResponse::OptionalPath(resolved) => Ok(resolved.map(PathBuf::from)),
+            other => Err(unexpected_response("resolve_executable", other)),
+        }
     }
 
     fn sqlite_open(&self, path: &Path, cancel: &SqliteCancel) -> io::Result<SqliteOpened> {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json("sqlite_open", json!({ "path": pstr(path) }))
+        match self
+            .rpc(HostRequest::SqliteOpen { path: pstr(path) })?
+            .0
+        {
+            HostResponse::SqliteOpened(opened) => Ok(opened),
+            other => Err(unexpected_response("sqlite_open", other)),
+        }
     }
 
     fn sqlite_columns(
@@ -420,7 +533,16 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json("sqlite_columns", json!({ "view": view, "table": table }))
+        match self
+            .rpc(HostRequest::SqliteColumns {
+                view,
+                table: table.to_string(),
+            })?
+            .0
+        {
+            HostResponse::SqliteColumns(cols) => Ok(cols),
+            other => Err(unexpected_response("sqlite_columns", other)),
+        }
     }
 
     fn sqlite_count(
@@ -432,7 +554,16 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json("sqlite_count", json!({ "view": view, "query": query }))
+        match self
+            .rpc(HostRequest::SqliteCount {
+                view,
+                query: query.clone(),
+            })?
+            .0
+        {
+            HostResponse::SqliteCount(count) => Ok(count),
+            other => Err(unexpected_response("sqlite_count", other)),
+        }
     }
 
     fn sqlite_page(
@@ -444,7 +575,16 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json("sqlite_page", json!({ "view": view, "query": query }))
+        match self
+            .rpc(HostRequest::SqlitePage {
+                view,
+                query: query.clone(),
+            })?
+            .0
+        {
+            HostResponse::SqlitePage(page) => Ok(page),
+            other => Err(unexpected_response("sqlite_page", other)),
+        }
     }
 
     fn sqlite_value(
@@ -457,23 +597,21 @@ impl Host for NextRemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        self.rpc_json(
-            "sqlite_value",
-            json!({
-                "view": view,
-                "query": query,
-                "cell": {
-                    "row": cell.row,
-                    "column": cell.column,
-                    "offset": cell.offset,
-                    "max_bytes": cell.max_bytes,
-                },
-            }),
-        )
+        match self
+            .rpc(HostRequest::SqliteValue {
+                view,
+                query: query.clone(),
+                cell,
+            })?
+            .0
+        {
+            HostResponse::SqliteValue(value) => Ok(value),
+            other => Err(unexpected_response("sqlite_value", other)),
+        }
     }
 
     fn sqlite_close(&self, view: u64) {
-        let _ = self.rpc("sqlite_close", json!({ "view": view }));
+        let _ = self.rpc(HostRequest::SqliteClose { view });
     }
 
     fn watch(&self, _dirs: &[PathBuf]) -> io::Result<WatchSub> {
@@ -482,5 +620,51 @@ impl Host for NextRemoteHost {
             io::ErrorKind::Unsupported,
             "file watching over NextRemoteHost is not yet enabled",
         ))
+    }
+}
+
+struct NextRemoteRead {
+    meta: Meta,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+impl HostRead for NextRemoteRead {
+    fn meta(&self) -> Meta {
+        self.meta
+    }
+
+    fn read_segment(&mut self, max_bytes: u64) -> io::Result<Vec<u8>> {
+        if self.offset >= self.bytes.len() {
+            return Ok(Vec::new());
+        }
+        let take = usize::try_from(max_bytes)
+            .unwrap_or(usize::MAX)
+            .min(self.bytes.len() - self.offset);
+        let chunk = self.bytes[self.offset..self.offset + take].to_vec();
+        self.offset += take;
+        Ok(chunk)
+    }
+}
+
+struct NextRemoteWrite {
+    client: Arc<Mutex<PushClient>>,
+    path: PathBuf,
+    buf: Vec<u8>,
+}
+
+impl HostWrite for NextRemoteWrite {
+    fn write_segment(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>) -> io::Result<Meta> {
+        let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        save_overwrite_and_stat(&mut guard, &self.path, self.buf)
+    }
+
+    fn cancel(self: Box<Self>) {
+        // Uncommitted buffer is simply dropped without touching the remote path.
     }
 }

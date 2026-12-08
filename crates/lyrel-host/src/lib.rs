@@ -15,22 +15,31 @@ use std::sync::OnceLock;
 
 pub use lyrel_foundation::host::*;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "native-backends", any(test, feature = "test-support")))]
 pub mod conformance;
 
+#[cfg(feature = "native-backends")]
 pub mod disk;
+#[cfg(feature = "native-backends")]
 pub mod install;
+#[cfg(feature = "native-backends")]
 pub mod local;
+#[cfg(feature = "native-backends")]
 pub mod lyrel_usage;
+#[cfg(feature = "native-backends")]
 pub mod metrics;
 pub mod next_remote;
+#[cfg(feature = "native-backends")]
 pub mod sftp;
+#[cfg(feature = "native-backends")]
 pub mod sqlite;
+#[cfg(feature = "native-backends")]
 pub mod ssh_forward;
 #[cfg(feature = "remote-install")]
 pub mod ssh_verify;
 
 pub use next_remote::NextRemoteHost;
+#[cfg(feature = "native-backends")]
 pub use sftp::{RusshSftpTransport, SftpDirEntry, SftpHost, SftpTransport};
 
 /// Process-unique host sampler instance identifier (replaces legacy daemon
