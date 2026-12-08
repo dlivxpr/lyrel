@@ -30,7 +30,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSImage, NSResponder,
+    NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey, NSImage,
     NSView,
 };
 use objc2_foundation::{
@@ -145,21 +145,6 @@ impl Host {
         self.webview.setHidden(!visible);
     }
 
-    pub fn focus(&mut self) {
-        if let Some(window) = self.webview.window() {
-            let responder: &NSResponder = &self.webview;
-            let _ = window.makeFirstResponder(Some(responder));
-        }
-    }
-
-    pub fn has_focus(&self) -> bool {
-        self.webview
-            .window()
-            .and_then(|window| window.firstResponder())
-            .and_then(|responder| responder.downcast::<NSView>().ok())
-            .is_some_and(|view| view.isDescendantOf(&self.webview))
-    }
-
     pub fn command(&mut self, command: BrowserCommand) -> Result<(), BrowserSurfaceError> {
         if self.shared.borrow().closed {
             return Err(BrowserSurfaceError::Platform(
@@ -190,9 +175,6 @@ impl Host {
                 // Native WKWebView find / isolated WKContentWorld picker follow-up.
             }
             BrowserCommand::Navigate { url } => load(&self.webview, &url)?,
-            BrowserCommand::SetRouteGuard { guard } => {
-                self.shared.borrow_mut().guard = guard;
-            }
             BrowserCommand::Capture { request } => {
                 let configuration: Retained<WKSnapshotConfiguration> = unsafe {
                     WKSnapshotConfiguration::new(MainThreadMarker::new().ok_or_else(|| {

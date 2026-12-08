@@ -25,8 +25,8 @@ use lyrel_foundation::core::git::log::{
 };
 use lyrel_foundation::core::git::ops::{GitOp, PullMode, run_op};
 use lyrel_foundation::core::git::status::{
-    DecoStatus, EntryKind, HeadState, RepoPath, StatusEntry, StatusIndex, StatusProbe,
-    WorkingTreeStatus, probe_status,
+    DecoStatus, HeadState, RepoPath, StatusEntry, StatusIndex, StatusProbe, WorkingTreeStatus,
+    probe_status,
 };
 use lyrel_foundation::host::SharedHost;
 use lyrel_ui_base::dialog::confirm_answers;
@@ -79,11 +79,6 @@ impl ScmEntry {
 
     pub(crate) fn is_staged(&self) -> bool {
         !self.is_conflicted() && self.index_status != ' ' && self.index_status != '?'
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn is_unstaged(&self) -> bool {
-        !self.is_conflicted() && (self.worktree_status != ' ' || self.index_status == '?')
     }
 }
 
@@ -216,7 +211,6 @@ pub(crate) struct ScmPanel {
     on_open_diff_state: Option<OpenDiffStateHandler>,
 }
 
-#[allow(dead_code)]
 impl ScmPanel {
     pub(crate) fn new(
         host: SharedHost,
@@ -378,14 +372,6 @@ impl ScmPanel {
         &self.branches
     }
 
-    pub(crate) fn upstream(&self) -> Option<&str> {
-        self.upstream.as_deref()
-    }
-
-    pub(crate) fn ahead_behind(&self) -> Option<(u32, u32)> {
-        self.ahead_behind
-    }
-
     pub(crate) fn repo_root(&self) -> Option<&Path> {
         self.repo_root.as_deref()
     }
@@ -394,10 +380,6 @@ impl ScmPanel {
     /// so `FileTreePanel` can render Git decorations and colors.
     pub(crate) fn status_by_path(&self) -> BTreeMap<String, char> {
         self.status_by_path_map.clone()
-    }
-
-    pub(crate) fn status_index(&self) -> Option<Arc<StatusIndex>> {
-        self.status_index.clone()
     }
 
     pub(crate) fn repo_name(&self) -> Option<String> {
@@ -412,6 +394,7 @@ impl ScmPanel {
         (self.added_lines, self.removed_lines)
     }
 
+    #[cfg(test)]
     pub(crate) fn entries(&self) -> &[ScmEntry] {
         &self.entries
     }
@@ -483,6 +466,7 @@ impl ScmPanel {
     }
 
     /// Synchronous snapshot helper preserved for unit tests.
+    #[cfg(test)]
     pub(crate) fn reload_sync(&mut self) {
         let host = self.host.clone();
         let cwd = self.cwd.clone();
@@ -867,39 +851,6 @@ impl ScmPanel {
         Ok(())
     }
 
-    pub(crate) fn create_branch(
-        &mut self,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let root = self.require_repo_root()?;
-        let host = self.host.clone();
-        let head = self.head.clone();
-        let branch_name = name.trim().to_string();
-        crate::ui::off_ui_thread(move || {
-            run_op(
-                &*host,
-                &root,
-                &GitOp::CreateBranch {
-                    name: branch_name,
-                    start: None,
-                    checkout: true,
-                },
-                &head,
-            )
-            .map_err(|e| anyhow::anyhow!("{}", e.detail))
-        })?;
-        self.branch_picker_open = false;
-        self.branch_create_mode = false;
-        self.status_message = Some(if is_zh() {
-            format!("已创建并切换到分支 {name}")
-        } else {
-            format!("Created and switched to {name}")
-        });
-        self.refresh_after_sync_call(cx);
-        Ok(())
-    }
-
     pub(crate) fn fetch(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let root = self.require_repo_root()?;
         let host = self.host.clone();
@@ -942,32 +893,6 @@ impl ScmPanel {
         Ok(())
     }
 
-    pub(crate) fn discard_path(
-        &mut self,
-        path: &str,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let root = self.require_repo_root()?;
-        let host = self.host.clone();
-        let head = self.head.clone();
-        let is_untracked = self
-            .entries
-            .iter()
-            .find(|e| e.path == path)
-            .is_some_and(ScmEntry::is_untracked);
-        let rp = RepoPath::from_bytes(path.as_bytes());
-        crate::ui::off_ui_thread(move || {
-            if is_untracked {
-                discard_paths_on_host(&host, &root, &head, &[], &[rp])
-            } else {
-                discard_paths_on_host(&host, &root, &head, std::slice::from_ref(&rp), &[])
-                    .or_else(|_| discard_paths_on_host(&host, &root, &head, &[], &[rp]))
-            }
-        })?;
-        self.refresh_after_sync_call(cx);
-        Ok(())
-    }
-
     pub(crate) fn push(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let root = self.require_repo_root()?;
         let host = self.host.clone();
@@ -1000,6 +925,7 @@ impl ScmPanel {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn stage_path(&mut self, path: &str, cx: &mut Context<Self>) -> anyhow::Result<()> {
         let root = self.require_repo_root()?;
         let host = self.host.clone();
@@ -1014,24 +940,7 @@ impl ScmPanel {
         Ok(())
     }
 
-    pub(crate) fn unstage_path(
-        &mut self,
-        path: &str,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let root = self.require_repo_root()?;
-        let host = self.host.clone();
-        let head = self.head.clone();
-        let rp = RepoPath::from_bytes(path.as_bytes());
-        crate::ui::off_ui_thread(move || {
-            run_op(&*host, &root, &GitOp::Unstage { paths: vec![rp] }, &head)
-                .map_err(|e| anyhow::anyhow!("{}", e.detail))
-        })?;
-        self.status_message = Some(format!("Unstaged {path}"));
-        self.refresh_after_sync_call(cx);
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn commit(
         &mut self,
         message: &str,
@@ -1072,53 +981,7 @@ impl ScmPanel {
         Ok(())
     }
 
-    pub(crate) fn commit_smart(
-        &mut self,
-        message: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let staged_count = self.entries.iter().filter(|e| e.is_staged()).count();
-        if staged_count == 0 && !self.amend_mode {
-            self.stage_all(cx)?;
-        }
-        if self.amend_mode {
-            let trimmed = message.trim().to_string();
-            let root = self.require_repo_root()?;
-            let repo_key = root.clone();
-            let host = self.host.clone();
-            let head = self.head.clone();
-            crate::ui::off_ui_thread(move || {
-                run_op(
-                    &*host,
-                    &root,
-                    &GitOp::Commit {
-                        message: trimmed,
-                        amend: true,
-                        signoff: false,
-                        no_verify: false,
-                        all: false,
-                    },
-                    &head,
-                )
-                .map_err(|e| anyhow::anyhow!("{}", e.detail))
-            })?;
-            self.amend_mode = false;
-            self.drafts_by_repo.remove(&repo_key);
-            self.commit_input.update(cx, |input, cx| {
-                input.set_value(String::new(), window, cx);
-            });
-            self.status_message = Some(if is_zh() {
-                "已追加修改上次提交".into()
-            } else {
-                "Amended previous commit".into()
-            });
-            self.refresh_after_sync_call(cx);
-            return Ok(());
-        }
-        self.commit(message, window, cx)
-    }
-
+    #[cfg(test)]
     pub(crate) fn load_diff_pair(
         &self,
         rel_path: &str,
@@ -1135,37 +998,6 @@ impl ScmPanel {
                 old_bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
                 new_bytes.map(|b| String::from_utf8_lossy(&b).into_owned()),
             )
-        })
-    }
-
-    /// Loads old/new text across **ALL** changed files in `hash` (fixing the old
-    /// `.lines().next()` bug that discarded every file after the first).
-    pub(crate) fn load_commit_diff(&self, hash: &str) -> (String, String) {
-        let Some(root) = self.repo_root.clone() else {
-            return (String::new(), String::new());
-        };
-        let host = self.host.clone();
-        let rev = hash.to_string();
-        crate::ui::off_ui_thread(move || {
-            let entries = load_all_commit_diff_entries(&host, &root, &rev, None);
-            if entries.len() == 1 {
-                let only = &entries[0];
-                return (only.original_text.clone(), only.modified_text.clone());
-            }
-            let mut all_old = String::new();
-            let mut all_new = String::new();
-            for entry in &entries {
-                if !all_old.is_empty() || !all_new.is_empty() {
-                    all_old.push('\n');
-                    all_new.push('\n');
-                }
-                let banner = format!("// ── {} ({}) ──\n", entry.file_path, entry.status_badge);
-                all_old.push_str(&banner);
-                all_old.push_str(&entry.original_text);
-                all_new.push_str(&banner);
-                all_new.push_str(&entry.modified_text);
-            }
-            (all_old, all_new)
         })
     }
 
@@ -3505,7 +3337,6 @@ impl Render for ScmPanel {
     }
 }
 
-#[allow(dead_code)]
 impl ScmPanel {
     fn confirm_and_discard_subset(
         &mut self,
@@ -3619,22 +3450,6 @@ impl ScmPanel {
                 .into_any_element(),
         )
     }
-}
-
-/// Returns the current git branch for `cwd` through `Host::git`, if `cwd` lies
-/// inside a repository.
-#[allow(dead_code)]
-pub(crate) fn probe_branch(host: &SharedHost, cwd: &Path) -> Option<String> {
-    let host = host.clone();
-    let cwd = cwd.to_path_buf();
-    crate::ui::off_ui_thread(move || {
-        let root = host.repo_root(&cwd).ok().flatten()?;
-        host.git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .ok()
-            .filter(|o| o.success())
-            .map(|o| o.stdout_trimmed())
-            .filter(|b| !b.is_empty())
-    })
 }
 
 // ── Background Host Snapshot & Diff Helpers ─────────────────────────────────
@@ -3821,17 +3636,6 @@ fn load_working_diff_bytes(
         host.read_file(&full, MAX_DIFF_BLOB_BYTES).ok()
     };
     (old_bytes, new_bytes)
-}
-
-#[allow(dead_code)]
-fn load_all_commit_diff_entries(
-    host: &SharedHost,
-    root: &Path,
-    rev: &str,
-    files_hint: Option<Vec<CommitFile>>,
-) -> Vec<DiffFileEntry> {
-    let parent = load_commit(&**host, root, rev).and_then(|c| c.parents.first().cloned());
-    load_all_commit_diff_entries_with_parent(host, root, rev, parent.as_deref(), files_hint)
 }
 
 fn load_all_commit_diff_entries_with_parent(
@@ -4306,9 +4110,6 @@ fn parse_numstat(output: &str) -> (usize, usize) {
     }
     (added, removed)
 }
-
-#[allow(dead_code)]
-fn _keep_entry_kind_ref(_: EntryKind) {}
 
 #[cfg(test)]
 mod tests {

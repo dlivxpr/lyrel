@@ -1933,7 +1933,7 @@ struct PackageOffer {
 }
 
 impl PackageOffer {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     fn plain(name: String) -> Self {
         Self {
             name,

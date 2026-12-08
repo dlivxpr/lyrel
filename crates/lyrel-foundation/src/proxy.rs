@@ -135,7 +135,7 @@ fn target_scheme(target_url: &str) -> &str {
         .unwrap_or("http")
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn normalize_proxy_addr(addr: &str) -> String {
     if addr.contains("://") {
         addr.to_string()
@@ -157,7 +157,7 @@ fn normalize_proxy_addr(addr: &str) -> String {
 ///
 /// Deliberately outside the `windows` module so the parsing is compiled and
 /// tested on every host, not just the Windows CI runner.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn parse_windows_proxy_server(server: &str, target_scheme: &str) -> Option<String> {
     if !server.contains('=') {
         let server = server.trim();

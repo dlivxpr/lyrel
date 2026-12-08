@@ -64,7 +64,7 @@ use crate::ui::right_panel::{
 };
 use crate::ui::scm::ScmPanel;
 use crate::ui::search::GlobalSearchPanel;
-use crate::ui::settings::{SettingsSection, SettingsView};
+use crate::ui::settings::SettingsSection;
 use crate::ui::sftp::SftpPanel;
 use crate::ui::shell_layout::ShellLayoutRuntime;
 use crate::ui::ssh_connect::SshConnectPanel;
@@ -244,8 +244,6 @@ fn effective_agent_launch_command(agent: CLIAgent, cfg: &Config) -> String {
 pub struct LyrelApp {
     focus: FocusHandle,
     workspace: WorkspaceId,
-    #[allow(dead_code)]
-    workspace_uuid: Uuid,
     workspace_name: String,
     route: Route,
     route_label: String,
@@ -279,8 +277,6 @@ pub struct LyrelApp {
     insights: Entity<InsightsPanel>,
     sidebar_browser: Entity<BrowserView>,
     editor: Entity<EditorPanelState>,
-    #[allow(dead_code)]
-    settings: Entity<SettingsView>,
     palette: Entity<CommandPalette>,
     switcher: Entity<WorkspaceSwitcher>,
     status_clock: Entity<Clock>,
@@ -482,7 +478,7 @@ impl LyrelApp {
         let _ = cx;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn for_workspace_at(
         workspace: WorkspaceId,
         cwd: Option<PathBuf>,
@@ -1022,8 +1018,6 @@ impl LyrelApp {
             view
         });
 
-        let settings = cx.new(|_| SettingsView::new(SettingsSection::General));
-
         let weak_palette = weak_self.clone();
         let palette = cx.new(|cx| {
             let mut p = CommandPalette::new(window, cx);
@@ -1234,7 +1228,6 @@ impl LyrelApp {
         let app = Self {
             focus: cx.focus_handle(),
             workspace,
-            workspace_uuid,
             workspace_name,
             route,
             route_label,
@@ -1276,7 +1269,6 @@ impl LyrelApp {
             insights,
             sidebar_browser,
             editor,
-            settings,
             palette,
             switcher,
             status_clock,
@@ -1378,11 +1370,6 @@ impl LyrelApp {
             }
             true
         });
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_active_host(&mut self, host: SharedHost, cx: &mut Context<Self>) {
-        self.set_active_host_with_key(None, host, cx);
     }
 
     pub(crate) fn set_active_host_with_key(
@@ -3645,6 +3632,7 @@ impl LyrelApp {
                 self.open_right_tool(RightPanelTab::Files, cx);
             }
             PaletteCommand::ToggleScm => self.open_right_tool(RightPanelTab::Scm, cx),
+            #[cfg(test)]
             PaletteCommand::ToggleSearch => {
                 self.files_search_mode = true;
                 self.open_right_tool(RightPanelTab::Files, cx);

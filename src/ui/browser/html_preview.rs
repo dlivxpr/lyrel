@@ -8,8 +8,6 @@
 //! All filesystem checks, canonicalization, and reads go through [`SharedHost`]
 //! — this module never touches `std::fs` directly.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,7 +17,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use lyrel_foundation::core::web::is_html_preview_path;
-use lyrel_ui_base::host_ops::{HostId, SharedHost};
+#[cfg(test)]
+use lyrel_ui_base::host_ops::HostId;
+use lyrel_ui_base::host_ops::SharedHost;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 
 /// Maximum number of external system-browser mounts kept alive simultaneously.
@@ -93,10 +93,14 @@ impl HtmlPreviewService {
         let entry = MountEntry {
             token: token.clone(),
             host,
+            #[cfg(test)]
             host_id: resolved.host_id,
+            #[cfg(test)]
             separator: resolved.separator,
+            #[cfg(test)]
             canonical_file: resolved.canonical_file.clone(),
             canonical_root: resolved.canonical_root.clone(),
+            #[cfg(test)]
             entry_name: resolved.entry_name.clone(),
         };
 
@@ -116,10 +120,13 @@ impl HtmlPreviewService {
             service: Arc::clone(&self.inner),
             token,
             url,
+            #[cfg(test)]
             origin,
+            #[cfg(test)]
             canonical_file: resolved.canonical_file,
+            #[cfg(test)]
             canonical_root: resolved.canonical_root,
-            host_id: resolved.host_id,
+            #[cfg(test)]
             separator: resolved.separator,
         })
     }
@@ -130,6 +137,7 @@ impl HtmlPreviewService {
     /// the most-recently-used slot, and evicts the least-recently-used entry
     /// when exceeding [`EXTERNAL_MOUNT_CAP`].
     /// Must run off the UI thread because it performs blocking [`Host`] I/O.
+    #[cfg(test)]
     pub(crate) fn mount_external(&self, host: SharedHost, html_file: &Path) -> io::Result<String> {
         let resolved = resolve_mount_target(&host, html_file)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -174,6 +182,7 @@ impl HtmlPreviewService {
 
     /// Immediately removes every in-app and external mount belonging to
     /// `host_id` and stops the listener if no active mounts remain.
+    #[cfg(test)]
     pub(crate) fn purge_host(&self, host_id: HostId) {
         let stopped = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -192,10 +201,13 @@ pub(crate) struct HtmlPreviewMount {
     service: Arc<Mutex<ServiceInner>>,
     token: String,
     url: String,
+    #[cfg(test)]
     origin: String,
+    #[cfg(test)]
     canonical_file: PathBuf,
+    #[cfg(test)]
     canonical_root: PathBuf,
-    host_id: HostId,
+    #[cfg(test)]
     separator: char,
 }
 
@@ -204,26 +216,20 @@ impl HtmlPreviewMount {
         &self.url
     }
 
+    #[cfg(test)]
     pub(crate) fn origin(&self) -> &str {
         &self.origin
     }
 
-    pub(super) fn has_origin(&self, url: &str) -> bool {
-        url.strip_prefix(&self.origin)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-    }
-
+    #[cfg(test)]
     pub(crate) fn canonical_file(&self) -> &Path {
         &self.canonical_file
-    }
-
-    pub(crate) fn host_id(&self) -> HostId {
-        self.host_id
     }
 
     /// Translates a surface URL on this mount's `/p/{token}/...` prefix back to
     /// a clean Host path string so internal loopback URLs never leak into the
     /// address bar.
+    #[cfg(test)]
     pub(crate) fn display_path_for_url(&self, url: &str) -> Option<String> {
         let stripped = strip_query_and_fragment(url);
         let raw_rel = stripped
@@ -263,6 +269,7 @@ struct ServiceInner {
     server: Option<RunningServer>,
     in_app: HashMap<String, MountEntry>,
     external: Vec<MountEntry>,
+    #[cfg(test)]
     external_cap: usize,
 }
 
@@ -273,11 +280,12 @@ impl Default for ServiceInner {
 }
 
 impl ServiceInner {
-    fn with_external_cap(external_cap: usize) -> Self {
+    fn with_external_cap(#[allow(unused_variables)] external_cap: usize) -> Self {
         Self {
             server: None,
             in_app: HashMap::new(),
             external: Vec::new(),
+            #[cfg(test)]
             external_cap,
         }
     }
@@ -349,16 +357,23 @@ impl RunningServer {
 struct MountEntry {
     token: String,
     host: SharedHost,
+    #[cfg(test)]
     host_id: HostId,
+    #[cfg(test)]
     separator: char,
+    #[cfg(test)]
     canonical_file: PathBuf,
     canonical_root: PathBuf,
+    #[cfg(test)]
     entry_name: String,
 }
 
 struct ResolvedMount {
+    #[cfg(test)]
     host_id: HostId,
+    #[cfg(test)]
     separator: char,
+    #[cfg(test)]
     canonical_file: PathBuf,
     canonical_root: PathBuf,
     entry_name: String,
@@ -400,8 +415,11 @@ fn resolve_mount_target(host: &SharedHost, html_file: &Path) -> io::Result<Resol
         ));
     }
     Ok(ResolvedMount {
+        #[cfg(test)]
         host_id: host.id(),
+        #[cfg(test)]
         separator: sep,
+        #[cfg(test)]
         canonical_file,
         canonical_root,
         entry_name,
@@ -416,6 +434,7 @@ fn mint_token() -> String {
     )
 }
 
+#[cfg(test)]
 fn mount_url(addr: SocketAddr, token: &str, entry_name: &str) -> String {
     let encoded_name = percent_encoding::utf8_percent_encode(entry_name, SEGMENT_ENCODE_SET);
     format!("http://{addr}/p/{token}/{encoded_name}")
@@ -777,6 +796,7 @@ fn is_within_root(target: &Path, root: &Path, sep: char) -> bool {
         .all(|(r, t)| segments_equal(r, t, sep))
 }
 
+#[cfg(test)]
 fn same_host_path(a: &Path, b: &Path, sep: char) -> bool {
     let a_raw = a.to_string_lossy();
     let b_raw = b.to_string_lossy();

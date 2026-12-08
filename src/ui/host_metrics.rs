@@ -203,14 +203,6 @@ impl HostMetricsSampler {
         crate::ui::off_ui_thread(move || host.host_end_process(target).map(|_| ()))
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn host(&self) -> SharedHost {
-        self.host
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| lyrel_host::local::shared())
-    }
-
     pub(crate) fn snapshot(&self) -> &MetricsSnapshot {
         &self.snapshot
     }

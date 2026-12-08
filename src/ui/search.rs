@@ -253,12 +253,12 @@ impl GlobalSearchPanel {
         cx.notify();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn results(&self) -> &[SearchResultRow] {
         &self.results
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn pending_dirty_replace(&self) -> Option<&PendingDirtyReplace> {
         self.pending_dirty_replace.as_ref()
     }
@@ -478,7 +478,7 @@ impl GlobalSearchPanel {
         .detach();
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn run_search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.results.clear();
         self.truncated = false;
@@ -526,12 +526,6 @@ impl GlobalSearchPanel {
             .update(cx, |inp, cx| inp.set_value(replace.to_string(), window, cx));
         self.show_replace = true;
         self.run_search(query, cx);
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn set_regex_for_test(&mut self, regex: bool) {
-        self.regex = regex;
     }
 }
 

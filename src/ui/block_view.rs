@@ -183,11 +183,6 @@ impl DraftStore {
         self.set_file_draft(host_id, path, content, dirty);
     }
 
-    pub(crate) fn dirty_draft_count(&self) -> usize {
-        self.file_drafts.values().filter(|d| d.dirty).count()
-            + self.untitled_drafts.values().filter(|d| d.dirty).count()
-    }
-
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
         let key = (normalize_draft_host_key(host_id), path.to_owned());
         self.dirty_index
@@ -216,12 +211,14 @@ impl DraftStore {
 
 /// Strictly client-local per-window view state that is never synced to
 /// `lyrel-runtime` or overwritten by remote roaming layout events.
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientLocalViewState {
     pub(crate) focused_block: Option<BlockId>,
+    #[cfg(test)]
     pub(crate) scroll_offsets: BTreeMap<BlockId, f32>,
+    #[cfg(test)]
     pub(crate) selections: BTreeMap<BlockId, (usize, usize)>,
+    #[cfg(test)]
     pub(crate) folded_ranges: BTreeMap<BlockId, Vec<(usize, usize)>>,
     pub(crate) drafts: DraftStore,
 }
@@ -286,11 +283,6 @@ impl ClientLocalViewState {
     ) {
         self.drafts
             .migrate_untitled_to_path(workspace_id, block_id, host_id, path, content, dirty);
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn dirty_draft_count(&self) -> usize {
-        self.drafts.dirty_draft_count()
     }
 
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
@@ -1133,7 +1125,7 @@ impl BlockView {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, Option<&str>)> {
         match self {
             Self::Code {
@@ -1162,7 +1154,7 @@ impl BlockView {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn code_text(&self, cx: &App) -> Option<String> {
         match self {
             Self::Code {
@@ -1236,7 +1228,6 @@ pub(crate) struct RoamingWorkspace {
     plugin_events_rx: Option<smol::channel::Receiver<(BlockId, String, Value)>>,
 }
 
-#[allow(dead_code)]
 impl RoamingWorkspace {
     pub(crate) fn new(
         workspace_id: WorkspaceId,
@@ -1305,6 +1296,7 @@ impl RoamingWorkspace {
         self.on_scm_refresh = Some(handler);
     }
 
+    #[cfg(test)]
     pub(crate) fn has_pending_terminal_ops(&self) -> bool {
         !self.pending_terminal_ops.is_empty()
     }
@@ -1592,6 +1584,7 @@ impl RoamingWorkspace {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn open_local_path(
         &mut self,
         path: PathBuf,
@@ -1601,6 +1594,7 @@ impl RoamingWorkspace {
         self.open_path_on_host(Some("local".into()), path, window, cx);
     }
 
+    #[cfg(test)]
     pub(crate) fn open_path_on_host(
         &mut self,
         host_id: Option<HostId>,
@@ -1770,22 +1764,6 @@ impl RoamingWorkspace {
             .cloned()
     }
 
-    pub(crate) fn open_diff_block(
-        &mut self,
-        path: impl Into<String>,
-        staged: bool,
-        original_text: Option<String>,
-        modified_text: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> BlockId {
-        let mut diff = DiffBlock::new(path);
-        diff.staged = staged;
-        diff.original_text = original_text;
-        diff.modified_text = modified_text;
-        self.insert_block(Block::Diff(diff), WireAxis::Horizontal, 5000, window, cx)
-    }
-
     /// Opens or focuses a rich AST / multimodal `BlockView::Diff` block inside the
     /// workspace canvas (replacing legacy `diff_overlay.rs`) and persists the block
     /// to `lyrel-runtime`.
@@ -1856,15 +1834,6 @@ impl RoamingWorkspace {
         }
         cx.notify();
         block_id
-    }
-
-    pub(crate) fn open_new_terminal(
-        &mut self,
-        axis: WireAxis,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> BlockId {
-        self.open_new_terminal_with_shell(axis, None, None, window, cx)
     }
 
     pub(crate) fn close_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) -> bool {
@@ -2487,14 +2456,6 @@ impl RoamingWorkspace {
         block_id
     }
 
-    pub(crate) fn route(&self) -> &Route {
-        &self.route
-    }
-
-    pub(crate) fn state_dir(&self) -> Option<&std::path::Path> {
-        self.state_dir.as_deref()
-    }
-
     fn insert_block(
         &mut self,
         block: Block,
@@ -2897,6 +2858,7 @@ impl RoamingWorkspace {
     /// Persists an untitled or file-backed `Block::Code` / `Block::Markdown` to
     /// `target_path`, commits `path: Some(saved_path)` via `MutateWorkspace`,
     /// and migrates any untitled `(WorkspaceId, BlockId)` draft key.
+    #[cfg(test)]
     pub(crate) fn save_block_as(
         &mut self,
         block_id: BlockId,
@@ -3115,6 +3077,7 @@ impl RoamingWorkspace {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn layout(&self) -> &WorkspaceLayout {
         &self.layout
     }
@@ -3127,6 +3090,7 @@ impl RoamingWorkspace {
         &self.local
     }
 
+    #[cfg(test)]
     pub(crate) fn local_mut(&mut self) -> &mut ClientLocalViewState {
         &mut self.local
     }

@@ -5,7 +5,7 @@
 //! beside the desktop executable under `server/` (or in `LYREL_BUNDLED_SERVER_DIR`).
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{InstallError, LoadedBinary, ServerBinarySource};
 
@@ -132,6 +132,3 @@ impl ServerBinarySource for BundledNextBinary {
         })
     }
 }
-
-#[allow(dead_code)]
-fn _assert_path(_: &Path) {}

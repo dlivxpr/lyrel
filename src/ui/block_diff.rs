@@ -202,8 +202,6 @@ pub(crate) enum RichDiffPayload {
     Text,
     Svg {
         visual: Option<RenderedPictureDiff>,
-        #[allow(dead_code)]
-        failure_note: Option<String>,
     },
     Picture(RenderedPictureDiff),
     Container(Box<ContentContainer>),
@@ -352,14 +350,8 @@ impl DiffFileEntry {
                 orig_str,
                 mod_str,
             );
-            let (visual, failure_note) = match visual_res {
-                Ok(pic) => (Some(render_picture(&pic)), None),
-                Err(fail) => (None, Some(format!("{fail:?}"))),
-            };
-            entry.payload = RichDiffPayload::Svg {
-                visual,
-                failure_note,
-            };
+            let visual = visual_res.ok().map(|pic| render_picture(&pic));
+            entry.payload = RichDiffPayload::Svg { visual };
             return entry;
         }
 
@@ -404,7 +396,6 @@ impl DiffFileEntry {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct DiffBlockViewState {
     pub(crate) repo_root: PathBuf,
@@ -414,15 +405,9 @@ pub(crate) struct DiffBlockViewState {
     pub(crate) file_path: String,
     pub(crate) staged: bool,
     pub(crate) status_badge: char,
-    pub(crate) language: Option<&'static str>,
     pub(crate) original_text: String,
     pub(crate) modified_text: String,
     pub(crate) hunks: Vec<DiffHunk>,
-    pub(crate) added: usize,
-    pub(crate) removed: usize,
-    pub(crate) structural_changes: usize,
-    pub(crate) magnitude_label: Option<String>,
-    pub(crate) structured_ops: Vec<StructuredChangeItem>,
     pub(crate) collapsed: bool,
 }
 
@@ -474,8 +459,6 @@ impl DiffBlockViewState {
                 String::new(),
             )
         });
-        let total_added: usize = files.iter().map(|f| f.added).sum();
-        let total_removed: usize = files.iter().map(|f| f.removed).sum();
         Self {
             repo_root,
             commit_title,
@@ -484,15 +467,9 @@ impl DiffBlockViewState {
             file_path: primary.file_path,
             staged: primary.staged,
             status_badge: primary.status_badge,
-            language: primary.language,
             original_text: primary.original_text,
             modified_text: primary.modified_text,
             hunks: primary.hunks,
-            added: total_added,
-            removed: total_removed,
-            structural_changes: primary.structural_changes,
-            magnitude_label: primary.magnitude_label,
-            structured_ops: primary.structured_ops,
             collapsed: false,
         }
     }

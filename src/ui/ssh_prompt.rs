@@ -94,21 +94,11 @@ impl SshPromptModal {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn prompt(&self) -> &SshAuthPrompt {
-        &self.prompt
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn remember(&self) -> bool {
-        self.remember
-    }
-
     pub(crate) fn toggle_remember(&mut self) {
         self.remember = !self.remember;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn first_input(&self) -> Option<&Entity<InputState>> {
         self.inputs.first()
     }

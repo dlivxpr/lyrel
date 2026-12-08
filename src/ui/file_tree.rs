@@ -257,12 +257,7 @@ impl FileTreePanel {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn visible_paths(&self) -> Vec<PathBuf> {
         self.rows.iter().map(|r| r.path.clone()).collect()
     }

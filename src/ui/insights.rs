@@ -40,10 +40,8 @@ use lyrel_insights::github::{
     ListQuery, PrFile, PullInfo, Readiness, ReviewState, Reviewer, StateFilter, TokenSource,
     Transport, api, readiness, token,
 };
-use lyrel_insights::skills::{ScanRequest, scan as scan_skills};
-use lyrel_insights::statistics::{Period, pricing};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-use lyrel_insights::usage::providers::Provider;
+#[cfg(test)]
+use lyrel_insights::statistics::pricing;
 use lyrel_ui_base::config::Config;
 use lyrel_ui_base::external_link::{ExternalLinkSource, open_external_link};
 use lyrel_ui_base::i18n::{L10nKey, current_language_code, t, t_fmt, t_plural};
@@ -67,21 +65,6 @@ const COMMENTS_FOLD_AT: usize = 8;
 const COMMENTS_KEPT_LATEST: usize = 4;
 const PREFETCH_PR_LIMIT: usize = 8;
 const UNSAFE_MARKDOWN_BLOCK: &str = "lyrel-github-unsafe-block";
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum InsightsTab {
-    #[default]
-    GitHub,
-    Skills,
-    Usage,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiscoveredSkillRow {
-    pub(crate) name: String,
-    pub(crate) path: String,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum GitHubUiStateFilter {
@@ -528,7 +511,6 @@ fn rollup_from_detail(detail: &Detail) -> PrRollup {
 pub(crate) struct InsightsPanel {
     host: SharedHost,
     cwd: PathBuf,
-    active_tab: InsightsTab,
 
     // Repository & remote discovery state
     probe_generation: u64,
@@ -570,20 +552,17 @@ pub(crate) struct InsightsPanel {
     unfolded: HashSet<(RepoSlug, u64, DetailFold)>,
 
     // Auxiliary insights fields preserved for callers & tests
-    discovered_skills: Vec<DiscoveredSkillRow>,
-    active_period: Period,
+    #[cfg(test)]
     pricing_catalog_url: &'static str,
     status_message: Option<String>,
     initial_probe_started: bool,
 }
 
-#[allow(dead_code)]
 impl InsightsPanel {
     pub(crate) fn new(host: SharedHost, cwd: PathBuf) -> Self {
         let mut panel = Self {
             host,
             cwd,
-            active_tab: InsightsTab::GitHub,
             probe_generation: 0,
             repo_state: RepoProbeState::Loading,
             github_remotes: Vec::new(),
@@ -613,8 +592,7 @@ impl InsightsPanel {
             detail_generation: 0,
             selected: None,
             unfolded: HashSet::new(),
-            discovered_skills: Vec::new(),
-            active_period: Period::LastSevenDays,
+            #[cfg(test)]
             pricing_catalog_url: pricing::CATALOG_URL,
             status_message: None,
             initial_probe_started: false,
@@ -647,23 +625,12 @@ impl InsightsPanel {
         }
     }
 
-    pub(crate) fn active_tab(&self) -> InsightsTab {
-        self.active_tab
-    }
-
-    pub(crate) fn set_tab(&mut self, tab: InsightsTab, cx: &mut Context<Self>) {
-        self.active_tab = tab;
-        cx.notify();
-    }
-
+    #[cfg(test)]
     pub(crate) fn github_remotes(&self) -> &[GitHubRemote] {
         &self.github_remotes
     }
 
-    pub(crate) fn discovered_skills(&self) -> &[DiscoveredSkillRow] {
-        &self.discovered_skills
-    }
-
+    #[cfg(test)]
     pub(crate) fn pricing_catalog_url(&self) -> &'static str {
         self.pricing_catalog_url
     }
@@ -686,9 +653,9 @@ impl InsightsPanel {
     fn refresh_sync_for_test(&mut self) {
         let host = self.host.clone();
         let cwd = self.cwd.clone();
-        let (repo_state, remotes, skills, status_msg) = crate::ui::off_ui_thread(|| {
+        let (repo_state, remotes) = crate::ui::off_ui_thread(|| {
             if !host.is_connected() {
-                return (RepoProbeState::Disconnected, Vec::new(), Vec::new(), None);
+                return (RepoProbeState::Disconnected, Vec::new());
             }
             let (repo_state, remotes) = match host.repo_root(&cwd) {
                 Ok(Some(root)) => {
@@ -730,43 +697,11 @@ impl InsightsPanel {
                 _ => (RepoProbeState::NotGitRepo, Vec::new()),
             };
 
-            let home = host
-                .agent_environment()
-                .ok()
-                .and_then(|env| {
-                    env.get("USERPROFILE")
-                        .or_else(|| env.get("HOME"))
-                        .cloned()
-                        .map(PathBuf::from)
-                })
-                .or_else(|| {
-                    lyrel_foundation::core::config::config_dir_path()
-                        .and_then(|p| p.parent().map(PathBuf::from))
-                })
-                .unwrap_or_else(|| cwd.clone());
-            let req = ScanRequest::new(home)
-                .with_project(cwd.clone())
-                .with_working_directory(cwd);
-            let (skills, msg) = match scan_skills(host.as_ref(), &req) {
-                Ok(snapshot) => (
-                    snapshot
-                        .installations()
-                        .iter()
-                        .map(|s| DiscoveredSkillRow {
-                            name: s.name().to_string(),
-                            path: s.path().display().to_string(),
-                        })
-                        .collect(),
-                    None,
-                ),
-                Err(err) => (Vec::new(), Some(format!("Skill scan: {err}"))),
-            };
-            (repo_state, remotes, skills, msg)
+            (repo_state, remotes)
         });
         self.repo_state = repo_state;
         self.github_remotes = remotes;
-        self.discovered_skills = skills;
-        self.status_message = status_msg;
+        self.status_message = None;
         self.initial_probe_started = true;
     }
 
@@ -834,7 +769,7 @@ impl InsightsPanel {
         cx.spawn(async move |this, cx| {
             let outcome = off_ui(move || {
                 if !host.is_connected() {
-                    return (RepoProbeState::Disconnected, Vec::new(), None, Vec::new());
+                    return (RepoProbeState::Disconnected, Vec::new(), None);
                 }
                 let (repo_state, remotes) = match host.repo_root(&cwd) {
                     Ok(Some(root)) => {
@@ -879,37 +814,11 @@ impl InsightsPanel {
                 let auth =
                     need_auth.then(|| resolve_github_auth(&host, &cwd, manual_proxy.as_deref()));
 
-                let skills = host
-                    .agent_environment()
-                    .ok()
-                    .and_then(|env| {
-                        env.get("USERPROFILE")
-                            .or_else(|| env.get("HOME"))
-                            .cloned()
-                            .map(PathBuf::from)
-                    })
-                    .and_then(|home| {
-                        let req = ScanRequest::new(home)
-                            .with_project(cwd.clone())
-                            .with_working_directory(cwd);
-                        scan_skills(host.as_ref(), &req).ok()
-                    })
-                    .map(|snap| {
-                        snap.installations()
-                            .iter()
-                            .map(|s| DiscoveredSkillRow {
-                                name: s.name().to_string(),
-                                path: s.path().display().to_string(),
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-
-                (repo_state, remotes, auth, skills)
+                (repo_state, remotes, auth)
             })
             .await;
 
-            let Some((repo_state, remotes, auth, skills)) = outcome else {
+            let Some((repo_state, remotes, auth)) = outcome else {
                 return;
             };
 
@@ -919,9 +828,6 @@ impl InsightsPanel {
                 }
                 panel.repo_state = repo_state;
                 panel.github_remotes = remotes;
-                if !skills.is_empty() {
-                    panel.discovered_skills = skills;
-                }
                 if let Some(resolved_auth) = auth {
                     panel.auth = Some(resolved_auth);
                 }
@@ -3158,107 +3064,6 @@ impl InsightsPanel {
             .child(body)
             .into_any_element()
     }
-
-    fn render_skills_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let mut col = v_flex()
-            .id("insights-skills-scroll")
-            .flex_1()
-            .min_h_0()
-            .p(px(10.))
-            .gap(px(6.))
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(rems(PANEL_META_REM))
-                    .text_color(theme.muted_foreground)
-                    .child(t_fmt(
-                        L10nKey::SkillsCount,
-                        &[("count", &self.discovered_skills.len().to_string())],
-                    )),
-            );
-        if self.discovered_skills.is_empty() {
-            col = col.child(
-                div()
-                    .flex_none()
-                    .text_size(rems(PANEL_META_REM))
-                    .text_color(theme.muted_foreground)
-                    .child(t(L10nKey::SkillsEmpty)),
-            );
-        } else {
-            for s in &self.discovered_skills {
-                col = col.child(
-                    v_flex()
-                        .flex_none()
-                        .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(theme.secondary)
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(rems(PANEL_TEXT_REM))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.foreground)
-                                .child(s.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_size(rems(10.5 / 16.0))
-                                .text_color(theme.muted_foreground)
-                                .child(s.path.clone()),
-                        ),
-                );
-            }
-        }
-        col.into_any_element()
-    }
-
-    fn render_usage_tab(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let mut col = v_flex()
-            .id("insights-usage-scroll")
-            .flex_1()
-            .min_h_0()
-            .p(px(10.))
-            .gap(px(6.))
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(rems(PANEL_META_REM))
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "{:?} · {}",
-                        self.active_period, self.pricing_catalog_url
-                    )),
-            );
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
-            for provider in [
-                Provider::DeepSeek,
-                Provider::Kimi,
-                Provider::CommandCode,
-                Provider::StepFun,
-                Provider::MiMo,
-            ] {
-                col = col.child(
-                    div()
-                        .flex_none()
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(6.))
-                        .bg(theme.secondary)
-                        .text_size(rems(PANEL_TEXT_REM))
-                        .text_color(theme.foreground)
-                        .child(provider.label()),
-                );
-            }
-        }
-        col.into_any_element()
-    }
 }
 
 impl Render for InsightsPanel {
@@ -3273,22 +3078,16 @@ impl Render for InsightsPanel {
         let bg = theme.background;
         let fg = theme.foreground;
 
-        let content: AnyElement = match self.active_tab {
-            InsightsTab::GitHub => {
-                if let Some(selected) = &self.selected {
-                    self.render_detail_view(selected, cx)
-                } else {
-                    v_flex()
-                        .size_full()
-                        .min_h_0()
-                        .child(self.render_github_header(cx))
-                        .child(self.render_filter_controls(cx))
-                        .child(self.render_list_body(cx))
-                        .into_any_element()
-                }
-            }
-            InsightsTab::Skills => self.render_skills_tab(cx),
-            InsightsTab::Usage => self.render_usage_tab(cx),
+        let content: AnyElement = if let Some(selected) = &self.selected {
+            self.render_detail_view(selected, cx)
+        } else {
+            v_flex()
+                .size_full()
+                .min_h_0()
+                .child(self.render_github_header(cx))
+                .child(self.render_filter_controls(cx))
+                .child(self.render_list_body(cx))
+                .into_any_element()
         };
 
         div()

@@ -128,7 +128,6 @@ pub struct NextTerminal {
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
 
-#[allow(dead_code)]
 impl NextTerminal {
     pub(crate) fn new(
         route: Route,
@@ -729,14 +728,11 @@ impl NextTerminal {
         self.resize(metrics.size);
     }
 
-    pub(crate) fn size(&self) -> Size {
-        self.size
-    }
-
     pub(crate) fn title(&self) -> &str {
         &self.title
     }
 
+    #[cfg(test)]
     pub(crate) fn set_title(&mut self, title: impl Into<String>, cx: &mut Context<Self>) {
         self.title = title.into();
         cx.notify();
@@ -750,6 +746,7 @@ impl NextTerminal {
         self.shell_name.as_deref()
     }
 
+    #[cfg(test)]
     pub(crate) fn set_cwd(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         self.cwd = cwd;
         cx.notify();
@@ -760,10 +757,7 @@ impl NextTerminal {
         cx.notify();
     }
 
-    pub(crate) fn is_muted(&self) -> bool {
-        self.muted
-    }
-
+    #[cfg(test)]
     pub(crate) fn mark_unread(&mut self, cx: &mut Context<Self>) {
         if !self.muted {
             self.unread = true;
@@ -780,6 +774,7 @@ impl NextTerminal {
         self.unread
     }
 
+    #[cfg(test)]
     pub(crate) fn set_progress(&mut self, pct: Option<u8>, cx: &mut Context<Self>) {
         let clamped = pct.map(|p| p.min(100));
         self.progress_percent = clamped;
@@ -813,10 +808,6 @@ impl NextTerminal {
         self.send(Command::Hibernate(req), cx)
     }
 
-    pub(crate) fn interrupt(&mut self, cx: &mut Context<Self>) -> bool {
-        self.send(Command::Interrupt, cx)
-    }
-
     pub(crate) fn scrollback_plain_text(&self) -> String {
         let rows = self.combined_rows();
         let mut lines = Vec::with_capacity(rows.len());
@@ -845,6 +836,7 @@ impl NextTerminal {
         offsets
     }
 
+    #[cfg(test)]
     pub(crate) fn record_prompt_row(&mut self, row: usize) {
         if self.prompt_rows.last().copied() != Some(row) {
             self.prompt_rows.push(row);
@@ -896,6 +888,7 @@ impl NextTerminal {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn cmd_editor_text(&self) -> String {
         self.cmd_editor.text()
     }
@@ -1109,10 +1102,12 @@ impl NextTerminal {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn reverse_search_query(&self) -> Option<&str> {
         self.reverse_search.as_ref().map(ReverseSearch::query)
     }
 
+    #[cfg(test)]
     pub(crate) fn reverse_search_selected(&self) -> Option<&str> {
         self.reverse_search
             .as_ref()
