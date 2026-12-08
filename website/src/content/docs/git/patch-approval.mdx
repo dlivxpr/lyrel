@@ -1,0 +1,63 @@
+---
+title: "补丁审批卡"
+description: "流内 lyrel.ast_diff 与分屏 Diff 补丁审批卡、BaselineFingerprint 字节防篡改、零模糊原子应用与敏感路径二次确认。"
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+当工具或编程智能体提出代码修改建议时，你不必盲目信任外部 `git apply`，也不必手动复制粘贴。Lyrel 提供受 `lyrel-runtime` 权威校验的**补丁审批卡（Patch Approval Cards）**，把语义审阅留在桌面客户端，把防篡改校验与原子写盘锁在目标主机运行时。
+
+<a id="in-stream-and-split-cards"></a>
+## 流内 `lyrel.ast_diff` 与分屏 Diff 审批卡
+
+审批卡支持两种入口，底层走同一套运行时审批协议：
+
+- **流内 `lyrel.ast_diff` 卡片**：终端程序或智能体通过带内 `TSP v1`（大载荷经 `blobs` / `BULK` 传输）发送原文与补丁，桌面客户端直接复用 `lyrel-content-diff` 在本机计算 Tree-sitter 语义差异并内联渲染；`lyrel-runtime` 保持零 Tree-sitter 依赖。
+- **分屏 Diff 审批卡**：点击展开或直接打开为工作区 `Diff` 块，在并排／内容感知视图中完整审阅后触发同一审批 RPC。
+
+审批操作仅允许当前控制端在 `CONTROL` 通道经 `MutateWorkspace` 作用域提交；**只读观察端、历史回放记录与裸 SSH 终端（无远端 `lyrel-runtime`）一律降级为只读审阅**。同时，`SURFACE = 4` 通道拒绝客户端伪造任何 `lyrel.*` 保留命名空间事件，审批结果（`lyrel.patch_result`）只由 `lyrel-runtime` 写盘完成后内部签发。
+
+<a id="baseline-fingerprint"></a>
+## `BaselineFingerprint` 字节防篡改保护
+
+为消除 `.gitattributes` 与 Windows `core.autocrlf` 引发的跨平台 Git blob 哈希假冲突，也使审批卡在非 Git 目录同样可靠，Lyrel 统一采用磁盘原始字节基线指纹（`BaselineFingerprint`）：
+
+| 基线形式 | 含义 |
+|---|---|
+| `sha256:<hex>` | 补丁生成时目标文件在磁盘上的原始字节 SHA-256 摘要 |
+| `absent` | 目标文件在应用前必须尚不存在（新建文件） |
+
+提交审批时，运行时同时核验两项摘要：
+
+1. **基线指纹比对**：在单文件写锁下重新读取目标文件原始字节，若与 `BaselineFingerprint` 不一致，立即拒绝并返回 `stale`，防止旧补丁覆盖你刚刚修改过的内容。
+2. **规范化 `patch_sha256` 校验**：核对补丁正文摘要是否与卡片签发一致，不匹配返回 `hash_mismatch`。
+
+此外，在客户端发起审批前，桌面端还会检查本机同一 `(HostId, DocumentKey)` 是否存在未保存的编辑器草稿；若存在，先弹窗让你抉择，绝不静默覆写未保存编辑。
+
+<a id="zero-fuzz-atomic-patching"></a>
+## 零模糊（Zero-Fuzz）原子应用与幂等消费
+
+校验通过后，`lyrel-runtime` 在单文件写锁下使用内置纯 Rust 严格应用器执行补丁，**不调用外部 `git` 命令**：
+
+- **零模糊上下文匹配**：逐行精确匹配上下文与行范围，拒绝任何上下文偏移或模糊猜测（fuzz = 0）。
+- **单卡单文件与多文件全有或全无**：默认单卡单文件；多文件批审批会先对批次内**全部文件**完成基线指纹与零模糊预校验，全部通过后才依次执行临时文件原子替换。
+- **单次幂等消费**：运行时持久化记录 `(surface_id, node_id, patch_sha256)` 与 `op_id`，避免断线重连或重复点击导致同一补丁被应用两次。
+
+写盘完成后，运行时向终端进程回传受信任结果（`applied` / `stale` / `hash_mismatch` 及新的文件指纹）。
+
+<a id="sensitive-path-confirmation"></a>
+## 敏感路径二次确认
+
+凡是命中以下高风险条件之一的写入目标，运行时默认拦截，必须经用户显式二次确认（`confirmed_sensitive: true`）才允许落盘：
+
+- 写入路径超出当前工作区根目录
+- 跨 `HostId` 写入另一台主机
+- 命中 `.git/` 目录树或 submodule 配置（`.gitmodules`）
+- 命中工作区任务或自动化入口（如 `.vscode/tasks.json`）
+- 逐级父目录核验发现符号链接穿越（`O_NOFOLLOW` 防护）
+
+<Aside type="caution">
+  在未安装远端 `lyrel-runtime` 的裸 SSH 终端中，补丁卡片仍可正常查看语义 Diff，但审批写盘按钮保持禁用；如需直接应用补丁，请使用[远程工作区](/remote/workspaces/)。关于内容感知差异视图本身，请参阅[差异](/git/diffs/)。
+</Aside>

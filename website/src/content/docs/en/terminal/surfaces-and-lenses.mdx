@@ -1,0 +1,70 @@
+---
+title: "Surfaces & Command Lenses"
+description: "In-band TSP v1 (inline / screen / flow modes and main / dock / layer slots), quota isolation, built-in Command Lenses, and zero-copy fallback to the raw VT grid."
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Plain terminals force tables, cards, and progress views into character cells. Lyrel places an in-band stream splitter and pure-state `lyrel-tsp` engine in front of `lyrel-vt` inside `lyrel-runtime`, enabling structured **`TSP v1` (Terminal Surface Protocol)** surfaces and built-in **Command Lenses** while keeping the authoritative raw VT grid completely intact.
+
+<a id="tsp-modes-and-slots"></a>
+## In-Band `TSP v1`: Three Modes and Three Slots
+
+Programs negotiate and emit structured surface trees in-band via `ESC _ tsp;... ESC \` (automatically reverse-wrapped in `OSC 877` with C1 escaping under Windows `ConPTY`). `TSP v1` supports three presentation modes and three layout slots:
+
+| Mode | Behavior | Typical use |
+|---|---|---|
+| `inline` (default) | Renders inline with command output and updates incrementally | Progress cards, test summaries, structured logs |
+| `screen` | Occupies the main viewport as a structured alternative to full-screen TUIs | Interactive lists, dashboards, review views |
+| `flow` | Anchored to a single logical line in `lyrel-vt` scrollback and persists in history | Settled result cards, Command Lenses, Patch Approval Cards |
+
+Each surface can place content across three layout slots:
+
+- **`main`**: Primary content region (tables, code, approval cards, or interactive views).
+- **`dock`**: Pinned edge bar (filter bar, action buttons, or status summary).
+- **`layer`**: Overlay layer (detail popovers, confirmation dialogs, or context menus).
+
+### Zero-Trust `hello.kinds` Allowlist
+
+During handshake, `lyrel-runtime` advertises an explicit allowlist of safe node kinds via `hello.kinds` (covering core layout, text, tables, badges, plus `lyrel.ast_diff` and `lyrel.markdown`). Arbitrary-URL `web` nodes and local-path `media` nodes are **omitted by default** for in-band terminal streams, preventing remote output from triggering SSRF or arbitrary local file reads. Unadvertised kinds degrade cleanly in upstream SDKs to basic nodes or plain rows.
+
+Frame acknowledgments (`ev: ack`) prefer the active controller's `DisplayPainted` receipt, falling back to any visible read-only observer (deduplicated by frame) when the controller is hidden, and pausing backpressure automatically when no window is visible.
+
+<a id="quota-isolation"></a>
+## Quota Isolation & In-Memory Bounds
+
+A `flow` surface occupies only a single logical-line anchor in `lyrel-vt` scrollback; its surface snapshot and binary blobs live separately in `lyrel-runtime` memory under hard quotas isolated from the VT grid:
+
+| Quota | Default limit | Behavior when exceeded |
+|---|---|---|
+| Per-terminal settled surface budget | `64 MiB` | Evicts oldest surfaces while preserving the logical-line anchor with a lightweight placeholder |
+| Per-terminal active nodes | `200,000` nodes | Rejects excess incremental nodes to protect desktop frame rates |
+| Chunk reassembly staging | `24 MiB` / `1 s` timeout | Drops incomplete chunks without affecting normal terminal byte flow |
+| Single blob / per-terminal blob cap | `16 MiB` / `256 MiB` | Rejects oversized blobs so runaway output cannot exhaust memory |
+| Global surface memory budget | `256 MiB` | Caps memory across all terminals while honoring `disk_history = false` |
+
+<a id="command-lenses"></a>
+## Built-In Command Lenses
+
+Using [Shell Integration](/en/reference/shell-integration/) (`OSC 133` command start/end logical-line anchors, command line, and exit code), Lyrel detects simple non-interactive main-screen commands and projects their output as internal `TSP flow` cards:
+
+- **`git status` lens**: Groups staged, unstaged, and untracked changes for quick scanning.
+- **`cargo test` lens**: Aggregates passed, failed, and ignored counts and highlights failing tests.
+- **JSON viewer lens**: Renders valid JSON stdout as a collapsible structured tree.
+
+Lens capture is capped at `512 KiB` per command to avoid unnecessary overhead. You can register additional lenses into the same registry from `host.luau` plugins (see [Window Layouts & Luau Plugins](/en/customization/layouts-and-plugins/)).
+
+<a id="zero-copy-fallback"></a>
+## Zero-Copy Fallback to the Raw VT Grid
+
+Command Lenses follow a **raw-bytes-in-grid + logical-line fold** architecture:
+
+1. Every raw byte emitted by the command **always flows untouched into `lyrel-vt`'s authoritative grid**—nothing is diverted or discarded.
+2. When a lens matches, the runtime attaches a fold projection across `fold_start..=fold_end` logical lines alongside the internal `TSP flow` card.
+3. Clicking **Show Raw Terminal Output** on the card—or a child process entering the alternate screen—immediately **unfolds zero-copy**, revealing the exact original VT grid lines with full ANSI styling preserved.
+
+<Aside type="note">
+  Command Lenses rely on `OSC 133` command markers. If no lens card appears, verify that [Shell Integration](/en/reference/shell-integration/) is active and that the command is a simple main-screen invocation without pipelines or full-screen TUIs.
+</Aside>
