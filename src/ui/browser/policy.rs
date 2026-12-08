@@ -40,33 +40,6 @@ pub(crate) fn classify(address: &str) -> Route {
     }
 }
 
-/// Canonical loopback origin, including the effective port. Native engines
-/// normalize the hostname before making requests, so the guard must too.
-pub(crate) fn loopback_origin(address: &str) -> Option<String> {
-    let url = url::Url::parse(address).ok()?;
-    let port = match url.scheme() {
-        "http" => url.port().unwrap_or(80),
-        "https" => url.port().unwrap_or(443),
-        _ => return None,
-    };
-    let host = url.host()?;
-    let local = match host {
-        url::Host::Domain(host) => {
-            let host = host.trim_end_matches('.');
-            host == "localhost" || host.ends_with(".localhost")
-        }
-        url::Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
-        url::Host::Ipv6(ip) => {
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
-        }
-    };
-    local.then(|| format!("{}://{host}:{port}", url.scheme()))
-}
-
 /// Whether `address` spells the built-in blank page.
 pub(crate) fn is_blank(address: &str) -> bool {
     lyrel_foundation::core::web::is_blank(address)

@@ -8,7 +8,7 @@
 
 use gpui_kit::{App, BorrowAppContext as _, Global};
 
-#[allow(dead_code)]
+#[cfg(all(target_os = "windows", not(test)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     Show,
@@ -40,7 +40,6 @@ impl Default for TrayState {
 
 impl Global for TrayState {}
 
-#[allow(dead_code)]
 impl TrayState {
     pub(crate) fn init(cx: &mut App, enabled: bool) {
         if !cx.has_global::<Self>() {
@@ -71,6 +70,7 @@ impl TrayState {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -117,16 +117,17 @@ impl TrayState {
         self.native_ready = false;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn tooltip(&self) -> &str {
         &self.tooltip
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn unread_count(&self) -> usize {
         self.unread_count
     }
 
+    #[cfg(all(target_os = "windows", not(test)))]
     pub(crate) fn dispatch(action: TrayAction, cx: &mut App) {
         match action {
             TrayAction::Show => crate::ui::windows::reopen(cx),

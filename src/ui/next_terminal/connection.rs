@@ -148,7 +148,6 @@ pub(super) enum Entry {
     Attach(Terminal),
 }
 
-#[allow(dead_code)]
 pub(super) enum Command {
     Input(Vec<u8>),
     PointerInput {
@@ -158,11 +157,9 @@ pub(super) enum Command {
     Resize(Size),
     History(u64, u16),
     TakeControl,
-    Handover,
     DisconnectDraining(Vec<Terminal>),
     Wake,
     Hibernate(Launch),
-    Interrupt,
     Close,
     #[cfg(feature = "test-support")]
     Save(Save),
@@ -376,7 +373,6 @@ fn serve(
                         }
                         ClientRequest::Resize(size)
                     }
-                    Command::Handover => ClientRequest::Handover,
                     Command::DisconnectDraining(terminals) => {
                         ClientRequest::DisconnectDraining { terminals }
                     }
@@ -387,7 +383,6 @@ fn serve(
                             .terminal,
                     },
                     Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
-                    Command::Interrupt => ClientRequest::Interrupt,
                     Command::Close => {
                         let _ = client.request(ClientRequest::TakeControl);
                         let _ = client.request(ClientRequest::Close);

@@ -103,11 +103,6 @@ impl WorktreePromptModal {
         &self.repo_cwd
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn selected_agent(&self) -> Option<CLIAgent> {
-        self.selected_agent
-    }
-
     pub(crate) fn set_selected_agent(&mut self, agent: Option<CLIAgent>) {
         self.selected_agent = agent;
     }
@@ -134,12 +129,6 @@ impl WorktreePromptModal {
     #[cfg(test)]
     pub(crate) fn branch_input(&self) -> &Entity<InputState> {
         &self.branch_input
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn base_input(&self) -> &Entity<InputState> {
-        &self.base_input
     }
 
     /// Validates user input and returns `(WorktreeRequest, Option<CLIAgent>)`.

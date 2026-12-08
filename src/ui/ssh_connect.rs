@@ -35,7 +35,6 @@ pub(crate) struct SshConnectPanel {
     on_launch: Option<LaunchSshHandler>,
 }
 
-#[allow(dead_code)]
 impl SshConnectPanel {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profiles = cx
@@ -78,6 +77,7 @@ impl SshConnectPanel {
         self.on_launch = Some(handler);
     }
 
+    #[cfg(test)]
     pub(crate) fn profiles(&self) -> &[SshProfile] {
         &self.profiles
     }

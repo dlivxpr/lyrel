@@ -5,9 +5,11 @@
 //! keyring crates:
 //! - Windows: Win32 Credential Manager (`CredReadW` / `CredWriteW` / `CredDeleteW`)
 //! - macOS: `/usr/bin/security` Keychain CLI (`generic-password`)
-//! - Tests: [`InMemoryCredentialStore`] and [`NoCredentials`]
+//! - Tests: [`InMemoryCredentialStore`]
 
+#[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
 use std::sync::Mutex;
 
 pub use lyrel_foundation::core::keychain::{
@@ -271,45 +273,27 @@ impl SecretVault for OsCredentialStore {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NoCredentials;
-
-impl CredentialStore for NoCredentials {
-    fn get(&self, _service: &str, _account: &str) -> CredentialResult<Option<String>> {
-        Ok(None)
-    }
-
-    fn set(&self, _service: &str, _account: &str, _secret: &str) -> CredentialResult<()> {
-        Ok(())
-    }
-
-    fn delete(&self, _service: &str, _account: &str) -> CredentialResult<()> {
-        Ok(())
-    }
-}
-
-#[allow(dead_code)]
+#[cfg(test)]
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
     entries: Mutex<HashMap<(String, String), String>>,
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 }
 
+#[cfg(test)]
 impl CredentialStore for InMemoryCredentialStore {
     fn get(&self, service: &str, account: &str) -> CredentialResult<Option<String>> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());

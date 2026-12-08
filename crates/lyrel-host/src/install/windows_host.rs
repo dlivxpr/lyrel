@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! The commands the installer sends to a remote Windows host.
 //!
 //! Windows OpenSSH runs an exec request through whatever `DefaultShell` the
@@ -20,8 +19,6 @@
 //! are turned into native ones (`C:\Users\me\…`) here, at the last moment.
 
 use base64::Engine as _;
-
-use super::asset;
 
 /// Starts the line [`probe_command`] prints, so nothing a profile or banner
 /// prints can pass for the answer.
@@ -101,11 +98,6 @@ pub(crate) fn ps_quote(s: &str) -> String {
     out
 }
 
-/// The native spelling of an installer path, quoted for PowerShell.
-fn native(sftp: &str) -> String {
-    ps_quote(&asset::windows_native_path(sftp).unwrap_or_else(|| sftp.to_string()))
-}
-
 /// Asks the machine what it is. Printed rather than returned through the exit
 /// status: a machine that is not Windows at all fails to run `powershell.exe`,
 /// and that failure is the answer too.
@@ -134,94 +126,10 @@ pub(crate) fn parse_probe(stdout: &str) -> Option<String> {
     })
 }
 
-/// `<exe> --protocol`, exiting with its status.
-pub(crate) fn protocol_command(exe: &str) -> String {
-    powershell(
-        "protocol",
-        &format!("& {} {}\nexit $LASTEXITCODE\n", native(exe), "--protocol"),
-    )
-}
-
-/// `<binary> --stdio --bridge` with stdin closed — the Windows spelling of the
-/// unix probe's `< /dev/null`. Started through .NET rather than PowerShell's
-/// own native-command plumbing, which is the one way to be sure the child
-/// sees end-of-file on stdin rather than PowerShell's console.
-pub(crate) fn control_probe_command(binary: &str) -> String {
-    powershell(
-        "control-probe",
-        &format!(
-            "$p = New-Object System.Diagnostics.Process\n\
-             $p.StartInfo.FileName = {}\n\
-             $p.StartInfo.Arguments = '--stdio --bridge'\n\
-             $p.StartInfo.UseShellExecute = $false\n\
-             $p.StartInfo.RedirectStandardInput = $true\n\
-             $p.StartInfo.RedirectStandardOutput = $true\n\
-             $p.StartInfo.RedirectStandardError = $true\n\
-             try {{ [void]$p.Start() }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 127 }}\n\
-             $p.StandardInput.Close()\n\
-             $err = $p.StandardError.ReadToEndAsync()\n\
-             [void]$p.StandardOutput.ReadToEnd()\n\
-             $p.WaitForExit()\n\
-             [Console]::Error.Write($err.Result)\n\
-             exit $p.ExitCode\n",
-            native(binary)
-        ),
-    )
-}
-
-/// The image of the lyrel daemon this account is running, native-spelled, or
-/// nothing.
-///
-/// Only a `--daemon`: the `--stdio` bridges every connected client keeps
-/// running are `lyrel-server-*` processes too, and one of them is not the
-/// server. Only this account's: an administrator can see every user's
-/// processes, and another user's daemon is not the one this client talks to.
-pub(crate) fn running_exe_command() -> String {
-    powershell(
-        "running-exe",
-        "$me = $env:USERNAME\n\
-         Get-CimInstance Win32_Process -Filter \"Name LIKE 'lyrel-server-%'\" -ErrorAction SilentlyContinue |\n\
-           Where-Object { $_.ExecutablePath -and $_.CommandLine -like '*--daemon*' } |\n\
-           Where-Object { (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq $me } |\n\
-           Select-Object -First 1 |\n\
-           ForEach-Object { [Console]::Out.Write($_.ExecutablePath) }\n\
-         exit 0\n",
-    )
-}
-
-/// Ask the running daemon to stop, through `binary --stop`.
-///
-/// Windows has no SIGTERM to send, and `Stop-Process` is `TerminateProcess`:
-/// the daemon would die without closing its ConPTYs and leave every pane's
-/// shell orphaned. `--stop` goes through the daemon's own endpoint instead —
-/// the graceful shutdown a local lyrel uses on Windows, with its reap as the
-/// fallback. Always exits 0, like the unix command ending in `true`: a daemon
-/// that was not running is not a failure to stop it.
-pub(crate) fn stop_command(binary: &str) -> String {
-    powershell("stop", &format!("& {} --stop\nexit 0\n", native(binary)))
-}
-
-/// Start the daemon detached from this SSH session, keeping what it says and
-/// how it ends — the Windows counterpart of the unix `setsid`/`nohup` launch.
-///
-/// Detached is the hard part. Windows OpenSSH puts everything a session starts
-/// into a job object and closes it with the session, so a daemon started from
-/// here — `Start-Process` included — dies the moment this command's channel
-/// does. `Win32_Process.Create` asks the WMI service to start the process
-/// instead, and the WMI service's children belong to no session's job.
-///
-/// WMI would start it with a bare environment, so this session's is handed
-/// over explicitly. It is the environment the pane shells should inherit, and
-/// it is where the daemon finds `%APPDATA%` — the config directory its
-/// endpoint files live in, and which the `--stdio` bridges this session starts
-/// will look in.
-///
-/// What WMI starts is a supervisor, not the daemon: a hidden PowerShell that
-/// runs it through `cmd` (which is what redirects stdout and stderr into one
-/// log file), waits, and records the exit status stamped with this launch's
-/// nonce, exactly like the unix wrapper.
-/// Resolve the supervisor on the target, never from the client's installation.
-/// Selection happens once; a failed launch is not retried with another shell.
+/// Start the runtime detached from this SSH session using WMI so it outlives
+/// the OpenSSH job object. Resolve the supervisor on the target, never from
+/// the client's installation. Selection happens once; a failed launch is not
+/// retried with another shell.
 pub(crate) fn next_runtime_launch(runtime: &str, state: &str, holder: &str) -> String {
     let supervisor = script(
         "next-supervise",
@@ -231,37 +139,6 @@ pub(crate) fn next_runtime_launch(runtime: &str, state: &str, holder: &str) -> S
             ps_quote(state),
             ps_quote(holder),
             ps_quote(&format!("{state}.startup.log")),
-        ),
-    );
-    launch_supervisor(&supervisor)
-}
-
-pub(crate) fn launch_command(binary: &str, log: &str, exit: &str, nonce: &str) -> String {
-    let exe = asset::windows_native_path(binary).unwrap_or_else(|| binary.to_string());
-    let log_native = asset::windows_native_path(log).unwrap_or_else(|| log.to_string());
-    // `cmd /c ""<exe>" --daemon 1>>"<log>" 2>&1"`: with more than two quotes
-    // after `/c`, cmd strips the first and the last and runs what is between
-    // verbatim — the standard way to hand it a quoted program and a quoted
-    // redirect target in one line.
-    let with_log = format!("/d /c \"\"{exe}\" --daemon 1>>\"{log_native}\" 2>&1\"");
-    let without_log = format!("/d /c \"\"{exe}\" --daemon 1>NUL 2>&1\"");
-    let supervisor = script(
-        "supervise",
-        &format!(
-            "$log = {log}\n\
-             $exit = {exit}\n\
-             Remove-Item -LiteralPath $log, $exit -Force -ErrorAction SilentlyContinue\n\
-             $a = {without}\n\
-             try {{ [IO.File]::WriteAllText($log, ''); [IO.File]::WriteAllText($exit, ''); $a = {with} }} catch {{}}\n\
-             $p = Start-Process -FilePath $env:ComSpec -ArgumentList $a -WindowStyle Hidden -PassThru\n\
-             $null = $p.Handle\n\
-             $p.WaitForExit()\n\
-             try {{ [IO.File]::WriteAllText($exit, {nonce} + ' ' + $p.ExitCode) }} catch {{}}\n",
-            log = native(log),
-            exit = native(exit),
-            with = ps_quote(&with_log),
-            without = ps_quote(&without_log),
-            nonce = ps_quote(nonce),
         ),
     );
     launch_supervisor(&supervisor)
@@ -300,64 +177,9 @@ fn launch_supervisor(supervisor: &str) -> String {
     )
 }
 
-/// The recorded exit status, or nothing. Read shared, since the supervisor may
-/// still hold it.
-pub(crate) fn read_exit_command(exit: &str) -> String {
-    powershell(
-        "read-exit",
-        &format!(
-            "try {{\n\
-               $f = [IO.File]::Open({}, 'Open', 'Read', 'ReadWrite')\n\
-               $r = New-Object IO.StreamReader($f)\n\
-               [Console]::Out.Write($r.ReadToEnd())\n\
-               $r.Close()\n\
-             }} catch {{}}\n\
-             exit 0\n",
-            native(exit)
-        ),
-    )
-}
-
-/// The last `bytes` of the startup log. Opened for shared reading: `cmd` still
-/// holds it open for writing while the daemon runs, and a plain read would be
-/// refused for exactly as long as the log is interesting.
-pub(crate) fn tail_command(log: &str, bytes: usize) -> String {
-    powershell(
-        "tail",
-        &format!(
-            "try {{\n\
-               $f = [IO.File]::Open({}, 'Open', 'Read', 'ReadWrite')\n\
-               $n = [Math]::Min([long]{bytes}, $f.Length)\n\
-               [void]$f.Seek(-$n, 'End')\n\
-               $buf = New-Object byte[] $n\n\
-               $got = $f.Read($buf, 0, $n)\n\
-               $f.Close()\n\
-               [Console]::Out.Write([Text.Encoding]::UTF8.GetString($buf, 0, $got))\n\
-             }} catch {{}}\n\
-             exit 0\n",
-            native(log)
-        ),
-    )
-}
-
-/// The command a routed link runs to reach the server: `"<exe>" --stdio`.
-///
-/// Not PowerShell. The link carries a binary protocol on stdin and stdout, and
-/// Windows PowerShell re-encodes a native command's output as text whenever its
-/// own output is redirected — which, under sshd, it always is. `cmd.exe`, the
-/// stock `DefaultShell`, hands the server the channel's pipes untouched. With
-/// exactly two quotes on the line, cmd keeps them when the path has a space in
-/// it and strips them harmlessly when it does not.
-pub(crate) fn stdio_command(binary: &str) -> String {
-    let exe = asset::windows_native_path(binary).unwrap_or_else(|| binary.to_string());
-    format!("\"{exe}\" --stdio")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const BINARY: &str = "/C:/Users/me/AppData/Local/lyrel/bin/lyrel-server-c3p4.exe";
 
     #[test]
     fn an_encoded_command_round_trips_and_carries_its_tag() {
@@ -375,18 +197,11 @@ mod tests {
     fn an_encoded_command_is_inert_in_every_windows_shell() {
         for cmd in [
             probe_command(),
-            protocol_command(BINARY),
-            control_probe_command(BINARY),
-            running_exe_command(),
-            stop_command(BINARY),
-            launch_command(
-                BINARY,
-                &format!("{BINARY}.startup.log"),
-                &format!("{BINARY}.startup.exit"),
-                "0123456789abcdef0123456789abcdef",
+            next_runtime_launch(
+                r"C:\Users\me\AppData\Local\lyrel\bin\lyrel-runtime.exe",
+                r"C:\Users\me\AppData\Local\lyrel\state",
+                r"C:\Users\me\AppData\Local\lyrel\bin\lyrel-holder.exe",
             ),
-            read_exit_command(&format!("{BINARY}.startup.exit")),
-            tail_command(&format!("{BINARY}.startup.log"), 4096),
         ] {
             let (_, b64) = cmd.rsplit_once(' ').unwrap();
             assert!(
@@ -412,27 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn commands_name_the_native_path() {
-        let (tag, script) = decode(&protocol_command(BINARY)).unwrap();
-        assert_eq!(tag, "protocol");
-        assert!(
-            script.contains(
-                r"& 'C:\Users\me\AppData\Local\lyrel\bin\lyrel-server-c3p4.exe' --protocol"
-            ),
-            "{script}"
-        );
-
-        let (tag, script) = decode(&stop_command(BINARY)).unwrap();
-        assert_eq!(tag, "stop");
-        assert!(script.contains("lyrel-server-c3p4.exe' --stop"), "{script}");
-
-        let (tag, script) = decode(&control_probe_command(BINARY)).unwrap();
-        assert_eq!(tag, "control-probe");
-        assert!(script.contains("'--stdio --bridge'"), "{script}");
-        assert!(script.contains("StandardInput.Close()"), "{script}");
-    }
-
-    #[test]
     fn the_probe_answer_is_found_among_banner_noise() {
         let out = "Windows PowerShell\r\nCopyright (C) Microsoft\r\n__lyrel_windows__ AMD64\r\n";
         assert_eq!(parse_probe(out).as_deref(), Some("AMD64"));
@@ -440,71 +234,6 @@ mod tests {
         assert_eq!(
             parse_probe("'powershell.exe' is not recognized as an internal or external command"),
             None
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn detached_supervisor_records_output_and_exit_after_the_launcher_returns() {
-        use std::{
-            fs,
-            process::Command,
-            thread,
-            time::{Duration, Instant},
-        };
-
-        let dir = tempfile::Builder::new()
-            .prefix("lyrel supervisor ")
-            .tempdir()
-            .unwrap();
-        let binary = dir.path().join("finish.cmd");
-        let log = dir.path().join("startup.log");
-        let exit = dir.path().join("startup.exit");
-        let nonce = "supervisor-regression";
-        fs::write(
-            &binary,
-            b"@echo off\r\necho SUPERVISOR_CAPTURED_OUTPUT\r\nexit /b 7\r\n",
-        )
-        .unwrap();
-        let command = launch_command(
-            &binary.to_string_lossy(),
-            &log.to_string_lossy(),
-            &exit.to_string_lossy(),
-            nonce,
-        );
-        let launch = Command::new("cmd.exe")
-            .args(["/d", "/s", "/c", &command])
-            .output()
-            .unwrap();
-        assert!(launch.status.success(), "{launch:?}");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if fs::read_to_string(&exit).is_ok_and(|status| status == format!("{nonce} 7")) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "supervisor did not report exit: {:?}; log: {:?}",
-                fs::read_to_string(&exit),
-                fs::read_to_string(&log)
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-        assert_eq!(
-            fs::read_to_string(log).unwrap().trim(),
-            "SUPERVISOR_CAPTURED_OUTPUT"
-        );
-    }
-
-    #[test]
-    fn the_link_command_is_a_plain_cmd_line() {
-        assert_eq!(
-            stdio_command(BINARY),
-            r#""C:\Users\me\AppData\Local\lyrel\bin\lyrel-server-c3p4.exe" --stdio"#
-        );
-        assert_eq!(
-            stdio_command("/C:/Users/John Smith/AppData/Local/lyrel/bin/x.exe"),
-            r#""C:\Users\John Smith\AppData\Local\lyrel\bin\x.exe" --stdio"#
         );
     }
 }

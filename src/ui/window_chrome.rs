@@ -4,10 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, TitleBar, h_flex,
-    v_flex,
-};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, TitleBar, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Axis, ClickEvent, Hsla, MouseButton, Pixels, Point, SharedString,
     TestSupportExt as _, Window, div, img, point, prelude::*, px, rems,
@@ -29,16 +26,8 @@ const TRAFFIC_LIGHTS_W: f32 = 54.;
 const TRAFFIC_LIGHTS_LEAD: f32 = TRAFFIC_LIGHT_INSET + TRAFFIC_LIGHTS_W + TRAFFIC_LIGHT_INSET;
 
 pub(crate) const TILE_SIZE: f32 = 32.;
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) const TILE_GLYPH: f32 = 16.;
-#[allow(dead_code)]
-pub(crate) const TILE_SIZE_SM: f32 = 24.;
-#[allow(dead_code)]
-pub(crate) const TILE_SIZE_XS: f32 = 18.;
-#[allow(dead_code)]
-pub(crate) const TILE_GLYPH_XS: f32 = 11.;
-#[allow(dead_code)]
-pub(crate) const BUTTON_ICON_SCALE: f32 = 0.75;
 pub(crate) const PARK_ENTRY_W: f32 = 56.;
 pub(crate) const METRICS_GROUP_GAP_REM: f32 = 0.75;
 const WINDOW_MARK_SIZE: f32 = 20.;
@@ -195,22 +184,6 @@ fn chrome_tile_variant_for(selected: bool, cx: &App) -> ButtonCustomVariant {
         })
         .hover(hover_bg)
         .active(cx.theme().sidebar_accent)
-}
-
-#[allow(dead_code)]
-pub(crate) fn chrome_tile_sized(
-    button: Button,
-    tile: f32,
-    glyph: f32,
-    selected: bool,
-    cx: &App,
-) -> Button {
-    button
-        .custom(chrome_tile_variant_for(selected, cx))
-        .selected(selected)
-        .with_size(px(glyph / BUTTON_ICON_SCALE))
-        .w(px(tile))
-        .h(px(tile))
 }
 
 #[derive(Clone, Copy)]

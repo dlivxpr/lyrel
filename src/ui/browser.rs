@@ -86,7 +86,6 @@ pub(crate) struct BrowserView {
     on_share: Option<ShareFeedbackHandler>,
 }
 
-#[allow(dead_code)]
 impl BrowserView {
     pub(crate) fn new(
         host_id: HostId,
@@ -291,14 +290,9 @@ impl BrowserView {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn current_url(&self) -> &str {
         &self.url
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn title(&self) -> &str {
-        &self.title
     }
 
     pub(crate) fn navigate_typed(
@@ -488,15 +482,6 @@ impl BrowserView {
             }
         }
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_surface_commands(&self) -> Vec<BrowserCommand> {
-        self.surface
-            .borrow()
-            .as_ref()
-            .map(BrowserSurfaceHost::test_commands)
-            .unwrap_or_default()
     }
 }
 

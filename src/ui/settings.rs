@@ -159,7 +159,6 @@ pub(crate) struct SettingsView {
     ssh_password_input: Option<Entity<InputState>>,
 }
 
-#[allow(dead_code)]
 impl SettingsView {
     pub(crate) fn new(section: SettingsSection) -> Self {
         let cur_year = chrono::Local::now().year();
@@ -239,16 +238,6 @@ impl SettingsView {
         s.search_input = Some(input);
         s._search_sub = Some(sub);
         s
-    }
-
-    pub(crate) fn set_host(&mut self, host: SharedHost, cx: &mut Context<Self>) {
-        self.host = host;
-        self.cached_hooks = None;
-        self.cached_skills = None;
-        self.lyrel_guide_status = None;
-        self.cached_sessions = None;
-        self.cached_stats = None;
-        cx.notify();
     }
 
     fn ensure_hooks_loaded(&mut self, cx: &mut Context<Self>) {
@@ -493,6 +482,7 @@ impl SettingsView {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn toggle_disk_history(&mut self, cx: &mut Context<Self>) -> bool {
         let mut enabled = true;
         if cx.has_global::<Config>() {
@@ -510,6 +500,7 @@ impl SettingsView {
         enabled
     }
 
+    #[cfg(test)]
     pub(crate) fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) -> f32 {
         let mut next = 14.0;
         if cx.has_global::<Config>() {
@@ -972,7 +963,6 @@ impl Render for SettingsView {
     }
 }
 
-#[allow(dead_code)]
 impl SettingsView {
     #[inline(never)]
     fn render_sec_general(
