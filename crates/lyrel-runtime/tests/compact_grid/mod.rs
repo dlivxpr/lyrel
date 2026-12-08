@@ -73,7 +73,7 @@ fn compact_foreground_preserves_styled_cells_links_graphics_and_queries() {
             argv: vec![
                 std::env::current_exe().unwrap().display().to_string(),
                 "--exact".into(),
-                "compact_grid::foreground_program".into(),
+                "local_terminal::compact_grid::foreground_program".into(),
                 "--ignored".into(),
                 "--nocapture".into(),
             ],

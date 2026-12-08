@@ -339,10 +339,10 @@ impl HostPluginPool {
                 let res = reply_rx
                     .recv()
                     .map_err(|_| anyhow!("host plugin {pid:?} cancelled or terminated"))?;
-                if let Err(ref err) = res {
-                    if is_quota_or_memory_error(err) {
-                        worker.quarantine(err.to_string());
-                    }
+                if let Err(ref err) = res
+                    && is_quota_or_memory_error(err)
+                {
+                    worker.quarantine(err.to_string());
                 }
                 res
             })?;
@@ -475,20 +475,19 @@ impl HostPluginPool {
                 if tx
                     .send(WorkerCommand::MemoryUsage { reply: reply_tx })
                     .is_ok()
+                    && let Ok(bytes) = reply_rx.recv_timeout(Duration::from_millis(20))
                 {
-                    if let Ok(bytes) = reply_rx.recv_timeout(Duration::from_millis(20)) {
-                        total = total.saturating_add(bytes);
-                    }
+                    total = total.saturating_add(bytes);
                 }
             }
         }
-        if total > self.global_memory_cap {
-            if let Some((_, offender)) = workers.iter().find(|(id, _)| id == offender_id) {
-                offender.quarantine(format!(
-                    "global host plugin memory cap exceeded ({total} > {} bytes)",
-                    self.global_memory_cap
-                ));
-            }
+        if total > self.global_memory_cap
+            && let Some((_, offender)) = workers.iter().find(|(id, _)| id == offender_id)
+        {
+            offender.quarantine(format!(
+                "global host plugin memory cap exceeded ({total} > {} bytes)",
+                self.global_memory_cap
+            ));
         }
     }
 }
@@ -622,10 +621,8 @@ fn run_host_worker(
                             let summary: String = tbl.get("summary").unwrap_or_default();
                             let mut lines = Vec::new();
                             if let Ok(lines_tbl) = tbl.get::<Table>("lines") {
-                                for pair in lines_tbl.sequence_values::<String>() {
-                                    if let Ok(line) = pair {
-                                        lines.push(line);
-                                    }
+                                for line in lines_tbl.sequence_values::<String>().flatten() {
+                                    lines.push(line);
                                 }
                             }
                             Ok(Some(HostLensOutput {
@@ -803,10 +800,10 @@ fn is_path_allowed(target: &Path, allowed_prefixes: &[String]) -> bool {
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| {
-        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-                return canon_parent.join(name);
-            }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let Ok(canon_parent) = std::fs::canonicalize(parent)
+        {
+            return canon_parent.join(name);
         }
         path.to_path_buf()
     })

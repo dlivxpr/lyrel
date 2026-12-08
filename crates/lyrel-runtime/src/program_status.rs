@@ -154,7 +154,7 @@ impl ProgramStatusStore {
                                 && (old.state != ProgramState::Blocked || old.kind != kind))
                     },
                 );
-                let semantic_changed = prev.map_or(true, |old| {
+                let semantic_changed = prev.is_none_or(|old| {
                     old.state != state
                         || old.kind != kind
                         || old.app != app
@@ -178,15 +178,15 @@ impl ProgramStatusStore {
                 } else {
                     prev.map_or(self.result_version, |r| r.result_version)
                 };
-                if !self.records.contains_key(&id) && self.records.len() >= MAX_RECORDS {
-                    if let Some(oldest_key) = self
+                if !self.records.contains_key(&id)
+                    && self.records.len() >= MAX_RECORDS
+                    && let Some(oldest_key) = self
                         .records
                         .iter()
                         .min_by_key(|(_, rec)| rec.updated)
                         .map(|(k, _)| k.clone())
-                    {
-                        self.records.remove(&oldest_key);
-                    }
+                {
+                    self.records.remove(&oldest_key);
                 }
                 self.records.insert(
                     id,

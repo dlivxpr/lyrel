@@ -101,7 +101,7 @@ fn next_event(client: &mut PushClient) -> Event {
 }
 
 fn input(client: &mut PushClient, marker: &str) {
-    let bytes = marker.bytes().chain([b'\r']).collect();
+    let bytes = marker.bytes().chain(*b"\r").collect();
     assert_eq!(
         client.request(ClientRequest::Input(bytes)).unwrap(),
         ClientResponse::Written(WriteOutcome::Applied)

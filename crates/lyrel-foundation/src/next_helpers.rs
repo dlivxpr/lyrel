@@ -154,18 +154,17 @@ fn is_plain_dir(path: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return false;
-    }
+    let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return false;
-        }
+        is_dir && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
     }
-    true
+    #[cfg(not(windows))]
+    {
+        is_dir
+    }
 }
 
 fn versioned_subdirs(root: &Path) -> Vec<(String, PathBuf)> {

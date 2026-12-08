@@ -18,6 +18,7 @@ const releaseOnly = new Set([
   '.github/scripts/assemble-release.sh',
   '.github/scripts/bundle-macos.sh',
   '.github/scripts/bundle-windows.ps1',
+  '.github/scripts/verify-windows-install.ps1',
   '.github/scripts/verify-windows-package.ps1',
   '.github/scripts/windows-installer.iss',
   '.github/scripts/generate-checksums.sh',
@@ -30,6 +31,112 @@ const sharedReleaseInputs = new Set([
   '.github/scripts/server-artifact.cjs',
   '.github/scripts/ci-server-reuse.cjs',
 ]);
+const WORKSPACE_GRAPH_SCRIPT = '.github/scripts/workspace-graph.cjs';
+const REPO_ROOT = path.resolve(__dirname, '../..');
+
+const PREFLIGHT_ONLY_FILES = [
+  '.github/workflows/docs.yml',
+  '.github/scripts/ci-changes.cjs',
+  '.github/scripts/ci-main-reuse.cjs',
+  '.github/scripts/host-boundary.cjs',
+  '.github/scripts/check-host-boundary.sh',
+  '.github/dependabot.yml',
+  '.gitattributes',
+  '.gitignore',
+];
+const PREFLIGHT_ONLY_SET = new Set(PREFLIGHT_ONLY_FILES);
+
+const DESKTOP_ONLY_PREFIXES = [
+  'src/',
+  'crates/lyrel-markdown-editor/',
+  'crates/lyrel-updater/',
+  'crates/lyrel-ui-base/',
+  'crates/lyrel-terminal/',
+  'crates/lyrel-workbench-editor/',
+  'crates/lyrel-content-diff/',
+  'tests/',
+  'assets/icons/',
+  'assets/drawio/',
+];
+const DESKTOP_ONLY_FILES = ['build.rs'];
+
+const DESKTOP_AND_LINUX_ONLY_PREFIXES = [
+  'crates/lyrel-cli/',
+  'crates/lyrel-document/',
+  'crates/lyrel-insights/',
+  'crates/lyrel-test-support/',
+];
+
+const WINDOWS_ONLY_PREFIXES = [
+  'crates/lyrel-conpty/',
+];
+const WINDOWS_ONLY_FILES = [
+  'src/ui/browser/surface/windows_host.rs',
+];
+const WINDOWS_ONLY_PATTERNS = [
+  /^scripts\/[^/]*windows[^/]*\.ps1$/,
+  /^scripts\/[^/]*conpty[^/]*\.ps1$/,
+];
+
+const MACOS_ONLY_PATTERNS = [
+  /^crates\/lyrel-updater\/src\/macos[^/]*\.rs$/,
+  /^\.github\/scripts\/[^/]*macos[^/]*\.sh$/,
+];
+
+const NATIVE_MD_PATHS = [
+  'src/ui/block_view.rs',
+  'src/ui/app.rs',
+  'tests/native_markdown.rs',
+  'crates/lyrel-markdown-editor/',
+  'crates/lyrel-workbench-editor/',
+  'crates/lyrel-document/',
+  'crates/lyrel-ui-base/',
+];
+const NATIVE_TERM_PATHS = [
+  'src/ui/next_terminal.rs',
+  'src/ui/next_terminal/',
+  'src/ui/block_view.rs',
+  'src/ui/app.rs',
+  'src/terminal_tests/',
+  'tests/native_terminal.rs',
+  'crates/lyrel-vt/',
+  'crates/lyrel-tsp/',
+  'crates/lyrel-terminal/',
+  'crates/lyrel-ui-base/',
+];
+
+const SERVER_INPUT_PREFIXES = [
+  'crates/lyrel-runtime/src/',
+  'crates/lyrel-holder/src/',
+];
+const SERVER_INPUT_FILES = [
+  '.github/scripts/assert-static.sh',
+  '.github/scripts/assert-macho.sh',
+  '.github/scripts/build-macos-server.sh',
+];
+
+const RUNTIME_SUBPROCESS_DEPS = {
+  'lyrel-holder': ['lyrel-runtime'],
+  'lyrel-runtime': ['lyrel-host', 'lyrel-cli', 'lyrel', 'lyrel-updater'],
+  'lyrel-client': ['lyrel-runtime'],
+  'lyrel-test-support': ['lyrel'],
+};
+
+const CLASSIFIER_STATIC_PATHS = [
+  ...releaseOnly,
+  ...sharedReleaseInputs,
+  ...PREFLIGHT_ONLY_FILES,
+  ...DESKTOP_ONLY_PREFIXES,
+  ...DESKTOP_ONLY_FILES,
+  ...DESKTOP_AND_LINUX_ONLY_PREFIXES,
+  ...WINDOWS_ONLY_PREFIXES,
+  ...WINDOWS_ONLY_FILES,
+  ...NATIVE_MD_PATHS,
+  ...NATIVE_TERM_PATHS,
+  ...SERVER_INPUT_PREFIXES,
+  ...SERVER_INPUT_FILES,
+  WORKSPACE_GRAPH_SCRIPT,
+];
 
 function git(...args) {
   return execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -76,6 +183,13 @@ function changedFiles(env, event, after = checkoutSha(env)) {
       git('merge-base', '--is-ancestor', parents[0], target);
       before = parents[0];
     }
+  } else if (env.GITHUB_EVENT_NAME === 'merge_group') {
+    const { base_sha, head_sha } = event?.merge_group ?? {};
+    before = base_sha;
+    if (!SHA.test(before) || !SHA.test(head_sha) || head_sha !== after) {
+      throw new Error('merge_group range is incomplete');
+    }
+    git('merge-base', '--is-ancestor', before, after);
   } else if (env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
     before = git('merge-base', '--all', 'refs/remotes/origin/main', after).trim();
     if (!SHA.test(before)) throw new Error('dispatch needs a unique main merge-base');
@@ -252,39 +366,46 @@ function isPreflightOnly(file) {
   return (
     /^docs\/.*\.(mdx?|json|css|html|svg|ico)$/.test(file) ||
     /^website\//.test(file) ||
-    file === '.github/workflows/docs.yml' ||
     /^scripts\/bench\/[^/]+\.md$/.test(file) ||
     /^[^/]+\.md$/.test(file) ||
     /^\.agent\/skills\/[^/]+\/.+\.md$/.test(file) ||
     /^\.github\/ISSUE_TEMPLATE\//.test(file) ||
     /^crates\/[^/]+\/[A-Z_]+\.md$/.test(file) ||
     /^\.github\/scripts\/[^/]+\.test\.cjs$/.test(file) ||
-    file === '.github/scripts/ci-changes.cjs' ||
-    file === '.github/scripts/ci-main-reuse.cjs' ||
-    file === '.github/scripts/host-boundary.cjs' ||
-    file === '.github/scripts/check-host-boundary.sh' ||
-    file === '.github/dependabot.yml' ||
-    file === '.gitattributes' ||
-    file === '.gitignore'
+    PREFLIGHT_ONLY_SET.has(file)
   );
+}
+
+function isWindowsOnly(file) {
+  if (CARGO_INPUT.test(file)) return false;
+  return (
+    WINDOWS_ONLY_PREFIXES.some(prefix => file.startsWith(prefix)) ||
+    WINDOWS_ONLY_FILES.includes(file) ||
+    WINDOWS_ONLY_PATTERNS.some(re => re.test(file))
+  );
+}
+
+function isMacosOnly(file) {
+  if (CARGO_INPUT.test(file)) return false;
+  return MACOS_ONLY_PATTERNS.some(re => re.test(file));
+}
+
+function detectPlatformOnly(files) {
+  const relevant = files.filter(file => !isPreflightOnly(file) && !releaseOnly.has(file));
+  if (relevant.length === 0) return null;
+  if (relevant.every(isWindowsOnly)) return 'windows';
+  if (relevant.every(isMacosOnly)) return 'macos';
+  return null;
 }
 
 // 只在桌面（GUI/updater/native harness）与 Apple/Windows 目标上编译的输入；
 // Linux headless 显式排除桌面包；manifest 变化仍按共享解析输入处理。
 function isDesktopOnly(file) {
   return (
-    file.startsWith('src/') ||
-    file === 'build.rs' ||
-    file.startsWith('crates/lyrel-markdown-editor/') ||
-    file.startsWith('crates/lyrel-updater/') ||
-    file.startsWith('crates/lyrel-ui-base/') ||
-    file.startsWith('crates/lyrel-terminal/') ||
-    file.startsWith('crates/lyrel-workbench-editor/') ||
-    file.startsWith('crates/lyrel-content-diff/') ||
-    file.startsWith('tests/') ||
-    file.startsWith('assets/icons/') ||
-    file.startsWith('assets/drawio/') ||
-    file.startsWith('assets/themes/')
+    DESKTOP_ONLY_FILES.includes(file) ||
+    DESKTOP_ONLY_PREFIXES.some(prefix => file.startsWith(prefix)) ||
+    isWindowsOnly(file) ||
+    isMacosOnly(file)
   );
 }
 
@@ -294,43 +415,69 @@ function isDesktopOnly(file) {
 // 同是 server 生产依赖，源码不在此列：保守分支同时触发 server。
 function isDesktopAndLinuxOnly(file) {
   return (
-    file.startsWith('crates/lyrel-cli/') ||
-    file.startsWith('crates/lyrel-document/') ||
-    file.startsWith('crates/lyrel-insights/') ||
-    file.startsWith('crates/lyrel-test-support/') ||
+    DESKTOP_AND_LINUX_ONLY_PREFIXES.some(prefix => file.startsWith(prefix)) ||
     /^crates\/lyrel-(runtime|holder|foundation|host)\/tests\//.test(file)
   );
 }
 
 function isServerInput(file) {
   return CARGO_INPUT.test(file) ||
-    file.startsWith('crates/lyrel-runtime/src/') ||
-    file.startsWith('crates/lyrel-holder/src/') ||
-    file === '.github/scripts/assert-static.sh' || file === '.github/scripts/assert-macho.sh' ||
-    file === '.github/scripts/build-macos-server.sh';
+    SERVER_INPUT_PREFIXES.some(prefix => file.startsWith(prefix)) ||
+    SERVER_INPUT_FILES.includes(file);
 }
 
-// Workspace reverse-dependency closure (sound over Rust's crate DAG).
+// Dynamic workspace reverse-dependency closure (sound over Rust's crate DAG
+// plus explicit cross-process binary runtime edges).
 // Any file outside a single crate's `src/` or `tests/` falls back to full
 // `--workspace` so manifest/shared-input changes never skip downstream tests.
-const REVERSE_DEPS = {
-  'lyrel': ['lyrel'],
-  'lyrel-updater': ['lyrel-updater', 'lyrel'],
-  'lyrel-terminal': ['lyrel-terminal', 'lyrel'],
-  'lyrel-workbench-editor': ['lyrel-workbench-editor', 'lyrel'],
-  'lyrel-markdown-editor': ['lyrel-markdown-editor', 'lyrel-workbench-editor', 'lyrel'],
-  'lyrel-content-diff': ['lyrel-content-diff', 'lyrel'],
-  'lyrel-ui-base': ['lyrel-ui-base', 'lyrel-terminal', 'lyrel-workbench-editor', 'lyrel'],
-  'lyrel-document': ['lyrel-document', 'lyrel-markdown-editor', 'lyrel-workbench-editor', 'lyrel-content-diff', 'lyrel'],
-  'lyrel-insights': ['lyrel-insights', 'lyrel'],
-  'lyrel-cli': ['lyrel-cli'],
-  'lyrel-runtime': ['lyrel-runtime', 'lyrel-cli'],
-  'lyrel-holder': ['lyrel-holder', 'lyrel-runtime', 'lyrel-cli'],
-};
+let cachedReverseDeps;
+
+function buildReverseDeps(cwd = REPO_ROOT) {
+  if (cwd === REPO_ROOT && cachedReverseDeps) return cachedReverseDeps;
+  const metadata = JSON.parse(execFileSync(
+    'cargo',
+    ['metadata', '--format-version', '1', '--locked', '--offline', '--no-deps'],
+    { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024, timeout: 30_000 },
+  ));
+  const members = new Set(metadata.workspace_members);
+  const memberPackages = metadata.packages.filter(pkg => members.has(pkg.id));
+  const names = new Set(memberPackages.map(pkg => pkg.name));
+  const direct = new Map([...names].map(name => [name, new Set()]));
+  for (const pkg of memberPackages) {
+    for (const dep of pkg.dependencies) {
+      if (names.has(dep.name)) direct.get(dep.name).add(pkg.name);
+    }
+  }
+  for (const [dep, consumers] of Object.entries(RUNTIME_SUBPROCESS_DEPS)) {
+    if (!direct.has(dep)) throw new Error(`unknown runtime subprocess dependency source: ${dep}`);
+    for (const consumer of consumers) {
+      if (!names.has(consumer)) throw new Error(`unknown runtime subprocess dependency target: ${consumer}`);
+      direct.get(dep).add(consumer);
+    }
+  }
+  const closure = {};
+  for (const root of [...names].sort()) {
+    const visited = new Set([root]);
+    const queue = [root];
+    while (queue.length > 0) {
+      const current = queue.shift();
+      for (const next of [...direct.get(current)].sort()) {
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    closure[root] = [...visited];
+  }
+  if (cwd === REPO_ROOT) cachedReverseDeps = closure;
+  return closure;
+}
+
 const HEADLESS_CRATES = new Set([
   'lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-transport', 'lyrel-client',
   'lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'lyrel-sftp',
-  'lyrel-cli', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support',
+  'lyrel-cli', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support', 'lyrel-conpty',
 ]);
 const FULL_LINUX_EXCLUDE =
   '--workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor ' +
@@ -343,17 +490,21 @@ const LINUX_CRATE_FEATURES = [
 ];
 const FULL_LINUX_FEATURES = LINUX_CRATE_FEATURES.map(([, feat]) => feat).join(',');
 
-function crateForFile(file) {
-  if (file.startsWith('src/') || file.startsWith('assets/icons/') ||
-      file.startsWith('assets/drawio/') || file.startsWith('assets/themes/')) {
+function matchesPathSpec(file, spec) {
+  return spec.endsWith('/') ? file.startsWith(spec) : file === spec;
+}
+
+function crateForFile(file, reverseDeps) {
+  if (file.startsWith('src/') || file.startsWith('tests/') ||
+      file.startsWith('assets/icons/') || file.startsWith('assets/drawio/')) {
     return 'lyrel';
   }
   const m = /^crates\/([\w-]+)\/(?:src|tests)\//.exec(file);
-  if (m && Object.hasOwn(REVERSE_DEPS, m[1])) return m[1];
+  if (m && Object.hasOwn(reverseDeps, m[1])) return m[1];
   return null;
 }
 
-function selectPackages(files, { allowNarrow }) {
+function selectPackages(files, { allowNarrow, reverseDeps } = {}) {
   const full = {
     desktop_packages: '--workspace',
     desktop_features: 'native-markdown-tests,test-support',
@@ -364,12 +515,13 @@ function selectPackages(files, { allowNarrow }) {
     run_cli_e2e: true,
   };
   if (!allowNarrow || !Array.isArray(files) || files.length === 0) return full;
+  const graph = reverseDeps ?? buildReverseDeps();
   const affected = new Set();
   for (const file of files) {
     if (isPreflightOnly(file) || releaseOnly.has(file)) continue;
-    const crate = crateForFile(file);
+    const crate = crateForFile(file, graph);
     if (!crate) return full;
-    for (const dep of REVERSE_DEPS[crate]) affected.add(dep);
+    for (const dep of graph[crate]) affected.add(dep);
   }
   if (affected.size === 0) return full;
   const desktopList = [...affected];
@@ -389,15 +541,8 @@ function selectPackages(files, { allowNarrow }) {
     desktop_features,
     linux_packages: linuxList.length ? linuxList.map(name => `-p ${name}`).join(' ') : FULL_LINUX_EXCLUDE,
     linux_features,
-    run_native_md: hasLyrel && (
-      files.some(f => f.startsWith('src/ui/code_editor/') || f.startsWith('crates/lyrel-markdown-editor/') ||
-        f.startsWith('crates/lyrel-workbench-editor/') || f.startsWith('crates/lyrel-document/') ||
-        f.startsWith('crates/lyrel-ui-base/') || f.startsWith('src/ui/app/'))
-    ),
-    run_native_term: hasLyrel && (
-      files.some(f => f.startsWith('src/terminal') || f.startsWith('crates/lyrel-terminal/') ||
-        f.startsWith('crates/lyrel-ui-base/') || f.startsWith('src/ui/app/'))
-    ),
+    run_native_md: hasLyrel && files.some(f => NATIVE_MD_PATHS.some(spec => matchesPathSpec(f, spec))),
+    run_native_term: hasLyrel && files.some(f => NATIVE_TERM_PATHS.some(spec => matchesPathSpec(f, spec))),
     run_cli_e2e: affected.has('lyrel-cli') || affected.has('lyrel-runtime') || affected.has('lyrel-holder'),
   };
 }
@@ -414,6 +559,8 @@ function classify(files) {
       scopes.release = true;
     } else if (isDesktopOnly(file)) {
       scopes.desktop = true;
+      if (isServerInput(file)) scopes.server = true;
+      if (sharedReleaseInputs.has(file)) scopes.release = true;
     } else if (isDesktopAndLinuxOnly(file)) {
       scopes.desktop = scopes.linux = true;
     } else {
@@ -436,6 +583,9 @@ function gate(env, event) {
     const production = !valid || input === 'full';
     return { tier: 'full', packaging: production, production, invalid: !valid };
   }
+  if (env.GITHUB_EVENT_NAME === 'merge_group') {
+    return { tier: 'full', packaging: false, production: false };
+  }
   if (env.GITHUB_EVENT_NAME === 'pull_request') {
     if (event?.action === 'labeled') {
       if (typeof event.label?.name !== 'string' || !event.label.name) return { tier: 'full', production: false, invalid: true };
@@ -450,8 +600,16 @@ function gate(env, event) {
   return { tier: 'full', production: true };
 }
 
-function matrixFor(scopes, tier) {
+function matrixFor(scopes, tier, platformOnly = null) {
   const include = [];
+  if (platformOnly === 'windows') {
+    if (scopes.desktop) include.push({ runner: 'windows-latest', target: 'x86_64-pc-windows-msvc' });
+    return { include };
+  }
+  if (platformOnly === 'macos') {
+    if (scopes.desktop && tier === 'full') include.push({ runner: 'macos-15', target: 'aarch64-apple-darwin' });
+    return { include };
+  }
   // Draft 的快速层只要 Windows + Linux；macOS 槽位留给完整门禁与 main。
   if (scopes.desktop && tier === 'full') include.push({ runner: 'macos-15', target: 'aarch64-apple-darwin' });
   if (scopes.desktop) include.push({ runner: 'windows-latest', target: 'x86_64-pc-windows-msvc' });
@@ -464,6 +622,7 @@ async function classifyEvent(env) {
   const decision = gate(env, event);
   const dispatch = env.GITHUB_EVENT_NAME === 'workflow_dispatch';
   const pr = env.GITHUB_EVENT_NAME === 'pull_request';
+  const mergeGroup = env.GITHUB_EVENT_NAME === 'merge_group';
   const mainPush = isMainPush(env);
   let { tier, production } = decision;
   let defer = false;
@@ -499,10 +658,10 @@ async function classifyEvent(env) {
       files = changedFiles(env, event);
       scopes = decision.skip ? { ...NONE } : classify(files);
       if (mainPush) version_parent = versionParent(event, files);
-      if (pr && !decision.skip) {
-        // PR 的常规桌面和 Linux 测试覆盖 core/protocol；额外静态构建仅验证特定输入。
+      if ((pr || mergeGroup) && !decision.skip) {
+        // PR 与 merge_group 的常规桌面和 Linux 测试覆盖 core/protocol；额外静态构建仅验证特定输入。
         if (files.length > 0) scopes.server = files.some(isServerInput);
-        heavy_key = prHeavyKey(env, event.pull_request);
+        if (pr) heavy_key = prHeavyKey(env, event.pull_request);
       }
     }
   } catch (error) {
@@ -518,16 +677,17 @@ async function classifyEvent(env) {
   const hasFullLabel = pr && Array.isArray(event?.pull_request?.labels) &&
     event.pull_request.labels.some(label => label?.name === FULL_GATE_LABEL);
   const pkgSelection = selectPackages(files, {
-    allowNarrow: pr && !decision.skip && !hasFullLabel && !conservative,
+    allowNarrow: (pr || mergeGroup) && !decision.skip && !hasFullLabel && !conservative,
   });
+  const platformOnly = !conservative && !decision.skip ? detectPlatformOnly(files) : null;
   const workflow_changed = conservative || mainPush || files.length === 0 ||
     files.some(file => file.startsWith('.github/workflows/'));
   const manifest_changed = conservative || mainPush || files.length === 0 ||
-    files.some(file => CARGO_INPUT.test(file) || file === '.github/scripts/workspace-graph.cjs');
+    files.some(file => CARGO_INPUT.test(file) || file === WORKSPACE_GRAPH_SCRIPT);
   return {
     ...scopes, tier, production, defer, heavy_key, version_parent,
     fail_fast: pr && !decision.skip && tier === 'fast',
-    matrix: matrixFor(scopes, tier),
+    matrix: matrixFor(scopes, tier, platformOnly),
     ...pkgSelection,
     workflow_changed,
     manifest_changed,
@@ -567,4 +727,15 @@ async function main(env = process.env) {
 
 if (require.main === module) main();
 
-module.exports = { FULL_GATE_LABEL, classify, gate, isPreflightOnly, matrixFor, resolveGate, selectPackages };
+module.exports = {
+  CLASSIFIER_STATIC_PATHS,
+  FULL_GATE_LABEL,
+  buildReverseDeps,
+  classify,
+  detectPlatformOnly,
+  gate,
+  isPreflightOnly,
+  matrixFor,
+  resolveGate,
+  selectPackages,
+};

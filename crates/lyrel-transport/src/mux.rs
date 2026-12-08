@@ -2,7 +2,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lyrel_wire::{frame, push};
 use serde::Serialize;
@@ -164,13 +164,18 @@ impl Mux {
 
     pub fn send(&mut self, channel: u32, message: &impl Serialize) -> io::Result<()> {
         self.queue(channel, message)?;
-        if self.flush()? {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "v2 terminal write timed out",
-            ))
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if self.flush()? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "v2 terminal write timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

@@ -441,7 +441,7 @@ mod macos {
             unsafe { CFDictionary::wrap_under_create_rule(raw_props as CFDictionaryRef) };
 
         let model = props
-            .find(&CFString::from_static_string("model"))
+            .find(CFString::from_static_string("model"))
             .and_then(|v| v.downcast::<CFString>())
             .map(|s| s.to_string());
 

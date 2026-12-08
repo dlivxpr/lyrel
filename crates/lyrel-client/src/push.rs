@@ -332,18 +332,17 @@ impl PushClient {
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))? {
-                if let PushNotice::Save {
+            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))?
+                && let PushNotice::Save {
                     id: got, outcome, ..
                 } = notice
-                    && got == id
-                {
-                    let reply = outcome?;
-                    let _ = self.request(ClientRequest::File(
-                        lyrel_wire::file::Request::Acknowledge { id },
-                    ));
-                    return Ok(reply);
-                }
+                && got == id
+            {
+                let reply = outcome?;
+                let _ = self.request(ClientRequest::File(
+                    lyrel_wire::file::Request::Acknowledge { id },
+                ));
+                return Ok(reply);
             }
         }
         bail!("streamed document save timed out")

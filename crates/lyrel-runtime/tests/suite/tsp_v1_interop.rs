@@ -314,7 +314,7 @@ fn settled_flow_eviction_leaves_tombstone_at_anchor_without_corrupting_terminal_
         snap1["anchor"], 1,
         "flow-1 logical line anchor must remain intact"
     );
-    assert!(snap1["main"].as_array().map_or(true, Vec::is_empty));
+    assert!(snap1["main"].as_array().is_none_or(Vec::is_empty));
 
     let (_, snap2_bytes) = client
         .read_surface_snapshot("flow-2".into())

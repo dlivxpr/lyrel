@@ -863,7 +863,7 @@ impl CommandPalette {
                 Some((base + bonus, idx))
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         self.filtered = scored.into_iter().map(|(_, idx)| idx).collect();
         self.selected = 0;
     }

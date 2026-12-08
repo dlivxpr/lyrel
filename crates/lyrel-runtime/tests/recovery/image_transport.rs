@@ -135,7 +135,7 @@ fn streamed_images_keep_identity_and_mapping_leases_bound_stalled_observers() {
             argv: vec![
                 std::env::current_exe().unwrap().display().to_string(),
                 "--exact".into(),
-                "image_transport::image_producer".into(),
+                "local_terminal::image_transport::image_producer".into(),
                 "--ignored".into(),
                 "--nocapture".into(),
             ],

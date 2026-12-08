@@ -288,6 +288,8 @@ smol = "2"
 dbg_macro = "deny"
 todo = "deny"
 type_complexity = "allow"
+too_many_arguments = "allow"
+large_enum_variant = "allow"
 
 [profile.dev]
 # Compile workspace crates fast at opt-level 0 while keeping third-party

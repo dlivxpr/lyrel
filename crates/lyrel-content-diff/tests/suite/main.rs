@@ -1,0 +1,10 @@
+mod animation;
+mod archive;
+mod font;
+mod pdf;
+mod picture;
+mod structural;
+mod structured_golden;
+mod structured_perf;
+mod svg;
+mod text_coverage;

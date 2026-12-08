@@ -4,20 +4,20 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-#[path = "recovery/push_transport.rs"]
+#[path = "../recovery/push_transport.rs"]
 mod push_transport;
 
-#[path = "recovery/scenarios.rs"]
+#[path = "../recovery/scenarios.rs"]
 mod recovery;
 
-#[path = "recovery/cold_history.rs"]
+#[path = "../recovery/cold_history.rs"]
 mod cold_history;
 
-#[path = "recovery/streamed_save.rs"]
+#[path = "../recovery/streamed_save.rs"]
 mod streamed_save;
 
 #[cfg(target_os = "linux")]
-#[path = "recovery/image_transport.rs"]
+#[path = "../recovery/image_transport.rs"]
 mod image_transport;
 
 struct Runtime(Child);
@@ -111,6 +111,7 @@ fn command() -> Vec<String> {
 }
 
 #[cfg(unix)]
+#[path = "../compact_grid/mod.rs"]
 mod compact_grid;
 
 #[test]
@@ -672,7 +673,7 @@ fn planned_then_crash_replay_matches_continuous_grid_and_answers_queries_once() 
     let fixture = vec![
         std::env::current_exe().unwrap().display().to_string(),
         "--exact".into(),
-        "byte_fixture".into(),
+        "local_terminal::byte_fixture".into(),
         "--ignored".into(),
         "--nocapture".into(),
     ];
@@ -778,7 +779,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
     let fixture = vec![
         std::env::current_exe().unwrap().display().to_string(),
         "--exact".into(),
-        "byte_fixture".into(),
+        "local_terminal::byte_fixture".into(),
         "--ignored".into(),
         "--nocapture".into(),
     ];

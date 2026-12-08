@@ -423,7 +423,7 @@ fn crash_beyond_one_mib_reports_tail_and_keeps_process_interactive() {
         vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "recovery::flood_fixture".into(),
+            "local_terminal::recovery::flood_fixture".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],
@@ -582,7 +582,7 @@ fn crash_after_unavailable_resources_replays_without_replying() {
             vec![
                 std::env::current_exe().unwrap().display().to_string(),
                 "--exact".into(),
-                "recovery::resource_fixture".into(),
+                "local_terminal::recovery::resource_fixture".into(),
                 "--ignored".into(),
                 "--nocapture".into(),
             ],
@@ -729,7 +729,7 @@ fn streaming(client: &mut Client) -> (Terminal, u32) {
     let fixture = vec![
         std::env::current_exe().unwrap().display().to_string(),
         "--exact".into(),
-        "recovery::stream_fixture".into(),
+        "local_terminal::recovery::stream_fixture".into(),
         "--ignored".into(),
         "--nocapture".into(),
     ];
@@ -1022,7 +1022,7 @@ fn qualify_resource_checkpoint(logical: bool) {
         vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "recovery::complete_resource_fixture".into(),
+            "local_terminal::recovery::complete_resource_fixture".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],
@@ -1191,7 +1191,7 @@ fn exact_crash_catchup_answers_only_the_new_query() {
         vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "byte_fixture".into(),
+            "local_terminal::byte_fixture".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],

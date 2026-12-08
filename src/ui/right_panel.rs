@@ -1099,7 +1099,7 @@ pub(crate) fn render_monitor_tab(
         });
     }
     if ui.sort_by_memory {
-        filtered_procs.sort_by(|a, b| b.rss.cmp(&a.rss));
+        filtered_procs.sort_by_key(|a| std::cmp::Reverse(a.rss));
     } else {
         filtered_procs.sort_by(|a, b| {
             b.cpu_percent

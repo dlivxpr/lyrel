@@ -258,7 +258,7 @@ fn open_full(
     let workspace = if cx.has_global::<WorkspaceStore>() {
         WorkspaceStore::claim(cx, workspace)
     } else {
-        workspace.unwrap_or_else(WorkspaceId::new)
+        workspace.unwrap_or_default()
     };
     let bounds = resolved_window_bounds(workspace, cx);
     let options = WindowOptions {

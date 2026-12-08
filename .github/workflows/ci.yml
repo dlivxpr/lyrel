@@ -5,6 +5,7 @@ name: CI
 on:
   push:
     branches: [main]
+  merge_group:
   # 分层验证按事件与 Draft 状态选矩阵：Draft 只跑 Windows + Linux 快速层，
   # Ready for Review 或 ci:full 标签才跑完整三平台门禁。显式列出 types
   # 是为了在 Draft 转 Ready、以及补打 ci:full 时重新触发；无关标签由
@@ -80,11 +81,21 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '22.19'
           package-manager-cache: false
-      # 版本分类与自动化回归都需要 Cargo metadata；不下载依赖。
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify Node.js version >= 22.19.0
+        run: |
+          node -e '
+            const [maj, min] = process.versions.node.split(".").map(Number);
+            if (maj < 22 || (maj === 22 && min < 19)) {
+              console.error(`Node.js >= 22.19.0 required, got ${process.versions.node}`);
+              process.exit(1);
+            }
+          '
+      # 版本分类、格式与自动化回归遵循 rust-toolchain.toml 锁定版本；不下载依赖。
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt
       # Node 核对同树 PR 或版本 bump 的父提交门禁。证据不足时沿用正常 scope。
       - name: Resolve validation scope and reuse
@@ -153,6 +164,11 @@ jobs:
         run: |
           python3 -B .github/scripts/check_cargo_sources.py
           python3 -B .github/scripts/check_cargo_sources_test.py
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Audit Cargo advisories, licenses, and sources
+        run: cargo deny check advisories licenses sources
       - name: Validate workflow syntax
         if: steps.diff.outputs.workflow_changed == 'true'
         uses: docker://rhysd/actionlint:1.7.12
@@ -192,41 +208,44 @@ jobs:
       # runner 平台的原生 Node，Linux 不通过 Windows 的 node.exe 执行测试。
       - uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '22.19'
           package-manager-cache: false
 
       # GUI 使用 registry 的 gpui-kit；Windows SDK 由 runner 提供。
-      # Linux headless 保留 GSSAPI 的 MIT Kerberos 构建依赖，不安装 GUI 库。
+      # Linux headless 保留 GSSAPI 的 MIT Kerberos 构建依赖，并启用 mold 高速链接器。
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config cmake clang libzstd-dev libssl-dev libkrb5-dev
+          sudo apt-get install -y pkg-config cmake clang mold libzstd-dev libssl-dev libkrb5-dev
           echo "LIBGSSAPI_IMPL=mit" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
+          components: clippy
           targets: ${{ matrix.target }}
 
-      # 仅非 reuse 的完整 main 运行写入缓存，避免生产 reuse 运行清空测试依赖缓存
-      # （原 ci-v3 曾因 main reuse 覆盖缓存导致每次 PR 重编 44-61 个依赖包）。
-      # 开启 cache-all-crates 以复用未改动的 workspace 中间产物；升级为 ci-v4 使旧缓存失效。
+      # Linux / macOS 启用 sccache 跨运行复用重型原生依赖编译产物；Windows 保持
+      # cargo-windows.ps1 与 +crt-static MSVC 链路直通以避免 PDB/wrapper 冲突。
+      - name: Setup sccache
+        if: runner.os != 'Windows'
+        uses: Mozilla-Actions/sccache-action@v0.0.11
+
+      - name: Configure sccache environment
+        if: runner.os != 'Windows'
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      # 仅缓存稳定第三方依赖（默认不打包高频变动的 workspace 中间产物），
+      # 并在非 reuse 或 manifest/lockfile 变更推入 main 时刷新基线缓存。
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-v4-${{ matrix.target }}
-          save-if: ${{ github.ref == 'refs/heads/main' && needs.preflight.outputs.reuse != 'true' }}
-          cache-all-crates: true
+          shared-key: ci-v5-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (needs.preflight.outputs.reuse != 'true' || needs.preflight.outputs.manifest_changed == 'true') }}
           cache-on-failure: false
-
-      # PR 的服务器验证复用桌面 runner。先构建独立服务器，再设置桌面的 SDK 和部署版本。
-      - name: Verify the standalone macOS server
-        if: >-
-          github.event_name == 'pull_request' && runner.os == 'macOS' &&
-          needs.preflight.outputs.server == 'true' && needs.preflight.outputs.tier == 'full'
-        timeout-minutes: 45
-        env:
-          RUSTFLAGS: -C strip=symbols
-        run: bash .github/scripts/build-macos-server.sh
 
       - name: Select and verify macOS SDK 26 or newer
         if: runner.os == 'macOS'
@@ -237,42 +256,21 @@ jobs:
         with:
           tool: cargo-nextest
 
+      - name: Cache ConPTY
+        id: conpty-cache
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: .conpty
+          key: conpty-windows-${{ hashFiles('assets/windows/conpty/manifest.json', 'scripts/prepare-conpty.ps1') }}
+
       # Windows build.rs fails closed without the prepared ConPTY pair — the
       # same prepare entry developers run, so a broken prepare fails the build
       # step rather than degrading to the in-box conhost.
       - name: Prepare ConPTY
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && steps.conpty-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: '& ./scripts/prepare-conpty.ps1'
-
-      - name: Verify the Next local terminal and Holder independently
-        if: needs.preflight.outputs.reuse != 'true'
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmd=(cargo)
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
-          fi
-          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-holder -p lyrel-client
-          "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-runtime --test local_terminal
-
-      - name: Attach to released macOS terminal after removing its bundle
-        if: runner.os == 'macOS' && needs.preflight.outputs.tier == 'full' && needs.preflight.outputs.reuse != 'true'
-        timeout-minutes: 10
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Resolve the system shim while the runner's selected Xcode is still in scope.
-          LYREL_LEGACY_PYTHON="$(command -v python3)"
-          if [[ "$LYREL_LEGACY_PYTHON" == /usr/bin/python3 ]]; then
-            LYREL_LEGACY_PYTHON="$(xcrun --find python3)"
-          fi
-          env -i PATH=/usr/bin:/bin "$LYREL_LEGACY_PYTHON" --version
-          export LYREL_LEGACY_PYTHON
-          target="${{ matrix.target }}"
-          cargo build --locked --target "$target" -p lyrel-cli -p lyrel-client -p lyrel-holder -p lyrel-runtime
 
       # 包装器保证每个测试进程启动前 ConPTY 三件套就位，这段保真行为只能在真实
       # Windows runner 上验证；Ubuntu preflight 里被 skip 的用例不算 Windows 证据。
@@ -329,9 +327,9 @@ jobs:
             "target/${{ matrix.target }}/debug/lyrel-runtime.exe" `
             "target/${{ matrix.target }}/debug/lyrel-holder.exe"
 
-      # 统一单次编译桌面受影响测试图（PR 按 Crate DAG 收敛，main/manifest 变更跑全量 --workspace），
-      # 合并原先拆分的 --lib / --lib --bins --tests 两轮编译，消除重复调度。
-      - name: Compile desktop tests and fixtures
+      # 统一单次编译桌面受影响测试图、Clippy 零告警门禁与辅助二进制（共享同一
+      # package/feature 指纹，消除同 job 内二次重编）。
+      - name: Clippy and compile desktop tests and fixtures
         id: desktop_tests_compile
         if: runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true'
         timeout-minutes: 45
@@ -347,20 +345,22 @@ jobs:
           if [[ -n "${{ needs.preflight.outputs.desktop_features }}" ]]; then
             feat_args=(--features "${{ needs.preflight.outputs.desktop_features }}")
           fi
+          cargo clippy --locked "${pkg_args[@]}" "${feat_args[@]}" --all-targets --target "${{ matrix.target }}" -- -D warnings
           "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --lib --bins --tests --no-run
-          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
-
-      # Windows PR 也需要非测试 updater 二进制供 CRT 门禁使用；与 fixture
-      # 一起选择同一 workspace 和 features。生产构建路径已检查独立 updater。
-      - name: Build lightweight graphics fixture and PR updater
-        id: graphics_fixture_build
-        if: runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.desktop_tests_compile.outcome == 'success'
-        timeout-minutes: 15
-        run: >-
-          ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} build
-          --locked --workspace --features native-markdown-tests,test-support --bin lyrel-graphics-fixture
-          ${{ runner.os == 'Windows' && needs.preflight.outputs.production != 'true' && '--bin lyrel-updater' || '' }}
-          --target ${{ matrix.target }}
+          helper_pkgs=("${pkg_args[@]}")
+          if [[ "${pkg_args[0]}" != "--workspace" ]]; then
+            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli -p lyrel-test-support)
+            if [[ "$RUNNER_OS" == Windows && "${{ needs.preflight.outputs.production }}" != "true" ]]; then
+              helper_pkgs+=(-p lyrel-updater)
+            fi
+          fi
+          bin_args=(--bin lyrel-runtime --bin lyrel-holder --bin lyrel-client --bin lyrel --bin lyrel-graphics-fixture)
+          if [[ "$RUNNER_OS" == Windows && "${{ needs.preflight.outputs.production }}" != "true" ]]; then
+            bin_args+=(--bin lyrel-updater)
+          fi
+          "${cmd[@]}" build --locked "${helper_pkgs[@]}" "${feat_args[@]}" "${bin_args[@]}" \
+            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture \
+            --target "${{ matrix.target }}"
 
       - name: Assert the PR binaries need no VC++ redistributable
         if: runner.os == 'Windows' && needs.preflight.outputs.production != 'true' && needs.preflight.outputs.reuse != 'true'
@@ -380,7 +380,7 @@ jobs:
       # 超时与 fail-fast 在 .config/nextest.toml 的 ci profile，默认重试 0。
       # 每个用例独立进程，单个 SIGABRT 不再丢掉整份 libtest 结果。
       - name: Test desktop library and headless
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.graphics_fixture_build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 25
         shell: bash
         run: |
@@ -418,14 +418,16 @@ jobs:
       - name: Test desktop doctests
         if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 20
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: ${{ runner.os == 'Windows' && 'pwsh -NoProfile -File scripts/cargo-windows.ps1' || 'cargo' }} test --doc --locked --workspace --features native-markdown-tests,test-support --target ${{ matrix.target }}
 
       # native_* 是 harness=false：进程 main 自己持有原生平台，不经过 libtest，
       # 所以既不进 nextest，也不做名称筛选。
-      # 沿用与 `Compile desktop tests and fixtures` 完全一致的包与 feature 参数，
+      # 沿用与 `Clippy and compile desktop tests and fixtures` 完全一致的包与 feature 参数，
       # 保持 Cargo feature unification 指纹一致，直接复用已编译产物（0 秒重编）。
       - name: Test native Markdown
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_md == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_md == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         run: |
@@ -442,7 +444,7 @@ jobs:
           "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_markdown -- --nocapture
 
       - name: Test native terminal
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_term == 'true' && steps.graphics_fixture_build.outcome == 'success' }}
+        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_native_term == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
         timeout-minutes: 10
         shell: bash
         run: |
@@ -458,24 +460,11 @@ jobs:
           fi
           "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --test native_terminal -- --nocapture
 
-      - name: Test CLI end-to-end harness
-        if: ${{ !cancelled() && runner.os != 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' && steps.desktop_tests_compile.outcome == 'success' }}
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmd=(cargo)
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            cmd=(pwsh -NoProfile -File scripts/cargo-windows.ps1)
-          fi
-          "${cmd[@]}" build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
-          "${cmd[@]}" test --locked --target "${{ matrix.target }}" -p lyrel-cli --test next_v4_cli_e2e --test next_v3_cli_mcp --test plugin_and_shot
-
-      # 统一 Linux headless feature 集合（与生产/测试共用一次编译，彻底消除
-      # 原先 --all-features 与 --features 导致的双倍重编），保留全部普通 feature。
-      - name: Test Linux headless
+      # 统一 Linux headless feature 集合（Clippy、辅助二进制与 nextest 共享同一
+      # package/feature 指纹，彻底消除二次重编）。
+      - name: Clippy and test Linux headless
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' }}
-        timeout-minutes: 20
+        timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail
@@ -484,25 +473,25 @@ jobs:
           if [[ -n "${{ needs.preflight.outputs.linux_features }}" ]]; then
             feat_args=(--features "${{ needs.preflight.outputs.linux_features }}")
           fi
-          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
-          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture
+          cargo clippy --locked "${pkg_args[@]}" "${feat_args[@]}" --all-targets --target "${{ matrix.target }}" -- -D warnings
+          helper_pkgs=("${pkg_args[@]}")
+          if [[ "${pkg_args[0]}" != "--workspace" ]]; then
+            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli)
+          fi
+          cargo build --locked "${helper_pkgs[@]}" "${feat_args[@]}" \
+            --bin lyrel-runtime --bin lyrel-holder --bin lyrel-client --bin lyrel \
+            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture \
+            --target "${{ matrix.target }}"
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
             "${feat_args[@]}" \
-            --target ${{ matrix.target }} --profile ci --no-tests=fail
+            --target "${{ matrix.target }}" --profile ci --no-tests=fail
 
       - name: Test Linux headless doctests
         if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.has_doctests == 'true' }}
         timeout-minutes: 15
+        env:
+          RUSTDOCFLAGS: -D warnings
         run: cargo test --doc --locked --workspace --exclude lyrel --exclude lyrel-terminal --exclude lyrel-markdown-editor --exclude lyrel-ui-base --exclude lyrel-updater --exclude lyrel-workbench-editor --exclude lyrel-content-diff --features lyrel-host/remote-install,lyrel-document/formats,lyrel-document/test-fixtures,lyrel-insights/test-support --target ${{ matrix.target }}
-
-      - name: Test Linux CLI end-to-end harness
-        if: ${{ !cancelled() && runner.os == 'Linux' && needs.preflight.outputs.reuse != 'true' && needs.preflight.outputs.run_cli_e2e == 'true' }}
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo build --locked --target "${{ matrix.target }}" -p lyrel-runtime -p lyrel-holder -p lyrel-cli
-          cargo test --locked --target "${{ matrix.target }}" -p lyrel-cli --test next_v4_cli_e2e --test next_v3_cli_mcp --test plugin_and_shot
 
       # There is deliberately no post-mortem step here, and that is worth
       # recording, because an earlier version of this file had one: on failure it
@@ -550,9 +539,25 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
+
+      - name: Setup sccache
+        uses: Mozilla-Actions/sccache-action@v0.0.11
+
+      - name: Configure sccache environment
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+
+      - name: Cache Zig virtualenv
+        id: zig-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/zig
+          key: ziglang-0.17.0.post0-${{ runner.os }}-${{ runner.arch }}
 
       # zig supplies both the musl sysroot and the C cross-compiler, which is
       # what makes one x86_64 runner able to emit both musl targets. russh's
@@ -566,8 +571,10 @@ jobs:
       # cargo-zigbuild 正式支持 Zig 的 PyPI 分发；不再运行依赖 Node.js 20 的 setup-zig。
       - name: Install Zig
         run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ziglang==0.17.0.post0
+          if [ ! -x "$RUNNER_TEMP/zig/bin/python" ]; then
+            python3 -m venv "$RUNNER_TEMP/zig"
+            "$RUNNER_TEMP/zig/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: ziglang==0.17.0.post0
+          fi
           "$RUNNER_TEMP/zig/bin/python" -m ziglang version
           echo "CARGO_ZIGBUILD_PYTHON_PATH=$RUNNER_TEMP/zig/bin/python" >> "$GITHUB_ENV"
 
@@ -577,7 +584,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-v3-${{ matrix.target }}
+          shared-key: ci-v5-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
@@ -640,13 +647,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-v3-${{ matrix.target }}
+          shared-key: ci-v5-${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 

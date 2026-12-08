@@ -31,11 +31,11 @@ pub(super) fn execute(args: ShotArgs) -> Result<Outcome> {
     let rgba = render_shell_layout_rgba(&layout, args.width, args.height);
     let png_bytes = encode_rgba_png(args.width, args.height, &rgba);
 
-    if let Some(parent) = args.out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating parent directory {}", parent.display()))?;
-        }
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating parent directory {}", parent.display()))?;
     }
     std::fs::write(&args.out, &png_bytes)
         .with_context(|| format!("writing PNG screenshot to {}", args.out.display()))?;
@@ -371,9 +371,7 @@ fn draw_slot_pills(
             fb.fill_rect(sx, y, slot_w.max(4), h, color);
             fb.stroke_rect(sx, y, slot_w.max(4), h, border);
         } else {
-            let slot_h = ((h.saturating_sub(gap * (count - 1))) / count)
-                .min(48)
-                .max(8);
+            let slot_h = ((h.saturating_sub(gap * (count - 1))) / count).clamp(8, 48);
             let sy = y + (idx as u32) * (slot_h + gap);
             if sy + slot_h <= y + h {
                 fb.fill_rect(x, sy, w, slot_h, color);

@@ -29,16 +29,17 @@ pub fn link_at(rows: &[Row], row_idx: usize, col: usize) -> Option<HoveredLink> 
     for run in &row.runs {
         let start = usize::from(run.column);
         let end = start + run.cells.len();
-        if col >= start && col < end {
-            if let Some(link) = &run.hyperlink {
-                return Some(HoveredLink {
-                    row: row_idx,
-                    start_col: start,
-                    end_col: end.saturating_sub(1),
-                    target: link.uri.clone(),
-                    explicit_osc8: true,
-                });
-            }
+        if col >= start
+            && col < end
+            && let Some(link) = &run.hyperlink
+        {
+            return Some(HoveredLink {
+                row: row_idx,
+                start_col: start,
+                end_col: end.saturating_sub(1),
+                target: link.uri.clone(),
+                explicit_osc8: true,
+            });
         }
     }
 
@@ -107,7 +108,7 @@ mod tests {
             ],
             wrapped: false,
         };
-        let osc = link_at(&[row.clone()], 0, 2).unwrap();
+        let osc = link_at(std::slice::from_ref(&row), 0, 2).unwrap();
         assert!(osc.explicit_osc8);
         assert_eq!(osc.target, "https://lyrel.dev/docs");
 

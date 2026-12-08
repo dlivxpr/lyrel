@@ -736,29 +736,26 @@ fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
         .name("next-app-events".into())
         .spawn(move || {
             loop {
-                match lyrel_client::PushClient::connect(&state_dir) {
-                    Ok(mut client) => {
-                        if let Err(err) = client.subscribe_app_events() {
-                            log::debug!("next app-events subscribe failed: {err:#}");
-                            std::thread::sleep(std::time::Duration::from_secs(1));
-                            continue;
-                        }
-                        loop {
-                            match client.next(std::time::Duration::from_millis(250)) {
-                                Ok(Some(lyrel_client::PushNotice::WorkspaceEvent(ev))) => {
-                                    if tx.try_send(ev).is_err() {
-                                        return;
-                                    }
+                if let Ok(mut client) = lyrel_client::PushClient::connect(&state_dir) {
+                    if let Err(err) = client.subscribe_app_events() {
+                        log::debug!("next app-events subscribe failed: {err:#}");
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        continue;
+                    }
+                    loop {
+                        match client.next(std::time::Duration::from_millis(250)) {
+                            Ok(Some(lyrel_client::PushNotice::WorkspaceEvent(ev))) => {
+                                if tx.try_send(ev).is_err() {
+                                    return;
                                 }
-                                Ok(_) => {}
-                                Err(err) => {
-                                    log::debug!("next app-events stream disconnected: {err:#}");
-                                    break;
-                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                log::debug!("next app-events stream disconnected: {err:#}");
+                                break;
                             }
                         }
                     }
-                    Err(_) => {}
                 }
                 if tx.is_closed() {
                     return;
@@ -770,7 +767,7 @@ fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
 
     cx.spawn(async move |cx| {
         while let Ok(event) = rx.recv().await {
-            let _ = cx.update(|cx| dispatch_next_app_event(event, cx));
+            cx.update(|cx| dispatch_next_app_event(event, cx));
         }
     })
     .detach();
@@ -1296,14 +1293,14 @@ pub fn run() {
 
         let reopen = crate::ui::windows::restore_target(cx, open_path.as_deref());
         crate::ui::windows::open_at(cx, reopen.map(|(id, _)| id), open_path);
-        if crate::ui::windows::WindowRegistry::count(cx) > 0 {
-            if let Some(path) = update_health_file {
-                cx.background_executor()
-                    .spawn(smol::unblock(move || {
-                        lyrel_updater::report_launch_health(&path)
-                    }))
-                    .detach();
-            }
+        if crate::ui::windows::WindowRegistry::count(cx) > 0
+            && let Some(path) = update_health_file
+        {
+            cx.background_executor()
+                .spawn(smol::unblock(move || {
+                    lyrel_updater::report_launch_health(&path)
+                }))
+                .detach();
         }
         crate::ui::windows::announce_detached_at_launch(cx, reopen);
         if config_outcome.failed() {
