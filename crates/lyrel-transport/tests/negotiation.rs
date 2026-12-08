@@ -16,7 +16,7 @@ fn loopback_server() -> (TcpListener, Endpoint) {
 }
 
 #[test]
-fn v4_negotiation_and_surface_64kib_and_bulk_16kib_and_workspace_events_caps() {
+fn negotiation_surface_64kib_bulk_16kib_and_workspace_events_caps() {
     assert_eq!(VERSION, 4);
     assert_eq!(SURFACE, 4);
     assert_eq!(WORKSPACE_EVENTS, 5);

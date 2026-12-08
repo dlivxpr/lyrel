@@ -71,7 +71,7 @@ struct PathPickerState {
 
 pub(crate) type TerminalOpenedHandler = Arc<dyn Fn(Terminal, &mut Window, &mut gpui_kit::App)>;
 
-pub struct NextTerminal {
+pub struct TerminalView {
     focus: FocusHandle,
     commands: Sender<Command>,
     identity: Option<Terminal>,
@@ -128,7 +128,7 @@ pub struct NextTerminal {
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
 
-impl NextTerminal {
+impl TerminalView {
     pub(crate) fn new(
         route: Route,
         launch: Result<Launch, anyhow::Error>,
@@ -1675,7 +1675,7 @@ fn message(en: &str, zh: &str) -> String {
     }
 }
 
-impl Render for NextTerminal {
+impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.search_open && self.search_input.is_none() {
             let input = cx.new(|cx| {
@@ -3275,7 +3275,7 @@ mod tests {
             block_id: Some(Uuid::new_v4()),
         };
 
-        let (view, cx_window) = cx.add_window_view(|_window, cx| NextTerminal {
+        let (view, cx_window) = cx.add_window_view(|_window, cx| TerminalView {
             focus: cx.focus_handle(),
             commands: commands_tx,
             identity: None,
@@ -3447,7 +3447,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn next_terminal_mounts_cmd_editor_completion_reverse_search_and_scrollbar(
+    fn terminal_view_mounts_cmd_editor_completion_reverse_search_and_scrollbar(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         cx.update(|cx| {
@@ -3455,7 +3455,7 @@ mod tests {
             cx.set_global(lyrel_ui_base::config::Config::default());
         });
         let (view, cx_window) = cx.add_window_view(|window, cx| {
-            NextTerminal::new(
+            TerminalView::new(
                 Route::Local,
                 Err(anyhow::anyhow!("unit fixture")),
                 None,

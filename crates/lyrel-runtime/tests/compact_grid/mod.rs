@@ -2,7 +2,7 @@ use std::io::{BufRead, Read, Write};
 
 use lyrel_client::{Client, PushClient, PushNotice};
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::holder::{Event, Position, Request, Response, VERSION_V2};
+use lyrel_wire::holder::{Event, Position, Request, Response, VERSION};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Color, Launch, ResourceId, Size};
 use lyrel_wire::terminal::{Cursor, Placement, ResourceContent, Row, Style, Terminal};
 use rio_vt::ansi::CursorShape;
@@ -228,7 +228,7 @@ impl Reference {
         let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
         let replies = Replies::default();
         Self {
-            trace: endpoint.connect(VERSION_V2, PRIVATE).unwrap(),
+            trace: endpoint.connect(VERSION, PRIVATE).unwrap(),
             through: Position::INITIAL,
             control_epoch,
             parser: Processor::default(),

@@ -25,13 +25,13 @@ use lyrel_wire::workspace::{
 };
 use uuid::Uuid;
 
-use crate::terminal_tests::next_whole_window::LiveNextRuntime;
+use crate::terminal_tests::whole_window_runtime::LiveRuntime;
 use crate::ui::app::LyrelApp;
 use crate::ui::block_diff::DiffBlockViewState;
 use crate::ui::block_view::{BlockView, RoamingWorkspace};
 use crate::ui::browser::HtmlPreviewService;
 use crate::ui::caffeine::CaffeineState;
-use crate::ui::next_terminal::{NextTerminal, Route};
+use crate::ui::terminal_view::{TerminalView, Route};
 use crate::ui::palette::PaletteCommand;
 use crate::ui::right_panel::ForwardKindUi;
 use crate::ui::search::ReplaceScope;
@@ -168,7 +168,7 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
 
     let sandbox = tempfile::tempdir().unwrap();
     let state_dir = sandbox.path().join("state");
-    let runtime = LiveNextRuntime::start(&state_dir, "local");
+    let runtime = LiveRuntime::start(&state_dir, "local");
 
     let workspace_id = Uuid::new_v4();
     let win_a = cx.add_window(|_w, _cx| {
@@ -195,8 +195,8 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
     let init_block_id = Uuid::new_v4();
     win_a
         .update(cx, |ws, window, cx| {
-            let launch = crate::ui::next_terminal::launch(None, None);
-            let term = cx.new(|cx| NextTerminal::new(Route::Local, launch, None, 14.0, window, cx));
+            let launch = crate::ui::terminal_view::launch(None, None);
+            let term = cx.new(|cx| TerminalView::new(Route::Local, launch, None, 14.0, window, cx));
             ws.mount_initial_terminal(init_block_id, term, cx);
             assert!(ws.has_pending_terminal_ops());
             assert_eq!(ws.views().len(), 1);
@@ -343,7 +343,7 @@ fn whole_window_undo_close_grace_recovery_and_runtime_close_reap(cx: &mut TestAp
     // Part A: Real runtime `ClientRequest::Close` destroys holder and removes from `List`.
     let sandbox = tempfile::tempdir().unwrap();
     let state_dir = sandbox.path().join("state");
-    let runtime = LiveNextRuntime::start(&state_dir, "local");
+    let runtime = LiveRuntime::start(&state_dir, "local");
     let mut client = PushClient::connect(&state_dir).unwrap();
     let term = match client
         .request(ClientRequest::Open(Launch {
@@ -437,7 +437,7 @@ fn whole_window_undo_close_grace_recovery_and_runtime_close_reap(cx: &mut TestAp
 
     vcx.update(|window, cx| {
         app.update(cx, |this, cx| {
-            // Undo Close within 60s restores the EXACT live NextTerminal entity!
+            // Undo Close within 60s restores the EXACT live TerminalView entity!
             this.execute_palette_command(PaletteCommand::ReopenClosedTab, window, cx);
             assert_eq!(this.roaming().read(cx).views().len(), 2);
             let restored_split_ids: Vec<_> = this
@@ -452,7 +452,7 @@ fn whole_window_undo_close_grace_recovery_and_runtime_close_reap(cx: &mut TestAp
                 "Undo Close must restore the exact live split terminal entity"
             );
 
-            // Now create tab 2, capture its live NextTerminal entity_id, close tab 2, undo within 60s!
+            // Now create tab 2, capture its live TerminalView entity_id, close tab 2, undo within 60s!
             this.execute_palette_command(PaletteCommand::NewTerminal, window, cx);
             assert_eq!(this.tabs_len_for_test(), 2);
             let tab2_term_id = this

@@ -681,7 +681,7 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
         .context("The application directory is unavailable")?;
     #[cfg(windows)]
     {
-        let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+        let _ = lyrel_foundation::runtime_helpers::reclaim_retired_dirs(
             install,
             env!("CARGO_PKG_VERSION"),
         );
@@ -689,7 +689,7 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
     let names = ["lyrel-runtime", "lyrel-holder"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let (packaged, runtime, holder) = if let Some((runtime, holder)) =
-        lyrel_foundation::next_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
+        lyrel_foundation::runtime_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
     {
         (true, runtime, holder)
     } else {

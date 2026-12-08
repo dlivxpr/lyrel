@@ -146,7 +146,7 @@ fn interactive_shell_cmd() -> Vec<String> {
 }
 
 #[test]
-fn cli_core_commands_operate_end_to_end_against_next_v3_runtime() {
+fn cli_core_commands_operate_end_to_end_against_runtime() {
     let dir = TempDir::new().unwrap();
     let rt = LiveRuntime::start(dir.path());
 

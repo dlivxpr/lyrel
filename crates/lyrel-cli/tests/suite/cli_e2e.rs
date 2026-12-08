@@ -115,17 +115,22 @@ fn run_json(runtime_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Va
 }
 
 #[test]
-fn status_doctor_and_converged_ws_tab_pane_commands_work_against_next_v4_runtime() {
+fn status_doctor_and_converged_ws_tab_pane_commands_work_against_runtime() {
     let tmp = TempDir::new().unwrap();
     let rt = LiveRuntime::start(tmp.path(), "local-rt", "cli-v4-local");
 
-    // 1. status & doctor & server status
+    // 1. status & doctor & runtime status (plus hidden `server` compatibility alias)
     let status = run_json(&rt.state, &["status"], &[]);
     assert_eq!(status["host_id"], "cli-v4-local");
     assert_eq!(status["protocol_version"], 4);
 
+    let rt_status = run_json(&rt.state, &["runtime", "status"], &[]);
+    assert_eq!(rt_status["host_id"], "cli-v4-local");
+    assert_eq!(rt_status["pid"], status["pid"]);
+
     let srv_status = run_json(&rt.state, &["server", "status"], &[]);
     assert_eq!(srv_status["host_id"], "cli-v4-local");
+    assert_eq!(srv_status["pid"], status["pid"]);
 
     let doc = run_json(&rt.state, &["doctor"], &[]);
     assert_eq!(doc["runtime"]["reachable"], true);

@@ -1,10 +1,10 @@
 //! Whole-window GPUI tests running directly on real `lyrel-runtime + lyrel-holder`
-//! endpoints with `next_terminal::enabled()` removed (#629).
+//! endpoints with `terminal_view::enabled()` removed (#629).
 #[cfg(test)]
 mod whole_window;
 
 #[cfg(test)]
-mod next_whole_window {
+mod whole_window_runtime {
     use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
@@ -20,13 +20,13 @@ mod next_whole_window {
     use uuid::Uuid;
 
     use crate::ui::block_view::{BlockView, RoamingWorkspace};
-    use crate::ui::next_terminal::Route;
+    use crate::ui::terminal_view::Route;
 
-    pub(crate) struct LiveNextRuntime {
+    pub(crate) struct LiveRuntime {
         child: Child,
     }
 
-    impl LiveNextRuntime {
+    impl LiveRuntime {
         pub(crate) fn start(state: &Path, host_id: &str) -> Self {
             let bin = Self::runtime_binary();
             let mut cmd = Command::new(&bin);
@@ -96,7 +96,7 @@ mod next_whole_window {
         }
     }
 
-    impl Drop for LiveNextRuntime {
+    impl Drop for LiveRuntime {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -114,7 +114,7 @@ mod next_whole_window {
 
         let state_sandbox = tempfile::tempdir().unwrap();
         let state_dir = state_sandbox.path().join("state");
-        let runtime = LiveNextRuntime::start(&state_dir, "whole-window-host");
+        let runtime = LiveRuntime::start(&state_dir, "whole-window-host");
 
         // Open a real Terminal on live lyrel-runtime + lyrel-holder.
         let mut client = PushClient::connect(&state_dir).unwrap();

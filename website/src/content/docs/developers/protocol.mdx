@@ -18,7 +18,7 @@ GUI、CLI 与 `lyrel-runtime` 之间经 `lyrel-wire` 通信。修改线缆协议
 | 协议 | 源码常量 | 当前版本 | 协商时机 |
 | --- | --- | ---: | --- |
 | push | `push.rs` 的 `VERSION` | {pushVersion} | 客户端连接时通过 `Hello { capabilities }` 协商（兼容 `VERSION_V3 = 3` 回退） |
-| holder | `holder.rs` 的 `VERSION_V2` | {holderVersion} | `lyrel-runtime` 启动或计划交接认领 `lyrel-holder` 时校验 |
+| holder | `holder.rs` 的 `VERSION` | {holderVersion} | `lyrel-runtime` 启动或计划交接认领 `lyrel-holder` 时校验 |
 
 传输层：本地使用经认证的 loopback 多路复用通道，远端经 SSH 通道转发同一字节流。
 

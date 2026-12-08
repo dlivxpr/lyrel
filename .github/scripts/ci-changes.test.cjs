@@ -625,9 +625,9 @@ test('PR package selection narrows leaf and mid-layer crates via dynamic reverse
   assert.equal(appChange.run_native_md, true);
   assert.equal(appChange.run_native_term, true);
 
-  const nextTermChange = selectPackages(['src/ui/next_terminal/connection.rs'], { allowNarrow: true });
-  assert.equal(nextTermChange.run_native_term, true);
-  assert.equal(nextTermChange.run_native_md, false);
+  const termViewChange = selectPackages(['src/ui/terminal_view/connection.rs'], { allowNarrow: true });
+  assert.equal(termViewChange.run_native_term, true);
+  assert.equal(termViewChange.run_native_md, false);
 
   const nativeMdTestChange = selectPackages(['tests/native_markdown.rs'], { allowNarrow: true });
   assert.equal(nativeMdTestChange.desktop_packages, '-p lyrel');

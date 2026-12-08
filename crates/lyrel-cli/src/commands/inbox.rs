@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{Outcome, report};
 use crate::cli::{InboxArgs, InboxCmd};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     args: InboxArgs,
@@ -14,7 +14,7 @@ pub(super) fn execute(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     match args.command {
         InboxCmd::Deliver {
             block_id,
@@ -22,7 +22,7 @@ pub(super) fn execute(
             kind,
             metadata,
         } => {
-            let block_id = next::resolve_block_id(Some(&block_id))?;
+            let block_id = runtime_client::resolve_block_id(Some(&block_id))?;
             let metadata_val = match metadata {
                 Some(raw) => Some(
                     serde_json::from_str::<serde_json::Value>(&raw)
@@ -49,7 +49,7 @@ pub(super) fn execute(
             consume,
             limit,
         } => {
-            let block_id = next::resolve_block_id(block_id.as_deref())?;
+            let block_id = runtime_client::resolve_block_id(block_id.as_deref())?;
             let snapshot = client.inbox_read(block_id, consume, limit)?;
             let mut human = format!(
                 "Inbox {block_id}: {} message(s), {} byte(s), dropped={}\n",
@@ -72,7 +72,7 @@ pub(super) fn execute(
             ids,
             up_to,
         } => {
-            let block_id = next::resolve_block_id(block_id.as_deref())?;
+            let block_id = runtime_client::resolve_block_id(block_id.as_deref())?;
             if ids.is_empty() && up_to.is_none() {
                 bail!("inbox ack requires --id <ID> or --up-to <ID>");
             }

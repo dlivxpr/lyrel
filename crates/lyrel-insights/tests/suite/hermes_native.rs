@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use lyrel_foundation::core::cli_agent::CLIAgent;
 use lyrel_host::local::LocalHost;
 use lyrel_host::session_operations::{SessionOperation, SessionOperationKind, SessionScope};
-use lyrel_host::{Host, HostId, NextRemoteHost};
+use lyrel_host::{Host, HostId, RemoteHost};
 use lyrel_insights::statistics::{self, DateWindow, Source, StatisticsCache};
 
 #[test]
@@ -118,7 +118,7 @@ fn native_hermes_statistics_real_ssh_host_preserves_profile_and_disconnects() {
     let home = std::env::var("LYREL_HERMES_SSH_HOME").unwrap();
     let launcher = std::env::var("LYREL_HERMES_SSH_LAUNCHER").unwrap();
     assert!(home.ends_with("/profiles/work"));
-    let host = NextRemoteHost::connect_runtime(
+    let host = RemoteHost::connect_runtime(
         HostId::from_connection_key("hermes-isolated-ssh"),
         &state_dir,
     )

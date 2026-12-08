@@ -1,6 +1,6 @@
 //! Server-side `Command::Host` RPC handler inside `lyrel-runtime`.
 //!
-//! Serves `NextRemoteHost` operations over the Next v4 `CONTROL` + 16 KiB `BULK`
+//! Serves `RemoteHost` operations over the `CONTROL` + 16 KiB `BULK`
 //! multiplexed channels using `lyrel_foundation::host::local::LocalHost` with
 //! `lyrel-runtime`'s read-only `SqliteService` attached.
 

@@ -904,7 +904,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn hello_whitelist_includes_m4_kinds_and_excludes_web_media() {
+    fn hello_whitelist_includes_multimodal_kinds_and_excludes_web_media() {
         let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
         let outcome = engine.handle_apc(
             br#"q;{"q":"hello","v":[1],"app":"test","features":["send"]}"#,

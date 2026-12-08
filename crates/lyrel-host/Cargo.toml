@@ -2,7 +2,7 @@
 name = "lyrel-host"
 version.workspace = true
 edition.workspace = true
-description = "L2 Host abstraction and concrete backends (LocalHost, NextRemoteHost, SftpHost), SQLite inspection, LSP stdio spawning, and automated Next remote deployment"
+description = "L2 Host abstraction and concrete backends (LocalHost, RemoteHost, SftpHost), SQLite inspection, LSP stdio spawning, and automated runtime remote deployment"
 repository = "https://github.com/dlivxpr/lyrel"
 license = "Apache-2.0 AND MIT"
 publish = false

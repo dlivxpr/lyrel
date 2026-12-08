@@ -14,7 +14,7 @@ use lyrel_transport::{Endpoint, PRIVATE};
 use lyrel_wire::holder::{
     Bootstrap, Checkpoint, Evidence, LogicalCheckpoint, MEMORY_HANDOVER_BUDGET_BYTES,
     MEMORY_HANDOVER_CHUNK_BYTES, MEMORY_STATE_VERSION, MemoryStateMeta, Position, RecoveryMaterial,
-    Request, Response, VERSION_V2, Writer,
+    Request, Response, VERSION, Writer,
 };
 use lyrel_wire::terminal::{Process, Size, Terminal, WriteOutcome};
 use native::Native;
@@ -303,7 +303,7 @@ impl Holder {
                 target,
                 pin_from,
                 checkpoint,
-            } if version == VERSION_V2 && writer == self.writer => {
+            } if version == VERSION && writer == self.writer => {
                 if pin_from != checkpoint.through || !checkpoint.valid_for(self.terminal) {
                     return Self::error(
                         "IncompleteEvidence",
@@ -318,7 +318,7 @@ impl Holder {
                 through,
                 total_bytes,
                 sha256,
-            } if version == VERSION_V2 && writer == self.writer => {
+            } if version == VERSION && writer == self.writer => {
                 if self.transfer.is_some() {
                     return Self::error(
                         "TransferPending",
@@ -349,7 +349,7 @@ impl Holder {
                 target,
                 offset,
                 data,
-            } if version == VERSION_V2 && writer == self.writer => {
+            } if version == VERSION && writer == self.writer => {
                 let Some(staging) = self.memory_staging.as_mut().filter(|s| s.target == target)
                 else {
                     return Self::error(
@@ -375,7 +375,7 @@ impl Holder {
                 Response::Done
             }
             Request::PrepareMemoryCommit { writer, target }
-                if version == VERSION_V2 && writer == self.writer =>
+                if version == VERSION && writer == self.writer =>
             {
                 let Some(staging) = self.memory_staging.take() else {
                     return Self::error(
@@ -406,7 +406,7 @@ impl Holder {
                 self.prepare_memory(target, state)
             }
             Request::ReadMemoryInfo { writer }
-                if version == VERSION_V2 && writer == self.writer =>
+                if version == VERSION && writer == self.writer =>
             {
                 let state = self
                     .transfer
@@ -420,7 +420,7 @@ impl Holder {
                 writer,
                 offset,
                 max_bytes,
-            } if version == VERSION_V2 && writer == self.writer => {
+            } if version == VERSION && writer == self.writer => {
                 let Some(state) = self
                     .transfer
                     .as_ref()
@@ -442,7 +442,7 @@ impl Holder {
                     data: encoded,
                 }
             }
-            Request::ReadRecovery { writer } if version == VERSION_V2 && writer == self.writer => {
+            Request::ReadRecovery { writer } if version == VERSION && writer == self.writer => {
                 let checkpoint = self
                     .transfer
                     .as_ref()
@@ -455,7 +455,7 @@ impl Holder {
                 })
             }
             Request::BeginColdWrite { writer, terminal }
-                if version == VERSION_V2
+                if version == VERSION
                     && self.disk_history
                     && writer == self.writer
                     && terminal == self.terminal =>
@@ -473,7 +473,7 @@ impl Holder {
                 expected,
                 index,
                 checkpoint,
-            } if version == VERSION_V2
+            } if version == VERSION
                 && self.disk_history
                 && writer == self.writer
                 && terminal == self.terminal =>
@@ -560,7 +560,7 @@ impl Holder {
                 Response::Done
             }
             Request::Claim { source, target } => {
-                if version != VERSION_V2
+                if version != VERSION
                     && (self.recovery.cold.is_some()
                         || self.memory_state.is_some()
                         || self.transfer.as_ref().is_some_and(|transfer| {
@@ -781,7 +781,7 @@ fn serve() -> Result<()> {
         if holder.try_lock().is_ok_and(|mut holder| holder.tick()) {
             return Ok(());
         }
-        let (connection, endpoint, version) = (v2_listener.accept(), &v2_endpoint, VERSION_V2);
+        let (connection, endpoint, version) = (v2_listener.accept(), &v2_endpoint, VERSION);
         match connection {
             Ok((stream, _)) if peers.load(Ordering::Relaxed) < 8 => {
                 let holder = Arc::clone(&holder);

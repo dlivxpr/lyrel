@@ -3983,7 +3983,7 @@ impl SettingsView {
                                                         .next()
                                                         .map(std::path::PathBuf::from)
                                                         .unwrap_or_default();
-                                                    let route = crate::ui::next_terminal::Route::Managed(
+                                                    let route = crate::ui::terminal_view::Route::Managed(
                                                         lyrel_wire::terminal::ManagedSsh {
                                                             host: lyrel_wire::terminal::SshHost {
                                                                 host: p_conn.host.clone(),

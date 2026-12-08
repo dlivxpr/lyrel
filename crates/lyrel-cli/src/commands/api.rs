@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{Outcome, report};
 use crate::cli::{ApiArgs, ApiCmd};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     args: ApiArgs,
@@ -40,13 +40,13 @@ pub(super) fn execute(
         });
         return report(human, json_value);
     }
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     match args.command {
         ApiCmd::Export { .. } => unreachable!(),
         ApiCmd::List => {
             let catalog = client.api_list()?;
             let mut human = format!(
-                "Lyrel Next Runtime API (v{}, capabilities: {})\n",
+                "Lyrel Runtime API (v{}, capabilities: {})\n",
                 catalog.protocol_version,
                 catalog.capabilities.join(", ")
             );

@@ -15,7 +15,7 @@ use lyrel_ui_base::session::{WindowState, WorkspaceId, WorkspaceStore};
 use lyrel_wire::terminal::{ManagedSsh, SshHost};
 
 use crate::ui::app::{LyrelApp, WorkbenchTab};
-use crate::ui::next_terminal::Route;
+use crate::ui::terminal_view::Route;
 
 const DEFAULT_SIZE: (f32, f32) = (1440.0, 900.0);
 const MIN_SIZE: (f32, f32) = (720.0, 520.0);

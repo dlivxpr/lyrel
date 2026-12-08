@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::WorktreeCmd;
-use crate::next;
+use crate::runtime_client;
 use crate::output;
 
 pub(super) fn execute(
@@ -124,7 +124,7 @@ fn worktree_new(
     ctx: &Context,
 ) -> Result<Outcome> {
     let repo = repo_or_here(args.repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref())?;
 
     // Validate `--agent` / `--task` BEFORE creating the git worktree so invalid
     // arguments never leave orphan worktrees behind.
@@ -191,9 +191,9 @@ fn worktree_new(
     let mut spawned_ws: Option<Uuid> = None;
     let mut spawned_terminal: Option<Terminal> = None;
     if let Ok(Some(mut client)) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
+        runtime_client::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
     {
-        let ws_id = next::resolve_workspace_id(&mut client, args.ws.as_deref(), ctx.ws.as_deref())
+        let ws_id = runtime_client::resolve_workspace_id(&mut client, args.ws.as_deref(), ctx.ws.as_deref())
             .unwrap_or_else(|_| Uuid::new_v4());
         let shell_argv = default_shell_argv();
         let size = Size {
@@ -206,7 +206,7 @@ fn worktree_new(
             size,
         };
         if let Ok(ClientResponse::Opened(terminal)) =
-            client.request(next::open_terminal_request(launch, None))
+            client.request(runtime_client::open_terminal_request(launch, None))
         {
             let block_id = Uuid::new_v4();
             let rev = client
@@ -266,7 +266,7 @@ fn worktree_ls(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let repo = repo_or_here(repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let items = worktree::list(host.as_ref(), &repo).map_err(anyhow::Error::msg)?;
     let mut rows = Vec::with_capacity(items.len());
     let mut entries = Vec::with_capacity(items.len());
@@ -303,11 +303,11 @@ fn worktree_rm(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let repo = repo_or_here(repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let found = worktree::find(host.as_ref(), &repo, target).map_err(anyhow::Error::msg)?;
     let mut closed_terminals: Vec<Terminal> = Vec::new();
     if close_panes
-        && let Ok(Some(mut client)) = next::maybe_connect(runtime_dir, machine, config_dir)
+        && let Ok(Some(mut client)) = runtime_client::maybe_connect(runtime_dir, machine, config_dir)
     {
         let sep = host.separator();
         // Query terminal metadata (including `cwd`) and close ONLY terminals whose
@@ -335,7 +335,7 @@ fn worktree_rm(
             };
 
         for term in &matching_terminals {
-            if let Ok(mut conn) = next::connect_required(runtime_dir, machine, config_dir)
+            if let Ok(mut conn) = runtime_client::connect_required(runtime_dir, machine, config_dir)
                 && conn
                     .attach(*term, Size { cols: 80, rows: 24 }, None)
                     .is_ok()

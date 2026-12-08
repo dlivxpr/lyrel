@@ -12,7 +12,7 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::{PaneCmd, SplitArgs};
-use crate::next;
+use crate::runtime_client;
 use crate::output;
 
 pub(super) fn execute(
@@ -37,7 +37,7 @@ fn pane_ls(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if all {
         let terminals = match client.request(ClientRequest::List)? {
             ClientResponse::Listed(list) => list,
@@ -56,7 +56,7 @@ fn pane_ls(
     }
 
     let ws_ids = if ws.is_some() || ctx.ws.is_some() {
-        vec![next::resolve_workspace_id(
+        vec![runtime_client::resolve_workspace_id(
             &mut client,
             ws,
             ctx.ws.as_deref(),
@@ -102,12 +102,12 @@ pub(super) fn pane_split(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let anchor = args
         .target
         .as_deref()
         .and_then(|s| Uuid::parse_str(s.trim().trim_start_matches('%')).ok())
-        .or_else(|| next::resolve_block_id(None).ok());
+        .or_else(|| runtime_client::resolve_block_id(None).ok());
 
     let (ws_id, expected_rev) = if let Some(anchor_id) = anchor {
         let mut found = None;
@@ -123,7 +123,7 @@ pub(super) fn pane_split(
             None => bail!("anchor block {anchor_id} not found in any workspace"),
         }
     } else {
-        let ws_id = next::resolve_workspace_id(&mut client, None, ctx.ws.as_deref())
+        let ws_id = runtime_client::resolve_workspace_id(&mut client, None, ctx.ws.as_deref())
             .unwrap_or_else(|_| Uuid::new_v4());
         let rev = client
             .workspace_snapshot(ws_id)
@@ -141,7 +141,7 @@ pub(super) fn pane_split(
         },
     };
     let ClientResponse::Opened(terminal) =
-        client.request(next::open_terminal_request(launch, None))?
+        client.request(runtime_client::open_terminal_request(launch, None))?
     else {
         bail!("unexpected response opening terminal for split");
     };
@@ -183,7 +183,7 @@ fn pane_close(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if orphans {
         let mut referenced = HashSet::new();
         for ws in client.list_workspaces()? {
@@ -218,7 +218,7 @@ fn pane_close(
     }
 
     let targets = if targets.is_empty() {
-        vec![next::resolve_block_id(None)?.to_string()]
+        vec![runtime_client::resolve_block_id(None)?.to_string()]
     } else {
         targets
     };
@@ -246,7 +246,7 @@ fn pane_close(
                     break;
                 }
             }
-        } else if let Ok(terminal) = next::resolve_terminal(&mut client, trimmed) {
+        } else if let Ok(terminal) = runtime_client::resolve_terminal(&mut client, trimmed) {
             if client
                 .attach(terminal, Size { cols: 80, rows: 24 }, None)
                 .is_ok()

@@ -88,7 +88,7 @@ fn fixture_state() -> FixtureState {
 }
 
 #[test]
-fn v4_hello_capabilities_unknown_command_error_and_v3_coexistence() {
+fn hello_capabilities_and_unknown_command_error() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-v4-host"));
 
@@ -211,7 +211,7 @@ fn echo_command() -> Vec<String> {
 }
 
 #[test]
-fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_event_continuity() {
+fn workspace_event_stream_works_without_terminals_and_preserves_terminal_event_continuity() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-ws-stream-host"));
 

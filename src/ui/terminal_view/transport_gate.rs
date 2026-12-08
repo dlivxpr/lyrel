@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::document::{Save, SaveOutcome, document_writer, register_document_route};
-use super::{Command, INITIAL_SIZE, NextTerminal, Route};
+use super::{Command, INITIAL_SIZE, TerminalView, Route};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -116,7 +116,7 @@ pub(crate) fn run() -> Result<()> {
                     };
                     let log = Arc::new(Mutex::new(PaintLog::default()));
                     let view = cx.new(|cx| {
-                        let mut view = NextTerminal::new(config, Ok(launch), None, 14., window, cx);
+                        let mut view = TerminalView::new(config, Ok(launch), None, 14., window, cx);
                         view.gate = Some(log.clone());
                         view
                     });
@@ -145,7 +145,7 @@ pub(crate) fn run() -> Result<()> {
 }
 
 async fn measure(
-    view: gpui_kit::WeakEntity<NextTerminal>,
+    view: gpui_kit::WeakEntity<TerminalView>,
     cx: &mut gpui_kit::AsyncWindowContext,
     fixture: Fixture,
     candidate: Version,

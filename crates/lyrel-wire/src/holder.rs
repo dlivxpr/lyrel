@@ -12,7 +12,7 @@ pub use recovery::{
     MemoryStateMeta, RecoveryMaterial,
 };
 
-pub const VERSION_V2: u16 = 2;
+pub const VERSION: u16 = 2;
 
 #[derive(Serialize, Deserialize)]
 pub struct Bootstrap {

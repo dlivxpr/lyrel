@@ -1,5 +1,5 @@
 //! Read-only SQLite browsing engine hosted inside `lyrel-runtime` for
-//! `NextRemoteHost` SQLite inspection RPCs.
+//! `RemoteHost` SQLite inspection RPCs.
 
 pub use lyrel_foundation::host::sqlite::*;
 

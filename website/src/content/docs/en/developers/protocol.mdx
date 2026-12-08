@@ -18,7 +18,7 @@ The application version, the push version, and the holder version are three inde
 | Protocol | Source constant | Current | When negotiated |
 | --- | --- | ---: | --- |
 | push | `VERSION` in `push.rs` | {pushVersion} | Negotiated via `Hello { capabilities }` on connect (with `VERSION_V3 = 3` fallback) |
-| holder | `VERSION_V2` in `holder.rs` | {holderVersion} | Verified when `lyrel-runtime` spawns or claims a `lyrel-holder` during planned handover |
+| holder | `VERSION` in `holder.rs` | {holderVersion} | Verified when `lyrel-runtime` spawns or claims a `lyrel-holder` during planned handover |
 
 Transports: local sessions use an authenticated loopback multiplexed stream, and remote sessions tunnel the same byte stream over SSH.
 

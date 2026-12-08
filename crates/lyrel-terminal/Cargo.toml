@@ -2,7 +2,7 @@
 name = "lyrel-terminal"
 version.workspace = true
 edition = "2024"
-description = "Pure GPUI terminal UI component crate (boxdraw, CJK smart selection, search, prompt completion, clipboard image paste, hyperlink hover, desktop notifications/AUMID, keyboard encoding, glyph outlines) grafted onto NextTerminal."
+description = "Pure GPUI terminal UI component crate (boxdraw, CJK smart selection, search, prompt completion, clipboard image paste, hyperlink hover, desktop notifications/AUMID, keyboard encoding, glyph outlines) grafted onto TerminalView."
 repository = "https://github.com/dlivxpr/lyrel"
 license = "Apache-2.0"
 publish = false

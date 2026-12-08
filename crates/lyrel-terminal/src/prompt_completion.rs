@@ -1,4 +1,4 @@
-//! Ghost-text prompt completion helper for `NextTerminal`.
+//! Ghost-text prompt completion helper for `TerminalView`.
 
 use crate::fuzzy::match_line;
 

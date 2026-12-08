@@ -93,8 +93,8 @@ const NATIVE_MD_PATHS = [
   'crates/lyrel-ui-base/',
 ];
 const NATIVE_TERM_PATHS = [
-  'src/ui/next_terminal.rs',
-  'src/ui/next_terminal/',
+  'src/ui/terminal_view.rs',
+  'src/ui/terminal_view/',
   'src/ui/block_view.rs',
   'src/ui/app.rs',
   'src/terminal_tests/',

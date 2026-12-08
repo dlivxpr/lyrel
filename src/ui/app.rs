@@ -1,5 +1,5 @@
 //! Next-native desktop window shell (`LyrelApp`) backed by `lyrel-runtime`,
-//! `NextTerminal`, `BlockView` / `RoamingWorkspace`, `ShellLayoutRuntime`,
+//! `TerminalView`, `BlockView` / `RoamingWorkspace`, `ShellLayoutRuntime`,
 //! `WindowPluginRuntime`, dynamic `SharedHost` routing, and restored 1:1 `main`
 //! desktop workbench UI/UX.
 
@@ -54,7 +54,7 @@ use crate::ui::forwards::{ForwardManager, start_tunnel_blocking};
 use crate::ui::host_metrics::HostMetricsSampler;
 use crate::ui::insights::InsightsPanel;
 use crate::ui::keymap::ToggleComposer;
-use crate::ui::next_terminal::{self, NextTerminal, Route};
+use crate::ui::terminal_view::{self, TerminalView, Route};
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
@@ -117,7 +117,7 @@ enum ClosedEntry {
     SplitBlock {
         id: Uuid,
         tab_id: TabId,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         axis: WireAxis,
         _closed_at: Instant,
     },
@@ -288,7 +288,7 @@ pub struct LyrelApp {
     notification_filter: NotificationFilter,
     show_sftp_drawer: bool,
     show_ssh_drawer: bool,
-    parked_terminals: Vec<Entity<NextTerminal>>,
+    parked_terminals: Vec<Entity<TerminalView>>,
     folded_groups: BTreeSet<String>,
     past_sessions: Vec<lyrel_foundation::core::agent_history::PastSession>,
     monitor_range: MonitorRange,
@@ -603,9 +603,9 @@ impl LyrelApp {
                 })
             } else {
                 let shell = tab_cmd.map(shell_for_command);
-                let launch = next_terminal::launch(Some(tab_cwd.clone()), shell);
+                let launch = terminal_view::launch(Some(tab_cwd.clone()), shell);
                 let terminal = cx.new(|cx| {
-                    NextTerminal::new(tab_route.clone(), launch, None, font_size, window, cx)
+                    TerminalView::new(tab_route.clone(), launch, None, font_size, window, cx)
                 });
                 cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
                 if focus_now {
@@ -1052,7 +1052,7 @@ impl LyrelApp {
                     let remote_key = route_owner_host(&Route::Managed(managed.clone()));
                     let remote_id = FoundationHostId::from_connection_key(&remote_key);
                     let bg = cx.background_executor().spawn(async move {
-                        lyrel_host::NextRemoteHost::connect_managed(
+                        lyrel_host::RemoteHost::connect_managed(
                             remote_id,
                             &runtime_bin,
                             &managed,
@@ -1679,7 +1679,7 @@ impl LyrelApp {
     fn park_closed_split_terminal(
         &mut self,
         tab_id: TabId,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         axis: WireAxis,
         cx: &mut Context<Self>,
     ) {
@@ -2083,9 +2083,9 @@ impl LyrelApp {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| default_shell_display_name(&self.shells));
-        let launch = next_terminal::launch(Some(cwd.clone()), shell);
+        let launch = terminal_view::launch(Some(cwd.clone()), shell);
         let terminal = cx.new(|cx| {
-            NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx)
+            TerminalView::new(self.route.clone(), launch, None, self.font_size, window, cx)
         });
         cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
         let fh = terminal.read(cx).terminal_focus_handle();
@@ -2103,7 +2103,7 @@ impl LyrelApp {
         shell_name: String,
         custom_name: Option<String>,
         agent: Option<CLIAgent>,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
