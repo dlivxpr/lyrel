@@ -36,7 +36,9 @@ pub(crate) async fn connect(host: SshHost) -> Result<client::Handle<Verify>> {
     tokio::time::timeout(Duration::from_secs(8), async {
         let address = (host.host.clone(), host.port);
         let user = host.user.clone();
-        let key = keys::load_secret_key(&host.identity, None).context("reading SSH identity")?;
+        let passphrase = host.passphrase.clone();
+        let password = host.password.clone();
+        let identity = host.identity.clone();
         let config = client::Config {
             keepalive_interval: Some(Duration::from_secs(10)),
             keepalive_max: 3,
@@ -45,10 +47,39 @@ pub(crate) async fn connect(host: SshHost) -> Result<client::Handle<Verify>> {
         let mut session = client::connect(Arc::new(config), address, Verify(host))
             .await
             .context("SSH connection or pinned host verification failed")?;
-        let hash = session.best_supported_rsa_hash().await?.flatten();
-        let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash);
-        if !session.authenticate_publickey(user, key).await?.success() {
-            bail!("SSH public-key authentication refused");
+
+        let mut authenticated = false;
+        let mut key_error: Option<anyhow::Error> = None;
+        if !identity.as_os_str().is_empty() {
+            match keys::load_secret_key(&identity, passphrase.as_deref()) {
+                Ok(key) => {
+                    let hash = session.best_supported_rsa_hash().await?.flatten();
+                    let key = keys::PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+                    if session.authenticate_publickey(&user, key).await?.success() {
+                        authenticated = true;
+                    } else {
+                        key_error = Some(anyhow::anyhow!("SSH public-key authentication refused"));
+                    }
+                }
+                Err(err) => {
+                    key_error = Some(anyhow::Error::new(err).context("reading SSH identity"));
+                }
+            }
+        }
+        if !authenticated {
+            if let Some(pw) = password {
+                if session.authenticate_password(&user, pw).await?.success() {
+                    authenticated = true;
+                } else {
+                    bail!("SSH password authentication refused");
+                }
+            }
+        }
+        if !authenticated {
+            if let Some(err) = key_error {
+                return Err(err);
+            }
+            bail!("SSH authentication refused (no valid identity key or password)");
         }
         Ok(session)
     })
@@ -389,6 +420,8 @@ mod tests {
             user: fixture("USER"),
             identity: fixture("IDENTITY").into(),
             known_hosts: fixture("KNOWN_HOSTS").into(),
+            passphrase: None,
+            password: None,
         };
         reactor().unwrap().block_on(async {
             let connection = connect(host).await.unwrap();

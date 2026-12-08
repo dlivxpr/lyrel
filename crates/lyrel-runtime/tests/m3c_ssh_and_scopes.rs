@@ -390,6 +390,8 @@ fn independent_managed_ssh_bootstrap_starts_remote_runtime_without_legacy_server
             user: "lyrel-test".into(),
             identity: identity_path,
             known_hosts: known_hosts_path,
+            passphrase: None,
+            password: None,
         },
         runtime: runtime_bin.to_string_lossy().into_owned(),
         state: remote_state.to_string_lossy().into_owned(),

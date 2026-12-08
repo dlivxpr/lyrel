@@ -23,6 +23,8 @@ fn fixture() -> SshHost {
         user: read("USER"),
         identity: PathBuf::from(read("IDENTITY")),
         known_hosts: PathBuf::from(read("KNOWN_HOSTS")),
+        passphrase: None,
+        password: None,
     }
 }
 

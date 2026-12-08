@@ -3999,6 +3999,8 @@ impl SettingsView {
                                                                 user: lyrel_foundation::core::ssh_profile::login_user(&p_conn.user),
                                                                 identity,
                                                                 known_hosts,
+                                                                passphrase: None,
+                                                                password: None,
                                                             },
                                                             runtime: String::new(),
                                                             state: String::new(),

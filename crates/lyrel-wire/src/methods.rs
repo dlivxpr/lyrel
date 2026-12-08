@@ -338,6 +338,27 @@ methods! {
             "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
         }),
     },
+    "workspace.resize_split" => {
+        summary: "Update the split ratio (in basis points) of an authoritative workspace split node",
+        capabilities: ["v4", "workspace"],
+        permissions: [PermissionScope::MutateWorkspace],
+        idempotency: Idempotency::OpId,
+        params: json!({
+            "type": "object",
+            "required": ["workspace_id", "op_id", "expected_layout_rev", "path", "ratio_bps"],
+            "properties": {
+                "workspace_id": { "type": "string", "format": "uuid" },
+                "op_id": { "type": "string", "format": "uuid" },
+                "expected_layout_rev": { "type": "integer", "minimum": 0 },
+                "path": { "type": "array", "items": { "type": "boolean" } },
+                "ratio_bps": { "type": "integer", "minimum": 1500, "maximum": 8500 }
+            }
+        }),
+        result: json!({
+            "type": "object",
+            "required": ["op_id", "workspace_id", "outcome", "layout_rev"]
+        }),
+    },
     "workspace.receipt" => {
         summary: "Retrieve the stored receipt for a previously submitted op_id",
         capabilities: ["v3", "workspace"],
@@ -697,6 +718,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
                 WorkspaceOp::MoveBlock { .. } => "workspace.move_block",
                 WorkspaceOp::CloseBlockLeaf { .. } => "workspace.close_block_leaf",
                 WorkspaceOp::UpdateBlock { .. } => "workspace.update_block",
+                WorkspaceOp::ResizeSplit { .. } => "workspace.resize_split",
             },
         },
         Command::Agent(req) => match req {

@@ -148,6 +148,8 @@ fn connect_machine(machine: &str) -> Result<PushClient> {
                 user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
                 identity,
                 known_hosts,
+                passphrase: None,
+                password: None,
             },
             runtime: String::new(),
             state: String::new(),

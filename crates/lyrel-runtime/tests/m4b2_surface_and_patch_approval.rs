@@ -19,10 +19,13 @@ use std::time::{Duration, Instant};
 use lyrel_client::PushClient;
 use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::patch::{
-    PatchApplyRequest, PatchApplyStatus, PatchBaseline, PatchEdit, PatchFileEdit, SensitiveReason,
-    compute_patch_sha256,
+    PatchApplyRequest, PatchApplyStatus, PatchBaseline, PatchEdit, PatchFileEdit, PatchOrigin,
+    SensitiveReason, compute_patch_sha256,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, Terminal};
+use lyrel_wire::workspace::{
+    Axis, Block, DiffBlock, WorkspaceMutation, WorkspaceOp,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -203,6 +206,7 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
             op_id: Uuid::new_v4(),
             surface_id: "patch-sf".into(),
             node_id: "patch-1".into(),
+            origin: PatchOrigin::TspSurface,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -213,6 +217,24 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
         .expect("observer apply_patch RPC");
     assert_eq!(obs_res.status, PatchApplyStatus::ReadOnlyRejected);
 
+    // 2c. Even the controller MUST be rejected if `surface_id` does not match a live TSP surface
+    //     on this terminal (forged surface_id bypass guard).
+    let forged_sf_res = controller
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "forged-nonexistent-sf".into(),
+            node_id: "patch-1".into(),
+            origin: PatchOrigin::TspSurface,
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .expect("forged surface apply_patch RPC");
+    assert_eq!(forged_sf_res.status, PatchApplyStatus::ReadOnlyRejected);
+
     // 3. Approve a real patch over CONTROL `patch.apply` -> applies on disk and delivers
     //    a runtime-signed `lyrel.patch_result` trusted event to the terminal process.
     let result = controller
@@ -220,6 +242,7 @@ fn surface_channel_enforces_inject_pty_and_blocks_forged_lyrel_events_while_patc
             op_id: Uuid::new_v4(),
             surface_id: "patch-sf".into(),
             node_id: "patch-1".into(),
+            origin: PatchOrigin::TspSurface,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -294,6 +317,27 @@ fn open_controlled_terminal(client: &mut PushClient, cwd: &Path, disk_history: b
     terminal
 }
 
+fn register_diff_block(client: &mut PushClient, path: &str) -> PatchOrigin {
+    let block_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let receipt = client
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: 0,
+            operation: WorkspaceOp::SplitBlock {
+                anchor: None,
+                new_block_id: block_id,
+                block: Block::Diff(DiffBlock::new(path)),
+                axis: Axis::Horizontal,
+                first: false,
+            },
+        })
+        .expect("register diff block");
+    assert_eq!(receipt.outcome, lyrel_wire::workspace::ReceiptOutcome::Applied);
+    PatchOrigin::DiffBlock { block_id }
+}
+
 #[test]
 fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batch_and_idempotency()
 {
@@ -306,6 +350,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
     let runtime = TestRuntime::start(&state);
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "hello.txt");
 
     // 1. Create a new file using `PatchBaseline::Absent`.
     let create_files = vec![PatchFileEdit {
@@ -322,6 +367,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: create_op,
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -349,6 +395,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: create_op,
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -366,6 +413,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-create".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -383,6 +431,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-mismatch".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -414,6 +463,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-fuzzy".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -451,6 +501,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-batch-stale".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -483,6 +534,7 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
             op_id: Uuid::new_v4(),
             surface_id: "sf-1".into(),
             node_id: "node-ro".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -510,6 +562,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
     let runtime = TestRuntime::start(&state);
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "normal.txt");
 
     let cases: &[(&str, Option<&str>, SensitiveReason)] = &[
         ("../outside.txt", None, SensitiveReason::OutsideWorkspace),
@@ -537,6 +590,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: format!("sec-{idx}"),
+                origin: diff_origin,
                 terminal: Some(terminal),
                 target_host_id: target_host.map(str::to_owned),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -566,6 +620,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: format!("sec-{idx}"),
+                origin: diff_origin,
                 terminal: Some(terminal),
                 target_host_id: target_host.map(str::to_owned),
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -599,6 +654,7 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 op_id: Uuid::new_v4(),
                 surface_id: "sf-sec".into(),
                 node_id: "sec-symlink".into(),
+                origin: diff_origin,
                 terminal: Some(terminal),
                 target_host_id: None,
                 workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -637,6 +693,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
     // Controller opens a memory-only (disk_history = false) terminal.
     let mut controller = PushClient::connect(&state).unwrap();
     let terminal = open_controlled_terminal(&mut controller, &workspace, false);
+    let diff_origin = register_diff_block(&mut controller, "secret.txt");
 
     let orig = fs::read(&secret_file).unwrap();
     let files = vec![PatchFileEdit {
@@ -655,6 +712,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
             op_id: Uuid::new_v4(),
             surface_id: "sf-privacy".into(),
             node_id: "attack-none".into(),
+            origin: diff_origin,
             terminal: None,
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -677,6 +735,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
             op_id: Uuid::new_v4(),
             surface_id: "sf-privacy".into(),
             node_id: "attack-forged".into(),
+            origin: diff_origin,
             terminal: Some(forged),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -688,6 +747,42 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
     assert_eq!(res_forged.status, PatchApplyStatus::ReadOnlyRejected);
     assert_eq!(fs::read_to_string(&secret_file).unwrap(), "initial\n");
 
+    // Attack 3: Controller passes nonexistent TSP surface_id -> MUST be ReadOnlyRejected.
+    let res_missing_sf = controller
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "missing-tsp-surface".into(),
+            node_id: "attack-sf".into(),
+            origin: PatchOrigin::TspSurface,
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(res_missing_sf.status, PatchApplyStatus::ReadOnlyRejected);
+
+    // Attack 4: Controller passes forged DiffBlock UUID -> MUST be ReadOnlyRejected.
+    let res_forged_block = controller
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            surface_id: "sf-privacy".into(),
+            node_id: "attack-diff-block".into(),
+            origin: PatchOrigin::DiffBlock {
+                block_id: Uuid::new_v4(),
+            },
+            terminal: Some(terminal),
+            target_host_id: None,
+            workspace_root: Some(workspace.to_string_lossy().into_owned()),
+            patch_sha256: patch_sha256.clone(),
+            files: files.clone(),
+            confirmed_sensitive: false,
+        })
+        .unwrap();
+    assert_eq!(res_forged_block.status, PatchApplyStatus::ReadOnlyRejected);
+
     // Legitimate controller on `disk_history = false` terminal applies patch:
     // MUST succeed, MUST preserve memory idempotency, and MUST NOT write `patch-approvals-v1.json`.
     let op_id = Uuid::new_v4();
@@ -696,6 +791,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
             op_id,
             surface_id: "sf-privacy".into(),
             node_id: "privacy-1".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -717,6 +813,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
             op_id,
             surface_id: "sf-privacy".into(),
             node_id: "privacy-1".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),
@@ -733,6 +830,7 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
             op_id: Uuid::new_v4(),
             surface_id: "sf-privacy".into(),
             node_id: "privacy-1".into(),
+            origin: diff_origin,
             terminal: Some(terminal),
             target_host_id: None,
             workspace_root: Some(workspace.to_string_lossy().into_owned()),

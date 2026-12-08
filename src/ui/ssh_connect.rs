@@ -129,6 +129,8 @@ impl SshConnectPanel {
             user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
             identity,
             known_hosts,
+            passphrase: None,
+            password: None,
         }
     }
 

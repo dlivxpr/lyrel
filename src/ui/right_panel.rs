@@ -162,6 +162,8 @@ pub(crate) struct ManagedForwardItem {
     pub(crate) target_port: u16,
     pub(crate) enabled: bool,
     pub(crate) active: bool,
+    pub(crate) starting: bool,
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -924,6 +926,9 @@ pub(crate) fn render_info_tab(
             for (f_ix, fwd) in data.forwards.iter().enumerate() {
                 let cb_tog = on_action.clone();
                 let cb_del = on_action.clone();
+                let cb_open = on_action.clone();
+                let bind_port = fwd.bind_port;
+                let can_open_in_browser = fwd.kind == ForwardKindUi::Local && fwd.active;
                 let spec = match fwd.kind {
                     ForwardKindUi::Dynamic => format!("{} :{}", fwd.kind.flag(), fwd.bind_port),
                     _ => format!(
@@ -936,55 +941,99 @@ pub(crate) fn render_info_tab(
                 };
                 let dot_color = if !fwd.enabled {
                     theme.muted_foreground
+                } else if fwd.error.is_some() {
+                    theme.danger
                 } else if fwd.active {
                     theme.success
                 } else {
                     theme.warning
                 };
+                let status_label = if !fwd.enabled {
+                    "OFF"
+                } else if fwd.starting {
+                    "..."
+                } else {
+                    "ON"
+                };
                 body = body.child(
-                    h_flex()
+                    v_flex()
                         .id(("info-fwd-row", f_ix))
                         .flex_none()
                         .w_full()
-                        .h(px(26.))
                         .px_2()
-                        .gap_2()
+                        .py_0p5()
                         .rounded(px(6.))
-                        .items_center()
                         .hover(move |s| s.bg(hover_bg))
-                        .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_features(crate::ui::theme::tabular_figures())
-                                .text_color(if fwd.enabled {
-                                    theme.foreground
-                                } else {
-                                    theme.muted_foreground
+                            h_flex()
+                                .w_full()
+                                .h(px(24.))
+                                .gap_1p5()
+                                .items_center()
+                                .child(div().flex_none().size(px(6.)).rounded_full().bg(dot_color))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_features(crate::ui::theme::tabular_figures())
+                                        .text_color(if fwd.enabled {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(spec),
+                                )
+                                .when(can_open_in_browser, |row| {
+                                    row.child(
+                                        Button::new(("info-fwd-open", f_ix))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(
+                                                Icon::empty().path("icons/globe.svg").size(px(12.)),
+                                            )
+                                            .tooltip(t(L10nKey::PanelBrowserTitle))
+                                            .on_click(move |_, w, cx| {
+                                                cb_open(
+                                                    InfoAction::OpenPortInBrowser(bind_port),
+                                                    w,
+                                                    cx,
+                                                );
+                                            }),
+                                    )
                                 })
-                                .child(spec),
+                                .child(
+                                    Button::new(("info-fwd-toggle", f_ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label(status_label)
+                                        .on_click(move |_, w, cx| {
+                                            cb_tog(InfoAction::ToggleForward(f_ix), w, cx);
+                                        }),
+                                )
+                                .child(
+                                    Button::new(("info-fwd-del", f_ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::empty().path("icons/close.svg").size(px(10.)))
+                                        .on_click(move |_, w, cx| {
+                                            cb_del(InfoAction::DeleteForward(f_ix), w, cx);
+                                        }),
+                                ),
                         )
-                        .child(
-                            Button::new(("info-fwd-toggle", f_ix))
-                                .ghost()
-                                .xsmall()
-                                .label(if fwd.enabled { "ON" } else { "OFF" })
-                                .on_click(move |_, w, cx| {
-                                    cb_tog(InfoAction::ToggleForward(f_ix), w, cx);
-                                }),
-                        )
-                        .child(
-                            Button::new(("info-fwd-del", f_ix))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::empty().path("icons/close.svg").size(px(10.)))
-                                .on_click(move |_, w, cx| {
-                                    cb_del(InfoAction::DeleteForward(f_ix), w, cx);
-                                }),
-                        ),
+                        .when_some(fwd.error.as_ref(), |col, err| {
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .pl_3()
+                                    .pb_0p5()
+                                    .text_xs()
+                                    .text_color(theme.danger)
+                                    .truncate()
+                                    .child(err.clone()),
+                            )
+                        }),
                 );
             }
         }

@@ -22,8 +22,8 @@ use std::sync::atomic::Ordering;
 use anyhow::{Result, bail};
 use lyrel_wire::patch::{
     ExactRangeEdit, PatchApplyRequest, PatchApplyResult, PatchApplyStatus, PatchBaseline,
-    PatchEdit, PatchFileResult, SensitivePathWarning, SensitiveReason, compute_patch_sha256,
-    normalize_patch_sha256,
+    PatchEdit, PatchFileResult, PatchOrigin, SensitivePathWarning, SensitiveReason,
+    compute_patch_sha256, normalize_patch_sha256,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -187,13 +187,29 @@ impl Runtime {
                     "read-only observers cannot approve Patch Approval Cards",
                 ));
             }
-            if let Some(surface) = local.tsp.surface(&req.surface_id)
-                && (surface.tombstone || !surface.listen)
-            {
-                return Ok(res.simple(
-                    PatchApplyStatus::ReadOnlyRejected,
-                    "history replay or closed surface cannot trigger patch approval",
-                ));
+            match req.origin {
+                PatchOrigin::TspSurface => {
+                    let Some(surface) = local.tsp.surface(&req.surface_id) else {
+                        return Ok(res.simple(
+                            PatchApplyStatus::ReadOnlyRejected,
+                            "unknown TSP surface cannot trigger patch approval",
+                        ));
+                    };
+                    if surface.tombstone || !surface.listen {
+                        return Ok(res.simple(
+                            PatchApplyStatus::ReadOnlyRejected,
+                            "history replay or closed surface cannot trigger patch approval",
+                        ));
+                    }
+                }
+                PatchOrigin::DiffBlock { block_id } => {
+                    if !self.workspaces.lock().unwrap().has_diff_block(block_id) {
+                        return Ok(res.simple(
+                            PatchApplyStatus::ReadOnlyRejected,
+                            "unknown diff block cannot trigger patch approval",
+                        ));
+                    }
+                }
             }
             local.entry.disk_history
         };

@@ -941,6 +941,47 @@ impl EditorPanelState {
         self.buffers.is_dirty(host, path)
     }
 
+    /// Returns the live text and dirty flag for an open text buffer at `(host, path)`.
+    pub fn open_text_draft(&self, host: HostId, path: &Path, cx: &gpui_kit::App) -> Option<(String, bool)> {
+        let id = self.buffers.at(host, path)?;
+        let file = self.buffers.get(id)?;
+        let ed = file.code_editor.as_ref()?;
+        Some((ed.read(cx).value().to_string(), file.dirty))
+    }
+
+    /// Synchronizes an open text buffer after a global Search & Replace operation.
+    pub fn sync_external_replace(
+        &mut self,
+        host: HostId,
+        path: &Path,
+        text: &str,
+        mark_dirty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.buffers.at(host, path) else {
+            return false;
+        };
+        let Some(file) = self.buffers.get_mut(id) else {
+            return false;
+        };
+        let Some(ed) = file.code_editor.clone() else {
+            return false;
+        };
+        ed.update(cx, |state, cx| {
+            state.set_value(text, window, cx);
+        });
+        file.dirty = mark_dirty;
+        if !mark_dirty {
+            file.saved = Fingerprint::of_str(text);
+            file.disk_version = Some(lyrel_host::DocumentVersion::of_bytes(text.as_bytes()));
+            file.conflict = None;
+        }
+        self.lsp_buffer_edited(id, cx);
+        cx.notify();
+        true
+    }
+
     /// The buffer registry, for the shell's read-side questions (dirty
     /// scans, labels, gutter roots).
     pub fn buffers(&self) -> &buffers::EditorBuffers {

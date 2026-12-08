@@ -354,6 +354,8 @@ pub fn open_remote_workspace_from_cli(cx: &mut App, machine: &str, workspace: Wo
                 user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
                 identity,
                 known_hosts,
+                passphrase: None,
+                password: None,
             },
             runtime: String::new(),
             state: String::new(),
@@ -387,6 +389,8 @@ pub fn quick_connect_from_url(
         user,
         identity: PathBuf::new(),
         known_hosts,
+        passphrase: None,
+        password: None,
     });
     open_with_route(cx, None, None, route, None);
 }

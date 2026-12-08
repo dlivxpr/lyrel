@@ -193,6 +193,8 @@ fn ssh_host(args: &mut impl Iterator<Item = String>) -> Result<SshHost> {
         user: args.next().context(USAGE)?,
         identity: args.next().context(USAGE)?.into(),
         known_hosts: args.next().context(USAGE)?.into(),
+        passphrase: None,
+        password: None,
     })
 }
 

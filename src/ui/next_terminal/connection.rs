@@ -162,6 +162,7 @@ pub(super) enum Command {
     Wake,
     Hibernate(Launch),
     Interrupt,
+    Close,
     #[cfg(feature = "test-support")]
     Save(Save),
     #[cfg(feature = "test-support")]
@@ -181,6 +182,7 @@ pub(super) enum Command {
 }
 
 pub(super) enum Event {
+    Opened(Terminal),
     Frame(Screen, Arc<[Row]>, Arc<Graphics>, Option<Arc<Painted>>),
     Reliable(Change, Option<uuid::Uuid>),
     Surface(SurfaceFrame),
@@ -237,6 +239,7 @@ fn serve(
     if fresh {
         client.request(ClientRequest::TakeControl)?;
     }
+    updates.send_blocking(Event::Opened(terminal))?;
     let mut previous = None;
     let mut painted = Arc::<Painted>::default();
     if let TerminalClient::Legacy(client) = &mut client {
@@ -384,6 +387,11 @@ fn serve(
                     },
                     Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
                     Command::Interrupt => ClientRequest::Interrupt,
+                    Command::Close => {
+                        let _ = client.request(ClientRequest::TakeControl);
+                        let _ = client.request(ClientRequest::Close);
+                        return Ok(());
+                    }
                 };
                 let response = if matches!(
                     request,
@@ -419,6 +427,7 @@ fn serve(
                         attach(client, terminal, size, &mut resume)?;
                         client.request(ClientRequest::TakeControl)?;
                         client.request(ClientRequest::Resize(size))?;
+                        let _ = updates.send_blocking(Event::Opened(terminal));
                         previous = None;
                         publish(client, updates, &mut previous, &painted, None)?;
                     }
@@ -488,6 +497,14 @@ fn serve(
         } else {
             match command {
                 Some(Command::Resize(next)) => size = next,
+                Some(Command::Close) => {
+                    if let Ok(mut client) = route.connect(false, Some(terminal)) {
+                        let _ = attach(&mut client, terminal, size, &mut resume);
+                        let _ = client.request(ClientRequest::TakeControl);
+                        let _ = client.request(ClientRequest::Close);
+                    }
+                    return Ok(());
+                }
                 #[cfg(feature = "test-support")]
                 Some(Command::Save(request)) => {
                     request.reject("Reconnect the managed terminal before saving")

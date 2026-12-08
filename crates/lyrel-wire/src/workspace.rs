@@ -727,6 +727,25 @@ impl LayoutNode {
             }
         }
     }
+
+    /// Updates `ratio_bps` on the `Split` node addressed by `path` (`false` = `first`,
+    /// `true` = `second`). Returns `false` if the path does not reach a `Split`.
+    pub fn set_split_ratio(&mut self, path: &[bool], ratio_bps: u16) -> bool {
+        match (self, path.split_first()) {
+            (Self::Split { ratio_bps: cur, .. }, None) => {
+                *cur = ratio_bps.clamp(1500, 8500);
+                true
+            }
+            (Self::Split { first, second, .. }, Some((&go_second, rest))) => {
+                if go_second {
+                    second.set_split_ratio(rest, ratio_bps)
+                } else {
+                    first.set_split_ratio(rest, ratio_bps)
+                }
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,6 +793,12 @@ pub enum WorkspaceOp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_block_rev: Option<u64>,
         block: Block,
+    },
+    /// Update the split ratio (`1500..=8500` basis points) of the `LayoutNode::Split`
+    /// addressed by `path` (`false` = `first`, `true` = `second`).
+    ResizeSplit {
+        path: Vec<bool>,
+        ratio_bps: u16,
     },
 }
 

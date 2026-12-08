@@ -39,6 +39,12 @@ pub struct SshHost {
     pub user: String,
     pub identity: std::path::PathBuf,
     pub known_hosts: std::path::PathBuf,
+    /// Optional transient passphrase unlocked via OS Keychain or interactive GUI prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passphrase: Option<String>,
+    /// Optional transient password unlocked via OS Keychain or interactive GUI prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
