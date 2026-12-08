@@ -303,24 +303,24 @@ pub struct DeployedRuntime {
 
 /// Automated deployer/upgrader for `lyrel-runtime + lyrel-holder` over any
 /// [`RemoteOps`] transport (SSH, WSL, or test harness).
-pub struct NextDeployer<'a> {
+pub struct RuntimeDeployer<'a> {
     pub ops: &'a dyn RemoteOps,
     pub confirm: &'a dyn InstallConfirm,
     pub progress: &'a dyn InstallProgress,
-    pub bundled: wsl::BundledNextBinary,
+    pub bundled: wsl::BundledRuntimeBinary,
     pub host: String,
     pub version: String,
     pub startup_timeout: Duration,
     pub poll_interval: Duration,
 }
 
-impl<'a> NextDeployer<'a> {
+impl<'a> RuntimeDeployer<'a> {
     pub fn new(ops: &'a dyn RemoteOps, host: impl Into<String>) -> Self {
         Self {
             ops,
             confirm: &AutoApprove,
             progress: &NoopProgress,
-            bundled: wsl::BundledNextBinary::discover(),
+            bundled: wsl::BundledRuntimeBinary::discover(),
             host: host.into(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             startup_timeout: REMOTE_STARTUP_TIMEOUT,
@@ -333,7 +333,7 @@ impl<'a> NextDeployer<'a> {
         self
     }
 
-    pub fn with_bundled(mut self, bundled: wsl::BundledNextBinary) -> Self {
+    pub fn with_bundled(mut self, bundled: wsl::BundledRuntimeBinary) -> Self {
         self.bundled = bundled;
         self
     }
@@ -595,7 +595,7 @@ impl<'a> NextDeployer<'a> {
                             shell_quote(&format!("{state}.startup.log")),
                         )),
                         RemotePlatform::Windows => {
-                            windows_host::next_runtime_launch(runtime, state, holder)
+                            windows_host::runtime_launch(runtime, state, holder)
                         }
                     };
                     self.ops.spawn_detached(&launch).map_err(io::Error::other)?;

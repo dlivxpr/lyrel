@@ -12,7 +12,7 @@ use crate::cli::{
     SkillCmd, SkillRemoveArgs, SkillSetupArgs, SkillShowArgs, SkillStatusArgs, SkillTargetArgs,
 };
 use crate::commands::{Outcome, report};
-use crate::next;
+use crate::runtime_client;
 
 pub fn execute(
     cmd: SkillCmd,
@@ -118,7 +118,7 @@ fn status(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     if args.all {
         let mut targets = vec![LyrelSkillTarget::Shared];
         for agent in HookAgent::ALL {
@@ -155,7 +155,7 @@ fn setup(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let target = resolve_target(&args.target, host.as_ref())?;
     let outcome = lyrel_skill::setup(
         host.as_ref(),
@@ -195,7 +195,7 @@ fn remove(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let target = resolve_target(&args.target, host.as_ref())?;
     let outcome = lyrel_skill::remove(
         host.as_ref(),

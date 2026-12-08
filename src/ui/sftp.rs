@@ -1,5 +1,5 @@
 //! Dual-endpoint SFTP / remote file transfer panel backed by `lyrel-host::Host`
-//! (`LocalHost`, `NextRemoteHost`, and `SftpHost` over `lyrel-sftp`).
+//! (`LocalHost`, `RemoteHost`, and `SftpHost` over `lyrel-sftp`).
 //!
 //! All file operations go through [`SharedHost`] so the GUI never touches
 //! remote paths with `std::fs` and works identically across local, managed
@@ -32,7 +32,7 @@ pub(crate) struct TransferRecord {
 }
 
 /// Interactive SFTP browser and transfer manager pairing a local host with a
-/// target remote host (`NextRemoteHost` or `lyrel_host::SftpHost`).
+/// target remote host (`RemoteHost` or `lyrel_host::SftpHost`).
 pub(crate) struct SftpPanel {
     local_host: SharedHost,
     remote_host: SharedHost,

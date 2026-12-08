@@ -130,7 +130,7 @@ pub(crate) fn parse_probe(stdout: &str) -> Option<String> {
 /// the OpenSSH job object. Resolve the supervisor on the target, never from
 /// the client's installation. Selection happens once; a failed launch is not
 /// retried with another shell.
-pub(crate) fn next_runtime_launch(runtime: &str, state: &str, holder: &str) -> String {
+pub(crate) fn runtime_launch(runtime: &str, state: &str, holder: &str) -> String {
     let supervisor = script(
         "next-supervise",
         &format!(
@@ -197,7 +197,7 @@ mod tests {
     fn an_encoded_command_is_inert_in_every_windows_shell() {
         for cmd in [
             probe_command(),
-            next_runtime_launch(
+            runtime_launch(
                 r"C:\Users\me\AppData\Local\lyrel\bin\lyrel-runtime.exe",
                 r"C:\Users\me\AppData\Local\lyrel\state",
                 r"C:\Users\me\AppData\Local\lyrel\bin\lyrel-holder.exe",

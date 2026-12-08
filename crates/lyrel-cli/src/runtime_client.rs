@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use lyrel_client::PushClient;
 use lyrel_foundation::host::local::LocalHost;
 use lyrel_foundation::host::{HostId, SharedHost};
-use lyrel_host::NextRemoteHost;
+use lyrel_host::RemoteHost;
 use lyrel_wire::push::{HISTORY_BYTES, HISTORY_ROWS, HistoryItem, HistoryRequest};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Launch, ManagedSsh, Row, Size, SshHost, Terminal,
@@ -66,7 +66,7 @@ pub(crate) fn default_runtime_dir(
         return Ok(base.join("next-terminal"));
     }
     bail!(
-        "unable to locate Next runtime state directory; pass --runtime-dir or set LYREL_NEXT_STATE_DIR"
+        "unable to locate Lyrel runtime state directory; pass --runtime-dir or set LYREL_NEXT_STATE_DIR"
     )
 }
 
@@ -116,7 +116,7 @@ fn connect_machine(machine: &str) -> Result<PushClient> {
     if let Some(dir) = machine_env_override_dir(machine) {
         return PushClient::connect(&dir).with_context(|| {
             format!(
-                "connecting to Next runtime for machine '{machine}' at {}",
+                "connecting to Lyrel runtime for machine '{machine}' at {}",
                 dir.display()
             )
         });
@@ -171,7 +171,7 @@ pub(crate) fn find_local_runtime_binary() -> Result<PathBuf> {
     }
     let exe = std::env::current_exe().context("locating current lyrel binary")?;
     if let Some(install_dir) = exe.parent()
-        && let Some(packaged) = lyrel_foundation::next_helpers::resolve_runtime(
+        && let Some(packaged) = lyrel_foundation::runtime_helpers::resolve_runtime(
             install_dir,
             Some(env!("CARGO_PKG_VERSION")),
         )
@@ -199,7 +199,7 @@ pub(crate) fn connect_required(
     }
     let dir = default_runtime_dir(explicit, config_dir)?;
     PushClient::connect(&dir)
-        .with_context(|| format!("connecting to Next runtime at {}", dir.display()))
+        .with_context(|| format!("connecting to Lyrel runtime at {}", dir.display()))
 }
 
 /// Connects to a Next v4 runtime when active, or returns `Ok(None)` if no local endpoint exists.
@@ -216,14 +216,14 @@ pub(crate) fn maybe_connect(
             return Ok(None);
         }
         return Ok(Some(PushClient::connect(&dir).with_context(|| {
-            format!("connecting to Next runtime at {}", dir.display())
+            format!("connecting to Lyrel runtime at {}", dir.display())
         })?));
     }
     Ok(None)
 }
 
 /// Returns a `Host` implementation for `machine` (`None` = local `LocalHost`,
-/// `Some(name)` = `NextRemoteHost` over Next v4 `Command::Host` + 16 KiB `BULK`).
+/// `Some(name)` = `RemoteHost` over `Command::Host` + 16 KiB `BULK`).
 pub(crate) fn host_for_machine(
     explicit_runtime_dir: Option<&Path>,
     machine: Option<&str>,
@@ -234,7 +234,7 @@ pub(crate) fn host_for_machine(
         Some(name) => {
             let client = connect_required(explicit_runtime_dir, Some(name), config_dir)?;
             let id = HostId::from_connection_key(name);
-            let host = NextRemoteHost::from_push_client(id, client)
+            let host = RemoteHost::from_push_client(id, client)
                 .with_context(|| format!("initializing Next RPC host for '{name}'"))?;
             Ok(Arc::new(host))
         }

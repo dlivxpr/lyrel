@@ -14,7 +14,7 @@ pub(crate) mod ime;
 pub(crate) mod insights;
 pub mod keymap;
 pub(crate) mod motion;
-pub(crate) mod next_terminal;
+pub(crate) mod terminal_view;
 pub(crate) mod notification_history;
 pub(crate) mod palette;
 #[cfg(target_os = "macos")]

@@ -22,7 +22,7 @@ impl Local {
         if !cold::ready_for_swap(count)
             || !self.logical
             || self.disk.is_none()
-            || self.entry.holder_v2.is_none()
+            || self.entry.holder_endpoint.is_none()
             || !self.cut.ground()
             || !matches!(self.precision, Precision::Exact)
         {

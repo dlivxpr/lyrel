@@ -1,5 +1,5 @@
 //! Whole-window consumer tests for Go-To-Directory / shell-quoted path insertion
-//! into the focused NextTerminal.
+//! into the focused TerminalView.
 
 use gpui_kit::TestAppContext;
 

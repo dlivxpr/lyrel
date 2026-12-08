@@ -1,4 +1,4 @@
-//! Local `lyrel-runtime` lifecycle management (`lyrel server start|stop|restart|logs`).
+//! Local `lyrel-runtime` lifecycle management (`lyrel runtime start|stop|restart|logs`).
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -10,7 +10,7 @@ use lyrel_wire::terminal::{ClientRequest, ClientResponse};
 use serde_json::json;
 
 use crate::commands::{Outcome, Report};
-use crate::next;
+use crate::runtime_client;
 
 const LOG_TAIL_LINES: usize = 40;
 
@@ -22,12 +22,12 @@ fn report(human: impl Into<String>, json: serde_json::Value) -> Result<Outcome> 
 }
 
 pub fn start(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Outcome> {
-    let dir = next::default_runtime_dir(runtime_dir, config_dir)?;
+    let dir = runtime_client::default_runtime_dir(runtime_dir, config_dir)?;
     if let Ok(mut client) = PushClient::connect(&dir) {
         let status = client.runtime_status()?;
         return report(
             format!(
-                "Next runtime already running (pid {}, state {})",
+                "Lyrel runtime already running (pid {}, state {})",
                 status.pid, status.state_dir
             ),
             json!({
@@ -41,7 +41,7 @@ pub fn start(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Out
 
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating runtime state dir {}", dir.display()))?;
-    let bin = next::find_local_runtime_binary()?;
+    let bin = runtime_client::find_local_runtime_binary()?;
     let mut cmd = Command::new(&bin);
     cmd.arg(&dir)
         .stdin(Stdio::null())
@@ -66,7 +66,7 @@ pub fn start(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Out
         {
             return report(
                 format!(
-                    "started Next runtime (pid {}, state {})",
+                    "started Lyrel runtime (pid {}, state {})",
                     status.pid, status.state_dir
                 ),
                 json!({
@@ -79,7 +79,7 @@ pub fn start(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Out
         }
         if Instant::now() >= deadline {
             bail!(
-                "Next runtime (pid {spawned_pid}) did not publish its endpoint at {} in time",
+                "Lyrel runtime (pid {spawned_pid}) did not publish its endpoint at {} in time",
                 dir.display()
             );
         }
@@ -88,10 +88,10 @@ pub fn start(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Out
 }
 
 pub fn stop(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Outcome> {
-    let dir = next::default_runtime_dir(runtime_dir, config_dir)?;
+    let dir = runtime_client::default_runtime_dir(runtime_dir, config_dir)?;
     let Ok(mut client) = PushClient::connect(&dir) else {
         return report(
-            "Next runtime is not running",
+            "Lyrel runtime is not running",
             json!({
                 "stopped": false,
                 "was_running": false,
@@ -111,7 +111,7 @@ pub fn stop(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Outc
     }
     report(
         format!(
-            "stopped Next runtime{}",
+            "stopped Lyrel runtime{}",
             pid.map(|p| format!(" (pid {p})")).unwrap_or_default()
         ),
         json!({
@@ -144,7 +144,7 @@ pub fn restart(
 
 pub fn logs(runtime_dir: Option<&Path>, config_dir: Option<&str>) -> Result<Outcome> {
     let mut candidates = Vec::new();
-    if let Some(dir) = next::resolve_runtime_dir(runtime_dir, config_dir) {
+    if let Some(dir) = runtime_client::resolve_runtime_dir(runtime_dir, config_dir) {
         candidates.push(dir.join("runtime.log"));
         if let Some(parent) = dir.parent() {
             candidates.push(parent.join("lyrel.log"));

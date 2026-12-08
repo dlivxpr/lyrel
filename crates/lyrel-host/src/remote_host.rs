@@ -1,4 +1,4 @@
-//! [`NextRemoteHost`]: L2 [`Host`] implementation over `lyrel-client::PushClient`
+//! [`RemoteHost`]: L2 [`Host`] implementation over `lyrel-client::PushClient`
 //! Next multiplexed RPC (`CONTROL`) and 16 KiB `BULK` streaming.
 //!
 //! Replaces legacy `RemoteHost` and `ControlHost` with zero dependency on
@@ -27,7 +27,7 @@ use lyrel_wire::host::{HostRequest, HostResponse};
 use lyrel_wire::terminal::ManagedSsh;
 
 /// A remote [`Host`] backed by a Next v4 [`PushClient`] multiplexed stream.
-pub struct NextRemoteHost {
+pub struct RemoteHost {
     id: HostId,
     client: Arc<Mutex<PushClient>>,
     os: Option<String>,
@@ -35,7 +35,7 @@ pub struct NextRemoteHost {
     connected: AtomicBool,
 }
 
-impl NextRemoteHost {
+impl RemoteHost {
     /// Wraps an already-connected [`PushClient`], querying the remote host's OS
     /// and path separator over [`HostRequest::HostInfo`].
     pub fn from_push_client(id: HostId, mut client: PushClient) -> io::Result<Self> {
@@ -107,7 +107,7 @@ impl NextRemoteHost {
         if !self.connected.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "NextRemoteHost is disconnected",
+                "RemoteHost is disconnected",
             ));
         }
         let mut guard = self.client.lock().unwrap_or_else(|e| e.into_inner());
@@ -189,7 +189,7 @@ fn save_overwrite_and_stat(client: &mut PushClient, p: &Path, bytes: Vec<u8>) ->
     }
 }
 
-impl Host for NextRemoteHost {
+impl Host for RemoteHost {
     fn id(&self) -> HostId {
         self.id
     }
@@ -262,7 +262,7 @@ impl Host for NextRemoteHost {
         if !self.connected.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "NextRemoteHost is disconnected",
+                "RemoteHost is disconnected",
             ));
         }
         Ok(Box::new(NextRemoteWrite {
@@ -287,7 +287,7 @@ impl Host for NextRemoteHost {
         if !self.connected.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
-                "NextRemoteHost is disconnected",
+                "RemoteHost is disconnected",
             ));
         }
         let target = Target {
@@ -618,7 +618,7 @@ impl Host for NextRemoteHost {
         guard_off_ui();
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "file watching over NextRemoteHost is not yet enabled",
+            "file watching over RemoteHost is not yet enabled",
         ))
     }
 }

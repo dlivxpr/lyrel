@@ -1,4 +1,4 @@
-//! Pure GPUI terminal UI component crate grafted onto `NextTerminal`:
+//! Pure GPUI terminal UI component crate grafted onto `TerminalView`:
 //! pixel box-drawing, CJK smart selection, terminal search, prompt completion,
 //! clipboard image paste, hyperlink hover, desktop notifications/AUMID,
 //! keyboard input encoding, and glyph outline rendering.

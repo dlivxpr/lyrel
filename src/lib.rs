@@ -3,8 +3,8 @@ mod ui;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub fn run_next_transport_gate() -> anyhow::Result<()> {
-    ui::next_terminal::transport_gate::run()
+pub fn run_transport_gate() -> anyhow::Result<()> {
+    ui::terminal_view::transport_gate::run()
 }
 
 #[cfg(test)]
@@ -404,7 +404,7 @@ fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
 /// its window back instead of opening a second process.
 /// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`
 /// or `<config_dir>/next-terminal`).
-fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
+fn runtime_state_dir() -> Option<std::path::PathBuf> {
     if let Some(dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
         && !dir.is_empty()
     {
@@ -414,8 +414,8 @@ fn next_runtime_state_dir() -> Option<std::path::PathBuf> {
     Some(cfg.join("next-terminal"))
 }
 
-fn next_runtime_endpoint_missing() -> bool {
-    let Some(dir) = next_runtime_state_dir() else {
+fn runtime_endpoint_missing() -> bool {
+    let Some(dir) = runtime_state_dir() else {
         return true;
     };
     !dir.join("terminal-runtime-v2.json").exists()
@@ -472,8 +472,8 @@ fn forward_open_path_with(
 /// this short probe asks the running desktop GUI to open the requested folder
 /// without registering itself as an app-event receiver.
 fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
-    forward_open_path_with(open_path, next_runtime_endpoint_missing, |path| {
-        let dir = next_runtime_state_dir()
+    forward_open_path_with(open_path, runtime_endpoint_missing, |path| {
+        let dir = runtime_state_dir()
             .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
         let mut client = lyrel_client::PushClient::connect(&dir)?;
         client.gui_open(path, None, None)
@@ -592,7 +592,7 @@ fn parse_browser_open_args(args: &[String]) -> Result<ParsedBrowserOpen, String>
     })
 }
 
-fn run_next_browser_open(args: &[String]) -> i32 {
+fn run_browser_open(args: &[String]) -> i32 {
     let parsed = match parse_browser_open_args(args) {
         Ok(p) => p,
         Err(e) => {
@@ -600,7 +600,7 @@ fn run_next_browser_open(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let Some(dir) = next_runtime_state_dir() else {
+    let Some(dir) = runtime_state_dir() else {
         eprintln!("lyrel browser-open: unable to locate Next runtime state directory");
         return 1;
     };
@@ -652,7 +652,7 @@ fn map_hook_event_to_lifecycle(event: &str) -> (lyrel_wire::agent::BlockActivity
 
 /// Forwards an external agent hook callback (`lyrel-app agent-hook <agent> <event>`)
 /// into `lyrel-runtime`'s authoritative lifecycle state machine via `AgentRequest::ReportHook`.
-pub fn run_next_agent_hook_with(
+pub fn run_agent_hook_with(
     agent: &str,
     event: &str,
     stdin_json: &str,
@@ -699,7 +699,7 @@ pub fn run_next_agent_hook_with(
     });
     let dir = state_dir
         .map(std::path::Path::to_path_buf)
-        .or_else(next_runtime_state_dir);
+        .or_else(runtime_state_dir);
 
     if let (Some(block_id), Some(dir)) = (target_block, dir)
         && let Ok(mut client) = lyrel_client::PushClient::connect(&dir)
@@ -710,7 +710,7 @@ pub fn run_next_agent_hook_with(
     passive_stdout
 }
 
-fn run_next_agent_hook(args: &[std::ffi::OsString]) {
+fn run_agent_hook(args: &[std::ffi::OsString]) {
     use std::io::Read as _;
     let Some(agent) = args.get(1).and_then(|a| a.to_str()) else {
         return;
@@ -722,13 +722,13 @@ fn run_next_agent_hook(args: &[std::ffi::OsString]) {
     let _ = std::io::stdin()
         .take(256 * 1024)
         .read_to_string(&mut stdin_json);
-    if let Some(reply) = run_next_agent_hook_with(agent, event, &stdin_json, None, None) {
+    if let Some(reply) = run_agent_hook_with(agent, event, &stdin_json, None, None) {
         print!("{reply}");
     }
 }
 
 fn spawn_next_app_events_listener(cx: &mut gpui_kit::App) {
-    let Some(state_dir) = next_runtime_state_dir() else {
+    let Some(state_dir) = runtime_state_dir() else {
         return;
     };
     let (tx, rx) = smol::channel::unbounded::<lyrel_wire::push::WorkspaceEvent>();
@@ -1067,7 +1067,7 @@ pub fn run() {
         if args.first().map(std::ffi::OsString::as_os_str)
             == Some(std::ffi::OsStr::new("agent-hook"))
         {
-            run_next_agent_hook(&args);
+            run_agent_hook(&args);
             return;
         }
         if args.first().map(std::ffi::OsString::as_os_str)
@@ -1078,7 +1078,7 @@ pub fn run() {
                 .skip(1)
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            let code = run_next_browser_open(&rest);
+            let code = run_browser_open(&rest);
             std::process::exit(code);
         }
     }
@@ -1282,7 +1282,7 @@ pub fn run() {
                 if let Ok(exe) = std::env::current_exe()
                     && let Some(install_dir) = exe.parent()
                 {
-                    let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+                    let _ = lyrel_foundation::runtime_helpers::reclaim_retired_dirs(
                         install_dir,
                         env!("CARGO_PKG_VERSION"),
                     );
@@ -1900,7 +1900,7 @@ mod argument_tests {
             super::map_hook_event_to_lifecycle("tool-start"),
             (BlockActivityState::Working, false)
         );
-        let reply = super::run_next_agent_hook_with(
+        let reply = super::run_agent_hook_with(
             "antigravity",
             "post_agent_response",
             r#"{"hookEventName":"post_agent_response","message":"done"}"#,

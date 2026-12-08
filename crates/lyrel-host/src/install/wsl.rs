@@ -76,11 +76,11 @@ pub fn host_label(distro: &str) -> String {
 /// desktop executable (e.g. `server/` next to `lyrel-app.exe`) or in
 /// `LYREL_BUNDLED_SERVER_DIR` for offline WSL injection.
 #[derive(Debug, Clone)]
-pub struct BundledNextBinary {
+pub struct BundledRuntimeBinary {
     roots: Vec<PathBuf>,
 }
 
-impl BundledNextBinary {
+impl BundledRuntimeBinary {
     pub fn in_dirs(roots: Vec<PathBuf>) -> Self {
         Self { roots }
     }
@@ -116,7 +116,7 @@ impl BundledNextBinary {
     }
 }
 
-impl ServerBinarySource for BundledNextBinary {
+impl ServerBinarySource for BundledRuntimeBinary {
     fn load(&self, _version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError> {
         let path = self.locate(asset).ok_or_else(|| InstallError::Download {
             url: asset.to_string(),

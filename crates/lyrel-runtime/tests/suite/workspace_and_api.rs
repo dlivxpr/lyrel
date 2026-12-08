@@ -575,7 +575,7 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
 }
 
 #[test]
-fn m4_multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
+fn multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
     use lyrel_client::PushNotice;
     use lyrel_wire::push::WorkspaceEvent;
     use lyrel_wire::workspace::{

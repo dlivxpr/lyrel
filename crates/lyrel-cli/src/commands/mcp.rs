@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::{Outcome, Report};
 use crate::cli::McpArgs;
-use crate::next;
+use crate::runtime_client;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -27,7 +27,7 @@ pub(super) fn execute(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let scopes = parse_scopes(args.scopes.as_deref())?;
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     // Enforce the exact same permission scopes inside `lyrel-runtime` on this connection!
     let granted = client
         .restrict_scopes(&scopes)
@@ -230,7 +230,7 @@ fn handle_tool_call(
             })
         }
         Err(err) => {
-            let (code, message) = next::split_runtime_error(&err);
+            let (code, message) = runtime_client::split_runtime_error(&err);
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -283,7 +283,7 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             let disk_history = args.get("disk_history").and_then(Value::as_bool);
             let launch: Launch =
                 serde_json::from_value(args).context("invalid terminal.open params")?;
-            match client.request(next::open_terminal_request(launch, disk_history))? {
+            match client.request(runtime_client::open_terminal_request(launch, disk_history))? {
                 ClientResponse::Opened(term) => Ok(serde_json::to_value(term)?),
                 other => bail!("unexpected terminal.open response: {other:?}"),
             }

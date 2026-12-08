@@ -29,8 +29,8 @@ use crate::{grid::Grid, resume::Resume};
 pub(crate) struct Entry {
     pub(crate) terminal: Terminal,
     pub(crate) endpoint: Endpoint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) holder_v2: Option<Endpoint>,
+    #[serde(default, alias = "holder_v2", skip_serializing_if = "Option::is_none")]
+    pub(crate) holder_endpoint: Option<Endpoint>,
     pub(crate) initial_size: Size,
     pub(crate) pid: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -43,8 +43,8 @@ pub(crate) struct Entry {
 
 impl Entry {
     pub(crate) fn connect_holder(&self) -> std::io::Result<Wire> {
-        let endpoint = self.holder_v2.as_ref().unwrap_or(&self.endpoint);
-        endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE)
+        let endpoint = self.holder_endpoint.as_ref().unwrap_or(&self.endpoint);
+        endpoint.connect(lyrel_wire::holder::VERSION, PRIVATE)
     }
 }
 
@@ -251,7 +251,7 @@ impl Local {
                 let _ = process.wait();
             })
         {
-            if let Ok(mut wire) = endpoint.connect(lyrel_wire::holder::VERSION_V2, PRIVATE) {
+            if let Ok(mut wire) = endpoint.connect(lyrel_wire::holder::VERSION, PRIVATE) {
                 let _ = wire.send(&Request::Close {
                     writer: Writer { owner, epoch: 1 },
                 });
@@ -262,7 +262,7 @@ impl Local {
             Entry {
                 terminal,
                 endpoint: endpoint.clone(),
-                holder_v2: Some(endpoint),
+                holder_endpoint: Some(endpoint),
                 initial_size,
                 pid: 0,
                 disk_history,
@@ -310,7 +310,7 @@ impl Local {
                 Instant::now(),
             )
         });
-        let logical = entry.holder_v2.is_some()
+        let logical = entry.holder_endpoint.is_some()
             && match std::env::var("LYREL_NEXT_LOGICAL_HANDOVER").as_deref() {
                 Ok("0") => false,
                 Ok(_) => true,
@@ -457,7 +457,7 @@ impl Local {
     /// in-memory Holder protocol (bypassing the 3 MiB Base64 `LogicalCheckpoint`
     /// limit with zero disk writes).
     pub(crate) fn needs_memory_handover(&self) -> bool {
-        self.entry.holder_v2.is_some()
+        self.entry.holder_endpoint.is_some()
             && (!self.tsp.is_empty()
                 || !self.program_status.is_empty()
                 || self.grid.has_osc_state()
@@ -845,7 +845,7 @@ impl Local {
         history: Option<HistoryPreparation>,
     ) -> Result<()> {
         let evidence = self.evidence()?;
-        let memory_payload = if self.entry.holder_v2.is_some() {
+        let memory_payload = if self.entry.holder_endpoint.is_some() {
             let Response::MemoryInfo(meta) = self.rpc(Request::ReadMemoryInfo {
                 writer: self.writer,
             })?
@@ -896,7 +896,7 @@ impl Local {
         } else {
             None
         };
-        let recovery = if self.entry.holder_v2.is_some() {
+        let recovery = if self.entry.holder_endpoint.is_some() {
             let Response::Recovery(recovery) = self.rpc(Request::ReadRecovery {
                 writer: self.writer,
             })?
@@ -1120,7 +1120,7 @@ impl Local {
         let Some((path, last)) = self.disk.as_ref() else {
             return;
         };
-        if self.logical && self.entry.holder_v2.is_some() {
+        if self.logical && self.entry.holder_endpoint.is_some() {
             return;
         }
         if !self.dirty || last.elapsed() < Duration::from_millis(250) {

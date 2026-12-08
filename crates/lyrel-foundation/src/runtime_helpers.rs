@@ -30,13 +30,13 @@ pub struct ReclaimReport {
 }
 
 /// Returns `<install_dir>/server/next`.
-pub fn next_helpers_root(install_dir: &Path) -> PathBuf {
+pub fn runtime_helpers_root(install_dir: &Path) -> PathBuf {
     install_dir.join(SERVER_DIR).join(NEXT_SUBDIR)
 }
 
 /// Returns `<install_dir>/server/next/<version_or_build_id>`.
 pub fn versioned_dir(install_dir: &Path, version_or_build_id: &str) -> PathBuf {
-    next_helpers_root(install_dir).join(version_or_build_id)
+    runtime_helpers_root(install_dir).join(version_or_build_id)
 }
 
 fn bin_name(base: &str) -> String {
@@ -48,7 +48,7 @@ fn resolve_in_next_root<T>(
     preferred_version: Option<&str>,
     mut probe: impl FnMut(&Path) -> Option<T>,
 ) -> Option<T> {
-    let root = next_helpers_root(install_dir);
+    let root = runtime_helpers_root(install_dir);
     if !root.is_dir() {
         return None;
     }
@@ -112,7 +112,7 @@ pub fn resolve_runtime(install_dir: &Path, preferred_version: Option<&str>) -> O
 /// reported in `ReclaimReport::still_in_use`.
 pub fn reclaim_retired_dirs(install_dir: &Path, active_version: &str) -> ReclaimReport {
     let mut report = ReclaimReport::default();
-    let root = next_helpers_root(install_dir);
+    let root = runtime_helpers_root(install_dir);
     if !is_plain_dir(&root) {
         return report;
     }
@@ -223,7 +223,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         write_helper_pair(&versioned_dir(root.path(), "0.5.6"));
         write_helper_pair(&versioned_dir(root.path(), "0.5.10"));
-        write_helper_pair(&next_helpers_root(root.path()));
+        write_helper_pair(&runtime_helpers_root(root.path()));
 
         let (rt, holder) = resolve_helpers(root.path(), Some("0.5.6")).unwrap();
         assert_eq!(
@@ -250,20 +250,20 @@ mod tests {
     #[test]
     fn falls_back_to_flat_directory_during_transition() {
         let root = tempfile::tempdir().unwrap();
-        write_helper_pair(&next_helpers_root(root.path()));
+        write_helper_pair(&runtime_helpers_root(root.path()));
 
         let (rt, holder) = resolve_helpers(root.path(), Some("0.6.0")).unwrap();
         assert_eq!(
             rt,
-            next_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
+            runtime_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
         );
         assert_eq!(
             holder,
-            next_helpers_root(root.path()).join(bin_name(HOLDER_BIN))
+            runtime_helpers_root(root.path()).join(bin_name(HOLDER_BIN))
         );
         assert_eq!(
             resolve_runtime(root.path(), Some("0.6.0")).unwrap(),
-            next_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
+            runtime_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
         );
     }
 

@@ -368,7 +368,7 @@ mod privacy;
 mod swap {
     use super::*;
     use lyrel_transport::{Endpoint, PRIVATE};
-    use lyrel_wire::holder::{ColdIndex, Request, Response, VERSION_V2, Writer};
+    use lyrel_wire::holder::{ColdIndex, Request, Response, VERSION, Writer};
     use lyrel_wire::terminal::Precision;
 
     fn start(state: &Path, pause: Option<&str>, lose_reply: bool, real_idle: bool) -> Runtime {
@@ -408,9 +408,9 @@ mod swap {
                 serde_json::from_value::<Terminal>(entry["terminal"].clone()).unwrap() == terminal
             })
             .unwrap();
-        let endpoint: Endpoint = serde_json::from_value(entry["holder_v2"].clone()).unwrap();
+        let endpoint: Endpoint = serde_json::from_value(entry["holder_endpoint"].clone()).unwrap();
         let owner = serde_json::from_value(record["owner"].clone()).unwrap();
-        let mut wire = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+        let mut wire = endpoint.connect(VERSION, PRIVATE).unwrap();
         wire.send(&Request::Owner { owner }).unwrap();
         let Response::Claimed { writer, .. } = wire.recv().unwrap() else {
             panic!("expected Holder owner")

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Outcome, Report};
 use crate::address::{self, Context};
-use crate::next;
+use crate::runtime_client;
 use crate::output;
 
 pub(super) fn doctor(
@@ -40,7 +40,7 @@ pub(super) fn doctor(
 
     let mut hooks: Vec<(HookAgent, HooksState)> = Vec::new();
 
-    match next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref()) {
+    match runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref()) {
         Ok(mut client) => {
             let negotiated = client.protocol_version();
             let caps = client.server_capabilities().to_vec();
@@ -98,7 +98,7 @@ pub(super) fn doctor(
         }
     }
 
-    if let Ok(host) = next::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref()) {
+    if let Ok(host) = runtime_client::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref()) {
         let target = if machine.is_none() {
             HookTarget::local(host.as_ref())
         } else {

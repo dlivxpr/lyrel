@@ -1,4 +1,4 @@
-//! Real-process integration tests for [`NextRemoteHost`] against a live
+//! Real-process integration tests for [`RemoteHost`] against a live
 //! `lyrel-runtime` process over Next v4 multiplexed `CONTROL` + 16 KiB `BULK`
 //! streaming.
 
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use lyrel_host::sqlite::{SqliteCancel, SqliteCellRead, SqliteQuery, SqliteValue};
 use lyrel_host::{
-    ContentLimits, ContentQuery, DocumentVersion, DocumentWrite, Host, HostId, NextRemoteHost,
+    ContentLimits, ContentQuery, DocumentVersion, DocumentWrite, Host, HostId, RemoteHost,
     WriteBaseline,
 };
 use lyrel_transport::PUSH_ENDPOINT;
@@ -99,12 +99,12 @@ impl Drop for LiveRuntime {
 }
 
 #[test]
-fn next_remote_host_file_read_write_bulk_and_conditional_save() {
+fn remote_host_file_read_write_bulk_and_conditional_save() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
     let host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
-            .expect("connect NextRemoteHost");
+        RemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
+            .expect("connect RemoteHost");
 
     // 1. Small write_file + read_file + stat + read_dir
     let file = work.path().join("hello.txt");
@@ -170,12 +170,12 @@ fn next_remote_host_file_read_write_bulk_and_conditional_save() {
 }
 
 #[test]
-fn next_remote_host_content_search() {
+fn remote_host_content_search() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
     let host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-search"), rt.state_dir())
-            .expect("connect NextRemoteHost");
+        RemoteHost::connect_runtime(HostId::from_connection_key("test-search"), rt.state_dir())
+            .expect("connect RemoteHost");
 
     host.create_dir(&work.path().join("src"), false).unwrap();
     host.write_file(
@@ -206,7 +206,7 @@ fn next_remote_host_content_search() {
 }
 
 #[test]
-fn next_remote_host_sqlite_inspection() {
+fn remote_host_sqlite_inspection() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
     let db_path = work.path().join("inspect.sqlite");
@@ -220,8 +220,8 @@ fn next_remote_host_sqlite_inspection() {
     }
 
     let host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-sqlite"), rt.state_dir())
-            .expect("connect NextRemoteHost");
+        RemoteHost::connect_runtime(HostId::from_connection_key("test-sqlite"), rt.state_dir())
+            .expect("connect RemoteHost");
 
     let cancel = SqliteCancel::default();
     let opened = host.sqlite_open(&db_path, &cancel).expect("sqlite_open");
@@ -271,15 +271,15 @@ fn next_remote_host_sqlite_inspection() {
 }
 
 #[test]
-fn next_remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
+fn remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
     let repo = work.path();
 
     // Initialize a real git repository using a full-scope connection.
     let full_host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("git-setup"), rt.state_dir())
-            .expect("connect full NextRemoteHost");
+        RemoteHost::connect_runtime(HostId::from_connection_key("git-setup"), rt.state_dir())
+            .expect("connect full RemoteHost");
     assert!(full_host.git(repo, &["init"]).unwrap().success());
     assert!(
         full_host
@@ -311,8 +311,8 @@ fn next_remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty(
         .restrict_scopes(&[lyrel_wire::methods::PermissionScope::ReadStatus])
         .expect("restrict to ReadStatus");
     let ro_host =
-        NextRemoteHost::from_push_client(HostId::from_connection_key("git-ro"), ro_client)
-            .expect("ro NextRemoteHost");
+        RemoteHost::from_push_client(HostId::from_connection_key("git-ro"), ro_client)
+            .expect("ro RemoteHost");
 
     for args in [
         &["status", "--porcelain"][..],
@@ -358,8 +358,8 @@ fn next_remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty(
         ])
         .expect("restrict to ReadStatus + MutateWorkspace");
     let rw_host =
-        NextRemoteHost::from_push_client(HostId::from_connection_key("git-rw"), rw_client)
-            .expect("rw NextRemoteHost");
+        RemoteHost::from_push_client(HostId::from_connection_key("git-rw"), rw_client)
+            .expect("rw RemoteHost");
 
     assert!(
         rw_host
@@ -387,12 +387,12 @@ fn next_remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty(
 }
 
 #[test]
-fn next_remote_host_open_write_and_open_read_stream_over_bulk() {
+fn remote_host_open_write_and_open_read_stream_over_bulk() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
     let host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("test-stream"), rt.state_dir())
-            .expect("connect NextRemoteHost");
+        RemoteHost::connect_runtime(HostId::from_connection_key("test-stream"), rt.state_dir())
+            .expect("connect RemoteHost");
 
     let target = work.path().join("streamed.bin");
     let payload: Vec<u8> = (0..(48 * 1024)).map(|i| (i % 199) as u8).collect();

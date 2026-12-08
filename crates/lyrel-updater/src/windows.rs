@@ -2427,7 +2427,7 @@ fn clear_update_guard() {
 /// `payload` into `install_dir` without touching any earlier versioned
 /// directories, so running `lyrel-holder.exe` processes remain locked on disk
 /// without causing `ERROR_SHARING_VIOLATION`.
-fn publish_versioned_next_helpers(install_dir: &Path, payload: &Path) -> Result<(), String> {
+fn publish_versioned_runtime_helpers(install_dir: &Path, payload: &Path) -> Result<(), String> {
     let source_next = payload.join(PORTABLE_SERVER_ROOT).join("next");
     let Ok(entries) = fs::read_dir(&source_next) else {
         return Ok(());
@@ -2587,7 +2587,7 @@ fn replace_portable_and_relaunch(
         report(&Err(cause.clone()));
         return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
     }
-    if let Err(cause) = publish_versioned_next_helpers(install_dir, payload) {
+    if let Err(cause) = publish_versioned_runtime_helpers(install_dir, payload) {
         report(&Err(cause.clone()));
         return Err(with_relaunch_failure(cause, relaunch_previous(install_dir)));
     }
@@ -4679,7 +4679,7 @@ mod tests {
     }
 
     #[test]
-    fn portable_replacement_publishes_versioned_next_helpers_while_old_holder_is_locked() {
+    fn portable_replacement_publishes_versioned_runtime_helpers_while_old_holder_is_locked() {
         use std::os::windows::fs::OpenOptionsExt as _;
 
         let install = tempfile::tempdir().unwrap();
@@ -4764,13 +4764,13 @@ mod tests {
 
         // Startup cleanup while locked keeps 0.5.5 intact; once exited, reclaims it.
         let first_reclaim =
-            lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+            lyrel_foundation::runtime_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
         assert_eq!(first_reclaim.still_in_use, vec![old_next.clone()]);
         assert!(old_next.exists());
 
         drop(holder_lock);
         let second_reclaim =
-            lyrel_foundation::next_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
+            lyrel_foundation::runtime_helpers::reclaim_retired_dirs(install.path(), "0.5.6");
         assert_eq!(second_reclaim.reclaimed, vec![old_next.clone()]);
         assert!(!old_next.exists());
         assert!(install.path().join("server/next/0.5.6").is_dir());

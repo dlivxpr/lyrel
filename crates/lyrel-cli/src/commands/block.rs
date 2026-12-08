@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use super::{Outcome, report};
 use crate::cli::{BlockArgs, BlockCmd, PtyTokenCmd};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     args: BlockArgs,
@@ -17,7 +17,7 @@ pub(super) fn execute(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     match args.command {
         BlockCmd::List { ws } => {
             if let Some(ws_str) = ws {
@@ -91,7 +91,7 @@ pub(super) fn execute(
                 Axis::Horizontal
             };
             let block = if let Some(term_spec) = terminal {
-                let terminal = next::parse_terminal_spec(&term_spec)?;
+                let terminal = runtime_client::parse_terminal_spec(&term_spec)?;
                 Block::Terminal { terminal }
             } else {
                 Block::Unknown(UnknownBlock {

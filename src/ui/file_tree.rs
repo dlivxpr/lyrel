@@ -1,7 +1,7 @@
 //! Host-routed File Tree panel for local and remote Next workspaces.
 //!
 //! All filesystem inspection and mutations run through [`SharedHost`]
-//! (`LocalHost`, `NextRemoteHost`, or `SftpHost`) — never `std::fs` directly.
+//! (`LocalHost`, `RemoteHost`, or `SftpHost`) — never `std::fs` directly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

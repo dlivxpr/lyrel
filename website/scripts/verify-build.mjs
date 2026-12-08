@@ -453,7 +453,7 @@ console.log('\n[11] Published protocol versions');
 {
   const wireSource = new URL('../../crates/lyrel-wire/src/', import.meta.url);
   const push = readProtocolVersion(fs.readFileSync(new URL('push.rs', wireSource), 'utf8'), 'VERSION');
-  const holder = readProtocolVersion(fs.readFileSync(new URL('holder.rs', wireSource), 'utf8'), 'VERSION_V2');
+  const holder = readProtocolVersion(fs.readFileSync(new URL('holder.rs', wireSource), 'utf8'), 'VERSION');
   const runtimeName = 'lyrel-runtime';
   const protocolRoutes = new Set(['/developers/architecture/', '/developers/protocol/', '/remote/workspaces/', '/cli/reference/']);
   const previousFailures = failures;

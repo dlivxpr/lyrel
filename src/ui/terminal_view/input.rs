@@ -2,10 +2,10 @@ use std::ops::Range;
 
 use gpui_kit::{App, Bounds, Entity, InputHandler, Pixels, Point, UTF16Selection, Window};
 
-use super::{Command, NextTerminal};
+use super::{Command, TerminalView};
 
 pub(super) struct TerminalInput {
-    pub(super) view: Entity<NextTerminal>,
+    pub(super) view: Entity<TerminalView>,
     pub(super) caret: Option<Bounds<Pixels>>,
 }
 

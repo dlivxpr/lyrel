@@ -52,7 +52,7 @@ exec /usr/sbin/sshd -D -e -h /tmp/gate-host -o PasswordAuthentication=no -o KbdI
     foreach ($Binary in 'lyrel-runtime', 'lyrel-holder') {
         docker cp (Join-Path $LinuxBinDir $Binary) "${Container}:$Remote/$Binary"
     }
-    docker cp (Join-Path $PSScriptRoot 'next_transport_job.py') "${Container}:$Remote/job.py"
+    docker cp (Join-Path $PSScriptRoot 'transport_job.py') "${Container}:$Remote/job.py"
     docker exec $Container chmod 755 "$Remote/lyrel-runtime" "$Remote/lyrel-holder"
     docker exec -d --user fixture -e LYREL_NEXT_TRANSFER_TRACE=1 $Container sh -ec "exec '$Remote/lyrel-runtime' '$Remote/state' '$Remote/lyrel-holder' >'$Remote/runtime.log' 2>&1"
     docker exec --user fixture $Container timeout 5 sh -ec "until test -s '$Remote/state/terminal-runtime-v2.json'; do sleep .05; done"

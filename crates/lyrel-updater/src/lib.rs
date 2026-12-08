@@ -43,7 +43,7 @@ const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
 
 /// Local Next runtime state directory for the current configuration.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn next_runtime_state_dir() -> Option<PathBuf> {
+fn runtime_state_dir() -> Option<PathBuf> {
     if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
         && !env_dir.is_empty()
     {
@@ -124,7 +124,7 @@ pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
 /// active configuration directory.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn request_local_runtime_handover() -> Result<bool, String> {
-    let Some(dir) = next_runtime_state_dir() else {
+    let Some(dir) = runtime_state_dir() else {
         return Ok(false);
     };
     request_runtime_handover(&dir)
@@ -134,7 +134,7 @@ pub fn request_local_runtime_handover() -> Result<bool, String> {
 /// speaks the release's own Next protocol and verifies the local `lyrel-runtime`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn report_launch_health(path: &Path) {
-    let health = match next_runtime_state_dir() {
+    let health = match runtime_state_dir() {
         Some(dir) => check_runtime_health(&dir),
         None => Err("Next runtime configuration directory is unavailable".to_string()),
     };

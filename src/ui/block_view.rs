@@ -1,7 +1,7 @@
 //! Unified multimodal `BlockView` adapter and v4 multi-client roaming
 //! `RoamingWorkspace` canvas for `lyrel-app` (ADR-0013, #629).
 //!
-//! Reuses existing native multimodal crates (`NextTerminal`, `lyrel-content-diff`,
+//! Reuses existing native multimodal crates (`TerminalView`, `lyrel-content-diff`,
 //! `lyrel-workbench-editor`, `lyrel-markdown-editor`, GPUI TSP renderer) without
 //! introducing empty `lyrel-blocks-*` wrapper crates.
 //!
@@ -60,10 +60,10 @@ use uuid::Uuid;
 
 use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view};
 use crate::ui::browser::{BrowserView, RouteGuard};
-use crate::ui::next_terminal::tsp::{
+use crate::ui::terminal_view::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
 };
-use crate::ui::next_terminal::{self, NextTerminal, Route};
+use crate::ui::terminal_view::{self, TerminalView, Route};
 use crate::ui::window_plugins::WindowPluginRuntime;
 
 /// Client-local unsaved Document Draft keyed by `(host_id, path)`.
@@ -690,7 +690,7 @@ pub(crate) enum CodeSurface {
 /// kinds plus programmable `Plugin` Blocks and forward-compatible `Unknown`.
 pub(crate) enum BlockView {
     Terminal {
-        view: Entity<NextTerminal>,
+        view: Entity<TerminalView>,
     },
     Diff {
         block: DiffBlock,
@@ -734,7 +734,7 @@ fn is_local_host(host_id: Option<&str>) -> bool {
 /// Resolves the [`SharedHost`] for a Block's `host_id` strictly through
 /// [`HostRegistry`](lyrel_ui_base::host_registry::HostRegistry).
 ///
-/// Remote host IDs resolve ONLY to actively registered `NextRemoteHost` or
+/// Remote host IDs resolve ONLY to actively registered `RemoteHost` or
 /// `SftpHost` instances — never falling back to the local filesystem or local
 /// runtime `state_dir`.
 pub(crate) fn resolve_block_host(host_id: Option<&str>, cx: &App) -> Option<SharedHost> {
@@ -845,12 +845,12 @@ impl BlockView {
         match block {
             Block::Terminal { terminal } => {
                 let view = cx.new(|cx| {
-                    let mut term = NextTerminal::new(
+                    let mut term = TerminalView::new(
                         route.clone(),
                         Ok(lyrel_wire::terminal::Launch {
                             argv: Vec::new(),
                             cwd: None,
-                            size: next_terminal::INITIAL_SIZE,
+                            size: terminal_view::INITIAL_SIZE,
                         }),
                         Some(*terminal),
                         font_size,
@@ -1179,17 +1179,17 @@ pub(crate) type PluginBlockEventHandler =
     Arc<dyn Fn(BlockId, String, Value, &mut App) + Send + Sync>;
 
 /// Callback invoked when the user parks a terminal pane into the Parked Deck.
-pub(crate) type ParkTerminalHandler = Arc<dyn Fn(Entity<NextTerminal>, &mut Window, &mut App)>;
+pub(crate) type ParkTerminalHandler = Arc<dyn Fn(Entity<TerminalView>, &mut Window, &mut App)>;
 
 /// Callback invoked when a terminal block is closed in the workspace so the shell
 /// can park it in the 60-second live Undo Close pool instead of killing it immediately.
-pub(crate) type CloseTerminalHandler = Arc<dyn Fn(BlockId, Entity<NextTerminal>, &mut App)>;
+pub(crate) type CloseTerminalHandler = Arc<dyn Fn(BlockId, Entity<TerminalView>, &mut App)>;
 
 /// Callback invoked after a Diff block modifies git staging or disk state so the
 /// SCM panel refreshes immediately.
 pub(crate) type DiffScmRefreshHandler = Arc<dyn Fn(&mut App)>;
 
-/// Pending local terminal block waiting for `NextTerminal`'s real `Opened(Terminal)`
+/// Pending local terminal block waiting for `TerminalView`'s real `Opened(Terminal)`
 /// handle before submitting its idempotent `WorkspaceOp::SplitBlock` to `lyrel-runtime`.
 #[derive(Clone, Debug)]
 struct PendingTerminalBlock {
@@ -1381,7 +1381,7 @@ impl RoamingWorkspace {
         &mut self,
         block_id: BlockId,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<NextTerminal>> {
+    ) -> Option<Entity<TerminalView>> {
         let terminal = match self.views.get(&block_id) {
             Some(BlockView::Terminal { view }) => view.clone(),
             _ => return None,
@@ -1395,7 +1395,7 @@ impl RoamingWorkspace {
 
     pub(crate) fn restore_parked_terminal(
         &mut self,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         axis: WireAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1437,7 +1437,7 @@ impl RoamingWorkspace {
     pub(crate) fn mount_initial_terminal(
         &mut self,
         block_id: BlockId,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
         let checker = self.local.draft_conflict_checker();
@@ -1478,7 +1478,7 @@ impl RoamingWorkspace {
     fn wire_terminal_opened_hook(
         &self,
         block_id: BlockId,
-        terminal: &Entity<NextTerminal>,
+        terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
         let weak_ws = cx.entity().downgrade();
@@ -1887,7 +1887,7 @@ impl RoamingWorkspace {
         true
     }
 
-    pub(crate) fn focused_terminal(&self) -> Option<Entity<NextTerminal>> {
+    pub(crate) fn focused_terminal(&self) -> Option<Entity<TerminalView>> {
         if let Some(focused) = self.local.focused_block
             && let Some(BlockView::Terminal { view }) = self.views.get(&focused)
         {
@@ -2047,7 +2047,7 @@ impl RoamingWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn all_terminals(&self) -> Vec<Entity<NextTerminal>> {
+    pub(crate) fn all_terminals(&self) -> Vec<Entity<TerminalView>> {
         self.views
             .values()
             .filter_map(|v| match v {
@@ -2092,11 +2092,11 @@ impl RoamingWorkspace {
             Some(BlockView::Terminal { view }) => Some(view.clone()),
             _ => None,
         };
-        let launch = next_terminal::launch(cwd, shell);
+        let launch = terminal_view::launch(cwd, shell);
         let checker = self.local.draft_conflict_checker();
         let fresh = cx.new(|cx| {
             let mut t =
-                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+                TerminalView::new(self.route.clone(), launch, None, self.font_size, window, cx);
             t.set_draft_conflict_checker(checker);
             t
         });
@@ -2118,7 +2118,7 @@ impl RoamingWorkspace {
     pub(crate) fn extract_focused_terminal_for_tab(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<NextTerminal>> {
+    ) -> Option<Entity<TerminalView>> {
         if self.views.len() <= 1 {
             return None;
         }
@@ -2188,11 +2188,11 @@ impl RoamingWorkspace {
             let _ = self.restore_pip(cx);
         }
         let block_id = Uuid::new_v4();
-        let launch = next_terminal::launch(cwd, shell);
+        let launch = terminal_view::launch(cwd, shell);
         let checker = self.local.draft_conflict_checker();
         let terminal = cx.new(|cx| {
             let mut view =
-                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+                TerminalView::new(self.route.clone(), launch, None, self.font_size, window, cx);
             view.set_draft_conflict_checker(checker);
             view
         });
@@ -2384,7 +2384,7 @@ impl RoamingWorkspace {
     pub(crate) fn park_focused_block(
         &mut self,
         cx: &mut Context<Self>,
-    ) -> Option<Entity<NextTerminal>> {
+    ) -> Option<Entity<TerminalView>> {
         let target = self
             .local
             .focused_block
@@ -2417,10 +2417,10 @@ impl RoamingWorkspace {
     ) -> BlockId {
         let block_id = Uuid::new_v4();
         let anchor = self.choose_split_anchor();
-        let launch = next_terminal::launch(cwd, shell);
+        let launch = terminal_view::launch(cwd, shell);
         let terminal = cx.new(|cx| {
             let mut view =
-                NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx);
+                TerminalView::new(self.route.clone(), launch, None, self.font_size, window, cx);
             view.set_draft_conflict_checker(self.local.draft_conflict_checker());
             view
         });
@@ -2938,7 +2938,7 @@ impl RoamingWorkspace {
     }
 
     /// Saves a Code block through `Host::write_document` (which runs conditional
-    /// `StartSave` + `BULK` + `FinishSave` on `NextRemoteHost` and SHA-256
+    /// `StartSave` + `BULK` + `FinishSave` on `RemoteHost` and SHA-256
     /// baseline verification on `LocalHost`). Pass `force = true` only after
     /// the user explicitly acknowledges an on-disk conflict.
     pub(crate) fn save_code_block_with_policy(
@@ -4496,7 +4496,7 @@ fn build_pane_popup_menu(
     menu: gpui_kit::component::menu::PopupMenu,
     block_id: BlockId,
     ws: gpui_kit::WeakEntity<RoamingWorkspace>,
-    term: Option<Entity<NextTerminal>>,
+    term: Option<Entity<TerminalView>>,
     park_cb: Option<ParkTerminalHandler>,
     is_zoomed: bool,
     can_zoom: bool,
@@ -5291,7 +5291,7 @@ mod tests {
             json!({ "status": "idle" }),
         );
 
-        let safe = crate::ui::next_terminal::tsp::parse_safe_plugin_nodes(&plugin.tsp_nodes);
+        let safe = crate::ui::terminal_view::tsp::parse_safe_plugin_nodes(&plugin.tsp_nodes);
         assert_eq!(
             safe.len(),
             1,

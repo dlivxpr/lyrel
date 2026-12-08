@@ -1,4 +1,4 @@
-//! Client-side TSP v1 surface state and GPUI renderer for `NextTerminal`.
+//! Client-side TSP v1 surface state and GPUI renderer for `TerminalView`.
 //!
 //! `lyrel-app` never links L1 crates (`lyrel-tsp`, `lyrel-runtime`, `lyrel-vt`).
 //! Surface frames arrive over `lyrel_wire::push::SURFACE` (<= 64 KiB) or

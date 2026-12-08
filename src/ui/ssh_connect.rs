@@ -17,7 +17,7 @@ use lyrel_foundation::core::ssh_profile::SshProfile;
 use lyrel_wire::terminal::{ManagedSsh, SshHost};
 
 use crate::core::keychain::{CredentialStore, OsCredentialStore};
-use crate::ui::next_terminal::Route;
+use crate::ui::terminal_view::Route;
 
 /// Callback invoked when the user launches a Managed or Bare SSH connection.
 pub(crate) type LaunchSshHandler = Arc<dyn Fn(Route, &mut Window, &mut App) + Send + Sync>;
