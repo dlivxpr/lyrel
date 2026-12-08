@@ -2,12 +2,13 @@ pub mod app;
 pub mod assets;
 #[cfg(target_os = "windows")]
 pub mod backdrop;
+pub(crate) mod block_diff;
 pub(crate) mod block_view;
 pub(crate) mod browser;
 pub(crate) mod caffeine;
-pub(crate) mod diff_overlay;
 pub(crate) mod document_column;
 pub(crate) mod file_tree;
+pub(crate) mod forwards;
 pub(crate) mod home;
 pub(crate) mod host_metrics;
 pub(crate) mod ime;
@@ -27,6 +28,7 @@ pub(crate) mod settings_window;
 pub(crate) mod sftp;
 pub(crate) mod shell_layout;
 pub(crate) mod ssh_connect;
+pub(crate) mod ssh_prompt;
 pub(crate) mod status_bar;
 pub(crate) mod surface_coordinator;
 pub(crate) mod switcher;
@@ -38,6 +40,8 @@ pub(crate) mod tray;
 mod window_chrome;
 pub(crate) mod window_plugins;
 pub mod windows;
+pub(crate) mod worktree_picker;
+pub(crate) mod worktree_prompt;
 
 /// Runs a `SharedHost` call off the GPUI UI thread so `guard_off_ui()` is always honored.
 pub(crate) fn off_ui_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {

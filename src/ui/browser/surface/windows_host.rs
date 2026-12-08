@@ -723,6 +723,7 @@ impl Host {
         }
     }
 
+    #[allow(dead_code)]
     pub fn focus(&mut self) {
         let controller = self.shared.borrow().controller.clone();
         if let Some(controller) = controller {
@@ -733,6 +734,7 @@ impl Host {
     }
 
     /// Whether the controller reports page focus.
+    #[allow(dead_code)]
     pub fn has_focus(&self) -> bool {
         self.shared.borrow().focused
     }

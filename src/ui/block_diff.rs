@@ -1,5 +1,6 @@
 //! Git, multi-file commit snapshot, intraline word-diff, and `lyrel-content-diff`
-//! multimodal Diff Overlay column (Code, AST Content-Aware, Picture, SVG, PDF/Archive/Font).
+//! multimodal Diff Block renderer (Code, AST Content-Aware, Picture, SVG, PDF/Archive/Font)
+//! hosted natively inside `BlockView::Diff` (ADR-0012 / ADR-0014).
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -20,13 +21,12 @@ use lyrel_content_diff::non_text::{
 };
 use lyrel_content_diff::picture::{Picture, PictureMagnitude};
 use lyrel_content_diff::svg::{SourceDiff, compare_source};
-use lyrel_foundation::core::config::{DiffViewMode, DocumentLayout};
+use lyrel_foundation::core::config::DiffViewMode;
 use lyrel_ui_base::i18n::{L10nKey, current_language_code, t};
 use smallvec::SmallVec;
 
 use crate::ui::document_column::{
-    glyph_content, glyph_dock, glyph_fill, glyph_split, glyph_unified, switch_cell, switch_ink,
-    switch_track,
+    glyph_content, glyph_split, glyph_unified, switch_cell, switch_ink, switch_track,
 };
 
 #[derive(Clone, Debug)]
@@ -62,6 +62,86 @@ pub(crate) struct DiffHunk {
     pub(crate) header: String,
     pub(crate) split_rows: Vec<DiffSplitRow>,
     pub(crate) unified_rows: Vec<DiffUnifiedRow>,
+}
+
+impl DiffHunk {
+    /// Formats this hunk as a standard unified diff fragment (`@@ ... @@\n...`)
+    /// compatible with `PatchEdit::UnifiedDiff`.
+    pub(crate) fn to_hunk_diff_body(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.header);
+        out.push('\n');
+        for row in &self.unified_rows {
+            let prefix = match row.kind {
+                UnifiedKind::Context => ' ',
+                UnifiedKind::Added => '+',
+                UnifiedKind::Removed => '-',
+            };
+            out.push(prefix);
+            out.push_str(&row.text);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Formats this hunk as a git-applicable unified patch for `rel_path`.
+    pub(crate) fn to_unified_patch(&self, rel_path: &str) -> String {
+        let norm = rel_path.replace('\\', "/");
+        format!("--- a/{norm}\n+++ b/{norm}\n{}", self.to_hunk_diff_body())
+    }
+
+    /// Reverts just this hunk inside `modified`, restoring the hunk's removed lines
+    /// and stripping its added lines. Returns `None` if the hunk bounds do not match.
+    pub(crate) fn revert_in_modified(&self, modified: &str) -> Option<String> {
+        let trailing_newline = modified.ends_with('\n');
+        let line_sep = if modified.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let mod_lines: Vec<&str> = modified.lines().collect();
+        let (new_start_1, new_count) = parse_hunk_new_range(&self.header)?;
+        let start_idx = if new_count == 0 {
+            new_start_1.min(mod_lines.len())
+        } else {
+            new_start_1.checked_sub(1)?
+        };
+        let end_idx = start_idx.checked_add(new_count)?;
+        if end_idx > mod_lines.len() {
+            return None;
+        }
+        let mut replacement: Vec<&str> = Vec::new();
+        for row in &self.unified_rows {
+            match row.kind {
+                UnifiedKind::Context | UnifiedKind::Removed => {
+                    replacement.push(row.text.as_str());
+                }
+                UnifiedKind::Added => {}
+            }
+        }
+        let mut rebuilt: Vec<&str> =
+            Vec::with_capacity(mod_lines.len().saturating_sub(new_count) + replacement.len());
+        rebuilt.extend_from_slice(&mod_lines[..start_idx]);
+        rebuilt.extend(replacement);
+        rebuilt.extend_from_slice(&mod_lines[end_idx..]);
+        let mut out = rebuilt.join(line_sep);
+        if trailing_newline && !out.is_empty() {
+            out.push_str(line_sep);
+        }
+        Some(out)
+    }
+}
+
+fn parse_hunk_new_range(header: &str) -> Option<(usize, usize)> {
+    let plus = header.find('+')?;
+    let rest = &header[plus + 1..];
+    let end = rest.find(' ')?;
+    let spec = &rest[..end];
+    if let Some((start, count)) = spec.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((spec.parse().ok()?, 1))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +202,7 @@ pub(crate) enum RichDiffPayload {
     Text,
     Svg {
         visual: Option<RenderedPictureDiff>,
+        #[allow(dead_code)]
         failure_note: Option<String>,
     },
     Picture(RenderedPictureDiff),
@@ -323,8 +404,9 @@ impl DiffFileEntry {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
-pub(crate) struct DiffOverlayState {
+pub(crate) struct DiffBlockViewState {
     pub(crate) repo_root: PathBuf,
     pub(crate) commit_title: Option<String>,
     pub(crate) files: Vec<DiffFileEntry>,
@@ -344,24 +426,18 @@ pub(crate) struct DiffOverlayState {
     pub(crate) collapsed: bool,
 }
 
-static PENDING_OVERLAY: Mutex<Option<(String, DiffOverlayState)>> = Mutex::new(None);
-
-pub(crate) fn stash_pending_overlay(key_path: String, state: DiffOverlayState) {
-    if let Ok(mut slot) = PENDING_OVERLAY.lock() {
-        *slot = Some((key_path, state));
+impl DiffBlockViewState {
+    pub(crate) fn set_file_staged(&mut self, file_path: &str, staged: bool) {
+        if self.file_path == file_path {
+            self.staged = staged;
+        }
+        for entry in &mut self.files {
+            if entry.file_path == file_path {
+                entry.staged = staged;
+            }
+        }
     }
-}
 
-pub(crate) fn take_pending_overlay(key_path: &str) -> Option<DiffOverlayState> {
-    let mut slot = PENDING_OVERLAY.lock().ok()?;
-    if slot.as_ref().is_some_and(|(k, _)| k == key_path) {
-        slot.take().map(|(_, st)| st)
-    } else {
-        None
-    }
-}
-
-impl DiffOverlayState {
     pub(crate) fn from_texts(
         repo_root: PathBuf,
         file_path: String,
@@ -1117,13 +1193,14 @@ fn styled_code_line_with_words(
     div().child(display).into_any_element()
 }
 
-pub(crate) struct DiffOverlayCallbacks {
+pub(crate) struct DiffBlockCallbacks {
     pub(crate) on_set_view_mode: Rc<dyn Fn(DiffViewMode, &mut Window, &mut App)>,
-    pub(crate) on_set_layout: Rc<dyn Fn(DocumentLayout, &mut Window, &mut App)>,
-    pub(crate) on_toggle_collapse: Rc<dyn Fn(&mut Window, &mut App)>,
     pub(crate) on_open_file: Rc<dyn Fn(PathBuf, &mut Window, &mut App)>,
     pub(crate) on_stage_toggle: Rc<dyn Fn(String, bool, &mut Window, &mut App)>,
     pub(crate) on_discard_file: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub(crate) on_stage_hunk: Option<Rc<dyn Fn(String, bool, String, &mut Window, &mut App)>>,
+    pub(crate) on_discard_hunk: Option<Rc<dyn Fn(String, usize, &mut Window, &mut App)>>,
+    pub(crate) on_approve_hunk: Option<Rc<dyn Fn(String, String, &mut Window, &mut App)>>,
     pub(crate) on_close: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
@@ -1414,17 +1491,16 @@ fn render_container_card(container: &ContentContainer, cx: &App) -> AnyElement {
     stack.into_any_element()
 }
 
-pub(crate) fn render_diff_overlay(
-    diff: &DiffOverlayState,
+pub(crate) fn render_diff_block_view(
+    block_key: &str,
+    diff: &DiffBlockViewState,
     view_mode: DiffViewMode,
-    layout: DocumentLayout,
     syntax_highlight: bool,
     font_size: f32,
-    callbacks: DiffOverlayCallbacks,
+    callbacks: DiffBlockCallbacks,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme().clone();
-    let is_dock = layout == DocumentLayout::Dock;
     let is_zh = current_language_code() == "zh-CN";
     let is_commit_snapshot = diff.commit_title.is_some();
 
@@ -1450,51 +1526,34 @@ pub(crate) fn render_diff_overlay(
     let on_split = callbacks.on_set_view_mode.clone();
     let on_unified = callbacks.on_set_view_mode.clone();
     let on_content = callbacks.on_set_view_mode.clone();
-    let mode_switch = switch_track("diff-mode-switch", cx)
-        .child(switch_cell(
-            "diff-mode-split",
-            view_mode == DiffViewMode::Split,
-            t(L10nKey::DiffViewSplit).into(),
-            glyph_split(switch_ink(view_mode == DiffViewMode::Split, cx)),
-            move |w, cx| on_split(DiffViewMode::Split, w, cx),
-            cx,
-        ))
-        .child(switch_cell(
-            "diff-mode-unified",
-            view_mode == DiffViewMode::Unified,
-            t(L10nKey::DiffViewUnified).into(),
-            glyph_unified(switch_ink(view_mode == DiffViewMode::Unified, cx)),
-            move |w, cx| on_unified(DiffViewMode::Unified, w, cx),
-            cx,
-        ))
-        .child(switch_cell(
-            "diff-mode-content",
-            view_mode == DiffViewMode::Content,
-            t(L10nKey::DiffViewContent).into(),
-            glyph_content(switch_ink(view_mode == DiffViewMode::Content, cx)),
-            move |w, cx| on_content(DiffViewMode::Content, w, cx),
-            cx,
-        ));
-
-    let on_dock = callbacks.on_set_layout.clone();
-    let on_fill = callbacks.on_set_layout.clone();
-    let layout_switch = switch_track("diff-layout-switch", cx)
-        .child(switch_cell(
-            "diff-layout-dock",
-            is_dock,
-            t(L10nKey::DocumentDock).into(),
-            glyph_dock(switch_ink(is_dock, cx)),
-            move |w, cx| on_dock(DocumentLayout::Dock, w, cx),
-            cx,
-        ))
-        .child(switch_cell(
-            "diff-layout-fill",
-            !is_dock,
-            t(L10nKey::DocumentFill).into(),
-            glyph_fill(switch_ink(!is_dock, cx)),
-            move |w, cx| on_fill(DocumentLayout::Fill, w, cx),
-            cx,
-        ));
+    let mode_switch = switch_track(
+        ElementId::Name(SharedString::from(format!("diff-mode-switch-{block_key}"))),
+        cx,
+    )
+    .child(switch_cell(
+        ElementId::Name(SharedString::from(format!("diff-mode-split-{block_key}"))),
+        view_mode == DiffViewMode::Split,
+        t(L10nKey::DiffViewSplit).into(),
+        glyph_split(switch_ink(view_mode == DiffViewMode::Split, cx)),
+        move |w, cx| on_split(DiffViewMode::Split, w, cx),
+        cx,
+    ))
+    .child(switch_cell(
+        ElementId::Name(SharedString::from(format!("diff-mode-unified-{block_key}"))),
+        view_mode == DiffViewMode::Unified,
+        t(L10nKey::DiffViewUnified).into(),
+        glyph_unified(switch_ink(view_mode == DiffViewMode::Unified, cx)),
+        move |w, cx| on_unified(DiffViewMode::Unified, w, cx),
+        cx,
+    ))
+    .child(switch_cell(
+        ElementId::Name(SharedString::from(format!("diff-mode-content-{block_key}"))),
+        view_mode == DiffViewMode::Content,
+        t(L10nKey::DiffViewContent).into(),
+        glyph_content(switch_ink(view_mode == DiffViewMode::Content, cx)),
+        move |w, cx| on_content(DiffViewMode::Content, w, cx),
+        cx,
+    ));
 
     let crumb_label = if let Some(title) = &diff.commit_title {
         format!("{} ({} files)", short_header_path(title), entries.len())
@@ -1509,12 +1568,13 @@ pub(crate) fn render_diff_overlay(
         short_header_path(&entries[active_ix].file_path)
     };
 
-    let on_close_back = callbacks.on_close.clone();
     let on_close_btn = callbacks.on_close.clone();
     let header = h_flex()
-        .id("diff-overlay-header")
+        .id(ElementId::Name(SharedString::from(format!(
+            "diff-block-header-{block_key}"
+        ))))
         .flex_none()
-        .h(px(36.))
+        .h(px(34.))
         .px_3()
         .gap_2()
         .items_center()
@@ -1527,29 +1587,25 @@ pub(crate) fn render_diff_overlay(
                 .text_color(theme.muted_foreground),
         )
         .child(
-            h_flex()
-                .id("diff-back-crumb")
+            div()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
-                .items_center()
-                .cursor_pointer()
+                .truncate()
                 .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.foreground)
-                .hover(|s| s.text_color(theme.primary))
-                .on_mouse_down(MouseButton::Left, move |_, w, cx| on_close_back(w, cx))
-                .child(div().text_color(theme.muted_foreground).child("<"))
-                .child(div().truncate().child(crumb_label)),
+                .child(crumb_label),
         )
         .child(mode_switch)
-        .child(layout_switch)
         .child(
-            Button::new("diff-close-btn")
-                .ghost()
-                .xsmall()
-                .icon(Icon::new(IconName::Close).xsmall())
-                .tooltip(t(L10nKey::Close))
-                .on_click(move |_, w, cx| on_close_btn(w, cx)),
+            Button::new(ElementId::Name(SharedString::from(format!(
+                "diff-close-btn-{block_key}"
+            ))))
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(IconName::Close).xsmall())
+            .tooltip(t(L10nKey::Close))
+            .on_click(move |_, w, cx| on_close_btn(w, cx)),
         );
 
     let multi_file_strip = (entries.len() > 1).then(|| {
@@ -1664,8 +1720,6 @@ pub(crate) fn render_diff_overlay(
             _ => theme.warning,
         };
         let collapse_cell = entry.collapsed.clone();
-        let on_toggle_single = callbacks.on_toggle_collapse.clone();
-        let is_single = entries.len() == 1;
         let on_open = callbacks.on_open_file.clone();
         let on_stage = callbacks.on_stage_toggle.clone();
         let on_discard = callbacks.on_discard_file.clone();
@@ -1703,15 +1757,11 @@ pub(crate) fn render_diff_overlay(
                     ))))
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
-                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                        if is_single {
-                            on_toggle_single(w, cx);
-                        } else {
-                            if let Ok(mut g) = collapse_cell.lock() {
-                                *g = !*g;
-                            }
-                            w.refresh();
+                    .on_mouse_down(MouseButton::Left, move |_, w, _cx| {
+                        if let Ok(mut g) = collapse_cell.lock() {
+                            *g = !*g;
                         }
+                        w.refresh();
                     })
                     .child(
                         Icon::new(if entry_collapsed {
@@ -2092,17 +2142,84 @@ pub(crate) fn render_diff_overlay(
             );
         } else {
             for (hunk_idx, hunk) in entry.hunks.iter().enumerate() {
-                content = content.child(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .px_3()
-                        .py(px(3.))
-                        .bg(hunk_bg)
-                        .text_size(px((code_px - 1.0).max(10.0)))
-                        .text_color(theme.muted_foreground)
-                        .child(hunk.header.clone()),
-                );
+                let mut hunk_bar = h_flex()
+                    .flex_none()
+                    .w_full()
+                    .px_3()
+                    .py(px(3.))
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .bg(hunk_bg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px((code_px - 1.0).max(10.0)))
+                            .text_color(theme.muted_foreground)
+                            .child(hunk.header.clone()),
+                    );
+                if !is_commit_snapshot {
+                    let mut actions = h_flex().flex_none().gap_1().items_center();
+                    if let Some(on_stage_hunk) = callbacks.on_stage_hunk.clone() {
+                        let fpath = entry.file_path.clone();
+                        let patch = hunk.to_unified_patch(&entry.file_path);
+                        let lbl = if is_staged {
+                            if is_zh {
+                                "取消暂存块"
+                            } else {
+                                "Unstage Hunk"
+                            }
+                        } else if is_zh {
+                            "暂存块"
+                        } else {
+                            "Stage Hunk"
+                        };
+                        actions = actions.child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "diff-hunk-stage-{block_key}-{file_ix}-{hunk_idx}"
+                            ))))
+                            .ghost()
+                            .xsmall()
+                            .label(lbl)
+                            .on_click(move |_, w, cx| {
+                                on_stage_hunk(fpath.clone(), is_staged, patch.clone(), w, cx);
+                            }),
+                        );
+                    }
+                    if !is_staged && let Some(on_discard_hunk) = callbacks.on_discard_hunk.clone() {
+                        let fpath = entry.file_path.clone();
+                        actions = actions.child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "diff-hunk-discard-{block_key}-{file_ix}-{hunk_idx}"
+                            ))))
+                            .ghost()
+                            .xsmall()
+                            .label(if is_zh { "放弃块" } else { "Discard Hunk" })
+                            .on_click(move |_, w, cx| {
+                                on_discard_hunk(fpath.clone(), hunk_idx, w, cx);
+                            }),
+                        );
+                    }
+                    if let Some(on_approve_hunk) = callbacks.on_approve_hunk.clone() {
+                        let fpath = entry.file_path.clone();
+                        let body = hunk.to_hunk_diff_body();
+                        actions = actions.child(
+                            Button::new(ElementId::Name(SharedString::from(format!(
+                                "diff-hunk-approve-{block_key}-{file_ix}-{hunk_idx}"
+                            ))))
+                            .ghost()
+                            .xsmall()
+                            .label(if is_zh { "应用补丁" } else { "Apply Patch" })
+                            .on_click(move |_, w, cx| {
+                                on_approve_hunk(fpath.clone(), body.clone(), w, cx);
+                            }),
+                        );
+                    }
+                    hunk_bar = hunk_bar.child(actions);
+                }
+                content = content.child(hunk_bar);
 
                 match view_mode {
                     DiffViewMode::Split | DiffViewMode::Content => {
@@ -2351,24 +2468,14 @@ pub(crate) fn render_diff_overlay(
         }
     }
 
-    let on_close_esc = callbacks.on_close.clone();
     v_flex()
-        .id("diff-overlay")
+        .id(ElementId::Name(SharedString::from(format!(
+            "diff-block-{block_key}"
+        ))))
+        .size_full()
+        .min_w_0()
+        .min_h_0()
         .bg(theme.background)
-        .on_key_down(move |ev: &gpui_kit::KeyDownEvent, w, cx| {
-            if ev.keystroke.key == "escape" {
-                on_close_esc(w, cx);
-                cx.stop_propagation();
-            }
-        })
-        .when(is_dock, |d| {
-            d.h_full()
-                .flex_1()
-                .min_w(px(340.))
-                .border_l_1()
-                .border_color(theme.sidebar_border)
-        })
-        .when(!is_dock, |d| d.absolute().inset_0().occlude())
         .child(header)
         .children(multi_file_strip)
         .child(content)

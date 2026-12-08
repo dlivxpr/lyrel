@@ -35,6 +35,7 @@ pub(crate) struct SshConnectPanel {
     on_launch: Option<LaunchSshHandler>,
 }
 
+#[allow(dead_code)]
 impl SshConnectPanel {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profiles = cx
@@ -129,6 +130,8 @@ impl SshConnectPanel {
             user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
             identity,
             known_hosts,
+            passphrase: None,
+            password: None,
         }
     }
 

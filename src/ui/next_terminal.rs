@@ -69,10 +69,13 @@ struct PathPickerState {
     _sub: Subscription,
 }
 
+pub(crate) type TerminalOpenedHandler = Arc<dyn Fn(Terminal, &mut Window, &mut gpui_kit::App)>;
+
 pub struct NextTerminal {
     focus: FocusHandle,
     commands: Sender<Command>,
     identity: Option<Terminal>,
+    on_opened: Option<TerminalOpenedHandler>,
     route: Route,
     live: Option<(Screen, Arc<[Row]>)>,
     painted: Option<Arc<connection::Painted>>,
@@ -125,6 +128,7 @@ pub struct NextTerminal {
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
 
+#[allow(dead_code)]
 impl NextTerminal {
     pub(crate) fn new(
         route: Route,
@@ -208,6 +212,7 @@ impl NextTerminal {
             focus: cx.focus_handle(),
             commands,
             identity,
+            on_opened: None,
             route,
             live: None,
             painted: None,
@@ -266,6 +271,28 @@ impl NextTerminal {
 
     pub(crate) fn set_draft_conflict_checker(&mut self, checker: tsp::DraftConflictChecker) {
         self.draft_checker = Some(checker);
+    }
+
+    pub(crate) fn set_on_opened(&mut self, handler: TerminalOpenedHandler) {
+        self.on_opened = Some(handler);
+    }
+
+    /// Explicitly asks `lyrel-runtime` to close this terminal (`ClientRequest::Close`),
+    /// terminating the underlying `lyrel-holder` and shell/agent process and releasing
+    /// associated runtime resources.
+    pub(crate) fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        self.connected = false;
+        self.send(Command::Close, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn apply_patch_request(
+        &mut self,
+        request: lyrel_wire::patch::PatchApplyRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.send(Command::ApplyPatch(request), cx);
+        cx.notify();
     }
 
     fn handle_patch_action(&mut self, action: tsp::PatchAction, cx: &mut Context<Self>) {
@@ -1147,6 +1174,14 @@ impl NextTerminal {
 
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            Event::Opened(terminal) => {
+                let changed = self.identity != Some(terminal);
+                self.identity = Some(terminal);
+                self.connected = true;
+                if changed && let Some(handler) = self.on_opened.clone() {
+                    handler(terminal, window, cx);
+                }
+            }
             Event::Frame(screen, rows, graphics, painted) => {
                 self.painted = painted;
                 if !Arc::ptr_eq(&self.graphics, &graphics) {
@@ -1154,7 +1189,11 @@ impl NextTerminal {
                     self.graphics = graphics;
                 }
                 if self.identity.is_none() {
-                    self.identity = Some(screen.terminal);
+                    let term = screen.terminal;
+                    self.identity = Some(term);
+                    if let Some(handler) = self.on_opened.clone() {
+                        handler(term, window, cx);
+                    }
                 }
                 self.connected = true;
                 let was_hibernated = self
@@ -3239,6 +3278,7 @@ mod tests {
             focus: cx.focus_handle(),
             commands: commands_tx,
             identity: None,
+            on_opened: None,
             route: Route::Local,
             live: Some((test_screen(false), Arc::from([]))),
             painted: None,

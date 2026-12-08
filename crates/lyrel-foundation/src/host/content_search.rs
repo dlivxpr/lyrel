@@ -63,6 +63,65 @@ pub fn compile(query: &ContentQuery) -> io::Result<Regex> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))
 }
 
+/// Replace matches of `query` in `text`, preserving line endings.
+///
+/// When `only_line` is `Some(line_1based)`, only matches on that 1-based line
+/// are replaced; otherwise every match across the document is replaced.
+/// Literal searches treat `$` in `replacement` literally (`regex::NoExpand`);
+/// regex searches expand capture references (`$1`, `$name`, etc.).
+///
+/// Returns `(updated_text, replacements_made)`.
+pub fn replace_in_text(
+    text: &str,
+    query: &ContentQuery,
+    replacement: &str,
+    only_line: Option<u32>,
+) -> io::Result<(String, usize)> {
+    if query.pattern.is_empty() {
+        return Ok((text.to_string(), 0));
+    }
+    let re = compile(query)?;
+    let mut out = String::with_capacity(text.len());
+    let mut count = 0usize;
+    let mut line_no = 1u32;
+    let mut offset = 0usize;
+
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let (line_body, ending) = match rest.find('\n') {
+            Some(nl) => {
+                if nl > 0 && rest.as_bytes()[nl - 1] == b'\r' {
+                    (&rest[..nl - 1], &rest[nl - 1..=nl])
+                } else {
+                    (&rest[..nl], &rest[nl..=nl])
+                }
+            }
+            None => (rest, ""),
+        };
+        let target_line = only_line.map_or(true, |wanted| wanted == line_no);
+        if target_line {
+            let line_hits = re.find_iter(line_body).count();
+            if line_hits > 0 {
+                count += line_hits;
+                if query.regex {
+                    out.push_str(&re.replace_all(line_body, replacement));
+                } else {
+                    out.push_str(&re.replace_all(line_body, regex::NoExpand(replacement)));
+                }
+            } else {
+                out.push_str(line_body);
+            }
+        } else {
+            out.push_str(line_body);
+        }
+        out.push_str(ending);
+        offset += line_body.len() + ending.len();
+        line_no = line_no.saturating_add(1);
+    }
+
+    Ok((out, count))
+}
+
 /// Search `roots` on this machine's filesystem.
 pub fn search(
     roots: &[PathBuf],

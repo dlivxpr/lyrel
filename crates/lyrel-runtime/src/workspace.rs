@@ -164,6 +164,15 @@ impl Workspaces {
         &self.host_id
     }
 
+    pub(crate) fn has_diff_block(&self, block_id: BlockId) -> bool {
+        self.entries.values().any(|stored| {
+            matches!(
+                stored.layout.blocks.get(&block_id),
+                Some(lyrel_wire::workspace::Block::Diff(_))
+            )
+        })
+    }
+
     /// Populates `AgentHub` with all persisted `Block::Terminal` bindings.
     pub(crate) fn sync_bindings(&self, agent: &crate::agent::AgentHub) {
         for (workspace_id, stored) in &self.entries {
@@ -488,6 +497,17 @@ fn apply_op(
                 block.set_block_rev(next_rev);
             }
             layout.blocks.insert(block_id, block);
+            Ok(())
+        }
+        WorkspaceOp::ResizeSplit { path, ratio_bps } => {
+            let Some(root) = &mut layout.root else {
+                return Err(ApplyOpError::Invalid("workspace layout is empty".into()));
+            };
+            if !root.set_split_ratio(&path, ratio_bps) {
+                return Err(ApplyOpError::Invalid(
+                    "split path does not resolve to a split node".into(),
+                ));
+            }
             Ok(())
         }
     }

@@ -9,7 +9,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_tab_mute_unread_updates_terminal_and_tray_badge(cx: &mut TestAppContext) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         term.update(cx, |t, cx| {
             t.mark_unread(cx);

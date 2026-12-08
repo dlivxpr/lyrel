@@ -18,6 +18,8 @@
 //! load, so a reload, history entry or redirect cannot reach a coincident
 //! desktop service (#392).
 
+#![allow(dead_code)]
+
 use gpui_kit::{Bounds, Pixels};
 use smol::channel::Sender;
 

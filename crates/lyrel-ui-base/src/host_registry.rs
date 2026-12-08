@@ -7,6 +7,7 @@ pub use lyrel_foundation::host::{Host, HostId, SharedHost};
 
 pub struct HostRegistry {
     hosts: HashMap<HostId, SharedHost>,
+    aliases: HashMap<String, HostId>,
 }
 
 impl Global for HostRegistry {}
@@ -15,7 +16,10 @@ impl Default for HostRegistry {
     fn default() -> Self {
         let mut hosts = HashMap::new();
         hosts.insert(HostId::LOCAL, LocalHost::shared());
-        HostRegistry { hosts }
+        HostRegistry {
+            hosts,
+            aliases: HashMap::new(),
+        }
     }
 }
 
@@ -31,6 +35,23 @@ impl HostRegistry {
         }
     }
 
+    /// Resolves a host by its wire `HostId` string (connection key or alias).
+    /// Returns `None` if a non-local host is not actively registered — never
+    /// falls back to the local filesystem or local runtime `state_dir`.
+    pub fn lookup_by_key(cx: &App, key: &str) -> Option<SharedHost> {
+        if key.is_empty() || key == "local" || key == "local-host" {
+            return Self::lookup(cx, HostId::LOCAL);
+        }
+        let reg = cx.try_global::<HostRegistry>()?;
+        if let Some(id) = reg.aliases.get(key)
+            && let Some(host) = reg.hosts.get(id)
+        {
+            return Some(host.clone());
+        }
+        let derived = HostId::from_connection_key(key);
+        reg.hosts.get(&derived).cloned()
+    }
+
     pub fn local(cx: &mut App) -> SharedHost {
         HostRegistry::get(cx, HostId::LOCAL).expect("the local host is always registered")
     }
@@ -40,11 +61,24 @@ impl HostRegistry {
         cx.default_global::<HostRegistry>().hosts.insert(id, host)
     }
 
+    pub fn insert_with_key(
+        cx: &mut App,
+        key: impl Into<String>,
+        host: SharedHost,
+    ) -> Option<SharedHost> {
+        let id = host.id();
+        let reg = cx.default_global::<HostRegistry>();
+        reg.aliases.insert(key.into(), id);
+        reg.hosts.insert(id, host)
+    }
+
     pub fn remove(cx: &mut App, id: HostId) -> Option<SharedHost> {
         if id.is_local() {
             return None;
         }
-        cx.default_global::<HostRegistry>().hosts.remove(&id)
+        let reg = cx.default_global::<HostRegistry>();
+        reg.aliases.retain(|_, v| *v != id);
+        reg.hosts.remove(&id)
     }
 
     pub fn ids(cx: &mut App) -> Vec<HostId> {

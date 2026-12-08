@@ -54,6 +54,7 @@ mod program_summary_consumer_tests;
 mod progress_consumer_tests;
 mod prompt_jump_consumer_tests;
 mod remote_drag_drop_consumer_tests;
+mod runtime_closure_consumer_tests;
 mod tab_mute_unread_consumer_tests;
 mod terminal_presentation_options_consumer_tests;
 mod title_consumer_tests;

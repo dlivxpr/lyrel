@@ -101,6 +101,7 @@ pub(crate) enum StatusGitAction {
     CheckoutBranch(String),
     OpenWorktree(std::path::PathBuf),
     NewWorktree,
+    ManageWorktrees,
     Fetch,
     CopyPath,
     CopyBranch(String),
@@ -363,43 +364,58 @@ where
                         let wt_list = worktrees.clone();
                         let cb_wt = on_git_menu.clone();
                         let is_zh_wt = current_language_code() == "zh-CN";
-                        menu = menu.separator().submenu(
-                            t(L10nKey::ScmWorktrees),
-                            window,
-                            cx,
-                            move |mut sub, _w, _cx| {
-                                let cb_new = cb_wt.clone();
-                                sub = sub.item(
-                                    PopupMenuItem::new(if is_zh_wt {
-                                        "+ 新建工作树标签…"
-                                    } else {
-                                        "+ New Worktree Tab…"
-                                    })
-                                    .on_click(
-                                        move |_, w, cx| cb_new(StatusGitAction::NewWorktree, w, cx),
-                                    ),
-                                );
-                                if !wt_list.is_empty() {
-                                    sub = sub.separator();
-                                    for (wt_label, wt_path) in &wt_list {
-                                        let p = wt_path.clone();
-                                        let cb = cb_wt.clone();
-                                        sub = sub.item(
-                                            PopupMenuItem::new(wt_label.clone()).on_click(
-                                                move |_, w, cx| {
-                                                    cb(
-                                                        StatusGitAction::OpenWorktree(p.clone()),
-                                                        w,
-                                                        cx,
-                                                    )
-                                                },
-                                            ),
+                        menu =
+                            menu.separator().submenu(
+                                t(L10nKey::ScmWorktrees),
+                                window,
+                                cx,
+                                move |mut sub, _w, _cx| {
+                                    let cb_new = cb_wt.clone();
+                                    let cb_mgr = cb_wt.clone();
+                                    sub = sub
+                                        .item(
+                                            PopupMenuItem::new(if is_zh_wt {
+                                                "+ 新建工作树标签…"
+                                            } else {
+                                                "+ New Worktree Tab…"
+                                            })
+                                            .on_click(move |_, w, cx| {
+                                                cb_new(StatusGitAction::NewWorktree, w, cx)
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh_wt {
+                                                "管理工作树…"
+                                            } else {
+                                                "Manage Worktrees…"
+                                            })
+                                            .on_click(move |_, w, cx| {
+                                                cb_mgr(StatusGitAction::ManageWorktrees, w, cx)
+                                            }),
                                         );
+                                    if !wt_list.is_empty() {
+                                        sub = sub.separator();
+                                        for (wt_label, wt_path) in &wt_list {
+                                            let p = wt_path.clone();
+                                            let cb = cb_wt.clone();
+                                            sub = sub.item(
+                                                PopupMenuItem::new(wt_label.clone()).on_click(
+                                                    move |_, w, cx| {
+                                                        cb(
+                                                            StatusGitAction::OpenWorktree(
+                                                                p.clone(),
+                                                            ),
+                                                            w,
+                                                            cx,
+                                                        )
+                                                    },
+                                                ),
+                                            );
+                                        }
                                     }
-                                }
-                                sub
-                            },
-                        );
+                                    sub
+                                },
+                            );
 
                         // `查看文件` + `复制 >` submenu (exact main structure!)
                         let cb_files = on_git_menu.clone();

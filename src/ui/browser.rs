@@ -86,6 +86,7 @@ pub(crate) struct BrowserView {
     on_share: Option<ShareFeedbackHandler>,
 }
 
+#[allow(dead_code)]
 impl BrowserView {
     pub(crate) fn new(
         host_id: HostId,
@@ -290,10 +291,12 @@ impl BrowserView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn current_url(&self) -> &str {
         &self.url
     }
 
+    #[allow(dead_code)]
     pub(crate) fn title(&self) -> &str {
         &self.title
     }

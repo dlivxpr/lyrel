@@ -91,12 +91,33 @@ pub struct PatchFileEdit {
     pub edit: PatchEdit,
 }
 
+/// Explicit authorization origin for a [`PatchApplyRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum PatchOrigin {
+    /// Patch Approval Card originating from an in-stream TSP surface.
+    /// Runtime requires `local.tsp.surface(&surface_id)` to be live (`listen && !tombstone`).
+    #[default]
+    TspSurface,
+    /// Workbench `BlockView::Diff` patch approval referencing an authoritative `Block::Diff`
+    /// in the runtime workspace and authorized by `MutateWorkspace` + live controlled terminal.
+    DiffBlock { block_id: Uuid },
+}
+
+impl PatchOrigin {
+    pub const fn is_tsp_surface(&self) -> bool {
+        matches!(self, Self::TspSurface)
+    }
+}
+
 /// `CONTROL`-channel `MutateWorkspace`-gated Patch Approval Card execution request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchApplyRequest {
     pub op_id: Uuid,
     pub surface_id: String,
     pub node_id: String,
+    #[serde(default, skip_serializing_if = "PatchOrigin::is_tsp_surface")]
+    pub origin: PatchOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<Terminal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

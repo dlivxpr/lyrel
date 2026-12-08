@@ -33,7 +33,7 @@ use lyrel_ui_base::dialog::confirm_answers;
 use lyrel_ui_base::i18n::{L10nKey, current_language_code, t};
 use lyrel_ui_base::presets::{ActiveLanes, LANE_SLOTS, Lanes};
 
-use crate::ui::diff_overlay::{DiffFileEntry, DiffOverlayState, stash_pending_overlay};
+use crate::ui::block_diff::{DiffBlockViewState, DiffFileEntry};
 
 /// Callback invoked when the user clicks a changed file in SCM to inspect its
 /// diff in the workspace canvas (`path`, `staged`, `original`, `modified`).
@@ -41,9 +41,9 @@ pub(crate) type OpenDiffHandler =
     Arc<dyn Fn(String, bool, Option<String>, Option<String>, &mut Window, &mut App) + Send + Sync>;
 
 /// Rich additive callback allowing `app.rs` to receive a prebuilt multi-file or
-/// binary/non-text [`DiffOverlayState`] directly.
+/// binary/non-text [`DiffBlockViewState`] directly for `BlockView::Diff`.
 pub(crate) type OpenDiffStateHandler =
-    Arc<dyn Fn(DiffOverlayState, &mut Window, &mut App) + Send + Sync>;
+    Arc<dyn Fn(DiffBlockViewState, &mut Window, &mut App) + Send + Sync>;
 
 const INITIAL_GRAPH_COMMITS: usize = 50;
 const GRAPH_PAGE_STEP: usize = 50;
@@ -81,6 +81,7 @@ impl ScmEntry {
         !self.is_conflicted() && self.index_status != ' ' && self.index_status != '?'
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_unstaged(&self) -> bool {
         !self.is_conflicted() && (self.worktree_status != ' ' || self.index_status == '?')
     }
@@ -215,6 +216,7 @@ pub(crate) struct ScmPanel {
     on_open_diff_state: Option<OpenDiffStateHandler>,
 }
 
+#[allow(dead_code)]
 impl ScmPanel {
     pub(crate) fn new(
         host: SharedHost,
@@ -1363,12 +1365,12 @@ impl ScmPanel {
                 old_bytes.unwrap_or_default(),
                 new_bytes.unwrap_or_default(),
             );
-            DiffOverlayState::from_files(root_clone, None, vec![entry], 0)
+            DiffBlockViewState::from_files(root_clone, None, vec![entry], 0)
         });
         cx.spawn_in(window, async move |weak, cx| {
             let state = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
-                this.deliver_diff_overlay(path, staged, state, window, cx);
+                this.deliver_diff_block(path, staged, state, window, cx);
             });
         })
         .detach();
@@ -1436,24 +1438,24 @@ impl ScmPanel {
             );
             let title = format!("{short} · {summary}");
             let idx = active_file_index.min(entries.len().saturating_sub(1));
-            DiffOverlayState::from_files(root, Some(title), entries, idx)
+            DiffBlockViewState::from_files(root, Some(title), entries, idx)
         });
 
         cx.spawn_in(window, async move |weak, cx| {
             let state = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let key = state.file_path.clone();
-                this.deliver_diff_overlay(key, true, state, window, cx);
+                this.deliver_diff_block(key, true, state, window, cx);
             });
         })
         .detach();
     }
 
-    fn deliver_diff_overlay(
+    fn deliver_diff_block(
         &self,
         key_path: String,
         staged: bool,
-        state: DiffOverlayState,
+        state: DiffBlockViewState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -1464,7 +1466,6 @@ impl ScmPanel {
         if let Some(cb) = self.on_open_diff.as_ref() {
             let orig = state.original_text.clone();
             let modif = state.modified_text.clone();
-            stash_pending_overlay(key_path.clone(), state);
             cb(key_path, staged, Some(orig), Some(modif), window, cx);
         }
     }
@@ -3504,6 +3505,7 @@ impl Render for ScmPanel {
     }
 }
 
+#[allow(dead_code)]
 impl ScmPanel {
     fn confirm_and_discard_subset(
         &mut self,
@@ -3621,6 +3623,7 @@ impl ScmPanel {
 
 /// Returns the current git branch for `cwd` through `Host::git`, if `cwd` lies
 /// inside a repository.
+#[allow(dead_code)]
 pub(crate) fn probe_branch(host: &SharedHost, cwd: &Path) -> Option<String> {
     let host = host.clone();
     let cwd = cwd.to_path_buf();
@@ -3820,6 +3823,7 @@ fn load_working_diff_bytes(
     (old_bytes, new_bytes)
 }
 
+#[allow(dead_code)]
 fn load_all_commit_diff_entries(
     host: &SharedHost,
     root: &Path,

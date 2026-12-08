@@ -9,7 +9,7 @@ use super::boot_whole_window;
 fn whole_window_remote_drag_drop_opens_dropped_file_as_block_without_raw_fs(
     cx: &mut TestAppContext,
 ) {
-    let (app, _term, mut vcx) = boot_whole_window(cx);
+    let (app, _term, vcx) = boot_whole_window(cx);
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("dropped.rs");
     lyrel_host::local::shared()

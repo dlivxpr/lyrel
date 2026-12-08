@@ -8,7 +8,7 @@ use super::boot_whole_window;
 fn whole_window_history_search_pty_submits_selected_command_and_clears_editor(
     cx: &mut TestAppContext,
 ) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         term.update(cx, |t, cx| {
             t.record_command_history("echo next-history-ok");

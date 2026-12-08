@@ -6,7 +6,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_history_search_filters_and_accepts_into_cmd_editor(cx: &mut TestAppContext) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         term.update(cx, |t, cx| {
             t.record_command_history("cargo build --release");

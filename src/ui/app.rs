@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -23,7 +23,10 @@ use lyrel_client::PushClient;
 use lyrel_foundation::core::cli_agent::CLIAgent;
 use lyrel_foundation::core::config::{DiffViewMode, DocumentLayout, RightPanelTab};
 use lyrel_foundation::core::machine::TabId;
-use lyrel_foundation::core::session::{TabEntryState, TabSelectionState, ToolLayoutState};
+use lyrel_foundation::core::session::{
+    PersistedTab, PersistedTabRoute, TabEntryState, TabSelectionState, ToolLayoutState,
+    WindowTabsState,
+};
 use lyrel_foundation::core::shells::{DetectedShell, ShellInventory};
 use lyrel_foundation::host::{HostId as FoundationHostId, SharedHost};
 use lyrel_luau::window::FrameBudget;
@@ -39,16 +42,16 @@ use lyrel_workbench_editor::code_editor::{
 };
 use uuid::Uuid;
 
+use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
+use crate::ui::block_diff::DiffBlockViewState;
 use crate::ui::block_view::RoamingWorkspace;
 use crate::ui::browser::{
     BrowserView, HtmlPreviewService, RouteGuard, render_browser_column, render_browser_page_list,
 };
 use crate::ui::caffeine::CaffeineState;
-use crate::ui::diff_overlay::{
-    DiffOverlayCallbacks, DiffOverlayState, render_diff_overlay, take_pending_overlay,
-};
 use crate::ui::document_column::{DocumentColumnCallbacks, render_document_column};
 use crate::ui::file_tree::FileTreePanel;
+use crate::ui::forwards::{ForwardManager, start_tunnel_blocking};
 use crate::ui::host_metrics::HostMetricsSampler;
 use crate::ui::insights::InsightsPanel;
 use crate::ui::keymap::ToggleComposer;
@@ -56,8 +59,8 @@ use crate::ui::next_terminal::{self, NextTerminal, Route};
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
-    ManagedForwardItem, MonitorAction, MonitorRange, MonitorUiState, ParkedDeckAction,
-    ParkedPaneItem, RightPanelCommand, SessionRowAction, render_info_tab, render_monitor_tab,
+    MonitorAction, MonitorRange, MonitorUiState, ParkedDeckAction, ParkedPaneItem,
+    RightPanelCommand, SessionRowAction, render_info_tab, render_monitor_tab,
     render_parked_deck_overlay, render_right_panel, render_sessions_tab, shown_tab,
 };
 use crate::ui::scm::ScmPanel;
@@ -66,6 +69,9 @@ use crate::ui::settings::{SettingsSection, SettingsView};
 use crate::ui::sftp::SftpPanel;
 use crate::ui::shell_layout::ShellLayoutRuntime;
 use crate::ui::ssh_connect::SshConnectPanel;
+use crate::ui::ssh_prompt::{
+    SshPromptModal, apply_verified_credentials, hydrate_host_credentials_from_keychain,
+};
 use crate::ui::status_bar::{
     Clock, NotificationFilter, StatusBarContext, StatusGitAction, render_in_app_notice,
     render_notifications_popover, render_status_bar,
@@ -79,13 +85,20 @@ use crate::ui::tab_sidebar::{
 use crate::ui::tray::TrayState;
 use crate::ui::window_chrome::{ChromeCommand, PARK_ENTRY_W, WindowChrome, chrome_tile_variant};
 use crate::ui::window_plugins::{PluginSlotContent, WindowPluginRuntime};
+use crate::ui::worktree_picker::{
+    PendingWorktreeRemoval, WorktreePickerAction, WorktreePickerModal,
+};
+use crate::ui::worktree_prompt::{WorktreePromptAction, WorktreePromptModal};
 
 const TERMINAL_MIN_W: f32 = 360.;
 const DOC_COLUMN_MIN_W: f32 = 320.;
 const HOME_CURSOR_BLINK_MS: u64 = 600;
+const UNDO_CLOSE_GRACE: Duration = Duration::from_secs(60);
 
 pub(crate) struct WorkbenchTab {
     pub(crate) id: TabId,
+    pub(crate) workspace_uuid: Uuid,
+    pub(crate) route: Route,
     pub(crate) custom_name: Option<String>,
     pub(crate) cwd: PathBuf,
     pub(crate) shell_name: String,
@@ -101,11 +114,27 @@ pub(crate) struct WorkbenchTab {
     pub(crate) git_removed: u32,
 }
 
-#[derive(Clone)]
-struct ClosedTabRecord {
-    custom_name: Option<String>,
-    cwd: PathBuf,
-    agent: Option<CLIAgent>,
+enum ClosedEntry {
+    /// Closed single split terminal block parked alive for 60s before `ClientRequest::Close`.
+    SplitBlock {
+        id: Uuid,
+        tab_id: TabId,
+        terminal: Entity<NextTerminal>,
+        axis: WireAxis,
+        _closed_at: Instant,
+    },
+    /// Closed entire tab parked alive for 60s before sending `ClientRequest::Close` to its terminals.
+    LiveTab {
+        id: Uuid,
+        tab: WorkbenchTab,
+        _closed_at: Instant,
+    },
+    /// Metadata-only history record kept after the 60s live Undo Close grace window expires.
+    ExpiredTab {
+        custom_name: Option<String>,
+        cwd: PathBuf,
+        agent: Option<CLIAgent>,
+    },
 }
 
 struct TabRenaming {
@@ -217,6 +246,7 @@ fn effective_agent_launch_command(agent: CLIAgent, cfg: &Config) -> String {
 pub struct LyrelApp {
     focus: FocusHandle,
     workspace: WorkspaceId,
+    #[allow(dead_code)]
     workspace_uuid: Uuid,
     workspace_name: String,
     route: Route,
@@ -232,7 +262,8 @@ pub struct LyrelApp {
     shells: ShellInventory,
     tabs: Vec<WorkbenchTab>,
     active_tab: usize,
-    closed_tabs: Vec<ClosedTabRecord>,
+    closed_entries: Vec<ClosedEntry>,
+    undo_close_grace: Duration,
     renaming: Option<TabRenaming>,
     left_panel_open: bool,
     sidebar_width: f32,
@@ -250,7 +281,6 @@ pub struct LyrelApp {
     insights: Entity<InsightsPanel>,
     sidebar_browser: Entity<BrowserView>,
     editor: Entity<EditorPanelState>,
-    diff_overlay: Option<DiffOverlayState>,
     #[allow(dead_code)]
     settings: Entity<SettingsView>,
     palette: Entity<CommandPalette>,
@@ -274,11 +304,15 @@ pub struct LyrelApp {
     monitor_filter_input: Entity<InputState>,
     sessions_filter_current_dir: bool,
     sessions_search_input: Entity<InputState>,
-    forwards: Vec<ManagedForwardItem>,
+    forwards: ForwardManager,
+    forward_monitor_running: bool,
     adding_forward: bool,
     forward_kind: ForwardKindUi,
     forward_bind_input: Entity<InputState>,
     forward_target_input: Entity<InputState>,
+    ssh_prompt: Option<SshPromptModal>,
+    worktree_prompt: Option<WorktreePromptModal>,
+    worktree_picker: Option<WorktreePickerModal>,
     active_notice: Option<String>,
     home_cursor_on: bool,
     pending_open_paths: Vec<PathBuf>,
@@ -304,10 +338,82 @@ fn route_display_label(route: &Route) -> String {
 fn route_owner_host(route: &Route) -> String {
     match route {
         Route::Local => "local".into(),
-        Route::Managed(managed) => managed.host.host.clone(),
-        Route::BareSsh(host) => format!("ssh:{}", host.host),
+        Route::Managed(managed) => format!(
+            "managed-ssh:{}@{}:{}",
+            managed.host.user, managed.host.host, managed.host.port
+        ),
+        Route::BareSsh(host) => format!("bare-ssh:{}@{}:{}", host.user, host.host, host.port),
         #[cfg(feature = "test-support")]
-        Route::Fixture { managed, .. } => managed.host.host.clone(),
+        Route::Fixture { managed, .. } => format!(
+            "managed-ssh:{}@{}:{}",
+            managed.host.user, managed.host.host, managed.host.port
+        ),
+    }
+}
+
+fn persisted_route_from(route: &Route) -> PersistedTabRoute {
+    match route {
+        Route::Local => PersistedTabRoute::Local,
+        Route::Managed(m) => PersistedTabRoute::Managed {
+            host: m.host.host.clone(),
+            port: m.host.port,
+            user: m.host.user.clone(),
+            identity: m.host.identity.clone(),
+            known_hosts: m.host.known_hosts.clone(),
+            runtime: m.runtime.clone(),
+            state: m.state.clone(),
+        },
+        Route::BareSsh(h) => PersistedTabRoute::BareSsh {
+            host: h.host.clone(),
+            port: h.port,
+            user: h.user.clone(),
+            identity: h.identity.clone(),
+            known_hosts: h.known_hosts.clone(),
+        },
+        #[cfg(feature = "test-support")]
+        Route::Fixture { .. } => PersistedTabRoute::Local,
+    }
+}
+
+fn route_from_persisted(persisted: &PersistedTabRoute) -> Route {
+    match persisted {
+        PersistedTabRoute::Local => Route::Local,
+        PersistedTabRoute::Managed {
+            host,
+            port,
+            user,
+            identity,
+            known_hosts,
+            runtime,
+            state,
+        } => Route::Managed(lyrel_wire::terminal::ManagedSsh {
+            host: lyrel_wire::terminal::SshHost {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                identity: identity.clone(),
+                known_hosts: known_hosts.clone(),
+                passphrase: None,
+                password: None,
+            },
+            runtime: runtime.clone(),
+            state: state.clone(),
+        }),
+        PersistedTabRoute::BareSsh {
+            host,
+            port,
+            user,
+            identity,
+            known_hosts,
+        } => Route::BareSsh(lyrel_wire::terminal::SshHost {
+            host: host.clone(),
+            port: *port,
+            user: user.clone(),
+            identity: identity.clone(),
+            known_hosts: known_hosts.clone(),
+            passphrase: None,
+            password: None,
+        }),
     }
 }
 
@@ -378,6 +484,7 @@ impl LyrelApp {
         let _ = cx;
     }
 
+    #[allow(dead_code)]
     pub fn for_workspace_at(
         workspace: WorkspaceId,
         cwd: Option<PathBuf>,
@@ -451,114 +558,6 @@ impl LyrelApp {
         let default_shell_name = default_shell_display_name(&shells);
 
         let weak_self = cx.entity().downgrade();
-
-        let initial_tab = if let Some(tab) = transferred_tab {
-            let weak_park = weak_self.clone();
-            tab.roaming.update(cx, |ws, _| {
-                ws.set_park_handler(Arc::new(move |term, _window, cx| {
-                    let _ = weak_park.update(cx, |app, cx| {
-                        app.parked_terminals.push(term);
-                        cx.notify();
-                    });
-                }));
-            });
-            if let Some(term) = tab.roaming.read(cx).focused_terminal() {
-                let fh = term.read(cx).terminal_focus_handle();
-                window.focus(&fh, cx);
-            }
-            tab
-        } else {
-            let hydrated_layout = if matches!(route, Route::Local)
-                && initial_command.is_none()
-                && let Some(dir) = state_dir.as_deref()
-                && dir.is_dir()
-            {
-                PushClient::connect(dir)
-                    .ok()
-                    .and_then(|mut c| c.workspace_snapshot(workspace_uuid).ok())
-                    .filter(|snap| snap.root.is_some() && !snap.blocks.is_empty())
-            } else {
-                None
-            };
-
-            let detected_agent = initial_command.as_deref().and_then(detect_agent_from_label);
-
-            let initial_roaming = if let Some(existing_layout) = hydrated_layout {
-                cx.new(|cx| {
-                    let mut ws = RoamingWorkspace::new(
-                        workspace_uuid,
-                        owner_host.clone(),
-                        state_dir.clone(),
-                        route.clone(),
-                        font_size,
-                    );
-                    ws.apply_remote_layout(existing_layout, window, cx);
-                    ws
-                })
-            } else {
-                let shell = initial_command.map(shell_for_command);
-                let launch = next_terminal::launch(Some(workbench_cwd.clone()), shell);
-                let terminal = cx.new(|cx| {
-                    NextTerminal::new(route.clone(), launch, None, font_size, window, cx)
-                });
-                cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
-                let fh = terminal.read(cx).terminal_focus_handle();
-                window.focus(&fh, cx);
-                let initial_block_id = Uuid::new_v4();
-                cx.new(|cx| {
-                    let mut ws = RoamingWorkspace::new(
-                        workspace_uuid,
-                        owner_host.clone(),
-                        state_dir.clone(),
-                        route.clone(),
-                        font_size,
-                    );
-                    ws.mount_initial_terminal(initial_block_id, terminal, cx);
-                    ws
-                })
-            };
-
-            if matches!(route, Route::Local)
-                && let Some(dir) = state_dir.clone()
-                && dir.is_dir()
-            {
-                RoamingWorkspace::start_roaming_subscription(
-                    &initial_roaming,
-                    dir,
-                    workspace_uuid,
-                    window,
-                    cx,
-                );
-            }
-
-            let weak_park0 = weak_self.clone();
-            initial_roaming.update(cx, |ws, _| {
-                ws.set_park_handler(Arc::new(move |term, _window, cx| {
-                    let _ = weak_park0.update(cx, |app, cx| {
-                        app.parked_terminals.push(term);
-                        cx.notify();
-                    });
-                }));
-            });
-
-            WorkbenchTab {
-                id: TabId::new(),
-                custom_name: None,
-                cwd: workbench_cwd.clone(),
-                shell_name: default_shell_name,
-                roaming: initial_roaming,
-                code: None,
-                agent: detected_agent,
-                muted: false,
-                unread: false,
-                hibernated: false,
-                repo_name: None,
-                git_branch: None,
-                git_added: 0,
-                git_removed: 0,
-            }
-        };
-
         let host = lyrel_host::local::shared();
         let host_id = host.id();
         let editor = cx.new(|cx| EditorPanelState::new(window, cx));
@@ -569,6 +568,243 @@ impl LyrelApp {
                 this.handle_editor_event(event, window, cx);
             },
         );
+
+        let build_tab_roaming = |tab_id: TabId,
+                                 tab_ws_uuid: Uuid,
+                                 tab_route: &Route,
+                                 tab_cwd: &PathBuf,
+                                 tab_cmd: Option<String>,
+                                 focus_now: bool,
+                                 window: &mut Window,
+                                 cx: &mut Context<Self>|
+         -> Entity<RoamingWorkspace> {
+            let tab_owner_host = route_owner_host(tab_route);
+            let hydrated_layout = if matches!(tab_route, Route::Local)
+                && tab_cmd.is_none()
+                && let Some(dir) = state_dir.as_deref()
+                && dir.is_dir()
+            {
+                PushClient::connect(dir)
+                    .ok()
+                    .and_then(|mut c| c.workspace_snapshot(tab_ws_uuid).ok())
+                    .filter(|snap| snap.root.is_some() && !snap.blocks.is_empty())
+            } else {
+                None
+            };
+            let editor_ref = editor.clone();
+            let repo_root_ref = tab_cwd.clone();
+            let roaming = if let Some(existing_layout) = hydrated_layout {
+                cx.new(|cx| {
+                    let mut ws = RoamingWorkspace::new(
+                        tab_ws_uuid,
+                        tab_owner_host,
+                        state_dir.clone(),
+                        tab_route.clone(),
+                        font_size,
+                    );
+                    ws.set_shared_editor(editor_ref, workspace);
+                    ws.set_repo_root(repo_root_ref);
+                    ws.apply_remote_layout(existing_layout, window, cx);
+                    ws
+                })
+            } else {
+                let shell = tab_cmd.map(shell_for_command);
+                let launch = next_terminal::launch(Some(tab_cwd.clone()), shell);
+                let terminal = cx.new(|cx| {
+                    NextTerminal::new(tab_route.clone(), launch, None, font_size, window, cx)
+                });
+                cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+                if focus_now {
+                    let fh = terminal.read(cx).terminal_focus_handle();
+                    window.focus(&fh, cx);
+                }
+                let initial_block_id = Uuid::new_v4();
+                cx.new(|cx| {
+                    let mut ws = RoamingWorkspace::new(
+                        tab_ws_uuid,
+                        tab_owner_host,
+                        state_dir.clone(),
+                        tab_route.clone(),
+                        font_size,
+                    );
+                    ws.set_shared_editor(editor_ref, workspace);
+                    ws.set_repo_root(repo_root_ref);
+                    ws.mount_initial_terminal(initial_block_id, terminal, cx);
+                    ws
+                })
+            };
+            if matches!(tab_route, Route::Local)
+                && let Some(dir) = state_dir.clone()
+                && dir.is_dir()
+            {
+                RoamingWorkspace::start_roaming_subscription(
+                    &roaming,
+                    dir,
+                    tab_ws_uuid,
+                    window,
+                    cx,
+                );
+            }
+            let weak_park = weak_self.clone();
+            let weak_close_term = weak_self.clone();
+            let weak_scm_ref = weak_self.clone();
+            roaming.update(cx, |ws, _| {
+                ws.set_park_handler(Arc::new(move |term, _window, cx| {
+                    let weak = weak_park.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.parked_terminals.push(term);
+                            cx.notify();
+                        });
+                    });
+                }));
+                ws.set_close_terminal_handler(Arc::new(move |_block_id, term, cx| {
+                    let weak = weak_close_term.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.park_closed_split_terminal(tab_id, term, WireAxis::Horizontal, cx);
+                        });
+                    });
+                }));
+                ws.set_scm_refresh_handler(Arc::new(move |cx| {
+                    let weak = weak_scm_ref.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.scm.update(cx, |s, cx| s.refresh(cx));
+                        });
+                    });
+                }));
+            });
+            roaming
+        };
+
+        let (mut initial_tabs, initial_active_tab) = if let Some(tab) = transferred_tab {
+            let tab_id = tab.id;
+            let weak_park = weak_self.clone();
+            let weak_close_term = weak_self.clone();
+            let weak_scm_ref = weak_self.clone();
+            let editor_ref = editor.clone();
+            tab.roaming.update(cx, |ws, _| {
+                ws.set_shared_editor(editor_ref, workspace);
+                ws.set_park_handler(Arc::new(move |term, _window, cx| {
+                    let weak = weak_park.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.parked_terminals.push(term);
+                            cx.notify();
+                        });
+                    });
+                }));
+                ws.set_close_terminal_handler(Arc::new(move |_block_id, term, cx| {
+                    let weak = weak_close_term.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.park_closed_split_terminal(tab_id, term, WireAxis::Horizontal, cx);
+                        });
+                    });
+                }));
+                ws.set_scm_refresh_handler(Arc::new(move |cx| {
+                    let weak = weak_scm_ref.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |app, cx| {
+                            app.scm.update(cx, |s, cx| s.refresh(cx));
+                        });
+                    });
+                }));
+            });
+            if let Some(term) = tab.roaming.read(cx).focused_terminal() {
+                let fh = term.read(cx).terminal_focus_handle();
+                window.focus(&fh, cx);
+            }
+            (vec![tab], 0usize)
+        } else if initial_command.is_none()
+            && let Some(tabs_state) = stored_view
+                .as_ref()
+                .and_then(|v| v.tabs_state.as_ref())
+                .filter(|ts| !ts.tabs.is_empty())
+        {
+            let active_idx = tabs_state
+                .active_tab
+                .min(tabs_state.tabs.len().saturating_sub(1));
+            let mut restored = Vec::with_capacity(tabs_state.tabs.len());
+            for (idx, persisted) in tabs_state.tabs.iter().enumerate() {
+                let tab_id = TabId::new();
+                let tab_route = persisted
+                    .route
+                    .as_ref()
+                    .map(route_from_persisted)
+                    .unwrap_or_else(|| route.clone());
+                let tab_cwd = persisted
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| workbench_cwd.clone());
+                let tab_roaming = build_tab_roaming(
+                    tab_id,
+                    persisted.workspace_uuid,
+                    &tab_route,
+                    &tab_cwd,
+                    None,
+                    idx == active_idx,
+                    window,
+                    cx,
+                );
+                restored.push(WorkbenchTab {
+                    id: tab_id,
+                    workspace_uuid: persisted.workspace_uuid,
+                    route: tab_route,
+                    custom_name: persisted.custom_name.clone(),
+                    cwd: tab_cwd,
+                    shell_name: default_shell_name.clone(),
+                    roaming: tab_roaming,
+                    code: None,
+                    agent: persisted.agent,
+                    muted: false,
+                    unread: false,
+                    hibernated: false,
+                    repo_name: None,
+                    git_branch: None,
+                    git_added: 0,
+                    git_removed: 0,
+                });
+            }
+            (restored, active_idx)
+        } else {
+            let tab_id = TabId::new();
+            let detected_agent = initial_command.as_deref().and_then(detect_agent_from_label);
+            let initial_roaming = build_tab_roaming(
+                tab_id,
+                workspace_uuid,
+                &route,
+                &workbench_cwd,
+                initial_command,
+                true,
+                window,
+                cx,
+            );
+            (
+                vec![WorkbenchTab {
+                    id: tab_id,
+                    workspace_uuid,
+                    route: route.clone(),
+                    custom_name: None,
+                    cwd: workbench_cwd.clone(),
+                    shell_name: default_shell_name,
+                    roaming: initial_roaming,
+                    code: None,
+                    agent: detected_agent,
+                    muted: false,
+                    unread: false,
+                    hibernated: false,
+                    repo_name: None,
+                    git_branch: None,
+                    git_added: 0,
+                    git_removed: 0,
+                }],
+                0usize,
+            )
+        };
+        let _ = owner_host;
+
         let common_repo_name = matches!(route, Route::Local)
             .then(|| resolve_common_git_repo_name(&workbench_cwd))
             .flatten();
@@ -611,21 +847,21 @@ impl LyrelApp {
         let weak_scm_state = weak_self.clone();
         let scm = cx.new(|cx| {
             let mut panel = ScmPanel::new(host.clone(), workbench_cwd.clone(), window, cx);
-            panel.set_open_diff_handler(Arc::new(move |path, staged, orig, modif, _window, cx| {
+            panel.set_open_diff_handler(Arc::new(move |path, staged, orig, modif, window, cx| {
                 let _ = weak_scm.update(cx, |app, cx| {
-                    app.open_diff_in_overlay(
+                    app.open_diff_in_workspace_block(
                         path,
                         staged,
                         orig.unwrap_or_default(),
                         modif.unwrap_or_default(),
+                        window,
                         cx,
                     );
                 });
             }));
-            panel.set_open_diff_state_handler(Arc::new(move |state, _window, cx| {
+            panel.set_open_diff_state_handler(Arc::new(move |state, window, cx| {
                 let _ = weak_scm_state.update(cx, |app, cx| {
-                    app.diff_overlay = Some(state);
-                    cx.notify();
+                    app.open_diff_state_in_workspace_block(state, window, cx);
                 });
             }));
             panel
@@ -684,6 +920,8 @@ impl LyrelApp {
 
         let weak_search_open = weak_self.clone();
         let weak_search_back = weak_self.clone();
+        let weak_search_lookup = weak_self.clone();
+        let weak_search_sync = weak_self.clone();
         let search = cx.new(|cx| {
             let mut panel = GlobalSearchPanel::new(host.clone(), workbench_cwd.clone(), window, cx);
             panel.set_open_handler(Arc::new(move |path, line, window, cx| {
@@ -698,6 +936,45 @@ impl LyrelApp {
                     cx.notify();
                 });
             }));
+            panel.set_open_draft_handlers(
+                Arc::new(move |path, cx| {
+                    let app_ent = weak_search_lookup.upgrade()?;
+                    let app = app_ent.read(cx);
+                    let host_id = app.host.id();
+                    if let Some(found) = app.editor.read(cx).open_text_draft(host_id, path, cx) {
+                        return Some(found);
+                    }
+                    let path_str = path.to_string_lossy();
+                    let host_key = route_owner_host(&app.route);
+                    let key_opt = (host_key != "local").then_some(host_key.as_str());
+                    for tab in &app.tabs {
+                        if let Some(found) =
+                            tab.roaming.read(cx).lookup_open_draft(key_opt, &path_str)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    None
+                }),
+                Arc::new(move |path, text, mark_dirty, window, cx| {
+                    let _ = weak_search_sync.update(cx, |app, cx| {
+                        let host_id = app.host.id();
+                        app.editor.update(cx, |ed, cx| {
+                            ed.sync_external_replace(host_id, path, text, mark_dirty, window, cx);
+                        });
+                        let path_str = path.to_string_lossy().into_owned();
+                        let host_key = route_owner_host(&app.route);
+                        let key_opt = (host_key != "local").then_some(host_key.as_str());
+                        for tab in &app.tabs {
+                            tab.roaming.update(cx, |ws, cx| {
+                                ws.sync_open_draft(
+                                    key_opt, &path_str, text, mark_dirty, window, cx,
+                                );
+                            });
+                        }
+                    });
+                }),
+            );
             panel
         });
 
@@ -712,10 +989,13 @@ impl LyrelApp {
             )
         });
 
+        let weak_ssh = weak_self.clone();
         let ssh_connect = cx.new(|cx| {
             let mut panel = SshConnectPanel::new(window, cx);
-            panel.set_launch_handler(Arc::new(move |next_route, _window, cx| {
-                crate::ui::windows::open_with_route(cx, None, None, next_route, None);
+            panel.set_launch_handler(Arc::new(move |next_route, window, cx| {
+                let _ = weak_ssh.update(cx, |this, cx| {
+                    this.launch_ssh_route_interactive(next_route, window, cx);
+                });
             }));
             panel
         });
@@ -775,27 +1055,75 @@ impl LyrelApp {
             cx.new(|cx| HostMetricsSampler::new(host.clone(), workbench_cwd.clone(), cx));
         cx.observe(&host_metrics, |_, _, cx| cx.notify()).detach();
 
-        // Connect Managed SSH `NextRemoteHost` off-thread when opening a Managed Remote workspace.
-        if let Route::Managed(managed) = route.clone()
-            && let Some(runtime_bin) = runtime_binary_beside_exe()
-        {
-            let remote_key = format!(
-                "managed-ssh:{}@{}:{}",
-                managed.host.user, managed.host.host, managed.host.port
-            );
-            let remote_id = FoundationHostId::from_connection_key(&remote_key);
-            let bg = cx.background_executor().spawn(async move {
-                lyrel_host::NextRemoteHost::connect_managed(remote_id, &runtime_bin, &managed).ok()
-            });
-            cx.spawn(async move |this, cx| {
-                if let Some(connected) = bg.await {
-                    let shared: SharedHost = Arc::new(connected);
-                    let _ = this.update(cx, |app, cx| {
-                        app.set_active_host(shared, cx);
+        // Connect remote `HostBackend` off-thread when opening Managed SSH or Bare SSH workspaces.
+        match route.clone() {
+            Route::Managed(managed) => {
+                if let Some(runtime_bin) = runtime_binary_beside_exe() {
+                    let remote_key = route_owner_host(&Route::Managed(managed.clone()));
+                    let remote_id = FoundationHostId::from_connection_key(&remote_key);
+                    let bg = cx.background_executor().spawn(async move {
+                        lyrel_host::NextRemoteHost::connect_managed(
+                            remote_id,
+                            &runtime_bin,
+                            &managed,
+                        )
+                        .ok()
                     });
+                    cx.spawn(async move |this, cx| {
+                        if let Some(connected) = bg.await {
+                            let shared: SharedHost = Arc::new(connected);
+                            let _ = this.update(cx, |app, cx| {
+                                app.set_active_host_with_key(Some(remote_key), shared, cx);
+                            });
+                        }
+                    })
+                    .detach();
                 }
-            })
-            .detach();
+            }
+            Route::BareSsh(ssh_host) => {
+                let bare_key = route_owner_host(&Route::BareSsh(ssh_host.clone()));
+                let bg = cx.background_executor().spawn(async move {
+                    let store = OsCredentialStore;
+                    let password = store
+                        .password_for(&ssh_host.user, &ssh_host.host, ssh_host.port)
+                        .ok()
+                        .flatten();
+                    let passphrase = if !ssh_host.identity.as_os_str().is_empty() {
+                        lyrel_host::local::shared()
+                            .read_file(&ssh_host.identity, 256 * 1024)
+                            .ok()
+                            .and_then(|bytes| {
+                                let acct =
+                                    lyrel_foundation::core::keychain::key_account_from_contents(
+                                        &bytes,
+                                    );
+                                store.passphrase_for_key(&acct).ok().flatten()
+                            })
+                    } else {
+                        None
+                    };
+                    lyrel_host::SftpHost::connect_ssh(
+                        &ssh_host,
+                        passphrase.as_deref(),
+                        password.as_deref(),
+                    )
+                });
+                cx.spawn(async move |this, cx| match bg.await {
+                    Ok(sftp_host) => {
+                        let shared: SharedHost = Arc::new(sftp_host);
+                        let _ = this.update(cx, |app, cx| {
+                            app.set_active_host_with_key(Some(bare_key), shared, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.show_notice(format!("SFTP host connection failed: {err}"), cx);
+                        });
+                    }
+                })
+                .detach();
+            }
+            _ => {}
         }
 
         // Scan AI coding session history asynchronously for the Sessions tool tab.
@@ -900,13 +1228,14 @@ impl LyrelApp {
         let forward_target_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:8080"));
 
-        let mut initial_tab = initial_tab;
-        initial_tab.repo_name = git_repo_name.clone();
-        initial_tab.git_branch = git_branch.clone();
-        initial_tab.git_added = git_added;
-        initial_tab.git_removed = git_removed;
+        for tab in &mut initial_tabs {
+            tab.repo_name = git_repo_name.clone();
+            tab.git_branch = git_branch.clone();
+            tab.git_added = git_added;
+            tab.git_removed = git_removed;
+        }
 
-        Self {
+        let app = Self {
             focus: cx.focus_handle(),
             workspace,
             workspace_uuid,
@@ -922,9 +1251,10 @@ impl LyrelApp {
             git_added,
             git_removed,
             shells,
-            tabs: vec![initial_tab],
-            active_tab: 0,
-            closed_tabs: Vec::new(),
+            tabs: initial_tabs,
+            active_tab: initial_active_tab,
+            closed_entries: Vec::new(),
+            undo_close_grace: UNDO_CLOSE_GRACE,
             renaming: None,
             left_panel_open: !config.sidebar_collapsed,
             sidebar_width: if sidebar_width < MIN_SIDEBAR_WIDTH {
@@ -950,7 +1280,6 @@ impl LyrelApp {
             insights,
             sidebar_browser,
             editor,
-            diff_overlay: None,
             settings,
             palette,
             switcher,
@@ -973,11 +1302,15 @@ impl LyrelApp {
             monitor_filter_input,
             sessions_filter_current_dir: false,
             sessions_search_input,
-            forwards: Vec::new(),
+            forwards: ForwardManager::new(),
+            forward_monitor_running: false,
             adding_forward: false,
             forward_kind: ForwardKindUi::Local,
             forward_bind_input,
             forward_target_input,
+            ssh_prompt: None,
+            worktree_prompt: None,
+            worktree_picker: None,
             active_notice: None,
             home_cursor_on: true,
             pending_open_paths,
@@ -988,7 +1321,9 @@ impl LyrelApp {
             _activation_sub: activation_sub,
             _bounds_sub: None,
             _appearance_sub: None,
-        }
+        };
+        app.persist_tabs_state(cx);
+        app
     }
 
     /// Installs OS window geometry persistence, live system appearance tracking,
@@ -1018,6 +1353,7 @@ impl LyrelApp {
 
         let ws_id = self.workspace;
         let editor_ent = self.editor.clone();
+        let weak_close_win = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             let wb = window.window_bounds().get_bounds();
             let state = WindowState {
@@ -1036,6 +1372,9 @@ impl LyrelApp {
                 .try_global::<TrayState>()
                 .is_some_and(TrayState::can_retire_to_tray);
             if open_count <= 1 && !can_tray {
+                let _ = weak_close_win.update(cx, |app, cx| {
+                    app.flush_pending_closed_terminals(cx);
+                });
                 cx.spawn(async move |cx| {
                     let _ = cx.update(|cx| cx.quit());
                 })
@@ -1045,10 +1384,24 @@ impl LyrelApp {
         });
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_active_host(&mut self, host: SharedHost, cx: &mut Context<Self>) {
+        self.set_active_host_with_key(None, host, cx);
+    }
+
+    pub(crate) fn set_active_host_with_key(
+        &mut self,
+        host_key: Option<String>,
+        host: SharedHost,
+        cx: &mut Context<Self>,
+    ) {
         self.host_id = host.id();
         self.host = host.clone();
-        lyrel_ui_base::host_registry::HostRegistry::insert(cx, host.clone());
+        if let Some(key) = host_key {
+            lyrel_ui_base::host_registry::HostRegistry::insert_with_key(cx, key, host.clone());
+        } else {
+            lyrel_ui_base::host_registry::HostRegistry::insert(cx, host.clone());
+        }
         self.file_tree
             .update(cx, |ft, cx| ft.set_host(host.clone(), cx));
         self.scm.update(cx, |s, cx| s.set_host(host.clone(), cx));
@@ -1061,8 +1414,359 @@ impl LyrelApp {
         self.host_metrics
             .update(cx, |m, _| m.set_host(host.clone()));
         self.editor
-            .update(cx, |ed, cx| ed.rebuild_watch(Some(host), cx));
+            .update(cx, |ed, cx| ed.rebuild_watch(Some(host.clone()), cx));
+        if !host.is_machine_host() && matches!(self.route, Route::BareSsh(_)) {
+            self.show_notice(
+                "Bare SSH connected via SFTP: file tree, SFTP & editor active; Git RPC requires Managed Remote",
+                cx,
+            );
+        }
         cx.notify();
+    }
+
+    fn persist_tabs_state(&self, cx: &mut Context<Self>) {
+        let state = WindowTabsState {
+            active_tab: self.active_tab.min(self.tabs.len().saturating_sub(1)),
+            tabs: self
+                .tabs
+                .iter()
+                .map(|tab| PersistedTab {
+                    workspace_uuid: tab.workspace_uuid,
+                    custom_name: tab.custom_name.clone(),
+                    cwd: Some(tab.cwd.clone()),
+                    route: Some(persisted_route_from(&tab.route)),
+                    agent: tab.agent,
+                })
+                .collect(),
+        };
+        WorkspaceStore::record_tabs_state(cx, self.workspace, &state);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_undo_close_grace(&mut self, grace: Duration) {
+        self.undo_close_grace = grace;
+    }
+
+    fn flush_pending_closed_terminals(&mut self, cx: &mut Context<Self>) {
+        self.forwards.stop_all();
+        if let Some(mut prompt) = self.ssh_prompt.take() {
+            prompt.cancel();
+        }
+        let entries = std::mem::take(&mut self.closed_entries);
+        for entry in entries {
+            match entry {
+                ClosedEntry::SplitBlock { terminal, .. } => {
+                    terminal.update(cx, |t, cx| t.close_terminal(cx));
+                }
+                ClosedEntry::LiveTab { tab, .. } => {
+                    for term in tab.roaming.read(cx).all_terminals() {
+                        term.update(cx, |t, cx| t.close_terminal(cx));
+                    }
+                }
+                ClosedEntry::ExpiredTab { .. } => {}
+            }
+        }
+    }
+
+    fn active_ssh_host(&self) -> Option<lyrel_wire::terminal::SshHost> {
+        let route = self
+            .active_tab_ref()
+            .map(|t| &t.route)
+            .unwrap_or(&self.route);
+        match route {
+            Route::Local => None,
+            Route::Managed(managed) => Some(managed.host.clone()),
+            Route::BareSsh(host) => Some(host.clone()),
+            #[cfg(feature = "test-support")]
+            Route::Fixture { managed, .. } => Some(managed.host.clone()),
+        }
+    }
+
+    fn spawn_port_forward(
+        &mut self,
+        id: u64,
+        spec: lyrel_host::ssh_forward::TunnelSpec,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut host) = self.active_ssh_host() else {
+            let msg = "Port forwarding requires an active SSH session.".to_string();
+            self.forwards.fail_entry(id, msg.clone());
+            self.show_notice(msg, cx);
+            cx.notify();
+            return;
+        };
+        hydrate_host_credentials_from_keychain(&mut host, &OsCredentialStore);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { start_tunnel_blocking(&host, spec) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let err_msg = result.as_ref().err().cloned();
+                app.forwards.finish_start(id, result);
+                if let Some(err) = err_msg {
+                    app.show_notice(format!("Port forward failed: {err}"), cx);
+                } else {
+                    app.ensure_forward_liveness_monitor(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_forward_liveness_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.forward_monitor_running || !self.forwards.has_running() {
+            return;
+        }
+        self.forward_monitor_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.forwards.refresh_liveness() {
+                            cx.notify();
+                        }
+                        if app.forwards.has_running() {
+                            true
+                        } else {
+                            app.forward_monitor_running = false;
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn launch_ssh_route_interactive(
+        &mut self,
+        route: Route,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut host, is_managed, runtime, state) = match route {
+            Route::Local => {
+                crate::ui::windows::open_with_route(cx, None, None, Route::Local, None);
+                return;
+            }
+            Route::Managed(managed) => (managed.host, true, managed.runtime, managed.state),
+            Route::BareSsh(host) => (host, false, String::new(), String::new()),
+            #[cfg(feature = "test-support")]
+            other => {
+                crate::ui::windows::open_with_route(cx, None, None, other, None);
+                return;
+            }
+        };
+
+        if let Some(mut prev) = self.ssh_prompt.take() {
+            prev.cancel();
+        }
+        hydrate_host_credentials_from_keychain(&mut host, &OsCredentialStore);
+        let label = format!("{}@{}:{}", host.user, host.host, host.port);
+        self.show_notice(format!("Verifying SSH connection to {label}…"), cx);
+
+        let (bridge, done_rx) = lyrel_host::ssh_verify::start_interactive_ssh_verify(host);
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok((prompt, reply_tx)) = bridge.prompt_rx.recv().await {
+                let updated = this.update_in(cx, |app, window, cx| {
+                    app.ssh_prompt = Some(SshPromptModal::new(prompt, reply_tx, window, cx));
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = done_rx.recv().await;
+            let _ = this.update_in(cx, |app, _window, cx| {
+                app.ssh_prompt = None;
+                match outcome {
+                    Ok(Ok(verified)) => {
+                        apply_verified_credentials(&verified, &OsCredentialStore);
+                        let verified_route = if is_managed {
+                            Route::Managed(lyrel_wire::terminal::ManagedSsh {
+                                host: verified.host,
+                                runtime,
+                                state,
+                            })
+                        } else {
+                            Route::BareSsh(verified.host)
+                        };
+                        app.show_notice(format!("Connected to {label}"), cx);
+                        crate::ui::windows::open_with_route(cx, None, None, verified_route, None);
+                    }
+                    Ok(Err(err)) => {
+                        app.show_notice(format!("SSH connection cancelled/failed: {err}"), cx);
+                    }
+                    Err(_) => {
+                        app.show_notice(format!("SSH handshake interrupted for {label}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ssh_prompt_for_test(
+        &mut self,
+        prompt: lyrel_host::ssh_verify::SshAuthPrompt,
+        reply_tx: smol::channel::Sender<lyrel_host::ssh_verify::SshAuthAnswer>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ssh_prompt = Some(SshPromptModal::new(prompt, reply_tx, window, cx));
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ssh_prompt(&self) -> Option<&SshPromptModal> {
+        self.ssh_prompt.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ssh_prompt_mut(&mut self) -> Option<&mut SshPromptModal> {
+        self.ssh_prompt.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forwards_ui_items(&self) -> Vec<crate::ui::right_panel::ManagedForwardItem> {
+        self.forwards.to_ui_items()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tabs_len_for_test(&self) -> usize {
+        self.tabs.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_tab_index_for_test(&self) -> usize {
+        self.active_tab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_closed_entries_count_for_test(&self) -> usize {
+        self.closed_entries
+            .iter()
+            .filter(|e| !matches!(e, ClosedEntry::ExpiredTab { .. }))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn right_panel_open_for_test(&self) -> bool {
+        self.right_panel_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn right_active_tab_for_test(&self) -> RightPanelTab {
+        self.right_active_tab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn search_panel_for_test(&self) -> Entity<GlobalSearchPanel> {
+        self.search.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submit_forward_for_test(
+        &mut self,
+        kind: ForwardKindUi,
+        bind_port: u16,
+        target_host: String,
+        target_port: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, spec) = self
+            .forwards
+            .add_pending(kind, bind_port, target_host, target_port);
+        self.spawn_port_forward(id, spec, cx);
+    }
+
+    fn park_closed_split_terminal(
+        &mut self,
+        tab_id: TabId,
+        terminal: Entity<NextTerminal>,
+        axis: WireAxis,
+        cx: &mut Context<Self>,
+    ) {
+        let entry_id = Uuid::new_v4();
+        let grace = self.undo_close_grace;
+        self.closed_entries.push(ClosedEntry::SplitBlock {
+            id: entry_id,
+            tab_id,
+            terminal,
+            axis,
+            _closed_at: Instant::now(),
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            let _ = this.update(cx, |app, cx| {
+                app.reap_closed_entry(entry_id, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn reap_closed_entry(&mut self, entry_id: Uuid, cx: &mut Context<Self>) {
+        let Some(pos) = self.closed_entries.iter().position(|e| match e {
+            ClosedEntry::SplitBlock { id, .. } | ClosedEntry::LiveTab { id, .. } => *id == entry_id,
+            ClosedEntry::ExpiredTab { .. } => false,
+        }) else {
+            return;
+        };
+        match self.closed_entries.remove(pos) {
+            ClosedEntry::SplitBlock { terminal, .. } => {
+                terminal.update(cx, |t, cx| t.close_terminal(cx));
+            }
+            ClosedEntry::LiveTab { tab, .. } => {
+                for term in tab.roaming.read(cx).all_terminals() {
+                    term.update(cx, |t, cx| t.close_terminal(cx));
+                }
+                self.closed_entries.insert(
+                    pos,
+                    ClosedEntry::ExpiredTab {
+                        custom_name: tab.custom_name,
+                        cwd: tab.cwd,
+                        agent: tab.agent,
+                    },
+                );
+                self.trim_expired_closed_entries();
+            }
+            ClosedEntry::ExpiredTab { .. } => {}
+        }
+        cx.notify();
+    }
+
+    fn trim_expired_closed_entries(&mut self) {
+        let mut expired_count = self
+            .closed_entries
+            .iter()
+            .filter(|e| matches!(e, ClosedEntry::ExpiredTab { .. }))
+            .count();
+        while expired_count > 20 {
+            if let Some(pos) = self
+                .closed_entries
+                .iter()
+                .position(|e| matches!(e, ClosedEntry::ExpiredTab { .. }))
+            {
+                self.closed_entries.remove(pos);
+                expired_count -= 1;
+            } else {
+                break;
+            }
+        }
     }
 
     pub(crate) fn refresh_shells(&mut self, cx: &mut Context<Self>) {
@@ -1156,57 +1860,18 @@ impl LyrelApp {
         &mut self,
         path: PathBuf,
         line: Option<usize>,
-        column: Option<usize>,
+        _column: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let Some(roaming) = self.active_roaming() else {
             return;
         };
-        let tab_id = tab.id;
-        let root_cwd = tab.cwd.clone();
-        let code = tab.code.get_or_insert_with(|| Box::new(TabCode::new()));
-        if code.roots.is_empty() {
-            code.roots.push(root_cwd);
-        }
-        code.visible = true;
-        let group = code.group();
-        self.diff_overlay = None;
-
-        let host = self.host.clone();
-        let host_id = self.host_id;
-        let workspace = self.workspace;
-        let cursor = line.map(|l| gpui_kit::base::input::Position {
-            line: l as u32,
-            character: column.unwrap_or(0) as u32,
+        let host_key = Some(route_owner_host(&self.route));
+        let line_1based = line.map(|l| (l as u32).saturating_add(1));
+        roaming.update(cx, |ws, cx| {
+            ws.open_or_focus_path_on_host(host_key, path, line_1based, window, cx);
         });
-        let reused = self.editor.update(cx, |editor, cx| {
-            editor.open_on_host_at(
-                host,
-                &path,
-                cursor,
-                None,
-                workspace,
-                tab_id,
-                Some(group),
-                host_id,
-                window,
-                cx,
-            )
-        });
-        if let Some(id) = reused {
-            self.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
-            if let Some(l) = line {
-                let col = column.unwrap_or(0);
-                if let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) {
-                    let code_ref = tab.code.as_deref();
-                    self.editor.update(cx, |editor, cx| {
-                        editor.go_to_position(tab_id, code_ref, l as u32, col as u32, window, cx);
-                    });
-                }
-            }
-        }
-        self.editor.update(cx, |ed, cx| ed.lsp_sync_buffers(cx));
         cx.notify();
     }
 
@@ -1248,7 +1913,6 @@ impl LyrelApp {
         let id = self.editor.update(cx, |editor, cx| {
             editor.new_untitled(host, BufferKind::Text, window, cx)
         });
-        self.diff_overlay = None;
         self.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
     }
 
@@ -1274,7 +1938,6 @@ impl LyrelApp {
             }
             id
         });
-        self.diff_overlay = None;
         self.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
     }
 
@@ -1478,6 +2141,11 @@ impl LyrelApp {
                 self.scm.update(cx, |scm, cx| scm.refresh(cx));
                 cx.notify();
             }
+            EditorPanelEvent::BufferEdited { id } => {
+                let id = *id;
+                self.editor
+                    .update(cx, |ed, cx| ed.lsp_buffer_edited(id, cx));
+            }
             EditorPanelEvent::OpenEditorSettings => {
                 crate::ui::settings_window::open_or_focus(SettingsSection::Editor, cx);
             }
@@ -1499,19 +2167,15 @@ impl LyrelApp {
         }
     }
 
-    fn open_diff_in_overlay(
+    fn open_diff_in_workspace_block(
         &mut self,
         path: String,
         staged: bool,
         orig: String,
         modif: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(prebuilt) = take_pending_overlay(&path) {
-            self.diff_overlay = Some(prebuilt);
-            cx.notify();
-            return;
-        }
         let repo_root = self
             .scm
             .read(cx)
@@ -1526,19 +2190,52 @@ impl LyrelApp {
         } else {
             'M'
         };
-        self.diff_overlay = Some(DiffOverlayState::from_texts(
-            repo_root, path, staged, badge, orig, modif,
-        ));
+        let state = DiffBlockViewState::from_texts(repo_root, path, staged, badge, orig, modif);
+        self.open_diff_state_in_workspace_block(state, window, cx);
+    }
+
+    fn open_diff_state_in_workspace_block(
+        &mut self,
+        state: DiffBlockViewState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(roaming) = self.active_roaming() {
+            roaming.update(cx, |ws, cx| {
+                ws.open_diff_state_block(state, window, cx);
+            });
+        }
         cx.notify();
     }
 
     fn active_document_path(&self, cx: &App) -> Option<String> {
-        if let Some(diff) = self.diff_overlay.as_ref() {
-            return Some(
-                lyrel_ui_base::path_display::native_separators(&diff.absolute_path())
-                    .display()
-                    .to_string(),
-            );
+        if let Some(roaming) = self.active_roaming() {
+            let ws = roaming.read(cx);
+            if let Some(focused_id) = ws.local().focused_block
+                && let Some(view) = ws.views().get(&focused_id)
+            {
+                match view {
+                    crate::ui::block_view::BlockView::Diff { state, .. } => {
+                        return Some(
+                            lyrel_ui_base::path_display::native_separators(&state.absolute_path())
+                                .display()
+                                .to_string(),
+                        );
+                    }
+                    crate::ui::block_view::BlockView::Code { block, .. } => {
+                        return Some(block.path.clone());
+                    }
+                    crate::ui::block_view::BlockView::Markdown { block, .. } => {
+                        if let Some(p) = &block.path {
+                            return Some(p.clone());
+                        }
+                    }
+                    crate::ui::block_view::BlockView::Document { block, .. } => {
+                        return Some(block.path.clone());
+                    }
+                    _ => {}
+                }
+            }
         }
         let tab = self.active_tab_ref()?;
         let code = tab.code.as_deref()?;
@@ -1586,9 +2283,10 @@ impl LyrelApp {
         if let Some(ag) = agent {
             WorkspaceStore::record_agent_seen(cx, self.workspace, ag);
         }
-        self.mount_terminal_as_new_tab(cwd, shell_name, custom_name, agent, terminal, cx);
+        self.mount_terminal_as_new_tab(cwd, shell_name, custom_name, agent, terminal, window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mount_terminal_as_new_tab(
         &mut self,
         cwd: PathBuf,
@@ -1596,12 +2294,19 @@ impl LyrelApp {
         custom_name: Option<String>,
         agent: Option<CLIAgent>,
         terminal: Entity<NextTerminal>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tab_id = TabId::new();
         let owner_host = route_owner_host(&self.route);
         let tab_ws_id = Uuid::new_v4();
         let initial_block_id = Uuid::new_v4();
         let weak_park = cx.entity().downgrade();
+        let weak_close_term = cx.entity().downgrade();
+        let weak_scm_ref = cx.entity().downgrade();
+        let shared_editor = self.editor.clone();
+        let session_ws = self.workspace;
+        let repo_root = cwd.clone();
         let roaming = cx.new(|cx| {
             let mut ws = RoamingWorkspace::new(
                 tab_ws_id,
@@ -1610,15 +2315,43 @@ impl LyrelApp {
                 self.route.clone(),
                 self.font_size,
             );
+            ws.set_shared_editor(shared_editor, session_ws);
+            ws.set_repo_root(repo_root);
             ws.set_park_handler(Arc::new(move |term, _window, cx| {
-                let _ = weak_park.update(cx, |app, cx| {
-                    app.parked_terminals.push(term);
-                    cx.notify();
+                let weak = weak_park.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.parked_terminals.push(term);
+                        cx.notify();
+                    });
+                });
+            }));
+            ws.set_close_terminal_handler(Arc::new(move |_block_id, term, cx| {
+                let weak = weak_close_term.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.park_closed_split_terminal(tab_id, term, WireAxis::Horizontal, cx);
+                    });
+                });
+            }));
+            ws.set_scm_refresh_handler(Arc::new(move |cx| {
+                let weak = weak_scm_ref.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |app, cx| {
+                        app.scm.update(cx, |s, cx| s.refresh(cx));
+                    });
                 });
             }));
             ws.mount_initial_terminal(initial_block_id, terminal, cx);
             ws
         });
+
+        if matches!(self.route, Route::Local)
+            && let Some(dir) = self.state_dir.clone()
+            && dir.is_dir()
+        {
+            RoamingWorkspace::start_roaming_subscription(&roaming, dir, tab_ws_id, window, cx);
+        }
 
         let repo_name = matches!(self.route, Route::Local)
             .then(|| resolve_common_git_repo_name(&cwd))
@@ -1626,7 +2359,9 @@ impl LyrelApp {
             .or_else(|| self.git_repo_name.clone());
 
         let new_tab = WorkbenchTab {
-            id: TabId::new(),
+            id: tab_id,
+            workspace_uuid: tab_ws_id,
+            route: self.route.clone(),
             custom_name,
             cwd,
             shell_name,
@@ -1653,10 +2388,11 @@ impl LyrelApp {
         };
         self.tabs.insert(insert_at, new_tab);
         self.active_tab = insert_at;
+        self.persist_tabs_state(cx);
         cx.notify();
     }
 
-    fn create_tab_with(
+    pub(crate) fn create_tab_with(
         &mut self,
         cwd: PathBuf,
         shell: Option<(String, Vec<String>)>,
@@ -1712,7 +2448,16 @@ impl LyrelApp {
         }
     }
 
-    fn create_worktree_tab(
+    pub(crate) fn create_worktree_tab(
+        &mut self,
+        source_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_worktree_prompt(source_idx, window, cx);
+    }
+
+    pub(crate) fn open_worktree_prompt(
         &mut self,
         source_idx: usize,
         window: &mut Window,
@@ -1723,42 +2468,294 @@ impl LyrelApp {
             .get(source_idx)
             .map(|t| t.cwd.clone())
             .unwrap_or_else(|| self.cwd.clone());
-        let repo_root = self
+        let repo_cwd = self
             .scm
             .read(cx)
             .repo_root()
             .map(PathBuf::from)
             .unwrap_or(base_cwd);
-        let Some(parent_dir) = repo_root.parent().map(PathBuf::from) else {
-            return;
-        };
-        let repo_stem = repo_root
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "repo".into());
-        let suffix = lyrel_foundation::core::codename::unique(|_| false);
-        let wt_dir = parent_dir.join(format!("{repo_stem}-{suffix}"));
-        let branch_name = format!("wt/{suffix}");
+        let branches = self.scm.read(cx).branches().to_vec();
         let host = self.host.clone();
-        let wt_str = wt_dir.to_string_lossy().into_owned();
-        let res = crate::ui::off_ui_thread(move || {
-            host.git(
-                &repo_root,
-                &["worktree", "add", "-b", &branch_name, &wt_str],
-            )
+        let repo_for_defaults = repo_cwd.clone();
+        let defaults_res = crate::ui::off_ui_thread(move || {
+            lyrel_foundation::core::worktree::defaults(&*host, &repo_for_defaults)
         });
-        match res {
-            Ok(out) if out.success() => {
-                self.scm.update(cx, |s, cx| s.refresh(cx));
-                self.create_tab_with(wt_dir, None, Some(suffix), window, cx);
-            }
-            Ok(out) => {
-                self.show_notice(out.stderr_trimmed(), cx);
+        match defaults_res {
+            Ok(defaults) => {
+                self.worktree_picker = None;
+                self.worktree_prompt = Some(WorktreePromptModal::new(
+                    repo_cwd, defaults, branches, window, cx,
+                ));
+                cx.notify();
             }
             Err(err) => {
-                self.show_notice(format!("{err}"), cx);
+                self.show_notice(format!("Cannot create worktree: {err}"), cx);
             }
         }
+    }
+
+    pub(crate) fn submit_worktree_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (repo_cwd, req, selected_agent) = {
+            let Some(modal) = self.worktree_prompt.as_mut() else {
+                return;
+            };
+            let Some((req, agent)) = modal.validate(cx) else {
+                cx.notify();
+                return;
+            };
+            modal.set_busy(true);
+            (modal.repo_cwd().clone(), req, agent)
+        };
+        cx.notify();
+
+        let host = self.host.clone();
+        let wt_name = req.name.clone();
+        let req_bg = req.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    lyrel_foundation::core::worktree::create(&*host, &repo_cwd, &req_bg)
+                })
+                .await;
+            let _ = this.update_in(cx, |app, window, cx| match outcome {
+                Ok(new_wt) => {
+                    app.worktree_prompt = None;
+                    app.scm.update(cx, |s, cx| s.refresh(cx));
+                    if let Some(agent) = selected_agent {
+                        let cmd_str = effective_agent_launch_command(agent, cx.global::<Config>());
+                        let spec = shell_for_command(cmd_str);
+                        app.create_tab_with_agent(
+                            new_wt.path,
+                            Some(spec),
+                            Some(wt_name),
+                            Some(agent),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        app.create_tab_with(new_wt.path, None, Some(wt_name), window, cx);
+                    }
+                    app.show_notice(format!("Created worktree on branch {}", new_wt.branch), cx);
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(modal) = app.worktree_prompt.as_mut() {
+                        modal.set_error(Some(err.clone()));
+                    }
+                    app.show_notice(format!("Worktree creation failed: {err}"), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_worktree_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let base_cwd = self
+            .active_tab_ref()
+            .map(|t| t.cwd.clone())
+            .unwrap_or_else(|| self.cwd.clone());
+        let repo_cwd = self
+            .scm
+            .read(cx)
+            .repo_root()
+            .map(PathBuf::from)
+            .unwrap_or(base_cwd);
+        let host = self.host.clone();
+        let repo_for_list = repo_cwd.clone();
+        let listed_res = crate::ui::off_ui_thread(move || {
+            lyrel_foundation::core::worktree::list(&*host, &repo_for_list)
+        });
+        match listed_res {
+            Ok(items) => {
+                let open_cwds = self.tabs.iter().map(|t| t.cwd.clone()).collect();
+                self.worktree_prompt = None;
+                self.worktree_picker = Some(WorktreePickerModal::new(repo_cwd, items, open_cwds));
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_notice(format!("Cannot list worktrees: {err}"), cx);
+            }
+        }
+    }
+
+    fn open_or_focus_worktree_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing_idx) = self.tabs.iter().position(|t| t.cwd.starts_with(&path)) {
+            self.select_tab(existing_idx, window, cx);
+        } else {
+            let label = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            self.create_tab_with(path, None, label, window, cx);
+        }
+    }
+
+    fn handle_worktree_picker_action(
+        &mut self,
+        action: WorktreePickerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WorktreePickerAction::Close => {
+                self.worktree_picker = None;
+                self.focus_active_terminal(window, cx);
+                cx.notify();
+            }
+            WorktreePickerAction::NewWorktree => {
+                self.worktree_picker = None;
+                self.open_worktree_prompt(self.active_tab, window, cx);
+            }
+            WorktreePickerAction::OpenWorktree(path) => {
+                self.worktree_picker = None;
+                self.open_or_focus_worktree_path(path, window, cx);
+                cx.notify();
+            }
+            WorktreePickerAction::CancelRemove => {
+                if let Some(picker) = self.worktree_picker.as_mut() {
+                    picker.set_pending_remove(None);
+                }
+                cx.notify();
+            }
+            WorktreePickerAction::RequestRemove(ix) => {
+                let Some(listed) = self
+                    .worktree_picker
+                    .as_ref()
+                    .and_then(|p| p.items().get(ix).cloned())
+                else {
+                    return;
+                };
+                let host = self.host.clone();
+                let listed_bg = listed.clone();
+                let inspect_res = crate::ui::off_ui_thread(move || {
+                    lyrel_foundation::core::worktree::inspect_checkout(&*host, &listed_bg)
+                });
+                match inspect_res {
+                    Ok(inspection) => {
+                        let open_tab_count = self
+                            .tabs
+                            .iter()
+                            .filter(|t| t.cwd.starts_with(&listed.path))
+                            .count();
+                        if let Some(picker) = self.worktree_picker.as_mut() {
+                            picker.set_pending_remove(Some(PendingWorktreeRemoval {
+                                listed,
+                                inspection,
+                                open_tab_count,
+                            }));
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(picker) = self.worktree_picker.as_mut() {
+                            picker.set_error(Some(err));
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            WorktreePickerAction::ConfirmRemove => {
+                let (repo_cwd, pending) = {
+                    let Some(picker) = self.worktree_picker.as_mut() else {
+                        return;
+                    };
+                    let Some(pending) = picker.pending_remove().cloned() else {
+                        return;
+                    };
+                    picker.set_busy(true);
+                    (picker.repo_cwd().clone(), pending)
+                };
+
+                // Cleanly close and terminate terminals in any tab rooted inside this worktree
+                // so Windows does not hold open directory handles during `git worktree remove`.
+                let indices: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| t.cwd.starts_with(&pending.listed.path))
+                    .map(|(i, _)| i)
+                    .collect();
+                for idx in indices.into_iter().rev() {
+                    if self.tabs.len() == 1 {
+                        // Ensure at least one tab remains rooted in the main repository.
+                        self.create_tab_with(repo_cwd.clone(), None, None, window, cx);
+                    }
+                    let removed = self.tabs.remove(idx);
+                    for term in removed.roaming.read(cx).all_terminals() {
+                        term.update(cx, |t, cx| t.close_terminal(cx));
+                    }
+                    if self.active_tab >= self.tabs.len() {
+                        self.active_tab = self.tabs.len().saturating_sub(1);
+                    }
+                }
+                self.persist_tabs_state(cx);
+                cx.notify();
+
+                let host = self.host.clone();
+                let listed = pending.listed.clone();
+                let inspection = pending.inspection.clone();
+                cx.spawn_in(window, async move |this, cx| {
+                    let outcome = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let removed =
+                                lyrel_foundation::core::worktree::remove_confirmed_checkout(
+                                    &*host,
+                                    &listed,
+                                    &inspection,
+                                )?;
+                            let refreshed =
+                                lyrel_foundation::core::worktree::list(&*host, &repo_cwd)
+                                    .unwrap_or_default();
+                            Ok::<_, String>((removed, refreshed))
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |app, _window, cx| match outcome {
+                        Ok((removed, refreshed)) => {
+                            app.scm.update(cx, |s, cx| s.refresh(cx));
+                            let open_cwds = app.tabs.iter().map(|t| t.cwd.clone()).collect();
+                            if let Some(picker) = app.worktree_picker.as_mut() {
+                                picker.set_items(refreshed, open_cwds);
+                            }
+                            app.show_notice(
+                                format!(
+                                    "Removed worktree (recovery snapshot: {})",
+                                    removed.recovery
+                                ),
+                                cx,
+                            );
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            if let Some(picker) = app.worktree_picker.as_mut() {
+                                picker.set_error(Some(err.clone()));
+                            }
+                            app.show_notice(format!("Failed to remove worktree: {err}"), cx);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worktree_prompt(&self) -> Option<&WorktreePromptModal> {
+        self.worktree_prompt.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worktree_prompt_mut(&mut self) -> Option<&mut WorktreePromptModal> {
+        self.worktree_prompt.as_mut()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn worktree_picker(&self) -> Option<&WorktreePickerModal> {
+        self.worktree_picker.as_ref()
     }
 
     fn launch_detected_shell(
@@ -1810,6 +2807,15 @@ impl LyrelApp {
                 self.insights.update(cx, |i, cx| i.set_cwd(cwd.clone(), cx));
             }
             self.host_metrics.update(cx, |m, _| m.set_cwd(cwd));
+            let tab_route = self.tabs[index].route.clone();
+            let host_key = route_owner_host(&tab_route);
+            if let Some(resolved) =
+                lyrel_ui_base::host_registry::HostRegistry::lookup_by_key(cx, &host_key)
+                && resolved.id() != self.host_id
+            {
+                self.set_active_host_with_key(Some(host_key), resolved, cx);
+            }
+            self.persist_tabs_state(cx);
             cx.notify();
         }
     }
@@ -1826,6 +2832,7 @@ impl LyrelApp {
         {
             self.active_tab = pos;
         }
+        self.persist_tabs_state(cx);
         cx.notify();
     }
 
@@ -1857,14 +2864,20 @@ impl LyrelApp {
             ed.forget_tab(removed_id);
             ed.lsp_sync_buffers(cx);
         });
-        self.closed_tabs.push(ClosedTabRecord {
-            custom_name: removed.custom_name,
-            cwd: removed.cwd,
-            agent: removed.agent,
+        let entry_id = Uuid::new_v4();
+        let grace = self.undo_close_grace;
+        self.closed_entries.push(ClosedEntry::LiveTab {
+            id: entry_id,
+            tab: removed,
+            _closed_at: Instant::now(),
         });
-        if self.closed_tabs.len() > 20 {
-            self.closed_tabs.remove(0);
-        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            let _ = this.update(cx, |app, cx| {
+                app.reap_closed_entry(entry_id, cx);
+            });
+        })
+        .detach();
         if self.tabs.is_empty() {
             self.active_tab = 0;
             window.focus(&self.focus, cx);
@@ -1879,16 +2892,11 @@ impl LyrelApp {
                 window.focus(&fh, cx);
             }
         }
+        self.persist_tabs_state(cx);
         cx.notify();
     }
 
     fn close_active_pane_or_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.diff_overlay.is_some() {
-            self.diff_overlay = None;
-            self.focus_active_terminal(window, cx);
-            cx.notify();
-            return;
-        }
         if self.editor_has_focus(window, cx)
             && let Some(tab) = self.active_tab_ref()
             && let Some(code) = tab.code.as_deref()
@@ -1944,6 +2952,10 @@ impl LyrelApp {
         let Some(roaming) = self.active_roaming() else {
             return;
         };
+        if roaming.read(cx).views().len() <= 1 {
+            self.close_tab_at(self.active_tab, window, cx);
+            return;
+        }
         let should_close_tab = roaming.update(cx, |ws, cx| {
             ws.close_focused_block(cx);
             ws.is_empty()
@@ -1960,19 +2972,77 @@ impl LyrelApp {
     }
 
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(rec) = self.closed_tabs.pop() {
-            if let Some(agent) = rec.agent {
-                let cmd_str = effective_agent_launch_command(agent, cx.global::<Config>());
-                self.create_tab_with_agent(
-                    rec.cwd,
-                    Some(shell_for_command(cmd_str)),
-                    rec.custom_name,
-                    Some(agent),
-                    window,
-                    cx,
-                );
-            } else {
-                self.create_tab_with(rec.cwd, None, rec.custom_name, window, cx);
+        let Some(entry) = self.closed_entries.pop() else {
+            return;
+        };
+        match entry {
+            ClosedEntry::SplitBlock {
+                tab_id,
+                terminal,
+                axis,
+                ..
+            } => {
+                if let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) {
+                    self.active_tab = pos;
+                    let roaming = self.tabs[pos].roaming.clone();
+                    roaming.update(cx, |ws, cx| {
+                        ws.restore_parked_terminal(terminal, axis, window, cx);
+                    });
+                    cx.notify();
+                } else if let Some(roaming) = self.active_roaming() {
+                    roaming.update(cx, |ws, cx| {
+                        ws.restore_parked_terminal(terminal, axis, window, cx);
+                    });
+                    cx.notify();
+                } else {
+                    let cwd = terminal
+                        .read(cx)
+                        .cwd()
+                        .cloned()
+                        .unwrap_or_else(|| self.cwd.clone());
+                    let shell_name = terminal
+                        .read(cx)
+                        .shell_name()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| default_shell_display_name(&self.shells));
+                    self.mount_terminal_as_new_tab(
+                        cwd, shell_name, None, None, terminal, window, cx,
+                    );
+                }
+            }
+            ClosedEntry::LiveTab { tab, .. } => {
+                let insert_at = if self.tabs.is_empty() {
+                    0
+                } else {
+                    (self.active_tab + 1).min(self.tabs.len())
+                };
+                if let Some(term) = tab.roaming.read(cx).focused_terminal() {
+                    let fh = term.read(cx).terminal_focus_handle();
+                    window.focus(&fh, cx);
+                }
+                self.tabs.insert(insert_at, tab);
+                self.active_tab = insert_at;
+                self.persist_tabs_state(cx);
+                cx.notify();
+            }
+            ClosedEntry::ExpiredTab {
+                custom_name,
+                cwd,
+                agent,
+            } => {
+                if let Some(agent) = agent {
+                    let cmd_str = effective_agent_launch_command(agent, cx.global::<Config>());
+                    self.create_tab_with_agent(
+                        cwd,
+                        Some(shell_for_command(cmd_str)),
+                        custom_name,
+                        Some(agent),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.create_tab_with(cwd, None, custom_name, window, cx);
+                }
             }
         }
     }
@@ -2022,6 +3092,7 @@ impl LyrelApp {
                         && let Some(tab) = this.tabs.iter_mut().find(|t| t.id == ren.tab_id)
                     {
                         tab.custom_name = (!val.is_empty()).then_some(val);
+                        this.persist_tabs_state(cx);
                     }
                     this.focus_active_terminal(window, cx);
                     cx.notify();
@@ -2851,16 +3922,35 @@ impl LyrelApp {
                             user: lyrel_foundation::core::ssh_profile::login_user(&profile.user),
                             identity,
                             known_hosts,
+                            passphrase: None,
+                            password: None,
                         },
                         runtime: String::new(),
                         state: String::new(),
                     });
-                    crate::ui::windows::open_with_route(cx, None, None, route, None);
+                    self.launch_ssh_route_interactive(route, window, cx);
                 }
             }
             PaletteCommand::QuickConnectSsh(spec) => {
                 if let Some(qc) = lyrel_foundation::core::ssh_profile::parse_quick_connect(&spec) {
-                    crate::ui::windows::quick_connect_from_url(cx, qc);
+                    let known_hosts = lyrel_foundation::core::config::config_dir_path()
+                        .map(|d| d.join("known_hosts"))
+                        .unwrap_or_default();
+                    let user = qc
+                        .user
+                        .as_deref()
+                        .map(lyrel_foundation::core::ssh_profile::login_user)
+                        .unwrap_or_else(|| lyrel_foundation::core::ssh_profile::login_user(""));
+                    let route = Route::BareSsh(lyrel_wire::terminal::SshHost {
+                        host: qc.host.clone(),
+                        port: qc.port_or_default(),
+                        user,
+                        identity: PathBuf::new(),
+                        known_hosts,
+                        passphrase: None,
+                        password: None,
+                    });
+                    self.launch_ssh_route_interactive(route, window, cx);
                 }
             }
             PaletteCommand::ResumePastSession(idx) => {
@@ -3006,8 +4096,9 @@ impl LyrelApp {
                     .separator()
                     .item(PopupMenuItem::label(t(L10nKey::CmdGroupSsh)));
                 for profile in ssh_profiles.iter().take(6).cloned() {
+                    let w_ssh = weak.clone();
                     menu = menu.item(PopupMenuItem::new(profile.name.clone()).on_click(
-                        move |_, _window, cx| {
+                        move |_, window, cx| {
                             let known_hosts = lyrel_foundation::core::config::config_dir_path()
                                 .map(|d| d.join("known_hosts"))
                                 .unwrap_or_default();
@@ -3026,11 +4117,15 @@ impl LyrelApp {
                                     ),
                                     identity,
                                     known_hosts,
+                                    passphrase: None,
+                                    password: None,
                                 },
                                 runtime: String::new(),
                                 state: String::new(),
                             });
-                            crate::ui::windows::open_with_route(cx, None, None, route, None);
+                            let _ = w_ssh.update(cx, |this, cx| {
+                                this.launch_ssh_route_interactive(route, window, cx);
+                            });
                         },
                     ));
                 }
@@ -3218,7 +4313,7 @@ impl LyrelApp {
                     git_added: self.git_added,
                     git_removed: self.git_removed,
                     ports,
-                    forwards: self.forwards.clone(),
+                    forwards: self.forwards.to_ui_items(),
                     adding_forward: self.adding_forward,
                     forward_kind: self.forward_kind,
                     forward_bind_input: Some(self.forward_bind_input.clone()),
@@ -3275,28 +4370,23 @@ impl LyrelApp {
                                             p.parse::<u16>().ok().map(|pt| (h.to_string(), pt))
                                         })
                                         .unwrap_or_else(|| ("127.0.0.1".into(), bind_port));
-                                    this.forwards.push(ManagedForwardItem {
-                                        kind: this.forward_kind,
+                                    let (id, spec) = this.forwards.add_pending(
+                                        this.forward_kind,
                                         bind_port,
                                         target_host,
                                         target_port,
-                                        enabled: true,
-                                        active: !matches!(this.route, Route::Local),
-                                    });
+                                    );
                                     this.adding_forward = false;
+                                    this.spawn_port_forward(id, spec, cx);
                                 }
                             }
                             InfoAction::ToggleForward(ix) => {
-                                if let Some(item) = this.forwards.get_mut(ix) {
-                                    item.enabled = !item.enabled;
-                                    item.active =
-                                        item.enabled && !matches!(this.route, Route::Local);
+                                if let Some((id, spec)) = this.forwards.toggle_at(ix) {
+                                    this.spawn_port_forward(id, spec, cx);
                                 }
                             }
                             InfoAction::DeleteForward(ix) => {
-                                if ix < this.forwards.len() {
-                                    this.forwards.remove(ix);
-                                }
+                                this.forwards.delete_at(ix);
                             }
                         }
                         cx.notify();
@@ -3739,7 +4829,7 @@ impl LyrelApp {
                             t.terminal_focus_handle(),
                         )
                     };
-                    this.mount_terminal_as_new_tab(cwd, sh, None, None, term, cx);
+                    this.mount_terminal_as_new_tab(cwd, sh, None, None, term, window, cx);
                     window.focus(&fh, cx);
                 }
             }))
@@ -4109,7 +5199,6 @@ impl LyrelApp {
                     let id = this.editor.update(cx, |ed, cx| {
                         ed.new_untitled(host, BufferKind::Markdown, window, cx)
                     });
-                    this.diff_overlay = None;
                     this.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
                 }
             }))
@@ -4402,10 +5491,8 @@ impl Render for LyrelApp {
             b.set_host_label(host_lbl);
             b.set_overlay_occluded(overlay_occluded, cx);
         });
-        let browser_hwnd_visible = has_tabs
-            && self.diff_overlay.is_none()
-            && self.sidebar_browser.read(cx).is_column_visible()
-            && !overlay_occluded;
+        let browser_hwnd_visible =
+            has_tabs && self.sidebar_browser.read(cx).is_column_visible() && !overlay_occluded;
         self.sidebar_browser
             .read(cx)
             .set_surface_visible(browser_hwnd_visible);
@@ -4588,12 +5675,18 @@ impl Render for LyrelApp {
         let center_body: AnyElement = if let Some(tab) = self.active_tab_ref() {
             tab.roaming.clone().into_any_element()
         } else {
-            let closed_hint = self.closed_tabs.last().and_then(|rec| {
-                rec.custom_name.clone().or_else(|| {
-                    rec.cwd
+            let closed_hint = self.closed_entries.last().and_then(|entry| match entry {
+                ClosedEntry::SplitBlock { .. } => Some("Split Terminal".to_string()),
+                ClosedEntry::LiveTab { tab, .. } => tab.custom_name.clone().or_else(|| {
+                    tab.cwd
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
-                })
+                }),
+                ClosedEntry::ExpiredTab {
+                    custom_name, cwd, ..
+                } => custom_name
+                    .clone()
+                    .or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned())),
             });
             crate::ui::home::render_home_screen(
                 &self.font_family,
@@ -4602,15 +5695,9 @@ impl Render for LyrelApp {
                 cx,
             )
         };
-        let (doc_layout, doc_ratio, diff_mode, diff_syntax, editor_font_size) = {
+        let (doc_layout, doc_ratio) = {
             let cfg = cx.global::<Config>();
-            (
-                cfg.document_layout,
-                cfg.document_ratio.clamp(0.25, 0.75),
-                cfg.diff_view,
-                cfg.editor_diff_syntax_highlight,
-                cfg.editor_font_size,
-            )
+            (cfg.document_layout, cfg.document_ratio.clamp(0.25, 0.75))
         };
         let dock_width_px = (canvas_avail_w * doc_ratio).clamp(
             DOC_COLUMN_MIN_W,
@@ -4618,108 +5705,7 @@ impl Render for LyrelApp {
         );
 
         let active_doc_surface: Option<(AnyElement, DocumentLayout)> =
-            if let Some(diff) = self.diff_overlay.as_ref() {
-                let weak_m = cx.entity().downgrade();
-                let weak_l = cx.entity().downgrade();
-                let weak_c = cx.entity().downgrade();
-                let weak_o = cx.entity().downgrade();
-                let weak_st = cx.entity().downgrade();
-                let weak_dc = cx.entity().downgrade();
-                let weak_x = cx.entity().downgrade();
-                let el = render_diff_overlay(
-                    diff,
-                    diff_mode,
-                    doc_layout,
-                    diff_syntax,
-                    editor_font_size,
-                    DiffOverlayCallbacks {
-                        on_set_view_mode: Rc::new(move |mode: DiffViewMode, _, cx| {
-                            cx.update_global::<Config, _>(|c, _| {
-                                c.0.diff_view = mode;
-                                let _ = c.0.save();
-                            });
-                            let _ = weak_m.update(cx, |_, cx| cx.notify());
-                        }),
-                        on_set_layout: Rc::new(move |lay: DocumentLayout, _, cx| {
-                            cx.update_global::<Config, _>(|c, _| {
-                                c.0.document_layout = lay;
-                                let _ = c.0.save();
-                            });
-                            let _ = weak_l.update(cx, |_, cx| cx.notify());
-                        }),
-                        on_toggle_collapse: Rc::new(move |_, cx| {
-                            let _ = weak_c.update(cx, |this, cx| {
-                                if let Some(d) = this.diff_overlay.as_mut() {
-                                    d.collapsed = !d.collapsed;
-                                }
-                                cx.notify();
-                            });
-                        }),
-                        on_open_file: Rc::new(move |path, window, cx| {
-                            let _ = weak_o.update(cx, |this, cx| {
-                                this.open_file_in_document_column(path, window, cx);
-                            });
-                        }),
-                        on_stage_toggle: Rc::new(move |path, is_staged, _, cx| {
-                            let _ = weak_st.update(cx, |this, cx| {
-                                this.scm.update(cx, |scm, cx| {
-                                    let _ = if is_staged {
-                                        scm.unstage_path(&path, cx)
-                                    } else {
-                                        scm.stage_path(&path, cx)
-                                    };
-                                });
-                                if let Some(d) = this.diff_overlay.as_mut() {
-                                    d.staged = !is_staged;
-                                }
-                                cx.notify();
-                            });
-                        }),
-                        on_discard_file: Rc::new(move |path, window, cx| {
-                            let is_zh = current_language_code() == "zh-CN";
-                            let answer = window.prompt(
-                                gpui_kit::PromptLevel::Warning,
-                                &if is_zh {
-                                    format!("确认放弃“{path}”的更改？")
-                                } else {
-                                    format!("Discard changes to \"{path}\"?")
-                                },
-                                Some(if is_zh {
-                                    "此操作不可撤销。"
-                                } else {
-                                    "This action cannot be undone."
-                                }),
-                                &[
-                                    gpui_kit::PromptButton::cancel(t(L10nKey::Cancel)),
-                                    gpui_kit::PromptButton::ok(t(L10nKey::ScmDiscard)),
-                                ],
-                                cx,
-                            );
-                            let w_dc = weak_dc.clone();
-                            cx.spawn(async move |cx| {
-                                if matches!(answer.await, Ok(1)) {
-                                    let _ = w_dc.update(cx, |this, cx| {
-                                        this.scm.update(cx, |scm, cx| {
-                                            let _ = scm.discard_path(&path, cx);
-                                        });
-                                        this.diff_overlay = None;
-                                        cx.notify();
-                                    });
-                                }
-                            })
-                            .detach();
-                        }),
-                        on_close: Rc::new(move |_, cx| {
-                            let _ = weak_x.update(cx, |this, cx| {
-                                this.diff_overlay = None;
-                                cx.notify();
-                            });
-                        }),
-                    },
-                    cx,
-                );
-                Some((el, doc_layout))
-            } else if self.sidebar_browser.read(cx).is_column_visible() {
+            if self.sidebar_browser.read(cx).is_column_visible() {
                 let weak_bl = cx.entity().downgrade();
                 let weak_brt = cx.entity().downgrade();
                 let weak_bcc = cx.entity().downgrade();
@@ -5092,10 +6078,13 @@ impl Render for LyrelApp {
                             }
                         }
                         StatusGitAction::OpenWorktree(path) => {
-                            this.create_tab_with(path, None, None, window, cx);
+                            this.open_or_focus_worktree_path(path, window, cx);
                         }
                         StatusGitAction::NewWorktree => {
-                            this.create_worktree_tab(this.active_tab, window, cx);
+                            this.open_worktree_prompt(this.active_tab, window, cx);
+                        }
+                        StatusGitAction::ManageWorktrees => {
+                            this.open_worktree_picker(window, cx);
                         }
                         StatusGitAction::Fetch => {
                             let res = this.scm.update(cx, |scm, cx| scm.fetch(cx));
@@ -5209,6 +6198,81 @@ impl Render for LyrelApp {
             })
         });
 
+        let worktree_prompt_overlay = self.worktree_prompt.as_ref().map(|modal| {
+            let weak_wt = cx.entity().downgrade();
+            modal.render(cx, move |action, window, cx| {
+                let _ = weak_wt.update(cx, |this, cx| match action {
+                    WorktreePromptAction::SelectBase(base) => {
+                        if let Some(m) = this.worktree_prompt.as_mut() {
+                            m.set_base(base, window, cx);
+                        }
+                        cx.notify();
+                    }
+                    WorktreePromptAction::SelectAgent(agent) => {
+                        if let Some(m) = this.worktree_prompt.as_mut() {
+                            m.set_selected_agent(agent);
+                        }
+                        cx.notify();
+                    }
+                    WorktreePromptAction::Submit => {
+                        this.submit_worktree_prompt(window, cx);
+                    }
+                    WorktreePromptAction::Cancel => {
+                        this.worktree_prompt = None;
+                        this.focus_active_terminal(window, cx);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+
+        let worktree_picker_overlay = self.worktree_picker.as_ref().map(|modal| {
+            let weak_wp = cx.entity().downgrade();
+            modal.render(cx, move |action, window, cx| {
+                let _ = weak_wp.update(cx, |this, cx| {
+                    this.handle_worktree_picker_action(action, window, cx);
+                });
+            })
+        });
+
+        let ssh_prompt_overlay = self.ssh_prompt.as_ref().map(|modal| {
+            let w_sub = cx.entity().downgrade();
+            let w_can = cx.entity().downgrade();
+            let w_rem = cx.entity().downgrade();
+            modal.render(
+                cx,
+                move |_window, cx| {
+                    let _ = w_sub.update(cx, |this, cx| {
+                        let submitted = this
+                            .ssh_prompt
+                            .as_mut()
+                            .map(|m| m.submit(cx))
+                            .unwrap_or(false);
+                        if submitted {
+                            this.ssh_prompt = None;
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_window, cx| {
+                    let _ = w_can.update(cx, |this, cx| {
+                        if let Some(mut m) = this.ssh_prompt.take() {
+                            m.cancel();
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_window, cx| {
+                    let _ = w_rem.update(cx, |this, cx| {
+                        if let Some(m) = this.ssh_prompt.as_mut() {
+                            m.toggle_remember();
+                        }
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
         let notice_overlay = self.active_notice.as_deref().map(|msg| {
             let weak_n = cx.entity().downgrade();
             render_in_app_notice(msg, cx, move |_, cx| {
@@ -5281,6 +6345,84 @@ impl Render for LyrelApp {
             )
             .capture_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if this.ssh_prompt.is_some() {
+                        if this.worktree_prompt.is_some() {
+                            if event.keystroke.key == "escape" {
+                                this.worktree_prompt = None;
+                                this.focus_active_terminal(window, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if event.keystroke.key == "enter" {
+                                this.submit_worktree_prompt(window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if this.worktree_picker.is_some() && event.keystroke.key == "escape" {
+                            if let Some(picker) = this.worktree_picker.as_mut()
+                                && picker.pending_remove().is_some()
+                            {
+                                picker.set_pending_remove(None);
+                            } else {
+                                this.worktree_picker = None;
+                                this.focus_active_terminal(window, cx);
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if event.keystroke.key == "escape" {
+                            if let Some(mut m) = this.ssh_prompt.take() {
+                                m.cancel();
+                            }
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if event.keystroke.key == "enter" {
+                            let submitted = this
+                                .ssh_prompt
+                                .as_mut()
+                                .map(|m| m.submit(cx))
+                                .unwrap_or(false);
+                            if submitted {
+                                this.ssh_prompt = None;
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    if this.worktree_prompt.is_some() {
+                        if event.keystroke.key == "escape" {
+                            this.worktree_prompt = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if event.keystroke.key == "enter" {
+                            this.submit_worktree_prompt(window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    if this.worktree_picker.is_some() && event.keystroke.key == "escape" {
+                        if let Some(picker) = this.worktree_picker.as_mut()
+                            && picker.pending_remove().is_some()
+                        {
+                            picker.set_pending_remove(None);
+                        } else {
+                            this.worktree_picker = None;
+                            this.focus_active_terminal(window, cx);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if event.keystroke.key == "escape" {
                         if this.show_parked_deck {
                             this.show_parked_deck = false;
@@ -5343,7 +6485,10 @@ impl Render for LyrelApp {
             .when_some(parked_overlay, |el, deck| el.child(deck))
             .when_some(notifications_overlay, |el, pop| el.child(pop))
             .when(self.show_switcher, |el| el.child(self.switcher.clone()))
-            .when(self.show_palette, |el| el.child(self.palette.clone()));
+            .when(self.show_palette, |el| el.child(self.palette.clone()))
+            .when_some(worktree_picker_overlay, |el, modal| el.child(modal))
+            .when_some(worktree_prompt_overlay, |el, modal| el.child(modal))
+            .when_some(ssh_prompt_overlay, |el, modal| el.child(modal));
 
         root.child(content_area)
             .when_some(statusbar, |el, bar| el.child(bar))

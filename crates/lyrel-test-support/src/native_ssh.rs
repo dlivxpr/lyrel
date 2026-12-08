@@ -62,6 +62,8 @@ impl NativeSshFixture {
                     user,
                     identity,
                     known_hosts,
+                    passphrase: None,
+                    password: None,
                 },
                 runtime,
                 state,

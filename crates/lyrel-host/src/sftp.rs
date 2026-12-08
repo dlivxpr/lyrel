@@ -10,16 +10,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use lyrel_foundation::host::{
-    ContentLimits, ContentQuery, ContentResults, DocumentWrite, Entry, Host, HostId, MTime, Meta,
-    Output, SearchHit, ShellInventory, WatchSub, WriteBaseline, guard_off_ui, path as host_path,
+    ContentLimits, ContentQuery, ContentResults, DocumentVersion, DocumentWrite, Entry, Host,
+    HostId, MTime, Meta, Output, SearchHit, ShellInventory, WatchSub, WriteBaseline, guard_off_ui,
+    path as host_path,
 };
+use lyrel_wire::terminal::SshHost;
+use russh::{client as russh_client, keys as russh_keys};
 use russh_sftp::client::RawSftpSession;
 use russh_sftp::client::error::Error as SftpClientError;
 use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::runtime::Handle as TokioHandle;
+use tokio::runtime::{Handle as TokioHandle, Runtime as TokioRuntime};
 
 pub type DocumentWriter =
     dyn Fn(String, &[u8], WriteBaseline) -> io::Result<DocumentWrite> + Send + Sync;
@@ -98,6 +102,122 @@ impl SftpHost {
         if host_path::detect_separator(path) == '\\' {
             self.separator.store(b'\\', Ordering::Relaxed);
         }
+    }
+
+    /// Connects a bare-SSH [`SftpHost`] over `russh` + `russh-sftp` using the
+    /// pinned `known_hosts` file and either public-key (with optional passphrase)
+    /// or password authentication.
+    pub fn connect_ssh(
+        host: &SshHost,
+        passphrase: Option<&str>,
+        password: Option<&str>,
+    ) -> io::Result<Self> {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?,
+        );
+        let key = format!("bare-ssh:{}@{}:{}", host.user, host.host, host.port);
+        let host_owned = host.clone();
+        let passphrase_owned = passphrase.map(str::to_owned);
+        let password_owned = password.map(str::to_owned);
+        let (session, stream) = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_secs(12), async {
+                let config = russh_client::Config {
+                    keepalive_interval: Some(Duration::from_secs(15)),
+                    keepalive_max: 3,
+                    ..Default::default()
+                };
+                let mut session = russh_client::connect(
+                    Arc::new(config),
+                    (host_owned.host.clone(), host_owned.port),
+                    SftpSshVerify(host_owned.clone()),
+                )
+                .await
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        format!("SSH SFTP connect failed: {e}"),
+                    )
+                })?;
+
+                let mut authed = false;
+                if !host_owned.identity.as_os_str().is_empty()
+                    && let Ok(secret) = russh_keys::load_secret_key(
+                        &host_owned.identity,
+                        passphrase_owned.as_deref(),
+                    )
+                {
+                    let hash = session
+                        .best_supported_rsa_hash()
+                        .await
+                        .ok()
+                        .flatten()
+                        .flatten();
+                    let with_alg = russh_keys::PrivateKeyWithHashAlg::new(Arc::new(secret), hash);
+                    if let Ok(res) = session
+                        .authenticate_publickey(&host_owned.user, with_alg)
+                        .await
+                        && res.success()
+                    {
+                        authed = true;
+                    }
+                }
+                if !authed
+                    && let Some(pw) = password_owned.as_deref()
+                    && let Ok(res) = session.authenticate_password(&host_owned.user, pw).await
+                    && res.success()
+                {
+                    authed = true;
+                }
+                if !authed {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "SSH SFTP authentication failed",
+                    ));
+                }
+
+                let channel = session
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| io::Error::other(format!("opening SFTP channel failed: {e}")))?;
+                channel.request_subsystem(true, "sftp").await.map_err(|e| {
+                    io::Error::other(format!("requesting SFTP subsystem failed: {e}"))
+                })?;
+                Ok((Arc::new(session), channel.into_stream()))
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH SFTP connection timed out"))?
+        })?;
+
+        let mut transport = RusshSftpTransport::open(key, rt.handle().clone(), stream)?;
+        transport.owned_runtime = Some(rt);
+        transport.owned_session = Some(session);
+        Ok(Self::new(Arc::new(transport)))
+    }
+}
+
+struct SftpSshVerify(SshHost);
+
+impl russh_client::Handler for SftpSshVerify {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        presented: &russh_keys::PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let russh_keys::PublicKeyOrCertificate::PublicKey { key, .. } = presented else {
+            return Ok(false);
+        };
+        let host = &self.0;
+        Ok(russh_keys::known_hosts::check_known_hosts_path(
+            &host.host,
+            host.port,
+            key,
+            &host.known_hosts,
+        )
+        .unwrap_or(false))
     }
 }
 
@@ -334,6 +454,8 @@ pub struct RusshSftpTransport {
     runtime: TokioHandle,
     raw: RawSftpSession,
     conditional: Option<lyrel_sftp::Session>,
+    owned_session: Option<Arc<russh_client::Handle<SftpSshVerify>>>,
+    owned_runtime: Option<Arc<TokioRuntime>>,
 }
 
 impl RusshSftpTransport {
@@ -350,6 +472,8 @@ impl RusshSftpTransport {
             runtime,
             raw,
             conditional: None,
+            owned_session: None,
+            owned_runtime: None,
         })
     }
 
@@ -513,21 +637,45 @@ impl SftpTransport for RusshSftpTransport {
         bytes: &[u8],
         baseline: WriteBaseline,
     ) -> io::Result<DocumentWrite> {
-        let Some(session) = &self.conditional else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "conditional document saves require a configured SFTP writer session",
-            ));
-        };
-        self.runtime
-            .block_on(session.write(path, bytes, baseline))
-            .map_err(|err| {
-                if let Some(io_err) = err.downcast_ref::<io::Error>() {
-                    io::Error::new(io_err.kind(), io_err.to_string())
-                } else {
-                    io::Error::other(err.to_string())
+        if let Some(session) = &self.conditional {
+            return self
+                .runtime
+                .block_on(session.write(path, bytes, baseline))
+                .map_err(|err| {
+                    if let Some(io_err) = err.downcast_ref::<io::Error>() {
+                        io::Error::new(io_err.kind(), io_err.to_string())
+                    } else {
+                        io::Error::other(err.to_string())
+                    }
+                });
+        }
+        // Best-effort baseline check when no separate `lyrel_sftp::Session` is attached:
+        // verify current remote file bytes against `baseline` before writing.
+        match baseline {
+            WriteBaseline::Overwrite => {}
+            WriteBaseline::Missing => {
+                if let Ok(meta) = self.stat(path) {
+                    return Ok(DocumentWrite::Conflict { mtime: meta.mtime });
                 }
-            })
+            }
+            WriteBaseline::Version(expected) => match self.read_file(path, 16 * 1024 * 1024) {
+                Ok(current) => {
+                    if DocumentVersion::of_bytes(&current) != expected {
+                        let mtime = self.stat(path).ok().and_then(|m| m.mtime);
+                        return Ok(DocumentWrite::Conflict { mtime });
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    return Ok(DocumentWrite::Conflict { mtime: None });
+                }
+                Err(err) => return Err(err),
+            },
+        }
+        let meta = self.write_file(path, bytes)?;
+        Ok(DocumentWrite::Saved {
+            version: DocumentVersion::of_bytes(bytes),
+            mtime: meta.mtime,
+        })
     }
 
     fn realpath(&self, path: &str) -> io::Result<String> {

@@ -22,12 +22,12 @@ mod next_whole_window {
     use crate::ui::block_view::{BlockView, RoamingWorkspace};
     use crate::ui::next_terminal::Route;
 
-    struct LiveNextRuntime {
+    pub(crate) struct LiveNextRuntime {
         child: Child,
     }
 
     impl LiveNextRuntime {
-        fn start(state: &Path, host_id: &str) -> Self {
+        pub(crate) fn start(state: &Path, host_id: &str) -> Self {
             let bin = Self::runtime_binary();
             let mut cmd = Command::new(&bin);
             cmd.arg(state)
@@ -87,7 +87,7 @@ mod next_whole_window {
             panic!("could not locate {name} near {}", exe.display());
         }
 
-        fn shutdown(mut self, state: &Path) {
+        pub(crate) fn shutdown(mut self, state: &Path) {
             if let Ok(mut client) = PushClient::connect(state) {
                 let _ = client.request(ClientRequest::Shutdown);
             }

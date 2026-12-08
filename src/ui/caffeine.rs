@@ -20,6 +20,7 @@ pub(crate) enum CaffeineMode {
 }
 
 impl CaffeineMode {
+    #[allow(dead_code)]
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Off => "Caffeine: Off",

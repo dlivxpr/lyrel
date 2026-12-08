@@ -1,6 +1,6 @@
 pub use lyrel_foundation::core::session::{
-    RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane, SessionTab, WindowView,
-    WindowViews, WorkspaceId,
+    PersistedTab, PersistedTabRoute, RemoteRef, RemoteTarget, Session, SessionAxis, SessionPane,
+    SessionTab, WindowTabsState, WindowView, WindowViews, WorkspaceId,
 };
 pub use lyrel_foundation::core::window_state::WindowState;
 pub use lyrel_foundation::host::HostId;
@@ -235,6 +235,33 @@ impl WorkspaceStore {
         }
         view.tool_layout = Some(layout.clone());
         store.views.save();
+    }
+
+    /// Persist the window's ordered multi-tab list (each tab's `workspace_uuid`,
+    /// custom name, `cwd`, route, and active tab index). Change-gated so no-op
+    /// notifications never rewrite disk.
+    pub fn record_tabs_state(
+        cx: &mut gpui_kit::App,
+        id: WorkspaceId,
+        tabs_state: &WindowTabsState,
+    ) {
+        let Some(store) = Self::try_store(cx) else {
+            return;
+        };
+        let Some(view) = store.views.get_mut(id) else {
+            return;
+        };
+        if view.tabs_state.as_ref() == Some(tabs_state) {
+            return;
+        }
+        view.tabs_state = Some(tabs_state.clone());
+        store.views.save();
+    }
+
+    pub fn tabs_state(cx: &gpui_kit::App, id: WorkspaceId) -> Option<WindowTabsState> {
+        Self::all(cx)
+            .get(id)
+            .and_then(|view| view.tabs_state.clone())
     }
 
     pub fn host_of(cx: &gpui_kit::App, id: WorkspaceId) -> HostId {

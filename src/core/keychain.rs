@@ -271,6 +271,7 @@ impl SecretVault for OsCredentialStore {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoCredentials;
 
@@ -288,11 +289,13 @@ impl CredentialStore for NoCredentials {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct InMemoryCredentialStore {
     entries: Mutex<HashMap<(String, String), String>>,
 }
 
+#[allow(dead_code)]
 impl InMemoryCredentialStore {
     pub fn new() -> Self {
         Self::default()

@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, RwLock};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -30,6 +31,7 @@ use gpui_kit::{
     Subscription, Window, div, prelude::*, px,
 };
 use lyrel_client::PushClient;
+use lyrel_foundation::core::config::DiffViewMode;
 use lyrel_foundation::core::machine::TabId;
 use lyrel_foundation::core::session::WorkspaceId as SessionWorkspaceId;
 use lyrel_foundation::host::{
@@ -38,19 +40,23 @@ use lyrel_foundation::host::{
 use lyrel_luau::window::FrameBudget;
 use lyrel_ui_base::actions::{CopyWorkingDirectory, SplitDown, SplitRight, ToggleMaximizePane};
 use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_wire::patch::{
+    PatchApplyRequest, PatchBaseline, PatchEdit, PatchFileEdit, PatchOrigin, compute_patch_sha256,
+};
 use lyrel_wire::push::WorkspaceEvent;
 use lyrel_wire::workspace::{
     Axis as WireAxis, Block, BlockId, CodeBlock, DiffBlock, DocumentBlock, HostId, LayoutNode,
-    MarkdownBlock, OpReceipt, PluginBlock, UnknownBlock, WebviewBlock, WorkspaceId,
+    MarkdownBlock, OpReceipt, PluginBlock, ReceiptOutcome, UnknownBlock, WebviewBlock, WorkspaceId,
     WorkspaceLayout, WorkspaceMutation, WorkspaceOp,
 };
 use lyrel_workbench_editor::code_editor::markdown::{
     EditorState as MarkdownEditorState, new_readonly_markdown_view,
 };
-use lyrel_workbench_editor::code_editor::{BufferId, EditorPanelState, TabCode};
+use lyrel_workbench_editor::code_editor::{BufferId, EditorPanelEvent, EditorPanelState, TabCode};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view};
 use crate::ui::browser::{BrowserView, RouteGuard};
 use crate::ui::next_terminal::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
@@ -72,6 +78,7 @@ pub(crate) struct DocumentDraft {
 
 /// Strictly client-local per-window view state that is never synced to
 /// `lyrel-runtime` or overwritten by remote roaming layout events.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientLocalViewState {
     pub(crate) focused_block: Option<BlockId>,
@@ -82,6 +89,13 @@ pub(crate) struct ClientLocalViewState {
     dirty_index: Arc<RwLock<BTreeMap<(Option<HostId>, String), bool>>>,
 }
 
+fn normalize_draft_host_key(host_id: Option<&str>) -> Option<String> {
+    match host_id {
+        None | Some("") | Some("local") => None,
+        Some(other) => Some(other.to_owned()),
+    }
+}
+
 impl ClientLocalViewState {
     pub(crate) fn set_draft(
         &mut self,
@@ -90,6 +104,7 @@ impl ClientLocalViewState {
         content: impl Into<String>,
         dirty: bool,
     ) {
+        let host_id = normalize_draft_host_key(host_id.as_deref());
         let path = path.into();
         let key = (host_id.clone(), path.clone());
         if let Ok(mut index) = self.dirty_index.write() {
@@ -111,23 +126,21 @@ impl ClientLocalViewState {
     }
 
     pub(crate) fn draft(&self, host_id: Option<&str>, path: &str) -> Option<&DocumentDraft> {
-        self.document_drafts
-            .get(&(host_id.map(str::to_owned), path.to_owned()))
+        let key = (normalize_draft_host_key(host_id), path.to_owned());
+        self.document_drafts.get(&key)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn dirty_draft_count(&self) -> usize {
         self.document_drafts.values().filter(|d| d.dirty).count()
     }
 
     pub(crate) fn has_dirty_draft(&self, host_id: Option<&str>, path: &str) -> bool {
+        let key = (normalize_draft_host_key(host_id), path.to_owned());
         self.dirty_index
             .read()
             .ok()
-            .and_then(|guard| {
-                guard
-                    .get(&(host_id.map(str::to_owned), path.to_owned()))
-                    .copied()
-            })
+            .and_then(|guard| guard.get(&key).copied())
             .unwrap_or(false)
     }
 
@@ -139,9 +152,9 @@ impl ClientLocalViewState {
             let Ok(guard) = index.read() else {
                 return false;
             };
-            let key = (host_id.map(str::to_owned), path.to_owned());
+            let key = (normalize_draft_host_key(host_id), path.to_owned());
             guard.get(&key).copied().unwrap_or(false)
-                || (host_id.is_some()
+                || (key.0.is_some()
                     && guard
                         .get(&(None, path.to_owned()))
                         .copied()
@@ -151,19 +164,28 @@ impl ClientLocalViewState {
 }
 
 /// Embedded `lyrel-workbench-editor` (`EditorPanelState`) host view for rich
-/// multimodal document formats (PDF, EPUB, SQLite, CSV, Draw.io, SVG, Image,
-/// structured JSON/TOML/YAML/XML, Markdown).
+/// code, Markdown (`lyrel-markdown-editor`), and multimodal document formats
+/// (PDF, EPUB, SQLite, CSV, Draw.io, SVG, Image, JSON/TOML/YAML/XML).
+///
+/// Shares the window's single [`EditorPanelState`] when provided so LSP servers,
+/// diagnostics, go-to-definition, shared `OpenFile`/`Draft` buffers across split
+/// blocks, and `WriteBaseline` external-modification conflict banners work uniformly.
 pub(crate) struct WorkbenchDocumentView {
     panel: Entity<EditorPanelState>,
     code: TabCode,
     tab: TabId,
-    buffer: BufferId,
+    buffer: Option<BufferId>,
+    pending_line: Option<u32>,
+    _sub: Subscription,
 }
 
 impl WorkbenchDocumentView {
     fn try_open(
+        shared_panel: Option<Entity<EditorPanelState>>,
         host: SharedHost,
         path: &std::path::Path,
+        line: Option<u32>,
+        workspace: SessionWorkspaceId,
         window: &mut Window,
         cx: &mut App,
     ) -> Option<Entity<Self>> {
@@ -176,15 +198,19 @@ impl WorkbenchDocumentView {
             return None;
         }
         let tab = TabId::new();
-        let workspace = SessionWorkspaceId::new();
-        let code = TabCode::new();
+        let mut code = TabCode::new();
+        code.visible = true;
         let window_host = host.id();
-        let panel = cx.new(|cx| EditorPanelState::new(window, cx));
-        let buffer = panel.update(cx, |panel, cx| {
+        let panel = shared_panel.unwrap_or_else(|| cx.new(|cx| EditorPanelState::new(window, cx)));
+        let cursor = line.map(|l| gpui_kit::base::input::Position {
+            line: l.saturating_sub(1),
+            character: 0,
+        });
+        let immediate = panel.update(cx, |panel, cx| {
             panel.open_on_host_at(
                 host,
                 path,
-                None,
+                cursor,
                 None,
                 workspace,
                 tab,
@@ -193,24 +219,123 @@ impl WorkbenchDocumentView {
                 window,
                 cx,
             )
-        })?;
-        Some(cx.new(|_| Self {
-            panel,
-            code,
-            tab,
-            buffer,
-        }))
+        });
+        if let Some(id) = immediate {
+            code.show(id);
+            panel.update(cx, |p, cx| {
+                if let Some(pos) = cursor {
+                    p.go_to_position(tab, Some(&code), pos.line, pos.character, window, cx);
+                }
+                p.lsp_sync_buffers(cx);
+            });
+        }
+        let entity = cx.new(|cx| {
+            let sub = cx.subscribe_in(
+                &panel,
+                window,
+                move |this: &mut Self, ed, event: &EditorPanelEvent, window, cx| {
+                    if let EditorPanelEvent::OpenCompleted {
+                        tab: ev_tab, id, ..
+                    } = event
+                        && *ev_tab == this.tab
+                    {
+                        this.buffer = Some(*id);
+                        this.code.show(*id);
+                        if let Some(target_line) = this.pending_line.take() {
+                            let tab_id = this.tab;
+                            let code_ref = &this.code;
+                            ed.update(cx, |p, cx| {
+                                p.go_to_position(
+                                    tab_id,
+                                    Some(code_ref),
+                                    target_line.saturating_sub(1),
+                                    0,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                        ed.update(cx, |p, cx| p.lsp_sync_buffers(cx));
+                        cx.notify();
+                    }
+                },
+            );
+            Self {
+                panel,
+                code,
+                tab,
+                buffer: immediate,
+                pending_line: if immediate.is_some() { None } else { line },
+                _sub: sub,
+            }
+        });
+        Some(entity)
+    }
+
+    pub(crate) fn go_to_line(&mut self, line: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.buffer.is_some() {
+            let tab_id = self.tab;
+            let code_ref = &self.code;
+            self.panel.update(cx, |p, cx| {
+                p.go_to_position(
+                    tab_id,
+                    Some(code_ref),
+                    line.saturating_sub(1),
+                    0,
+                    window,
+                    cx,
+                );
+            });
+        } else {
+            self.pending_line = Some(line);
+        }
+    }
+
+    pub(crate) fn save(
+        &mut self,
+        root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.buffer {
+            self.panel.update(cx, |p, cx| {
+                p.save(id, false, root, window, cx);
+            });
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn buffer_id(&self) -> Option<BufferId> {
+        self.buffer
+    }
+
+    pub(crate) fn is_dirty(&self, cx: &App) -> bool {
+        self.buffer
+            .and_then(|id| self.panel.read(cx).buffers().get(id))
+            .is_some_and(|f| f.dirty)
     }
 }
 
 impl Render for WorkbenchDocumentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buffer = self.buffer;
+        let Some(buffer) = self.buffer else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("Loading…")
+                .into_any_element();
+        };
         let tab = self.tab;
         let code = &self.code;
-        self.panel.update(cx, |panel, cx| {
-            panel.render_body(buffer, 0, tab, code, window, cx)
-        })
+        self.panel
+            .update(cx, |panel, cx| {
+                panel.render_body(buffer, 0, tab, code, window, cx)
+            })
+            .into_any_element()
     }
 }
 
@@ -222,28 +347,34 @@ pub(crate) enum BlockView {
     },
     Diff {
         block: DiffBlock,
+        state: DiffBlockViewState,
+        view_mode: DiffViewMode,
         structural_hunks: usize,
         structural_summary: Vec<String>,
         preview_lines: Vec<(char, String)>,
-        side_by_side: bool,
     },
     Code {
         block: CodeBlock,
+        workbench: Option<Entity<WorkbenchDocumentView>>,
         editor: Entity<EditorState>,
         remote_save_target: (Option<HostId>, String),
         baseline: WriteBaseline,
         save_conflict: bool,
         save_status: Option<String>,
+        disconnected_host: Option<String>,
         _subscription: Option<Subscription>,
     },
     Markdown {
         block: MarkdownBlock,
+        workbench: Option<Entity<WorkbenchDocumentView>>,
         readonly_view: Option<Entity<MarkdownEditorState>>,
+        disconnected_host: Option<String>,
     },
     Document {
         block: DocumentBlock,
         workbench: Option<Entity<WorkbenchDocumentView>>,
         preview: Option<Entity<EditorState>>,
+        disconnected_host: Option<String>,
     },
     Webview {
         block: WebviewBlock,
@@ -261,65 +392,69 @@ fn is_local_host(host_id: Option<&str>) -> bool {
     host_id.is_none_or(|h| h.is_empty() || h == "local" || h == "local-host")
 }
 
-fn resolve_block_host(
-    host_id: Option<&str>,
-    state_dir: Option<&std::path::Path>,
-) -> Option<SharedHost> {
+/// Resolves the [`SharedHost`] for a Block's `host_id` strictly through
+/// [`HostRegistry`](lyrel_ui_base::host_registry::HostRegistry).
+///
+/// Remote host IDs resolve ONLY to actively registered `NextRemoteHost` or
+/// `SftpHost` instances — never falling back to the local filesystem or local
+/// runtime `state_dir`.
+pub(crate) fn resolve_block_host(host_id: Option<&str>, cx: &App) -> Option<SharedHost> {
     if is_local_host(host_id) {
         return Some(lyrel_host::local::shared());
     }
-    let dir = state_dir?;
-    let client = PushClient::connect(dir).ok()?;
-    let remote = lyrel_host::next_remote::NextRemoteHost::from_push_client(
-        FoundationHostId::from_connection_key(host_id.unwrap_or("remote")),
-        client,
-    )
-    .ok()?;
-    Some(Arc::new(remote))
+    let key = host_id?;
+    lyrel_ui_base::host_registry::HostRegistry::lookup_by_key(cx, key)
 }
 
 fn load_text_and_baseline(
     host_id: Option<&str>,
     path: &str,
-    state_dir: Option<&std::path::Path>,
-) -> (Option<String>, WriteBaseline) {
-    let Some(host) = resolve_block_host(host_id, state_dir) else {
-        return (None, WriteBaseline::Missing);
+    cx: &App,
+) -> (Option<String>, WriteBaseline, Option<String>) {
+    let Some(host) = resolve_block_host(host_id, cx) else {
+        let missing = host_id.unwrap_or("remote").to_owned();
+        return (None, WriteBaseline::Missing, Some(missing));
     };
-    match crate::ui::off_ui_thread(|| host.read_file(std::path::Path::new(path), 2 * 1024 * 1024)) {
+    let path_buf = std::path::PathBuf::from(path);
+    match crate::ui::off_ui_thread(move || host.read_file(&path_buf, 2 * 1024 * 1024)) {
         Ok(bytes) => {
             let version = DocumentVersion::of_bytes(&bytes);
             (
                 String::from_utf8(bytes).ok(),
                 WriteBaseline::Version(version),
+                None,
             )
         }
-        Err(_) => (None, WriteBaseline::Missing),
+        Err(_) => (None, WriteBaseline::Missing, None),
     }
 }
 
 fn load_text_for_block(
     host_id: Option<&str>,
     path: &str,
-    state_dir: Option<&std::path::Path>,
-) -> Option<String> {
-    load_text_and_baseline(host_id, path, state_dir).0
+    cx: &App,
+) -> (Option<String>, Option<String>) {
+    let (text, _, disconnected) = load_text_and_baseline(host_id, path, cx);
+    (text, disconnected)
 }
 
 fn build_code_editor_state(
     code: &CodeBlock,
-    state_dir: Option<&std::path::Path>,
+    existing_draft: Option<&str>,
     window: &mut Window,
     cx: &mut App,
-) -> (Entity<EditorState>, WriteBaseline) {
+) -> (Entity<EditorState>, WriteBaseline, Option<String>) {
     let lang = code
         .language
         .clone()
         .or_else(|| lyrel_content_diff::language_for_path(&code.path).map(str::to_owned))
         .unwrap_or_else(|| "text".into());
-    let (initial_opt, baseline) =
-        load_text_and_baseline(code.host_id.as_deref(), &code.path, state_dir);
-    let initial = initial_opt.unwrap_or_default();
+    let (initial_opt, baseline, disconnected) =
+        load_text_and_baseline(code.host_id.as_deref(), &code.path, cx);
+    let initial = existing_draft
+        .map(str::to_owned)
+        .or(initial_opt)
+        .unwrap_or_default();
     let editor = cx.new(|cx| {
         let mut state = EditorState::new(window, cx)
             .language(lang)
@@ -329,7 +464,7 @@ fn build_code_editor_state(
         }
         state
     });
-    (editor, baseline)
+    (editor, baseline, disconnected)
 }
 
 fn compute_diff_preview_lines(diff: &DiffBlock) -> Vec<(char, String)> {
@@ -395,12 +530,17 @@ fn compute_diff_preview_lines(diff: &DiffBlock) -> Vec<(char, String)> {
 }
 
 impl BlockView {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_wire(
         block: &Block,
         route: &Route,
-        state_dir: Option<&std::path::Path>,
         font_size: f32,
         draft_checker: DraftConflictChecker,
+        shared_editor: Option<Entity<EditorPanelState>>,
+        session_workspace: SessionWorkspaceId,
+        repo_root: &std::path::Path,
+        existing_draft: Option<&str>,
+        line: Option<u32>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
@@ -427,58 +567,126 @@ impl BlockView {
             Block::Diff(diff) => {
                 let (structural_hunks, structural_summary) = compute_structural_diff_summary(diff);
                 let preview_lines = compute_diff_preview_lines(diff);
+                let view_mode = cx
+                    .try_global::<lyrel_ui_base::config::Config>()
+                    .map(|c| c.diff_view)
+                    .unwrap_or(DiffViewMode::Split);
+                let state = DiffBlockViewState::from_texts(
+                    repo_root.to_path_buf(),
+                    diff.path.clone(),
+                    diff.staged,
+                    'M',
+                    diff.original_text.clone().unwrap_or_default(),
+                    diff.modified_text.clone().unwrap_or_default(),
+                );
                 Self::Diff {
                     block: diff.clone(),
+                    state,
+                    view_mode,
                     structural_hunks,
                     structural_summary,
                     preview_lines,
-                    side_by_side: false,
                 }
             }
             Block::Code(code) => {
-                let (editor, baseline) = build_code_editor_state(code, state_dir, window, cx);
+                let (editor, baseline, disconnected_host) =
+                    build_code_editor_state(code, existing_draft, window, cx);
+                let workbench = if disconnected_host.is_none() {
+                    resolve_block_host(code.host_id.as_deref(), cx).and_then(|host| {
+                        WorkbenchDocumentView::try_open(
+                            shared_editor,
+                            host,
+                            std::path::Path::new(&code.path),
+                            line,
+                            session_workspace,
+                            window,
+                            cx,
+                        )
+                    })
+                } else {
+                    None
+                };
                 Self::Code {
                     remote_save_target: (code.host_id.clone(), code.path.clone()),
+                    workbench,
                     editor,
                     baseline,
                     save_conflict: false,
                     block: code.clone(),
                     save_status: None,
+                    disconnected_host,
                     _subscription: None,
                 }
             }
             Block::Markdown(md) => {
-                let content = md.content.clone().or_else(|| {
-                    md.path
-                        .as_deref()
-                        .and_then(|p| load_text_for_block(md.host_id.as_deref(), p, state_dir))
+                let mut disconnected_host = None;
+                let workbench = md.path.as_deref().and_then(|p| {
+                    let Some(host) = resolve_block_host(md.host_id.as_deref(), cx) else {
+                        disconnected_host =
+                            Some(md.host_id.clone().unwrap_or_else(|| "remote".into()));
+                        return None;
+                    };
+                    WorkbenchDocumentView::try_open(
+                        shared_editor,
+                        host,
+                        std::path::Path::new(p),
+                        line,
+                        session_workspace,
+                        window,
+                        cx,
+                    )
                 });
-                let readonly_view = content
-                    .as_deref()
-                    .map(|text| new_readonly_markdown_view(text, cx));
+                let readonly_view = if workbench.is_none() && disconnected_host.is_none() {
+                    let content = md.content.clone().or_else(|| {
+                        md.path.as_deref().and_then(|p| {
+                            let (txt, disc) = load_text_for_block(md.host_id.as_deref(), p, cx);
+                            if disc.is_some() {
+                                disconnected_host = disc;
+                            }
+                            txt
+                        })
+                    });
+                    content
+                        .as_deref()
+                        .map(|text| new_readonly_markdown_view(text, cx))
+                } else {
+                    None
+                };
                 Self::Markdown {
                     block: md.clone(),
+                    workbench,
                     readonly_view,
+                    disconnected_host,
                 }
             }
             Block::Document(doc) => {
-                let workbench =
-                    resolve_block_host(doc.host_id.as_deref(), state_dir).and_then(|host| {
-                        WorkbenchDocumentView::try_open(
-                            host,
-                            std::path::Path::new(&doc.path),
-                            window,
-                            cx,
-                        )
-                    });
-                let preview = if workbench.is_none() {
-                    load_text_for_block(doc.host_id.as_deref(), &doc.path, state_dir).map(|text| {
-                        cx.new(|cx| {
-                            let mut state = EditorState::new(window, cx).line_number(true);
-                            state.set_value(text, window, cx);
-                            state
+                let mut disconnected_host = None;
+                let workbench = match resolve_block_host(doc.host_id.as_deref(), cx) {
+                    Some(host) => WorkbenchDocumentView::try_open(
+                        shared_editor,
+                        host,
+                        std::path::Path::new(&doc.path),
+                        line,
+                        session_workspace,
+                        window,
+                        cx,
+                    ),
+                    None => {
+                        disconnected_host =
+                            Some(doc.host_id.clone().unwrap_or_else(|| "remote".into()));
+                        None
+                    }
+                };
+                let preview = if workbench.is_none() && disconnected_host.is_none() {
+                    load_text_for_block(doc.host_id.as_deref(), &doc.path, cx)
+                        .0
+                        .map(|text| {
+                            cx.new(|cx| {
+                                let mut state = EditorState::new(window, cx).line_number(true);
+                                state.set_value(text, window, cx);
+                                state
+                            })
                         })
-                    })
                 } else {
                     None
                 };
@@ -486,10 +694,13 @@ impl BlockView {
                     block: doc.clone(),
                     workbench,
                     preview,
+                    disconnected_host,
                 }
             }
             Block::Webview(web) => {
-                let host_id = FoundationHostId::LOCAL;
+                let host_id = resolve_block_host(web.host_id.as_deref(), cx)
+                    .map(|h| h.id())
+                    .unwrap_or(FoundationHostId::LOCAL);
                 let url = web.url.clone();
                 let title = web.title.clone();
                 let browser = cx
@@ -517,6 +728,7 @@ impl BlockView {
             (
                 Self::Diff {
                     block: existing,
+                    state,
                     structural_hunks,
                     structural_summary,
                     preview_lines,
@@ -524,11 +736,29 @@ impl BlockView {
                 },
                 Block::Diff(updated),
             ) => {
+                let text_changed = existing.original_text != updated.original_text
+                    || existing.modified_text != updated.modified_text
+                    || existing.path != updated.path
+                    || existing.staged != updated.staged;
                 *existing = updated.clone();
-                let (count, summary) = compute_structural_diff_summary(updated);
-                *structural_hunks = count;
-                *structural_summary = summary;
-                *preview_lines = compute_diff_preview_lines(updated);
+                if text_changed {
+                    let (count, summary) = compute_structural_diff_summary(updated);
+                    *structural_hunks = count;
+                    *structural_summary = summary;
+                    *preview_lines = compute_diff_preview_lines(updated);
+                    if updated.original_text.is_some() || updated.modified_text.is_some() {
+                        *state = DiffBlockViewState::from_texts(
+                            state.repo_root.clone(),
+                            updated.path.clone(),
+                            updated.staged,
+                            state.status_badge,
+                            updated.original_text.clone().unwrap_or_default(),
+                            updated.modified_text.clone().unwrap_or_default(),
+                        );
+                    } else {
+                        state.set_file_staged(&updated.path, updated.staged);
+                    }
+                }
             }
             (
                 Self::Code {
@@ -545,6 +775,7 @@ impl BlockView {
                 Self::Markdown {
                     block: existing,
                     readonly_view,
+                    ..
                 },
                 Block::Markdown(updated),
             ) => {
@@ -582,6 +813,7 @@ impl BlockView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, &str)> {
         match self {
             Self::Code {
@@ -626,14 +858,36 @@ pub(crate) type PluginBlockEventHandler =
 /// Callback invoked when the user parks a terminal pane into the Parked Deck.
 pub(crate) type ParkTerminalHandler = Arc<dyn Fn(Entity<NextTerminal>, &mut Window, &mut App)>;
 
+/// Callback invoked when a terminal block is closed in the workspace so the shell
+/// can park it in the 60-second live Undo Close pool instead of killing it immediately.
+pub(crate) type CloseTerminalHandler = Arc<dyn Fn(BlockId, Entity<NextTerminal>, &mut App)>;
+
+/// Callback invoked after a Diff block modifies git staging or disk state so the
+/// SCM panel refreshes immediately.
+pub(crate) type DiffScmRefreshHandler = Arc<dyn Fn(&mut App)>;
+
+/// Pending local terminal block waiting for `NextTerminal`'s real `Opened(Terminal)`
+/// handle before submitting its idempotent `WorkspaceOp::SplitBlock` to `lyrel-runtime`.
+#[derive(Clone, Debug)]
+struct PendingTerminalBlock {
+    op_id: Uuid,
+    anchor: Option<BlockId>,
+    axis: WireAxis,
+    first: bool,
+}
+
 /// Desktop workspace canvas backed by `lyrel-runtime` `Workspaces` authority
 /// and live v4 `WORKSPACE_EVENTS` streaming.
 pub(crate) struct RoamingWorkspace {
     state_dir: Option<PathBuf>,
     route: Route,
     font_size: f32,
+    shared_editor: Option<Entity<EditorPanelState>>,
+    session_workspace: SessionWorkspaceId,
+    repo_root: PathBuf,
     layout: WorkspaceLayout,
     views: BTreeMap<BlockId, BlockView>,
+    pending_terminal_ops: BTreeMap<BlockId, PendingTerminalBlock>,
     local: ClientLocalViewState,
     zoomed_block: Option<BlockId>,
     pip_block: Option<BlockId>,
@@ -643,11 +897,14 @@ pub(crate) struct RoamingWorkspace {
     active_split_drag: Option<(Vec<bool>, WireAxis, f32, f32, u16)>,
     canvas_size: gpui_kit::Size<gpui_kit::Pixels>,
     on_park_terminal: Option<ParkTerminalHandler>,
+    on_close_terminal: Option<CloseTerminalHandler>,
+    on_scm_refresh: Option<DiffScmRefreshHandler>,
     on_plugin_event: Option<PluginBlockEventHandler>,
     plugin_events_tx: smol::channel::Sender<(BlockId, String, Value)>,
     plugin_events_rx: Option<smol::channel::Receiver<(BlockId, String, Value)>>,
 }
 
+#[allow(dead_code)]
 impl RoamingWorkspace {
     pub(crate) fn new(
         workspace_id: WorkspaceId,
@@ -661,6 +918,9 @@ impl RoamingWorkspace {
             state_dir,
             route,
             font_size,
+            shared_editor: None,
+            session_workspace: SessionWorkspaceId::new(),
+            repo_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             layout: WorkspaceLayout {
                 workspace_id,
                 owner_host,
@@ -669,6 +929,7 @@ impl RoamingWorkspace {
                 blocks: BTreeMap::new(),
             },
             views: BTreeMap::new(),
+            pending_terminal_ops: BTreeMap::new(),
             local: ClientLocalViewState::default(),
             zoomed_block: None,
             pip_block: None,
@@ -678,14 +939,86 @@ impl RoamingWorkspace {
             active_split_drag: None,
             canvas_size: gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(800.)),
             on_park_terminal: None,
+            on_close_terminal: None,
+            on_scm_refresh: None,
             on_plugin_event: None,
             plugin_events_tx,
             plugin_events_rx: Some(plugin_events_rx),
         }
     }
 
+    pub(crate) fn set_shared_editor(
+        &mut self,
+        editor: Entity<EditorPanelState>,
+        session_workspace: SessionWorkspaceId,
+    ) {
+        self.shared_editor = Some(editor);
+        self.session_workspace = session_workspace;
+    }
+
+    pub(crate) fn set_repo_root(&mut self, root: PathBuf) {
+        self.repo_root = root;
+    }
+
     pub(crate) fn set_park_handler(&mut self, handler: ParkTerminalHandler) {
         self.on_park_terminal = Some(handler);
+    }
+
+    pub(crate) fn set_close_terminal_handler(&mut self, handler: CloseTerminalHandler) {
+        self.on_close_terminal = Some(handler);
+    }
+
+    pub(crate) fn set_scm_refresh_handler(&mut self, handler: DiffScmRefreshHandler) {
+        self.on_scm_refresh = Some(handler);
+    }
+
+    pub(crate) fn has_pending_terminal_ops(&self) -> bool {
+        !self.pending_terminal_ops.is_empty()
+    }
+
+    pub(crate) fn lookup_open_draft(
+        &self,
+        host_key: Option<&str>,
+        path: &str,
+    ) -> Option<(String, bool)> {
+        if let Some(d) = self.local.draft(host_key, path) {
+            return Some((d.content.clone(), d.dirty));
+        }
+        if host_key.is_some()
+            && let Some(d) = self.local.draft(None, path)
+        {
+            return Some((d.content.clone(), d.dirty));
+        }
+        None
+    }
+
+    pub(crate) fn sync_open_draft(
+        &mut self,
+        host_key: Option<&str>,
+        path: &str,
+        text: &str,
+        mark_dirty: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut matched_open_view = false;
+        for view in self.views.values_mut() {
+            if let BlockView::Code { block, editor, .. } = view
+                && block.path == path
+            {
+                matched_open_view = true;
+                editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        }
+        if matched_open_view
+            || mark_dirty
+            || self.local.draft(host_key, path).is_some()
+            || (host_key.is_some() && self.local.draft(None, path).is_some())
+        {
+            self.local
+                .set_draft(host_key.map(str::to_owned), path, text, mark_dirty);
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_zoom(&mut self, cx: &mut Context<Self>) -> bool {
@@ -724,7 +1057,7 @@ impl RoamingWorkspace {
         if self.zoomed_block == Some(block_id) {
             self.zoomed_block = None;
         }
-        self.close_block(block_id, cx);
+        self.remove_block_internal(block_id, false, cx);
         Some(terminal)
     }
 
@@ -736,35 +1069,35 @@ impl RoamingWorkspace {
         cx: &mut Context<Self>,
     ) -> BlockId {
         let block_id = Uuid::new_v4();
-        let term_id = terminal
-            .read(cx)
-            .identity_live()
-            .unwrap_or(lyrel_wire::terminal::Terminal {
-                id: block_id,
-                generation: Uuid::new_v4(),
-            });
-        let block = Block::Terminal { terminal: term_id };
+        let anchor = self.choose_split_anchor();
+        let checker = self.local.draft_conflict_checker();
+        terminal.update(cx, |t, _| t.set_draft_conflict_checker(checker));
         self.views.insert(
             block_id,
             BlockView::Terminal {
                 view: terminal.clone(),
             },
         );
-        self.layout.blocks.insert(block_id, block);
         self.layout.root = Some(match self.layout.root.take() {
             None => LayoutNode::Leaf { block_id },
-            Some(existing) => LayoutNode::Split {
-                axis,
-                ratio_bps: 5000,
-                first: Box::new(existing),
-                second: Box::new(LayoutNode::Leaf { block_id }),
-            },
+            Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
         });
-        self.layout.layout_rev += 1;
         self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
         let focus = terminal.read(cx).terminal_focus_handle();
         window.focus(&focus, cx);
+
+        let pending = PendingTerminalBlock {
+            op_id: Uuid::new_v4(),
+            anchor,
+            axis,
+            first: false,
+        };
+        self.pending_terminal_ops.insert(block_id, pending);
+        self.wire_terminal_opened_hook(block_id, &terminal, cx);
+        if let Some(real_term) = terminal.read(cx).identity_live() {
+            self.commit_opened_terminal(block_id, real_term, window, cx);
+        }
         cx.notify();
         block_id
     }
@@ -777,12 +1110,135 @@ impl RoamingWorkspace {
     ) {
         let checker = self.local.draft_conflict_checker();
         terminal.update(cx, |term, _| term.set_draft_conflict_checker(checker));
-        self.views
-            .insert(block_id, BlockView::Terminal { view: terminal });
+        self.views.insert(
+            block_id,
+            BlockView::Terminal {
+                view: terminal.clone(),
+            },
+        );
         if self.layout.root.is_none() {
             self.layout.root = Some(LayoutNode::Leaf { block_id });
         }
         self.local.focused_block = Some(block_id);
+        self.pending_terminal_ops.insert(
+            block_id,
+            PendingTerminalBlock {
+                op_id: Uuid::new_v4(),
+                anchor: None,
+                axis: WireAxis::Horizontal,
+                first: false,
+            },
+        );
+        self.wire_terminal_opened_hook(block_id, &terminal, cx);
+        if let Some(real_term) = terminal.read(cx).identity_live() {
+            self.commit_opened_terminal_without_window(block_id, real_term, cx);
+        }
+        cx.notify();
+    }
+
+    fn choose_split_anchor(&self) -> Option<BlockId> {
+        self.local
+            .focused_block
+            .filter(|id| self.layout.blocks.contains_key(id))
+            .or_else(|| self.layout.blocks.keys().next().copied())
+    }
+
+    fn wire_terminal_opened_hook(
+        &self,
+        block_id: BlockId,
+        terminal: &Entity<NextTerminal>,
+        cx: &mut Context<Self>,
+    ) {
+        let weak_ws = cx.entity().downgrade();
+        terminal.update(cx, |term, _| {
+            term.set_on_opened(Arc::new(move |real_terminal, window, cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    ws.commit_opened_terminal(block_id, real_terminal, window, cx);
+                });
+            }));
+        });
+    }
+
+    fn commit_opened_terminal(
+        &mut self,
+        block_id: BlockId,
+        real_terminal: lyrel_wire::terminal::Terminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_terminal_ops.get(&block_id).cloned() else {
+            return;
+        };
+        let wire_block = Block::Terminal {
+            terminal: real_terminal,
+        };
+        if self.state_dir.is_none() {
+            self.pending_terminal_ops.remove(&block_id);
+            self.layout.blocks.insert(block_id, wire_block);
+            cx.notify();
+            return;
+        }
+        let anchor = pending
+            .anchor
+            .filter(|a| self.layout.blocks.contains_key(a))
+            .or_else(|| self.choose_split_anchor());
+        let ok = self
+            .submit_split_with_rebase(
+                pending.op_id,
+                anchor,
+                block_id,
+                wire_block.clone(),
+                pending.axis,
+                pending.first,
+                Some(window),
+                cx,
+            )
+            .is_ok();
+        if ok {
+            self.pending_terminal_ops.remove(&block_id);
+        } else {
+            // Runtime temporarily unreachable: keep real handle locally and keep
+            // pending cleared so future layout actions stay consistent.
+            self.pending_terminal_ops.remove(&block_id);
+            self.layout.blocks.insert(block_id, wire_block);
+        }
+        cx.notify();
+    }
+
+    fn commit_opened_terminal_without_window(
+        &mut self,
+        block_id: BlockId,
+        real_terminal: lyrel_wire::terminal::Terminal,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_terminal_ops.get(&block_id).cloned() else {
+            return;
+        };
+        let wire_block = Block::Terminal {
+            terminal: real_terminal,
+        };
+        if self.state_dir.is_none() {
+            self.pending_terminal_ops.remove(&block_id);
+            self.layout.blocks.insert(block_id, wire_block);
+            cx.notify();
+            return;
+        }
+        let anchor = pending
+            .anchor
+            .filter(|a| self.layout.blocks.contains_key(a))
+            .or_else(|| self.choose_split_anchor());
+        let _ = self.submit_split_with_rebase(
+            pending.op_id,
+            anchor,
+            block_id,
+            wire_block.clone(),
+            pending.axis,
+            pending.first,
+            None,
+            cx,
+        );
+        self.pending_terminal_ops.remove(&block_id);
+        self.layout.blocks.entry(block_id).or_insert(wire_block);
         cx.notify();
     }
 
@@ -812,14 +1268,67 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_or_focus_path_on_host(host_id, path, None, window, cx);
+    }
+
+    pub(crate) fn open_or_focus_path_on_host(
+        &mut self,
+        host_id: Option<HostId>,
+        path: PathBuf,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
         let path_str = path.to_string_lossy().into_owned();
+        // If an open Code/Markdown/Document block already shows this exact `(host_id, path)`,
+        // focus it (and jump to `line` if requested) instead of duplicating it.
+        let existing = self.views.iter().find_map(|(&id, v)| match v {
+            BlockView::Code { block, .. } if block.path == path_str && block.host_id == host_id => {
+                Some(id)
+            }
+            BlockView::Markdown { block, .. }
+                if block.path.as_deref() == Some(path_str.as_str()) && block.host_id == host_id =>
+            {
+                Some(id)
+            }
+            BlockView::Document { block, .. }
+                if block.path == path_str && block.host_id == host_id =>
+            {
+                Some(id)
+            }
+            _ => None,
+        });
+        if let Some(existing_id) = existing {
+            self.focus_block_in_window(existing_id, window, cx);
+            if let Some(target_line) = line {
+                match self.views.get(&existing_id) {
+                    Some(BlockView::Code {
+                        workbench: Some(wb),
+                        ..
+                    })
+                    | Some(BlockView::Markdown {
+                        workbench: Some(wb),
+                        ..
+                    })
+                    | Some(BlockView::Document {
+                        workbench: Some(wb),
+                        ..
+                    }) => {
+                        wb.update(cx, |w, cx| w.go_to_line(target_line, window, cx));
+                    }
+                    _ => {}
+                }
+            }
+            return existing_id;
+        }
+
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
         if matches!(ext.as_deref(), Some("html" | "htm" | "xhtml"))
             && cx.has_global::<crate::ui::browser::HtmlPreviewService>()
-            && let Some(host) = resolve_block_host(host_id.as_deref(), self.state_dir.as_deref())
+            && let Some(host) = resolve_block_host(host_id.as_deref(), cx)
         {
             let svc = cx
                 .global::<crate::ui::browser::HtmlPreviewService>()
@@ -831,7 +1340,7 @@ impl RoamingWorkspace {
                 if let Some(BlockView::Webview { browser, .. }) = self.views.get(&block_id) {
                     browser.update(cx, |b, _| b.set_html_mount(mount));
                 }
-                return;
+                return block_id;
             }
         }
         let block = match ext.as_deref() {
@@ -858,7 +1367,7 @@ impl RoamingWorkspace {
                 Block::Code(code)
             }
         };
-        self.insert_block(block, WireAxis::Horizontal, 5000, window, cx);
+        self.insert_block_at_line(block, WireAxis::Horizontal, 5000, line, window, cx)
     }
 
     pub(crate) fn open_diff_block(
@@ -877,63 +1386,118 @@ impl RoamingWorkspace {
         self.insert_block(Block::Diff(diff), WireAxis::Horizontal, 5000, window, cx)
     }
 
+    /// Opens or focuses a rich AST / multimodal `BlockView::Diff` block inside the
+    /// workspace canvas (replacing legacy `diff_overlay.rs`) and persists the block
+    /// to `lyrel-runtime`.
+    pub(crate) fn open_diff_state_block(
+        &mut self,
+        state: DiffBlockViewState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
+        // Reuse an existing Diff block for the same file path when present.
+        let existing_id = self.views.iter().find_map(|(&id, v)| match v {
+            BlockView::Diff { block, .. }
+                if block.path == state.file_path && state.commit_title.is_none() =>
+            {
+                Some(id)
+            }
+            _ => None,
+        });
+        let mut diff = DiffBlock::new(state.file_path.clone());
+        diff.staged = state.staged;
+        diff.title = state.commit_title.clone();
+        diff.original_text = Some(state.original_text.clone());
+        diff.modified_text = Some(state.modified_text.clone());
+
+        if let Some(id) = existing_id {
+            let (structural_hunks, structural_summary) = compute_structural_diff_summary(&diff);
+            let preview_lines = compute_diff_preview_lines(&diff);
+            if let Some(BlockView::Diff {
+                block,
+                state: existing_state,
+                structural_hunks: sh,
+                structural_summary: ss,
+                preview_lines: pl,
+                ..
+            }) = self.views.get_mut(&id)
+            {
+                *block = diff.clone();
+                *existing_state = state;
+                *sh = structural_hunks;
+                *ss = structural_summary;
+                *pl = preview_lines;
+            }
+            self.focus_block(id, cx);
+            if self.state_dir.is_some()
+                && let Some(existing_wire) = self.layout.blocks.get(&id)
+            {
+                let rev = existing_wire.block_rev();
+                let mut updated = diff;
+                updated.set_block_rev(rev.saturating_add(1));
+                let _ = self.submit_mutation(
+                    WorkspaceMutation {
+                        workspace_id: self.layout.workspace_id,
+                        op_id: Uuid::new_v4(),
+                        expected_layout_rev: self.layout.layout_rev,
+                        operation: WorkspaceOp::UpdateBlock {
+                            block_id: id,
+                            expected_block_rev: Some(rev),
+                            block: Block::Diff(updated),
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            }
+            cx.notify();
+            return id;
+        }
+
+        let block_id = self.insert_block(Block::Diff(diff), WireAxis::Horizontal, 5000, window, cx);
+        if let Some(BlockView::Diff {
+            state: stored_state,
+            ..
+        }) = self.views.get_mut(&block_id)
+        {
+            *stored_state = state;
+        }
+        cx.notify();
+        block_id
+    }
+
     pub(crate) fn open_new_terminal(
         &mut self,
         axis: WireAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BlockId {
-        let block_id = Uuid::new_v4();
-        let checker = self.local.draft_conflict_checker();
-        let term = cx.new(|cx| {
-            let mut t = NextTerminal::new(
-                self.route.clone(),
-                Ok(lyrel_wire::terminal::Launch {
-                    argv: Vec::new(),
-                    cwd: None,
-                    size: next_terminal::INITIAL_SIZE,
-                }),
-                None,
-                self.font_size,
-                window,
-                cx,
-            );
-            t.set_draft_conflict_checker(checker);
-            t
-        });
-        let terminal_id = lyrel_wire::terminal::Terminal {
-            id: Uuid::new_v4(),
-            generation: Uuid::new_v4(),
-        };
-        self.layout.blocks.insert(
-            block_id,
-            Block::Terminal {
-                terminal: terminal_id,
-            },
-        );
-        self.views
-            .insert(block_id, BlockView::Terminal { view: term });
-        let anchor = self.local.focused_block;
-        self.layout.root = Some(match self.layout.root.take() {
-            Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
-            None => LayoutNode::Leaf { block_id },
-        });
-        self.zoomed_block = None;
-        self.local.focused_block = Some(block_id);
-        cx.notify();
-        block_id
+        self.open_new_terminal_with_shell(axis, None, None, window, cx)
     }
 
     pub(crate) fn close_block(&mut self, block_id: BlockId, cx: &mut Context<Self>) -> bool {
-        if self.views.remove(&block_id).is_none() {
+        self.remove_block_internal(block_id, true, cx)
+    }
+
+    fn remove_block_internal(
+        &mut self,
+        block_id: BlockId,
+        notify_terminal_close: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(removed_view) = self.views.remove(&block_id) else {
             return false;
-        }
-        self.layout.blocks.remove(&block_id);
+        };
+        self.pending_terminal_ops.remove(&block_id);
+        let was_in_layout = self.layout.blocks.remove(&block_id).is_some();
         if self.pip_block == Some(block_id) {
             self.pip_block = None;
         }
         if self.revealed_header_block == Some(block_id) {
             self.revealed_header_block = None;
+        }
+        if self.zoomed_block == Some(block_id) {
+            self.zoomed_block = None;
         }
         self.focus_history.retain(|id| *id != block_id);
         self.focus_history_cursor = self
@@ -946,6 +1510,17 @@ impl RoamingWorkspace {
             .and_then(|root| remove_block_from_node(root, block_id));
         if self.local.focused_block == Some(block_id) {
             self.local.focused_block = self.views.keys().next().copied();
+        }
+        if self.state_dir.is_some() && was_in_layout {
+            let _ =
+                self.submit_layout_mutation_rebased(WorkspaceOp::CloseBlockLeaf { block_id }, cx);
+        }
+        if notify_terminal_close && let BlockView::Terminal { view } = removed_view {
+            if let Some(cb) = self.on_close_terminal.clone() {
+                cb(block_id, view, cx);
+            } else {
+                view.update(cx, |t, cx| t.close_terminal(cx));
+            }
         }
         cx.notify();
         true
@@ -1138,6 +1713,10 @@ impl RoamingWorkspace {
             }
             _ => return false,
         };
+        let old_term = match self.views.get(&target) {
+            Some(BlockView::Terminal { view }) => Some(view.clone()),
+            _ => None,
+        };
         let launch = next_terminal::launch(cwd, shell);
         let checker = self.local.draft_conflict_checker();
         let fresh = cx.new(|cx| {
@@ -1147,8 +1726,15 @@ impl RoamingWorkspace {
             t
         });
         let fh = fresh.read(cx).terminal_focus_handle();
-        self.views
-            .insert(target, BlockView::Terminal { view: fresh });
+        self.views.insert(
+            target,
+            BlockView::Terminal {
+                view: fresh.clone(),
+            },
+        );
+        if let Some(old) = old_term {
+            old.update(cx, |t, cx| t.close_terminal(cx));
+        }
         window.focus(&fh, cx);
         cx.notify();
         true
@@ -1237,17 +1823,12 @@ impl RoamingWorkspace {
         });
         let fh = terminal.read(cx).terminal_focus_handle();
         window.focus(&fh, cx);
-        self.layout.blocks.insert(
+        self.views.insert(
             block_id,
-            Block::Terminal {
-                terminal: lyrel_wire::terminal::Terminal {
-                    id: Uuid::new_v4(),
-                    generation: Uuid::new_v4(),
-                },
+            BlockView::Terminal {
+                view: terminal.clone(),
             },
         );
-        self.views
-            .insert(block_id, BlockView::Terminal { view: terminal });
         self.pip_block = Some(block_id);
         self.record_focus_visit(block_id);
         self.local.focused_block = Some(block_id);
@@ -1383,7 +1964,9 @@ impl RoamingWorkspace {
         let Some(root) = self.layout.root.as_mut() else {
             return false;
         };
-        if resize_ancestor_split(root, target, axis, delta_bps) {
+        let mut path = Vec::new();
+        if let Some(next_ratio) = resize_ancestor_split(root, target, axis, delta_bps, &mut path) {
+            self.commit_split_ratio(path, next_ratio, cx);
             cx.notify();
             true
         } else {
@@ -1458,6 +2041,7 @@ impl RoamingWorkspace {
         cx: &mut Context<Self>,
     ) -> BlockId {
         let block_id = Uuid::new_v4();
+        let anchor = self.choose_split_anchor();
         let launch = next_terminal::launch(cwd, shell);
         let terminal = cx.new(|cx| {
             let mut view =
@@ -1467,22 +2051,32 @@ impl RoamingWorkspace {
         });
         let fh = terminal.read(cx).terminal_focus_handle();
         window.focus(&fh, cx);
-        let wire_block = Block::Terminal {
-            terminal: lyrel_wire::terminal::Terminal {
-                id: Uuid::new_v4(),
-                generation: Uuid::new_v4(),
+        self.views.insert(
+            block_id,
+            BlockView::Terminal {
+                view: terminal.clone(),
             },
-        };
-        self.layout.blocks.insert(block_id, wire_block);
-        self.views
-            .insert(block_id, BlockView::Terminal { view: terminal });
-        let anchor = self.local.focused_block;
+        );
+        let local_anchor = self.local.focused_block;
         self.layout.root = Some(match self.layout.root.take() {
             None => LayoutNode::Leaf { block_id },
-            Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
+            Some(existing) => split_leaf_in_node(existing, local_anchor, axis, 5000, block_id),
         });
         self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
+        self.pending_terminal_ops.insert(
+            block_id,
+            PendingTerminalBlock {
+                op_id: Uuid::new_v4(),
+                anchor,
+                axis,
+                first: false,
+            },
+        );
+        self.wire_terminal_opened_hook(block_id, &terminal, cx);
+        if let Some(real_term) = terminal.read(cx).identity_live() {
+            self.commit_opened_terminal(block_id, real_term, window, cx);
+        }
         cx.notify();
         block_id
     }
@@ -1503,27 +2097,69 @@ impl RoamingWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> BlockId {
+        self.insert_block_at_line(block, axis, ratio_bps, None, window, cx)
+    }
+
+    fn insert_block_at_line(
+        &mut self,
+        block: Block,
+        axis: WireAxis,
+        ratio_bps: u16,
+        line: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> BlockId {
         let block_id = Uuid::new_v4();
         let checker = self.local.draft_conflict_checker();
+        let existing_draft = match &block {
+            Block::Code(code) => self
+                .local
+                .draft(code.host_id.as_deref(), &code.path)
+                .map(|d| d.content.clone()),
+            _ => None,
+        };
         let mut view = BlockView::from_wire(
             &block,
             &self.route,
-            self.state_dir.as_deref(),
             self.font_size,
             checker,
+            self.shared_editor.clone(),
+            self.session_workspace,
+            &self.repo_root,
+            existing_draft.as_deref(),
+            line,
             window,
             cx,
         );
-        self.wire_code_draft_subscription(&mut view, cx);
-        self.layout.blocks.insert(block_id, block);
+        self.wire_code_draft_subscription(block_id, &mut view, window, cx);
         self.views.insert(block_id, view);
-        let anchor = self.local.focused_block;
+        let anchor = self.choose_split_anchor();
+        let local_anchor = self.local.focused_block;
         self.layout.root = Some(match self.layout.root.take() {
-            Some(existing) => split_leaf_in_node(existing, anchor, axis, ratio_bps, block_id),
+            Some(existing) => split_leaf_in_node(existing, local_anchor, axis, ratio_bps, block_id),
             None => LayoutNode::Leaf { block_id },
         });
         self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
+        if self.state_dir.is_some() {
+            if self
+                .submit_split_with_rebase(
+                    Uuid::new_v4(),
+                    anchor,
+                    block_id,
+                    block.clone(),
+                    axis,
+                    false,
+                    Some(window),
+                    cx,
+                )
+                .is_err()
+            {
+                self.layout.blocks.insert(block_id, block);
+            }
+        } else {
+            self.layout.blocks.insert(block_id, block);
+        }
         cx.notify();
         block_id
     }
@@ -1540,7 +2176,13 @@ impl RoamingWorkspace {
         self.insert_block(Block::Webview(web), WireAxis::Horizontal, 5500, window, cx)
     }
 
-    fn wire_code_draft_subscription(&self, view: &mut BlockView, cx: &mut Context<Self>) {
+    fn wire_code_draft_subscription(
+        &self,
+        source_block_id: BlockId,
+        view: &mut BlockView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match view {
             BlockView::Code {
                 block,
@@ -1550,14 +2192,50 @@ impl RoamingWorkspace {
             } if !block.read_only => {
                 let host_id = block.host_id.clone();
                 let path = block.path.clone();
-                *_subscription = Some(cx.subscribe(editor, move |this, editor, event, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        let content = editor.read(cx).value().to_string();
-                        this.local
-                            .set_draft(host_id.clone(), path.clone(), content, true);
-                        cx.notify();
-                    }
-                }));
+                *_subscription = Some(cx.subscribe_in(
+                    editor,
+                    window,
+                    move |this, editor, event, window, cx| {
+                        if matches!(event, InputEvent::Change) {
+                            let content = editor.read(cx).value().to_string();
+                            this.local.set_draft(
+                                host_id.clone(),
+                                path.clone(),
+                                content.clone(),
+                                true,
+                            );
+                            // Synchronize sibling `BlockView::Code` fallback editors showing the
+                            // exact same `(host_id, path)` so split code blocks share one live draft.
+                            let siblings: Vec<Entity<EditorState>> = this
+                                .views
+                                .iter()
+                                .filter_map(|(&bid, v)| {
+                                    if bid == source_block_id {
+                                        return None;
+                                    }
+                                    match v {
+                                        BlockView::Code {
+                                            block: other,
+                                            editor: other_ed,
+                                            ..
+                                        } if other.host_id == host_id && other.path == path => {
+                                            Some(other_ed.clone())
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                                .collect();
+                            for sibling in siblings {
+                                if sibling.read(cx).value().as_ref() != content.as_str() {
+                                    sibling.update(cx, |ed, cx| {
+                                        ed.set_value(content.clone(), window, cx);
+                                    });
+                                }
+                            }
+                            cx.notify();
+                        }
+                    },
+                ));
             }
             BlockView::Webview { browser, .. } => {
                 let weak_ws = cx.entity().downgrade();
@@ -1613,21 +2291,20 @@ impl RoamingWorkspace {
             }
             _ => anyhow::bail!("block {block_id} is not a code block"),
         };
-        let host = resolve_block_host(host_id.as_deref(), self.state_dir.as_deref())
+        let host = resolve_block_host(host_id.as_deref(), cx)
             .ok_or_else(|| anyhow::anyhow!("host {:?} is unavailable for save", host_id))?;
         let effective_baseline = if force {
             WriteBaseline::Overwrite
         } else {
             baseline
         };
-        match host
-            .write_document(
-                std::path::Path::new(&path),
-                content.as_bytes(),
-                effective_baseline,
-            )
-            .map_err(|err| anyhow::anyhow!("failed to save {path}: {err}"))?
-        {
+        let path_buf = std::path::PathBuf::from(&path);
+        let bytes = content.as_bytes().to_vec();
+        let write_res = crate::ui::off_ui_thread(move || {
+            host.write_document(&path_buf, &bytes, effective_baseline)
+        })
+        .map_err(|err| anyhow::anyhow!("failed to save {path}: {err}"))?;
+        match write_res {
             DocumentWrite::Saved { version, .. } => {
                 self.local.set_draft(host_id, path, content, false);
                 if let Some(BlockView::Code {
@@ -1678,8 +2355,11 @@ impl RoamingWorkspace {
             ),
             _ => anyhow::bail!("block {block_id} is not a code block"),
         };
-        let (text, new_baseline) =
-            load_text_and_baseline(host_id.as_deref(), &path, self.state_dir.as_deref());
+        let (text, new_baseline, disconnected) =
+            load_text_and_baseline(host_id.as_deref(), &path, cx);
+        if let Some(missing) = disconnected {
+            anyhow::bail!("remote host '{missing}' is not connected");
+        }
         let text = text.unwrap_or_default();
         editor.update(cx, |ed, cx| {
             ed.set_value(text.clone(), window, cx);
@@ -1756,33 +2436,88 @@ impl RoamingWorkspace {
     /// keeping focus, scroll, selection, folding, and Document Drafts local.
     pub(crate) fn apply_remote_layout(
         &mut self,
-        layout: WorkspaceLayout,
+        mut layout: WorkspaceLayout,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Drop only views whose BlockId was removed from the authoritative layout.
-        self.views
-            .retain(|block_id, _| layout.blocks.contains_key(block_id));
+        // Bootstrap guard (Task 1): when an active `lyrel-runtime` responds to
+        // `subscribe_workspace` with `{ layout_rev: 0, root: None, blocks: {} }`
+        // while this window already mounted a local bootstrapping terminal awaiting
+        // `Opened(Terminal)` to commit its root `SplitBlock`, preserve the local view!
+        if layout.layout_rev == 0
+            && layout.root.is_none()
+            && layout.blocks.is_empty()
+            && !self.pending_terminal_ops.is_empty()
+        {
+            if !layout.owner_host.is_empty() {
+                self.layout.owner_host = layout.owner_host;
+            }
+            return;
+        }
+
+        // Drop only views whose BlockId was removed from the authoritative layout
+        // and are not still awaiting their initial `Opened(Terminal)` commit.
+        self.views.retain(|block_id, _| {
+            layout.blocks.contains_key(block_id) || self.pending_terminal_ops.contains_key(block_id)
+        });
 
         for (block_id, block) in &layout.blocks {
+            self.pending_terminal_ops.remove(block_id);
             if let Some(existing) = self.views.get_mut(block_id) {
                 existing.update_from_wire(block, cx);
             } else {
                 let checker = self.local.draft_conflict_checker();
+                let existing_draft = match block {
+                    Block::Code(code) => self
+                        .local
+                        .draft(code.host_id.as_deref(), &code.path)
+                        .map(|d| d.content.clone()),
+                    _ => None,
+                };
                 let mut view = BlockView::from_wire(
                     block,
                     &self.route,
-                    self.state_dir.as_deref(),
                     self.font_size,
                     checker,
+                    self.shared_editor.clone(),
+                    self.session_workspace,
+                    &self.repo_root,
+                    existing_draft.as_deref(),
+                    None,
                     window,
                     cx,
                 );
-                self.wire_code_draft_subscription(&mut view, cx);
+                self.wire_code_draft_subscription(*block_id, &mut view, window, cx);
                 self.views.insert(*block_id, view);
             }
         }
+        // Keep any still-pending local terminal leaves visible in the layout tree
+        // while their `Open` handshake finishes.
+        for (&pending_id, pending) in &self.pending_terminal_ops {
+            if self.views.contains_key(&pending_id)
+                && !layout
+                    .root
+                    .as_ref()
+                    .is_some_and(|r| contains_leaf(r, pending_id))
+            {
+                layout.root = Some(match layout.root.take() {
+                    Some(existing) => {
+                        split_leaf_in_node(existing, pending.anchor, pending.axis, 5000, pending_id)
+                    }
+                    None => LayoutNode::Leaf {
+                        block_id: pending_id,
+                    },
+                });
+            }
+        }
         self.layout = layout;
+        if self
+            .local
+            .focused_block
+            .is_none_or(|id| !self.views.contains_key(&id))
+        {
+            self.local.focused_block = self.views.keys().next().copied();
+        }
         cx.notify();
     }
 
@@ -1803,6 +2538,141 @@ impl RoamingWorkspace {
         let snap = client.workspace_snapshot(workspace_id)?;
         self.apply_remote_layout(snap, window, cx);
         Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_split_with_rebase(
+        &mut self,
+        mut op_id: Uuid,
+        mut anchor: Option<BlockId>,
+        new_block_id: BlockId,
+        block: Block,
+        axis: WireAxis,
+        first: bool,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<OpReceipt> {
+        let Some(state_dir) = self.state_dir.clone() else {
+            anyhow::bail!("RoamingWorkspace has no runtime state_dir configured");
+        };
+        let workspace_id = self.layout.workspace_id;
+        let mut client = PushClient::connect(&state_dir)?;
+        for attempt in 0..3 {
+            let snap = client.workspace_snapshot(workspace_id)?;
+            if snap.blocks.contains_key(&new_block_id) {
+                if let Some(w) = window.as_deref_mut() {
+                    self.apply_remote_layout(snap, w, cx);
+                } else {
+                    self.layout = snap;
+                }
+                return Ok(OpReceipt {
+                    op_id,
+                    workspace_id,
+                    outcome: ReceiptOutcome::Applied,
+                    layout_rev: self.layout.layout_rev,
+                });
+            }
+            let effective_anchor = if snap.root.is_none() {
+                None
+            } else {
+                anchor
+                    .filter(|a| snap.blocks.contains_key(a))
+                    .or_else(|| snap.blocks.keys().next().copied())
+            };
+            let mutation = WorkspaceMutation {
+                workspace_id,
+                op_id,
+                expected_layout_rev: snap.layout_rev,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: effective_anchor,
+                    new_block_id,
+                    block: block.clone(),
+                    axis,
+                    first,
+                },
+            };
+            let receipt = client.mutate_workspace(mutation)?;
+            match receipt.outcome {
+                ReceiptOutcome::Applied => {
+                    let latest = client.workspace_snapshot(workspace_id)?;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.apply_remote_layout(latest, w, cx);
+                    } else {
+                        self.layout = latest;
+                    }
+                    return Ok(receipt);
+                }
+                ReceiptOutcome::Conflict { .. } if attempt < 2 => {
+                    op_id = Uuid::new_v4();
+                    anchor = effective_anchor;
+                    continue;
+                }
+                _ => {
+                    let latest = client.workspace_snapshot(workspace_id)?;
+                    if let Some(w) = window.as_deref_mut() {
+                        self.apply_remote_layout(latest, w, cx);
+                    } else {
+                        self.layout = latest;
+                    }
+                    return Ok(receipt);
+                }
+            }
+        }
+        anyhow::bail!("exhausted split mutation retries")
+    }
+
+    fn submit_layout_mutation_rebased(
+        &mut self,
+        operation: WorkspaceOp,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<OpReceipt> {
+        let Some(state_dir) = self.state_dir.clone() else {
+            anyhow::bail!("RoamingWorkspace has no runtime state_dir configured");
+        };
+        let workspace_id = self.layout.workspace_id;
+        let mut client = PushClient::connect(&state_dir)?;
+        for attempt in 0..3 {
+            let snap = client.workspace_snapshot(workspace_id)?;
+            let mutation = WorkspaceMutation {
+                workspace_id,
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: snap.layout_rev,
+                operation: operation.clone(),
+            };
+            let receipt = client.mutate_workspace(mutation)?;
+            match receipt.outcome {
+                ReceiptOutcome::Applied => {
+                    let latest = client.workspace_snapshot(workspace_id)?;
+                    self.layout = latest;
+                    cx.notify();
+                    return Ok(receipt);
+                }
+                ReceiptOutcome::Conflict { .. } if attempt < 2 => continue,
+                _ => {
+                    self.layout = client.workspace_snapshot(workspace_id)?;
+                    cx.notify();
+                    return Ok(receipt);
+                }
+            }
+        }
+        anyhow::bail!("exhausted layout mutation retries")
+    }
+
+    fn commit_split_ratio(&mut self, path: Vec<bool>, ratio_bps: u16, cx: &mut Context<Self>) {
+        let clamped = ratio_bps.clamp(1500, 8500);
+        if let Some(root) = self.layout.root.as_mut() {
+            set_split_ratio_at(root, &path, clamped);
+        }
+        if self.state_dir.is_some() {
+            let _ = self.submit_layout_mutation_rebased(
+                WorkspaceOp::ResizeSplit {
+                    path,
+                    ratio_bps: clamped,
+                },
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// Handles a `Plugin` Block TSP button interaction:
@@ -1977,10 +2847,7 @@ impl RoamingWorkspace {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
                                 if ev.click_count >= 2 {
-                                    if let Some(root) = this.layout.root.as_mut() {
-                                        set_split_ratio_at(root, &reset_path, 5000);
-                                        cx.notify();
-                                    }
+                                    this.commit_split_ratio(reset_path.clone(), 5000, cx);
                                     return;
                                 }
                                 this.active_split_drag = Some((
@@ -2007,10 +2874,7 @@ impl RoamingWorkspace {
                             MouseButton::Left,
                             cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
                                 if ev.click_count >= 2 {
-                                    if let Some(root) = this.layout.root.as_mut() {
-                                        set_split_ratio_at(root, &reset_path, 5000);
-                                        cx.notify();
-                                    }
+                                    this.commit_split_ratio(reset_path.clone(), 5000, cx);
                                     return;
                                 }
                                 this.active_split_drag = Some((
@@ -2136,153 +3000,318 @@ impl RoamingWorkspace {
             BlockView::Terminal { view } => view.clone().into_any_element(),
             BlockView::Diff {
                 block,
-                structural_hunks,
-                structural_summary,
-                preview_lines,
-                side_by_side,
+                state,
+                view_mode,
+                ..
             } => {
-                let header = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "AST Diff · {} (staged={}, structural changes={})",
-                                block.path, block.staged, structural_hunks
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id(ElementId::Name(SharedString::from(format!(
-                                "diff-mode-{block_id}"
-                            ))))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Some(BlockView::Diff { side_by_side, .. }) =
+                let ws_weak_diff = cx.entity().downgrade();
+                let block_key = block_id.to_string();
+                let syntax_highlight = cx
+                    .try_global::<lyrel_ui_base::config::Config>()
+                    .is_none_or(|c| c.editor_diff_syntax_highlight);
+                let host_id = block.host_id.clone();
+                let repo_root = state.repo_root.clone();
+
+                let ws_mode = ws_weak_diff.clone();
+                let ws_open = ws_weak_diff.clone();
+                let ws_stage = ws_weak_diff.clone();
+                let ws_discard = ws_weak_diff.clone();
+                let ws_stage_hunk = ws_weak_diff.clone();
+                let ws_discard_hunk = ws_weak_diff.clone();
+                let ws_approve_hunk = ws_weak_diff.clone();
+                let ws_close = ws_weak_diff.clone();
+                let host_open = host_id.clone();
+                let host_stage = host_id.clone();
+                let host_discard = host_id.clone();
+                let host_stage_hunk = host_id.clone();
+                let host_discard_hunk = host_id.clone();
+                let root_stage = repo_root.clone();
+                let root_discard = repo_root.clone();
+                let root_stage_hunk = repo_root.clone();
+                let root_discard_hunk = repo_root.clone();
+                let root_approve = repo_root;
+
+                let callbacks = DiffBlockCallbacks {
+                    on_set_view_mode: Rc::new(move |mode, _w, cx| {
+                        let _ = ws_mode.update(cx, |this, cx| {
+                            if let Some(BlockView::Diff { view_mode, .. }) =
+                                this.views.get_mut(&block_id)
+                            {
+                                *view_mode = mode;
+                                cx.notify();
+                            }
+                        });
+                    }),
+                    on_open_file: Rc::new(move |abs_path, window, cx| {
+                        let hid = host_open.clone();
+                        let _ = ws_open.update(cx, |this, cx| {
+                            this.open_or_focus_path_on_host(hid, abs_path, None, window, cx);
+                        });
+                    }),
+                    on_stage_toggle: Rc::new(move |file_path, currently_staged, _w, cx| {
+                        let Some(host) = resolve_block_host(host_stage.as_deref(), cx) else {
+                            return;
+                        };
+                        let root = root_stage.clone();
+                        let fp = file_path.clone();
+                        let ok = crate::ui::off_ui_thread(move || {
+                            if currently_staged {
+                                host.git(&root, &["reset", "HEAD", "--", &fp])
+                                    .is_ok_and(|o| o.success())
+                            } else {
+                                host.git(&root, &["add", "--", &fp])
+                                    .is_ok_and(|o| o.success())
+                            }
+                        });
+                        if ok {
+                            let _ = ws_stage.update(cx, |this, cx| {
+                                if let Some(BlockView::Diff { block, state, .. }) =
+                                    this.views.get_mut(&block_id)
+                                {
+                                    block.set_staged(!currently_staged);
+                                    state.set_file_staged(&file_path, !currently_staged);
+                                }
+                                if let Some(cb) = this.on_scm_refresh.clone() {
+                                    cb(cx);
+                                }
+                                cx.notify();
+                            });
+                        }
+                    }),
+                    on_discard_file: Rc::new(move |file_path, _w, cx| {
+                        let Some(host) = resolve_block_host(host_discard.as_deref(), cx) else {
+                            return;
+                        };
+                        let root = root_discard.clone();
+                        let fp = file_path.clone();
+                        let ok = crate::ui::off_ui_thread(move || {
+                            host.git(&root, &["checkout", "--", &fp])
+                                .is_ok_and(|o| o.success())
+                        });
+                        if ok {
+                            let _ = ws_discard.update(cx, |this, cx| {
+                                if let Some(cb) = this.on_scm_refresh.clone() {
+                                    cb(cx);
+                                }
+                                this.close_block(block_id, cx);
+                            });
+                        }
+                    }),
+                    on_stage_hunk: Some(Rc::new(
+                        move |file_path, currently_staged, patch, _w, cx| {
+                            let Some(host) = resolve_block_host(host_stage_hunk.as_deref(), cx)
+                            else {
+                                return;
+                            };
+                            let root = root_stage_hunk.clone();
+                            let ok = crate::ui::off_ui_thread(move || {
+                                let tmp_name = format!(".lyrel-hunk-{}.patch", Uuid::new_v4());
+                                let tmp_path = root.join(tmp_name);
+                                if host.write_file(&tmp_path, patch.as_bytes()).is_err() {
+                                    return false;
+                                }
+                                let tmp_str = tmp_path.to_string_lossy().into_owned();
+                                let args: Vec<&str> = if currently_staged {
+                                    vec!["apply", "--cached", "-R", "--recount", &tmp_str]
+                                } else {
+                                    vec!["apply", "--cached", "--recount", &tmp_str]
+                                };
+                                let res = host.git(&root, &args).is_ok_and(|o| o.success());
+                                let _ = host.remove(&tmp_path, false);
+                                res
+                            });
+                            if ok {
+                                let _ = ws_stage_hunk.update(cx, |this, cx| {
+                                    if let Some(BlockView::Diff { state, .. }) =
                                         this.views.get_mut(&block_id)
                                     {
-                                        *side_by_side = !*side_by_side;
-                                        cx.notify();
+                                        state.set_file_staged(&file_path, !currently_staged);
                                     }
-                                }),
-                            )
-                            .child(if *side_by_side { "Unified" } else { "Split" }),
-                    );
-                let mut container = div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .child(header);
-                if !structural_summary.is_empty() {
-                    container = container.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{} structural changes", structural_summary.len())),
-                    );
-                }
-                if !preview_lines.is_empty() {
-                    if *side_by_side {
-                        let mut left = div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .p_1()
-                            .bg(theme.secondary)
-                            .text_xs();
-                        let mut right = div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .p_1()
-                            .bg(theme.secondary)
-                            .text_xs();
-                        for (prefix, line) in preview_lines {
-                            match *prefix {
-                                '-' => {
-                                    left = left.child(
-                                        div().text_color(theme.danger).child(format!("-{line}")),
-                                    );
-                                }
-                                '+' => {
-                                    right = right.child(
-                                        div().text_color(theme.success).child(format!("+{line}")),
-                                    );
-                                }
-                                _ => {
-                                    left = left.child(
-                                        div()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(" {line}")),
-                                    );
-                                    right = right.child(
-                                        div()
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!(" {line}")),
-                                    );
-                                }
+                                    if let Some(cb) = this.on_scm_refresh.clone() {
+                                        cb(cx);
+                                    }
+                                    cx.notify();
+                                });
                             }
-                        }
-                        container = container.child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .flex_row()
-                                .gap_1()
-                                .child(left)
-                                .child(right),
-                        );
-                    } else {
-                        let mut diff_body = div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .p_1()
-                            .rounded_sm()
-                            .bg(theme.secondary)
-                            .text_xs();
-                        for (prefix, line) in preview_lines {
-                            let color = match *prefix {
-                                '+' => theme.success,
-                                '-' => theme.danger,
-                                _ => theme.muted_foreground,
+                        },
+                    )),
+                    on_discard_hunk: Some(Rc::new(move |file_path, hunk_idx, _w, cx| {
+                        let Some(host) = resolve_block_host(host_discard_hunk.as_deref(), cx)
+                        else {
+                            return;
+                        };
+                        let root = root_discard_hunk.clone();
+                        let _ = ws_discard_hunk.update(cx, |this, cx| {
+                            let reverted_pair = match this.views.get(&block_id) {
+                                Some(BlockView::Diff { state, .. }) => {
+                                    let entry =
+                                        state.files.iter().find(|f| f.file_path == file_path);
+                                    let (orig, modif, hunk) = if let Some(e) = entry {
+                                        (
+                                            e.original_text.clone(),
+                                            e.modified_text.clone(),
+                                            e.hunks.get(hunk_idx).cloned(),
+                                        )
+                                    } else {
+                                        (
+                                            state.original_text.clone(),
+                                            state.modified_text.clone(),
+                                            state.hunks.get(hunk_idx).cloned(),
+                                        )
+                                    };
+                                    hunk.and_then(|h| {
+                                        h.revert_in_modified(&modif).map(|rev| (orig, modif, rev))
+                                    })
+                                }
+                                _ => None,
                             };
-                            diff_body = diff_body
-                                .child(div().text_color(color).child(format!("{prefix}{line}")));
-                        }
-                        container = container.child(diff_body);
-                    }
-                }
-                container.into_any_element()
+                            let Some((orig, modif, reverted)) = reverted_pair else {
+                                return;
+                            };
+                            let abs = root.join(&file_path);
+                            let baseline =
+                                WriteBaseline::Version(DocumentVersion::of_bytes(modif.as_bytes()));
+                            let rev_bytes = reverted.as_bytes().to_vec();
+                            let saved = crate::ui::off_ui_thread(move || {
+                                matches!(
+                                    host.write_document(&abs, &rev_bytes, baseline),
+                                    Ok(DocumentWrite::Saved { .. })
+                                )
+                            });
+                            if saved {
+                                if let Some(BlockView::Diff {
+                                    block,
+                                    state,
+                                    structural_hunks,
+                                    structural_summary,
+                                    preview_lines,
+                                    ..
+                                }) = this.views.get_mut(&block_id)
+                                {
+                                    block.modified_text = Some(reverted.clone());
+                                    block.mark_modified();
+                                    let (sh, ss) = compute_structural_diff_summary(block);
+                                    *structural_hunks = sh;
+                                    *structural_summary = ss;
+                                    *preview_lines = compute_diff_preview_lines(block);
+                                    *state = DiffBlockViewState::from_texts(
+                                        state.repo_root.clone(),
+                                        file_path,
+                                        state.staged,
+                                        state.status_badge,
+                                        orig,
+                                        reverted,
+                                    );
+                                }
+                                if let Some(cb) = this.on_scm_refresh.clone() {
+                                    cb(cx);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    })),
+                    on_approve_hunk: Some(Rc::new(move |file_path, hunk_diff, _w, cx| {
+                        let root = root_approve.clone();
+                        let _ = ws_approve_hunk.update(cx, |this, cx| {
+                            let Some(term) = this.focused_terminal() else {
+                                return;
+                            };
+                            let abs = root.join(&file_path);
+                            let host_for_read = match this.views.get(&block_id) {
+                                Some(BlockView::Diff { block, .. }) => {
+                                    resolve_block_host(block.host_id.as_deref(), cx)
+                                }
+                                _ => None,
+                            };
+                            let baseline = if let Some(h) = host_for_read {
+                                let p = abs.clone();
+                                let cur = crate::ui::off_ui_thread(move || {
+                                    h.read_file(&p, 2 * 1024 * 1024).ok()
+                                });
+                                PatchBaseline::of_bytes(cur.as_deref())
+                            } else {
+                                PatchBaseline::Absent
+                            };
+                            let files = vec![PatchFileEdit {
+                                path: file_path.clone(),
+                                baseline,
+                                edit: PatchEdit::UnifiedDiff { diff: hunk_diff },
+                            }];
+                            let patch_sha256 = compute_patch_sha256(&files);
+                            let req = PatchApplyRequest {
+                                op_id: Uuid::new_v4(),
+                                surface_id: format!("diff-block:{block_id}"),
+                                node_id: format!("hunk:{file_path}"),
+                                origin: PatchOrigin::DiffBlock { block_id },
+                                terminal: term.read(cx).identity_live(),
+                                target_host_id: None,
+                                workspace_root: Some(root.to_string_lossy().into_owned()),
+                                patch_sha256,
+                                files,
+                                confirmed_sensitive: false,
+                            };
+                            term.update(cx, |t, cx| t.apply_patch_request(req, cx));
+                            if let Some(cb) = this.on_scm_refresh.clone() {
+                                cb(cx);
+                            }
+                        });
+                    })),
+                    on_close: Rc::new(move |_w, cx| {
+                        let _ = ws_close.update(cx, |this, cx| {
+                            this.close_block(block_id, cx);
+                        });
+                    }),
+                };
+
+                render_diff_block_view(
+                    &block_key,
+                    state,
+                    *view_mode,
+                    syntax_highlight,
+                    self.font_size,
+                    callbacks,
+                    cx,
+                )
             }
             BlockView::Code {
                 block,
+                workbench,
                 editor,
                 save_conflict,
                 save_status,
+                disconnected_host,
                 ..
             } => {
-                let dirty = self
-                    .local
-                    .has_dirty_draft(block.host_id.as_deref(), &block.path);
+                if let Some(missing_host) = disconnected_host {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_4()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.danger)
+                                .child(format!("Remote host '{missing_host}' is not connected")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(block.path.clone()),
+                        )
+                        .into_any_element();
+                }
+                let dirty = workbench
+                    .as_ref()
+                    .is_some_and(|wb| wb.read(cx).is_dirty(cx))
+                    || self
+                        .local
+                        .has_dirty_draft(block.host_id.as_deref(), &block.path);
                 let host_tag = block
                     .host_id
                     .as_deref()
@@ -2337,6 +3366,7 @@ impl RoamingWorkspace {
                                 .child("Reload"),
                         );
                 } else if !block.read_only && dirty {
+                    let wb_for_save = workbench.clone();
                     actions = actions.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -2351,8 +3381,11 @@ impl RoamingWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) = this.save_code_block(block_id, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(wb) = wb_for_save.as_ref() {
+                                        let root = this.repo_root.clone();
+                                        wb.update(cx, |w, cx| w.save(&root, window, cx));
+                                    } else if let Err(err) = this.save_code_block(block_id, cx)
                                         && let Some(BlockView::Code {
                                             save_conflict,
                                             save_status,
@@ -2374,10 +3407,12 @@ impl RoamingWorkspace {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .pr(px(28.))
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
+                            .truncate()
                             .child(format!(
                                 "Code · {}{}{}{}",
                                 block.path,
@@ -2387,6 +3422,19 @@ impl RoamingWorkspace {
                             )),
                     )
                     .child(actions);
+                let editor_body: AnyElement = if let Some(wb) = workbench {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(wb.clone())
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(Editor::new(editor).h_full().disabled(block.read_only))
+                        .into_any_element()
+                };
                 div()
                     .size_full()
                     .flex()
@@ -2394,20 +3442,52 @@ impl RoamingWorkspace {
                     .gap_1()
                     .p_2()
                     .child(header)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .child(Editor::new(editor).h_full().disabled(block.read_only)),
-                    )
+                    .child(editor_body)
                     .into_any_element()
             }
             BlockView::Markdown {
                 block,
+                workbench,
                 readonly_view,
+                disconnected_host,
             } => {
+                if let Some(missing_host) = disconnected_host {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_4()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.danger)
+                                .child(format!("Remote host '{missing_host}' is not connected")),
+                        )
+                        .into_any_element();
+                }
                 let mut box_el = div().size_full().flex().flex_col().gap_1().p_2();
-                if let Some(md_view) = readonly_view {
+                if let Some(wb) = workbench {
+                    box_el = box_el
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .pr(px(28.))
+                                .truncate()
+                                .child(
+                                    block
+                                        .title
+                                        .clone()
+                                        .or_else(|| block.path.clone())
+                                        .unwrap_or_else(|| "Markdown".into()),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().child(wb.clone()));
+                } else if let Some(md_view) = readonly_view {
                     box_el = box_el.child(md_view.clone());
                 } else {
                     box_el = box_el.child(
@@ -2424,11 +3504,38 @@ impl RoamingWorkspace {
                 block,
                 workbench,
                 preview,
+                disconnected_host,
             } => {
+                if let Some(missing_host) = disconnected_host {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .p_4()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.danger)
+                                .child(format!("Remote host '{missing_host}' is not connected")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(block.path.clone()),
+                        )
+                        .into_any_element();
+                }
                 let mut box_el = div().size_full().flex().flex_col().gap_1().p_2().child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
+                        .pr(px(28.))
+                        .truncate()
                         .child(format!(
                             "Document · {}{}",
                             block.path,
@@ -2487,6 +3594,7 @@ impl RoamingWorkspace {
         };
 
         let is_terminal = matches!(view, BlockView::Terminal { .. });
+        let is_diff = matches!(view, BlockView::Diff { .. });
         let terminal_entity = match view {
             BlockView::Terminal { view } => Some(view.clone()),
             _ => None,
@@ -2576,6 +3684,8 @@ impl RoamingWorkspace {
                     .child(btn)
                     .into_any_element(),
             )
+        } else if is_diff {
+            None
         } else {
             let ws_close = ws_weak.clone();
             Some(
@@ -2999,6 +4109,20 @@ fn set_split_ratio_at(node: &mut LayoutNode, path: &[bool], ratio_bps: u16) {
     }
 }
 
+fn get_split_ratio_at(node: &LayoutNode, path: &[bool]) -> Option<u16> {
+    match (node, path.split_first()) {
+        (LayoutNode::Split { ratio_bps, .. }, None) => Some(*ratio_bps),
+        (LayoutNode::Split { first, second, .. }, Some((&go_right, rest))) => {
+            if go_right {
+                get_split_ratio_at(second, rest)
+            } else {
+                get_split_ratio_at(first, rest)
+            }
+        }
+        _ => None,
+    }
+}
+
 fn collect_leaf_order(node: &LayoutNode, out: &mut Vec<BlockId>) {
     match node {
         LayoutNode::Leaf { block_id } => out.push(*block_id),
@@ -3056,9 +4180,10 @@ fn resize_ancestor_split(
     target: BlockId,
     axis: WireAxis,
     delta_bps: i32,
-) -> bool {
+    path: &mut Vec<bool>,
+) -> Option<u16> {
     match node {
-        LayoutNode::Leaf { .. } => false,
+        LayoutNode::Leaf { .. } => None,
         LayoutNode::Split {
             axis: a,
             ratio_bps,
@@ -3068,20 +4193,28 @@ fn resize_ancestor_split(
             let in_first = contains_leaf(first, target);
             let in_second = !in_first && contains_leaf(second, target);
             if !in_first && !in_second {
-                return false;
+                return None;
             }
-            if (in_first && resize_ancestor_split(first, target, axis, delta_bps))
-                || (in_second && resize_ancestor_split(second, target, axis, delta_bps))
-            {
-                return true;
+            if in_first {
+                path.push(false);
+                if let Some(res) = resize_ancestor_split(first, target, axis, delta_bps, path) {
+                    return Some(res);
+                }
+                path.pop();
+            } else if in_second {
+                path.push(true);
+                if let Some(res) = resize_ancestor_split(second, target, axis, delta_bps, path) {
+                    return Some(res);
+                }
+                path.pop();
             }
             if *a == axis {
                 let signed = if in_first { delta_bps } else { -delta_bps };
                 let next = (i32::from(*ratio_bps) + signed).clamp(1500, 8500) as u16;
                 *ratio_bps = next;
-                return true;
+                return Some(next);
             }
-            false
+            None
         }
     }
 }
@@ -3248,8 +4381,16 @@ impl Render for RoamingWorkspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.active_split_drag = None;
+                cx.listener(|this, _, _, cx| {
+                    if let Some((path, _, _, _, _)) = this.active_split_drag.take()
+                        && let Some(ratio) = this
+                            .layout
+                            .root
+                            .as_ref()
+                            .and_then(|r| get_split_ratio_at(r, &path))
+                    {
+                        this.commit_split_ratio(path, ratio, cx);
+                    }
                 }),
             )
             .child(

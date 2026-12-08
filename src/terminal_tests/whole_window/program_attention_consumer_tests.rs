@@ -9,7 +9,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_program_attention_coordinates_caffeine_while_agents_work(cx: &mut TestAppContext) {
-    let (_app, _term, mut vcx) = boot_whole_window(cx);
+    let (_app, _term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         cx.update_global::<CaffeineState, _>(|c, _| {
             c.set_mode(CaffeineMode::WhileAgentsWork, false);

@@ -72,6 +72,7 @@ impl SearchScope {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
     NewTerminal,
@@ -225,6 +226,7 @@ pub(crate) struct CommandPalette {
     on_select: Option<PaletteActionHandler>,
 }
 
+#[allow(dead_code)]
 impl CommandPalette {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query_input =

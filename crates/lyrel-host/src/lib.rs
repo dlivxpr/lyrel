@@ -26,6 +26,9 @@ pub mod metrics;
 pub mod next_remote;
 pub mod sftp;
 pub mod sqlite;
+pub mod ssh_forward;
+#[cfg(feature = "remote-install")]
+pub mod ssh_verify;
 
 pub use next_remote::NextRemoteHost;
 pub use sftp::{RusshSftpTransport, SftpDirEntry, SftpHost, SftpTransport};

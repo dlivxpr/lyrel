@@ -28,10 +28,15 @@ const TRAFFIC_LIGHTS_W: f32 = 54.;
 const TRAFFIC_LIGHTS_LEAD: f32 = TRAFFIC_LIGHT_INSET + TRAFFIC_LIGHTS_W + TRAFFIC_LIGHT_INSET;
 
 pub(crate) const TILE_SIZE: f32 = 32.;
+#[allow(dead_code)]
 pub(crate) const TILE_GLYPH: f32 = 16.;
+#[allow(dead_code)]
 pub(crate) const TILE_SIZE_SM: f32 = 24.;
+#[allow(dead_code)]
 pub(crate) const TILE_SIZE_XS: f32 = 18.;
+#[allow(dead_code)]
 pub(crate) const TILE_GLYPH_XS: f32 = 11.;
+#[allow(dead_code)]
 pub(crate) const BUTTON_ICON_SCALE: f32 = 0.75;
 pub(crate) const PARK_ENTRY_W: f32 = 56.;
 pub(crate) const METRICS_GROUP_GAP_REM: f32 = 0.75;
@@ -191,6 +196,7 @@ fn chrome_tile_variant_for(selected: bool, cx: &App) -> ButtonCustomVariant {
         .active(cx.theme().sidebar_accent)
 }
 
+#[allow(dead_code)]
 pub(crate) fn chrome_tile_sized(
     button: Button,
     tile: f32,

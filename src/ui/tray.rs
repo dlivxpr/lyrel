@@ -8,6 +8,7 @@
 
 use gpui_kit::{App, BorrowAppContext as _, Global};
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     Show,
@@ -39,6 +40,7 @@ impl Default for TrayState {
 
 impl Global for TrayState {}
 
+#[allow(dead_code)]
 impl TrayState {
     pub(crate) fn init(cx: &mut App, enabled: bool) {
         if !cx.has_global::<Self>() {

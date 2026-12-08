@@ -1091,6 +1091,7 @@ pub(crate) fn parse_ast_diff_request(
         op_id: Uuid::new_v4(),
         surface_id: surface_id.to_owned(),
         node_id: node.id.clone(),
+        origin: lyrel_wire::patch::PatchOrigin::TspSurface,
         terminal: None,
         target_host_id,
         workspace_root,

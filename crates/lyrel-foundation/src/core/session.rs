@@ -410,6 +410,60 @@ pub struct WindowView {
     /// stays empty, and `last_used` is what reopening it resumes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_layout: Option<ToolLayoutState>,
+    /// Persisted multi-tab strip for this window (workspace UUIDs, custom names,
+    /// CWDs, routes, and active tab index) so restarts restore all tabs and
+    /// their runtime-backed split trees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tabs_state: Option<WindowTabsState>,
+}
+
+/// Persisted route descriptor for a single tab inside a window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersistedTabRoute {
+    Local,
+    Managed {
+        host: String,
+        port: u16,
+        user: String,
+        identity: PathBuf,
+        known_hosts: PathBuf,
+        #[serde(default)]
+        runtime: String,
+        #[serde(default)]
+        state: String,
+    },
+    BareSsh {
+        host: String,
+        port: u16,
+        user: String,
+        identity: PathBuf,
+        known_hosts: PathBuf,
+    },
+}
+
+/// Persisted metadata for one tab inside a desktop window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTab {
+    pub workspace_uuid: uuid::Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<PersistedTabRoute>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::core::cli_agent::deserialize_optional_agent")]
+    pub agent: Option<crate::core::cli_agent::CLIAgent>,
+}
+
+/// Ordered multi-tab strip persisted inside a `WindowView`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowTabsState {
+    #[serde(default)]
+    pub active_tab: usize,
+    #[serde(default)]
+    pub tabs: Vec<PersistedTab>,
 }
 
 /// One browser page's durable identity, persisted in a workspace's tool
@@ -650,6 +704,7 @@ impl Default for WindowView {
             synced: false,
             seen_agents: Vec::new(),
             tool_layout: None,
+            tabs_state: None,
         }
     }
 }

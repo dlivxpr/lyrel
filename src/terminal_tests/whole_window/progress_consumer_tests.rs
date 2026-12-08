@@ -6,7 +6,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_progress_clamps_and_clears_progress_percentage(cx: &mut TestAppContext) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         term.update(cx, |t, cx| {
             assert_eq!(t.progress_percent(), None);
