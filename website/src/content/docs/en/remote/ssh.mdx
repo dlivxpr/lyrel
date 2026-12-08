@@ -13,7 +13,7 @@ Lyrel uses a native Rust SSH stack and does not fall back to the system `ssh` af
 - **Quick connect:** enter `me@devbox`, `me@devbox:2222`, or `me@[2001:db8::1]:22` in Search Everywhere (<kbd>⌘ P</kbd>).
 - **Saved hosts:** manage them in **Settings → SSH → Hosts** and open them through Search Everywhere.
 - **SSH aliases:** read common fields from `~/.ssh/config`, or import aliases as Lyrel hosts.
-- **Remote workspaces:** let a remote server provide files, Git, and panes. See [remote workspaces](/en/remote/workspaces/).
+- **Remote workspaces:** let a remote `lyrel-runtime` provide files, Git, and panes. See [remote workspaces](/en/remote/workspaces/).
 
 <a id="profiles"></a>
 ## Host profiles
@@ -44,13 +44,12 @@ This is separate from remote clipboard access and does not require clipboard per
 <a id="native-ssh-tests"></a>
 ### Maintainers: real SSH tests
 
-Use a dedicated Linux account, isolated HOME, pinned host key, and a `lyrel-server` matching the build under test. Never use a real work account.
+Use a dedicated Linux account, isolated HOME, pinned host key, and a `lyrel-runtime` matching the build under test. Never use a real work account.
 
 Provide the endpoint through variables such as `LYREL_TEST_SSH_HOST`, `PORT`, `USER`, `IDENTITY`, `KNOWN_HOSTS`, `REMOTE_HOME`, and `NODE`. Pass only the local private-key path, never its contents in logs.
 
 ```bash
-cargo test --locked -p lyrel-server --features native-ssh-tests \
-  --test native_ssh_graphics -- --ignored --nocapture --test-threads=1
+cargo test --locked -p lyrel-runtime --test suite native_ssh -- --ignored --nocapture --test-threads=1
 ```
 
 On Windows, use `pwsh scripts/cargo-windows.ps1 test` with the same remaining arguments. See [testing and verification](/en/developers/testing/) for other targets and prerequisites.
@@ -93,4 +92,4 @@ When you reopen the workbench, Lyrel reattaches to native SSH panes that are sti
 - No `Match`, `canonicalize*`, or GSSAPI directives from `~/.ssh/config`.
 - CA trust for OpenSSH host certificates is not currently supported.
 - Remote workspaces and plain SSH panes have different file and session capabilities; local paths cannot be substituted.
-- Bare native SSH panes do not run a remote `lyrel-server`, so socket-based agent status hooks (see [Status and notifications](/en/agents/status/#installing-the-hooks)), server-side content search, and remote LSP require a [remote workspace](/en/remote/workspaces/). Plain SSH panes rely on shell integration's `OSC 133;C` marks for agent detection.
+- Bare native SSH panes do not run a remote `lyrel-runtime`, so socket-based agent status hooks (see [Status and notifications](/en/agents/status/#installing-the-hooks)), server-side content search, and remote LSP require a [remote workspace](/en/remote/workspaces/). Plain SSH panes rely on shell integration's `OSC 133;C` marks for agent detection.

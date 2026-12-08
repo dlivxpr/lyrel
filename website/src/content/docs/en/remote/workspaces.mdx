@@ -51,19 +51,19 @@ Deleting a profile also removes its keychain credentials and local workspace ent
 Connected entries stop automatic reconnection after disconnecting. Configure the host again to reconnect later.
 
 <a id="keeping-the-server-current"></a>
-## Updating or restarting the remote server
+## Updating or restarting the remote `lyrel-runtime`
 
-When protocols differ, Lyrel offers a matching server update. Installing a new program does not mean the current session has switched to it.
+When protocols differ, Lyrel offers a matching `lyrel-runtime` update. Installing a new binary does not mean the current session has switched to it.
 
 <Aside type="caution">
-**Updating the active server or restarting it ends every shell, agent, and SSH session it owns.** Layout can return, but processes start anew. Take special care when several people share the remote account.
+**Updating the active `lyrel-runtime` or hard-restarting it ends every shell, agent, and SSH session it owns.** Layout can return, but processes start anew. Take special care when several people share the remote account.
 </Aside>
 
 <a id="what-a-remote-pane-cannot-do"></a>
 ## Limitations
 
 - File-tree copying suits small files. Use [SFTP](/en/remote/sftp/), `scp`, or `rsync` for large transfers.
-- Capabilities depend on the remote server version. Missing capabilities prompt for an update rather than falling back to local paths.
+- Capabilities depend on the remote `lyrel-runtime` version. Missing capabilities prompt for an update rather than falling back to local paths.
 - Client-local native SSH panes and remote-workspace panes belong to different machines and are never conflated by equal numeric IDs.
 
 <a id="from-the-cli"></a>
@@ -75,8 +75,8 @@ lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
 lyrel -m devbox new /srv/app --open
 lyrel -m devbox worktree ls --repo /srv/app
-lyrel -m devbox server logs
+lyrel -m devbox runtime logs
 lyrel -m devbox doctor
 ```
 
-`-m` only uses a connection the local daemon **already holds**; it does not dial a new one, and it ignores your local shell's `$LYREL_PANE` and `$LYREL_WS`. Connect to the target through the workspace switcher first; see the [command reference](/en/cli/reference/) for every remote subcommand.
+`-m` only uses a connection the local `lyrel-runtime` **already holds**; it does not dial a new one, and it ignores your local shell's `$LYREL_BLOCK_ID`, `$LYREL_PANE`, and `$LYREL_WS`. Connect to the target through the workspace switcher first; see the [command reference](/en/cli/reference/) for every remote subcommand.

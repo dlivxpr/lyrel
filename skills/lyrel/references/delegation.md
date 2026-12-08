@@ -1,101 +1,112 @@
 <a id="delegating-work-to-another-coding-agent"></a>
 # 将工作委派给另一个编程智能体
 
-窗格中的工作智能体是一个真实的智能体会话，用户可以观察、中断并接管它——这正是窗格优于 API 调用的地方。本操作指南按顺序介绍一次委派的完整流程：
+## 概览
 
-1. [提供工作场所](#1-a-place-to-work)——独立的工作树和工作区
-2. [交付任务](#2-handing-over-the-task)——使用交互模式，在提示词中约定交付要求
-3. [确认已经启动](#3-prove-it-started)——已启动的工作智能体实际上没有运行的三种隐蔽情况
-4. [等待并照看](#4-wait-and-babysit)——状态、`--changed`、回应提示
-5. [通过 git 收集成果](#5-collect-through-git-not-the-screen)——屏幕用于诊断，不是交付物
-6. [清理](#6-clean-up)
+在 Lyrel 独立工作区或窗格中运行外部编程智能体，可以让用户随时观察、审阅、中断并接管真实 TUI 会话；同时通过 **Inbox 优先协作**、**双栈状态与 `OSC 7577` 恢复机制** 以及 **Git 工作树隔离**，保证多智能体并行开发安全、可追溯且不互相覆盖。
 
-[并行分派](#running-several-workers)建立在相同的六个步骤之上，每个工作智能体都分别执行这些步骤。
+完整委派流程分为六个阶段：
+
+1. [隔离工作场所](#1-a-place-to-work) — 独立 Git worktree 与工作区
+2. [交付任务与权限边界](#2-handing-over-the-task) — 优先 Inbox / 确认交互入口与作用域
+3. [确认启动与双栈恢复机制](#3-prove-it-started) — 核对进程、钩子与 `OSC 7577` 签名恢复
+4. [等待与照看循环](#4-wait-and-babysit) — 任务代次、`--changed` 与人工接管边界
+5. [基于 Git 与补丁审批收集成果](#5-collect-through-git-not-the-screen) — 以仓库差异为唯一交付依据
+6. [清理与多 Worker 星形编排](#6-clean-up) — 回收临时工作区与工作树
+
+---
 
 <a id="1-a-place-to-work"></a>
-## 1. 提供工作场所
+## 1. 隔离工作场所
 
-写入文件的外部工作智能体使用独立 Git worktree 和分支，避免交叉改动与用户正在编辑的检出目录。
+写入文件的外部工作智能体必须运行在独立的 Git worktree 与分支上，避免与用户当前检出目录或其他 worker 产生交叉修改：
 
 ```bash
 REPO=/path/to/repo
 WT=/tmp/agent-wt/parser-tests
 git -C "$REPO" worktree add "$WT" -b agent/parser-tests
+
+# 一次创建独立工作区与首窗格，同时拿到工作区 UUID 与 %PANE
 read -r WS PANE < <(lyrel new --json "$WT" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], "%%%d" % d["pane"])')
+
+# 记录派发前的基线提交，便于第 5 步精确核对差异
+BASE=$(git -C "$WT" rev-parse HEAD)
 ```
 
-新建独立 Lyrel 工作区可保持用户原来的窗格布局。短时且需要观看的任务可以拆分自有窗格。只读任务可共享检出目录。用户要求共享写入同一检出目录时，先说明互相覆盖的风险并核对在途改动。
+- 独立工作区不会破坏用户当前窗口的分屏布局；需要让用户实时观看时可加 `--open`。
+- 只读调研任务可共享检出目录；若用户明确要求共享同一写目录，须先说明覆盖风险并核对未提交改动。
+
+---
 
 <a id="2-handing-over-the-task"></a>
-## 2. 交付任务
+## 2. 交付任务与权限边界
 
-使用智能体产品已确认的原生交互入口，便于用户观察、接管和追问。查阅[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/#which-agents)确认对应产品的投递方式。管道模式或 `-p` 可能不保留交互界面。投递失败时保留错误和任务内容。
+1. **优先使用结构化 Inbox**：若目标智能体已接入 `lyrel mcp` 或定期读取本 Block 收件箱，优先通过 `lyrel inbox deliver "$BLOCK_ID" ... --kind task` 下发任务，不向 PTY 强行注入按键。
+2. **原生交互入口投递**：若目标智能体需要经原生 TUI 接收任务，先启动其交互入口（参考[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/#which-agents)），不要用会丢失交互界面的 `-p`/纯管道模式。
+3. **检查括号粘贴与 PTY 授权**：
+   - 发送多行任务前，用 `lyrel procs "$PANE" --json` 确认 `context.bracketed_paste` 为 `true`。
+   - 将任务写入临时文件，使用 `lyrel send "$PANE" --stdin --paste < "$TASK_FILE"`（若连接受作用域限制，需提供用户签发的 `--pty-token` 或经控制端交互确认的 `--confirm-id`）。
+   - 核对任务完整到达输入框后再单独执行 `lyrel send "$PANE" --enter` 提交。
+4. **提示词中写明两项硬约束**：
+   - **交付约定**：明确在当前分支通过 Git 提交或工作树差异交付，并记录实际运行的验证命令与结果。
+   - **安全边界**：明确修改范围、禁止 `git push` 或破坏性清理，并约定遇到超出授权的决定时停下等待确认。
 
-在独立窗格里先启动交互入口，确认该入口就绪，再输入任务。投递多行前，用 `lyrel procs "$PANE" --json` 确认 `context.bracketed_paste` 为 `true`。将任务写入本次专用的文件后，用 `lyrel send "$PANE" --stdin --paste < "$TASK_FILE"` 发送。确认任务完整到达输入框后再提交。没有括号粘贴支持时，使用该产品已确认的投递方式。
-
-每个任务提示词都应包含两项内容：
-
-- **交付约定**。约定用 Git 工作树的差异交付。在用户授权提交时，指定当前分支和需要记录的验证，收集该分支的提交。参见[第 5 步](#5-collect-through-git-not-the-screen)。
-- **边界**。传递任务范围、禁止推送、删除权限和验收要求。外部会话需要显式交接。
+---
 
 <a id="3-prove-it-started"></a>
-## 3. 确认已经启动
+## 3. 确认启动与双栈状态 / `OSC 7577` 恢复机制
 
-刚刚启动的工作智能体可能因三种相互独立的原因而悄无声息地没有运行，以下检查可以分别发现它们：
+刚派发后，以下三类静默故障须逐一排除：
 
-| 故障 | 你看到的现象 | 检查方法 |
+| 故障现象 | 排查方式 | 处理建议 |
 |---|---|---|
-| 新 shell 吞掉 Enter | 启动命令仍完整停在提示符 | `lyrel capture "$PANE" --plain --tail 3` 核对后才补按 Enter |
-| `lyrel agents` 状态陈旧 | 列表仍显示旧的 `working` 或 `done` | 对照窗格和本轮产出 |
-| `lyrel procs` 无结果 | 进程树信息不足 | 核对 hook、窗格和本轮产出 |
+| 新 shell 初始化吞掉 Enter | `lyrel capture "$PANE" --plain --tail 3` | 仅当整条启动命令仍停在 shell 提示符时，再补一次 `lyrel send "$PANE" --enter` |
+| `lyrel agents` 状态陈旧 | 对照 `capture --plain --tail 20` 与本轮产物 | 结合屏幕进度和文件变更核验，勿盲信旧状态 |
+| 钩子缺失或过期导致不报状态 | `lyrel doctor --json` 查看 `hooks` 字段 | 提示用户在桌面端「设置 → 集成」安装或刷新钩子 |
 
-首次向新窗格发送启动命令后，确认命令已经离开 shell 提示符，再等待智能体状态。
+### 底层机制：双栈状态上报与 `OSC 7577` 程序恢复
+
+- **状态上报双栈**：受支持智能体的状态钩子优先通过 `lyrel-runtime` 本地端点直接上报（`agent.hook`），在无直连通道时退回到控制终端带内序列（如 `OSC 7501`）。因此不要通过 `capture` 文本里是否出现转义序列来判断智能体是否活跃，应以 `lyrel agents`、`lyrel wait` 与实际画面/产物为准。
+- **双栈 `OSC 7577` 会话恢复协议**：
+  - `lyrel-runtime` 为每个终端窗格注入独立的每窗格密钥（`LYREL_OSC7577_TOKEN`）。
+  - 支持恢复的智能体（如 `pi` 等集成桥接）在持久化会话建立或切换时输出带内 `ESC ] 7577 ; <JSON> BEL`（`op: "set"`，包含 `cwd` 与安全 `argv`），在正常退出时输出 `op: "clear"`。
+  - 每条载荷使用 `HMAC-SHA256`（域分离前缀 `lyrel-osc-7577-v1\0`）认证，并在运行时校验 MAC、进程归属与时间戳重放窗口，防止终端输出中的非受信文本伪造恢复命令。
+  - 若目标进程以非 TUI / RPC 模式运行，桥接不会发出 `OSC 7577`，也不会覆盖正常交互会话的恢复记录。
+
+---
 
 <a id="4-wait-and-babysit"></a>
-## 4. 等待并照看
+## 4. 等待与照看循环
 
 ```bash
-lyrel wait "$PANE" --until waiting,done --changed --timeout 1800
+lyrel wait "$PANE" --until waiting,done --changed --timeout 1800 --json
 ```
 
-<a id="what-the-states-mean"></a>
-### 各状态的含义
+### 状态语义与任务代次
 
-| 状态 | 窗格的情况 |
+| 状态 | 含义 |
 |---|---|
-| `working` | 正在执行一轮任务 |
-| `waiting` | **已停止，需要你介入**——例如权限提示或提问 |
+| `working` | 智能体正在执行当前轮次 |
+| `waiting` | **已暂停等待输入**（权限确认、澄清问题等） |
 | `done` | 已完成本轮任务 |
-| `idle` | 智能体尚未开始一轮任务 |
-| `free` | 进程树或提示符等证据表明窗格已回到空闲 shell |
-| `no-agent` | 没有任何组件在此报告状态——可能是普通 shell，也可能是未安装钩子 |
-| `exit` | 窗格已不存在；无论你是否指定此状态，它都会结束所有等待 |
+| `idle` | 智能体空闲（注意：普通 shell 跑命令时状态是 `no-agent`，等待普通命令完成须用 `free`） |
+| `free` | 进程树与提示符证据表明窗格已回到空闲 shell |
+| `no-agent` | 无智能体状态上报 |
+| `exit` | 窗格已退出（无论是否列入 `--until` 都会结束等待） |
 
-默认值是 `--until waiting,done,exit`，因为这三个状态都表示“又轮到你了”。`idle` 是智能体对*自身*状态的描述——正在运行构建的窗格是 `no-agent`，绝不是 `idle`，因此 `--until idle` 绝不能用于询问“命令是否已经结束”；应使用 `free`。混用智能体状态与 `free` 是安全的：只有在未先匹配到任何具名智能体状态时，才会检查 `free`。
+- `--changed` 结合任务代次与 `(status, activity)` 避免直接命中上一轮遗留的 `done`/`waiting`；若转换发生在首次采样之前，可用无 `--changed` 的 `wait` 或检查 `stale` 字段配合 `capture` 核对。
+- 看到 `waiting` 时先执行 `lyrel capture "$PANE" --plain --tail 20` 读清界面提示：
+  - 在既有授权范围内：按界面要求发送 `--key` 或核对后的回复。
+  - 涉及扩大范围、破坏性操作、凭据或代码审批：把窗格 ID 与当前提示交给用户接管。
+- **识别意外中止的 `working`**：若长时间无进展，抓取末尾 20 行检查输入框上方是否出现 API 断连或速率限制错误；此时交互会话上下文仍然完好，可在确认安全后发送继续指令恢复。
 
-<a id="--changed-on-every-wait-that-follows-a-send"></a>
-### 用 `--changed` 观察首次采样后的变化
-
-`done` 和 `waiting` 是持续状态。`send` 后可用 `--changed` 减少误收上一轮状态，但基线是在 `wait` 首次轮询时取得的 `(status, activity)`。已经发生的转换可能被错过，同一状态内的活动也可能满足变化条件。超时后检查该窗格的当前状态、画面和本轮产出，再决定是否继续等待。首次检查已经启动且只派一轮任务的窗格时，可用普通 `wait` 读取现有状态。
-
-<a id="the-babysit-loop"></a>
-### 照看循环
-
-看到 `waiting` 时先读提示。仅对授权范围内的请求回应。
-
-```bash
-lyrel capture "$PANE" --plain --tail 20
-```
-
-根据实际界面使用 `lyrel send "$PANE" --key KEY` 或发送已核对的文本。需要破坏性操作、扩大范围或提供凭据时，把窗格 ID 和当前请求交给用户接管。若需要中止自己启动的工作智能体，用 `lyrel send "$PANE" --key C-c`。
-
-`wait` 返回 `0` 表示匹配，`124` 表示超时。遇到退出码 `1`，读取 JSON 的 `status`。`exit` 表示窗格先退出，`unknown` 表示等待空闲时缺少判定证据，原因见 `free_unknown`。
+---
 
 <a id="5-collect-through-git-not-the-screen"></a>
-## 5. 通过 git 收集成果，而不是屏幕
+## 5. 基于 Git 与补丁审批收集成果
 
-记录派发时的基线提交 SHA，检查当前分支的提交、差异与未提交文件。
+终端屏幕只用于诊断，交付验收以真实 Git 证据为准：
 
 ```bash
 git -C "$WT" log --oneline "$BASE"..HEAD
@@ -103,50 +114,21 @@ git -C "$WT" diff "$BASE"...HEAD
 git -C "$WT" status --short
 ```
 
-审查实际差异及对应验证。若工作智能体完成却没有提交，检查工作树是否留下改动。可用画面排查失败原因。只有授权覆盖整合操作时才合并。只读任务按事先约定收结果。
+- 核对提交记录、实际差异、未提交文件与测试结果；必要时通过桌面端内容感知 Diff 或补丁审批卡由用户审阅变更。
+- 仅在用户授权整合时才将 worker 分支合并回目标分支。
+
+---
 
 <a id="6-clean-up"></a>
-## 6. 清理
+## 6. 清理与多 Worker 星形编排
 
-先确认清理获准，且临时窗格中没有用户仍需保留的进程。对本次创建的独立工作区用 `lyrel ws rm "$WS"`，拆分得到的工作窗格用 `lyrel pane close "$PANE"`。
-
-用 `git worktree remove "$WT"` 移除干净的工作树。拒绝删除时先检查原因与未提交内容。按授权处理专用分支。删除前确认不会丢失尚未集成的改动。
-
-<a id="running-several-workers"></a>
-## 运行多个工作智能体
-
-对每个 worker 执行同样的隔离和启动检查，分别记录窗格 ID、工作区、工作树和基线 SHA。用有界的 `lyrel wait --json --until waiting,done --timeout SECS` 轮流检查，避免一个窗格拖住全部收集。按实际结果处理。
-
-- `done`：确认本轮产出，收集 Git 证据。
-- `waiting`：读取提示，按授权答复或请用户接管。先核对提示已消失或本轮已有产出，再把该窗格放回检查队列。
-- 超时（124）：检查当前状态及实际进展，稍后再看。持续无进展时诊断并报告用户。
-- 失败（1）：读 JSON 的 `status` 和可选的 `free_unknown`，区分窗格退出和证据不足。
-
-轮流检查时，worker 可能已经完成。读取保留的状态并核对本轮成果。刚回应提示后，短暂等待 `working --changed` 可能错过已经发生的转换。
-
-不要构建这样的协作方式：工作智能体彼此通信，或将各自的分支相互合并。应保持星形拓扑——你分派互不重叠的任务，每个工作智能体交付到自己的分支，所有差异都依次经过你审查。两个工作智能体分支之间涉及多个部分的冲突，由你在合并时解决；这也正是任务一开始就不应重叠的原因。
-
-<a id="when-a-worker-never-moves"></a>
-## 工作智能体始终没有动静时
-
-当 `wait` 超时且状态持续不变时，检查实际窗格内容和错误，再用 `lyrel doctor` 查看状态钩子。钩子可能尚未安装、尚未加载，或上报失败。需要安装时，指引用户打开「设置 → 集成」。
-
-状态钩子通常通过 daemon socket 上报，控制终端只用于回退。`capture` 中是否出现 OSC 777 或 `tool-complete` 无法确认智能体的活性。结合 `lyrel agents` 的状态、末尾画面和本轮可核对的产出判断进展。
-
-<a id="a-stuck-working-can-be-an-aborted-turn"></a>
-### 卡在 `working` 可能是某轮任务意外中止
-
-钩子报告的是每轮任务的边界，因此，如果某一轮因 API 错误、连接中断等原因终止，却没有报告边界，状态就会永远停留在 `working`，而你的 `wait` 会一直等待，无法察觉。实际情况要看屏幕：捕获末尾内容，检查输入框上方是否有错误行（`API Error: Connection closed mid-response` 及类似错误）。
-
-恢复能力正是让工作智能体运行在交互模式中的原因：会话仍在提示符处存活，保留全部上下文以及所有未完成的编辑。告诉它继续工作——
+确认成果已收齐且无用户需保留的进程后执行清理：
 
 ```bash
-lyrel send "$PANE" '你的上一轮因 API 错误而中断。请继续，并按要求完成任务。' --enter
+lyrel ws rm "$WS"              # 关闭本次创建的临时工作区及其窗格
+git -C "$REPO" worktree remove "$WT"
 ```
 
-——然后继续等待。
-
-<a id="tail-enough-lines-to-see-the-spinner"></a>
-### 保留足够多的末尾行，以便看到进度动画
-
-用 `lyrel capture "$PANE" --plain --tail 20` 读取输入框上方的状态、进度或错误。TUI 即便正在工作，底部也可能一直显示输入框。启动阶段看到完整命令停在 shell 提示符，才是检查是否吞掉 Enter 的依据。
+若同时运行多个 worker：
+- 始终采用**星形拓扑**：由协调者分配互不重叠的任务与独立分支，worker 之间不互相合并分支或直接互相注入 PTY。
+- 协调者用有界超时的 `lyrel wait --json --until waiting,done --timeout 60` 轮询各 worker，或让各 worker 完成后统一向协调者 Block 发送 `lyrel inbox deliver` 汇报，再由协调者逐一按 Git 证据验收合并。

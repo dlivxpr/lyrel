@@ -1,3 +1,7 @@
+> **已归档（历史调研与演进方案）**：本文件记录了 Lyrel 从 v0.5.x 单体架构向三层保活运行时收敛期间的调研与设计方案，相关里程碑（M1–M4 及 ADR-0015 规范化收敛）均已完成并合入主线。文中出现的过渡期名称（如 `Lyrel Next`、`lyrel-server`、`lyrel-core`、`lyrel-protocol`）仅作历史背景保留。
+>
+> 最新正式架构说明请查阅官方[项目架构指南](https://dlivxpr.github.io/lyrel/developers/architecture/)（仓库内源文件：[`website/src/content/docs/developers/architecture.mdx`](../../website/src/content/docs/developers/architecture.mdx)）与 [ADR-0015](../adr/0015-canonical-runtime-naming-typed-host-rpc-and-flat-blocks.md)。
+
 # Lyrel Next 现代化终端工作台激进重构方案（二审修订终稿 v3）
 
 **架构总纲**：坚持跨代激进重构路线，打破 `lyrel` 现有历史包袱与局部决策约束，将 Lyrel 从“重型单体桌面壳 + 双端 VT 原始字节回放 + 封闭枚举协议 + 仅容终端的分屏树”彻底升级为**“全平台统一三层保活内核（`lyrel-holder` ↔ `lyrel-runtime` ↔ 薄客户端）+ 单一服务端权威 VT（先以现有 `rio-vt` 首期立柱，再无缝切换净室 `8-byte Cell` 与加密冷历史换出）+ 万物皆 `Block` 的并行多模态画布 + 严格对齐 `TSP v1` 的带内语义表面协议 + 双半区沙箱 Luau 与收件箱优先的多 Agent 编排系统”**。本稿已合入二审契约核验与仓内真实 `lyrel-server` / `rio-vt v0.5.32` 补充实验订正。

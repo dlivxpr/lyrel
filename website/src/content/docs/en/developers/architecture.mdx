@@ -1,158 +1,180 @@
 ---
 title: Architecture
-description: Process boundaries, state ownership, Host abstraction, and recovery.
+description: Three-layer keep-alive runtime, 23-crate layering, state ownership, Host abstraction, and ADR index.
 sidebar:
   order: 2
 ---
 
 import { pushVersion, holderVersion, remoteRuntimeName } from '../../../../lib/documented-protocol.mjs';
 
-Lyrel is a native Rust terminal workbench. The GUI and CLI manage local or remote sessions through an independent Session Daemon; closing a window does not stop processes owned by the daemon.
+Lyrel is a native Rust desktop terminal workbench built with GPUI Kit. Both the desktop client (`lyrel-app`) and the `lyrel` CLI connect as thin clients to **`lyrel-runtime`** (workspace authority, multiplexing, per-Block Inbox, and Host RPC), which supervises dedicated per-terminal **`lyrel-holder`** processes that own the real PTYs. Closing a window or upgrading in place never stops your running jobs.
 
-## Workspace layering
+## Workspace layering (23 crates)
 
-Fourteen crates separate protocol, core, desktop capabilities, and test support:
+The workspace contains 23 crates (root `lyrel` + 22 members under `crates/*`), organized across wire & transport (L0), runtime kernel (L1), host & client (L2), desktop UI (L3), and test support:
 
-| Crate | Primary responsibility |
-|---|---|
-| `lyrel` (`lyrel-app`) | Window composition, tabs, files/SCM, settings, system credentials |
-| `lyrel-ui-base` | Shared desktop configuration, themes, notifications, workspace views, Host scheduling |
-| `lyrel-terminal` | Pane client, terminal input and painting; does not own the authoritative PTY |
-| `lyrel-workbench-editor` | Document lifecycle, format views, Markdown, LSP, draw.io |
-| `lyrel-wire` | L0 pure wire protocol types and version constants (zero platform I/O) |
-| `lyrel-foundation` | Configuration, Git/Worktree, SSH credential naming, and shared primitives |
-| `lyrel-host` | `Host` trait, `LocalHost`, `NextRemoteHost`, read-only SQLite, and remote auto-deployment |
-| `lyrel-runtime` / `lyrel-holder` | Authoritative terminal runtime, compact VT grid, keep-alive Holder, and workspace sync |
-| `lyrel-cli` | The `lyrel` command; production code builds on `lyrel-wire` / `lyrel-client` |
-| `lyrel-document` | GUI-free text codec and `formats` engine |
-| `lyrel-markdown-editor` | Native Markdown `Document` and editing presentation |
-| `lyrel-insights` | Skills, statistics, GitHub, desktop usage data |
-| `lyrel-content-diff` | GPUI-free content-aware diff engine |
-| `lyrel-updater` | Windows/macOS updater and installation plans |
-| `lyrel-test-support` | Shared PTY, protocol, and SSH test fixtures |
+| Layer | Crate | Core responsibility |
+|---|---|---|
+| **L0 Wire & Transport** | `lyrel-wire` | Zero-I/O pure protocol types: `push::VERSION`, `holder::VERSION`, `HostRequest`/`HostResponse`, flat `Block` enum, and single-table `methods!` |
+| **L0 Wire & Transport** | `lyrel-transport` | 11-byte multiplexed framing, local authenticated UDS/loopback transport (`lyrel-local-runtime`), and SSH stream framing |
+| **L0 Foundation** | `lyrel-foundation` | Configuration & `v0.5.x` read-only forward migration, canonical runtime path constants, Git/Worktree, agent hooks, and bundled skill |
+| **L1 Terminal & Surface Kernel** | `lyrel-vt` | Server-side authoritative VT parser and compact cell grid engine |
+| **L1 Terminal & Surface Kernel** | `lyrel-tsp` | In-band `TSP v1` structured surface document tree and Command Lens protocol engine |
+| **L1 Terminal & Surface Kernel** | `lyrel-luau` | Sandboxed Dual-Half Luau plugin runtime (`host.luau` + `window.luau`) |
+| **L1 Runtime & Keep-Alive** | `lyrel-runtime` | Authoritative `WorkspaceLayout`, terminal scheduling, per-Block Inbox, four-scope authorization, Host RPC, and holder supervision |
+| **L1 Runtime & Keep-Alive** | `lyrel-holder` | Dedicated per-terminal PTY holder process, safe-cut checkpoints, and cross-upgrade handoff |
+| **L2 Host & Client** | `lyrel-host` | `Host` trait, `LocalHost`, `RemoteHost`, `RuntimeDeployer`, SQLite, and native backends (gated by `native-backends`) |
+| **L2 Host & Client** | `lyrel-client` | Multiplexed `push` protocol client (`PushClient`) and flow-controlled `BULK` file write pipeline |
+| **L2 Host & Client** | `lyrel-sftp` | Pure Rust SFTP file browsing and transfer backend |
+| **L2 Host & Client** | `lyrel-conpty` | Windows redistributable ConPTY manifest verification and absolute-path loading |
+| **L2 CLI & Documents** | `lyrel-cli` | `lyrel` CLI and zero-port stdio `lyrel mcp`; reuses `lyrel-host` with `default-features = false` |
+| **L2 CLI & Documents** | `lyrel-document` | GUI-free text codec and `formats` engine (PDF/EPUB/SQLite/structured views) |
+| **L2 CLI & Documents** | `lyrel-content-diff` | GPUI-free Tree-sitter Content-Aware Diff engine |
+| **L2 CLI & Documents** | `lyrel-insights` | Agent skills, usage statistics, host metrics, and GitHub panel data |
+| **L3 Desktop Shell & UI** | `lyrel` (`lyrel-app`) | Desktop window assembly, single-track `BlockView`, client-local `DraftStore`, settings, and OS credentials |
+| **L3 Desktop Shell & UI** | `lyrel-ui-base` | Shared desktop config, themes, notifications, strip-header constants, and Host dispatch |
+| **L3 Desktop Shell & UI** | `lyrel-terminal` | Thin terminal client, `TerminalView`, and single `TerminalElement` paint pipeline |
+| **L3 Desktop Shell & UI** | `lyrel-workbench-editor` | Document lifecycle, `DocumentBufferGroup`, LSP, and SVG/HTML/draw.io views |
+| **L3 Desktop Shell & UI** | `lyrel-markdown-editor` | Native Markdown `Document` and live/source editor presentation |
+| **L3 Desktop Shell & UI** | `lyrel-updater` | Windows/macOS updater helper, versioned install plan, and package integrity checks |
+| **Test Support** | `lyrel-test-support` | GPUI-free real PTY, protocol, SSH, and graphics test fixtures |
 
-Key boundaries: protocol/core do not depend on GPUI; the CLI does not link SSH, Tokio, SQLite, or PTY engines; terminal and workbench editor remain independent. Seven desktop packages build only on Windows/macOS, while Linux selects headless packages.
+Key dependency-firewall boundaries (enforced by `.github/scripts/workspace-graph.cjs`):
 
-## Processes and connections
+- `lyrel-wire` never depends on `lyrel-foundation` or any platform I/O crate;
+- `lyrel-cli` reuses `RemoteHost` from `lyrel-host` with `default-features = false` and is strictly barred from transitive edges to `tokio`, `russh`, `rusqlite`, `lyrel-conpty`, `lyrel-sftp`, `rio-vt`, or L1 kernel crates;
+- `lyrel-terminal` and `lyrel-workbench-editor` do not depend on each other;
+- The seven desktop crates (`lyrel`, `lyrel-ui-base`, `lyrel-terminal`, `lyrel-workbench-editor`, `lyrel-markdown-editor`, `lyrel-content-diff`, `lyrel-updater`) build on Windows/macOS only; Linux builds the remaining 16 headless/shared crates.
+
+## Process and connection topology
+
+### Local three-layer keep-alive & direct SSH terminals
 
 ```mermaid
 flowchart LR
-    GUI[lyrel-app] <-->|control / pane| Local[Local daemon]
-    CLI[lyrel CLI] <-->|control / pane| Local
-    Local <-->|SSH / WSL stdio| Bridge[lyrel-server bridge]
-    Bridge <-->|control / pane| Remote[Remote daemon]
-    Local --> PTY[Local PTY and programs]
-    Remote --> RPTY[Remote PTY, files, Git]
+    GUI[lyrel-app desktop client] <-->|push v4 multiplexed| Runtime[Local lyrel-runtime]
+    CLI[lyrel CLI / lyrel mcp] <-->|push v4 multiplexed| Runtime
+    Runtime <-->|holder v2| Holder[Local lyrel-holder pool]
+    Holder --> PTY[Local PTY & child processes]
+    Runtime -.->|Direct SSH channel| DirectSSH[Remote host without runtime]
 ```
 
-The remote daemon owns remote-workspace sessions; the stdio bridge is only a connection process. A native SSH pane does not require a server on the remote host, while a remote workspace does.
+### Managed remote workspaces & multi-client roaming
+
+```mermaid
+flowchart LR
+    GUI1[Client A: lyrel-app] <-->|push v4 over SSH| RemoteRT[Remote lyrel-runtime]
+    GUI2[Client B: lyrel-app / CLI] <-->|push v4 over SSH| RemoteRT
+    RemoteRT <-->|holder v2| RemoteHolder[Remote lyrel-holder pool]
+    RemoteHolder --> RPTY[Remote PTY, worktrees & agents]
+    RemoteRT --> RHost[Remote files, Git & Host RPC]
+```
+
+Local and managed remote workspaces each belong to the `lyrel-runtime` running on their host. Direct SSH terminals require nothing installed on the remote host and drain cleanly in the previous runtime during planned upgrades; managed remote workspaces run `lyrel-runtime` + `lyrel-holder` remotely and support multi-client roaming.
 
 <a id="state-ownership"></a>
-## Modules and state ownership
+## Module and state ownership
 
 | State | Owner | Boundary |
 |---|---|---|
-| Machine, workspace, tab, and pane records | Daemon `MachineStore` | Sole transaction and persistence authority |
-| PTY, SSH channel, history, and images | Daemon pane | Owns real processes and session resources |
-| Client machine mirror | GUI `MachineMirrors` | Replays local writes during pulls; stale snapshots cannot overwrite newer operations |
-| Layout and visible presentation | Window tab/pane state | PiP and parking do not delete logical sessions |
-| File tree and SCM | Window capability modules | Results validate Host instance and target identity |
-| Documents and saving | `EditorPanelState` / `EditorBuffers` | Load, save, and resolve conflicts by Host and document identity |
-| Terminal client | `RemoteTerminal` / `TerminalView` | Derived display state does not replace the daemon |
-| Settings and credentials | Desktop settings window | Credentials stay in secure system storage, not the server |
+| Workspace canvas `WorkspaceLayout` & `Block` tree | Host `lyrel-runtime` | Single `layout_rev` transaction and `op_id` receipt authority |
+| Terminal PTY, scrollback checkpoints & graphics state | `lyrel-holder` + `lyrel-runtime` | Owns real processes and authoritative VT grid across upgrades |
+| Unsaved drafts (including untitled `CodeBlock`/`MarkdownBlock`) | Desktop client `DraftStore` | Isolated locally per `(WorkspaceId, BlockId)`; never broadcast in `WorkspaceLayout` |
+| Focus, scroll position & view folding | Per-window `BlockView` | Independent per roaming client |
+| Per-Block Inbox & PTY injection tokens | `lyrel-runtime` | Bounded FIFO queues and four-scope authorization gates |
+| File tree, SCM & Host I/O | `Host` / `RemoteHost` | Remote writes stream through `StartSave + BULK + FinishSave` |
+| Document buffers & save state | `lyrel-workbench-editor` (`DocumentBufferGroup`) | Commits `path: Some(...)` via `MutateWorkspace` on first save and migrates draft keys |
+| Terminal client rendering | `lyrel-terminal` (`TerminalView` / `TerminalElement`) | Consumes incremental grid and `TSP v1` surfaces; never replaces authoritative VT |
+| Settings & SSH credentials | Desktop settings & OS credential store | Passwords and key passphrases never enter config files or remote runtimes |
 
 <a id="host-boundary"></a>
 ## Host and thread boundaries
 
-A workspace path belongs to its machine. File, Git, search, watch, and process operations must use `Host`/`SharedHost`; never interpret a remote path through the local filesystem.
+Workspace paths belong to their host. File, Git, search, watch, and process operations must go through `Host` / `SharedHost` rather than interpreting remote paths against the local filesystem.
 
-The GUI schedules blocking Host work through `HostOps`. The daemon uses std threads/channels, and the SSH engine has its own Tokio runtime. Do not perform blocking I/O on the UI thread or conflate these execution environments.
-
-Async results must validate target identity and connection generation. After reconnecting, a late result from the old Host instance cannot overwrite the new state.
+The GUI dispatches blocking Host work off the UI thread via `HostOps`; `lyrel-runtime` coordinates with `lyrel-holder` over dedicated channels, and the SSH engine runs on its own async runtime. Async completions always validate target identity and connection generation so stale results after reconnect cannot overwrite newer state.
 
 <a id="ipc"></a>
 ## Two IPC protocols
 
 | Protocol | Current version | Purpose |
 |---|---:|---|
-| push | {pushVersion} | Multiplexed control, display, event, surface, and workspace streams between clients and `lyrel-runtime` |
-| holder | {holderVersion} | Private PTY ownership and planned handover protocol between `lyrel-runtime` and `lyrel-holder` |
+| push | {pushVersion} | 11-byte multiplexed control, grid, event, `TSP`, and workspace stream between clients and `lyrel-runtime` |
+| holder | {holderVersion} | Private PTY ownership, checkpoint, and planned handoff protocol between `lyrel-runtime` and `lyrel-holder` |
 
-The current remote runtime binary is <code>{remoteRuntimeName}</code> (paired with <code>lyrel-holder</code>). App versions and wire protocol versions evolve independently. See the [protocol reference](/en/developers/protocol/#current-versions) for negotiation and the Windows filename.
-
-Adding or removing control wire variants requires a `CONTROL_VERSION` bump; ignorable fields use feature negotiation. A pane negotiates version and graphics capacity before creating or attaching a session. Workspace takeover and pane input control are separate permissions; observers are always read-only.
+The current remote runtime executable is <code>{remoteRuntimeName}</code> (paired with <code>lyrel-holder</code>). Application versions and wire versions evolve independently. See [Protocol & IPC](/en/developers/protocol/#current-versions) for negotiation rules, scope mapping, and Windows filenames.
 
 <a id="terminal-data-flow"></a>
-## Terminal output and painting
+## Terminal output and rendering
 
-1. The daemon reads ordered output from the PTY or SSH channel and maintains text, geometry, modes, and graphics.
-2. A new client receives a consistent replay baseline before live output.
-3. Client reader/writer components handle ordered streams and input backpressure.
-4. `TerminalView` manages interaction and lifecycle; `TerminalElement` owns the sole painting pipeline.
-5. Hidden panes continue consuming necessary state without triggering full-window paints for ordinary output.
-
-Synchronized updates delay desktop publication, not daemon parsing or protocol replies. Text and graphics resources are bounded; desktop caches never become a second session authority.
+1. `lyrel-holder` owns the PTY (or `lyrel-runtime` holds a direct SSH channel) and streams raw bytes in order.
+2. `lyrel-runtime` runs authoritative `lyrel-vt` and `lyrel-tsp` parsing, maintaining logical line anchors, geometry generations, and flow surfaces.
+3. Newly attached clients receive a consistent viewport and history baseline before switching to live incremental `push` updates.
+4. `TerminalView` handles input and backpressure; `TerminalElement` is the single GPUI paint pipeline. Hidden panes maintain required state without triggering full-window repaints.
 
 <a id="async-lifecycle"></a>
-## Creation, reconnects, and invalidation
+## Creation, reconnect, and invalidation
 
-- A creation result must still belong to the original workspace and connecting slot.
-- Attach-only attaches to the original pane; a dropped stream does not prove the pane exited.
-- Connection replacement retires the old reader/decoder before accepting its successor.
-- Automatic reconnect does not seize another client's workspace; explicit takeover and automatic recovery have different permissions.
-- New local operations take precedence over stale snapshots returned by a pull.
+- Workspace mutations submit an `op_id` and `expected_layout_rev`; clients can query stored receipts by `op_id` after reconnecting.
+- Stream disconnect does not mean a terminal exited; reconnecting reattaches the original `Block` and `TerminalId`.
+- Geometry generations bind terminal control ownership and grid dimensions so coordinate-sensitive mouse events cannot be misdelivered during resize or control handoff.
 
 <a id="persistence"></a>
 ## Persistence and recovery
 
-| Data | Location / owner | Boundary |
+| Data | Location / Owner | Boundary |
 |---|---|---|
-| Configuration and secret-free SSH profiles | Instance configuration directory | System credentials are not serialized into the machine tree |
-| Machine tree and layouts | Daemon `machine.json` | Restored records do not revive exited processes |
-| Client views and windows | `views.json`, `window.json` | Do not replace the machine tree |
-| Bounded terminal text | Daemon replay and `scrollback/` | Live attachment and post-restart recovery are different paths |
-| Images | Live daemon session resources | No new image disk persistence |
+| Config & secret-free SSH profiles | Canonical config dir (`lyrel` / portable `data`) | Read-only forward migration for `v0.5.x` configs/data; secrets stay in OS keychains |
+| Runtime endpoint & draining state | `{config}/runtime/runtime-endpoint.json` & `runtime-draining.json` | Overridable via `LYREL_RUNTIME_STATE_DIR` |
+| Workspace layout & terminal checkpoints | `lyrel-runtime` state storage | Planned upgrades hand off live `lyrel-holder` processes at safe cuts; cold restarts respawn shells |
+| Unsaved document drafts | Client-local `DraftStore` | Isolated per client instance; excluded from cross-client layout frames |
 
-Reconnecting after closing the GUI preserves the original session. After the daemon stops, shells are recreated. Agent resume is a separate capability and does not mean the original process survived.
+Reopening the GUI reattaches surviving sessions without interruption. On Windows, versioned `runtime/{version}/` directories enable keep-alive upgrades and clean draining of legacy direct SSH connections.
 
-## Editor and agents
+## Editors, single-track `BlockView`, and agents
 
-Plain text and Markdown use native views; draw.io uses a pinned offline WebView engine. The workbench owns Host/path, dirty state, saving, and conflicts, while the Markdown editor owns the document and editing presentation. Live/source share text and undo history; MDX is source-only.
+Code files, untitled drafts, and Markdown documents all render through the single-track workspace `BlockView` (the legacy separate document column has been removed). New untitled buffers open as `CodeBlock` or `MarkdownBlock` with `path: None`, keep unsaved text in client-local `DraftStore`, and record `path: Some(saved_path)` via `MutateWorkspace` upon Save / Save As.
 
-Coding agents run their native TUI in a real PTY. Status hooks, history, resume/fork, and initial-task delivery are separate capabilities; recognizing a command name does not imply they all work.
+Coding agents run directly inside native PTYs without TUI wrapping, collaborating primarily through per-Block Inboxes and four-scope `lyrel mcp`.
 
 <a id="file-capability-design"></a>
 ## File capabilities
 
-The workbench owns document identity, Host/path, opening, dirty state, saving, and conflicts. Format engines parse, project, and locally edit content without directly operating the file tree or bypassing Host saves.
-
-Large files use bounded, version-aware reads and independent transfer budgets; bytes from different versions cannot be combined into a successful original. SQLite runs restricted read-only queries on the owning Host rather than downloading an entire remote database. See [supported formats](/en/window/side-panel/#file-format-plan) for product scope and limits.
+The workbench owns document identity, Host/path, open, dirty, save, and conflict handling. `BlockView::Code` reads files once through the shared Workbench surface, and remote writes stream through `StartSave` → `16 KiB` windowed `BULK` chunks → `FinishSave` with atomic replacement and SHA-256 verification. See [supported formats](/en/window/side-panel/#file-format-plan).
 
 <a id="file-source-reuse"></a>
 ## Upstream source reuse
 
-Third-party Rust dependencies use official registries by default, not Git dependencies, custom paths, or `[patch]`. Approved pinned source exceptions are limited to:
+Third-party Rust dependencies come from the official crates registry only—no Git dependencies, custom paths, or `[patch]` overrides. Approved pinned source exceptions are limited to:
 
-- Zorite MIT editor/bidi from #236 and ratex GUI from #241;
-- The pinned Glim MIT and Zorite MIT `gpui-pdf` format modules listed for #279.
+- #236 Zorite MIT editor/bidi and #241 ratex GUI;
+- #279 pinned Glim MIT and Zorite MIT `gpui-pdf` format modules.
 
-Per-file sources, original hashes, licenses, and local adaptations live in each module's `UPSTREAM.toml`, crate notices, and root `LICENSE`. This does not extend to GPL application code or unlisted resources.
+Per-file origins, digests, licenses, and local adaptations are recorded in each module's `UPSTREAM.toml`, crate notices, and root `LICENSE`. Do not extend reuse to GPL/AGPL code or unlisted sources.
 
-## Changing and verifying code
+## Where to edit and how to verify
 
-Change the domain owner first, then adapt consumers; do not duplicate the implementation at another entry point. Host errors use `io::Result`, binary boundaries use `anyhow`, and GUI failures use the shared Host scheduling and notification path.
-
-Match verification to the changed boundary: core/server/CLI exercise their real paths, while GUI behavior also requires real-window observation. Record Windows, macOS, Linux headless, and real SSH results separately rather than substituting one for another.
+Change the domain owner first, then adapt consumers—never duplicate logic across entry points. Host errors use `io::Result`; binary boundaries use `anyhow`. Verify at the boundary matching your change, recording Windows, macOS, Linux headless, and real SSH results separately.
 
 <a id="spec-258-acceptance"></a>
-Historical candidate test counts, screenshots, and unverified items remain in their original issues/PRs. They are not repeated here or presented as fresh verification of current source.
+Historical candidate test counts, screenshots, and unverified combinations stay in their originating issues/PRs rather than being restated here as current verification claims.
 
-## Related architecture decisions
+## Architecture Decision Records (ADR 0001–0015)
 
-- [ADR 0001: IME and blur](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
-- [ADR 0002: HTML loopback preview](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
-- [ADR 0003: Structured source](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
-- [ADR 0004: LSP and instant navigation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
-- [ADR 0005: GitHub Pages documentation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+- [ADR 0001: IME composition & blur policy](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
+- [ADR 0002: HTML preview via Host loopback server](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
+- [ADR 0003: Structured source on code editor](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
+- [ADR 0004: LSP with instant navigation fallback](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
+- [ADR 0005: GitHub Pages docs with Astro Starlight](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+- [ADR 0006: Protocol versioning & additive feature negotiation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md)
+- [ADR 0007: Session lifecycle, hibernation, undo close & idle reclamation](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md)
+- [ADR 0008: Viewport-first sequence & multi-client control ownership](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md)
+- [ADR 0009: Multiplexed wire protocol & local workspace authority](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0009-next-v3-wire-and-local-workspace-authority.md)
+- [ADR 0010: `TSP v1` isolation & Command Lens unification](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0010-tsp-isolation-and-command-lens-unification.md)
+- [ADR 0011: Inbox-first agent orchestration & Dual-Half Luau](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0011-inbox-first-agent-orchestration-and-dual-half-luau.md)
+- [ADR 0012: AST Content-Aware Diff, Patch Approval Cards & client rendering](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0012-ast-diff-patch-approval-and-client-side-rendering.md)
+- [ADR 0013: Multimodal Blocks & multi-client roaming](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0013-m4-block-envelope-compatibility-and-multi-client-roaming.md)
+- [ADR 0014: Legacy crate retirement via Foundation & Host split](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0014-legacy-crate-retirement-via-foundation-and-host-split.md)
+- [ADR 0015: Canonical runtime naming, typed Host RPC & flat Blocks](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0015-canonical-runtime-naming-typed-host-rpc-and-flat-blocks.md)
 
-See [building and development](/en/developers/building/) and [testing and verification](/en/developers/testing/) for commands.
+See [Building & Development](/en/developers/building/) and [Testing & Verification](/en/developers/testing/) for build and test entry points.

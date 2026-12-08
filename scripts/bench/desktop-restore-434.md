@@ -52,10 +52,10 @@ node scripts/bench/desktop-restore-434.mjs --app target/release/lyrel-app.exe --
 
 ## 启动隔离边界
 
-- GUI 通过 `--config-dir` 启动和派生 daemon，CLI 通过子进程的 `LYREL_CONFIG_DIR` 定位本轮实例。实例目录持有 IPC、锁、布局、历史、日志和更新状态。旧机器树的迁移也只会看到本轮的 `HOME`／`XDG_DATA_HOME` 或 `LOCALAPPDATA`。见 [`spawn_detached`](../../crates/lyrel-protocol/src/daemon/spawn.rs#L1340) 和 [`adopt_legacy_data_dir`](../../crates/lyrel-protocol/src/core/machine/paths.rs#L85)。
-- Release 保留启动时的 hook 检查。它只刷新已发现的过期 hook。空的 `agent_launch` 与隔离的 `HOME`／`USERPROFILE`、`LOCALAPPDATA`、`XDG_CONFIG_HOME` 使 Pi、OMP、Kimi、Hermes、OpenCode 和 Antigravity 只探查新建目录。Windows 重新读取注册表中的 pane 环境时，本轮配置中的隔离目录优先。真实 Bash 使用夹具的 rc 与 Readline 配置，`-p` 阻止导入环境中的 Shell 函数和启动脚本。见 [`refresh_hooks_at_launch`](../../crates/lyrel-protocol/src/core/agent_hooks.rs#L824)、[`agent_home`](../../crates/lyrel-protocol/src/core/agent_hooks/launch_scope.rs#L76) 和 [`merge_environment`](../../crates/lyrel-core/src/daemon/windows_env.rs#L85)。
+- GUI 通过 `--config-dir` 启动和派生 `lyrel-runtime`，CLI 通过子进程的 `LYREL_CONFIG_DIR` 定位本轮实例。实例目录持有 `{config}/runtime` 端点、锁、布局、历史、日志和更新状态。旧数据目录的只读前向迁移也只会看到本轮的 `HOME`／`XDG_DATA_HOME` 或 `LOCALAPPDATA`（见 `crates/lyrel-foundation/` 路径与迁移模块）。
+- Release 保留启动时的 hook 检查。它只刷新已发现的过期 hook。空的 `agent_launch` 与隔离的 `HOME`／`USERPROFILE`、`LOCALAPPDATA`、`XDG_CONFIG_HOME` 使 Pi、OMP、Kimi、Hermes、OpenCode 和 Antigravity 只探查新建目录。Windows 重新读取注册表中的 pane 环境时，本轮配置中的隔离目录优先。真实 Bash 使用夹具的 rc 与 Readline 配置，`-p` 阻止导入环境中的 Shell 函数和启动脚本（见 `crates/lyrel-foundation/src/core/agent_hooks/` 与 `crates/lyrel-runtime/`）。
 - Windows 的 AUMID 是进程级标记。原始 Cargo 产物走跳过 Start Menu 快捷方式写入的分支。Explorer 菜单标签只允许真实 Windows Roaming AppData 下的默认实例写入，独立的 `--config-dir` 由此跳过 `HKCU` 写入。CLI 安装和更新检查在配置中禁用。更新启动清理仍会运行。脚本拒绝安装标记和 `.app` 内的产物，并将 Windows 交互用户进程的临时目录指向本轮目录。见 [`decide_with`](../../crates/lyrel-terminal/src/aumid.rs#L167)、[`refresh_labels`](../../src/core/explorer_context_menu.rs#L362) 和 [`stage_roots`](../../src/core/update.rs#L1052)。
-- macOS GUI 会在可见窗口前探测账户数据库中的登录 Shell 来补充 `PATH`。脚本只接受系统 `/bin/zsh` 或 `/bin/bash`，并为子进程设置隔离的 `HOME` 和 `ZDOTDIR`。系统级启动脚本仍会运行，包括 zsh 的 `/etc/zshenv` 或 Bash 的 `/etc/profile`。如有自定义脚本，请先核对其写入目标。若它会写入实际用户配置或无法核实，请在独立的原生 macOS 环境运行。见 [`enrich_path_from_login_shell`](../../src/lib.rs#L511) 和 [`login_shell`](../../crates/lyrel-protocol/src/core/shells.rs#L242)。
+- macOS GUI 会在可见窗口前探测账户数据库中的登录 Shell 来补充 `PATH`。脚本只接受系统 `/bin/zsh` 或 `/bin/bash`，并为子进程设置隔离的 `HOME` 和 `ZDOTDIR`。系统级启动脚本仍会运行，包括 zsh 的 `/etc/zshenv` 或 Bash 的 `/etc/profile`。如有自定义脚本，请先核对其写入目标。若它会写入实际用户配置或无法核实，请在独立的原生 macOS 环境运行（见 `src/lib.rs` 与 `crates/lyrel-foundation/src/core/shells.rs`）。
 
 ## 采样与判读
 

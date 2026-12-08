@@ -1,6 +1,6 @@
 ---
 title: 协议与 IPC
-description: control 与 pane 两套协议的版本演进、feature 协商、远端 SSH／stdio 桥接与安装核验。
+description: push 与 holder 线缆协议、11 字节多路复用、强类型 Host RPC、BULK 写入与四重权限模型。
 sidebar:
   order: 5
 ---
@@ -8,89 +8,63 @@ sidebar:
 import { Aside } from '@astrojs/starlight/components';
 import { pushVersion, holderVersion, remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 
-GUI、CLI 与 `lyrel-runtime` 之间经 `lyrel-wire` 通信。修改线缆协议前必须先读 [`crates/lyrel-wire/src/push.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/push.rs) 与 [`crates/lyrel-wire/src/holder.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/holder.rs)。进程拓扑与状态归属见[项目架构](/developers/architecture/)。
+GUI（`lyrel-app`）、CLI（`lyrel`）、`lyrel-runtime` 与 `lyrel-holder` 之间统一通过零 I/O 的 L0 包 `lyrel-wire` 通信。修改线缆协议前请先阅读 [`crates/lyrel-wire/src/push.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/push.rs)、[`crates/lyrel-wire/src/holder.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/holder.rs) 与 [`crates/lyrel-wire/src/host.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/host.rs)。进程拓扑与状态归属见[项目架构](/developers/architecture/)。
 
 <a id="current-versions"></a>
 ## 两套协议、三个版本标识
 
-应用版本、push 协议版本和 holder 协议版本是三个独立标识；更名或发版不重置协议版本。
+应用版本、`push` 协议版本和 `holder` 协议版本是三个独立标识；应用发版不重置线缆协议版本。
 
 | 协议 | 源码常量 | 当前版本 | 协商时机 |
 | --- | --- | ---: | --- |
-| push | `push.rs` 的 `VERSION` | {pushVersion} | 客户端连接时通过 `Hello { capabilities }` 协商（兼容 `VERSION_V3 = 3` 回退） |
+| push | `push.rs` 的 `VERSION` | {pushVersion} | 客户端连接时通过 `Hello { version, capabilities }` 严格校验当前版本 |
 | holder | `holder.rs` 的 `VERSION` | {holderVersion} | `lyrel-runtime` 启动或计划交接认领 `lyrel-holder` 时校验 |
 
-传输层：本地使用经认证的 loopback 多路复用通道，远端经 SSH 通道转发同一字节流。
+传输层：本地使用经认证的 UDS / 回环通道（域标识 `lyrel-local-runtime`，端点文件 `{config}/runtime/runtime-endpoint.json`）；远端通过 SSH 通道复用同一 11 字节帧头字节流。
 
 远端运行时二进制为 <code>{remoteRuntimeName}</code>，Windows 上为 <code>{remoteRuntimeName + '.exe'}</code>（配套 <code>lyrel-holder</code>）。
 
-## 版本演进规则
+## 11 字节多路复用与流控
 
-**提升 `CONTROL_VERSION` 的时机**：增删 `ControlRequest`、`ReplyOk` 或 `ControlEvent` 的 wire 变体。对端从未见过的请求不是可忽略字段——帧解码失败会让整个 read loop 掉线（表现为远程工作区打开无标签页、git 详情永不填充），所以 dialect 不匹配必须在握手时拒绝，而不是带病运行。
+`lyrel-transport` 在单条连接上复用控制、终端网格增量、事件、`TSP v1` 表面与大块传输（`BULK`）：
 
-**feature 协商只覆盖可安全忽略的内容**：已解码消息上新增的字段，或对端可以安全跳过的能力。control 的 `feature` 模块（`control.rs`）与 pane 的 `FEATURE_*` 常量（`protocol.rs`）是全部能力名；缺少某能力的 peer 永远不会收到对应请求，调用方看到 `Unsupported` 而不是假结果。
-
-规则要点：
-
-- 版本号只前进不后退。v8 已部署后 v9 撤回其消息，编号也不回到 7——回退的编号不再是身份而是巧合，握手无法区分两个方向（v9 注释）。
-- 不改消息也可以提升版本：v7、v10 只为让「拒绝旧 dialect」的路径和远端二进制替换可以被触发。
-- pane 协议的可忽略新增走 feature 门控，不提升 `PROTOCOL_VERSION`；破坏性变化（如 v19 的 iTerm2 目标像素）必须提版本，否则旧客户端会静默画出不同尺寸。
-- 不兼容的 pane 连接不能先启动 shell 再报告错误。
+- **严格握手与能力协商**：`push` 协议只前进不回退；不兼容版本在握手阶段即被拒绝（不先启动 shell 再报错），可忽略的增量能力通过 `capabilities` 集合协商，缺失能力的对端返回 `Unsupported`。
+- **自适应窗口与 `BULK` 通道**：文件写入与大块传输走独立的流控 `BULK` 帧，避免大文件传输阻塞交互按键与终端渲染。
+- **单表自描述目录（`methods!`）**：`lyrel-wire::methods::METHODS` 以单一编译期表驱动 `lyrel api list/describe`、OpenRPC 导出以及 `lyrel mcp` 工具清单，保证文档、CLI、MCP 与运行时校验永不漂移。
 
 <Aside type="note">
-pane 能力以实际协商为准：不能用本机 build 的 feature 列表代替远端 endpoint 的保证，也不自动替换 server 或终止 pane。GUI 在创建 shell 前显示版本拒绝。历史示例：`pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`。
+协议能力以握手阶段实际协商结果为准：客户端不会假设远端运行时具备本机编译期的全部能力，也不在版本不匹配时静默降级或强行终止远端会话。
 </Aside>
 
-## control feature 一览
+## 强类型 Host RPC 与 Fail-Closed 权限映射
 
-`control.rs` 的 `feature` 模块当前定义的能力名（按引入顺序节选）：
+`Command::Host` 使用强类型 `HostRequest` / `HostResponse`（DTO 全部位于 L0 `lyrel-wire::host` 并由 `lyrel-foundation::host` 重导出），取消了非类型化字符串/JSON 分发与 Base64 内联写盘：
 
-| feature | 能力 |
-| --- | --- |
-| `control`、`host-rpc` | 基础 control 通道与 Host RPC |
-| `machine-tree`、`stdio-bridge` | 机器树同步、stdio 桥接 |
-| `host-read-link-v1` | 原始符号链接／junction 目标读取 |
-| `host-file-range-v1` | 版本化分段读取（`OpenRead`／`ReadChunk`／`CloseRead`） |
-| `sqlite-browse-v1` | 只读 SQLite 浏览 |
-| `git-blob-v1` | 有界单版本 Git 文件读取（Content-Aware Diff） |
-| `host-metrics-v1`、`host-network-metrics-v1`、`lyrel-usage-v1` | 整机指标、网络速率与 daemon 用量 |
-| `disk-usage-v1` | 目录用量扫描 |
-| `pane-procs`、`pane-end-process` | pane 进程／端口查询与验证后的进程终止 |
-| `tab-hibernate`、`closed-tabs` | 标签页休眠、最近关闭标签页 |
-| `content-search` | 文件内容搜索 |
-| `session-operations-v1`、`session-batch-v1` | 会话操作与有界批量执行 |
-| `agent-environment`、`agent-state-age`、`hermes-history-v1`、`hermes-statistics-v1`、`opencode-statistics-v1`、`antigravity-v1` | agent 环境、状态时长与各家历史／统计 |
-| `preview-html-v1` | `PreviewOpen` 接受工作区 HTML 路径 |
-| `lsp-process-v1` | 受控 Host stdio 子进程与可执行文件解析（v25，ADR-0003） |
-| `host-procs-v1` | 整机进程列表与验证后的单进程终止（v26） |
-| `gui-open-remote-v1` | 远端无 GUI 时由本机桌面 GUI 打开 `lyrel -m <machine> new --open` 创建的工作区（v26） |
-| `host-copy-v1` | 服务端同机文件／目录树复制，保留权限位（v29，`CopyPath`） |
-| `host-file-write-v1` | 分段流式写入，解除单帧上限（v29，`OpenWrite`／`WriteChunk`／`CommitWrite`／`CancelWrite`） |
+- **编译期穷举作用域映射**：`HostRequest::required_scope() -> PermissionScope` 无通配符回退，将所有请求严格映射到 `read_status`、`deliver_inbox`、`mutate_workspace`、`inject_pty` 之一。
+- **Git 权限收紧（Fail-Closed）**：
+  - 携带命令执行型标志（`-c`、`--config-env`、`--exec-path`、`--upload-pack`、`--receive-pack`）的 `HostRequest::Git` 必须拒绝或要求 `inject_pty` 作用域；
+  - `read_status` 仅允许严格无副作用的只读 Git 子命令白名单（`status`、`diff`、`log`、`show`、`rev-parse`、`ls-files`、`for-each-ref`、`cat-file`、`worktree list` 与只读 `branch` 查询）；
+  - 一切变更类 Git 子命令（如 `add`、`commit`、`checkout`、`reset`、`stash`、`clean`、`worktree add/remove` 等）均要求 `mutate_workspace`。
+- **流式文件写入**：`RemoteHost::write_file` 与条件写入统一通过 `PushClient` 的 `StartSave`（`Baseline::Overwrite` 或 `Baseline::Expected`）→ `16 KiB` 窗口 `BULK` 分块 → `FinishSave` 管道完成，复用原子临时文件替换、SHA-256 校验与 `RUNTIME_STAGING_BYTES` 背压。
 
-pane 侧能力名（`protocol.rs` 的 `FEATURE_*` 常量）包括：`pane-owner`、`spawn-claim`、`agent-results`、`agent-requests`、`agent-state-age`、`resize-echo`、`xtgettcap-owner`、`static-sixel`、`restore-scrollback`、`conpty`、`handoff`、`update-server`、`glyph-registry`、`glyph-state`、`glyph-support`、`pane-colors`、`program-status`、`validated-titles`、`observer-replay-end`。每个常量的注释说明缺少它时客户端必须怎样降级——例如未见 `static-sixel` 时不得在 DA1 应答中广告 Sixel，未见 `glyph-support` 时 `q`／`s` 保持静默。
+## 扁平一等 `Block` 与工作区幂等变更
 
-## dialect 拒绝与远端更新
+工作区画布中的 `Block` 直接序列化为扁平带标签枚举：
 
-control 握手拒绝形如 `control peer (build <peer>) speaks control v<N>, this build speaks v<M>`；`is_dialect_refusal`／`parse_dialect_refusal` 解析该形状，GUI 据此显示可停驻的提示条与 Update Server 按钮。判断函数与解析函数必须保持同一形状——一个消息携带标记却以别的形状出现，会被停驻后按原始协议措辞展示。
+- 内置变体：`terminal`、`remote`、`diff`、`code`、`markdown`、`document`、`webview`、`plugin`；
+- 向前兼容：反序列化未识别的未来类型时回退为 `Block::Unknown`，不再使用双重转义封装。
+- 未命名代码与 Markdown 块使用 `path: None`，其未保存正文保存在客户端本地 `DraftStore`（按 `(WorkspaceId, BlockId)` 索引），绝不进入跨端 `WorkspaceLayout` 广播帧。
+- 所有 `WorkspaceMutation` 均携带 `op_id` 与 `expected_layout_rev`，运行时保留布局操作回执供断线重连后查询。
 
-远端安装先核对目标平台、安装许可、资产来源、SHA-256 与实际协议，再发布程序。缺包、校验或协议失败不回退其他产品的资产，也不静默忽略功能；`update-server` feature 表示对端 router 理解「即使已有同 dialect server 也替换它」的路由动作。
+## 远端 SSH 复用与 `lyrel-holder` 计划交接
 
-## 远端 SSH／stdio 桥接
+- **远端托管**：桌面端通过 `RuntimeDeployer` 核验目标平台、资产来源与 SHA-256 后部署 `lyrel-runtime-{os}-{arch}[-musl].zip`（含 `lyrel-runtime` 与 `lyrel-holder`）；缺少官方资产时直接报错，不回退第三方源。
+- **计划升级保活**：升级时新版本 `lyrel-runtime` 通过 `holder` 协议认领安全切点检查点并接管存活的 `lyrel-holder` 终端；旧版本保留 `runtime-draining.json` 直至既有裸 SSH 连接自然排空。
+- **CLI 远端路由**：`lyrel -m <machine>` 复用本机 `lyrel-runtime` 既有链路，不自行建立新的 SSH 连接。
 
-- Unix 的 control 路径优先尝试 SSH `direct-streamlocal`，不可用时执行 `--stdio`；Unix 的 `--stdio` 也可在当前进程直接服务 Host 请求。
-- Windows 的 stdio 入口只做桥接；`--stdio --pane` 在两类平台都转接到 pane daemon。
-- stdio bridge 与持久 daemon 是不同生命周期：一次 SSH exec／stdio 进程退出不等于远端会话结束。
-- `lyrel-server` 的入口契约：`--daemon` 常驻服务，`--stdio [--serve|--bridge]` 承载单条 control 连接，`--stdio --pane` 转接 pane，`--stop` 请求运行中的 daemon 退出。
-- CLI 的 `-m` 复用本地 daemon 已连接的机器路由，不自行建立新的 SSH 连接。
+## 修改协议的检查清单
 
-## 工作区附着与 pane 控制权
-
-工作区附着与 pane 输入控制权是不同层级。 工作区接管更新机器记录与 live attachment registry；pane 的控制器可以输入，observer 始终只读。 替换控制器不移除 observer；慢 observer 的独立背压不能阻塞控制器输出。
-
-## 修改 IPC 的检查清单
-
-1. 读 `control.rs`／`protocol.rs` 顶部版本史，确认改动属于「提版本」还是「feature 协商」。
-2. 增删 wire 变体：提升对应版本常量，并在常量注释中续写版本史（沿用现有格式）。
-3. 可忽略字段：新增 feature 名，保证缺能力的 peer 收到 `Unsupported` 而非假结果。
-4. pane 版本另行处理：可忽略新增用 feature 门控，破坏性变化提升 `PROTOCOL_VERSION`。
-5. 运行 `cargo t-protocol`（Windows：`pwsh scripts/cargo-windows.ps1 t-protocol`）与受影响的 core／server／CLI 用例；协议修改会触发桌面、Linux headless 和 server 产物验证，见[测试与验证](/developers/testing/)。
+1. 先阅读 `crates/lyrel-wire/src/push.rs`、`holder.rs` 与 `host.rs`，确认改动属于「提升协议版本」还是「可忽略的 capability 协商」。
+2. 新增 Host RPC 或 `methods!` 条目时，必须在 `HostRequest::required_scope()` / `METHODS` 中显式声明精确的 `PermissionScope`（禁止通配符放宽）。
+3. 变更线缆版本常量时，核对 `website` 构建验证器对 `push::VERSION` 与 `holder::VERSION` 的自动校验。
+4. 运行 `lyrel-wire`、`lyrel-transport`、`lyrel-client`、`lyrel-host`、`lyrel-runtime` 与 `lyrel-cli` 受影响测试套件，见[测试与验证](/developers/testing/)。

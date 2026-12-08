@@ -87,8 +87,8 @@ If an old version's bundled updater already reported `codesign did not report a 
 manually install the full fixed package from this project's releases page once; editing the source does not replace the old helper already installed.
 Do not strip signatures, bypass the checksum, or replace individual executables. For the difference between requirements and ad-hoc, see
 [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements).
-When the protocol is compatible, the new GUI reuses the local server so shells keep running across the update; when the protocol is incompatible,
-it explicitly asks whether to keep or restart the server.
+When the protocol is compatible, the new GUI reuses the local `lyrel-runtime` so shells keep running across the update; when the protocol is incompatible,
+it explicitly asks whether to keep or restart `lyrel-runtime`.
 
 </details>
 <details>
@@ -98,7 +98,7 @@ Automatic updates recognize the markers, updater, and directory permissions of I
 `.lyrel-inno-install` must be `inno-v1` and `.lyrel-portable` must be `portable-v1`;
 if both exist or the content is invalid, automatic install is refused rather than guessing the installation form. The installer uses the dedicated AppId
 `{E57DD2B4-E65D-4F13-9E2E-8D929125780A}` and does not recognize old products' install registrations.
-Windows cannot replace a running daemon image, so an update stops this product's services first and explains the impact before user confirmation.
+Windows desktop packages install `lyrel-runtime.exe` and `lyrel-holder.exe` under versioned `runtime/{version}/` directories to support keep-alive upgrades and clean handoff; when an older layout cannot replace a running binary in place, the update stops this product's services first and explains the impact before user confirmation.
 An all-users install may require UAC elevation; layouts that cannot be safely identified or replaced keep the manual install entry.
 The Windows desktop package installs the paired runtime and MIT notice into `conpty/<ConPTY package version>/`.
 A directory is reused when digests match; a runtime version change writes a new directory. After installation, lyrel renames DLLs sitting in the
@@ -123,10 +123,10 @@ a lyrel backup from an interrupted replacement is never discarded as if the upda
 
 ## Release assets and verification prerequisites
 
-For desktop packages, exact platform/architecture suffixes, the WSL server layout, and the manual build entry points, see
+For desktop packages, exact platform/architecture suffixes, the WSL `lyrel-runtime` layout, and the manual build entry points, see
 [Installation and manual packaging](/en/getting-started/installation/#manual-packaging-in-a-dedicated-worktree). Every stable release uses one unified version and ships
 `checksums.txt`, whose lines are a SHA-256 and a bare asset file name.
-macOS updates select the ZIP; Windows selects Setup or the portable ZIP by installation form; there is no Linux desktop package or AppImage update. Installing and verifying the Linux remote server, and the Windows bundled WSL server, are unaffected.
+macOS updates select the ZIP; Windows selects Setup or the portable ZIP by installation form; there is no Linux desktop package or AppImage update. Installing and verifying the Linux remote `lyrel-runtime`, and the Windows bundled WSL `lyrel-runtime`, are unaffected.
 When the exact package or checksum entry is missing, or verification fails, no replacement is performed.
 
 ### macOS signing and notarization status
@@ -176,7 +176,7 @@ The offline ConPTY preparation command on Windows is `pwsh scripts/prepare-conpt
    For example, on Windows configure the fixture shell as `{"program":"cmd.exe","args":["/D"]}` and type `for %I in (OK) do @echo LYREL448_7621%I`.
    On macOS, type `printf '%s%s\n' LYREL448_7621 OK`. Both check for the complete standalone result line `LYREL448_7621OK`, excluding the input echo.
    Re-resolve the pane with `ws tree` and keep the capture as supporting evidence. A successful Windows replacement stops the daemon; acceptance is the original layout and history restored into a new shell.
-   macOS's compatible update and pre-replacement failure recovery should preserve the original shell. When a sample ends, close the fixture GUI and run `lyrel server stop` with the same config,
+   macOS's compatible update and pre-replacement failure recovery should preserve the original shell. When a sample ends, close the fixture GUI and run `lyrel runtime stop` with the same config,
    keep the evidence, and clean up the directories this sample created.
 
 The table's arguments are positional; quote paths containing spaces as single arguments. The replacement commands both append `--config-dir <config> --result-file <outcome.json>`.
@@ -189,9 +189,9 @@ The table's arguments are positional; quote paths containing spaces as single ar
 The timing points are: starting package verification/installation, first usable shell shown, preflight start, replacement helper launch, helper exit, and the reopened window showing the new command's result. Alternate baseline and candidate on the same reserved hardware, recording each stage's duration, sample counts, run-to-run variance, and the CPU time and peak memory of the GUI, daemon, updater, and related child processes.
 
 <a id="the-background-server-is-still-running-build"></a>
-## The background server is still running an old build
+## The background `lyrel-runtime` is still running an old build
 
-After the GUI updates, panes may still be served by the previously started server. Settings shows its build.
+After the GUI updates, panes may still be served by the previously started `lyrel-runtime`. Settings shows its build.
 
 <a id="proxies"></a>
 ## Proxies

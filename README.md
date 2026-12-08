@@ -27,13 +27,14 @@ A desktop terminal workbench built with Rust and GPUI Kit, with persistent sessi
 
 ## What you can do
 
-The desktop app and the `lyrel` CLI connect to the same **Session Daemon**. The daemon owns the shells and panes, so closing the window doesn't stop your work.
+Lyrel uses a three-layer runtime architecture: **clients** (`lyrel-app` desktop GUI and `lyrel` CLI) connect to **`lyrel-runtime`** (workspace authority, multiplexing, Inbox, and Host RPC), which supervises per-terminal **`lyrel-holder`** processes that own the PTYs. Closing a window or upgrading the app never interrupts your running shells.
 
-- **Pick up where you left off.** Builds, SSH connections, and coding agents keep running. Reopen Lyrel to reattach to the same panes. See [Core concepts](https://dlivxpr.github.io/lyrel/en/getting-started/concepts/).
-- **See which agent needs you.** Lyrel groups panes by repository, shows their status, and notifies you when an agent needs input. It can resume supported sessions without wrapping the agent's own TUI. See [Coding agents](https://dlivxpr.github.io/lyrel/en/agents/overview/).
-- **Work on a remote machine.** Use the built-in Rust SSH stack to configure hosts, browse files over SFTP, and forward ports. In a [remote workspace](https://dlivxpr.github.io/lyrel/en/remote/workspaces/), files, Git operations, and panes stay on the remote host.
-- **Edit alongside the terminal.** Use history suggestions, annotated Tab completions, multiline input, tabs, splits, and Search Everywhere (`⌘P` / `Ctrl+P`). The side panel gives you a file tree, Git changes, content-aware diffs, worktrees, and a native Markdown editor.
-- **Drive panes from scripts.** Open a pane, send input, capture its screen, or wait for a state change with the [`lyrel` CLI](https://dlivxpr.github.io/lyrel/en/cli/).
+- **Multimodal `Block` workspaces & multi-client roaming.** Workspaces organize terminals, code, Markdown, Content-Aware Diffs, documents, webviews, and plugin blocks on a shared canvas. Multiple windows or devices can attach to the same managed remote workspace simultaneously while keeping focus, scroll position, and unsaved drafts client-local. See [Core concepts](https://dlivxpr.github.io/lyrel/en/getting-started/concepts/).
+- **`TSP v1` surfaces & Command Lenses.** In-band `TSP v1` lets terminal programs draw structured inline, screen, and flow surfaces anchored to logical lines; Command Lenses automatically fold simple command output into structured views with zero-copy switching back to raw terminal cells.
+- **Content-Aware Diffs & Patch Approval Cards.** Review structural code changes side by side or approve agent-proposed file patches inline via baseline-fingerprinted Patch Approval Cards that verify the file has not changed on disk before applying once.
+- **Agent Inbox, native status tracking & four-scope `lyrel mcp`.** Coding agents run directly in regular PTYs with external status tracking, session history, and resume support. Inter-agent coordination defaults to non-intrusive per-Block Inbox queues and a zero-port stdio `lyrel mcp` server governed by four explicit permission scopes (`read_status`, `deliver_inbox`, `mutate_workspace`, `inject_pty`). See [Coding agents](https://dlivxpr.github.io/lyrel/en/agents/overview/) and [CLI](https://dlivxpr.github.io/lyrel/en/cli/).
+- **Declarative window layouts, Dual-Half `Luau` plugins & `--safe-mode`.** Customize top-level window slots with JSON layouts and sandboxed Dual-Half `Luau` plugins (`host.luau` + `window.luau`), with `--safe-mode` always available to fall back to the built-in default layout without overwriting user config.
+- **Native remote development.** Built-in Rust SSH, SFTP, port forwarding, and [managed remote workspaces](https://dlivxpr.github.io/lyrel/en/remote/workspaces/) keep files, Git operations, and terminal holders on the remote host.
 
 ## Installation
 
@@ -43,9 +44,9 @@ Download a stable build and its `checksums.txt` from [GitHub Releases](https://g
 | --- | --- | --- |
 | **macOS** (Apple Silicon) | `…-macos-arm64.dmg` | Requires macOS 15+. No Intel build. Check the release notes for signing and notarization status. |
 | **Windows** (x86_64) | `…-setup.exe` or portable ZIP | Unsigned. The side-panel browser and draw.io require the system WebView2 Runtime. |
-| **Linux** | `lyrel-server` / `lyrel` CLI | Headless only. Linux can host remote workspaces over SSH; there is no desktop GUI. |
+| **Linux** | `lyrel-runtime` / `lyrel-holder` / `lyrel` CLI | Headless only. Linux can host managed remote workspaces over SSH; there is no desktop GUI. |
 
-**Upgrading from v0.5.x on Windows.** The in-app update and installer replacement stop the legacy daemon and end its running terminals. To keep a job running, extract the portable ZIP to a separate folder or run `setup.exe /SIDE-BY-SIDE=1`. Keep the old copy installed. In Next, use **File → Legacy sessions** to see a surviving terminal, then choose **Take control** to type in it. For a legacy installation using its own `data` folder, set `LYREL_LEGACY_DIR` to that folder before launching Next.
+**Keep-alive upgrades & `v0.5.x` migration.** On Windows, Lyrel installs versioned runtime helpers under `runtime/{version}/` so in-place upgrades can hand off active `lyrel-holder` terminals without killing running jobs (and drain direct SSH sessions cleanly in the previous runtime). Upgrading from `v0.5.x` automatically performs a read-only forward migration of existing configuration and data directories into the canonical `lyrel` (or portable `data`) layout.
 
 See the [installation guide](https://dlivxpr.github.io/lyrel/en/getting-started/installation/) for setup and permissions, or [build Lyrel from source](https://dlivxpr.github.io/lyrel/en/developers/building/).
 

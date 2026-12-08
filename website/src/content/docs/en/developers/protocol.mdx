@@ -1,6 +1,6 @@
 ---
 title: Protocol & IPC
-description: Versioning of the control and pane protocols, feature negotiation, the remote SSH/stdio bridge, and install verification.
+description: push and holder wire protocols, 11-byte multiplexing, typed Host RPC, BULK writes, and four-scope authorization.
 sidebar:
   order: 5
 ---
@@ -8,89 +8,63 @@ sidebar:
 import { Aside } from '@astrojs/starlight/components';
 import { pushVersion, holderVersion, remoteRuntimeName } from '../../../../lib/documented-protocol.mjs';
 
-The GUI, the CLI, and `lyrel-runtime` communicate through `lyrel-wire`. Before changing wire types, read [`crates/lyrel-wire/src/push.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/push.rs) and [`crates/lyrel-wire/src/holder.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/holder.rs). For process topology and state ownership, see [Architecture](/en/developers/architecture/).
+The GUI (`lyrel-app`), the CLI (`lyrel`), `lyrel-runtime`, and `lyrel-holder` communicate through the zero-I/O L0 crate `lyrel-wire`. Before changing wire types, read [`crates/lyrel-wire/src/push.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/push.rs), [`crates/lyrel-wire/src/holder.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/holder.rs), and [`crates/lyrel-wire/src/host.rs`](https://github.com/dlivxpr/lyrel/blob/main/crates/lyrel-wire/src/host.rs). For process topology and state ownership, see [Architecture](/en/developers/architecture/).
 
 <a id="current-versions"></a>
 ## Two protocols, three version identifiers
 
-The application version, the push version, and the holder version are three independent identifiers; rebranding or releasing does not reset protocol versions.
+Application version, `push` protocol version, and `holder` protocol version evolve independently; releasing a new app version does not reset wire versions.
 
-| Protocol | Source constant | Current | When negotiated |
+| Protocol | Source constant | Current version | When negotiated |
 | --- | --- | ---: | --- |
-| push | `VERSION` in `push.rs` | {pushVersion} | Negotiated via `Hello { capabilities }` on connect (with `VERSION_V3 = 3` fallback) |
-| holder | `VERSION` in `holder.rs` | {holderVersion} | Verified when `lyrel-runtime` spawns or claims a `lyrel-holder` during planned handover |
+| push | `VERSION` in `push.rs` | {pushVersion} | Strictly verified during client `Hello { version, capabilities }` handshake |
+| holder | `VERSION` in `holder.rs` | {holderVersion} | Verified when `lyrel-runtime` spawns or adopts a `lyrel-holder` during planned handoff |
 
-Transports: local sessions use an authenticated loopback multiplexed stream, and remote sessions tunnel the same byte stream over SSH.
+Transport: locally over authenticated UDS / loopback (domain tag `lyrel-local-runtime`, endpoint file `{config}/runtime/runtime-endpoint.json`); remotely over an SSH stream carrying the same 11-byte framed protocol.
 
 The remote runtime binary is <code>{remoteRuntimeName}</code>, or <code>{remoteRuntimeName + '.exe'}</code> on Windows (paired with <code>lyrel-holder</code>).
 
-## Versioning rules
+## 11-byte multiplexing and flow control
 
-**When to bump `CONTROL_VERSION`**: adding or removing a wire variant of `ControlRequest`, `ReplyOk`, or `ControlEvent`. A request the peer has never heard of is not an ignorable field — the frame fails to decode and the read loop that failed on it takes the whole link down (a remote workspace opens with no tabs, a git detail pane never fills), so a dialect mismatch must be refused at the handshake rather than run degraded.
+`lyrel-transport` multiplexes control RPCs, terminal grid deltas, events, `TSP v1` surfaces, and bulk transfers (`BULK`) over a single stream:
 
-**Feature negotiation covers only what is safely ignorable**: a field added to a message the peer already decodes, or a capability the peer can safely skip. The control `feature` module (in `control.rs`) and the pane `FEATURE_*` constants (in `protocol.rs`) are the complete capability names; a peer lacking a capability is never sent the corresponding request, and the caller sees `Unsupported` instead of a fake result.
-
-Key points:
-
-- Version numbers only move forward. After v8 shipped, v9 took its messages back out, but the number did not return to 7 — a number that moves backwards stops being an identity and becomes a coincidence the handshake cannot disambiguate (the v9 comment).
-- A version can move without any message changing: v7 and v10 exist so the dialect-refusal path and the remote binary replacement can be exercised at all.
-- Safely ignorable pane additions are gated on features without bumping `PROTOCOL_VERSION`; breaking changes (such as v19's exact iTerm2 destination pixels) must bump the version, or an old client would silently paint a different size.
-- An incompatible pane connection must not start a shell first and report the error afterwards.
+- **Strict handshake & additive capabilities**: Wire versions only move forward. Incompatible versions are rejected at handshake time before starting any shell; ignorable additive capabilities are negotiated via `capabilities`, with missing peer capabilities returning `Unsupported`.
+- **Adaptive window & `BULK` channel**: File writes and large transfers use flow-controlled `BULK` frames so bulk I/O never stalls interactive typing or screen updates.
+- **Single-table self-describing catalog (`methods!`)**: `lyrel-wire::methods::METHODS` drives `lyrel api list/describe`, OpenRPC export, and `lyrel mcp` tool schemas from one compile-time table.
 
 <Aside type="note">
-Pane capabilities come from the actual negotiation. The GUI shows the version refusal before creating a shell and leaves the server and existing panes running. Historical example from an earlier build: `pane peer (build 0.3.4) speaks protocol v18, this build speaks v19; update lyrel or lyrel-server`.
+Capabilities are always determined by the live handshake: clients never assume a remote runtime supports every locally compiled capability, and version mismatches never silently downgrade or kill remote sessions.
 </Aside>
 
-## Control features at a glance
+## Typed Host RPC & fail-closed permission mapping
 
-Capability names currently defined in `control.rs`'s `feature` module (selected, in introduction order):
+`Command::Host` uses strongly typed `HostRequest` / `HostResponse` (DTOs live in L0 `lyrel-wire::host` and are re-exported by `lyrel-foundation::host`), eliminating untyped string/JSON dispatch and inline Base64 file writes:
 
-| feature | Capability |
-| --- | --- |
-| `control`, `host-rpc` | The base control channel and Host RPC |
-| `machine-tree`, `stdio-bridge` | Machine-tree sync, stdio bridging |
-| `host-read-link-v1` | Raw symbolic-link/junction target reads |
-| `host-file-range-v1` | Versioned segmented reads (`OpenRead`/`ReadChunk`/`CloseRead`) |
-| `sqlite-browse-v1` | Read-only SQLite browsing |
-| `git-blob-v1` | Bounded single-revision Git file reads (Content-Aware Diff) |
-| `host-metrics-v1`, `host-network-metrics-v1`, `lyrel-usage-v1` | Whole-host metrics, network rates, and daemon usage |
-| `disk-usage-v1` | Directory usage scans |
-| `pane-procs`, `pane-end-process` | Pane process/port queries and verified process termination |
-| `tab-hibernate`, `closed-tabs` | Tab hibernation, recently closed tabs |
-| `content-search` | Find-in-files content search |
-| `session-operations-v1`, `session-batch-v1` | Session operations and bounded batch execution |
-| `agent-environment`, `agent-state-age`, `hermes-history-v1`, `hermes-statistics-v1`, `opencode-statistics-v1`, `antigravity-v1` | Agent environment, state age, and per-agent history/statistics |
-| `preview-html-v1` | `PreviewOpen` accepting workspace HTML paths |
-| `lsp-process-v1` | Controlled Host stdio child processes and executable resolution (v25, ADR-0003) |
-| `host-procs-v1` | Whole-host process listing and verified single-process termination (v26) |
-| `gui-open-remote-v1` | Local desktop GUI handoff for `lyrel -m <machine> new --open` when no remote GUI is running (v26) |
-| `host-copy-v1` | Server-side same-host file/directory copy preserving permission bits (v29, `CopyPath`) |
-| `host-file-write-v1` | Chunked streaming file writes beyond the single-frame cap (v29, `OpenWrite`/`WriteChunk`/`CommitWrite`/`CancelWrite`) |
+- **Exhaustive compile-time scope mapping**: `HostRequest::required_scope() -> PermissionScope` has no wildcard fallback and maps every request to `read_status`, `deliver_inbox`, `mutate_workspace`, or `inject_pty`.
+- **Fail-closed Git hardening**:
+  - `HostRequest::Git` arguments containing command-executing flags (`-c`, `--config-env`, `--exec-path`, `--upload-pack`, `--receive-pack`) are rejected or require `inject_pty`;
+  - `read_status` permits only a strict side-effect-free read-only Git subcommand allowlist (`status`, `diff`, `log`, `show`, `rev-parse`, `ls-files`, `for-each-ref`, `cat-file`, `worktree list`, and read-only `branch` listing);
+  - All mutating Git subcommands (`add`, `commit`, `checkout`, `reset`, `stash`, `clean`, `worktree add/remove`, etc.) require `mutate_workspace`.
+- **Streaming `BULK` file writes**: `RemoteHost::write_file` and conditional document saves stream over `PushClient`'s `StartSave` (`Baseline::Overwrite` or `Baseline::Expected`) → `16 KiB` windowed `BULK` chunks → `FinishSave`, reusing atomic temp-file commits, SHA-256 verification, and `RUNTIME_STAGING_BYTES` backpressure.
 
-The pane-side capability names (the `FEATURE_*` constants in `protocol.rs`) are: `pane-owner`, `spawn-claim`, `agent-results`, `agent-requests`, `agent-state-age`, `resize-echo`, `xtgettcap-owner`, `static-sixel`, `restore-scrollback`, `conpty`, `handoff`, `update-server`, `glyph-registry`, `glyph-state`, `glyph-support`, `pane-colors`, `program-status`, `validated-titles`, `observer-replay-end`. Each constant's comment states how a client must degrade when the feature is absent — for example, a client that does not see `static-sixel` must not advertise Sixel in its DA1 answer, and without `glyph-support` the `q`/`s` probes stay silent.
+## Flat first-class `Block` & idempotent workspace mutations
 
-## Dialect refusal and remote updates
+Workspace canvas `Block` items serialize directly as a flat tagged enum:
 
-A control handshake refusal reads `control peer (build <peer>) speaks control v<N>, this build speaks v<M>`; `is_dialect_refusal`/`parse_dialect_refusal` parse exactly that shape, and the GUI shows a parkable notice strip with an Update Server button from it. The predicate and the parser must keep the same shape — a message carrying the marker in some other shape would be parked on and then displayed as the raw protocol wording it was supposed to replace.
+- First-class variants: `terminal`, `remote`, `diff`, `code`, `markdown`, `document`, `webview`, `plugin`;
+- Forward compatibility: unrecognized future types deserialize into `Block::Unknown` without double-escaped JSON envelopes.
+- Untitled code and Markdown blocks use `path: None`; unsaved content stays in client-local `DraftStore` keyed by `(WorkspaceId, BlockId)` and never enters `WorkspaceLayout` broadcasts.
+- Every `WorkspaceMutation` carries an `op_id` and `expected_layout_rev`, with receipts retained for post-reconnect lookup.
 
-A remote install verifies the target platform, the install license, the asset source, the SHA-256, and the actual protocol before publishing the program. A missing package, a failed check, or a protocol failure never falls back to another product's assets or silently ignores features; the `update-server` feature means the peer's router understands the "replace the server even when one speaking our dialect is already there" route action.
+## Remote SSH multiplexing & `lyrel-holder` handoff
 
-## The remote SSH/stdio bridge
+- **Managed deployment**: `RuntimeDeployer` verifies target platform, official release origin, and SHA-256 before deploying `lyrel-runtime-{os}-{arch}[-musl].zip` (`lyrel-runtime` + `lyrel-holder`), failing closed if official assets are missing.
+- **Keep-alive upgrades**: During planned upgrades, the new `lyrel-runtime` adopts live `lyrel-holder` processes at safe-cut checkpoints while the previous runtime keeps `runtime-draining.json` until existing direct SSH connections drain naturally.
+- **CLI remote routing**: `lyrel -m <machine>` routes through the local `lyrel-runtime`'s existing link and never opens new SSH connections itself.
 
-- Unix control paths try SSH `direct-streamlocal` first and run `--stdio` when it is unavailable; Unix `--stdio` can also serve Host requests in the current process.
-- The Windows stdio entry only bridges; `--stdio --pane` forwards to the pane daemon on both platform families.
-- The stdio bridge and the persistent daemon have different lifetimes: one SSH exec/stdio process exiting does not mean the remote session ended.
-- The `lyrel-server` entry contract: `--daemon` serves until killed, `--stdio [--serve|--bridge]` carries one control connection on stdin/stdout, `--stdio --pane` forwards to the pane daemon, and `--stop` asks the running daemon to shut down.
-- The CLI's `-m` reuses machine routes the local daemon already connected; it never opens its own SSH connection.
+## Checklist for protocol changes
 
-## Workspace attachment vs. pane control
-
-Workspace attachment and pane input control are different levels. A workspace takeover updates the machine record and the live attachment registry; a pane's controller can type, while observers stay read-only. Replacing the controller does not remove observers, and a slow observer's independent backpressure must not block the controller's output.
-
-## IPC change checklist
-
-1. Read the version histories at the top of `control.rs`/`protocol.rs` and decide whether the change is a "version bump" or a "feature negotiation".
-2. Adding/removing a wire variant: bump the corresponding version constant and continue the version history in the constant's comment (following the existing format).
-3. Ignorable fields: add a feature name and guarantee that a peer without the capability gets `Unsupported`, not a fake result.
-4. Handle the pane version separately: gate ignorable additions on features; bump `PROTOCOL_VERSION` for breaking changes.
-5. Run `cargo t-protocol` (Windows: `pwsh scripts/cargo-windows.ps1 t-protocol`) plus the affected core/server/CLI cases; protocol changes trigger desktop, Linux headless, and server artifact verification — see [Testing & Verification](/en/developers/testing/).
+1. Read `crates/lyrel-wire/src/push.rs`, `holder.rs`, and `host.rs` to decide whether a change requires bumping a wire version or adding an additive capability.
+2. When adding a Host RPC or `methods!` entry, declare its exact `PermissionScope` explicitly (no wildcard relaxation).
+3. If a wire version constant changes, verify the website static build check against `push::VERSION` and `holder::VERSION`.
+4. Run the affected suites across `lyrel-wire`, `lyrel-transport`, `lyrel-client`, `lyrel-host`, `lyrel-runtime`, and `lyrel-cli`; see [Testing & Verification](/en/developers/testing/).

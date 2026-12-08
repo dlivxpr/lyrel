@@ -91,7 +91,7 @@ Checking `free` adds one polling request. Lyrel only queries whether a pane is i
 <a id="why-changed-matters"></a>
 ### Why `--changed` matters
 
-The state the server holds is a **persistent state, not an event**. `done` stays until the next turn starts; `waiting` stays until the agent acts again.
+The state `lyrel-runtime` holds is a **persistent state, not an event**. `done` stays until the next turn starts; `waiting` stays until the agent acts again.
 
 `--changed` compares the current `(status, activity)` against the values from the first poll. It reduces false positives from the previous turn's state, but if the new state arrives before the first sample, the wait may run to timeout. The activity counter can also change within the same state. Judge progress by combining `stale`, `activity`, and the turn's actual output.
 
@@ -142,9 +142,10 @@ A skill was chosen deliberately over a global instruction: until it is needed, o
   Panes on this machine carry other people's real work, and some of them have other agents executing tasks. Treat anything you did not create as read-only.
 </Aside>
 
+- **Prefer structured coordination channels.** When sending reports to another `Block`, prefer `lyrel inbox deliver` or `lyrel mcp` (default scopes `read_status,deliver_inbox`) over injecting keystrokes into a live terminal.
 - **Never `send` to a pane you did not open.** Check `lyrel agents` first.
 - **Never close a pane, tab, or workspace you did not create.**
-- **Never run `server stop` or `server restart` on your own initiative.** Stopping or restarting in place terminates the sessions that server manages.
+- **Never run `runtime stop` or `runtime restart` on your own initiative.** Stopping or hard-restarting terminates the sessions that runtime manages.
 - **Clean up what you created**—run `lyrel pane close %83` when done.
   An interrupted `run` leaves its pane behind; `lyrel pane ls --all` shows those panes and
   `lyrel pane close --orphans` clears them. That last command is a cleanup tool

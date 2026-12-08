@@ -142,7 +142,7 @@ Fork 按[#386 门禁](/agents/sessions/#antigravity-fork-gate)保持关闭：官
 lyrel **不自动扫描、刷新、卸载或删除名单外智能体的旧 hooks**，也不升级全局程序。需要清理时，由你在目标机器上执行以下人工核对：
 
 1. 先备份具体配置文件，检查你实际使用的 profile／home／配置目录；不要递归扫描或删除整个用户目录。
-2. 只认领命令同时含 `agent-hook <退役 slug>`、且可执行路径确实属于 lyrel 的条目：`lyrel-app`、`lyrel-server` 或 `lyrel-server-c<control>p<pane>`。单独出现 `agent-hook`、`lyrel` 字样或位于类似目录中都不足以证明归属。其他程序的 hooks 不属于 lyrel。
+2. 只认领命令同时含 `agent-hook <退役 slug>`、且可执行路径确实属于 lyrel 的条目：`lyrel-app`、`lyrel-runtime`（或旧版本带 `-c<control>p<pane>` 后缀的运行时二进制）。单独出现 `agent-hook`、`lyrel` 字样或位于类似目录中都不足以证明归属。其他程序的 hooks 不属于 lyrel。
 3. 在共享 JSON hook-map 中只移除核对过的命令对象；同组其他命令、matcher 和设置保留。原来的命名集合只移除确认属于 lyrel 的那一个集合；TOML 只移除核对过的 hook entry／命令，不删除整张配置表。
 4. 独占生成文件或插件目录只有在文件头带 `// lyrel agent-hook <slug>`／`/* lyrel agent-hook <slug>`，或内容中的执行命令确实指向 lyrel 时才可移除；有自定义内容时先逐项核对，不按文件名批量删除。Muse 等已由上游插件管理器登记的项目，请核对安装位置与清单后使用该产品自己的卸载入口。
 5. 核对范围可能包括旧产品的 `.claude`、`.codex`、`.trae/cli`、`.gemini`、`.factory`、`.qwen`、`.qoder`、`.qoder-cn`、`.codebuddy`、`.cursor`、`.empryo`、`.jcode`、`.copilot/hooks`、`.grok/hooks`、`.agents/plugins/lyrel`、`.prime/agent/extensions/lyrel` 和 lyrel 的 `agent-hooks/muse` bundle；这些只是人工定位线索，不代表这些目录全部属于 lyrel。
