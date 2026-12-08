@@ -23,9 +23,7 @@ use lyrel_wire::patch::{
     SensitiveReason, compute_patch_sha256,
 };
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, Terminal};
-use lyrel_wire::workspace::{
-    Axis, Block, DiffBlock, WorkspaceMutation, WorkspaceOp,
-};
+use lyrel_wire::workspace::{Axis, Block, DiffBlock, WorkspaceMutation, WorkspaceOp};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -334,7 +332,10 @@ fn register_diff_block(client: &mut PushClient, path: &str) -> PatchOrigin {
             },
         })
         .expect("register diff block");
-    assert_eq!(receipt.outcome, lyrel_wire::workspace::ReceiptOutcome::Applied);
+    assert_eq!(
+        receipt.outcome,
+        lyrel_wire::workspace::ReceiptOutcome::Applied
+    );
     PatchOrigin::DiffBlock { block_id }
 }
 

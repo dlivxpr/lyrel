@@ -672,6 +672,7 @@ pub(crate) fn background_appearance(cx: &App) -> WindowBackgroundAppearance {
     resolved_window_backdrop(cx).as_gpui()
 }
 
+#[allow(dead_code)]
 pub(crate) fn sync_window_backdrop(window: &Window, cx: &mut App) -> bool {
     let appearance = resolved_window_backdrop(cx);
     apply_backdrop_gated(window, appearance, cx)

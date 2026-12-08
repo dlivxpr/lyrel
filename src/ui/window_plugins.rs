@@ -188,6 +188,7 @@ impl WindowPluginRuntime {
         cx.set_global(Self { host: shared });
     }
 
+    #[allow(dead_code)]
     pub fn active_count(&self) -> usize {
         self.host.lock().unwrap().active_count()
     }

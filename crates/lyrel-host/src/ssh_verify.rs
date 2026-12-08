@@ -272,11 +272,7 @@ fn run_verify(
         };
         let mut session = tokio::time::timeout(
             Duration::from_secs(60),
-            client::connect(
-                Arc::new(config),
-                (host.host.clone(), host.port),
-                handler,
-            ),
+            client::connect(Arc::new(config), (host.host.clone(), host.port), handler),
         )
         .await
         .map_err(|_| anyhow::anyhow!("SSH connection timed out"))??;
@@ -423,12 +419,8 @@ fn run_verify(
                         {
                             host.password = Some(value.clone());
                             if remember {
-                                remember_password = Some((
-                                    host.user.clone(),
-                                    host.host.clone(),
-                                    host.port,
-                                    value,
-                                ));
+                                remember_password =
+                                    Some((host.user.clone(), host.host.clone(), host.port, value));
                                 delete_password = None;
                             } else if rejected {
                                 delete_password =

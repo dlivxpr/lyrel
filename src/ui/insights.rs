@@ -68,6 +68,7 @@ const COMMENTS_KEPT_LATEST: usize = 4;
 const PREFETCH_PR_LIMIT: usize = 8;
 const UNSAFE_MARKDOWN_BLOCK: &str = "lyrel-github-unsafe-block";
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum InsightsTab {
     #[default]
@@ -576,6 +577,7 @@ pub(crate) struct InsightsPanel {
     initial_probe_started: bool,
 }
 
+#[allow(dead_code)]
 impl InsightsPanel {
     pub(crate) fn new(host: SharedHost, cwd: PathBuf) -> Self {
         let mut panel = Self {

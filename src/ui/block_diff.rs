@@ -202,6 +202,7 @@ pub(crate) enum RichDiffPayload {
     Text,
     Svg {
         visual: Option<RenderedPictureDiff>,
+        #[allow(dead_code)]
         failure_note: Option<String>,
     },
     Picture(RenderedPictureDiff),
@@ -403,6 +404,7 @@ impl DiffFileEntry {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub(crate) struct DiffBlockViewState {
     pub(crate) repo_root: PathBuf,
@@ -2164,7 +2166,11 @@ pub(crate) fn render_diff_block_view(
                         let fpath = entry.file_path.clone();
                         let patch = hunk.to_unified_patch(&entry.file_path);
                         let lbl = if is_staged {
-                            if is_zh { "取消暂存块" } else { "Unstage Hunk" }
+                            if is_zh {
+                                "取消暂存块"
+                            } else {
+                                "Unstage Hunk"
+                            }
                         } else if is_zh {
                             "暂存块"
                         } else {
@@ -2182,9 +2188,7 @@ pub(crate) fn render_diff_block_view(
                             }),
                         );
                     }
-                    if !is_staged
-                        && let Some(on_discard_hunk) = callbacks.on_discard_hunk.clone()
-                    {
+                    if !is_staged && let Some(on_discard_hunk) = callbacks.on_discard_hunk.clone() {
                         let fpath = entry.file_path.clone();
                         actions = actions.child(
                             Button::new(ElementId::Name(SharedString::from(format!(

@@ -259,7 +259,9 @@ impl WorkspaceStore {
     }
 
     pub fn tabs_state(cx: &gpui_kit::App, id: WorkspaceId) -> Option<WindowTabsState> {
-        Self::all(cx).get(id).and_then(|view| view.tabs_state.clone())
+        Self::all(cx)
+            .get(id)
+            .and_then(|view| view.tabs_state.clone())
     }
 
     pub fn host_of(cx: &gpui_kit::App, id: WorkspaceId) -> HostId {

@@ -292,8 +292,12 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
     });
     let dir_a = sandbox.path().join("tab_a");
     let dir_b = sandbox.path().join("tab_b");
-    lyrel_host::local::shared().create_dir(&dir_a, true).unwrap();
-    lyrel_host::local::shared().create_dir(&dir_b, true).unwrap();
+    lyrel_host::local::shared()
+        .create_dir(&dir_a, true)
+        .unwrap();
+    lyrel_host::local::shared()
+        .create_dir(&dir_b, true)
+        .unwrap();
 
     let (app1, cx_win1) = cx.add_window_view(|window, cx| {
         LyrelApp::for_workspace_at(ws_id, Some(dir_a.clone()), Route::Local, None, window, cx)
@@ -537,7 +541,10 @@ fn whole_window_block_view_shared_code_drafts_and_ast_diff_interaction(cx: &mut 
 
                 // Re-opening restores the unsaved draft automatically!
                 ws.open_local_path(sample.clone(), window, cx);
-                let b3 = ws.local().focused_block.expect("reopened code block focused");
+                let b3 = ws
+                    .local()
+                    .focused_block
+                    .expect("reopened code block focused");
                 let restored = match ws.views().get(&b3) {
                     Some(BlockView::Code { editor, .. }) => editor.read(cx).value().to_string(),
                     _ => panic!("expected BlockView::Code"),
@@ -736,7 +743,6 @@ fn whole_window_search_replace_palette_worktree_and_ssh_prompt_modals(cx: &mut T
 
     vcx.update(|window, cx| {
         app.update(cx, |this, cx| {
-
             // 3. Worktree Prompt & Picker modals validate and list real git worktrees.
             this.open_worktree_prompt(0, window, cx);
             assert!(this.worktree_prompt().is_some());

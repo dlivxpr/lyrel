@@ -59,8 +59,8 @@ use crate::ui::next_terminal::{self, NextTerminal, Route};
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
-    MonitorAction, MonitorRange, MonitorUiState, ParkedDeckAction,
-    ParkedPaneItem, RightPanelCommand, SessionRowAction, render_info_tab, render_monitor_tab,
+    MonitorAction, MonitorRange, MonitorUiState, ParkedDeckAction, ParkedPaneItem,
+    RightPanelCommand, SessionRowAction, render_info_tab, render_monitor_tab,
     render_parked_deck_overlay, render_right_panel, render_sessions_tab, shown_tab,
 };
 use crate::ui::scm::ScmPanel;
@@ -246,6 +246,7 @@ fn effective_agent_launch_command(agent: CLIAgent, cfg: &Config) -> String {
 pub struct LyrelApp {
     focus: FocusHandle,
     workspace: WorkspaceId,
+    #[allow(dead_code)]
     workspace_uuid: Uuid,
     workspace_name: String,
     route: Route,
@@ -483,6 +484,7 @@ impl LyrelApp {
         let _ = cx;
     }
 
+    #[allow(dead_code)]
     pub fn for_workspace_at(
         workspace: WorkspaceId,
         cwd: Option<PathBuf>,
@@ -946,7 +948,9 @@ impl LyrelApp {
                     let host_key = route_owner_host(&app.route);
                     let key_opt = (host_key != "local").then_some(host_key.as_str());
                     for tab in &app.tabs {
-                        if let Some(found) = tab.roaming.read(cx).lookup_open_draft(key_opt, &path_str) {
+                        if let Some(found) =
+                            tab.roaming.read(cx).lookup_open_draft(key_opt, &path_str)
+                        {
                             return Some(found);
                         }
                     }
@@ -963,7 +967,9 @@ impl LyrelApp {
                         let key_opt = (host_key != "local").then_some(host_key.as_str());
                         for tab in &app.tabs {
                             tab.roaming.update(cx, |ws, cx| {
-                                ws.sync_open_draft(key_opt, &path_str, text, mark_dirty, window, cx);
+                                ws.sync_open_draft(
+                                    key_opt, &path_str, text, mark_dirty, window, cx,
+                                );
                             });
                         }
                     });
@@ -1102,22 +1108,17 @@ impl LyrelApp {
                         password.as_deref(),
                     )
                 });
-                cx.spawn(async move |this, cx| {
-                    match bg.await {
-                        Ok(sftp_host) => {
-                            let shared: SharedHost = Arc::new(sftp_host);
-                            let _ = this.update(cx, |app, cx| {
-                                app.set_active_host_with_key(Some(bare_key), shared, cx);
-                            });
-                        }
-                        Err(err) => {
-                            let _ = this.update(cx, |app, cx| {
-                                app.show_notice(
-                                    format!("SFTP host connection failed: {err}"),
-                                    cx,
-                                );
-                            });
-                        }
+                cx.spawn(async move |this, cx| match bg.await {
+                    Ok(sftp_host) => {
+                        let shared: SharedHost = Arc::new(sftp_host);
+                        let _ = this.update(cx, |app, cx| {
+                            app.set_active_host_with_key(Some(bare_key), shared, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.show_notice(format!("SFTP host connection failed: {err}"), cx);
+                        });
                     }
                 })
                 .detach();
@@ -1383,6 +1384,7 @@ impl LyrelApp {
         });
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_active_host(&mut self, host: SharedHost, cx: &mut Context<Self>) {
         self.set_active_host_with_key(None, host, cx);
     }
@@ -2141,7 +2143,8 @@ impl LyrelApp {
             }
             EditorPanelEvent::BufferEdited { id } => {
                 let id = *id;
-                self.editor.update(cx, |ed, cx| ed.lsp_buffer_edited(id, cx));
+                self.editor
+                    .update(cx, |ed, cx| ed.lsp_buffer_edited(id, cx));
             }
             EditorPanelEvent::OpenEditorSettings => {
                 crate::ui::settings_window::open_or_focus(SettingsSection::Editor, cx);
@@ -2481,11 +2484,7 @@ impl LyrelApp {
             Ok(defaults) => {
                 self.worktree_picker = None;
                 self.worktree_prompt = Some(WorktreePromptModal::new(
-                    repo_cwd,
-                    defaults,
-                    branches,
-                    window,
-                    cx,
+                    repo_cwd, defaults, branches, window, cx,
                 ));
                 cx.notify();
             }
@@ -2495,11 +2494,7 @@ impl LyrelApp {
         }
     }
 
-    pub(crate) fn submit_worktree_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn submit_worktree_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (repo_cwd, req, selected_agent) = {
             let Some(modal) = self.worktree_prompt.as_mut() else {
                 return;
@@ -2556,11 +2551,7 @@ impl LyrelApp {
         .detach();
     }
 
-    pub(crate) fn open_worktree_picker(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn open_worktree_picker(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let base_cwd = self
             .active_tab_ref()
             .map(|t| t.cwd.clone())
@@ -2598,9 +2589,7 @@ impl LyrelApp {
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.cwd.starts_with(&path)) {
             self.select_tab(existing_idx, window, cx);
         } else {
-            let label = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned());
+            let label = path.file_name().map(|n| n.to_string_lossy().into_owned());
             self.create_tab_with(path, None, label, window, cx);
         }
     }
@@ -2712,11 +2701,12 @@ impl LyrelApp {
                     let outcome = cx
                         .background_executor()
                         .spawn(async move {
-                            let removed = lyrel_foundation::core::worktree::remove_confirmed_checkout(
-                                &*host,
-                                &listed,
-                                &inspection,
-                            )?;
+                            let removed =
+                                lyrel_foundation::core::worktree::remove_confirmed_checkout(
+                                    &*host,
+                                    &listed,
+                                    &inspection,
+                                )?;
                             let refreshed =
                                 lyrel_foundation::core::worktree::list(&*host, &repo_cwd)
                                     .unwrap_or_default();
@@ -5501,9 +5491,8 @@ impl Render for LyrelApp {
             b.set_host_label(host_lbl);
             b.set_overlay_occluded(overlay_occluded, cx);
         });
-        let browser_hwnd_visible = has_tabs
-            && self.sidebar_browser.read(cx).is_column_visible()
-            && !overlay_occluded;
+        let browser_hwnd_visible =
+            has_tabs && self.sidebar_browser.read(cx).is_column_visible() && !overlay_occluded;
         self.sidebar_browser
             .read(cx)
             .set_surface_visible(browser_hwnd_visible);
@@ -6358,33 +6347,33 @@ impl Render for LyrelApp {
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     if this.ssh_prompt.is_some() {
                         if this.worktree_prompt.is_some() {
-                        if event.keystroke.key == "escape" {
-                            this.worktree_prompt = None;
-                            this.focus_active_terminal(window, cx);
+                            if event.keystroke.key == "escape" {
+                                this.worktree_prompt = None;
+                                this.focus_active_terminal(window, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            if event.keystroke.key == "enter" {
+                                this.submit_worktree_prompt(window, cx);
+                                cx.stop_propagation();
+                                return;
+                            }
+                        }
+                        if this.worktree_picker.is_some() && event.keystroke.key == "escape" {
+                            if let Some(picker) = this.worktree_picker.as_mut()
+                                && picker.pending_remove().is_some()
+                            {
+                                picker.set_pending_remove(None);
+                            } else {
+                                this.worktree_picker = None;
+                                this.focus_active_terminal(window, cx);
+                            }
                             cx.notify();
                             cx.stop_propagation();
                             return;
                         }
-                        if event.keystroke.key == "enter" {
-                            this.submit_worktree_prompt(window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    if this.worktree_picker.is_some() && event.keystroke.key == "escape" {
-                        if let Some(picker) = this.worktree_picker.as_mut()
-                            && picker.pending_remove().is_some()
-                        {
-                            picker.set_pending_remove(None);
-                        } else {
-                            this.worktree_picker = None;
-                            this.focus_active_terminal(window, cx);
-                        }
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if event.keystroke.key == "escape" {
+                        if event.keystroke.key == "escape" {
                             if let Some(mut m) = this.ssh_prompt.take() {
                                 m.cancel();
                             }

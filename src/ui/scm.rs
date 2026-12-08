@@ -81,6 +81,7 @@ impl ScmEntry {
         !self.is_conflicted() && self.index_status != ' ' && self.index_status != '?'
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_unstaged(&self) -> bool {
         !self.is_conflicted() && (self.worktree_status != ' ' || self.index_status == '?')
     }
@@ -215,6 +216,7 @@ pub(crate) struct ScmPanel {
     on_open_diff_state: Option<OpenDiffStateHandler>,
 }
 
+#[allow(dead_code)]
 impl ScmPanel {
     pub(crate) fn new(
         host: SharedHost,
@@ -3503,6 +3505,7 @@ impl Render for ScmPanel {
     }
 }
 
+#[allow(dead_code)]
 impl ScmPanel {
     fn confirm_and_discard_subset(
         &mut self,
@@ -3620,6 +3623,7 @@ impl ScmPanel {
 
 /// Returns the current git branch for `cwd` through `Host::git`, if `cwd` lies
 /// inside a repository.
+#[allow(dead_code)]
 pub(crate) fn probe_branch(host: &SharedHost, cwd: &Path) -> Option<String> {
     let host = host.clone();
     let cwd = cwd.to_path_buf();
@@ -3819,6 +3823,7 @@ fn load_working_diff_bytes(
     (old_bytes, new_bytes)
 }
 
+#[allow(dead_code)]
 fn load_all_commit_diff_entries(
     host: &SharedHost,
     root: &Path,

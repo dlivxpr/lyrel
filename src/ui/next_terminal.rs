@@ -128,6 +128,7 @@ pub struct NextTerminal {
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
 
+#[allow(dead_code)]
 impl NextTerminal {
     pub(crate) fn new(
         route: Route,

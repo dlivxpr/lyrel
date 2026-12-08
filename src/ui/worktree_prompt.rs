@@ -103,6 +103,7 @@ impl WorktreePromptModal {
         &self.repo_cwd
     }
 
+    #[allow(dead_code)]
     pub(crate) fn selected_agent(&self) -> Option<CLIAgent> {
         self.selected_agent
     }
@@ -136,6 +137,7 @@ impl WorktreePromptModal {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn base_input(&self) -> &Entity<InputState> {
         &self.base_input
     }
@@ -283,8 +285,9 @@ impl WorktreePromptModal {
         let setup_note = if self.has_setup {
             Some("Repository .lyrel/setup hook detected.".to_string())
         } else {
-            self.setup_hint
-                .map(|hint| format!("Tip: add .lyrel/setup (e.g. `{hint}`) to auto-bootstrap dependencies."))
+            self.setup_hint.map(|hint| {
+                format!("Tip: add .lyrel/setup (e.g. `{hint}`) to auto-bootstrap dependencies.")
+            })
         };
 
         div()
@@ -394,12 +397,7 @@ impl WorktreePromptModal {
                         )
                     })
                     .when_some(self.error.as_ref(), |col, err| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .child(err.clone()),
-                        )
+                        col.child(div().text_xs().text_color(theme.danger).child(err.clone()))
                     })
                     .child(
                         h_flex()

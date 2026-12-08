@@ -148,6 +148,7 @@ pub(super) enum Entry {
     Attach(Terminal),
 }
 
+#[allow(dead_code)]
 pub(super) enum Command {
     Input(Vec<u8>),
     PointerInput {

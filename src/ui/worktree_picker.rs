@@ -396,12 +396,7 @@ impl WorktreePickerModal {
                     )
                     .child(body)
                     .when_some(self.error.as_ref(), |col, err| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .child(err.clone()),
-                        )
+                        col.child(div().text_xs().text_color(theme.danger).child(err.clone()))
                     })
                     .when(self.pending_remove.is_none(), |col| {
                         col.child(

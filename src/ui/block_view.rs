@@ -52,15 +52,11 @@ use lyrel_wire::workspace::{
 use lyrel_workbench_editor::code_editor::markdown::{
     EditorState as MarkdownEditorState, new_readonly_markdown_view,
 };
-use lyrel_workbench_editor::code_editor::{
-    BufferId, EditorPanelEvent, EditorPanelState, TabCode,
-};
+use lyrel_workbench_editor::code_editor::{BufferId, EditorPanelEvent, EditorPanelState, TabCode};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::ui::block_diff::{
-    DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view,
-};
+use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view};
 use crate::ui::browser::{BrowserView, RouteGuard};
 use crate::ui::next_terminal::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
@@ -82,6 +78,7 @@ pub(crate) struct DocumentDraft {
 
 /// Strictly client-local per-window view state that is never synced to
 /// `lyrel-runtime` or overwritten by remote roaming layout events.
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ClientLocalViewState {
     pub(crate) focused_block: Option<BlockId>,
@@ -133,6 +130,7 @@ impl ClientLocalViewState {
         self.document_drafts.get(&key)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn dirty_draft_count(&self) -> usize {
         self.document_drafts.values().filter(|d| d.dirty).count()
     }
@@ -306,6 +304,7 @@ impl WorkbenchDocumentView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn buffer_id(&self) -> Option<BufferId> {
         self.buffer
     }
@@ -430,7 +429,11 @@ fn load_text_and_baseline(
     }
 }
 
-fn load_text_for_block(host_id: Option<&str>, path: &str, cx: &App) -> (Option<String>, Option<String>) {
+fn load_text_for_block(
+    host_id: Option<&str>,
+    path: &str,
+    cx: &App,
+) -> (Option<String>, Option<String>) {
     let (text, _, disconnected) = load_text_and_baseline(host_id, path, cx);
     (text, disconnected)
 }
@@ -619,7 +622,8 @@ impl BlockView {
                 let mut disconnected_host = None;
                 let workbench = md.path.as_deref().and_then(|p| {
                     let Some(host) = resolve_block_host(md.host_id.as_deref(), cx) else {
-                        disconnected_host = Some(md.host_id.clone().unwrap_or_else(|| "remote".into()));
+                        disconnected_host =
+                            Some(md.host_id.clone().unwrap_or_else(|| "remote".into()));
                         return None;
                     };
                     WorkbenchDocumentView::try_open(
@@ -809,6 +813,7 @@ impl BlockView {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remote_save_target(&self) -> Option<(&Option<HostId>, &str)> {
         match self {
             Self::Code {
@@ -899,6 +904,7 @@ pub(crate) struct RoamingWorkspace {
     plugin_events_rx: Option<smol::channel::Receiver<(BlockId, String, Value)>>,
 }
 
+#[allow(dead_code)]
 impl RoamingWorkspace {
     pub(crate) fn new(
         workspace_id: WorkspaceId,
@@ -970,7 +976,11 @@ impl RoamingWorkspace {
         !self.pending_terminal_ops.is_empty()
     }
 
-    pub(crate) fn lookup_open_draft(&self, host_key: Option<&str>, path: &str) -> Option<(String, bool)> {
+    pub(crate) fn lookup_open_draft(
+        &self,
+        host_key: Option<&str>,
+        path: &str,
+    ) -> Option<(String, bool)> {
         if let Some(d) = self.local.draft(host_key, path) {
             return Some((d.content.clone(), d.dirty));
         }
@@ -1273,14 +1283,11 @@ impl RoamingWorkspace {
         // If an open Code/Markdown/Document block already shows this exact `(host_id, path)`,
         // focus it (and jump to `line` if requested) instead of duplicating it.
         let existing = self.views.iter().find_map(|(&id, v)| match v {
-            BlockView::Code { block, .. }
-                if block.path == path_str && block.host_id == host_id =>
-            {
+            BlockView::Code { block, .. } if block.path == path_str && block.host_id == host_id => {
                 Some(id)
             }
             BlockView::Markdown { block, .. }
-                if block.path.as_deref() == Some(path_str.as_str())
-                    && block.host_id == host_id =>
+                if block.path.as_deref() == Some(path_str.as_str()) && block.host_id == host_id =>
             {
                 Some(id)
             }
@@ -1505,14 +1512,10 @@ impl RoamingWorkspace {
             self.local.focused_block = self.views.keys().next().copied();
         }
         if self.state_dir.is_some() && was_in_layout {
-            let _ = self.submit_layout_mutation_rebased(
-                WorkspaceOp::CloseBlockLeaf { block_id },
-                cx,
-            );
+            let _ =
+                self.submit_layout_mutation_rebased(WorkspaceOp::CloseBlockLeaf { block_id }, cx);
         }
-        if notify_terminal_close
-            && let BlockView::Terminal { view } = removed_view
-        {
+        if notify_terminal_close && let BlockView::Terminal { view } = removed_view {
             if let Some(cb) = self.on_close_terminal.clone() {
                 cb(block_id, view, cx);
             } else {
@@ -1723,8 +1726,12 @@ impl RoamingWorkspace {
             t
         });
         let fh = fresh.read(cx).terminal_focus_handle();
-        self.views
-            .insert(target, BlockView::Terminal { view: fresh.clone() });
+        self.views.insert(
+            target,
+            BlockView::Terminal {
+                view: fresh.clone(),
+            },
+        );
         if let Some(old) = old_term {
             old.update(cx, |t, cx| t.close_terminal(cx));
         }
@@ -2494,13 +2501,9 @@ impl RoamingWorkspace {
                     .is_some_and(|r| contains_leaf(r, pending_id))
             {
                 layout.root = Some(match layout.root.take() {
-                    Some(existing) => split_leaf_in_node(
-                        existing,
-                        pending.anchor,
-                        pending.axis,
-                        5000,
-                        pending_id,
-                    ),
+                    Some(existing) => {
+                        split_leaf_in_node(existing, pending.anchor, pending.axis, 5000, pending_id)
+                    }
                     None => LayoutNode::Leaf {
                         block_id: pending_id,
                     },
@@ -3094,53 +3097,55 @@ impl RoamingWorkspace {
                             });
                         }
                     }),
-                    on_stage_hunk: Some(Rc::new(move |file_path, currently_staged, patch, _w, cx| {
-                        let Some(host) = resolve_block_host(host_stage_hunk.as_deref(), cx) else {
-                            return;
-                        };
-                        let root = root_stage_hunk.clone();
-                        let ok = crate::ui::off_ui_thread(move || {
-                            let tmp_name = format!(".lyrel-hunk-{}.patch", Uuid::new_v4());
-                            let tmp_path = root.join(tmp_name);
-                            if host.write_file(&tmp_path, patch.as_bytes()).is_err() {
-                                return false;
-                            }
-                            let tmp_str = tmp_path.to_string_lossy().into_owned();
-                            let args: Vec<&str> = if currently_staged {
-                                vec!["apply", "--cached", "-R", "--recount", &tmp_str]
-                            } else {
-                                vec!["apply", "--cached", "--recount", &tmp_str]
+                    on_stage_hunk: Some(Rc::new(
+                        move |file_path, currently_staged, patch, _w, cx| {
+                            let Some(host) = resolve_block_host(host_stage_hunk.as_deref(), cx)
+                            else {
+                                return;
                             };
-                            let res = host.git(&root, &args).is_ok_and(|o| o.success());
-                            let _ = host.remove(&tmp_path, false);
-                            res
-                        });
-                        if ok {
-                            let _ = ws_stage_hunk.update(cx, |this, cx| {
-                                if let Some(BlockView::Diff { state, .. }) =
-                                    this.views.get_mut(&block_id)
-                                {
-                                    state.set_file_staged(&file_path, !currently_staged);
+                            let root = root_stage_hunk.clone();
+                            let ok = crate::ui::off_ui_thread(move || {
+                                let tmp_name = format!(".lyrel-hunk-{}.patch", Uuid::new_v4());
+                                let tmp_path = root.join(tmp_name);
+                                if host.write_file(&tmp_path, patch.as_bytes()).is_err() {
+                                    return false;
                                 }
-                                if let Some(cb) = this.on_scm_refresh.clone() {
-                                    cb(cx);
-                                }
-                                cx.notify();
+                                let tmp_str = tmp_path.to_string_lossy().into_owned();
+                                let args: Vec<&str> = if currently_staged {
+                                    vec!["apply", "--cached", "-R", "--recount", &tmp_str]
+                                } else {
+                                    vec!["apply", "--cached", "--recount", &tmp_str]
+                                };
+                                let res = host.git(&root, &args).is_ok_and(|o| o.success());
+                                let _ = host.remove(&tmp_path, false);
+                                res
                             });
-                        }
-                    })),
+                            if ok {
+                                let _ = ws_stage_hunk.update(cx, |this, cx| {
+                                    if let Some(BlockView::Diff { state, .. }) =
+                                        this.views.get_mut(&block_id)
+                                    {
+                                        state.set_file_staged(&file_path, !currently_staged);
+                                    }
+                                    if let Some(cb) = this.on_scm_refresh.clone() {
+                                        cb(cx);
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )),
                     on_discard_hunk: Some(Rc::new(move |file_path, hunk_idx, _w, cx| {
-                        let Some(host) = resolve_block_host(host_discard_hunk.as_deref(), cx) else {
+                        let Some(host) = resolve_block_host(host_discard_hunk.as_deref(), cx)
+                        else {
                             return;
                         };
                         let root = root_discard_hunk.clone();
                         let _ = ws_discard_hunk.update(cx, |this, cx| {
                             let reverted_pair = match this.views.get(&block_id) {
                                 Some(BlockView::Diff { state, .. }) => {
-                                    let entry = state
-                                        .files
-                                        .iter()
-                                        .find(|f| f.file_path == file_path);
+                                    let entry =
+                                        state.files.iter().find(|f| f.file_path == file_path);
                                     let (orig, modif, hunk) = if let Some(e) = entry {
                                         (
                                             e.original_text.clone(),
@@ -3418,7 +3423,11 @@ impl RoamingWorkspace {
                     )
                     .child(actions);
                 let editor_body: AnyElement = if let Some(wb) = workbench {
-                    div().flex_1().min_h_0().child(wb.clone()).into_any_element()
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .child(wb.clone())
+                        .into_any_element()
                 } else {
                     div()
                         .flex_1()

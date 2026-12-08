@@ -7,7 +7,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_go_to_directory_and_insert_quotes_paths_into_cmd_editor(cx: &mut TestAppContext) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     let quoted =
         crate::core::shell_quote::quote_for_shell("/tmp/project dir/hello world", Some("bash"));
     vcx.update(|_window, cx| {

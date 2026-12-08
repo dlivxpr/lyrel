@@ -144,8 +144,10 @@ impl SftpHost {
 
                 let mut authed = false;
                 if !host_owned.identity.as_os_str().is_empty()
-                    && let Ok(secret) =
-                        russh_keys::load_secret_key(&host_owned.identity, passphrase_owned.as_deref())
+                    && let Ok(secret) = russh_keys::load_secret_key(
+                        &host_owned.identity,
+                        passphrase_owned.as_deref(),
+                    )
                 {
                     let hash = session
                         .best_supported_rsa_hash()
@@ -176,9 +178,10 @@ impl SftpHost {
                     ));
                 }
 
-                let channel = session.channel_open_session().await.map_err(|e| {
-                    io::Error::other(format!("opening SFTP channel failed: {e}"))
-                })?;
+                let channel = session
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| io::Error::other(format!("opening SFTP channel failed: {e}")))?;
                 channel.request_subsystem(true, "sftp").await.map_err(|e| {
                     io::Error::other(format!("requesting SFTP subsystem failed: {e}"))
                 })?;

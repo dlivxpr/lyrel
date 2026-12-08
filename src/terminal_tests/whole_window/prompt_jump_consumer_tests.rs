@@ -6,7 +6,7 @@ use super::boot_whole_window;
 
 #[gpui_kit::test]
 fn whole_window_prompt_jump_moves_between_recorded_osc133_prompts(cx: &mut TestAppContext) {
-    let (_app, term, mut vcx) = boot_whole_window(cx);
+    let (_app, term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         term.update(cx, |t, cx| {
             t.record_prompt_row(12);

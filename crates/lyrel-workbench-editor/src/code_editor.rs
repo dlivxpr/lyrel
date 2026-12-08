@@ -942,7 +942,12 @@ impl EditorPanelState {
     }
 
     /// Returns the live text and dirty flag for an open text buffer at `(host, path)`.
-    pub fn open_text_draft(&self, host: HostId, path: &Path, cx: &gpui_kit::App) -> Option<(String, bool)> {
+    pub fn open_text_draft(
+        &self,
+        host: HostId,
+        path: &Path,
+        cx: &gpui_kit::App,
+    ) -> Option<(String, bool)> {
         let id = self.buffers.at(host, path)?;
         let file = self.buffers.get(id)?;
         let ed = file.code_editor.as_ref()?;

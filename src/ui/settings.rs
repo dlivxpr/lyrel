@@ -159,6 +159,7 @@ pub(crate) struct SettingsView {
     ssh_password_input: Option<Entity<InputState>>,
 }
 
+#[allow(dead_code)]
 impl SettingsView {
     pub(crate) fn new(section: SettingsSection) -> Self {
         let cur_year = chrono::Local::now().year();
@@ -971,6 +972,7 @@ impl Render for SettingsView {
     }
 }
 
+#[allow(dead_code)]
 impl SettingsView {
     #[inline(never)]
     fn render_sec_general(
@@ -4340,7 +4342,7 @@ impl SettingsView {
         &mut self,
         cfg: &lyrel_foundation::core::config::Config,
         _defaults: &lyrel_foundation::core::config::Config,
-        query_lower: &String,
+        _query_lower: &String,
         _only_modified: bool,
         window: &mut Window,
         cx: &mut Context<Self>,

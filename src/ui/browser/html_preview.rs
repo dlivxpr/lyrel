@@ -8,6 +8,8 @@
 //! All filesystem checks, canonicalization, and reads go through [`SharedHost`]
 //! — this module never touches `std::fs` directly.
 
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

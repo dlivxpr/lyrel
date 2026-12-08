@@ -191,8 +191,7 @@ impl GlobalSearchPanel {
     ) -> Self {
         let query_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文件内容或文件名…"));
-        let replace_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("替换为…"));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("替换为…"));
         let query_sub = cx.subscribe_in(&query_input, window, |this, input, event, _window, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Change) {
                 let q = input.read(cx).value().to_string();
@@ -254,10 +253,12 @@ impl GlobalSearchPanel {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     pub(crate) fn results(&self) -> &[SearchResultRow] {
         &self.results
     }
 
+    #[allow(dead_code)]
     pub(crate) fn pending_dirty_replace(&self) -> Option<&PendingDirtyReplace> {
         self.pending_dirty_replace.as_ref()
     }
@@ -365,7 +366,9 @@ impl GlobalSearchPanel {
                         synced_updates.push((path, updated, true));
                     }
                     Ok(_) => {}
-                    Err(e) => summary.skipped_or_failed.push(format!("{}: {e}", path.display())),
+                    Err(e) => summary
+                        .skipped_or_failed
+                        .push(format!("{}: {e}", path.display())),
                 }
             } else {
                 let is_open_clean = draft.is_some();
@@ -526,6 +529,7 @@ impl GlobalSearchPanel {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn set_regex_for_test(&mut self, regex: bool) {
         self.regex = regex;
     }
@@ -773,40 +777,35 @@ impl Render for GlobalSearchPanel {
                 && let Some(line_no) = line
             {
                 item = item.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .pt_0p5()
-                        .child(
-                            div()
-                                .id(ElementId::Name(SharedString::from(format!(
-                                    "search-replace-hit-{idx}"
-                                ))))
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .text_xs()
-                                .bg(theme.secondary)
-                                .text_color(theme.foreground)
-                                .hover(|s| s.bg(theme.primary).text_color(theme.primary_foreground))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.execute_replace(
-                                            ReplaceScope::SingleLine {
-                                                path: path_replace.clone(),
-                                                line: line_no,
-                                            },
-                                            false,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child("替换此行"),
-                        ),
+                    div().flex().flex_row().justify_end().pt_0p5().child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "search-replace-hit-{idx}"
+                            ))))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .bg(theme.secondary)
+                            .text_color(theme.foreground)
+                            .hover(|s| s.bg(theme.primary).text_color(theme.primary_foreground))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.execute_replace(
+                                        ReplaceScope::SingleLine {
+                                            path: path_replace.clone(),
+                                            line: line_no,
+                                        },
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("替换此行"),
+                    ),
                 );
             }
 
@@ -832,7 +831,12 @@ impl Render for GlobalSearchPanel {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.replace_input)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.replace_input)),
+                    )
                     .child(
                         div()
                             .id("search-replace-all")

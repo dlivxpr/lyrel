@@ -10,7 +10,7 @@ use super::boot_whole_window;
 fn whole_window_terminal_presentation_options_propagate_font_and_disk_history(
     cx: &mut TestAppContext,
 ) {
-    let (app, _term, mut vcx) = boot_whole_window(cx);
+    let (app, _term, vcx) = boot_whole_window(cx);
     vcx.update(|_window, cx| {
         let mut updated = cx.global::<Config>().clone();
         assert!(

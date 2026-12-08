@@ -1902,6 +1902,7 @@ pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
+#[allow(dead_code)]
 pub(crate) fn tab_badge_hold(cx: &App) -> Option<Modifiers> {
     let spec = effective_key("ActivateTab1", cx)?;
     let mut chords = spec.split_whitespace();
@@ -2077,6 +2078,7 @@ pub(crate) fn same_chord(a: &str, b: &str) -> bool {
         || (folded_a.is_some() && folded_a == folded_b)
 }
 
+#[allow(dead_code)]
 pub(crate) fn key_chords(spec: &str) -> Vec<Vec<String>> {
     spec.split_whitespace().map(key_tokens).collect()
 }

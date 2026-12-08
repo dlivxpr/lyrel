@@ -1,6 +1,8 @@
 //! Host-bound routing and per-Host site-data isolation for the Side Panel
 //! browser (`WebView2` on Windows, `WKWebView` on macOS).
 
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 
 use lyrel_foundation::host::HostId;

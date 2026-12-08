@@ -49,6 +49,7 @@ pub(crate) struct SftpPanel {
     status_message: Option<String>,
 }
 
+#[allow(dead_code)]
 impl SftpPanel {
     pub(crate) fn new(
         local_host: SharedHost,

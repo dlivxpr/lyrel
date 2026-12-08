@@ -94,10 +94,12 @@ impl SshPromptModal {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn prompt(&self) -> &SshAuthPrompt {
         &self.prompt
     }
 
+    #[allow(dead_code)]
     pub(crate) fn remember(&self) -> bool {
         self.remember
     }
@@ -106,6 +108,7 @@ impl SshPromptModal {
         self.remember = !self.remember;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn first_input(&self) -> Option<&Entity<InputState>> {
         self.inputs.first()
     }
@@ -213,9 +216,7 @@ impl SshPromptModal {
                         "{host}:{port} presented a new key algorithm (previously known under {prev})."
                     )
                 } else {
-                    format!(
-                        "The authenticity of host {host}:{port} cannot be established."
-                    )
+                    format!("The authenticity of host {host}:{port} cannot be established.")
                 };
                 ("Verify SSH Host Key".into(), sub, "Trust & Connect".into())
             }
@@ -290,11 +291,7 @@ impl SshPromptModal {
                             h_flex()
                                 .gap_2()
                                 .text_xs()
-                                .child(
-                                    div()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Algorithm:"),
-                                )
+                                .child(div().text_color(theme.muted_foreground).child("Algorithm:"))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::MEDIUM)
@@ -379,12 +376,9 @@ impl SshPromptModal {
                         col.child(
                             v_flex()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.foreground)
-                                        .child("Type \"yes\" to replace the stored host key and continue:"),
-                                )
+                                .child(div().text_xs().text_color(theme.foreground).child(
+                                    "Type \"yes\" to replace the stored host key and continue:",
+                                ))
                                 .child(Input::new(inp).small()),
                         )
                     });
@@ -457,22 +451,12 @@ impl SshPromptModal {
                                 )
                             }),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(label),
-                    ),
+                    .child(div().text_xs().text_color(theme.foreground).child(label)),
             );
         }
 
         if let Some(err) = &self.validation_error {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.danger)
-                    .child(err.clone()),
-            );
+            body = body.child(div().text_xs().text_color(theme.danger).child(err.clone()));
         }
 
         let cb_cancel = on_cancel.clone();
