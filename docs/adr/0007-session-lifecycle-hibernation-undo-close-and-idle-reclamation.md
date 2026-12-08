@@ -1,6 +1,6 @@
 # 两阶段标签页休眠、60 秒待关闭保留与空闲窗格资源回收
 
-- 状态：accepted
+- 状态：superseded by ADR-0015（核心生命周期语义由 `lyrel-runtime` / `lyrel-holder` 继承）
 
 ## 背景与决策
 

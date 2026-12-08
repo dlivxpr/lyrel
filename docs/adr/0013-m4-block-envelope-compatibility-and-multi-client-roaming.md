@@ -1,6 +1,6 @@
 # `push::VERSION = 4`、M4 多模态 `Block` 兼容包络与多端漫游语义
 
-- 状态：accepted
+- 状态：amended by ADR-0015
 
 ## 背景与决策
 

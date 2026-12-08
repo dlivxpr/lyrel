@@ -1,6 +1,6 @@
 # 通过 `lyrel-foundation`、`lyrel-host` 与 `lyrel-terminal` 去核留壳彻底清退一代架构
 
-- 状态：accepted
+- 状态：amended by ADR-0015
 
 ## 背景与决策
 

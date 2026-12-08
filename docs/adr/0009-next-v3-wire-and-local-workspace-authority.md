@@ -1,6 +1,6 @@
 # Next 公开协议 v3（轻量 `SURFACE` + `BULK` 分片）与按主机划分的工作区权威
 
-- 状态：accepted
+- 状态：amended by ADR-0015
 
 ## 背景与决策
 
