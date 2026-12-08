@@ -1,0 +1,81 @@
+---
+title: "Block Inbox & Four-Scope MCP"
+description: "Bounded per-block FIFO Inbox (256 entries / 4 MiB + explicit ack), fail-closed InjectPty authorization, atomic generation cursor lyrel wait, and four-scope least-privilege lyrel mcp."
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Injecting raw keystrokes into another interactive terminal is fragile and hazardous. Lyrel replaces screen-scraping and blind typing with an **inbox-first, least-privilege** collaboration model enforced directly by `lyrel-runtime`.
+
+<a id="per-block-fifo-inbox"></a>
+## Bounded Per-Block FIFO `Inbox` (256 Entries / 4 MiB + Explicit `ack`)
+
+`lyrel-runtime` maintains an in-memory bounded FIFO `Inbox` for every `BlockId` (honoring `disk_history = false`, migrating across planned in-place handoffs over memory channels, and reclaiming automatically on `block_closed`):
+
+- **Hard capacity bounds**: Defaults to **256 messages** and **4 MiB** total bytes (configurable via `LYREL_INBOX_MAX_MESSAGES` and `LYREL_INBOX_MAX_BYTES`; any single message exceeding 4 MiB is rejected). When full, the oldest entry is evicted FIFO and `dropped_count` increments so consumers see explicit backpressure.
+- **Non-destructive peek & explicit `ack`**: Reading an inbox defaults to a non-destructive `read_status` peek. After processing messages, the consumer removes them explicitly via `ack` (`--id` or `--up-to`) or `--consume`.
+
+```bash
+# Deliver a structured report to a target Block without injecting keystrokes
+lyrel inbox deliver <BLOCK_ID> "unit tests passed" --kind report --json
+
+# Peek the current Block's inbox (defaults to $LYREL_BLOCK_ID)
+lyrel inbox read --json
+
+# Explicitly acknowledge processed entries up to a message ID
+lyrel inbox ack --up-to <MSG_ID> --json
+```
+
+<a id="fail-closed-inject-pty"></a>
+## Fail-Closed `InjectPty` Authorization
+
+A single keystroke (`Enter` or `y`) inside an active terminal can trigger irreversible side effects. Direct PTY injection therefore fails closed by default:
+
+- **Denied by default**: `lyrel mcp` leaves `inject_pty` disabled by default. Agents should report via `lyrel inbox deliver` or open reviewable workspace blocks via `lyrel block` instead of typing into user panes.
+- **Two explicit grant paths**: Writing to a target PTY requires either a runtime-issued TTL token (`lyrel block pty-token grant --block <BLOCK_ID> --ttl <SECS>`, passed via `--pty-token`) or an explicit confirmation from the active controller (`--confirm-id`). Tokens can be revoked at any time with `lyrel block pty-token revoke <TOKEN_ID>`.
+- **Alt-screen & draft guards**: Auto-submit flows check alternate-screen and pending-draft state so Enter is never injected into full-screen TUIs such as `vim` or `less`.
+
+<a id="atomic-lyrel-wait"></a>
+## Atomic Generation Cursor `lyrel wait`
+
+`lyrel-runtime` arbitrates per-block activity with **`osc7501 > hook > osc133`** precedence and distinguishes `process_exited`, `turn_completed`, `block_closed`, and `terminal_hibernated` transitions.
+
+With `--changed`, `lyrel wait` tracks the `(status, activity)` generation cursor so a stale `done` or `waiting` state from a previous turn is never mistaken for the current turn's completion:
+
+```bash
+# Wait for waiting or done only after state/activity advances past the initial sample
+lyrel wait %42 --until waiting,done --changed --timeout 600 --json
+```
+
+- Exit code `0` means a requested state matched; `124` means timeout; `1` reports early pane exit or indeterminable idle state along with structured JSON diagnostics.
+- See [Agent Orchestration](/en/agents/orchestration/) and the [CLI Reference](/en/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms) for the full state table.
+
+<a id="four-scope-mcp"></a>
+## Four-Scope Least-Privilege `lyrel mcp` (Zero-Port stdio Server)
+
+`lyrel mcp` is a **zero-port stdio JSON-RPC 2.0 MCP server** built directly into `lyrel`—no listening socket to expose and no extra bearer tokens to manage, reusing the authenticated local (or `-m`-routed) `lyrel-runtime` connection.
+
+Immediately upon connecting, `lyrel mcp` sends `restrict_scopes` so both the client and `lyrel-runtime` enforce the four permission scopes:
+
+| Scope | Default | Permitted operations |
+|---|---|---|
+| `read_status` | **Enabled** | Inspect workspaces, blocks, process trees, inbox peek, and read-only Git subcommands |
+| `deliver_inbox` | **Enabled** | Deliver structured messages to a Block's inbox and submit explicit `ack` |
+| `mutate_workspace` | Disabled | Split/move/close blocks, file writes, mutating Git subcommands, and patch approvals |
+| `inject_pty` | Disabled | Write text/keys to a PTY, manage PTY tokens, and Git invocations with command-executing flags |
+
+```bash
+# Start with least-privilege defaults (read_status,deliver_inbox)
+lyrel mcp
+
+# Explicitly opt into workspace mutations when needed (--allow is an alias)
+lyrel mcp --scopes read_status,deliver_inbox,mutate_workspace
+```
+
+Any call outside the granted scopes fails with JSON-RPC error **`-32001`** and `data.code = "PermissionDenied"` (including `method` and `required_scope`), allowing agents to fall back to inbox delivery or ask the user for explicit authorization.
+
+<Aside type="tip">
+  Paired with the bundled [Agent Skill](/en/cli/agent-skill/), agents discover live contracts via `lyrel api list --json` first and follow the safe **Inbox → Block → Scope-Gated PTY** workflow.
+</Aside>

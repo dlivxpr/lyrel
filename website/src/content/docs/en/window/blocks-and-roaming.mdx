@@ -1,0 +1,66 @@
+---
+title: "Multimodal Blocks & Multi-Client Roaming"
+description: "Seven equal first-class Block kinds, untitled local draft blocks, optimistic multi-client roaming with layout_rev and op_id, and 60s live Undo Close."
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+A Lyrel workspace canvas is no longer limited to terminal panes. Every surface is arranged as an equal first-class `Block` in the same workspace layout tree, owned authoritatively by the host's `lyrel-runtime` and synchronized live across connected clients.
+
+<a id="seven-block-kinds"></a>
+## Seven Equal First-Class Block Kinds
+
+`lyrel-wire` serializes workspace blocks as a flat tagged enum (falling back to `unknown` only when deserializing unrecognized future types). You can split, drag, focus, and close all seven block kinds side by side in the same workspace:
+
+| Block kind | Wire tag | Purpose |
+|---|---|---|
+| **Terminal** | `terminal` / `remote` | Local PTY (kept alive by `lyrel-holder`) or remote SSH terminal session |
+| **Code** | `code` | Native code editor with LSP, semantic tokens, and single-read loading |
+| **Content-Aware Diff** | `diff` | Tree-sitter powered semantic diff for source code, images, archives, and fonts |
+| **Markdown** | `markdown` | Native live/source Markdown document view |
+| **Document** | `document` | Structured and rich read-only viewers (PDF, EPUB, SQLite, tables, and more) |
+| **Webview** | `webview` | Controlled in-workspace web and local HTML preview surface |
+| **Plugin** | `plugin` | Extension block driven by `host.luau` and rendered via safe `TSP v1` nodes |
+
+The desktop app renders every block kind through a single-track `BlockView` with no separate legacy document column. You can also inspect and manipulate the block tree from the CLI (`lyrel block list` / `split` / `move` / `close`).
+
+<a id="untitled-draft-blocks"></a>
+## Untitled Draft Blocks & Client-Local `DraftStore`
+
+Creating an untitled code or Markdown buffer opens directly inside the active roaming workspace's `BlockView` as a `Code` or `Markdown` block with `path: None`, behaving identically to a file-backed block:
+
+- **Unsaved text stays client-local**: Unsaved buffer contents live in the desktop instance's local `DraftStore`, keyed by `(WorkspaceId, BlockId)`, and are **never broadcast in `WorkspaceLayout` frames**. Other clients attached to the same workspace cannot see or clobber your in-progress draft.
+- **Seamless transition on Save / Save As**: Saving persists the file to the target host (remote hosts stream through the flow-controlled `StartSave → 16 KiB BULK → FinishSave` pipeline), commits `path: Some(saved_path)` back to the block via `MutateWorkspace`, and migrates the `DraftStore` key without losing focus or layout placement.
+
+<a id="multi-client-roaming"></a>
+## Multi-Client Roaming: `layout_rev`, `op_id`, and Local View State
+
+When multiple desktop windows or `lyrel` CLI clients attach to the same local or managed remote `lyrel-runtime`, workspace layout updates stream over the multiplexed `push` channel—even for workspaces with zero terminal blocks (pure code or diff workspaces).
+
+### Optimistic Concurrency & Idempotent Receipts
+
+- **`layout_rev`**: Every structural mutation increments the workspace's monotonic revision. Clients pass `expected_layout_rev` (`--expected-rev` in the CLI); if another client already mutated the tree, the runtime rejects stale writes instead of silently overwriting them.
+- **`op_id`**: Every mutation carries a unique UUID (`--op-id` in the CLI). Replaying the same `op_id` after a reconnect never duplicates splits or closes, and clients can inspect the stored receipt with `lyrel layout receipt <WORKSPACE_ID> <OP_ID>`.
+
+### Single-Controller Terminals vs. Optimistic Non-Terminal Blocks
+
+| Dimension | Multi-client behavior |
+|---|---|
+| **Terminal blocks** | Single active controller; `TakeControl` increments `geometry_rev` to drop stale coordinate mouse input while read-only observers mirror output live |
+| **Non-terminal blocks (Code, Diff, Plugin, …)** | Optimistic concurrency (`WriteBaseline`, `op_id`, `expected_layout_rev`) across clients |
+| **Focus, scroll, folds, and drafts** | Kept strictly client-local so roaming clients never steal each other's focus or viewport position |
+
+<a id="undo-close"></a>
+## 60-Second Live Undo Close
+
+Closing a terminal pane or tab normally does not kill the process immediately. Instead, `lyrel-runtime` moves it into a `pending-close` hold for roughly **60 seconds**:
+
+- **Runtime-owned timer**: The countdown advances inside `lyrel-runtime`, independent of client disconnects or reconnects.
+- **In-place live restore**: Pressing <kbd>⌘ ⇧ T</kbd> (Windows: <kbd>Ctrl ⇧ T</kbd>) before the timer expires restores the **exact live process and PID** in place with continuous output and state.
+- **Expiry vs. explicit kill**: Once the 60-second window expires, the runtime terminates any remaining process while keeping closed-tab history for **24 hours** (up to 20 entries per workspace) for reopening. Choosing **Kill Immediately** in the UI or closing explicitly via CLI bypasses the 60-second hold.
+
+<Aside type="tip">
+  For everyday tab, split, picture-in-picture, and parked-pane shortcuts, see [Tabs & Splits](/en/window/tabs-and-splits/). For block-level CLI subcommands, see the [CLI Reference](/en/cli/reference/#block--workspace-blocks).
+</Aside>

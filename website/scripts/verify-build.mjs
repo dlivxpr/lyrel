@@ -31,6 +31,7 @@ import {
   SITE_BASE,
 } from '../src/lib/site-structure.mjs';
 import { readProtocolVersion } from '../src/lib/read-protocol-version.mjs';
+import { RETIRED_TERMS, findRetiredTermsInHtml } from '../src/lib/retired-terms-gate.mjs';
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DIST = path.join(ROOT, 'dist');
@@ -38,12 +39,12 @@ const BASE = SITE_BASE;
 const REQUIRED_ROUTES = [
   '', 'guide', 'cli', 'reference', 'developers', 'introduction',
   ...['installation', 'first-launch', 'concepts'].map((name) => `getting-started/${name}`),
-  ...['tabs-and-splits', 'sidebar', 'search-everywhere', 'search', 'side-panel'].map((name) => `window/${name}`),
-  ...['prompt', 'history', 'selection-and-clipboard', 'links', 'mouse-and-scrolling'].map((name) => `terminal/${name}`),
-  ...['overview', 'status', 'sessions', 'orchestration'].map((name) => `agents/${name}`),
+  ...['tabs-and-splits', 'sidebar', 'search-everywhere', 'search', 'side-panel', 'blocks-and-roaming'].map((name) => `window/${name}`),
+  ...['prompt', 'history', 'selection-and-clipboard', 'links', 'mouse-and-scrolling', 'surfaces-and-lenses'].map((name) => `terminal/${name}`),
+  ...['overview', 'status', 'sessions', 'orchestration', 'inbox-and-mcp'].map((name) => `agents/${name}`),
   ...['ssh', 'sftp', 'port-forwarding', 'workspaces'].map((name) => `remote/${name}`),
-  ...['source-control', 'diffs', 'worktrees'].map((name) => `git/${name}`),
-  ...['settings', 'themes', 'fonts', 'keybindings'].map((name) => `customization/${name}`),
+  ...['source-control', 'diffs', 'worktrees', 'patch-approval'].map((name) => `git/${name}`),
+  ...['settings', 'themes', 'fonts', 'keybindings', 'layouts-and-plugins'].map((name) => `customization/${name}`),
   ...['overview', 'reference', 'agent-skill'].map((name) => `cli/${name}`),
   ...['configuration', 'keyboard-shortcuts', 'shell-integration', 'updates', 'privacy', 'troubleshooting'].map((name) => `reference/${name}`),
   ...['architecture', 'building', 'testing', 'protocol', 'contributing'].map((name) => `developers/${name}`),
@@ -494,6 +495,23 @@ console.log('\n[11] Published protocol versions');
   }
   if (failures === previousFailures) {
     ok(`checked protocol references in both locales against push ${push}, holder ${holder}, and ${runtimeName}`);
+  }
+}
+
+console.log('\n[12] Retired-term blocklist in compiled HTML');
+{
+  let flagged = 0;
+  for (const page of contentPages) {
+    const html = fs.readFileSync(page.file, 'utf8');
+    const hits = findRetiredTermsInHtml(html);
+    for (const hit of hits) {
+      fail(`${page.route} (${page.locale}): retired term "${hit.term}" found outside historical ADR citations (${hit.excerpt})`);
+      flagged += 1;
+    }
+    checks += 1;
+  }
+  if (flagged === 0) {
+    ok(`zero banned retired terms (${RETIRED_TERMS.length} terms checked across ${contentPages.length} pages)`);
   }
 }
 

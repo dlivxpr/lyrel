@@ -1,0 +1,69 @@
+---
+title: "窗口布局与双半区 Luau 插件"
+description: "声明式窗口布局 JSON、--safe-mode 与不可重绑定 Ctrl+Alt+Shift+Esc 逃生舱、双半区沙箱 Luau（host.luau + window.luau）、lyrel api export 与 lyrel plugin/layout check。"
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Lyrel 允许你用声明式 JSON 编排顶层窗口区域，并用沙箱化的双半区 **Luau** 插件扩展命令透镜、插件块与状态栏面板，同时以硬件级帧预算和双层逃生舱保障桌面流畅与可恢复性。
+
+<a id="declarative-window-layouts"></a>
+## 声明式窗口布局 JSON
+
+布局文件（位于配置目录的 `layouts/*.json`）仅负责声明**顶层窗口槽位**、内置原生组件 ID 挂载与 Luau 面板嵌入，不会拆写或接管成熟原生 GPUI 组件的内部实现。
+
+你可以通过离线校验与离屏渲染在加载前验证布局文件：
+
+```bash
+# 校验布局 JSON 是否符合 Schema
+lyrel layout check ~/.config/lyrel/layouts/focus.json
+
+# 离屏渲染指定布局并导出确定性 PNG 预览
+lyrel shot --layout ~/.config/lyrel/layouts/focus.json --out ./preview.png --width 1280 --height 720
+```
+
+<a id="escape-hatches"></a>
+## 双层逃生舱：`--safe-mode` 与 `Ctrl+Alt+Shift+Esc`
+
+哪怕自定义布局或插件出现异常，你也能立即回到干净的内置默认界面，且**绝不覆写你的用户配置文件**：
+
+| 逃生入口 | 触发时机 | 行为 |
+|---|---|---|
+| `lyrel-app --safe-mode` | 启动前 | 跳过用户自定义布局与插件加载，直接以内置默认布局启动 |
+| <kbd>Ctrl Alt ⇧ Esc</kbd> | 运行期（**不可重绑定**） | 任何时刻立即切回内置默认布局并熔断异常插件 |
+
+两种方式都会将恢复记录写入独立的 `recovery-state.json`，保留你的原始 `config.json` 与 `layouts/*.json` 以便排查修复。
+
+<a id="dual-half-luau"></a>
+## 双半区沙箱化 Luau（`host.luau` + `window.luau`）
+
+Lyrel 基于 `crates/lyrel-luau` 为插件提供双半区沙箱运行时，默认移除 `io`、`os`、`package`、`debug` 等危险标准库，并通过 `set_interrupt` 实施严格的时间与内存硬配额；单个插件越界会原地熔断，不影响宿主或其他插件。
+
+| 半区 | 运行位置 | 职责与权限边界 | 硬配额 |
+|---|---|---|---|
+| **`host.luau`** | `lyrel-runtime` 工作线程池 | 产出可跨窗口漫游重建的 `Plugin` 块（以 `TSP v1` 安全节点描述）及扩展命令透镜 | 单同步 `50 ms`／单异步 `2 s`／单插件 `32 MiB`／全局 `128 MiB` |
+| **`window.luau`** | `lyrel-app` 桌面端 | 仅处理本地展示格式化与消息 RPC，**严禁直接文件／网络／进程 I/O** | 单回调 `2 ms`／单帧全部插件总计 `4 ms`／单插件 `16 MiB`／全局 `64 MiB` |
+
+为防止单次内置字符串匹配绕过 VM 中断检查，`window.luau` 还对传入格式化器的文本实施 **`≤ 1 KiB`** 长度上限，并对模式匹配限制长度（`≤ 128 B`）与量词数量（`≤ 4` 个），从根源杜绝灾难性回溯卡顿 UI 帧率。
+
+<a id="api-export-and-checks"></a>
+## 契约导出与离线静态检查
+
+开始编写布局或插件前，可以直接从当前运行时导出只读契约与类型定义，并在提交前离线静态校验：
+
+```bash
+# 导出只读 runtime-api/ 契约包（含 methods.openrpc.json、layout.schema.json、plugin.d.luau）
+lyrel api export --out ./runtime-api
+
+# 离线校验声明式窗口布局 JSON
+lyrel layout check ./my-layout.json
+
+# 离线校验双半区 Luau 插件目录（检查 plugin.toml 与 --!strict 脚本）
+lyrel plugin check ./my-plugin --json
+```
+
+<Aside type="note">
+  导出的 `plugin.d.luau` 可直接配合 Luau 类型检查器（`--!strict`）使用；`layout.schema.json` 可配置为编辑器的 JSON Schema 以获得实时补全与校验。完整子命令参数见[命令参考](/cli/reference/#layout-plugin-shot)。
+</Aside>

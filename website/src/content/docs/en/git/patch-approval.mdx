@@ -1,0 +1,63 @@
+---
+title: "Patch Approval Cards"
+description: "In-stream lyrel.ast_diff and split-pane Diff Patch Approval Cards, BaselineFingerprint byte tamper protection, zero-fuzz atomic patching, and sensitive-path secondary confirmation."
+sidebar:
+  order: 4
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+When a tool or coding agent proposes edits, you do not have to trust an opaque `git apply` or copy-paste hunks by hand. Lyrel's **Patch Approval Cards** keep semantic diff rendering on the desktop client while enforcing tamper detection and atomic writes inside the target host's `lyrel-runtime`.
+
+<a id="in-stream-and-split-cards"></a>
+## In-Stream `lyrel.ast_diff` & Split-Pane Diff Cards
+
+Patch Approval Cards support two entry points backed by the same runtime RPC:
+
+- **In-stream `lyrel.ast_diff` cards**: Terminal programs or agents emit baseline and patch payloads over in-band `TSP v1` (with large payloads carried via `blobs` / `BULK`). The desktop client computes Tree-sitter semantic diffs locally with `lyrel-content-diff`, keeping `lyrel-runtime` free of Tree-sitter dependencies.
+- **Split-pane Diff cards**: Expand a card or open it as a workspace `Diff` block to inspect side-by-side or Content-Aware views and approve through the same RPC.
+
+Only the active controller can submit an approval over the `CONTROL` channel under `MutateWorkspace`. **Read-only observers, scrollback replays, and bare SSH terminals (without a remote `lyrel-runtime`) degrade to read-only review.** The `SURFACE = 4` channel rejects any client-injected `lyrel.*` reserved event, so `lyrel.patch_result` notifications are exclusively signed and emitted by `lyrel-runtime` after disk commit.
+
+<a id="baseline-fingerprint"></a>
+## `BaselineFingerprint` Byte Tamper Protection
+
+To avoid cross-platform false conflicts caused by `.gitattributes` or Windows `core.autocrlf`—and to work cleanly outside Git repositories—Lyrel validates raw on-disk byte fingerprints (`BaselineFingerprint`):
+
+| Fingerprint | Meaning |
+|---|---|
+| `sha256:<hex>` | Exact SHA-256 digest of the target file's raw disk bytes when the patch was generated |
+| `absent` | Target path must not exist yet (new file creation) |
+
+On approval, the runtime checks both invariants under its single-writer file lock:
+
+1. **Baseline match**: Re-reads the raw bytes on disk; if they differ from `BaselineFingerprint`, the runtime rejects the write with `stale` so an outdated patch never clobbers newer edits.
+2. **Normalized `patch_sha256`**: Verifies the patch body matches the card's digest; mismatches return `hash_mismatch`.
+
+Before submitting an approval, the desktop client also checks whether a local unsaved draft exists for the same `(HostId, DocumentKey)` and prompts you to decide instead of silently overwriting local edits.
+
+<a id="zero-fuzz-atomic-patching"></a>
+## Zero-Fuzz Atomic Patching & Idempotent Consumption
+
+Once validated, `lyrel-runtime` applies the edit with its built-in pure-Rust strict applier—**never invoking an external `git` binary**:
+
+- **Zero-fuzz matching**: Context lines and exact ranges must match verbatim with zero line offset or heuristic guessing (`fuzz = 0`).
+- **Single-file default & all-or-nothing batches**: Cards default to one file; multi-file batches pre-validate every file's baseline fingerprint and zero-fuzz match before committing any file via atomic temp-file replacement.
+- **Single-use idempotency**: Consumed approvals are recorded by `(surface_id, node_id, patch_sha256)` and `op_id` so reconnects or double-clicks never apply a patch twice.
+
+After commit, the runtime emits a trusted `lyrel.patch_result` (`applied`, `stale`, or `hash_mismatch`, plus the new fingerprint) back to the terminal process.
+
+<a id="sensitive-path-confirmation"></a>
+## Sensitive-Path Secondary Confirmation
+
+Any write matching one of these high-risk conditions is blocked by default until you explicitly confirm a second time (`confirmed_sensitive: true`):
+
+- Target path resolves outside the workspace root
+- Cross-`HostId` write targeting a different machine
+- Paths inside `.git/` or submodule configuration (`.gitmodules`)
+- Workspace task or automation files (such as `.vscode/tasks.json`)
+- Symlink traversal detected during parent-by-parent path verification (`O_NOFOLLOW` protection)
+
+<Aside type="caution">
+  In bare SSH terminals without a remote `lyrel-runtime`, patch cards remain viewable as semantic diffs with approval writes disabled; use [Remote Workspaces](/en/remote/workspaces/) to apply patches directly on remote hosts. For Content-Aware diff views, see [Diffs](/en/git/diffs/).
+</Aside>

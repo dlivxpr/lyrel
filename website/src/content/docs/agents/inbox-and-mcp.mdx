@@ -1,0 +1,81 @@
+---
+title: "块级收件箱与四重作用域 MCP"
+description: "每 Block 有界 FIFO 收件箱（256 条 / 4 MiB + 显式 ack）、默认拒绝的 InjectPty 授权、原子代次游标 lyrel wait 与四重最小权限 lyrel mcp。"
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+在多智能体协作场景下，直接往别人的交互式终端注入按键既脆弱又危险。Lyrel 以**收件箱优先、默认最小权限**为核心，把结构化消息传递、阻塞等待和标准 MCP 接入建立在 `lyrel-runtime` 的统一权限模型之上。
+
+<a id="per-block-fifo-inbox"></a>
+## 每 Block 有界 FIFO 收件箱（256 条 / 4 MiB + 显式 `ack`）
+
+`lyrel-runtime` 为每个 `BlockId` 维护一个纯内存有界 FIFO 收件箱（遵循 `disk_history = false`、随原地交接在内存通道中迁移、随 `block_closed` 自动回收）：
+
+- **容量边界**：默认上限为 **256 条消息**与 **4 MiB** 总字节（可通过 `LYREL_INBOX_MAX_MESSAGES` / `LYREL_INBOX_MAX_BYTES` 调整；单条超过 4 MiB 直接拒绝）。队列满时按 FIFO 淘汰最旧消息并累计 `dropped_count`，让接收方显式感知丢弃。
+- **查看与显式确认（`ack`）**：读取收件箱默认是只读窥视（`read_status`），不会悄悄销毁消息；消费完成后再通过显式 `ack`（按 `--id` 或 `--up-to`）或 `--consume` 移除已处理条目。
+
+```bash
+# 向目标 Block 投递结构化汇报（无需向 PTY 注入按键）
+lyrel inbox deliver <BLOCK_ID> "unit tests passed" --kind report --json
+
+# 在当前 Block 内读取收件箱（默认目标 $LYREL_BLOCK_ID）
+lyrel inbox read --json
+
+# 显式确认已消费到指定消息 ID
+lyrel inbox ack --up-to <MSG_ID> --json
+```
+
+<a id="fail-closed-inject-pty"></a>
+## 默认拒绝（Fail-Closed）的 `InjectPty` 授权
+
+交互式终端中的一个按键（例如 `Enter` 或 `y`）就可能触发不可逆的副作用。因此，向他人终端写入字节或按键的 `InjectPty` 能力采用**默认拒绝（fail-closed）**策略：
+
+- **默认无权注入**：`lyrel mcp` 默认不授予 `inject_pty`，普通自动化路径应优先使用 `lyrel inbox deliver` 汇报结果，或通过 `lyrel block` 打开只读审阅视图。
+- **两类显式放行方式**：只有在运行时颁发了带 TTL 的预授权令牌（`lyrel block pty-token grant --block <BLOCK_ID> --ttl <SECS>`，调用方传入 `--pty-token`），或经当前控制端用户显式弹窗确认（`--confirm-id`）时，才允许写入目标 PTY；令牌可随时通过 `lyrel block pty-token revoke <TOKEN_ID>` 吊销。
+- **备用屏与草稿守卫**：涉及自动提交输入的路径会检查目标是否处于备用屏或未提交草稿状态，防止误向全屏 TUI（如 `vim`、`less`）注入回车。
+
+<a id="atomic-lyrel-wait"></a>
+## 原子代次游标 `lyrel wait`
+
+`lyrel-runtime` 按 **`osc7501 > hook > osc133`** 优先级裁决每个块的活跃状态，并精确区分进程退出（`process_exited`）、单轮结束（`turn_completed`）、块关闭（`block_closed`）与终端休眠（`terminal_hibernated`）。
+
+配合 `--changed` 标志时，`lyrel wait` 跟踪状态与活动代次游标，避免把上一轮残留的 `done` 或 `waiting` 误判为本轮完成：
+
+```bash
+# 仅在相对首次采样发生变化后，等待进入 waiting 或 done
+lyrel wait %42 --until waiting,done --changed --timeout 600 --json
+```
+
+- 匹配返回退出码 `0`；超时返回 `124`；窗格提前退出或无法判断空闲返回 `1` 并附带 `status` 与诊断字段。
+- 详细状态矩阵与示例见[智能体编排](/agents/orchestration/)与[命令参考](/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms)。
+
+<a id="four-scope-mcp"></a>
+## 四重最小权限 `lyrel mcp`（零端口 stdio 服务）
+
+`lyrel mcp` 是内置在 `lyrel` CLI 中的**零端口 stdio JSON-RPC 2.0 MCP 服务器**——不需要开放监听端口，也不需要额外配置令牌，直接复用本机（或 `-m` 路由的）`lyrel-runtime` 认证连接。
+
+连接建立时，`lyrel mcp` 立即向运行时下发 `restrict_scopes`，由客户端与 `lyrel-runtime` 双重校验四重权限作用域：
+
+| 作用域 | 默认状态 | 允许的操作 |
+|---|---|---|
+| `read_status` | **默认开启** | 查询工作区、块列表、进程树、收件箱只读窥视与只读 Git 子命令 |
+| `deliver_inbox` | **默认开启** | 向目标 Block 收件箱投递结构化消息及显式 `ack` |
+| `mutate_workspace` | 默认关闭 | 拆分／移动／关闭块、写文件、写操作 Git 子命令与补丁审批 |
+| `inject_pty` | 默认关闭 | 向 PTY 写入文本／按键、授权 PTY 令牌及带外部命令参数的 Git 调用 |
+
+```bash
+# 默认最小权限启动（仅 read_status,deliver_inbox）
+lyrel mcp
+
+# 按需显式放宽作用域（也支持 --allow 别名）
+lyrel mcp --scopes read_status,deliver_inbox,mutate_workspace
+```
+
+当 MCP 客户端调用超出当前作用域的方法时，服务端直接返回 JSON-RPC 错误码 **`-32001`**，并在 `data` 中附带 `code: "PermissionDenied"`、`method` 与 `required_scope`，方便智能体清晰地向用户请求授权或改走收件箱路径。
+
+<Aside type="tip">
+  搭配内置[智能体技能](/cli/agent-skill/)使用时，智能体会优先通过 `lyrel api list --json` 自发现可用方法与所需作用域，再按「收件箱 → 块操作 → 受控 PTY」顺序安全协作。
+</Aside>
