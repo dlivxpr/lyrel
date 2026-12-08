@@ -94,6 +94,9 @@ jobs:
           '
       # 版本分类、格式与自动化回归遵循 rust-toolchain.toml 锁定版本；不下载依赖。
       - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt
       # Node 核对同树 PR 或版本 bump 的父提交门禁。证据不足时沿用正常 scope。
       - name: Resolve validation scope and reuse
         id: diff
@@ -220,6 +223,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
+          components: clippy
           targets: ${{ matrix.target }}
 
       # Linux / macOS 启用 sccache 跨运行复用重型原生依赖编译产物；Windows 保持
@@ -536,6 +541,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: Setup sccache
@@ -643,6 +649,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2

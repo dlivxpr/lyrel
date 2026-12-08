@@ -60,6 +60,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
@@ -130,6 +131,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
@@ -310,6 +312,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - name: Cache Zig virtualenv
@@ -419,6 +422,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
@@ -514,6 +518,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
