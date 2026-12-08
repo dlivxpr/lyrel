@@ -33,12 +33,12 @@ lyrel doctor
 
 `lyrel doctor` 会报告这一情况，同时 GUI 无法打开窗格。
 
-使用 `lyrel server start` 启动服务器。如果你是智能体或脚本，**不要这样做**，而应告知用户。启动用户未要求启动的服务器，会改变其 GUI 连接的目标。
+使用 `lyrel runtime start` 启动运行时。如果你是智能体或脚本，**不要这样做**，而应告知用户。启动用户未要求启动的运行时，会改变其 GUI 连接的目标。
 
 查看日志：
 
 ```bash
-lyrel server logs
+lyrel runtime logs
 ```
 
 日志级别默认为 `info`，无需设置环境变量。`lyrel.log` 会记录 UTC 日期、进程角色/PID、版本、守护进程生命周期和恢复尝试、窗格生命周期以及持久化失败。连续相同的消息每 30 秒最多记录五次；出现下一条不同消息或进入下一个时间窗口时，会报告被抑制的消息数量。`crash.log` 保留 Rust panic 回溯，`daemon-stderr.log` 则以大小受限的分块记录后台服务器的 stderr。

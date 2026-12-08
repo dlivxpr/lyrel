@@ -91,7 +91,7 @@ lyrel wait "$PANE" --until free --timeout 900
 <a id="why-changed-matters"></a>
 ### 为什么 `--changed` 很重要
 
-服务器保存的状态是**持续状态，而不是事件**。`done` 会一直保持到下一轮开始；`waiting` 会一直保持到智能体再次行动。
+`lyrel-runtime` 保存的状态是**持续状态，而不是事件**。`done` 会一直保持到下一轮开始；`waiting` 会一直保持到智能体再次行动。
 
 `--changed` 比较当前的 `(status, activity)` 与首次轮询取得的值。它可减少上一轮状态造成的误判，但如果新状态先于首次采样出现，就可能等到超时。同一状态下的活动计数也可以变化。结合 `stale`、`activity` 和本轮实际产出来判断进展。
 
@@ -142,9 +142,10 @@ lyrel agents --json   # 相同信息，采用可解析的格式
   本机上的窗格承载着他人的真实工作，其中一些窗格里还有正在执行任务的其他智能体。凡是并非由你创建的内容，都应视为只读。
 </Aside>
 
+- **优先使用结构化协作通道。** 需要向其他 `Block` 传递汇报时，优先通过 `lyrel inbox deliver` 或 `lyrel mcp`（默认仅授予 `read_status,deliver_inbox` 作用域），而不是直接向他人终端注入按键。
 - **绝不要向不是由你打开的窗格执行 `send`。** 先检查 `lyrel agents`。
 - **绝不要关闭不是由你创建的窗格、标签页或工作区。**
-- **不要擅自执行 `server stop` 或 `server restart`。** 停止或非原位重启会终止该服务器管理的会话。
+- **不要擅自执行 `runtime stop` 或 `runtime restart`。** 停止或非原位重启会终止该运行时管理的会话。
 - **清理你自己创建的内容**——完成后执行 `lyrel pane close %83`。
   被中断的 `run` 会留下窗格；`lyrel pane ls --all` 可以显示这些窗格，
   `lyrel pane close --orphans` 可以清除它们。最后这个命令是供人类使用的

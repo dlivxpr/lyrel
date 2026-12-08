@@ -21,7 +21,7 @@ import { Aside } from '@astrojs/starlight/components';
 可在**设置 → 终端 → 链接 → 转发远程端口**中关闭整个功能（`ssh_loopback_forward: false`）。
 
 <Aside type="note">
-  远程工作区由目标机器上的 `lyrel-server` 采样。工具或端点不支持采样时，端口区域会说明原因。从本机 Shell 手动运行 `ssh` 的会话也不提供远端端口列表。
+  远程工作区由目标机器上的 `lyrel-runtime` 采样。工具或端点不支持采样时，端口区域会说明原因。从本机 Shell 手动运行 `ssh` 的会话也不提供远端端口列表。
 </Aside>
 
 <a id="the-three-kinds"></a>
@@ -98,4 +98,4 @@ cargo test --locked -p lyrel --lib ui::forwards:: -- --test-threads=1
 cargo test --locked -p lyrel --lib managed_forward_real_routes_reject_recover_and_continue_editing -- --ignored --test-threads=1 --nocapture
 ```
 
-前提是同一提交构建的本机 `lyrel-server`，以及明确授权的隔离 Linux SSH 端点。沿用 fixture 的 `LYREL_TEST_SSH_LOCAL_SERVER`、`LYREL_TEST_SSH_HOST`、`LYREL_TEST_SSH_PORT`、`LYREL_TEST_SSH_USER`、`LYREL_TEST_SSH_IDENTITY`、`LYREL_TEST_SSH_KNOWN_HOSTS`、`LYREL_TEST_SSH_REMOTE_HOME` 和 `LYREL_TEST_SSH_NODE`；私钥与固定主机公钥必须属于该 fixture，远端 Node 使用 Linux 绝对路径，不能指向 Windows 的 `node.exe`。所有配置、路由守护进程、远端进程与目录均由 fixture 隔离；不得使用已安装 daemon 或用户工作区作为测试对象。没有这些前提时，真实转发保持未验证；GPUI 测试也不替代 Windows/macOS 原生窗口的焦点、Return/Escape 和错误可见性 smoke。
+前提是同一提交构建的本机 `lyrel-runtime`，以及明确授权的隔离 Linux SSH 端点。沿用 fixture 的 `LYREL_TEST_SSH_LOCAL_SERVER`、`LYREL_TEST_SSH_HOST`、`LYREL_TEST_SSH_PORT`、`LYREL_TEST_SSH_USER`、`LYREL_TEST_SSH_IDENTITY`、`LYREL_TEST_SSH_KNOWN_HOSTS`、`LYREL_TEST_SSH_REMOTE_HOME` 和 `LYREL_TEST_SSH_NODE`；私钥与固定主机公钥必须属于该 fixture，远端 Node 使用 Linux 绝对路径，不能指向 Windows 的 `node.exe`。所有配置、路由运行时、远端进程与目录均由 fixture 隔离；不得使用已安装运行时或用户工作区作为测试对象。没有这些前提时，真实转发保持未验证；GPUI 测试也不替代 Windows/macOS 原生窗口的焦点、Return/Escape 和错误可见性 smoke。

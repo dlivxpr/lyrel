@@ -46,7 +46,7 @@ Apple 没有为此定义用途说明字符串键。访问 `~/Library/Mail`、
 | | |
 |---|---|
 | **更新检查** | 启动时及之后每六小时分页请求本项目 GitHub releases API。默认会后台下载匹配的新 stable 包及校验和，安装仍需明确同意。`check_for_updates: false` 关闭自动检查，`auto_download_updates: false` 关闭后台下载。缺少安装包时不会回退到上游下载。 |
-| **远端服务器安装** | SSH 优先使用本机匹配资产，否则从本项目发布页下载并校验。下载可发生在首次安装确认前，确认控制远端写入。WSL 从本机复制匹配资产。 |
+| **远端运行时安装** | SSH 优先使用本机匹配资产，否则从本项目发布页下载并校验 `lyrel-runtime-*` 归档。下载可发生在首次安装确认前，确认控制远端写入。WSL 从本机复制匹配资产。 |
 | **SSH 与远程工作区** | 连接你选择的主机时，终端输入发送到该主机，终端输出从该主机返回。主动浏览或编辑远端文件也会经该连接传输所请求的数据。 |
 | **GitHub 标签页** | 仅在你使用时：向 `api.github.com` 请求当前聚焦窗格所在仓库的议题、拉取请求、评论和已更改文件。即使仓库位于远程工作区，请求也会从本机发出；当你通过 `gh` 登录时，请求会携带 GitHub CLI 的令牌。 |
 | **原生 Markdown 编辑器** | 不因打开、聚焦或切换模式而请求外部 HTTP(S) 图片。资源行注明目标；主动加载后才从本机 client 请求该 URL，遵循 `http_proxy`，拒绝重定向。相对文件读取及截图／拖放附件写入始终绑定文档所属 Host，不回退本机同名路径。当前交付与验收边界见[编辑器说明](/window/side-panel/#markdown-editor-design)。 |
@@ -74,10 +74,10 @@ native editor 的文件图片策略与 GitHub 标签页独立，不套用 GitHub
 | 设置、主题、窗口状态 | 配置目录，默认是 `~/.config/lyrel/`（Windows 上为 `%APPDATA%\lyrel\`） |
 | 已保存的 SSH 主机 | `<config>/servers.json`，Unix 上权限模式为 `0600`。保存地址、用户名和密钥路径，不含机密信息。 |
 | SSH 密码和密钥口令 | **操作系统钥匙串**——绝不存入 `config.json` 或 `servers.json`，也绝不以明文形式写入磁盘 |
-| 传统终端的窗格回滚缓冲区末尾 | `<config>/scrollback/*.bin`，Unix 上权限模式为 `0600`，Windows 上受配置目录的 ACL 保护。每个窗格最多 256 KiB，仅保留到不再可能被请求时：关闭窗格会立即删除其文件，恢复操作会消耗该文件。定期清理会回收其余文件，也会在写入进程退出后清除中断写入留下的临时副本。 |
-| Lyrel Next 终端的冷历史（主动启用磁盘历史时） | 本地 Runtime 默认在 `<config>/next-terminal/terminal-cold-*.page` 保存以 AES-256-GCM 加密的滚动历史页。历史页空闲至少 60 秒后可写入磁盘。每个终端最多保留 8192 行、32 MiB 和 2048 页，达到任一上限时优先淘汰最早的页。 |
+| 终端窗格回滚缓冲区尾部 | `<config>/scrollback/*.bin`，Unix 上权限模式为 `0600`，Windows 上受配置目录的 ACL 保护。每个窗格最多 256 KiB，仅保留到不再可能被请求时：关闭窗格会立即删除其文件，恢复操作会消耗该文件。定期清理会回收其余文件，也会在写入进程退出后清除中断写入留下的临时副本。 |
+| `lyrel-runtime` 终端冷历史（主动启用磁盘历史时） | 本地 `lyrel-runtime` 默认在 `<config>/runtime/terminal-cold-*.page` 保存以 AES-256-GCM 加密的滚动历史页。历史页空闲至少 60 秒后可写入磁盘。每个终端最多保留 8192 行、32 MiB 和 2048 页，达到任一上限时优先淘汰最早的页。 |
 | Shell 历史记录 | 仍保存在你的 shell 自己的文件中，与以前完全相同；除非你启用了逐窗格历史记录，此时记录会合并回该文件。 |
 
-Lyrel Next 默认只在内存中保留终端内容，包括文本、图片、终端画面和交接缓冲区。要为新的本地终端启用磁盘历史，可运行 `lyrel-client STATE_DIR open-with-disk-history PROGRAM [ARG ...]`。
+`lyrel-runtime` 默认只在内存中保留终端内容，包括文本、图片、终端画面和交接缓冲区。要为新的本地终端启用磁盘历史，可运行 `lyrel-client STATE_DIR open-with-disk-history PROGRAM [ARG ...]`。
 
-冷历史的索引和解密密钥由维持前台进程的 Holder 保存在内存中。Runtime 崩溃且 Holder 仍在运行时，重新连接可以读取已提交的冷历史。Holder 终止或机器重启后，这些页无法恢复。达到配额时，旧页会在新索引提交后删除。Runtime 在启动时清理可确认没有实例引用的残留页。
+冷历史的索引和解密密钥由维持前台进程的 `lyrel-holder` 保存在内存中。`lyrel-runtime` 崩溃且 `lyrel-holder` 仍在运行时，重新连接可以读取已提交的冷历史。`lyrel-holder` 终止或机器重启后，这些页无法恢复。达到配额时，旧页会在新索引提交后删除。`lyrel-runtime` 在启动时清理可确认没有实例引用的残留页。

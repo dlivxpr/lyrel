@@ -28,13 +28,14 @@
 
 ## 核心特性
 
-Shell 与窗格由后台 **Session Daemon** 持有，而不是窗口本身。GUI 与 `lyrel` CLI 共享同一个后台服务，以下能力都建立在这一架构之上：
+Lyrel 采用三层运行时架构：**客户端**（`lyrel-app` 桌面 GUI 与 `lyrel` CLI）连接 **`lyrel-runtime`**（工作区权威、多路复用、收件箱与宿主 RPC），由其托管独立的每终端 **`lyrel-holder`** 进程持有真实 PTY。关闭窗口或升级版本都不会中断正在运行的任务：
 
-- **会话常驻**：关闭窗口后构建、SSH 与编程 agent 照常运行；重新打开即可附着原会话。详情见[核心概念](https://dlivxpr.github.io/lyrel/getting-started/concepts/)。
-- **原生感知编程 agent**：从外部识别窗格内的编程 agent（不包裹原生 TUI），按仓库分组展示状态圆点、在需要确认时提醒，并支持受集成会话的恢复与多窗格编排。详情见[编程 agent](https://dlivxpr.github.io/lyrel/agents/overview/)。
-- **如同本地的远程开发**：内置原生 Rust SSH 协议栈，支持主机配置、SFTP 浏览、端口转发与远程工作区——文件、Git 与窗格均留在远端机器上。详情见[远程工作区](https://dlivxpr.github.io/lyrel/remote/workspaces/)。
-- **编辑器级输入与窗口工作流**：命令提示符历史建议、带说明的 Tab 补全、多行编辑、标签页与分屏、`⌘P` / `Ctrl+P` 随处搜索，以及自带文件树、Git 更改、内容感知 Diff、工作树与原生 Markdown 编辑的右侧面板。
-- **可脚本化的 CLI 与 Agent 技能**：内置 `lyrel` 命令用于打开窗格、发送输入、读取屏幕与等待状态变化，方便脚本或智能体驱动工作台。详情见 [CLI 文档](https://dlivxpr.github.io/lyrel/cli/)。
+- **多模态 `Block` 画布与多端漫游**：工作区以平权 `Block` 组织终端、代码、Markdown、内容感知 Diff、文档、网页与插件视图；多个窗口或设备可同时附着同一托管远端工作区，焦点、滚动位置与未保存草稿保持客户端本地隔离。详情见[核心概念](https://dlivxpr.github.io/lyrel/getting-started/concepts/)。
+- **`TSP v1` 结构化表面与命令透镜**：终端内程序可通过带内 `TSP v1` 绘制锚定到逻辑行的内联、全屏与流内交互表面；命令透镜将简单命令输出折叠为结构化视图，并支持零拷贝切回原始终端输出。
+- **内容感知 Diff 与补丁审批卡**：按语法结构审阅代码变更，或在流内 `TSP` 表面与分屏 Diff 中通过绑定磁盘基线指纹的补丁审批卡逐一核验并单次应用智能体提议的文件修改。
+- **智能体收件箱、原生状态追踪与四权限 `lyrel mcp`**：编程 agent 直接运行在原生 PTY 中，外部追踪状态并支持会话恢复；跨智能体协作默认走非侵入的每 Block 收件箱（Inbox）与零端口 stdio `lyrel mcp` 服务，并受 `read_status` / `deliver_inbox` / `mutate_workspace` / `inject_pty` 四重权限作用域保护。详情见[编程 agent](https://dlivxpr.github.io/lyrel/agents/overview/)与 [CLI 文档](https://dlivxpr.github.io/lyrel/cli/)。
+- **声明式窗口布局、双半区 `Luau` 插件与 `--safe-mode`**：通过声明式 JSON 窗口布局与沙箱化双半区 `Luau` 插件（`host.luau` + `window.luau`）定制工作台；启动时传入 `--safe-mode` 可在加载任何布局或插件前回退内置默认布局且不覆写用户配置。
+- **如同本地的远程开发**：内置原生 Rust SSH 协议栈、SFTP、端口转发与[托管远程工作区](https://dlivxpr.github.io/lyrel/remote/workspaces/)，文件、Git 操作与终端 holder 均留在远端主机。
 
 ## 安装
 
@@ -44,9 +45,9 @@ Shell 与窗格由后台 **Session Daemon** 持有，而不是窗口本身。GUI
 | --- | --- | --- |
 | **macOS**（Apple Silicon） | `…-macos-arm64.dmg` | 需 macOS 15+；不提供 Intel 构建。签名与公证状态见对应版本的发布说明 |
 | **Windows**（x86_64） | `…-setup.exe` / 便携 `….zip` | 当前未签名；侧面板浏览器与 draw.io 需系统 WebView2 Runtime |
-| **Linux** | `lyrel-server` / `lyrel` CLI | 不提供桌面 GUI；支持作为 headless 后台服务与 SSH 远程工作区目标 |
+| **Linux** | `lyrel-runtime` / `lyrel-holder` / `lyrel` CLI | 不提供桌面 GUI；支持作为 headless 运行时与 SSH 远程工作区目标 |
 
-**在 Windows 上从 v0.5.x 升级。** 应用内更新和覆盖安装会停止旧版后台服务，结束正在运行的终端进程。若要让任务继续运行，请将便携 ZIP 解压到单独目录，或运行 `setup.exe /SIDE-BY-SIDE=1`，同时保留旧版。打开 Next 后，从 **文件 → 存量会话** 查看仍在运行的终端，再选择 **接管输入**。旧版若使用自己的 `data` 文件夹，请在启动 Next 前将 `LYREL_LEGACY_DIR` 指向该文件夹。
+**保活升级与 `v0.5.x` 迁移。** 在 Windows 上，Lyrel 将运行时辅助二进制按版本安装在 `runtime/{version}/` 目录中，使原地升级能够平滑交接运行中的 `lyrel-holder` 终端而不中断任务（已有的裸 SSH 连接由旧版本运行时排空）。从 `v0.5.x` 升级时，Lyrel 会以只读方式自动前向迁移原有配置与数据目录到规范的 `lyrel`（或便携模式 `data`）目录。
 
 完整安装步骤、权限说明与源码构建指南见[**安装文档**](https://dlivxpr.github.io/lyrel/getting-started/installation/)和[**构建与开发**](https://dlivxpr.github.io/lyrel/developers/building/)。
 

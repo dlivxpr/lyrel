@@ -51,19 +51,19 @@ import { remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 仍连接的条目会在断开后停止自动重连，可以重新配置主机后再次连接。
 
 <a id="keeping-the-server-current"></a>
-## 更新或重启远端 server
+## 更新或重启远端 `lyrel-runtime`
 
-协议不兼容时，Lyrel 会提供匹配的 server 更新。安装新程序不等于当前会话已经切换过去。
+协议不兼容时，Lyrel 会提供匹配的 `lyrel-runtime` 更新。安装新程序不等于当前会话已经切换过去。
 
 <Aside type="caution">
-**更新正在使用的 server 或重启 server 会结束它托管的所有 shell、智能体和 SSH 会话。**布局可以恢复，但进程是新启动的。多人共用同一远端账户时尤其要先确认影响。
+**更新正在使用的 `lyrel-runtime` 或硬重启会结束它托管的所有 shell、智能体和 SSH 会话。**布局可以恢复，但进程是新启动的。多人共用同一远端账户时尤其要先确认影响。
 </Aside>
 
 <a id="what-a-remote-pane-cannot-do"></a>
 ## 限制
 
 - 文件树复制适合小文件；超大传输使用 [SFTP](/remote/sftp/)、`scp` 或 `rsync`。
-- 能力取决于远端 server 版本；缺失时会提示更新，不回退到本机路径。
+- 能力取决于远端 `lyrel-runtime` 版本；缺失时会提示更新，不回退到本机路径。
 - 客户端本机原生 SSH pane 与远端工作区 pane 属于不同机器，即使数字 ID 相同也不混用。
 
 <a id="from-the-cli"></a>
@@ -75,8 +75,8 @@ lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
 lyrel -m devbox new /srv/app --open
 lyrel -m devbox worktree ls --repo /srv/app
-lyrel -m devbox server logs
+lyrel -m devbox runtime logs
 lyrel -m devbox doctor
 ```
 
-`-m` 只使用本机 daemon **已经建立**的连接，不会自行拨号，并会忽略本机 shell 的 `$LYREL_PANE` 与 `$LYREL_WS`。先通过工作区切换器连接目标机器；完整命令见[命令参考](/cli/reference/)。
+`-m` 只使用本机 `lyrel-runtime` **已经建立**的连接，不会自行拨号，并会忽略本机 shell 的 `$LYREL_BLOCK_ID`、`$LYREL_PANE` 与 `$LYREL_WS`。先通过工作区切换器连接目标机器；完整命令见[命令参考](/cli/reference/)。

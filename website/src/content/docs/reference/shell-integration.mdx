@@ -77,16 +77,11 @@ with-env {TERM_PROGRAM: kitty, TERM_PROGRAM_VERSION: '', LC_TERMINAL: lyrel, LC_
 以下新增 consumer 命令在本分票实施中**未执行**；测试退出为零仍须检查 `skipping:`，不能将缺 shell 记为通过。POSIX 用例只在 Unix 编译，需真实 Bash／zsh／fish 与 PTY；Bash 需分别用 `LYREL_TEST_BASH` 指向 3.2、4.4+、5.1+。结构化 shell 用例需要 `pwsh`／`nu`，可用 `LYREL_TEST_PWSH`／`LYREL_TEST_NU` 指定 executable；Windows 还需仓库受校验 ConPTY。PowerShell 用例必须分别指定 Windows PowerShell 5.1 的 `powershell.exe` 和已安装的 `pwsh` 7 运行；两者都覆盖公开 jobs，pwsh 7 额外覆盖后台运算符。当前 PS5.1 空赋值和后台解析错误的修复尚未复跑，不沿用修复前 pwsh 7 通过记录作为本提交证据。远端 bootstrap 还需隔离 SSH 主机和原有 pin／Host 前提，以下本机 PTY 不代替远端验收。
 
 ```text
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::bash_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::zsh_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::fish_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::powershell_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::nushell_manual_agent_wrappers_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::every_known_agent_wrapper_receives_scoped_identity -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::nushell_scoped_launch_preserves_arguments_and_parent_environment -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::known_hermes_launch_preserves_inherited_and_command_marker_values -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::prepared_resume_delivers_identity_and_explicit_policy_to_a_native_child -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core core::agent_hooks::tests::hook_process_preserves_terminal_scope_without_inline_config_or_credentials -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::every_known_agent_wrapper_receives_scoped_identity -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::nushell_scoped_launch_preserves_arguments_and_parent_environment -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::known_hermes_launch_preserves_inherited_and_command_marker_values -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::prepared_resume_delivers_identity_and_explicit_policy_to_a_native_child -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation core::agent_hooks::tests::hook_process_preserves_terminal_scope_without_inline_config_or_credentials -- --exact --nocapture --test-threads=1
 cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_mapped_launch_keeps_its_agent_environment -- --exact --nocapture --test-threads=1
 cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_known_launch_keeps_opaque_wrapper_intent -- --exact --nocapture --test-threads=1
 ```
@@ -114,9 +109,7 @@ lyrel 注入的命令开始／结束标记带有 `;aid=lyrel` 归属属性，例
 通用 `OSC 133` 输出块不清除仍在运行的 agent 图标。此属性用于区分协议来源，不是安全认证。
 更新后新建 shell 窗格才会加载新的注入脚本；已运行的 shell 不会被自动改写或重启。
 
-daemon 的前台事实由 `crates/lyrel-core/src/daemon/pane/facts.rs` 中的私有 `PaneFacts`
-维护；`facts/output_marks.rs` 解释 shell／agent 标记、目录和标题，`facts/reader.rs`
-持有单一输出流的解析状态与采样节奏，`facts/probes.rs` 负责平台进程观察。
+运行时的前台事实由 `lyrel-runtime` 统一维护（状态与输出标记解释、采样节奏与平台进程观察见 `crates/lyrel-runtime/src/` 与 `crates/lyrel-foundation/src/`）：
 PTY 与 native SSH 输出都沿同一顺序进入事实转换；窗格客户端接收有序状态帧，机器客户端
 读取变化后的事实。事实仍使用原来的 pane-state 锁，不为采样另建锁或异步输出消费者；
 机器事实只在释放该锁后发布。shell 启动注入和有界回放仍由原有 `launch`、`replay` 模块负责。
@@ -145,7 +138,7 @@ Lyrel 提示符编辑器需要 Shell 报告当前提示符。 没有有效报告
 
 命令完成通知和失败标记需要可靠的命令边界及退出码。 目录跟踪可使用对应平台支持的前台进程探测。
 
-工作目录的回退机制值得详细了解，因为它并非在所有环境中都可用。在 lyrel 能查看窗格进程的环境中，它会改为读取前台进程自身的工作目录——包括 macOS 或 Linux 上的本地窗格，以及远程工作区中的窗格，后者由该主机上的 `lyrel-server` 负责读取。这是轮询，而非主动报告：仅在窗格产生输出时采样，每秒最多两次，因此执行 `cd` 后，目录显示可能要等到窗格再次输出内容才会更新。**Windows** 上的本地窗格和连接到 **SSH 主机**的窗格完全没有回退机制——无法读取 `ssh` 另一端的进程表，因此，如果 shell 不报告目录，窗格就会继续显示上一次收到报告的目录。
+工作目录的回退机制值得详细了解，因为它并非在所有环境中都可用。在 lyrel 能查看窗格进程的环境中，它会改为读取前台进程自身的工作目录——包括 macOS 或 Linux 上的本地窗格，以及远程工作区中的窗格，后者由该主机上的 `lyrel-runtime` 负责读取。这是轮询，而非主动报告：仅在窗格产生输出时采样，每秒最多两次，因此执行 `cd` 后，目录显示可能要等到窗格再次输出内容才会更新。**Windows** 上的本地窗格和连接到 **SSH 主机**的窗格完全没有回退机制——无法读取 `ssh` 另一端的进程表，因此，如果 shell 不报告目录，窗格就会继续显示上一次收到报告的目录。
 
 <a id="shells-you-start-yourself"></a>
 ## 你自行启动的 shell

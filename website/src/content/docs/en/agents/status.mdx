@@ -18,7 +18,7 @@ In **Settings → Integrations**, select a machine, then install, update, or uni
 - Installation only modifies Lyrel-owned extensions or named entries, preserving other user configuration.
 - Hermes also requires enabling the Lyrel plugin through its native CLI after installation.
 - Remote integrations write to the selected remote Host, never accidentally to the desktop.
-- **Native SSH vs. Managed Remote Workspace boundary**: socket-based agent hooks (and remote installation/diagnostics in **Settings → Integrations**) require a [remote workspace](/en/remote/workspaces/) backed by `lyrel-server`, because hooks report back to the remote daemon's control socket. Bare [native SSH](/en/remote/ssh/) panes run without a remote `lyrel-server`, so socket-based hooks cannot report detailed `waiting`/`done` states there; Lyrel relies on shell integration's `OSC 133;C` command marks for agent recognition instead.
+- **Native SSH vs. Managed Remote Workspace boundary**: socket-based agent hooks (and remote installation/diagnostics in **Settings → Integrations**) require a [remote workspace](/en/remote/workspaces/) backed by `lyrel-runtime`, because hooks report back to the remote runtime's control socket. Bare [native SSH](/en/remote/ssh/) panes run without a remote `lyrel-runtime`, so socket-based hooks cannot report detailed `waiting`/`done` states there; Lyrel relies on shell integration's `OSC 133;C` command marks for agent recognition instead.
 - “Files installed” does not mean “runtime loaded”; missing events do not prove a task is finished.
 
 <Aside type="note">

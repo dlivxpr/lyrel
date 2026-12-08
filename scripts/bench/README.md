@@ -109,12 +109,12 @@ fps 的定义保持不变——从火焰开始运行起的总帧数 / 经过的�
 
 ## CLI capture 与 exec（#436）
 
-在预留机器上的专用测试账户运行。准备对应版本的 Release `lyrel`、`lyrel-server`，以及一份 Release `cli_e2e` 驱动。每轮交替替换待测版本的 CLI 和 server，驱动保持相同。在 Windows 使用 Git Bash 并通过 `scripts/cargo-windows.ps1` 构建和暂存 ConPTY 文件。
+在预留机器上的专用测试账户运行。准备对应版本的 Release `lyrel`、`lyrel-runtime`、`lyrel-holder`，以及一份 Release `cli_e2e` 驱动。每轮交替替换待测版本的 CLI 和 runtime，驱动保持相同。在 Windows 使用 Git Bash 并通过 `scripts/cargo-windows.ps1` 构建和暂存 ConPTY 文件。
 
 ```bash
-cargo build --locked --release -p lyrel-cli -p lyrel-server
+cargo build --locked --release -p lyrel-cli -p lyrel-runtime -p lyrel-holder
 cargo test --locked --release -p lyrel-cli --test cli_e2e --no-run
-"$workload_exe" --capture-exec-workload "$revision" "$cli" "$server" "$bash" > "$samples"
+"$workload_exe" --capture-exec-workload "$revision" "$cli" "$runtime" "$bash" > "$samples"
 ```
 
 `$workload_exe` 取 `cargo test --no-run` 报出的 `cli_e2e` 路径。其余路径分别指向待测 CLI、server 和 Bash。Linux 用上述 headless 入口。在 Windows 或 macOS 的专用桌面会话中，另用相同版本的 `lyrel-app`，在命令末尾加 `--gui "$app"`。测量时保持目标窗格可见、窗口大小固定且没有其他输入。可另跑一轮 `--gui "$app" --inspect`，在计时结束后观察 `verified.last_display_line` 指定的最后一行。
