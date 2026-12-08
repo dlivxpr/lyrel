@@ -248,7 +248,9 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
         .and_then(|mut wire| {
             wire.track_queues(runtime.transport_peak.clone());
             let result = serve(&runtime, id, &mut view, &mut wire);
-            if std::env::var_os("LYREL_NEXT_TRANSFER_TRACE").is_some() {
+            if std::env::var_os(lyrel_foundation::runtime_helpers::ENV_RUNTIME_TRANSFER_TRACE)
+                .is_some()
+            {
                 let connection_peak = wire.queue_peak();
                 let runtime_peak = runtime.transport_peak.peak();
                 eprintln!(

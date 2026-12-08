@@ -41,23 +41,15 @@ fn executable_directory() -> io::Result<PathBuf> {
 }
 
 fn install_root_for_versioned_helper(exe_dir: &Path) -> Option<&Path> {
-    let next_dir = exe_dir.parent()?;
-    if !next_dir
+    let runtime_dir = exe_dir.parent()?;
+    if !runtime_dir
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("next"))
+        .is_some_and(|n| n.eq_ignore_ascii_case("runtime"))
     {
         return None;
     }
-    let server_dir = next_dir.parent()?;
-    if !server_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("server"))
-    {
-        return None;
-    }
-    server_dir.parent()
+    runtime_dir.parent()
 }
 
 fn resolve_runtime_dir_for_exe(exe_dir: &Path, allow_flat: bool) -> io::Result<PathBuf> {
@@ -68,7 +60,7 @@ fn resolve_runtime_dir_for_exe(exe_dir: &Path, allow_flat: bool) -> io::Result<P
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    // 2. Versioned Next helper under `<install_dir>/server/next/<version>/` uses
+    // 2. Versioned runtime helper under `<install_dir>/runtime/<version>/` uses
     //    the install root's pinned `<install_dir>/conpty/<packageVersion>/`.
     if let Some(install_root) = install_root_for_versioned_helper(exe_dir) {
         match install_root.join("conpty").symlink_metadata() {
@@ -220,7 +212,7 @@ mod tests {
     #[test]
     fn resolves_versioned_helper_conpty_from_install_root() {
         let root = temp_root("versioned");
-        let helper_dir = root.join("server").join("next").join("0.1.0");
+        let helper_dir = root.join("runtime").join("0.1.0");
         std::fs::create_dir_all(&helper_dir).unwrap();
         std::fs::create_dir_all(conpty_files::runtime_directory(&root)).unwrap();
 

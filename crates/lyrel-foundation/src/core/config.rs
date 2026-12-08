@@ -1997,11 +1997,7 @@ fn portable_config_dir() -> Option<PathBuf> {
     PORTABLE
         .get_or_init(|| {
             let exe = std::env::current_exe().ok()?;
-            let dir = exe.parent()?;
-            let next_data = dir.join("data-next-v1");
-            (dir.join(PORTABLE_MARKER).is_file()
-                && (next_data.is_dir() || portable_data_dir(dir).is_some()))
-            .then_some(next_data)
+            portable_data_dir(exe.parent()?)
         })
         .clone()
 }
@@ -2040,20 +2036,14 @@ pub fn machine_config_dir() -> Option<PathBuf> {
     env_config_dir().or_else(default_config_dir)
 }
 
-pub const NEXT_CONFIG_DIR_NAME: &str = "lyrel-next-v1";
-
-pub fn default_config_dir() -> Option<PathBuf> {
-    Some(legacy_default_config_dir()?.with_file_name(NEXT_CONFIG_DIR_NAME))
-}
-
 #[cfg(not(windows))]
-pub fn legacy_default_config_dir() -> Option<PathBuf> {
+pub fn default_config_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
     Some(PathBuf::from(home).join(".config/lyrel"))
 }
 
 #[cfg(windows)]
-pub fn legacy_default_config_dir() -> Option<PathBuf> {
+pub fn default_config_dir() -> Option<PathBuf> {
     if let Some(appdata) = std::env::var_os("APPDATA").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(appdata).join("lyrel"));
     }

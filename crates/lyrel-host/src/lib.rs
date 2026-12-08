@@ -1,4 +1,4 @@
-//! L2 `Host` abstraction and concrete backends for Lyrel Next.
+//! L2 `Host` abstraction and concrete backends for Lyrel.
 //!
 //! `lyrel-host` re-exports the C-free [`Host`] contract from `lyrel-foundation`
 //! and provides:

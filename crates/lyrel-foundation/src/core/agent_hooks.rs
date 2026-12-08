@@ -397,18 +397,13 @@ impl<'a> HookTarget<'a> {
         // machine's installer put it — and spelled natively again.
         let binary = match asset::sftp_path_from_windows(&home_str) {
             Some(sftp_home) => {
-                let bin_dir = asset::remote_paths_on(
-                    asset::RemotePlatform::Windows,
-                    &sftp_home,
-                    0,
-                    0,
-                )
-                .bin_dir;
+                let bin_dir =
+                    asset::remote_paths_on(asset::RemotePlatform::Windows, &sftp_home).bin_dir;
                 let installed = format!("{bin_dir}/{}.exe", asset::RUNTIME_BINARY_NAME);
                 asset::windows_native_path(&installed).unwrap_or(installed)
             }
             None => {
-                let bin_dir = asset::remote_paths(&home_str, 0, 0).bin_dir;
+                let bin_dir = asset::remote_paths(&home_str).bin_dir;
                 format!("{bin_dir}/{}", asset::RUNTIME_BINARY_NAME)
             }
         };
@@ -944,9 +939,7 @@ fn lyrel_hook_command(command: &str, marker: &str) -> bool {
     }
     let name = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    if matches!(name, "lyrel" | "lyrel-app" | "lyrel-runtime" | "lyrel-server")
-        || crate::asset::dialect_from_path(name).is_some()
-    {
+    if matches!(name, "lyrel" | "lyrel-app" | "lyrel-runtime" | "lyrel-server") {
         return true;
     }
     // A runner may itself have been explicitly renamed. Its own exact path is

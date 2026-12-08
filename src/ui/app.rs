@@ -527,8 +527,7 @@ impl LyrelApp {
             .or(launch_cwd)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
-        let state_dir =
-            lyrel_foundation::core::config::config_dir_path().map(|dir| dir.join("next-terminal"));
+        let state_dir = lyrel_foundation::runtime_helpers::runtime_state_dir();
         let workspace_uuid = workspace
             .to_string()
             .parse::<Uuid>()

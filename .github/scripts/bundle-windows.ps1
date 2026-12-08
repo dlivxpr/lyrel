@@ -64,25 +64,25 @@ Copy-PinnedConptyFiles -Directory $Stage -Files $ConptyFiles
 # The release archive checksum authenticates the target pin at the package root.
 Copy-Item 'assets/windows/conpty/manifest.json' "$Stage/ConPTY-manifest.json"
 
-# WSL 只使用随包提供的同架构 Linux musl Next runtime + holder 归档，不回退下载。
+# WSL 只使用随包提供的同架构 Linux musl runtime + holder 归档，不回退下载。
 # 包内路径必须是 server/<asset>，与 lyrel-host::install::wsl 的发现契约一致。
 $ServerAsset = @{
-    'x86_64-pc-windows-msvc'  = 'lyrel-next-linux-x86_64-musl.zip'
+    'x86_64-pc-windows-msvc'  = 'lyrel-runtime-linux-x86_64-musl.zip'
 }[$Target]
-if (-not $ServerAsset) { throw "no bundled WSL server asset known for $Target" }
+if (-not $ServerAsset) { throw "no bundled WSL runtime asset known for $Target" }
 $ServerSrc = "bundled-server/$ServerAsset"
 if (-not (Test-Path -LiteralPath $ServerSrc -PathType Leaf)) {
-    throw "missing bundled WSL server: $ServerSrc"
+    throw "missing bundled WSL runtime: $ServerSrc"
 }
 New-Item -ItemType Directory -Force -Path "$Stage/server" | Out-Null
 Copy-Item $ServerSrc "$Stage/server/$ServerAsset"
-# Deploy Next helper executables into a versioned subdirectory under
-# server/next/<version>/ so live lyrel-holder.exe processes remain running and
+# Deploy runtime helper executables into a versioned subdirectory under
+# runtime/<version>/ so live lyrel-holder.exe processes remain running and
 # image-locked in their previous generation during in-place upgrades.
-$NextHelperDir = "$Stage/server/next/$Version"
-New-Item -ItemType Directory -Force -Path $NextHelperDir | Out-Null
+$RuntimeHelperDir = "$Stage/runtime/$Version"
+New-Item -ItemType Directory -Force -Path $RuntimeHelperDir | Out-Null
 foreach ($Helper in 'lyrel-runtime.exe', 'lyrel-holder.exe') {
-    Copy-Item "target/$Target/release/$Helper" "$NextHelperDir/$Helper"
+    Copy-Item "target/$Target/release/$Helper" "$RuntimeHelperDir/$Helper"
 }
 Write-Host "OK bundled $ServerAsset"
 

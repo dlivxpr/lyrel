@@ -24,7 +24,7 @@ const MAX_DISK_PAGES: usize = 2048;
 
 pub(crate) fn idle_age() -> Duration {
     #[cfg(feature = "cold-test-hooks")]
-    if let Some(milliseconds) = std::env::var("LYREL_NEXT_COLD_TEST_IDLE_MS")
+    if let Some(milliseconds) = std::env::var("LYREL_RUNTIME_COLD_TEST_IDLE_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
     {
@@ -35,7 +35,7 @@ pub(crate) fn idle_age() -> Duration {
 
 pub(crate) fn ready_for_swap(pages: usize) -> bool {
     #[cfg(feature = "cold-test-hooks")]
-    if std::env::var_os("LYREL_NEXT_COLD_TEST_PAUSE").is_some() {
+    if std::env::var_os("LYREL_RUNTIME_COLD_TEST_PAUSE").is_some() {
         return pages >= 3;
     }
     pages != 0
@@ -43,7 +43,7 @@ pub(crate) fn ready_for_swap(pages: usize) -> bool {
 
 pub(crate) fn fault(root: &Path, point: &str) {
     #[cfg(feature = "cold-test-hooks")]
-    if std::env::var("LYREL_NEXT_COLD_TEST_PAUSE").as_deref() == Ok(point) {
+    if std::env::var("LYREL_RUNTIME_COLD_TEST_PAUSE").as_deref() == Ok(point) {
         std::fs::write(root.join("cold-fixture-paused"), point).expect("cold fixture marker");
         loop {
             std::thread::park();
@@ -54,7 +54,7 @@ pub(crate) fn fault(root: &Path, point: &str) {
 
 pub(crate) fn drop_commit_reply() -> bool {
     cfg!(feature = "cold-test-hooks")
-        && std::env::var_os("LYREL_NEXT_COLD_TEST_LOSE_REPLY").is_some()
+        && std::env::var_os("LYREL_RUNTIME_COLD_TEST_LOSE_REPLY").is_some()
 }
 
 pub(crate) struct ColdWriter {

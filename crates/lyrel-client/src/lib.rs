@@ -1,4 +1,4 @@
-//! The independently built Next terminal client.
+//! The independently built Lyrel runtime terminal client.
 
 #[cfg(target_os = "linux")]
 mod image_mapping;
@@ -12,6 +12,7 @@ mod history;
 mod push;
 pub use file_writer::FileWriter;
 pub use history::HistorySelection;
+pub use lyrel_transport::{DRAINING_ENDPOINT, PUSH_ENDPOINT};
 pub use push::{PushClient, PushNotice};
 
 use std::fmt::Write as _;
@@ -20,7 +21,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context, Result, bail};
-use lyrel_transport::{DRAINING_ENDPOINT, DrainingEndpoint, Endpoint, Mux};
+use lyrel_transport::{DrainingEndpoint, Endpoint, Mux};
 use lyrel_wire::push::{CONTROL, Command as PushCommand, Control as PushControl};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Color, Frame, ManagedSsh, Process, ResourceContent, ResourceId,

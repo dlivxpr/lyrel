@@ -1,4 +1,4 @@
-//! Authenticated loopback transport for Next terminals.
+//! Authenticated loopback transport for Lyrel runtime connections.
 mod mux;
 #[cfg(windows)]
 pub mod windows_mapping;
@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 pub use frame::{PRIVATE, PUBLIC};
 
-pub const PUSH_ENDPOINT: &str = "terminal-runtime-v2.json";
-pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
+pub const PUSH_ENDPOINT: &str = "runtime-endpoint.json";
+pub const DRAINING_ENDPOINT: &str = "runtime-draining.json";
+pub const LOCAL_TRANSPORT_DOMAIN: &[u8] = b"lyrel-local-runtime\0";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,7 +85,7 @@ impl Endpoint {
         if self.address.ip() != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Next endpoint must be loopback",
+                "Lyrel runtime endpoint must be loopback",
             ));
         }
         let mut wire = Wire::new(
@@ -143,7 +144,7 @@ impl Endpoint {
         key[..16].copy_from_slice(first);
         key[16..].copy_from_slice(last);
         let mut hmac = Hmac::<Sha256>::new_from_slice(&key).expect("fixed HMAC key size");
-        hmac.update(b"lyrel-next-local-terminal\0");
+        hmac.update(LOCAL_TRANSPORT_DOMAIN);
         hmac.update(&[dialect, side]);
         hmac.update(&version.to_le_bytes());
         hmac.update(client.as_bytes());
@@ -155,7 +156,7 @@ impl Endpoint {
 fn auth_error(_: hmac::digest::MacError) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "Next endpoint authentication failed",
+        "Lyrel runtime endpoint authentication failed",
     )
 }
 

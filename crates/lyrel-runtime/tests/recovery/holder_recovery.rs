@@ -7,8 +7,8 @@ pub(super) fn start_logical(state: &Path, retained: usize) -> Runtime {
     Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state)
-            .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
-            .env("LYREL_NEXT_LOGICAL_HANDOVER", "1")
+            .env("LYREL_RUNTIME_EVENT_BYTES", retained.to_string())
+            .env("LYREL_RUNTIME_LOGICAL_HANDOVER", "1")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -409,7 +409,7 @@ fn legacy_holder_takes_exact_prefix_then_reports_budget_blocker() {
         Command::new(baseline.join("lyrel-runtime"))
             .arg(state.path())
             .arg(baseline.join("lyrel-holder"))
-            .env("LYREL_NEXT_EVENT_BYTES", "262144")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "262144")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),

@@ -22,11 +22,11 @@ impl TestRuntime {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
         cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(id) = host_id {
-            cmd.env("LYREL_NEXT_HOST_ID", id);
+            cmd.env("LYREL_RUNTIME_HOST_ID", id);
         }
         let child = cmd.spawn().expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint in time"

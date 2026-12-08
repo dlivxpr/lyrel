@@ -1,7 +1,8 @@
-//! Versioned Windows Next helper directory resolution and retired-directory cleanup.
+//! Versioned Windows runtime helper directory resolution, runtime state path
+//! helpers, canonical environment variable names, and retired-directory cleanup.
 //!
 //! Packaged Windows builds deploy `lyrel-runtime.exe` and `lyrel-holder.exe`
-//! into `<install_dir>/server/next/<version-or-build-id>/` so in-place upgrades
+//! into `<install_dir>/runtime/<version-or-build-id>/` so in-place upgrades
 //! can lay down a new generation while live `lyrel-holder.exe` processes remain
 //! running and image-locked in an earlier generation's directory.
 
@@ -10,16 +11,53 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Top-level managed server directory under the installation root.
-pub const SERVER_DIR: &str = "server";
-/// Subdirectory under `server/` that holds Next helper generations.
-pub const NEXT_SUBDIR: &str = "next";
-/// Base executable name for the Next runtime binary.
+/// Top-level versioned runtime helper directory under the installation root
+/// (`<install_dir>/runtime/<version>/`).
+pub const RUNTIME_DIR: &str = "runtime";
+/// Subdirectory under the Lyrel config directory that holds local runtime state
+/// (`<config_dir>/runtime`).
+pub const RUNTIME_STATE_SUBDIR: &str = "runtime";
+/// Base executable name for the runtime binary.
 pub const RUNTIME_BIN: &str = "lyrel-runtime";
-/// Base executable name for the Next holder binary.
+/// Base executable name for the holder binary.
 pub const HOLDER_BIN: &str = "lyrel-holder";
 
-/// Result of attempting to reclaim retired `server/next/<old-version>/` directories.
+/// Environment variable overriding the local runtime state directory.
+pub const ENV_RUNTIME_STATE_DIR: &str = "LYREL_RUNTIME_STATE_DIR";
+/// Environment variable overriding the local runtime host identifier.
+pub const ENV_RUNTIME_HOST_ID: &str = "LYREL_RUNTIME_HOST_ID";
+/// Environment variable pointing to a managed SSH runtime specification (JSON or `@path`).
+pub const ENV_RUNTIME_SSH_SPEC: &str = "LYREL_RUNTIME_SSH_SPEC";
+/// Environment variable prefix for named remote machine runtime directories (`LYREL_RUNTIME_MACHINE_DIR_<NAME>`).
+pub const ENV_RUNTIME_MACHINE_DIR_PREFIX: &str = "LYREL_RUNTIME_MACHINE_DIR_";
+/// Environment variable enabling disk-backed history for CLI terminal opens.
+pub const ENV_RUNTIME_DISK_HISTORY: &str = "LYREL_RUNTIME_DISK_HISTORY";
+/// Environment variable enabling runtime transfer trace logging.
+pub const ENV_RUNTIME_TRANSFER_TRACE: &str = "LYREL_RUNTIME_TRANSFER_TRACE";
+
+/// Managed-probe stdout markers shared between `lyrel-runtime --managed-probe`
+/// and `lyrel-host::install::RuntimeDeployer`.
+pub const PROBE_READY: &str = "lyrel-runtime: ready";
+pub const PROBE_OFFLINE: &str = "lyrel-runtime: offline";
+pub const PROBE_TRANSFERRING: &str = "lyrel-runtime: transferring";
+
+/// Returns `<config_dir>/runtime`.
+pub fn runtime_state_dir_for_config(config_dir: &Path) -> PathBuf {
+    config_dir.join(RUNTIME_STATE_SUBDIR)
+}
+
+/// Resolves the local runtime state directory (`$LYREL_RUNTIME_STATE_DIR` or
+/// `<config_dir>/runtime`).
+pub fn runtime_state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os(ENV_RUNTIME_STATE_DIR)
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    crate::core::config::config_dir_path().map(|dir| runtime_state_dir_for_config(&dir))
+}
+
+/// Result of attempting to reclaim retired `runtime/<old-version>/` directories.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ReclaimReport {
     /// Retired versioned directories successfully deleted.
@@ -29,12 +67,12 @@ pub struct ReclaimReport {
     pub still_in_use: Vec<PathBuf>,
 }
 
-/// Returns `<install_dir>/server/next`.
+/// Returns `<install_dir>/runtime`.
 pub fn runtime_helpers_root(install_dir: &Path) -> PathBuf {
-    install_dir.join(SERVER_DIR).join(NEXT_SUBDIR)
+    install_dir.join(RUNTIME_DIR)
 }
 
-/// Returns `<install_dir>/server/next/<version_or_build_id>`.
+/// Returns `<install_dir>/runtime/<version_or_build_id>`.
 pub fn versioned_dir(install_dir: &Path, version_or_build_id: &str) -> PathBuf {
     runtime_helpers_root(install_dir).join(version_or_build_id)
 }
@@ -43,7 +81,7 @@ fn bin_name(base: &str) -> String {
     format!("{base}{}", std::env::consts::EXE_SUFFIX)
 }
 
-fn resolve_in_next_root<T>(
+fn resolve_in_runtime_root<T>(
     install_dir: &Path,
     preferred_version: Option<&str>,
     mut probe: impl FnMut(&Path) -> Option<T>,
@@ -73,38 +111,38 @@ fn resolve_in_next_root<T>(
     probe(&root)
 }
 
-/// Resolves `(lyrel-runtime, lyrel-holder)` under `<install_dir>/server/next/`.
+/// Resolves `(lyrel-runtime, lyrel-holder)` under `<install_dir>/runtime/`.
 ///
 /// Resolution order:
-/// 1. Exact versioned directory `<install_dir>/server/next/<preferred_version>/`
+/// 1. Exact versioned directory `<install_dir>/runtime/<preferred_version>/`
 ///    when `preferred_version` is provided and contains both executables.
-/// 2. Highest versioned subdirectory under `<install_dir>/server/next/` that
+/// 2. Highest versioned subdirectory under `<install_dir>/runtime/` that
 ///    contains both executables (semver-aware ordering with lexicographic tie-break).
-/// 3. Legacy flat `<install_dir>/server/next/` fallback during transition.
+/// 3. Flat `<install_dir>/runtime/` fallback.
 pub fn resolve_helpers(
     install_dir: &Path,
     preferred_version: Option<&str>,
 ) -> Option<(PathBuf, PathBuf)> {
     let runtime_name = bin_name(RUNTIME_BIN);
     let holder_name = bin_name(HOLDER_BIN);
-    resolve_in_next_root(install_dir, preferred_version, |dir| {
+    resolve_in_runtime_root(install_dir, preferred_version, |dir| {
         let runtime = dir.join(&runtime_name);
         let holder = dir.join(&holder_name);
         (runtime.is_file() && holder.is_file()).then_some((runtime, holder))
     })
 }
 
-/// Resolves `lyrel-runtime` under `<install_dir>/server/next/`, preferring
-/// `preferred_version`, then the highest versioned directory, then legacy flat.
+/// Resolves `lyrel-runtime` under `<install_dir>/runtime/`, preferring
+/// `preferred_version`, then the highest versioned directory, then flat.
 pub fn resolve_runtime(install_dir: &Path, preferred_version: Option<&str>) -> Option<PathBuf> {
     let runtime_name = bin_name(RUNTIME_BIN);
-    resolve_in_next_root(install_dir, preferred_version, |dir| {
+    resolve_in_runtime_root(install_dir, preferred_version, |dir| {
         let runtime = dir.join(&runtime_name);
         runtime.is_file().then_some(runtime)
     })
 }
 
-/// Best-effort startup cleanup of retired `<install_dir>/server/next/<old-version>/`
+/// Best-effort startup cleanup of retired `<install_dir>/runtime/<old-version>/`
 /// directories once their old-generation processes have exited.
 ///
 /// Directories whose files are still locked by a live `lyrel-holder.exe`

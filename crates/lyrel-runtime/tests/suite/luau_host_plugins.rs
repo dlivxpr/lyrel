@@ -26,7 +26,7 @@ impl TestRuntime {
         }
         let child = cmd.spawn().expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint in time"

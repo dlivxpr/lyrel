@@ -402,23 +402,17 @@ fn explorer_menu_action_from(args: &[std::ffi::OsString]) -> Option<bool> {
 /// GUI to surface itself — restore its most recent workspace, or activate the
 /// window it already has — which is what lets a second launch hand the tray
 /// its window back instead of opening a second process.
-/// Resolves the local Next runtime state directory (`$LYREL_NEXT_STATE_DIR`
-/// or `<config_dir>/next-terminal`).
+/// Resolves the local Lyrel runtime state directory (`$LYREL_RUNTIME_STATE_DIR`
+/// or `<config_dir>/runtime`).
 fn runtime_state_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
-        && !dir.is_empty()
-    {
-        return Some(std::path::PathBuf::from(dir));
-    }
-    let cfg = lyrel_foundation::core::config::config_dir_path()?;
-    Some(cfg.join("next-terminal"))
+    lyrel_foundation::runtime_helpers::runtime_state_dir()
 }
 
 fn runtime_endpoint_missing() -> bool {
     let Some(dir) = runtime_state_dir() else {
         return true;
     };
-    !dir.join("terminal-runtime-v2.json").exists()
+    !dir.join(lyrel_client::PUSH_ENDPOINT).exists()
 }
 
 /// Forward a single-instance launch / open-path request to an existing desktop
@@ -1031,25 +1025,6 @@ fn handle_external_opens(urls: Vec<String>, cx: &mut App) {
     }
 }
 
-fn isolate_updated_legacy_config() {
-    use lyrel_foundation::core::config;
-    let Some(source) = std::env::var_os("LYREL_CONFIG_DIR").map(std::path::PathBuf::from) else {
-        return;
-    };
-    let next = if config::legacy_default_config_dir().as_deref() == Some(source.as_path()) {
-        config::default_config_dir()
-    } else {
-        std::env::current_exe().ok().and_then(|exe| {
-            let directory = exe.parent()?;
-            (config::portable_data_dir(directory).as_deref() == Some(source.as_path()))
-                .then(|| directory.join("data-next-v1"))
-        })
-    };
-    if let Some(next) = next {
-        config::set_config_dir(next);
-    }
-}
-
 /// 启动桌面应用，保留平台初始化与进程级命令处理。
 pub fn run() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -1083,15 +1058,9 @@ pub fn run() {
         }
     }
 
-    // A v0.5.x updater passes its effective configuration directory to the
-    // replacement GUI. Keep the newly installed GUI off the old default or
-    // portable directory, even when the helper inherited that override.
     let update_health_file = args.windows(2).find_map(|pair| {
         (pair[0] == lyrel_updater::HEALTH_FILE_ARG).then(|| std::path::PathBuf::from(&pair[1]))
     });
-    if update_health_file.is_some() && config_dir_from(args.iter().cloned()).is_none() {
-        isolate_updated_legacy_config();
-    }
     apply_config_dir_arg(&args);
     // Parsed before reading any user layout (`~/.config/lyrel/layouts/*.json`)
     // or plugin (`~/.config/lyrel/plugins/`): Safe Mode mounts the compiled-in

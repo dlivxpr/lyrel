@@ -1,9 +1,9 @@
-//! Next `lyrel-runtime + lyrel-holder` test harness and lightweight PTY
+//! `lyrel-runtime + lyrel-holder` test harness and lightweight PTY
 //! fixture binary (`lyrel-graphics-fixture`) discovery/build plumbing.
 //!
 //! GUI-free on purpose: everything here drives real `lyrel-runtime`,
 //! `lyrel-holder`, and `lyrel-client` processes over `PUSH_ENDPOINT`
-//! (`terminal-runtime-v2.json`), with zero legacy daemon dependencies.
+//! (`runtime-endpoint.json`), with zero legacy daemon dependencies.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -304,8 +304,8 @@ pub fn graphics_fixture_launch(mode: &str, size: Size, cwd: Option<String>) -> L
 }
 
 /// A real `lyrel-runtime + lyrel-holder` pair in an isolated state directory,
-/// speaking the production Next push protocol on `PUSH_ENDPOINT`
-/// (`terminal-runtime-v2.json`).
+/// speaking the production push protocol on `PUSH_ENDPOINT`
+/// (`runtime-endpoint.json`).
 pub struct RuntimeProcess {
     child: Child,
     /// The isolated temp sandbox (state directory is `self.state_dir()`).

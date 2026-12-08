@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { selectServerArtifacts, discoverServerArtifacts, TARGET_JOBS } = require('./ci-server-reuse.cjs');
+const { selectServerArtifacts, discoverServerArtifacts, TARGET_JOBS } = require('./ci-runtime-reuse.cjs');
 const SHA = 'a'.repeat(40);
 function fixture() {
     const repository = { id: 7, full_name: 'owner/repo', fork: false };
@@ -12,7 +12,7 @@ function fixture() {
             path: '.github/workflows/ci.yml', head_sha: SHA, head_branch: 'main', event: 'push',
             status: 'completed', conclusion: 'success', pull_requests: [] },
         jobs: Object.values(TARGET_JOBS).map(name => ({ name, head_sha: SHA, status: 'completed', conclusion: 'success', run_attempt: 2 })),
-        artifacts: Object.keys(TARGET_JOBS).map((target, index) => ({ id: 100 + index, name: `ci-server-${target}`,
+        artifacts: Object.keys(TARGET_JOBS).map((target, index) => ({ id: 100 + index, name: `ci-runtime-${target}`,
             expired: false, size_in_bytes: 100, expires_at: '2026-02-01T00:00:00Z',
             workflow_run: { id: 10, repository_id: 7, head_repository_id: 7, head_sha: SHA } }))
     };

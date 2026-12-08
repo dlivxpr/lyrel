@@ -15,7 +15,7 @@ fn production_cold_history_and_live_cut_roll_back_to_retained_n_plus_one() {
             Command::new(package.join("lyrel-runtime"))
                 .arg(state)
                 .arg(package.join("lyrel-holder"))
-                .env("LYREL_NEXT_EVENT_BYTES", "262144")
+                .env("LYREL_RUNTIME_EVENT_BYTES", "262144")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

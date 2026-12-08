@@ -161,7 +161,7 @@ impl Runtime {
             .count();
         if active >= self.limit {
             bail!(
-                "Holder quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime."
+                "Holder quota exhausted. Close a terminal or increase LYREL_RUNTIME_HOLDER_LIMIT before restarting the Runtime."
             )
         }
         let mut terminal = Local::spawn(
@@ -811,9 +811,9 @@ fn run() -> Result<()> {
             }
         }
     }
-    let limit = env_limit("LYREL_NEXT_HOLDER_LIMIT", 32, 1..=128)?;
+    let limit = env_limit("LYREL_RUNTIME_HOLDER_LIMIT", 32, 1..=128)?;
     let retained_bytes = env_limit(
-        "LYREL_NEXT_EVENT_BYTES",
+        "LYREL_RUNTIME_EVENT_BYTES",
         16 * 1024 * 1024,
         8192..=64 * 1024 * 1024,
     )?;
@@ -824,7 +824,7 @@ fn run() -> Result<()> {
         holder,
         limit,
         retained_bytes,
-        reliable_bytes: env_limit("LYREL_NEXT_RELIABLE_BYTES", 4096, 512..=8192)?,
+        reliable_bytes: env_limit("LYREL_RUNTIME_RELIABLE_BYTES", 4096, 512..=8192)?,
         endpoint: push_endpoint.clone(),
         bare: Mutex::new(HashMap::new()),
         saves: Mutex::new(saves),

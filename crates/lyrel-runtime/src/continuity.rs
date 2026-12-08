@@ -41,7 +41,7 @@ impl Runtime {
         }
         if self.active_bare().len() >= self.limit {
             bail!(
-                "Bare SSH terminal quota exhausted. Close a terminal or increase LYREL_NEXT_HOLDER_LIMIT before restarting the Runtime."
+                "Bare SSH terminal quota exhausted. Close a terminal or increase LYREL_RUNTIME_HOLDER_LIMIT before restarting the Runtime."
             );
         }
         let connection = Arc::new(Bare::spawn(host, launch)?);

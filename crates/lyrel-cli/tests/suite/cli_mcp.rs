@@ -53,7 +53,7 @@ impl LiveRuntime {
             .spawn()
             .expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             if let Ok(Some(status)) = child.try_wait() {
                 panic!("lyrel-runtime exited prematurely with {status}");
             }

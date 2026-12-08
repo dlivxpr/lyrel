@@ -124,7 +124,7 @@ fn streamed_images_keep_identity_and_mapping_leases_bound_stalled_observers() {
     let mut runtime = Runtime(
         std::process::Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state.path())
-            .env("LYREL_NEXT_EVENT_BYTES", "1048576")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "1048576")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap(),

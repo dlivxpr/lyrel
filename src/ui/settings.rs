@@ -416,8 +416,7 @@ impl SettingsView {
             let info = cx
                 .background_executor()
                 .spawn(async move {
-                    let state =
-                        lyrel_foundation::core::config::config_dir_path()?.join("next-terminal");
+                    let state = lyrel_foundation::runtime_helpers::runtime_state_dir()?;
                     let mut client = lyrel_client::PushClient::prefer_current(&state).ok()??;
                     client.runtime_status().ok()
                 })

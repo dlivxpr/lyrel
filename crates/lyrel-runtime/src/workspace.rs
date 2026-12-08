@@ -71,7 +71,8 @@ pub(crate) struct Workspaces {
 
 impl Workspaces {
     pub(crate) fn load(root: &Path) -> Result<Self> {
-        let host_id = if let Ok(env_id) = std::env::var("LYREL_NEXT_HOST_ID")
+        let host_id = if let Ok(env_id) =
+            std::env::var(lyrel_foundation::runtime_helpers::ENV_RUNTIME_HOST_ID)
             && !env_id.trim().is_empty()
         {
             env_id

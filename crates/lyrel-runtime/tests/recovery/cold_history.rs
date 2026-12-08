@@ -317,7 +317,7 @@ fn ordinary_eviction_names_the_lost_prefix_and_earliest_readable_anchor() {
     let mut runtime = Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state.path())
-            .env("LYREL_NEXT_EVENT_BYTES", "4194304")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "4194304")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -376,7 +376,7 @@ mod swap {
         command
             .arg(state)
             .env(
-                "LYREL_NEXT_EVENT_BYTES",
+                "LYREL_RUNTIME_EVENT_BYTES",
                 if pause.is_some_and(|point| point != "after-page-write") {
                     "32768"
                 } else {
@@ -385,13 +385,13 @@ mod swap {
             )
             .stdout(Stdio::null());
         if !real_idle {
-            command.env("LYREL_NEXT_COLD_TEST_IDLE_MS", "800");
+            command.env("LYREL_RUNTIME_COLD_TEST_IDLE_MS", "800");
         }
         if let Some(point) = pause {
-            command.env("LYREL_NEXT_COLD_TEST_PAUSE", point);
+            command.env("LYREL_RUNTIME_COLD_TEST_PAUSE", point);
         }
         if lose_reply {
-            command.env("LYREL_NEXT_COLD_TEST_LOSE_REPLY", "1");
+            command.env("LYREL_RUNTIME_COLD_TEST_LOSE_REPLY", "1");
         }
         Runtime(command.spawn().unwrap())
     }
@@ -462,8 +462,8 @@ mod swap {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_COLD_TEST_IDLE_MS", "100")
-                .env("LYREL_NEXT_HANDOVER_TEST_WAIT", "1")
+                .env("LYREL_RUNTIME_COLD_TEST_IDLE_MS", "100")
+                .env("LYREL_RUNTIME_HANDOVER_TEST_WAIT", "1")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -523,7 +523,7 @@ mod swap {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_DEFER_QUERY_REPLY", &marker)
+                .env("LYREL_RUNTIME_DEFER_QUERY_REPLY", &marker)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

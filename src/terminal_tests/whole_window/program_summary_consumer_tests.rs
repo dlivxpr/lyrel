@@ -8,7 +8,7 @@ use super::boot_whole_window;
 #[gpui_kit::test]
 fn whole_window_program_summary_neutralizes_bidi_and_control_characters(cx: &mut TestAppContext) {
     let (_app, _term, _vcx) = boot_whole_window(cx);
-    let clean = plain_program_text("Building\u{202E}lyrel-next\x1b[0m");
+    let clean = plain_program_text("Building\u{202E}lyrel-runtime\x1b[0m");
     assert!(
         !clean.contains('\u{202E}'),
         "bidi override must be neutralized"
@@ -19,7 +19,7 @@ fn whole_window_program_summary_neutralizes_bidi_and_control_characters(cx: &mut
     );
     assert!(clean.contains('\u{FFFD}'));
     assert_eq!(
-        plain_program_text("Building lyrel-next"),
-        "Building lyrel-next"
+        plain_program_text("Building lyrel-runtime"),
+        "Building lyrel-runtime"
     );
 }

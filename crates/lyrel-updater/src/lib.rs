@@ -39,17 +39,12 @@ use std::path::PathBuf;
 pub const HEALTH_FILE_ARG: &str = "--update-health-file";
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
+use lyrel_client::PUSH_ENDPOINT as PUSH_ENDPOINT_FILE;
 
-/// Local Next runtime state directory for the current configuration.
+/// Local Lyrel runtime state directory for the current configuration.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn runtime_state_dir() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
-        && !env_dir.is_empty()
-    {
-        return Some(PathBuf::from(env_dir));
-    }
-    lyrel_foundation::core::config::config_dir_path().map(|base| base.join("next-terminal"))
+    lyrel_foundation::runtime_helpers::runtime_state_dir()
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

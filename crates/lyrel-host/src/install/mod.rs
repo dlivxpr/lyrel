@@ -46,10 +46,10 @@ pub fn under_sh(script: &str) -> String {
 pub const BINARY_MODE: u32 = 0o755;
 pub const DIR_MODE: u32 = 0o700;
 
-pub const NEXT_ROOT: &str = "next";
-pub const READY: &str = "lyrel-next: ready";
-pub const OFFLINE: &str = "lyrel-next: offline";
-pub const TRANSFERRING: &str = "lyrel-next: transferring";
+pub const RUNTIME_ROOT: &str = lyrel_foundation::runtime_helpers::RUNTIME_DIR;
+pub const READY: &str = lyrel_foundation::runtime_helpers::PROBE_READY;
+pub const OFFLINE: &str = lyrel_foundation::runtime_helpers::PROBE_OFFLINE;
+pub const TRANSFERRING: &str = lyrel_foundation::runtime_helpers::PROBE_TRANSFERRING;
 
 pub const UNIX_NAMES: &[&str] = &["lyrel-runtime", "lyrel-holder", "LICENSE.txt"];
 pub const WINDOWS_NAMES: &[&str] = &[
@@ -355,8 +355,8 @@ impl<'a> RuntimeDeployer<'a> {
     pub fn ensure(&self, fetch: &dyn AssetFetcher) -> io::Result<DeployedRuntime> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
         let (platform, package) = self.detect_target(&home)?;
-        let paths = asset::remote_paths_on(platform, &home, 0, 0);
-        let root = format!("{}/{NEXT_ROOT}", paths.bin_dir);
+        let paths = asset::remote_paths_on(platform, &home);
+        let root = format!("{}/{RUNTIME_ROOT}", paths.bin_dir);
         let release = format!("{root}/{}", self.version);
         let state = format!("{root}/state");
         let names = match platform {

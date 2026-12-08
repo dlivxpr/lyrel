@@ -170,7 +170,7 @@ methods! {
         }),
     },
     "terminal.list" => {
-        summary: "List active and draining Next terminals owned by this runtime",
+        summary: "List active and draining terminals owned by this runtime",
         capabilities: ["v3", "terminal"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
@@ -831,7 +831,7 @@ pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value
     json!({
         "openrpc": "1.3.2",
         "info": {
-            "title": "Lyrel Next Runtime API",
+            "title": "Lyrel Runtime API",
             "version": format!("v{protocol_version}"),
             "description": "Auto-generated read-only OpenRPC specification derived from lyrel-wire::methods::METHODS.",
         },

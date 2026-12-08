@@ -31,7 +31,10 @@ mod whole_window_runtime {
             let bin = Self::runtime_binary();
             let mut cmd = Command::new(&bin);
             cmd.arg(state)
-                .env("LYREL_NEXT_HOST_ID", host_id)
+                .env(
+                    lyrel_foundation::runtime_helpers::ENV_RUNTIME_HOST_ID,
+                    host_id,
+                )
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
@@ -39,7 +42,7 @@ mod whole_window_runtime {
                 .spawn()
                 .unwrap_or_else(|e| panic!("failed to spawn {}: {e}", bin.display()));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !state.join("terminal-runtime-v2.json").exists() {
+            while !state.join(lyrel_client::PUSH_ENDPOINT).exists() {
                 assert!(
                     Instant::now() < deadline,
                     "timed out waiting for lyrel-runtime endpoint in {}",
@@ -121,9 +124,9 @@ mod whole_window_runtime {
         let term = match client
             .request(ClientRequest::Open(Launch {
                 argv: if cfg!(windows) {
-                    vec!["cmd.exe".into(), "/c".into(), "echo lyrel-next-ok".into()]
+                    vec!["cmd.exe".into(), "/c".into(), "echo lyrel-runtime-ok".into()]
                 } else {
-                    vec!["/bin/sh".into(), "-c".into(), "echo lyrel-next-ok".into()]
+                    vec!["/bin/sh".into(), "-c".into(), "echo lyrel-runtime-ok".into()]
                 },
                 cwd: None,
                 size: Size { cols: 80, rows: 24 },

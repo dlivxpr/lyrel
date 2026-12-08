@@ -11,8 +11,8 @@ const tagObject = 'b'.repeat(40);
 const names = [
     'lyrel-0.1.2-macos-arm64.dmg', 'lyrel-0.1.2-macos-arm64.zip',
     'lyrel-0.1.2-windows-x86_64-setup.exe', 'lyrel-0.1.2-windows-x86_64.zip',
-    'lyrel-next-linux-aarch64-musl.zip', 'lyrel-next-linux-x86_64-musl.zip',
-    'lyrel-next-macos-aarch64.zip', 'lyrel-next-windows-x86_64.zip',
+    'lyrel-runtime-linux-aarch64-musl.zip', 'lyrel-runtime-linux-x86_64-musl.zip',
+    'lyrel-runtime-macos-aarch64.zip', 'lyrel-runtime-windows-x86_64.zip',
 ];
 const github = String.raw`#!/usr/bin/env node
 const fs = require('node:fs');

@@ -28,8 +28,8 @@ const sharedReleaseInputs = new Set([
   '.github/scripts/assert-macho.sh',
   '.github/scripts/assert-no-vcruntime.ps1',
   '.github/scripts/select-macos-sdk.sh',
-  '.github/scripts/server-artifact.cjs',
-  '.github/scripts/ci-server-reuse.cjs',
+  '.github/scripts/runtime-artifact.cjs',
+  '.github/scripts/ci-runtime-reuse.cjs',
 ]);
 const WORKSPACE_GRAPH_SCRIPT = '.github/scripts/workspace-graph.cjs';
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -85,6 +85,7 @@ const MACOS_ONLY_PATTERNS = [
 
 const NATIVE_MD_PATHS = [
   'src/ui/block_view.rs',
+  'src/ui/block_diff.rs',
   'src/ui/app.rs',
   'tests/native_markdown.rs',
   'crates/lyrel-markdown-editor/',
@@ -112,7 +113,7 @@ const SERVER_INPUT_PREFIXES = [
 const SERVER_INPUT_FILES = [
   '.github/scripts/assert-static.sh',
   '.github/scripts/assert-macho.sh',
-  '.github/scripts/build-macos-server.sh',
+  '.github/scripts/build-macos-runtime.sh',
 ];
 
 const RUNTIME_SUBPROCESS_DEPS = {

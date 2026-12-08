@@ -44,8 +44,8 @@ fn full_history_group_retains_original_anchors_or_aborts_as_one() {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_HANDOVER_TEST_ALLOWANCE", allowance.to_string())
-                .env("LYREL_NEXT_HANDOVER_TEST_WAIT", "1")
+                .env("LYREL_RUNTIME_HANDOVER_TEST_ALLOWANCE", allowance.to_string())
+                .env("LYREL_RUNTIME_HANDOVER_TEST_WAIT", "1")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

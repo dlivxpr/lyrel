@@ -184,7 +184,7 @@ fn unread_subscription_disconnects_replays_then_reports_expired_cursor() {
     let mut runtime = Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state.path())
-            .env("LYREL_NEXT_RELIABLE_BYTES", "512")
+            .env("LYREL_RUNTIME_RELIABLE_BYTES", "512")
             .spawn()
             .unwrap(),
     );

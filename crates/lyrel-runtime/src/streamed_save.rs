@@ -82,7 +82,8 @@ impl Upload {
         runtime
             .staged_peak
             .fetch_max(previous + requested, Ordering::Relaxed);
-        if std::env::var_os("LYREL_NEXT_TRANSFER_TRACE").is_some() {
+        if std::env::var_os(lyrel_foundation::runtime_helpers::ENV_RUNTIME_TRANSFER_TRACE).is_some()
+        {
             let peak = runtime.staged_peak.load(Ordering::Acquire);
             eprintln!("streamed_save_runtime_staged_peak={peak}");
         }

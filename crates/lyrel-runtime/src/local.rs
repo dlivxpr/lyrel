@@ -200,7 +200,7 @@ impl Local {
         let mut command = Command::new(holder);
         detach(&mut command)?;
         let mut process = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("starting Holder. Check the lyrel-holder installation, available process slots, and host job child-process policy")?;
-        let memory_handover_budget = std::env::var("LYREL_NEXT_MEMORY_HANDOVER_BUDGET")
+        let memory_handover_budget = std::env::var("LYREL_RUNTIME_MEMORY_HANDOVER_BUDGET")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(MEMORY_HANDOVER_BUDGET_BYTES);
@@ -311,7 +311,7 @@ impl Local {
             )
         });
         let logical = entry.holder_endpoint.is_some()
-            && match std::env::var("LYREL_NEXT_LOGICAL_HANDOVER").as_deref() {
+            && match std::env::var("LYREL_RUNTIME_LOGICAL_HANDOVER").as_deref() {
                 Ok("0") => false,
                 Ok(_) => true,
                 Err(_) => cfg!(feature = "logical-handover"),
@@ -323,7 +323,7 @@ impl Local {
         {
             limits.settled_bytes = parsed;
         }
-        let memory_handover_budget = std::env::var("LYREL_NEXT_MEMORY_HANDOVER_BUDGET")
+        let memory_handover_budget = std::env::var("LYREL_RUNTIME_MEMORY_HANDOVER_BUDGET")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(MEMORY_HANDOVER_BUDGET_BYTES);
@@ -1179,7 +1179,7 @@ impl Local {
         #[cfg(feature = "cold-test-hooks")]
         if self.recovering_to.is_none()
             && !self.pending.is_empty()
-            && std::env::var_os("LYREL_NEXT_DEFER_QUERY_REPLY").is_some()
+            && std::env::var_os("LYREL_RUNTIME_DEFER_QUERY_REPLY").is_some()
         {
             return Ok(());
         }
@@ -1247,7 +1247,7 @@ impl Local {
             #[cfg(feature = "cold-test-hooks")]
             if self.recovering_to.is_none()
                 && !self.pending.is_empty()
-                && let Some(marker) = std::env::var_os("LYREL_NEXT_DEFER_QUERY_REPLY")
+                && let Some(marker) = std::env::var_os("LYREL_RUNTIME_DEFER_QUERY_REPLY")
             {
                 std::fs::write(marker, [])?;
                 return Ok(());

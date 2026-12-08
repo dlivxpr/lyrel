@@ -1,4 +1,4 @@
-//! Desktop System Tray coordination state & native OS tray icon/menu for Lyrel Next.
+//! Desktop System Tray coordination state & native OS tray icon/menu for Lyrel.
 //!
 //! Tracks tray residency (`show_tray_icon`), unread badge count, tooltip text,
 //! and tray menu commands (`Show`, `NewWindow`, `ToggleCaffeine`, `OpenSettings`,

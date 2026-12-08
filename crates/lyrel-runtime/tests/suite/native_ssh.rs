@@ -171,7 +171,7 @@ fn managed_remote_retains_foreground_grid_history_and_control() {
         ClientResponse::Transferred { .. }
     ));
     remote_shell(&format!(
-        "while test -e '{state}/terminal-runtime-v2.json'; do sleep 0.02; done"
+        "while test -e '{state}/runtime-endpoint.json'; do sleep 0.02; done"
     ));
     start();
     let mut resumed = await_managed();
@@ -946,7 +946,7 @@ fn managed_save_reconciles_lost_confirmation_and_external_change_across_upgrades
             "nohup '{runtime}' '{state}' </dev/null >'{dir}/runtime.log' 2>&1 &"
         ));
         remote_shell(&format!(
-            "timeout 5 sh -c 'while test ! -e \"{state}/terminal-runtime-v2.json\"; do sleep 0.02; done'"
+            "timeout 5 sh -c 'while test ! -e \"{state}/runtime-endpoint.json\"; do sleep 0.02; done'"
         ));
     };
     let dial =
@@ -992,7 +992,7 @@ fn managed_save_reconciles_lost_confirmation_and_external_change_across_upgrades
             ClientResponse::Transferred { .. }
         ));
         remote_shell(&format!(
-            "timeout 5 sh -c 'while test -e \"{state}/terminal-runtime-v2.json\"; do sleep 0.02; done'"
+            "timeout 5 sh -c 'while test -e \"{state}/runtime-endpoint.json\"; do sleep 0.02; done'"
         ));
         if conflict {
             remote_shell(&format!("printf independent > '{dir}/file'"));
@@ -1064,7 +1064,7 @@ fn managed_forwarded_images_stream_and_reconnect() {
         "mkdir -m 700 '{dir}'; nohup '{remote_runtime}' '{state}' </dev/null >'{dir}/runtime.log' 2>&1 &"
     ));
     remote_shell(&format!(
-        "timeout 5 sh -c 'until test -s \"{state}/terminal-runtime-v2.json\"; do sleep .02; done'"
+        "timeout 5 sh -c 'until test -s \"{state}/runtime-endpoint.json\"; do sleep .02; done'"
     ));
     let spec = ManagedSsh {
         host: fixture(),

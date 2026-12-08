@@ -1,4 +1,4 @@
-//! Behavioral GPUI whole-window integration tests for the `lyrel-next` desktop↔runtime
+//! Behavioral GPUI whole-window integration tests for the `lyrel` desktop↔runtime
 //! closure fixes and `origin/main` parity restoration (Tasks 1–7 & 9).
 
 use std::collections::BTreeMap;
