@@ -169,10 +169,16 @@ impl NextTerminal {
                 disk_history,
             }),
         };
-        let error = start
-            .and_then(|entry| connection::start(route.clone(), entry, receive, send))
-            .err()
-            .map(|error| format!("{error:#}"));
+        // Unit tests under GPUI's deterministic `TestScheduler` must not spawn
+        // real OS threads that wake the test executor across threads.
+        let error = if cfg!(test) {
+            start.err().map(|error| format!("{error:#}"))
+        } else {
+            start
+                .and_then(|entry| connection::start(route.clone(), entry, receive, send))
+                .err()
+                .map(|error| format!("{error:#}"))
+        };
         cx.spawn_in(window, async move |view, cx| {
             while let Ok(event) = events.recv().await {
                 if view
