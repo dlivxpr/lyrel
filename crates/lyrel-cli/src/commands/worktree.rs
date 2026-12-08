@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::WorktreeCmd;
-use crate::runtime_client;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: WorktreeCmd,
@@ -193,8 +193,12 @@ fn worktree_new(
     if let Ok(Some(mut client)) =
         runtime_client::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
     {
-        let ws_id = runtime_client::resolve_workspace_id(&mut client, args.ws.as_deref(), ctx.ws.as_deref())
-            .unwrap_or_else(|_| Uuid::new_v4());
+        let ws_id = runtime_client::resolve_workspace_id(
+            &mut client,
+            args.ws.as_deref(),
+            ctx.ws.as_deref(),
+        )
+        .unwrap_or_else(|_| Uuid::new_v4());
         let shell_argv = default_shell_argv();
         let size = Size {
             cols: 120,
@@ -307,7 +311,8 @@ fn worktree_rm(
     let found = worktree::find(host.as_ref(), &repo, target).map_err(anyhow::Error::msg)?;
     let mut closed_terminals: Vec<Terminal> = Vec::new();
     if close_panes
-        && let Ok(Some(mut client)) = runtime_client::maybe_connect(runtime_dir, machine, config_dir)
+        && let Ok(Some(mut client)) =
+            runtime_client::maybe_connect(runtime_dir, machine, config_dir)
     {
         let sep = host.separator();
         // Query terminal metadata (including `cwd`) and close ONLY terminals whose
@@ -349,15 +354,14 @@ fn worktree_rm(
         if !closed_terminals.is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
-                let still_alive =
-                    match client.host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo) {
-                        Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => {
-                            items.iter().any(|item| {
-                                item.alive && closed_terminals.iter().any(|c| c.id == item.id)
-                            })
-                        }
-                        _ => false,
-                    };
+                let still_alive = match client
+                    .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
+                {
+                    Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => items
+                        .iter()
+                        .any(|item| item.alive && closed_terminals.iter().any(|c| c.id == item.id)),
+                    _ => false,
+                };
                 if !still_alive {
                     break;
                 }

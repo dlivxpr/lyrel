@@ -220,7 +220,11 @@ mod tests {
         let Some(networks) = Networks::new().ok() else {
             // The counter backend cannot open on this platform (the `unknown`
             // sysinfo backend); the sampler reports nothing at all.
-            assert!(Sampler::new(Instant::now()).sample(Instant::now()).is_none());
+            assert!(
+                Sampler::new(Instant::now())
+                    .sample(Instant::now())
+                    .is_none()
+            );
             return;
         };
         let start = Instant::now();

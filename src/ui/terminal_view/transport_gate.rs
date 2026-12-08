@@ -15,7 +15,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::document::{Save, SaveOutcome, document_writer, register_document_route};
-use super::{Command, INITIAL_SIZE, TerminalView, Route};
+use super::{Command, INITIAL_SIZE, Route, TerminalView};
 
 #[derive(Deserialize)]
 struct Fixture {

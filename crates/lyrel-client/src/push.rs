@@ -18,8 +18,7 @@ use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
-    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, WORKSPACE_EVENTS,
-    WorkspaceEvent,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, WORKSPACE_EVENTS, WorkspaceEvent,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
@@ -1505,12 +1504,12 @@ impl PushClient {
 
 fn check_response(response: ClientResponse) -> Result<ClientResponse> {
     match response {
-        ClientResponse::Error { code, message } if code == "PermissionDenied" => Err(
-            anyhow::Error::new(io::Error::new(
+        ClientResponse::Error { code, message } if code == "PermissionDenied" => {
+            Err(anyhow::Error::new(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!("{code}: {message}"),
-            )),
-        ),
+            )))
+        }
         ClientResponse::Error { code, message } => bail!("{code}: {message}"),
         response => Ok(response),
     }

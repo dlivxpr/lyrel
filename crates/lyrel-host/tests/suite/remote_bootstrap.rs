@@ -116,7 +116,7 @@ mod windows_bootstrap {
     use std::process::{Command, Stdio};
 
     use lyrel_host::install::{
-        AssetFetcher, ExecOutput, RuntimeDeployer, RemoteOps, RemotePlatform, RemoteStat,
+        AssetFetcher, ExecOutput, RemoteOps, RemotePlatform, RemoteStat, RuntimeDeployer,
         WINDOWS_NAMES, asset, checksums, wsl,
     };
     use lyrel_host::{Host, HostId, RemoteHost};

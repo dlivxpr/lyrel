@@ -15,7 +15,8 @@ pub(super) fn capture(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let target_str = match args.target.as_deref() {
         Some(t) => t.to_owned(),
         None => runtime_client::resolve_block_id(None)?.to_string(),
@@ -44,7 +45,8 @@ pub(super) fn procs(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if let Some(target_str) = target {
         let terminal = runtime_client::resolve_terminal(&mut client, target_str)?;
         let resume = client.resume_status(terminal)?;

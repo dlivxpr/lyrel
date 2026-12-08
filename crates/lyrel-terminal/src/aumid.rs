@@ -522,10 +522,7 @@ mod tests {
         let Some(lnk) = super::start_menu_shortcut_path() else {
             return; // no APPDATA in this environment — nothing to assert
         };
-        assert_eq!(
-            lnk.file_name().and_then(|n| n.to_str()),
-            Some("lyrel.lnk")
-        );
+        assert_eq!(lnk.file_name().and_then(|n| n.to_str()), Some("lyrel.lnk"));
         assert_eq!(
             lnk.parent()
                 .and_then(|p| p.file_name())

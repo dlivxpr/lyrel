@@ -405,9 +405,7 @@ impl Holder {
                 };
                 self.prepare_memory(target, state)
             }
-            Request::ReadMemoryInfo { writer }
-                if version == VERSION && writer == self.writer =>
-            {
+            Request::ReadMemoryInfo { writer } if version == VERSION && writer == self.writer => {
                 let state = self
                     .transfer
                     .as_ref()

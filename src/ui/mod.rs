@@ -14,7 +14,6 @@ pub(crate) mod ime;
 pub(crate) mod insights;
 pub mod keymap;
 pub(crate) mod motion;
-pub(crate) mod terminal_view;
 pub(crate) mod notification_history;
 pub(crate) mod palette;
 #[cfg(target_os = "macos")]
@@ -33,6 +32,7 @@ pub(crate) mod surface_coordinator;
 pub(crate) mod switcher;
 pub(crate) mod system_badge;
 pub(crate) mod tab_sidebar;
+pub(crate) mod terminal_view;
 pub mod theme;
 pub(crate) mod theme_transition;
 pub(crate) mod tray;

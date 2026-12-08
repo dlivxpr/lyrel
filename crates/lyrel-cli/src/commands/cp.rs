@@ -132,7 +132,8 @@ pub fn cp(
         bail!("all source paths in one `lyrel cp` command must be on the same machine");
     }
 
-    let source_host = runtime_client::host_for_machine(runtime_dir, source_machine.as_deref(), config_dir)?;
+    let source_host =
+        runtime_client::host_for_machine(runtime_dir, source_machine.as_deref(), config_dir)?;
     let dest_host: SharedHost = if dest.machine == source_machine {
         source_host.clone()
     } else {

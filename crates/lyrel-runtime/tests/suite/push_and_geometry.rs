@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 use lyrel_client::{PushClient, PushNotice};
 use lyrel_transport::Endpoint;
 use lyrel_wire::frame::decode_payload;
-use lyrel_wire::push::{
-    CONTROL, Change, Command as PushCommand, Control, VERSION, WorkspaceEvent,
-};
+use lyrel_wire::push::{CONTROL, Change, Command as PushCommand, Control, VERSION, WorkspaceEvent};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, WriteOutcome};
 use lyrel_wire::workspace::{
     Axis, Block, ReceiptOutcome, UnknownBlock, WorkspaceMutation, WorkspaceOp,

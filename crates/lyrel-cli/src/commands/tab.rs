@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::TabCmd;
-use crate::runtime_client;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: TabCmd,
@@ -48,7 +48,8 @@ fn tab_ls(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let ws_id = runtime_client::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())?;
     let layout = client.workspace_snapshot(ws_id)?;
     let mut rows = Vec::new();
@@ -89,7 +90,8 @@ fn tab_new(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let ws_id = runtime_client::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())
         .unwrap_or_else(|_| Uuid::new_v4());
     let terminal = if let Some(target) = existing_pane {
@@ -148,7 +150,8 @@ fn tab_close(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block_id = Uuid::parse_str(tab.trim().trim_start_matches('@'))
         .with_context(|| format!("expected a Block UUID for `tab close`, got '{tab}'"))?;
     for ws in client.list_workspaces()? {

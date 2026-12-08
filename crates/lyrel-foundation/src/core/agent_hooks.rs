@@ -939,7 +939,10 @@ fn lyrel_hook_command(command: &str, marker: &str) -> bool {
     }
     let name = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    if matches!(name, "lyrel" | "lyrel-app" | "lyrel-runtime" | "lyrel-server") {
+    if matches!(
+        name,
+        "lyrel" | "lyrel-app" | "lyrel-runtime" | "lyrel-server"
+    ) {
         return true;
     }
     // A runner may itself have been explicitly renamed. Its own exact path is

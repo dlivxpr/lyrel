@@ -3,8 +3,8 @@ mod cli;
 mod commands;
 mod gui;
 mod keys;
-mod runtime_client;
 mod output;
+mod runtime_client;
 mod runtime_lifecycle;
 mod stdio;
 

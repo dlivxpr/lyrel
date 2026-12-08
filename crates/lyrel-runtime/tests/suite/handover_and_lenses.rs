@@ -235,7 +235,10 @@ fn memory_handover_budget_overflow_cleanly_aborts_and_keeps_old_runtime_serving(
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state");
     // Configure a tight 512 KiB per-terminal memory handover budget for the test.
-    let source = TestRuntime::start(&state, &[("LYREL_RUNTIME_MEMORY_HANDOVER_BUDGET", "524288")]);
+    let source = TestRuntime::start(
+        &state,
+        &[("LYREL_RUNTIME_MEMORY_HANDOVER_BUDGET", "524288")],
+    );
 
     let mut client = PushClient::connect(&state).unwrap();
     let terminal = spawn_fixture(&mut client, None);

@@ -12,7 +12,7 @@ use lyrel_workbench_editor::code_editor::DocumentWriter;
 use smol::channel::{Receiver, Sender, bounded};
 use uuid::Uuid;
 
-use super::{Command, TerminalView, Route};
+use super::{Command, Route, TerminalView};
 
 pub(super) struct Save {
     pub(super) id: Uuid,

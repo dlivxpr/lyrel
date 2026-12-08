@@ -268,8 +268,7 @@ mod tests {
             .expect("the stored payload is findable");
         bytes[at] ^= 0xFF;
         let err = unpack_flat(asset::ASSET_WINDOWS_X86_64, bytes, EXPECTED_NAMES)
-            .err()
-            .expect("invalid Windows runtime package was accepted");
+            .expect_err("invalid Windows runtime package was accepted");
         assert!(matches!(err, InstallError::Package { .. }), "{err:?}");
         assert!(err.to_string().contains("CRC32"), "{err}");
     }
@@ -282,8 +281,7 @@ mod tests {
                 zip_bytes(&[(name, b"evil"), (RUNTIME_EXE, RUNTIME)]),
                 EXPECTED_NAMES,
             )
-            .err()
-            .expect("invalid Windows runtime package was accepted");
+            .expect_err("invalid Windows runtime package was accepted");
             let InstallError::Package { reason, .. } = &err else {
                 panic!("{name}: expected a package refusal, got {err:?}");
             };
@@ -305,8 +303,7 @@ mod tests {
             ]),
             EXPECTED_NAMES,
         )
-        .err()
-        .expect("invalid Windows runtime package was accepted");
+        .expect_err("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("payload.exe"), "{err}");
     }
 
@@ -322,8 +319,7 @@ mod tests {
             ]),
             EXPECTED_NAMES,
         )
-        .err()
-        .expect("invalid Windows runtime package was accepted");
+        .expect_err("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("OpenConsole.exe"), "{err}");
     }
 
@@ -338,8 +334,7 @@ mod tests {
             ]),
             EXPECTED_NAMES,
         )
-        .err()
-        .expect("invalid Windows runtime package was accepted");
+        .expect_err("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("twice"), "{err}");
     }
 
@@ -350,8 +345,7 @@ mod tests {
             b"MZ the bare exe".to_vec(),
             EXPECTED_NAMES,
         )
-        .err()
-        .expect("invalid Windows runtime package was accepted");
+        .expect_err("invalid Windows runtime package was accepted");
         assert!(err.to_string().contains("not a readable ZIP"), "{err}");
     }
 }

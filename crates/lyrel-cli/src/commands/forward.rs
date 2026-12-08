@@ -84,7 +84,8 @@ fn open(
         );
     }
 
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block = args
         .pane
         .as_deref()
@@ -208,7 +209,8 @@ fn share(
     })?;
 
     // Ensure the Next runtime is reachable on the target machine.
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let status = client.runtime_status()?;
 
     if let Some(remote_machine) = machine

@@ -104,8 +104,8 @@ fn connect_managed_ssh_from_env() -> Result<Option<PushClient>> {
     } else {
         raw_str.into_owned()
     };
-    let spec: ManagedSsh =
-        serde_json::from_str(&json_text).with_context(|| format!("parsing {ENV_RUNTIME_SSH_SPEC} JSON"))?;
+    let spec: ManagedSsh = serde_json::from_str(&json_text)
+        .with_context(|| format!("parsing {ENV_RUNTIME_SSH_SPEC} JSON"))?;
     let runtime_bin = find_local_runtime_binary()?;
     let client = PushClient::prefer_managed_bootstrap(&runtime_bin, &spec, None)?
         .context("managed remote runtime did not advertise a Lyrel runtime push endpoint")?;

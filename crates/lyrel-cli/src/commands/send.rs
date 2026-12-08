@@ -15,7 +15,8 @@ pub(super) fn send(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let (target_arg, text) = if args.stdin || args.from_file.is_some() {
         let bytes = match &args.from_file {
             Some(path) => {

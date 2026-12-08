@@ -21,19 +21,21 @@ pub(super) fn run(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let size = Size {
         cols: 120,
         rows: 40,
     };
-    let ClientResponse::Opened(terminal) = client.request(runtime_client::open_terminal_request(
-        Launch {
-            argv: args.cmd,
-            cwd: args.cwd,
-            size,
-        },
-        None,
-    ))?
+    let ClientResponse::Opened(terminal) =
+        client.request(runtime_client::open_terminal_request(
+            Launch {
+                argv: args.cmd,
+                cwd: args.cwd,
+                size,
+            },
+            None,
+        ))?
     else {
         bail!("unexpected response opening Next terminal");
     };
@@ -114,7 +116,8 @@ pub(super) fn exec(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block_id = runtime_client::resolve_block_id(args.target.as_deref())?;
     let terminal = runtime_client::resolve_terminal(&mut client, &block_id.to_string())?;
     let line = args.cmd.join(" ");
@@ -127,7 +130,8 @@ pub(super) fn exec(
         .transpose()?;
 
     let before = client.agent_wait(block_id, None, 0, Vec::new())?;
-    let before_text = runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
+    let before_text =
+        runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
 
     let _outcome = client.agent_send(
         block_id,
@@ -155,7 +159,8 @@ pub(super) fn exec(
         runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
     if after_text == before_text && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(120));
-        after_text = runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
+        after_text =
+            runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
     }
     let exit_code = wait_res.snapshot.exit_code.unwrap_or(0);
     Ok(Outcome::Exit(

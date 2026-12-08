@@ -124,9 +124,17 @@ mod whole_window_runtime {
         let term = match client
             .request(ClientRequest::Open(Launch {
                 argv: if cfg!(windows) {
-                    vec!["cmd.exe".into(), "/c".into(), "echo lyrel-runtime-ok".into()]
+                    vec![
+                        "cmd.exe".into(),
+                        "/c".into(),
+                        "echo lyrel-runtime-ok".into(),
+                    ]
                 } else {
-                    vec!["/bin/sh".into(), "-c".into(), "echo lyrel-runtime-ok".into()]
+                    vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "echo lyrel-runtime-ok".into(),
+                    ]
                 },
                 cwd: None,
                 size: Size { cols: 80, rows: 24 },

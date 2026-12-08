@@ -22,7 +22,8 @@ pub(super) fn preview(
         PreviewTarget::HtmlFile(path) => (String::new(), Some(path.clone()), path.clone()),
     };
 
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block = args
         .pane
         .as_deref()

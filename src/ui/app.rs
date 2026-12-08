@@ -54,7 +54,6 @@ use crate::ui::forwards::{ForwardManager, start_tunnel_blocking};
 use crate::ui::host_metrics::HostMetricsSampler;
 use crate::ui::insights::InsightsPanel;
 use crate::ui::keymap::ToggleComposer;
-use crate::ui::terminal_view::{self, TerminalView, Route};
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
@@ -81,6 +80,7 @@ use crate::ui::tab_sidebar::{
     DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarTabItem, TabContextCommand, TabStatusKind,
     clean_shell_title, render_tab_sidebar, short_path_label,
 };
+use crate::ui::terminal_view::{self, Route, TerminalView};
 use crate::ui::tray::TrayState;
 use crate::ui::window_chrome::{ChromeCommand, PARK_ENTRY_W, WindowChrome, chrome_tile_variant};
 use crate::ui::window_plugins::{PluginSlotContent, WindowPluginRuntime};
@@ -1051,12 +1051,8 @@ impl LyrelApp {
                     let remote_key = route_owner_host(&Route::Managed(managed.clone()));
                     let remote_id = FoundationHostId::from_connection_key(&remote_key);
                     let bg = cx.background_executor().spawn(async move {
-                        lyrel_host::RemoteHost::connect_managed(
-                            remote_id,
-                            &runtime_bin,
-                            &managed,
-                        )
-                        .ok()
+                        lyrel_host::RemoteHost::connect_managed(remote_id, &runtime_bin, &managed)
+                            .ok()
                     });
                     cx.spawn(async move |this, cx| {
                         if let Some(connected) = bg.await {

@@ -31,11 +31,11 @@ use crate::ui::block_diff::DiffBlockViewState;
 use crate::ui::block_view::{BlockView, RoamingWorkspace};
 use crate::ui::browser::HtmlPreviewService;
 use crate::ui::caffeine::CaffeineState;
-use crate::ui::terminal_view::{TerminalView, Route};
 use crate::ui::palette::PaletteCommand;
 use crate::ui::right_panel::ForwardKindUi;
 use crate::ui::search::ReplaceScope;
 use crate::ui::shell_layout::ShellLayoutRuntime;
+use crate::ui::terminal_view::{Route, TerminalView};
 use crate::ui::tray::TrayState;
 use crate::ui::window_plugins::WindowPluginRuntime;
 

@@ -524,10 +524,7 @@ impl Host for RemoteHost {
         if cancel.is_cancelled() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
         }
-        match self
-            .rpc(HostRequest::SqliteOpen { path: pstr(path) })?
-            .0
-        {
+        match self.rpc(HostRequest::SqliteOpen { path: pstr(path) })?.0 {
             HostResponse::SqliteOpened(opened) => Ok(opened),
             other => Err(unexpected_response("sqlite_open", other)),
         }

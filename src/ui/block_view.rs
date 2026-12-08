@@ -63,7 +63,7 @@ use crate::ui::browser::{BrowserView, RouteGuard};
 use crate::ui::terminal_view::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
 };
-use crate::ui::terminal_view::{self, TerminalView, Route};
+use crate::ui::terminal_view::{self, Route, TerminalView};
 use crate::ui::window_plugins::WindowPluginRuntime;
 
 /// Client-local unsaved Document Draft keyed by `(host_id, path)`.
@@ -483,7 +483,7 @@ impl WorkbenchDocumentView {
                         this.buffer = Some(*id);
                         this.code.show(*id);
                         if let Some(draft_text) = this.pending_initial_text.take() {
-                            Self::apply_initial_text_to_buffer(&ed, *id, draft_text, window, cx);
+                            Self::apply_initial_text_to_buffer(ed, *id, draft_text, window, cx);
                         }
                         if let Some(target_line) = this.pending_line.take() {
                             let tab_id = this.tab;

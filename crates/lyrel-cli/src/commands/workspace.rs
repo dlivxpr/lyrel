@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::WsCmd;
-use crate::runtime_client;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: WsCmd,
@@ -63,7 +63,8 @@ fn ws_tree(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let ws_id = runtime_client::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())?;
     let layout = client.workspace_snapshot(ws_id)?;
     let mut lines = vec![format!(

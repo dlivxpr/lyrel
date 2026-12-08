@@ -9,9 +9,9 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use lyrel_foundation::host::SharedHost;
 use lyrel_foundation::host::local::LocalHost;
 use lyrel_foundation::host::sqlite::SqliteCancel;
-use lyrel_foundation::host::SharedHost;
 use lyrel_wire::host::{HostInfo, HostRequest, HostResponse};
 use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{HostRpcError, HostRpcErrorKind};

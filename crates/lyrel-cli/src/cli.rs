@@ -62,7 +62,9 @@ pub struct ApiArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ApiCmd {
-    #[command(about = "List live Lyrel runtime methods, capabilities, permissions, and idempotency")]
+    #[command(
+        about = "List live Lyrel runtime methods, capabilities, permissions, and idempotency"
+    )]
     List,
     #[command(about = "Describe a single Lyrel runtime method schema")]
     Describe {
@@ -754,11 +756,7 @@ pub struct SendArgs {
     )]
     pub allow_alt_screen: bool,
 
-    #[arg(
-        long,
-        value_name = "KIND",
-        help = "Optional Inbox message kind"
-    )]
+    #[arg(long, value_name = "KIND", help = "Optional Inbox message kind")]
     pub kind: Option<String>,
 }
 
@@ -1701,9 +1699,14 @@ mod tests {
         // "Next runtime" or "Next v3" phrasing.
         use clap::CommandFactory;
         let help = Cli::command().render_long_help().to_string();
-        assert!(help.contains("runtime"), "top-level help must list `runtime`");
         assert!(
-            !help.lines().any(|line| line.trim_start().starts_with("server")),
+            help.contains("runtime"),
+            "top-level help must list `runtime`"
+        );
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("server")),
             "top-level help must hide the compatibility `server` alias:\n{help}"
         );
         assert!(

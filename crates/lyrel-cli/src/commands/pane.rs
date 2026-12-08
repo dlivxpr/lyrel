@@ -12,8 +12,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::{PaneCmd, SplitArgs};
-use crate::runtime_client;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: PaneCmd,
@@ -37,7 +37,8 @@ fn pane_ls(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if all {
         let terminals = match client.request(ClientRequest::List)? {
             ClientResponse::Listed(list) => list,
@@ -102,7 +103,8 @@ pub(super) fn pane_split(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let anchor = args
         .target
         .as_deref()
@@ -183,7 +185,8 @@ fn pane_close(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if orphans {
         let mut referenced = HashSet::new();
         for ws in client.list_workspaces()? {

@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::{Outcome, report};
 use crate::cli::{MachineCmd, RuntimeCmd};
-use crate::runtime_client;
 use crate::output;
+use crate::runtime_client;
 use crate::stdio;
 
 pub(super) fn execute(
@@ -31,7 +31,8 @@ pub(super) fn execute(
         }
         RuntimeCmd::Stop => {
             if let Some(m) = machine {
-                let mut client = runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
+                let mut client =
+                    runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
                 match client.request(ClientRequest::Shutdown)? {
                     ClientResponse::Done => report(
                         format!("stopped remote Lyrel runtime on '{m}'"),
@@ -46,7 +47,8 @@ pub(super) fn execute(
         }
         RuntimeCmd::Restart { hard } => {
             if let Some(m) = machine {
-                let mut client = runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
+                let mut client =
+                    runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
                 let previous_pid = client.runtime_status().ok().map(|s| s.pid);
                 match client.request(ClientRequest::Shutdown)? {
                     ClientResponse::Done => {}
@@ -61,27 +63,28 @@ pub(super) fn execute(
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     std::thread::sleep(Duration::from_millis(150));
-                    let last_err = match runtime_client::connect_required(runtime_dir, Some(m), config_dir)
-                        .and_then(|mut c| c.runtime_status())
-                    {
-                        Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
-                            return report(
-                                format!("restarted Lyrel runtime on '{m}' (pid {})", st.pid),
-                                json!({
-                                    "restarted": true,
-                                    "machine": m,
-                                    "hard": hard,
-                                    "previous_pid": previous_pid,
-                                    "pid": st.pid,
-                                    "host_id": st.host_id,
-                                }),
-                            );
-                        }
-                        Ok(_) => anyhow::anyhow!(
-                            "remote runtime on '{m}' has not yet cycled past previous pid"
-                        ),
-                        Err(err) => err,
-                    };
+                    let last_err =
+                        match runtime_client::connect_required(runtime_dir, Some(m), config_dir)
+                            .and_then(|mut c| c.runtime_status())
+                        {
+                            Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
+                                return report(
+                                    format!("restarted Lyrel runtime on '{m}' (pid {})", st.pid),
+                                    json!({
+                                        "restarted": true,
+                                        "machine": m,
+                                        "hard": hard,
+                                        "previous_pid": previous_pid,
+                                        "pid": st.pid,
+                                        "host_id": st.host_id,
+                                    }),
+                                );
+                            }
+                            Ok(_) => anyhow::anyhow!(
+                                "remote runtime on '{m}' has not yet cycled past previous pid"
+                            ),
+                            Err(err) => err,
+                        };
                     if std::time::Instant::now() >= deadline {
                         bail!(
                             "stopped remote Lyrel runtime on '{m}' but failed to bring it back up: {last_err:#}"
@@ -230,7 +233,8 @@ pub(super) fn machine(
             report(human, json!({ "machines": entries }))
         }
         MachineCmd::Connect { profile: name } => {
-            let mut client = runtime_client::connect_required(runtime_dir, Some(&name), config_dir)?;
+            let mut client =
+                runtime_client::connect_required(runtime_dir, Some(&name), config_dir)?;
             let st = client.runtime_status()?;
             report(
                 format!(
@@ -252,7 +256,8 @@ pub(super) fn machine(
                 .find(|p| p.name.eq_ignore_ascii_case(&name) || p.host.eq_ignore_ascii_case(&name));
 
             let mut disconnected_terminals = 0usize;
-            if let Ok(Some(mut client)) = runtime_client::maybe_connect(runtime_dir, None, config_dir)
+            if let Ok(Some(mut client)) =
+                runtime_client::maybe_connect(runtime_dir, None, config_dir)
                 && let Ok(ClientResponse::UpdateBlocked { connections, .. }) =
                     client.request(ClientRequest::DrainingTerminals)
             {

@@ -102,9 +102,8 @@ impl Drop for LiveRuntime {
 fn remote_host_file_read_write_bulk_and_conditional_save() {
     let rt = LiveRuntime::spawn();
     let work = tempfile::tempdir().unwrap();
-    let host =
-        RemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
-            .expect("connect RemoteHost");
+    let host = RemoteHost::connect_runtime(HostId::from_connection_key("test-rt"), rt.state_dir())
+        .expect("connect RemoteHost");
 
     // 1. Small write_file + read_file + stat + read_dir
     let file = work.path().join("hello.txt");
@@ -310,9 +309,8 @@ fn remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
     ro_client
         .restrict_scopes(&[lyrel_wire::methods::PermissionScope::ReadStatus])
         .expect("restrict to ReadStatus");
-    let ro_host =
-        RemoteHost::from_push_client(HostId::from_connection_key("git-ro"), ro_client)
-            .expect("ro RemoteHost");
+    let ro_host = RemoteHost::from_push_client(HostId::from_connection_key("git-ro"), ro_client)
+        .expect("ro RemoteHost");
 
     for args in [
         &["status", "--porcelain"][..],
@@ -325,7 +323,11 @@ fn remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
         let out = ro_host
             .git(repo, args)
             .unwrap_or_else(|e| panic!("expected ReadStatus git {args:?} to succeed: {e}"));
-        assert!(out.success(), "git {args:?} failed: {}", out.stderr_trimmed());
+        assert!(
+            out.success(),
+            "git {args:?} failed: {}",
+            out.stderr_trimmed()
+        );
     }
 
     for args in [
@@ -357,9 +359,8 @@ fn remote_host_git_scope_hardening_enforces_readonly_mutate_and_inject_pty() {
             lyrel_wire::methods::PermissionScope::MutateWorkspace,
         ])
         .expect("restrict to ReadStatus + MutateWorkspace");
-    let rw_host =
-        RemoteHost::from_push_client(HostId::from_connection_key("git-rw"), rw_client)
-            .expect("rw RemoteHost");
+    let rw_host = RemoteHost::from_push_client(HostId::from_connection_key("git-rw"), rw_client)
+        .expect("rw RemoteHost");
 
     assert!(
         rw_host
@@ -431,9 +432,8 @@ fn remote_host_bulk_save_permission_denial_does_not_wedge_client() {
     ro_client
         .restrict_scopes(&[lyrel_wire::methods::PermissionScope::ReadStatus])
         .expect("restrict to ReadStatus");
-    let ro_host =
-        RemoteHost::from_push_client(HostId::from_connection_key("save-ro"), ro_client)
-            .expect("ro RemoteHost");
+    let ro_host = RemoteHost::from_push_client(HostId::from_connection_key("save-ro"), ro_client)
+        .expect("ro RemoteHost");
 
     // 1. write_file on ReadStatus-only connection returns PermissionDenied.
     let err = ro_host
@@ -447,7 +447,9 @@ fn remote_host_bulk_save_permission_denial_does_not_wedge_client() {
 
     // 2. Subsequent read operations still succeed (connection not wedged).
     assert_eq!(
-        ro_host.read_file(&seed_file, 1024).expect("read_file after denial"),
+        ro_host
+            .read_file(&seed_file, 1024)
+            .expect("read_file after denial"),
         b"seed content"
     );
     assert_eq!(ro_host.stat(&seed_file).expect("stat after denial").len, 12);
