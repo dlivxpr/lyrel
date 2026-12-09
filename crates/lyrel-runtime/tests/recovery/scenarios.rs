@@ -1,13 +1,13 @@
 use super::*;
 use lyrel_transport::{Endpoint, PRIVATE, Wire};
-use lyrel_wire::holder::VERSION_V2;
+use lyrel_wire::holder::VERSION;
 use lyrel_wire::holder::{Event, Position, Request, Response, TRANSFER_FILE, Writer};
 use lyrel_wire::terminal::{HistoryRange, Precision, Terminal};
 use lyrel_wire::terminal::{RecoveryReason, WriteOutcome};
 
 #[cfg(unix)]
-#[path = "holder_v2.rs"]
-mod holder_v2;
+#[path = "holder_recovery.rs"]
+mod holder_recovery;
 
 #[test]
 #[ignore = "requires independently built N and N+1 candidate packages"]
@@ -18,7 +18,7 @@ fn adjacent_n1_to_n_reads_newer_artifact_and_claims_live_holder() {
             Command::new(package.join(format!("lyrel-runtime{}", std::env::consts::EXE_SUFFIX)))
                 .arg(state)
                 .arg(package.join(format!("lyrel-holder{}", std::env::consts::EXE_SUFFIX)))
-                .env("LYREL_NEXT_EVENT_BYTES", "8192")
+                .env("LYREL_RUNTIME_EVENT_BYTES", "8192")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -150,7 +150,7 @@ impl Drop for RecoveryState {
             let Ok(endpoint) = serde_json::from_value::<Endpoint>(entry["endpoint"].clone()) else {
                 continue;
             };
-            let Ok(mut wire) = endpoint.connect(VERSION_V2, PRIVATE) else {
+            let Ok(mut wire) = endpoint.connect(VERSION, PRIVATE) else {
                 continue;
             };
             for owner in [target, owner].into_iter().flatten() {
@@ -180,12 +180,12 @@ fn start_with_dialect(state: &Path, retained: usize, logical: Option<&str>) -> R
     let mut command = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
     command
         .arg(state)
-        .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
+        .env("LYREL_RUNTIME_EVENT_BYTES", retained.to_string())
         .env("LYREL_RECOVERY_FIXTURE_DIR", state.parent().unwrap())
         .stdout(log.try_clone().unwrap())
         .stderr(log);
     if let Some(logical) = logical {
-        command.env("LYREL_NEXT_LOGICAL_HANDOVER", logical);
+        command.env("LYREL_RUNTIME_LOGICAL_HANDOVER", logical);
     }
     Runtime(command.spawn().unwrap())
 }
@@ -205,7 +205,7 @@ fn holder(state: &Path, terminal: Terminal) -> (Wire, Writer) {
         })
         .unwrap();
     let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
-    let mut wire = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+    let mut wire = endpoint.connect(VERSION, PRIVATE).unwrap();
     let owner = serde_json::from_value(catalog["owner"].clone()).unwrap();
     let Response::Claimed { writer, .. } = rpc(&mut wire, Request::Owner { owner }) else {
         panic!("expected authenticated Holder owner");
@@ -1012,7 +1012,7 @@ fn qualify_resource_checkpoint(logical: bool) {
     use lyrel_wire::terminal::{ResourceContent, ResourceId};
     let state = fixture_state();
     let mut source = if logical {
-        holder_v2::start_logical(state.path(), 8192)
+        holder_recovery::start_logical(state.path(), 8192)
     } else {
         start(state.path(), 8192)
     };

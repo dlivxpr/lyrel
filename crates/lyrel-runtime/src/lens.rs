@@ -57,7 +57,6 @@ impl CommandLensRegistry {
     }
 
     /// Registers an additional lens (e.g. from `host.luau` in M3b).
-    #[allow(dead_code)]
     pub fn register(&mut self, lens: Arc<dyn CommandLens>) {
         self.lenses.push(lens);
     }

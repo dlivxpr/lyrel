@@ -1104,7 +1104,7 @@ console.log(JSON.stringify({tokens:baseline.tokens+forkAfter.tokens-forkBefore.t
 #[test]
 #[ignore = "requires isolated Next runtime state dir, native pi store and oracle in LYREL_PI_NEXT_*"]
 fn statistics_pi_real_ssh_host_reads_official_persisted_history() {
-    use lyrel_host::{HostId, NextRemoteHost};
+    use lyrel_host::{HostId, RemoteHost};
     let state_dir = std::path::PathBuf::from(
         std::env::var("LYREL_PI_NEXT_STATE").expect("isolated Next runtime state dir required"),
     );
@@ -1114,7 +1114,7 @@ fn statistics_pi_real_ssh_host_reads_official_persisted_history() {
     )
     .unwrap();
     let host =
-        NextRemoteHost::connect_runtime(HostId::from_connection_key("pi-isolated-ssh"), &state_dir)
+        RemoteHost::connect_runtime(HostId::from_connection_key("pi-isolated-ssh"), &state_dir)
             .unwrap();
     let launch = HashMap::from([(
         "pi".into(),

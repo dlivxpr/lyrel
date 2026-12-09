@@ -1,0 +1,66 @@
+---
+title: "多模态块与多端漫游"
+description: "七类平等一等 Block、未命名本地草稿块、基于 layout_rev 与 op_id 的乐观多端漫游，以及 60 秒存活撤销关闭。"
+sidebar:
+  order: 6
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Lyrel 的工作区画布不再局限于终端窗格。所有内容都作为平等的一等 `Block` 编排在同一棵工作区布局树中，由所属主机的 `lyrel-runtime` 维护权威结构，并可在多台客户端之间实时漫游。
+
+<a id="seven-block-kinds"></a>
+## 七类平等的一等 Block
+
+`lyrel-wire` 将工作区块建模为扁平标签枚举（未知类型仅在反序列化时安全回退为 `unknown`）。你可以像拆分终端一样，在同一个工作区内自由拆分、拖动或关闭以下七类一等块：
+
+| 块类型 | 线缆标签 | 用途 |
+|---|---|---|
+| **Terminal** | `terminal` / `remote` | 本机 PTY（由 `lyrel-holder` 保活）或远端 SSH 终端会话 |
+| **Code** | `code` | 原生代码编辑器，支持 LSP、语义高亮与单次读盘加载 |
+| **Content-Aware Diff** | `diff` | 基于 Tree-sitter 的内容感知代码/图片/归档/字体差异视图 |
+| **Markdown** | `markdown` | 原生 live / source 双模式 Markdown 文档视图 |
+| **Document** | `document` | 结构化与富格式只读文档（PDF、EPUB、SQLite、表格等） |
+| **Webview** | `webview` | 工作区内的受控网页与本地 HTML 预览视图 |
+| **Plugin** | `plugin` | 由 `host.luau` 驱动、经 `TSP v1` 安全节点渲染的扩展块 |
+
+桌面端通过单轨 `BlockView` 渲染全部块类型，不再维护独立的旧文档栏；你也可以通过 CLI（`lyrel block list` / `split` / `move` / `close`）查看和编排工作区块树。
+
+<a id="untitled-draft-blocks"></a>
+## 未命名草稿块与本地 `DraftStore`
+
+新建未命名代码文件或未命名 Markdown 文件时，Lyrel 会直接在当前漫游工作区的 `BlockView` 中打开一个 `path: None` 的 `Code` 或 `Markdown` 块，体验与已落盘文件完全一致：
+
+- **正文仅保留在客户端本地**：未保存的缓冲区内容存放在当前桌面实例的 `DraftStore` 中，按 `(WorkspaceId, BlockId)` 索引，**绝不写入跨端广播的 `WorkspaceLayout` 帧**。多客户端同时附着同一工作区时，你的未保存草稿不会泄露或覆盖他人视图。
+- **首次保存无缝转正**：执行「保存」或「另存为」后，Lyrel 将正文写入目标 Host 磁盘（远端走流控 `StartSave → 16 KiB BULK → FinishSave` 通道），随后通过 `MutateWorkspace` 把 `path: Some(saved_path)` 写回该块，并自动迁移 `DraftStore` 键，焦点与布局位置保持不变。
+
+<a id="multi-client-roaming"></a>
+## 多端漫游：`layout_rev`、`op_id` 与本地视图隔离
+
+当多台桌面客户端或 `lyrel` CLI 同时连接到同一个本机或托管远端 `lyrel-runtime` 时，工作区布局通过 `push` 多路复用流实时同步，即使工作区里没有任何终端块（纯代码或 Diff 工作区）也能推送布局更新。
+
+### 乐观并发与幂等回执
+
+- **`layout_rev`**：工作区每次结构变更都会递增单调修订号。客户端提交变更时携带 `expected_layout_rev`（CLI 对应 `--expected-rev`）；若远端已被其他客户端先行修改，运行时拒绝过期写入，避免静默覆盖。
+- **`op_id`**：每次布局变更附带唯一 UUID（CLI 对应 `--op-id`）。断线重连后重复提交同一 `op_id` 不会重复拆分或关闭块，客户端也可通过 `lyrel layout receipt <WORKSPACE_ID> <OP_ID>` 查回结果回执。
+
+### 终端单控与非终端协作
+
+| 维度 | 多端行为 |
+|---|---|
+| **终端块（Terminal）** | 保持单一控制端；切换控制权会递增 `geometry_rev`，过滤过期坐标鼠标事件，只读观察端实时镜像显示 |
+| **非终端块（Code / Diff / Plugin 等）** | 采用乐观并发（`WriteBaseline`、`op_id`、`expected_layout_rev`）自由协作 |
+| **焦点、滚动、折叠与草稿** | 严格留在各客户端本地，多端同时浏览同一工作区互不抢占焦点或滚动位置 |
+
+<a id="undo-close"></a>
+## 60 秒存活撤销关闭（Undo Close）
+
+普通关闭终端窗格或标签页时，`lyrel-runtime` 不会立即杀死子进程，而是将其转入 `pending-close` 保留状态并启动约 **60 秒** 的守护进程倒计时：
+
+- **断连不中断计时**：倒计时由 `lyrel-runtime` 独立推进，关闭窗口或重连不影响保留窗口。
+- **窗口内原位复活**：在 60 秒内按 <kbd>⌘ ⇧ T</kbd>（Windows：<kbd>Ctrl ⇧ T</kbd>）撤销关闭，会原位恢复**同一个存活进程与原 PID**，输出与状态无缝续接。
+- **超时与显式终止**：超过 60 秒后，运行时终止仍存活的进程，并在随后 **24 小时**（每工作区最多 20 条）内保留已关闭标签页历史以便重新打开；在 UI 中选择「立即终止」或通过显式 CLI 关闭会直接跳过 60 秒保留期。
+
+<Aside type="tip">
+  想了解常规标签页、分屏、画中画与停放窗格的日常快捷键，请参阅[标签页与分屏](/window/tabs-and-splits/)；查看块级 CLI 命令请参阅[命令参考](/cli/reference/#block--workspace-blocks)。
+</Aside>

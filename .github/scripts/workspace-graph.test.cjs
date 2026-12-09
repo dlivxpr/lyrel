@@ -16,7 +16,7 @@ function graph() {
   return {
     packages: [
       { name: 'lyrel', features: {}, dependencies: [dep('rusqlite', 'dev'), dep('lyrel-updater')] },
-      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-wire'), workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), dep('clap')] },
+      { name: 'lyrel-cli', dependencies: [workspaceDep('lyrel-wire'), workspaceDep('lyrel-foundation'), workspaceDep('lyrel-host'), workspaceDep('lyrel-client'), dep('clap')] },
       { name: 'lyrel-foundation', dependencies: [] },
       { name: 'lyrel-host', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-client'), workspaceDep('lyrel-sftp')] },
       { name: 'lyrel-conpty', dependencies: [] },
@@ -41,7 +41,7 @@ function graph() {
     ].map(pkg => ({ ...pkg, manifest_path: manifestPath(pkg.name) })),
     normal: new Map([
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
-      ['lyrel-cli', new Set(['lyrel-foundation', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
+      ['lyrel-cli', new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
       ['lyrel-foundation', new Set()],
       ['lyrel-host', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-sftp', 'rusqlite'])],
       ['lyrel-wire', new Set()],
@@ -109,9 +109,13 @@ test('flags a removed engine and an unclassified replacement workspace member', 
 
 test('rejects a transitive daemon dependency in the CLI', () => {
   const input = graph();
-  input.normal.get('lyrel-cli').add('tokio');
+  for (const banned of ['tokio', 'russh', 'rusqlite', 'lyrel-conpty', 'lyrel-sftp', 'rio-vt', 'lyrel-runtime']) {
+    input.normal.get('lyrel-cli').add(banned);
+  }
   const violations = check(input);
-  assert.ok(violations.some(line => /lyrel-cli.*tokio/.test(line)), violations);
+  for (const banned of ['tokio', 'russh', 'rusqlite', 'lyrel-conpty', 'lyrel-sftp', 'rio-vt', 'lyrel-runtime']) {
+    assert.ok(violations.some(line => line.includes(`lyrel-cli reaches ${banned}`)), `missing violation for ${banned}: ${violations}`);
+  }
 });
 
 test('keeps content diff and its document decoders out of Host, Runtime, and CLI consumers', () => {

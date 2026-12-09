@@ -1160,9 +1160,8 @@ pub fn parse_agent_event(payload: &[u8]) -> Option<AgentEvent> {
 pub fn parse_agent_event_body(json: &[u8]) -> Option<AgentEvent> {
     #[derive(Deserialize)]
     struct Wire {
-        #[serde(default)]
-        #[allow(dead_code)]
-        v: u32,
+        #[serde(default, rename = "v")]
+        _v: u32,
         #[serde(default)]
         agent: Option<String>,
         event: String,

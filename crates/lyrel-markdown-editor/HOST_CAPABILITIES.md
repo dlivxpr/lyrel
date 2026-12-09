@@ -18,7 +18,7 @@
 - 初始加载/外部重载明确调用 `Document::new` / `reload`；不是普通编辑协议。加载不整理公式、不补换行、不重写未知构造。
 - splice 在同一操作中修改原文与对应行尾；未涉及的行尾保留。新增 LF 使用当前文档的首选行尾；显式 CRLF 输入保留 CRLF。删除换行同时删除它的表示；拆行新增表示；重排整行携带原行尾。Undo/Redo 原子恢复文本和表示。
 - preedit 是 Document 持有的单一 composition lease，view 只持有本地 marked range；切换输入所有者先结束原 lease。关闭 presentation 仅提交它自己持有的 preedit，不结束另一个存活 view 的 lease；保存等文档级显式 finalize 仍处理当前 owner。若所有者已销毁，后续 claim 将其原子提交为可撤销 history 并发布通知，不将过期 lease 留给后续 edit。
-- 工作台保留 `BufferId`、Host/path identity、dirty、save/save-as/conflict/close、tabs/groups、导航与状态栏。`lyrel-document`（`default-features = false`）的 `text` 模块是两个真实消费者共用的 GUI-free Apache-2.0 codec/EditorConfig 策略；editor 不依赖 app 或 `lyrel-core`。I/O 通过工作台捕获的 owning Host 在 worker 执行。
+- 工作台保留 `BufferId`、Host/path identity、dirty、save/save-as/conflict/close、tabs/groups、导航与状态栏。`lyrel-document`（`default-features = false`）的 `text` 模块是两个真实消费者共用的 GUI-free Apache-2.0 codec/EditorConfig 策略；editor 不依赖 app 或 `lyrel-runtime`。I/O 通过工作台捕获的 owning Host 在 worker 执行。
 - 保存捕获共享文档原文、表示、格式以及 Host/path；晚到完成不能将较新的编辑标为 clean，也不能改变另一个 group 的 close intent。
 - 显式格式转换是独立 history 事务，紧随的 typing 不并入转换；没有真实修改的 range batch（包括 no-op Trim）不改变前一事务的 Undo 选区。正文菜单的完整 `Labels` 由应用双语注入，语言切换同步既有 view，不依赖重新打开。
 - 图片源从权威 `SourceSnapshot` 按与 renderer 相同的语法扫描，不从任意 view 的延迟缓存推断新 revision。cache 与 preview 共用实体释放 lease，最后一个消费者释放时才 `drop_image`；Mermaid 替换、移除与 host 释放显式回收 atlas tile，异步旧 lease 不发布。
@@ -140,7 +140,7 @@ MDX 的 `source_only` 是 presentation 能力，分屏复制该约束；`ToggleD
 
 `src/ui/code_editor/workbench_views.rs` 经生产 open/split/focus/actions/search/outline/save/close/reopen 路径覆盖来源 presentation 上下文、跨 view selection rebase、IME owner handoff、迟到 preedit/commit/unmark 隔离、关闭一组后的共享 Undo，以及第二 view 保存期间切换标签页后的精确字节。MDX 重命名覆盖每个 view 的 source-only 与原历史；普通 code 不因扩展名变化隐式转换编辑器。
 
-native registry 增加 `workbench_views::shared_context_and_ime_handoff` 与 `workbench_views::focused_consumers_and_layout`。后者覆盖实际 focus 后无中间 draw 的菜单跳转、状态行列、outline、搜索后焦点返回，以及 light/dark、界面 zoom、Dock/Fill、窄窗口回退与放宽。原 `document_column::gpui_tests::docked_editor_content_fills_its_column_across_scales_and_resize`、`close_gpui_tests` 与 root status/chrome 消费者仍保留原有效合同，不以新测试替代。
+native registry 增加 `workbench_views::shared_context_and_ime_handoff` 与 `workbench_views::focused_consumers_and_layout`。后者覆盖实际 focus 后无中间 draw 的菜单跳转、状态行列、outline、搜索后焦点返回，以及 light/dark、界面 zoom、Dock/Fill、窄窗口回退与放宽。后续架构收敛（ADR-0015）已将原独立文档栏合并为工作区单轨 `BlockView` 渲染，`close_gpui_tests` 与 root status/chrome 消费者仍保留原有效合同。
 
 仅明确已退役且失焦的 IME lease 拒绝迟到 callback；仍拥有 composition 的合法失焦提交保持可用。`unmark_text` 只结束自己拥有的 lease，不能提交另一个 view 的新 preedit。以上消费者尚需集成者统一执行，字体 runner 不替代真实系统 IME、实窗 geometry 或 macOS 验收。
 

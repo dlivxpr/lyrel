@@ -5,14 +5,14 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::{Outcome, report};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn agents(
     runtime_dir: Option<&Path>,
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     let snapshots = client.list_agents()?;
     let mut human = String::new();
     if snapshots.is_empty() {

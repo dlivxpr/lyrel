@@ -8,45 +8,47 @@ use lyrel_wire::terminal::{ClientRequest, ClientResponse};
 use serde_json::json;
 
 use super::{Outcome, report};
-use crate::cli::{MachineCmd, ServerCmd};
-use crate::next;
+use crate::cli::{MachineCmd, RuntimeCmd};
 use crate::output;
+use crate::runtime_client;
 use crate::stdio;
 
 pub(super) fn execute(
-    cmd: ServerCmd,
+    cmd: RuntimeCmd,
     runtime_dir: Option<&Path>,
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     match cmd {
-        ServerCmd::Status => status(runtime_dir, machine, config_dir),
-        ServerCmd::Start => {
+        RuntimeCmd::Status => status(runtime_dir, machine, config_dir),
+        RuntimeCmd::Start => {
             if let Some(m) = machine {
                 bail!(
-                    "`lyrel server start` manages the local runtime; remote '{m}' auto-starts on connect"
+                    "`lyrel runtime start` manages the local runtime; remote '{m}' auto-starts on connect"
                 );
             }
-            crate::server::start(runtime_dir, config_dir)
+            crate::runtime_lifecycle::start(runtime_dir, config_dir)
         }
-        ServerCmd::Stop => {
+        RuntimeCmd::Stop => {
             if let Some(m) = machine {
-                let mut client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                let mut client =
+                    runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
                 match client.request(ClientRequest::Shutdown)? {
                     ClientResponse::Done => report(
-                        format!("stopped remote Next runtime on '{m}'"),
+                        format!("stopped remote Lyrel runtime on '{m}'"),
                         json!({ "stopped": true, "machine": m }),
                     ),
                     ClientResponse::Error { code, message } => bail!("{code}: {message}"),
                     other => bail!("unexpected Shutdown response: {other:?}"),
                 }
             } else {
-                crate::server::stop(runtime_dir, config_dir)
+                crate::runtime_lifecycle::stop(runtime_dir, config_dir)
             }
         }
-        ServerCmd::Restart { hard } => {
+        RuntimeCmd::Restart { hard } => {
             if let Some(m) = machine {
-                let mut client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                let mut client =
+                    runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
                 let previous_pid = client.runtime_status().ok().map(|s| s.pid);
                 match client.request(ClientRequest::Shutdown)? {
                     ClientResponse::Done => {}
@@ -61,41 +63,42 @@ pub(super) fn execute(
                 let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 loop {
                     std::thread::sleep(Duration::from_millis(150));
-                    let last_err = match next::connect_required(runtime_dir, Some(m), config_dir)
-                        .and_then(|mut c| c.runtime_status())
-                    {
-                        Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
-                            return report(
-                                format!("restarted Next runtime on '{m}' (pid {})", st.pid),
-                                json!({
-                                    "restarted": true,
-                                    "machine": m,
-                                    "hard": hard,
-                                    "previous_pid": previous_pid,
-                                    "pid": st.pid,
-                                    "host_id": st.host_id,
-                                }),
-                            );
-                        }
-                        Ok(_) => anyhow::anyhow!(
-                            "remote runtime on '{m}' has not yet cycled past previous pid"
-                        ),
-                        Err(err) => err,
-                    };
+                    let last_err =
+                        match runtime_client::connect_required(runtime_dir, Some(m), config_dir)
+                            .and_then(|mut c| c.runtime_status())
+                        {
+                            Ok(st) if previous_pid.is_none_or(|old| st.pid != old) => {
+                                return report(
+                                    format!("restarted Lyrel runtime on '{m}' (pid {})", st.pid),
+                                    json!({
+                                        "restarted": true,
+                                        "machine": m,
+                                        "hard": hard,
+                                        "previous_pid": previous_pid,
+                                        "pid": st.pid,
+                                        "host_id": st.host_id,
+                                    }),
+                                );
+                            }
+                            Ok(_) => anyhow::anyhow!(
+                                "remote runtime on '{m}' has not yet cycled past previous pid"
+                            ),
+                            Err(err) => err,
+                        };
                     if std::time::Instant::now() >= deadline {
                         bail!(
-                            "stopped remote Next runtime on '{m}' but failed to bring it back up: {last_err:#}"
+                            "stopped remote Lyrel runtime on '{m}' but failed to bring it back up: {last_err:#}"
                         );
                     }
                 }
             } else {
-                crate::server::restart(runtime_dir, config_dir, hard)
+                crate::runtime_lifecycle::restart(runtime_dir, config_dir, hard)
             }
         }
-        ServerCmd::Logs => {
+        RuntimeCmd::Logs => {
             if let Some(m) = machine {
-                let host = next::host_for_machine(runtime_dir, Some(m), config_dir)?;
-                let client = next::connect_required(runtime_dir, Some(m), config_dir)?;
+                let host = runtime_client::host_for_machine(runtime_dir, Some(m), config_dir)?;
+                let client = runtime_client::connect_required(runtime_dir, Some(m), config_dir)?;
                 let mut client = client;
                 let st = client.runtime_status()?;
                 let log_path = Path::new(&st.state_dir).join("runtime.log");
@@ -121,7 +124,7 @@ pub(super) fn execute(
                     ),
                 }
             } else {
-                crate::server::logs(runtime_dir, config_dir)
+                crate::runtime_lifecycle::logs(runtime_dir, config_dir)
             }
         }
     }
@@ -132,7 +135,7 @@ pub(super) fn status(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     let st = client.runtime_status()?;
     let protocol_version = client.protocol_version();
     let uptime = output::format_uptime(st.uptime_secs);
@@ -170,7 +173,7 @@ pub(super) fn events(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     client.subscribe_app_events()?;
     for ws in client.list_workspaces()? {
         let _ = client.subscribe_workspace(ws.workspace_id);
@@ -230,7 +233,8 @@ pub(super) fn machine(
             report(human, json!({ "machines": entries }))
         }
         MachineCmd::Connect { profile: name } => {
-            let mut client = next::connect_required(runtime_dir, Some(&name), config_dir)?;
+            let mut client =
+                runtime_client::connect_required(runtime_dir, Some(&name), config_dir)?;
             let st = client.runtime_status()?;
             report(
                 format!(
@@ -252,7 +256,8 @@ pub(super) fn machine(
                 .find(|p| p.name.eq_ignore_ascii_case(&name) || p.host.eq_ignore_ascii_case(&name));
 
             let mut disconnected_terminals = 0usize;
-            if let Ok(Some(mut client)) = next::maybe_connect(runtime_dir, None, config_dir)
+            if let Ok(Some(mut client)) =
+                runtime_client::maybe_connect(runtime_dir, None, config_dir)
                 && let Ok(ClientResponse::UpdateBlocked { connections, .. }) =
                     client.request(ClientRequest::DrainingTerminals)
             {

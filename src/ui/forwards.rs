@@ -56,7 +56,7 @@ impl ForwardManager {
         Self::default()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }

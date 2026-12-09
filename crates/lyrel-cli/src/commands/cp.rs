@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::cli::CpArgs;
 use crate::commands::{Outcome, Report};
-use crate::next;
+use crate::runtime_client;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Endpoint {
@@ -132,11 +132,12 @@ pub fn cp(
         bail!("all source paths in one `lyrel cp` command must be on the same machine");
     }
 
-    let source_host = next::host_for_machine(runtime_dir, source_machine.as_deref(), config_dir)?;
+    let source_host =
+        runtime_client::host_for_machine(runtime_dir, source_machine.as_deref(), config_dir)?;
     let dest_host: SharedHost = if dest.machine == source_machine {
         source_host.clone()
     } else {
-        next::host_for_machine(runtime_dir, dest.machine.as_deref(), config_dir)?
+        runtime_client::host_for_machine(runtime_dir, dest.machine.as_deref(), config_dir)?
     };
 
     let resolved_dest_root = resolve_local_path(&*dest_host, &dest.path)?;
@@ -206,7 +207,7 @@ pub fn cp(
     let rt_dir = runtime_dir.map(Path::to_path_buf);
     let cfg_dir = config_dir.map(str::to_owned);
     let mut reconnect = || -> io::Result<SharedHost> {
-        next::host_for_machine(
+        runtime_client::host_for_machine(
             rt_dir.as_deref(),
             dest_machine_for_reconnect.as_deref(),
             cfg_dir.as_deref(),

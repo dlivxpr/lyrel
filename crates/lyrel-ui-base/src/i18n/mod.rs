@@ -3238,7 +3238,6 @@ l10n_keys! {
     CmdSelectAll,
     CmdSshAddConnection,
     CmdSshManageProfiles,
-    OpenLegacySessions,
     CmdSshReconnect,
     CmdSshRemoteFiles,
     CmdSshPortForwarding,

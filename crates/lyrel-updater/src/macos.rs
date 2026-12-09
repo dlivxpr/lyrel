@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn verify_rejects_a_bundle_missing_next_helpers_or_with_unsigned_helper() {
+    fn verify_rejects_a_bundle_missing_runtime_helpers_or_with_unsigned_helper() {
         let root = tempfile::tempdir().unwrap();
         let current = root.path().join("current.app");
         let replacement = root.path().join("replacement.app");

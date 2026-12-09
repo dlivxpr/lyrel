@@ -1,9 +1,9 @@
-//! Next `lyrel-runtime + lyrel-holder` test harness and lightweight PTY
+//! `lyrel-runtime + lyrel-holder` test harness and lightweight PTY
 //! fixture binary (`lyrel-graphics-fixture`) discovery/build plumbing.
 //!
 //! GUI-free on purpose: everything here drives real `lyrel-runtime`,
 //! `lyrel-holder`, and `lyrel-client` processes over `PUSH_ENDPOINT`
-//! (`terminal-runtime-v2.json`), with zero legacy daemon dependencies.
+//! (`runtime-endpoint.json`), with zero legacy daemon dependencies.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -268,7 +268,7 @@ pub fn bin() -> &'static Path {
 
 /// Locate (or build on demand) the `lyrel-runtime` and `lyrel-holder` binaries
 /// matching the active Cargo profile.
-pub fn next_binaries() -> (&'static Path, &'static Path) {
+pub fn runtime_binaries() -> (&'static Path, &'static Path) {
     static NEXT: std::sync::LazyLock<(PathBuf, PathBuf)> = std::sync::LazyLock::new(|| {
         let profile_dir = cargo_profile_dir();
         let ws_debug = workspace_root().join("target").join("debug");
@@ -304,15 +304,15 @@ pub fn graphics_fixture_launch(mode: &str, size: Size, cwd: Option<String>) -> L
 }
 
 /// A real `lyrel-runtime + lyrel-holder` pair in an isolated state directory,
-/// speaking the production Next push protocol on `PUSH_ENDPOINT`
-/// (`terminal-runtime-v2.json`).
-pub struct NextRuntimeProcess {
+/// speaking the production push protocol on `PUSH_ENDPOINT`
+/// (`runtime-endpoint.json`).
+pub struct RuntimeProcess {
     child: Child,
     /// The isolated temp sandbox (state directory is `self.state_dir()`).
     pub dir: tempfile::TempDir,
 }
 
-impl NextRuntimeProcess {
+impl RuntimeProcess {
     pub fn start() -> Self {
         Self::start_with(|_, _| {})
     }
@@ -324,7 +324,7 @@ impl NextRuntimeProcess {
     pub fn start_with(configure: impl FnOnce(&mut Command, &Path)) -> Self {
         let dir = tempfile::TempDir::new().expect("temp runtime state dir");
         let state = dir.path().join("state");
-        let (runtime_bin, holder_bin) = next_binaries();
+        let (runtime_bin, holder_bin) = runtime_binaries();
         let mut command = Command::new(runtime_bin);
         command
             .arg(&state)
@@ -362,7 +362,7 @@ impl NextRuntimeProcess {
     }
 
     pub fn connect(&self) -> PushClient {
-        PushClient::connect(&self.state_dir()).expect("connect PushClient to NextRuntimeProcess")
+        PushClient::connect(&self.state_dir()).expect("connect PushClient to RuntimeProcess")
     }
 
     pub fn open_terminal(&self, launch: Launch) -> Terminal {
@@ -385,7 +385,7 @@ impl NextRuntimeProcess {
     }
 }
 
-impl Drop for NextRuntimeProcess {
+impl Drop for RuntimeProcess {
     fn drop(&mut self) {
         if let Ok(mut client) = PushClient::connect(&self.state_dir()) {
             let _ = client.request(ClientRequest::Shutdown);
@@ -407,8 +407,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn next_runtime_process_starts_serves_push_v4_and_shuts_down_cleanly() {
-        let runtime = NextRuntimeProcess::start();
+    fn runtime_process_starts_serves_push_v4_and_shuts_down_cleanly() {
+        let runtime = RuntimeProcess::start();
         let mut client = runtime.connect();
         let listed = client
             .request(ClientRequest::List)

@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, bail};
 use serde_json::json;
 
 use super::{Outcome, report};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     path: Option<std::path::PathBuf>,
@@ -54,7 +54,7 @@ fn launch_gui(
         .or_else(|| wire_path.clone().map(Some));
 
     let delivered = match request_path {
-        Some(p) => match next::maybe_connect(runtime_dir, None, config_dir)? {
+        Some(p) => match runtime_client::maybe_connect(runtime_dir, None, config_dir)? {
             Some(mut client) => client.gui_open(p, None, None).unwrap_or(false),
             None => false,
         },

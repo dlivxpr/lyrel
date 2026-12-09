@@ -1,6 +1,6 @@
 # 工作台性能覆盖表（#429）
 
-本表用工作负载和正确结果索引 [#429](https://github.com/dlivxpr/lyrel/issues/429) 的验收证据。产品范围取自 [`docs.json`](../../docs/docs.json) 和[架构中的 14 个包](../../docs/reference/architecture.mdx)。同一行中的平台和路由分别采样，各自记录结果。共享库通过实际调用它们的程序计量。
+本表用工作负载和正确结果索引 [#429](https://github.com/dlivxpr/lyrel/issues/429) 的验收证据。产品范围取自[项目架构](../../website/src/content/docs/developers/architecture.mdx)中的 23-crate 分层结构。同一行中的平台和路由分别采样，各自记录结果。共享库通过实际调用它们的程序计量。
 
 ## 测量记录
 
@@ -51,7 +51,7 @@
 | 包 | 对应的生产入口与工作负载 |
 |---|---|
 | `lyrel`、`lyrel-ui-base`、`lyrel-terminal` | #430–435 的窗口和 PTY，#438–439 的搜索、文件树及 Git，#445–447 的通知、设置和系统集成 |
-| `lyrel-protocol`、`lyrel-core`、`lyrel-cli`、`lyrel-server` | #433、#436–437 的本机 daemon、原生 SSH 与 server 工作区，#443 的 Host SQLite，#445 的 CLI agent 入口。WSL 和当前 GUI 的并行呈现各自验收 |
+| `lyrel-wire`、`lyrel-transport`、`lyrel-foundation`、`lyrel-host`、`lyrel-client`、`lyrel-runtime`、`lyrel-holder`、`lyrel-cli` | #433、#436–437 的本机运行时、原生 SSH 与托管远端工作区，#443 的 Host SQLite，#445 的 CLI agent 入口。WSL 和当前 GUI 的并行呈现各自验收 |
 | `lyrel-workbench-editor`、`lyrel-document`、`lyrel-markdown-editor` | #441–444 的编辑历史、文本与 LSP、结构投影和预览。格式、Host 和平台范围取自产品文档 |
 | `lyrel-content-diff`、`lyrel-insights` | 分别通过 #440 的内容感知差异和 #446 的技能、统计及服务界面。`insights_conformance` 覆盖 Host 契约 |
 | `lyrel-updater` | #448 的独立安装 helper、桌面协调器及重开后的 shell |
@@ -1161,7 +1161,7 @@ Windows 候选 Release `0daaff48` 重新连接 #443 的 Docker Linux 工作区�
 
 ## Windows 集成提交补测
 
-同机使用 `cb897016` 与 `83e560b5` 的 Release 产物。Windows x64 `10.0.26300`，Core Ultra 7 265KF（20 个逻辑处理器），RTX 5080（驱动 `32.0.16.2140`），Node.js `26.13.1`。使用独立配置、窗口、daemon 和夹具目录。候选通过 `pwsh -NoProfile -File scripts/cargo-windows.ps1 build --locked --release -p lyrel -p lyrel-cli -p lyrel-server -p lyrel-test-support --bin lyrel-app --bin lyrel --bin lyrel-server --bin lyrel-graphics-fixture` 构建，退出码 0，无编译警告。二进制 SHA-256、输入、回放、截图和资源记录索引见证据根目录的 `windows-final-9IXnXv/manifest.json`。下列是各自注明边界的补测样本，分布结论沿用正式重复采集。
+同机使用 `cb897016` 与 `83e560b5` 的 Release 产物。Windows x64 `10.0.26300`，Core Ultra 7 265KF（20 个逻辑处理器），RTX 5080（驱动 `32.0.16.2140`），Node.js `26.13.1`。使用独立配置、窗口、daemon 和夹具目录。候选通过 `pwsh -NoProfile -File scripts/cargo-windows.ps1 build --locked --release -p lyrel -p lyrel-cli -p lyrel-runtime -p lyrel-test-support --bin lyrel-app --bin lyrel --bin lyrel-runtime --bin lyrel-graphics-fixture`（已按现行规范二进制名更新）构建，退出码 0，无编译警告。二进制 SHA-256、输入、回放、截图和资源记录索引见证据根目录的 `windows-final-9IXnXv/manifest.json`。下列是各自注明边界的补测样本，分布结论沿用正式重复采集。
 
 | 工单 | 新证据 | 待验证 |
 |---|---|---|

@@ -317,7 +317,7 @@ fn ordinary_eviction_names_the_lost_prefix_and_earliest_readable_anchor() {
     let mut runtime = Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state.path())
-            .env("LYREL_NEXT_EVENT_BYTES", "4194304")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "4194304")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -368,7 +368,7 @@ mod privacy;
 mod swap {
     use super::*;
     use lyrel_transport::{Endpoint, PRIVATE};
-    use lyrel_wire::holder::{ColdIndex, Request, Response, VERSION_V2, Writer};
+    use lyrel_wire::holder::{ColdIndex, Request, Response, VERSION, Writer};
     use lyrel_wire::terminal::Precision;
 
     fn start(state: &Path, pause: Option<&str>, lose_reply: bool, real_idle: bool) -> Runtime {
@@ -376,7 +376,7 @@ mod swap {
         command
             .arg(state)
             .env(
-                "LYREL_NEXT_EVENT_BYTES",
+                "LYREL_RUNTIME_EVENT_BYTES",
                 if pause.is_some_and(|point| point != "after-page-write") {
                     "32768"
                 } else {
@@ -385,13 +385,13 @@ mod swap {
             )
             .stdout(Stdio::null());
         if !real_idle {
-            command.env("LYREL_NEXT_COLD_TEST_IDLE_MS", "800");
+            command.env("LYREL_RUNTIME_COLD_TEST_IDLE_MS", "800");
         }
         if let Some(point) = pause {
-            command.env("LYREL_NEXT_COLD_TEST_PAUSE", point);
+            command.env("LYREL_RUNTIME_COLD_TEST_PAUSE", point);
         }
         if lose_reply {
-            command.env("LYREL_NEXT_COLD_TEST_LOSE_REPLY", "1");
+            command.env("LYREL_RUNTIME_COLD_TEST_LOSE_REPLY", "1");
         }
         Runtime(command.spawn().unwrap())
     }
@@ -408,9 +408,9 @@ mod swap {
                 serde_json::from_value::<Terminal>(entry["terminal"].clone()).unwrap() == terminal
             })
             .unwrap();
-        let endpoint: Endpoint = serde_json::from_value(entry["holder_v2"].clone()).unwrap();
+        let endpoint: Endpoint = serde_json::from_value(entry["holder_endpoint"].clone()).unwrap();
         let owner = serde_json::from_value(record["owner"].clone()).unwrap();
-        let mut wire = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+        let mut wire = endpoint.connect(VERSION, PRIVATE).unwrap();
         wire.send(&Request::Owner { owner }).unwrap();
         let Response::Claimed { writer, .. } = wire.recv().unwrap() else {
             panic!("expected Holder owner")
@@ -462,8 +462,8 @@ mod swap {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_COLD_TEST_IDLE_MS", "100")
-                .env("LYREL_NEXT_HANDOVER_TEST_WAIT", "1")
+                .env("LYREL_RUNTIME_COLD_TEST_IDLE_MS", "100")
+                .env("LYREL_RUNTIME_HANDOVER_TEST_WAIT", "1")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -523,7 +523,7 @@ mod swap {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_DEFER_QUERY_REPLY", &marker)
+                .env("LYREL_RUNTIME_DEFER_QUERY_REPLY", &marker)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

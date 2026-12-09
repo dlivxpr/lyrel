@@ -20,15 +20,6 @@ pub(crate) enum CaffeineMode {
 }
 
 impl CaffeineMode {
-    #[allow(dead_code)]
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Off => "Caffeine: Off",
-            Self::AlwaysOn => "Caffeine: On",
-            Self::WhileAgentsWork => "Caffeine: Agents",
-        }
-    }
-
     pub(crate) fn next(self) -> Self {
         match self {
             Self::Off => Self::AlwaysOn,

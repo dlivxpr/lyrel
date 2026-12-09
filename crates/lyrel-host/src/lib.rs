@@ -1,11 +1,11 @@
-//! L2 `Host` abstraction and concrete backends for Lyrel Next.
+//! L2 `Host` abstraction and concrete backends for Lyrel.
 //!
 //! `lyrel-host` re-exports the C-free [`Host`] contract from `lyrel-foundation`
 //! and provides:
 //! - [`local`]: full in-process [`LocalHost`] with read-only SQLite browsing,
 //!   whole-host metrics, Lyrel component usage, disk scan, and LSP stdio process
 //!   spawning (`StdioProcessHandle`).
-//! - [`next_remote`]: [`NextRemoteHost`] over `lyrel-client` Next multiplexed
+//! - [`remote_host`]: [`RemoteHost`] over `lyrel-client` multiplexed
 //!   RPC (`CONTROL`) and 16 KiB `BULK` streaming.
 //! - [`sftp`]: bare-SSH [`SftpHost`] backed directly by `russh-sftp` / `lyrel-sftp`.
 //! - [`sqlite`]: read-only `rusqlite` browsing engine.
@@ -15,22 +15,31 @@ use std::sync::OnceLock;
 
 pub use lyrel_foundation::host::*;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(all(feature = "native-backends", any(test, feature = "test-support")))]
 pub mod conformance;
 
+#[cfg(feature = "native-backends")]
 pub mod disk;
+#[cfg(feature = "native-backends")]
 pub mod install;
+#[cfg(feature = "native-backends")]
 pub mod local;
+#[cfg(feature = "native-backends")]
 pub mod lyrel_usage;
+#[cfg(feature = "native-backends")]
 pub mod metrics;
-pub mod next_remote;
+pub mod remote_host;
+#[cfg(feature = "native-backends")]
 pub mod sftp;
+#[cfg(feature = "native-backends")]
 pub mod sqlite;
+#[cfg(feature = "native-backends")]
 pub mod ssh_forward;
 #[cfg(feature = "remote-install")]
 pub mod ssh_verify;
 
-pub use next_remote::NextRemoteHost;
+pub use remote_host::RemoteHost;
+#[cfg(feature = "native-backends")]
 pub use sftp::{RusshSftpTransport, SftpDirEntry, SftpHost, SftpTransport};
 
 /// Process-unique host sampler instance identifier (replaces legacy daemon

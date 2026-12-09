@@ -9,7 +9,7 @@ Microsoft 的可再分发伪控制台，与 `lyrel-app.exe` 一起安装，避�
 | 许可证 | MIT，见 `LICENSE.txt`；打包时以 `LICENSE-ConPTY.txt` 名称暂存 |
 | 完整性 | `manifest.json` 固定 nupkg 的 SHA-512（取自 NuGet catalog 的 `packageHash`）与每个文件的 SHA-256 |
 
-**本目录不保存二进制副本。** `crates/lyrel-core/build.rs` 核验显式准备的 ConPTY 输入。`scripts/cargo-windows.ps1` 与 `.github/scripts/bundle-windows.ps1` 使用同一准备目录。daemon 首次创建 pane 前校验配对文件与 MIT 通知。缺失、损坏、架构或版本不匹配均使创建 pane 失败。
+**本目录不保存二进制副本。** `crates/lyrel-conpty/src/lib.rs` 内嵌 `manifest.json` 并在运行时核验显式准备的 ConPTY 输入。`scripts/cargo-windows.ps1` 与 `.github/scripts/bundle-windows.ps1` 使用同一准备目录。`lyrel-holder` 首次创建 PTY 前校验配对文件与 MIT 通知。缺失、损坏、架构或版本不匹配均使创建终端失败。
 
 ## 准备
 

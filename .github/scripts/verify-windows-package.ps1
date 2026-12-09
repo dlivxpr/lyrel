@@ -28,11 +28,11 @@ if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
     throw "verify-windows-package: expected a stable version (got '$Version')"
 }
 $ServerAsset = @{
-    'x86_64' = 'lyrel-next-linux-x86_64-musl.zip'
+    'x86_64' = 'lyrel-runtime-linux-x86_64-musl.zip'
 }[$Arch]
 if (-not $ServerAsset) { throw "unsupported Windows package architecture: $Arch" }
-$nextTools = @("server/next/$Version/lyrel-runtime.exe", "server/next/$Version/lyrel-holder.exe")
-$legacyFlatNextTools = @('server/next/lyrel-runtime.exe', 'server/next/lyrel-holder.exe')
+$runtimeTools = @("runtime/$Version/lyrel-runtime.exe", "runtime/$Version/lyrel-holder.exe")
+$legacyFlatRuntimeTools = @('runtime/lyrel-runtime.exe', 'runtime/lyrel-holder.exe')
 $ExpectedMachine = @{ 'x86_64' = 0x8664 }[$Arch]
 # The PE fixed-version resource carries only numeric components, so the updater
 # compares the release version's numeric core against it. Keep the same split.
@@ -222,7 +222,7 @@ if (-not (Test-Path -LiteralPath $Zip)) {
     # `validate_portable_relative_path` allows only these top-level names.
     $managed = @(
         'lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe', '.lyrel-portable',
-        'completions', 'server', 'LICENSE.txt', 'README.md',
+        'completions', 'server', 'runtime', 'LICENSE.txt', 'README.md',
         'conpty', 'ConPTY-manifest.json'
     )
     $conptyEntries = @('conpty/', "$ConptyRelativeDirectory/") +
@@ -256,14 +256,14 @@ if (-not (Test-Path -LiteralPath $Zip)) {
         # `verify_portable_payload`: every required member, then the marker
         # content, then the complete version of both executables.
         foreach ($required in @('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe',
-                                '.lyrel-portable', 'LICENSE.txt', 'README.md', "server/$ServerAsset") + $nextTools) {
+                                '.lyrel-portable', 'LICENSE.txt', 'README.md', "server/$ServerAsset") + $runtimeTools) {
             if (-not (Test-Path -LiteralPath (Join-Path $unzipped $required) -PathType Leaf)) {
                 Fail "the portable archive is missing the required file $required"
             }
         }
-        foreach ($flat in $legacyFlatNextTools) {
+        foreach ($flat in $legacyFlatRuntimeTools) {
             if (Test-Path -LiteralPath (Join-Path $unzipped $flat)) {
-                Fail "the portable archive carries a legacy flat Next helper entry: $flat"
+                Fail "the portable archive carries a flat runtime helper entry: $flat"
             }
         }
         if (-not (Test-Path -LiteralPath (Join-Path $unzipped 'completions') -PathType Container)) {
@@ -283,7 +283,7 @@ if (-not (Test-Path -LiteralPath $Zip)) {
         Assert-BinaryVersion (Join-Path $unzipped 'lyrel-updater.exe') 'the portable lyrel-updater.exe'
         Assert-ProductMetadata (Join-Path $unzipped 'lyrel-app.exe') 'the portable lyrel-app.exe'
         Assert-ProductMetadata (Join-Path $unzipped 'lyrel-updater.exe') 'the portable lyrel-updater.exe'
-        foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $nextTools)) {
+        foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $runtimeTools)) {
             Assert-BinaryArchitecture (Join-Path $unzipped $binary) "the portable $binary"
         }
         Assert-ConptyPair $unzipped 'the portable archive'
@@ -316,14 +316,14 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
         Fail "the Inno payload carries the portable marker, which would misroute the updater"
     }
     foreach ($required in @('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe',
-                            'LICENSE.txt', 'README.md', "server/$ServerAsset") + $nextTools) {
+                            'LICENSE.txt', 'README.md', "server/$ServerAsset") + $runtimeTools) {
         if (-not (Test-Path -LiteralPath (Join-Path $Stage $required) -PathType Leaf)) {
             Fail "the Inno payload is missing the required file $required"
         }
     }
-    foreach ($flat in $legacyFlatNextTools) {
+    foreach ($flat in $legacyFlatRuntimeTools) {
         if (Test-Path -LiteralPath (Join-Path $Stage $flat)) {
-            Fail "the Inno payload carries a legacy flat Next helper entry: $flat"
+            Fail "the Inno payload carries a flat runtime helper entry: $flat"
         }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $Stage 'completions') -PathType Container)) {
@@ -333,7 +333,7 @@ if (-not (Test-Path -LiteralPath $Stage -PathType Container)) {
     Assert-BinaryVersion (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-app.exe') 'the installed lyrel-app.exe'
     Assert-ProductMetadata (Join-Path $Stage 'lyrel-updater.exe') 'the installed lyrel-updater.exe'
-    foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $nextTools)) {
+    foreach ($binary in (@('lyrel-app.exe', 'lyrel.exe', 'lyrel-updater.exe') + $runtimeTools)) {
         Assert-BinaryArchitecture (Join-Path $Stage $binary) "the installed $binary"
     }
     Assert-ConptyPair $Stage 'the Inno payload'

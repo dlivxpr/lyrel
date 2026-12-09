@@ -106,7 +106,7 @@ jobs:
               if (production.some(job => job.status !== 'completed' || job.conclusion !== 'success' || job.head_sha !== sourceSha)) {
                 fail('every production job in the reused run must have succeeded at the tag commit');
               }
-              for (const [name, count] of [['version', 1], ['build', 2], ['next-linux-musl', 2], ['next-macos', 1], ['next-windows', 1]]) {
+              for (const [name, count] of [['version', 1], ['build', 2], ['runtime-linux-musl', 2], ['runtime-macos', 1], ['runtime-windows', 1]]) {
                 if (production.filter(job => job.name === name || job.name.startsWith(`${name} (`)).length !== count) {
                   fail(`reuse run is missing the complete successful ${name} production matrix`);
                 }
@@ -117,8 +117,8 @@ jobs:
               }
               const expected = [
                 'release-macos-arm64', 'release-windows-x86_64',
-                'release-lyrel-next-linux-aarch64-musl.zip', 'release-lyrel-next-linux-x86_64-musl.zip',
-                'release-lyrel-next-macos-aarch64.zip', 'release-lyrel-next-windows-x86_64.zip'
+                'release-lyrel-runtime-linux-aarch64-musl.zip', 'release-lyrel-runtime-linux-x86_64-musl.zip',
+                'release-lyrel-runtime-macos-aarch64.zip', 'release-lyrel-runtime-windows-x86_64.zip'
               ];
               const artifacts = (await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
                 ...repo, run_id: runId, per_page: 100
@@ -150,7 +150,7 @@ jobs:
           script: |
             let result = { runId: '', runAttempt: '', repositoryId: '', artifactIds: {} };
             const fs = require('node:fs');
-            const helper = `${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-server-reuse.cjs`;
+            const helper = `${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-runtime-reuse.cjs`;
             if (fs.existsSync(helper)) {
               const { discoverServerArtifacts } = require(helper);
               result = await discoverServerArtifacts({ github, repo: context.repo, sourceSha: process.env.SOURCE_SHA, log: core.info });

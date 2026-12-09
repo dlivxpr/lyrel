@@ -18,23 +18,8 @@
 //! load, so a reload, history entry or redirect cannot reach a coincident
 //! desktop service (#392).
 
-#![allow(dead_code)]
-
 use gpui_kit::{Bounds, Pixels};
 use smol::channel::Sender;
-
-// The high bit keeps ephemeral page frames separate from explicit shares.
-const STILL_FRAME_REQUEST: u64 = 1 << 63;
-
-pub(super) fn still_frame_request_id() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    NEXT.fetch_add(1, Ordering::Relaxed) | STILL_FRAME_REQUEST
-}
-
-pub(super) fn is_still_frame_request(request: u64) -> bool {
-    request & STILL_FRAME_REQUEST != 0
-}
 
 /// Severity/category of one diagnostic entry reported by a browser page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,14 +169,6 @@ pub enum BrowserCommand {
     Navigate {
         url: String,
     },
-    /// Sets the loopback rule for the surface. A Host-bound page starts at
-    /// [`RouteGuard::DenyLoopback`] until the panel verifies its forward, then
-    /// moves to [`RouteGuard::Origin`]. Any loopback origin the guard does not
-    /// approve is cancelled and reported as [`BrowserEvent::RouteBlocked`]
-    /// until the panel verifies it and sets a new origin (#392).
-    SetRouteGuard {
-        guard: RouteGuard,
-    },
     /// Capture the visible page as PNG. The answer is
     /// [`BrowserEvent::Captured`] or [`BrowserEvent::CaptureFailed`].
     Capture {
@@ -204,41 +181,27 @@ pub enum BrowserCommand {
 pub enum RouteGuard {
     /// A page with no Host binding: loopback is this machine's own.
     Open,
-    /// A Host-bound page whose forward is not verified: no loopback load is
-    /// safe, because the original address could now be a coincident local
-    /// service.
-    DenyLoopback,
-    /// The one verified origin serving the Host-bound page.
-    Origin(String),
 }
 
 impl RouteGuard {
-    /// Whether this rule permits loading `address`. Every non-loopback URL
-    /// is allowed (an ordinary external page); loopback is decided by the
-    /// rule. The surface hosts call this from their navigation handlers, so a
-    /// reload, a history entry, a redirect or a page's own loopback link can
-    /// never bypass the panel's verification.
-    pub fn allows(&self, address: &str) -> bool {
+    /// Whether this rule permits loading `address`.
+    pub fn allows(&self, _address: &str) -> bool {
         match self {
             Self::Open => true,
-            Self::DenyLoopback => super::policy::loopback_origin(address).is_none(),
-            Self::Origin(origin) => {
-                super::policy::loopback_origin(address).is_none_or(|candidate| candidate == *origin)
-            }
         }
     }
 }
 
 /// Why a surface operation could not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
 pub enum BrowserSurfaceError {
     /// Produced by a host's own geometry contract.
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(windows)]
     InvalidBounds,
     /// Produced while capturing a parent handle on a desktop platform.
     #[cfg(any(windows, target_os = "macos"))]
     Window,
+    #[cfg(any(windows, target_os = "macos"))]
     Platform(String),
     /// The no-host answer on platforms without a desktop surface.
     #[cfg(not(any(windows, target_os = "macos")))]
@@ -248,10 +211,11 @@ pub enum BrowserSurfaceError {
 impl std::fmt::Display for BrowserSurfaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            #[cfg(any(windows, target_os = "macos"))]
+            #[cfg(windows)]
             Self::InvalidBounds => f.write_str("the browser page has no drawable size"),
             #[cfg(any(windows, target_os = "macos"))]
             Self::Window => f.write_str("the window has no native handle for the browser page"),
+            #[cfg(any(windows, target_os = "macos"))]
             Self::Platform(message) => write!(f, "the browser surface failed: {message}"),
             #[cfg(not(any(windows, target_os = "macos")))]
             Self::Unsupported(message) => f.write_str(message),
@@ -326,10 +290,6 @@ pub struct BrowserTestSurface {
     /// The last visibility the panel asked for, so a consumer can prove the
     /// overlay path hid the page and brought it back.
     pub visible: std::cell::Cell<Option<bool>>,
-    /// Whether the recording page currently holds native focus.
-    pub focused: std::cell::Cell<bool>,
-    /// How many times the panel handed keyboard focus back to the page.
-    pub focus_requests: std::cell::Cell<usize>,
 }
 
 /// Creates and owns one child browsing surface. Windows uses WebView2
@@ -360,47 +320,7 @@ impl BrowserSurfaceHost {
                 commands: std::cell::RefCell::new(Vec::new()),
                 _events: events,
                 visible: std::cell::Cell::new(None),
-                focused: std::cell::Cell::new(false),
-                focus_requests: std::cell::Cell::new(0),
             })),
-        }
-    }
-
-    #[cfg(test)]
-    pub fn test_commands(&self) -> Vec<BrowserCommand> {
-        match &self.inner {
-            Inner::Test(surface) => surface.commands.borrow().clone(),
-            #[allow(unreachable_patterns)]
-            _ => Vec::new(),
-        }
-    }
-
-    /// The last visibility the panel asked the recording surface for.
-    #[cfg(test)]
-    pub fn test_visibility(&self) -> Option<bool> {
-        match &self.inner {
-            Inner::Test(surface) => surface.visible.get(),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-    }
-
-    /// How many times the panel handed native focus back to the page.
-    #[cfg(test)]
-    pub fn test_focus_requests(&self) -> usize {
-        match &self.inner {
-            Inner::Test(surface) => surface.focus_requests.get(),
-            #[allow(unreachable_patterns)]
-            _ => 0,
-        }
-    }
-
-    /// Pretends the user clicked into the page, so a cover can record that the
-    /// native surface held focus.
-    #[cfg(test)]
-    pub fn test_take_focus(&self) {
-        if let Inner::Test(surface) = &self.inner {
-            surface.focused.set(true);
         }
     }
 
@@ -476,9 +396,6 @@ impl BrowserSurfaceHost {
             #[cfg(any(test, feature = "test-support"))]
             Inner::Test(surface) => {
                 surface.visible.set(Some(visible));
-                if !visible {
-                    surface.focused.set(false);
-                }
             }
             #[cfg(not(any(windows, target_os = "macos", test, feature = "test-support")))]
             Inner::Unsupported => {
@@ -487,51 +404,12 @@ impl BrowserSurfaceHost {
         }
     }
 
-    /// Whether the native page currently holds keyboard focus. The panel
-    /// records this before concealing the surface and hands it back when the
-    /// last cover lifts.
-    pub fn has_focus(&self) -> bool {
-        match &self.inner {
-            #[cfg(windows)]
-            Inner::Windows(host) => host.has_focus(),
-            #[cfg(target_os = "macos")]
-            Inner::Macos(host) => host.has_focus(),
-            #[cfg(any(test, feature = "test-support"))]
-            Inner::Test(surface) => surface.focused.get(),
-            #[cfg(not(any(windows, target_os = "macos", test, feature = "test-support")))]
-            Inner::Unsupported => false,
-        }
-    }
-
-    /// Hands keyboard focus to the native page. Page editing shortcuts stay
-    /// with the page while the surface holds focus; workbench chords keep
-    /// application priority through the window's keystroke interceptors.
-    pub fn focus(&mut self) {
-        match &mut self.inner {
-            #[cfg(windows)]
-            Inner::Windows(host) => host.focus(),
-            #[cfg(target_os = "macos")]
-            Inner::Macos(host) => host.focus(),
-            #[cfg(any(test, feature = "test-support"))]
-            Inner::Test(surface) => {
-                surface.focused.set(true);
-                surface.focus_requests.set(surface.focus_requests.get() + 1);
-            }
-            #[cfg(not(any(windows, target_os = "macos", test, feature = "test-support")))]
-            Inner::Unsupported => {}
-        }
-    }
-
     pub fn command(&mut self, command: BrowserCommand) -> Result<(), BrowserSurfaceError> {
         match &mut self.inner {
             #[cfg(any(test, feature = "test-support"))]
             Inner::Test(surface) => {
                 if let BrowserCommand::Capture { request } = command {
-                    let png = if is_still_frame_request(request) {
-                        include_bytes!("../../../assets/logo@256.png").to_vec()
-                    } else {
-                        test_support::CAPTURED_PNG.to_vec()
-                    };
+                    let png = test_support::CAPTURED_PNG.to_vec();
                     let _ = surface
                         ._events
                         .try_send(BrowserEvent::Captured { request, png });

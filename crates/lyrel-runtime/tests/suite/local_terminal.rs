@@ -32,7 +32,7 @@ impl Runtime {
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
                 .stdout(Stdio::null())
-                .env("LYREL_NEXT_EVENT_BYTES", event_bytes.to_string())
+                .env("LYREL_RUNTIME_EVENT_BYTES", event_bytes.to_string())
                 .spawn()
                 .unwrap(),
         )
@@ -42,7 +42,7 @@ impl Runtime {
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
-                .env("LYREL_NEXT_HOLDER_LIMIT", limit.to_string())
+                .env("LYREL_RUNTIME_HOLDER_LIMIT", limit.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
@@ -93,7 +93,7 @@ impl FixtureState {
 
 fn fixture_state() -> FixtureState {
     let sandbox = tempfile::Builder::new()
-        .prefix("lyrel-next-test-")
+        .prefix("lyrel-runtime-test-")
         .tempdir()
         .unwrap();
     let root = sandbox.path().join("next-state");
@@ -521,7 +521,7 @@ fn holder_pid(state: &Path, terminal: lyrel_wire::terminal::Terminal) -> u32 {
         .unwrap();
     let endpoint: Endpoint = serde_json::from_value(entry["endpoint"].clone()).unwrap();
     let mut holder = endpoint
-        .connect(lyrel_wire::holder::VERSION_V2, PRIVATE)
+        .connect(lyrel_wire::holder::VERSION, PRIVATE)
         .unwrap();
     holder
         .send(&Request::Read {
@@ -768,7 +768,7 @@ fn planned_then_crash_replay_matches_continuous_grid_and_answers_queries_once() 
 #[test]
 fn holder_receipts_survive_lost_ack_and_writer_transfer() {
     use lyrel_transport::{Endpoint, PRIVATE};
-    use lyrel_wire::holder::VERSION_V2;
+    use lyrel_wire::holder::VERSION;
     use lyrel_wire::holder::{Decision, Event, Position, Request, Response, TRANSFER_FILE, Writer};
     use lyrel_wire::terminal::{STATE_VERSION, WriteOutcome};
     use uuid::Uuid;
@@ -797,7 +797,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         serde_json::from_value(catalog["entries"][0]["endpoint"].clone()).unwrap();
     let owner: Uuid = serde_json::from_value(catalog["owner"].clone()).unwrap();
     let old = Writer { owner, epoch: 1 };
-    let mut holder = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+    let mut holder = endpoint.connect(VERSION, PRIVATE).unwrap();
     let rpc = |holder: &mut lyrel_transport::Wire, request| {
         holder.send(&request).unwrap();
         holder.recv::<Response>().unwrap()
@@ -866,7 +866,7 @@ fn holder_receipts_survive_lost_ack_and_writer_transfer() {
         end,
         bytes: b"\x1b[?62;c".to_vec(),
     };
-    let mut dropped = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+    let mut dropped = endpoint.connect(VERSION, PRIVATE).unwrap();
     dropped.send(&reply(old)).unwrap();
     drop(dropped);
     search(&mut holder, b"answer:1");

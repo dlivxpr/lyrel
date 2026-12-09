@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::SendArgs;
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn send(
     args: SendArgs,
@@ -15,7 +15,8 @@ pub(super) fn send(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let (target_arg, text) = if args.stdin || args.from_file.is_some() {
         let bytes = match &args.from_file {
             Some(path) => {
@@ -46,7 +47,7 @@ pub(super) fn send(
         }
     };
 
-    let block_id = next::resolve_block_id(target_arg)?;
+    let block_id = runtime_client::resolve_block_id(target_arg)?;
     let submit = args.submit || args.enter;
     let confirm_id = args
         .confirm_id

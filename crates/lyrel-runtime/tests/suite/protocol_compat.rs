@@ -2,11 +2,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lyrel_client::{Client, PushClient, PushNotice};
-use lyrel_wire::push::{VERSION, VERSION_V3};
-use lyrel_wire::terminal::{
-    ClientRequest, ClientResponse, Launch, Process, Size, Terminal, WriteOutcome,
-};
+use lyrel_client::{Client, PushClient};
+use lyrel_wire::push::VERSION;
+use lyrel_wire::terminal::ClientRequest;
 use lyrel_wire::workspace::{
     Axis, Block, CodeBlock, DiffBlock, DocumentBlock, MarkdownBlock, PluginBlock, ReceiptOutcome,
     UnknownBlock, WebviewBlock, WorkspaceLayout, WorkspaceMutation, WorkspaceOp,
@@ -14,16 +12,11 @@ use lyrel_wire::workspace::{
 use tempfile::TempDir;
 use uuid::Uuid;
 
-const SIZE: Size = Size { cols: 80, rows: 8 };
-
 fn exe_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn m4_bin_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("LYREL_M4_BIN_DIR") {
-        return PathBuf::from(dir);
-    }
+fn runtime_bin_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lyrel-runtime"))
         .parent()
         .expect("runtime exe parent")
@@ -51,20 +44,17 @@ impl RuntimeProc {
         let mut cmd = Command::new(&runtime_exe);
         cmd.arg(state)
             .arg(&holder_exe)
-            .env("LYREL_NEXT_EVENT_BYTES", "262144")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "262144")
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Some(id) = host_id {
-            cmd.env("LYREL_NEXT_HOST_ID", id);
-        }
-        if let Some(idle_ms) = std::env::var_os("LYREL_M3_M4_COLD_IDLE_MS") {
-            cmd.env("LYREL_NEXT_COLD_TEST_IDLE_MS", idle_ms);
+            cmd.env("LYREL_RUNTIME_HOST_ID", id);
         }
         let child = cmd
             .spawn()
             .unwrap_or_else(|err| panic!("spawn {}: {err}", runtime_exe.display()));
         let deadline = Instant::now() + Duration::from_secs(12);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime ({}) did not publish push endpoint in time",
@@ -127,34 +117,6 @@ impl FixtureState {
     }
 }
 
-fn interactive_command() -> Vec<String> {
-    #[cfg(unix)]
-    return [
-        "/bin/sh",
-        "-c",
-        r#"printf 'ready:%s\n' "$$"; while IFS= read -r line; do case "$line" in scrollback:*) tag="${line#scrollback:}"; i=0; while [ "$i" -lt 180 ]; do printf 'hist-%03d-%s-0123456789abcdefghijklmnopqrstuvwxyz\n' "$i" "$tag"; i=$((i+1)); done; printf 'scrollback-done:%s\n' "$tag" ;; *) printf 'reply:%s:%s\n' "$$" "$line" ;; esac; done"#,
-    ]
-    .map(str::to_owned)
-    .to_vec();
-    #[cfg(windows)]
-    return [
-        "pwsh.exe",
-        "-NoLogo",
-        "-NoProfile",
-        "-Command",
-        r#"[Console]::WriteLine("ready:$PID"); while ($null -ne ($line = [Console]::ReadLine())) { if ($line.StartsWith("scrollback:")) { $tag = $line.Substring(11); for ($i = 0; $i -lt 180; $i++) { [Console]::WriteLine(("hist-{0:D3}-{1}-0123456789abcdefghijklmnopqrstuvwxyz" -f $i, $tag)) }; [Console]::WriteLine("scrollback-done:$tag") } else { [Console]::WriteLine(("reply:{0}:{1}" -f $PID, $line)) } }"#,
-    ]
-    .map(str::to_owned)
-    .to_vec();
-}
-
-fn newline_bytes(text: &str) -> Vec<u8> {
-    #[cfg(windows)]
-    return format!("{text}\r").into_bytes();
-    #[cfg(unix)]
-    return format!("{text}\n").into_bytes();
-}
-
 fn await_push_client(state: &Path) -> PushClient {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -169,53 +131,6 @@ fn await_push_client(state: &Path) -> PushClient {
             }
         }
     }
-}
-
-fn wait_visible(client: &mut PushClient, expected: impl Fn(&PushClient) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !expected(client) {
-        match client.next(Duration::from_millis(50)).unwrap() {
-            Some(PushNotice::Display { .. }) => client.acknowledge_display().unwrap(),
-            Some(PushNotice::Event(event)) => client.acknowledge_event(event.cursor).unwrap(),
-            _ => {}
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for viewport text; current viewport:\n{}",
-            client.text()
-        );
-    }
-}
-
-fn send_line(client: &mut PushClient, line: &str) {
-    let reply = client
-        .request(ClientRequest::Input(newline_bytes(line)))
-        .unwrap();
-    assert_eq!(reply, ClientResponse::Written(WriteOutcome::Applied));
-}
-
-fn open_interactive_terminal(state: &Path, disk_history: bool) -> (PushClient, Terminal, u32) {
-    let mut client = await_push_client(state);
-    let launch = Launch {
-        argv: interactive_command(),
-        cwd: None,
-        size: SIZE,
-    };
-    let req = if disk_history {
-        ClientRequest::OpenWithDiskHistory(launch)
-    } else {
-        ClientRequest::Open(launch)
-    };
-    let ClientResponse::Opened(terminal) = client.request(req).unwrap() else {
-        panic!("expected ClientResponse::Opened");
-    };
-    client.attach(terminal, SIZE, None).unwrap();
-    wait_visible(&mut client, |c| c.text().contains("ready:"));
-    let Process::Running { pid } = client.screen().unwrap().process else {
-        panic!("expected running foreground process");
-    };
-    client.request(ClientRequest::TakeControl).unwrap();
-    (client, terminal, pid)
 }
 
 struct MultimodalWorkspaceFixture {
@@ -241,14 +156,14 @@ fn build_multimodal_workspace(client: &mut PushClient) -> MultimodalWorkspaceFix
     diff.base_oid = Some("deadbeef12345678".into());
     diff.block_rev = 3;
 
-    let mut code = CodeBlock::new("crates/lyrel-runtime/src/lib.rs");
+    let mut code = CodeBlock::new(Some("crates/lyrel-runtime/src/lib.rs".into()));
     code.language = Some("rust".into());
     code.title = Some("Runtime".into());
     code.block_rev = 2;
 
     let mut markdown = MarkdownBlock::new(Some("README.md".into()));
     markdown.title = Some("Readme".into());
-    markdown.content = Some("# Lyrel M4\n\nBidirectional compat".into());
+    markdown.content = Some("# Lyrel\n\nFlat multimodal persistence".into());
     markdown.read_only = true;
     markdown.block_rev = 1;
 
@@ -270,10 +185,11 @@ fn build_multimodal_workspace(client: &mut PushClient) -> MultimodalWorkspaceFix
             "id": "m1",
             "props": { "text": "CPU 12%" }
         })],
-        serde_json::json!({ "refresh_ms": 1000, "tags": ["m4", "compat"] }),
+        serde_json::json!({ "refresh_ms": 1000, "tags": ["flat", "compat"] }),
     );
 
-    // Deliberately non-canonical whitespace & key order to prove byte-exact preservation.
+    // Deliberately non-canonical whitespace & key order to prove byte-exact preservation
+    // for unknown future block kinds.
     let future_unknown = Block::Unknown(UnknownBlock {
         kind: "ext.future_v5".into(),
         raw_payload: r#"{  "z_field" : 99 , "a_field" : [ "keep" , "exact" ]  }"#.into(),
@@ -355,42 +271,34 @@ fn assert_all_multimodal_blocks_match(
 }
 
 #[test]
-fn m4_multimodal_and_plugin_blocks_serialize_as_m3_unknown_envelope_and_preserve_op_id_idempotency()
-{
-    let bin_dir = m4_bin_dir();
-    let state = FixtureState::new("lyrel-m4-envelope-");
-    let runtime = RuntimeProc::start(&bin_dir, state.path(), Some("m4-local-compat"));
+fn multimodal_and_plugin_blocks_persist_flat_and_preserve_op_id_idempotency() {
+    let bin_dir = runtime_bin_dir();
+    let state = FixtureState::new("lyrel-flat-blocks-");
+    let runtime = RuntimeProc::start(&bin_dir, state.path(), Some("flat-local-compat"));
 
     let mut client = await_push_client(state.path());
     assert_eq!(client.protocol_version(), VERSION);
 
     let fixture = build_multimodal_workspace(&mut client);
 
-    // Inspect the persisted workspace file on disk: every M4 multimodal and Plugin block
-    // MUST be stored inside M3's `{ "type": "unknown", "kind": "...", "raw_payload": "..." }` envelope.
+    // Inspect the persisted workspace file on disk: known multimodal and Plugin blocks
+    // serialize as flat first-class `type` variants, while unknown future blocks remain
+    // wrapped in `type: "unknown"` with byte-exact `raw_payload`.
     let ws_file = state
         .path()
         .join(format!("workspace-{}.json", fixture.workspace_id));
     let raw_json: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&ws_file).unwrap()).unwrap();
     let serialized = raw_json.to_string();
-    for expected_kind in [
-        "core.diff",
-        "core.code",
-        "core.markdown",
-        "core.document",
-        "core.webview",
-        "plugin",
-        "ext.future_v5",
-    ] {
+    for expected_type in ["diff", "code", "markdown", "document", "webview", "plugin"] {
         assert!(
-            serialized.contains(&format!(r#""kind":"{expected_kind}""#)),
-            "persisted workspace missing unknown envelope for {expected_kind}: {serialized}"
+            serialized.contains(&format!(r#""type":"{expected_type}""#)),
+            "persisted workspace missing flat variant {expected_type}: {serialized}"
         );
     }
     assert!(
-        serialized.contains(r#""type":"unknown""#),
-        "persisted workspace must use M3-compatible type:unknown envelope"
+        serialized.contains(r#""kind":"ext.future_v5""#),
+        "persisted workspace missing forward-compat unknown block: {serialized}"
     );
 
     // Re-submitting every op_id MUST be idempotent (Applied, never OpIdReused).
@@ -402,8 +310,8 @@ fn m4_multimodal_and_plugin_blocks_serialize_as_m3_unknown_envelope_and_preserve
     drop(client);
     runtime.shutdown(state.path());
 
-    // Restart M4 runtime on the same state directory and verify lossless recovery + op_id receipts.
-    let runtime2 = RuntimeProc::start(&bin_dir, state.path(), Some("m4-local-compat"));
+    // Restart runtime on the same state directory and verify lossless recovery + op_id receipts.
+    let runtime2 = RuntimeProc::start(&bin_dir, state.path(), Some("flat-local-compat"));
     let mut client2 = await_push_client(state.path());
     let snap = client2.workspace_snapshot(fixture.workspace_id).unwrap();
     assert_all_multimodal_blocks_match(&snap, &fixture);
@@ -413,50 +321,4 @@ fn m4_multimodal_and_plugin_blocks_serialize_as_m3_unknown_envelope_and_preserve
     }
     drop(client2);
     runtime2.shutdown(state.path());
-}
-
-#[test]
-fn m4_runtime_coexists_with_v3_and_v4_clients_without_journal_sequence_errors() {
-    let bin_dir = m4_bin_dir();
-    let state = FixtureState::new("lyrel-v3-v4-coexist-");
-    let runtime = RuntimeProc::start(&bin_dir, state.path(), Some("m4-coexist-host"));
-
-    let (mut v4_client, terminal, pid) = open_interactive_terminal(state.path(), false);
-    assert_eq!(v4_client.protocol_version(), VERSION);
-
-    let mut v3_client = PushClient::connect_v3(state.path()).unwrap();
-    assert_eq!(v3_client.protocol_version(), VERSION_V3);
-    v3_client.attach(terminal, SIZE, None).unwrap();
-    wait_visible(&mut v3_client, |c| {
-        c.text().contains(&format!("ready:{pid}"))
-    });
-
-    // Mutate workspace layout via v4 (triggers WORKSPACE_EVENTS on v4 only, NOT v3 EVENTS).
-    let ws_id = Uuid::new_v4();
-    let block_id = Uuid::new_v4();
-    let receipt = v4_client
-        .mutate_workspace(WorkspaceMutation {
-            workspace_id: ws_id,
-            op_id: Uuid::new_v4(),
-            expected_layout_rev: 0,
-            operation: WorkspaceOp::SplitBlock {
-                anchor: None,
-                new_block_id: block_id,
-                block: Block::Code(CodeBlock::new("src/coexist.rs")),
-                axis: Axis::Horizontal,
-                first: false,
-            },
-        })
-        .unwrap();
-    assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
-
-    // Send live terminal input on v4 and verify both v4 and v3 render it with no sequence error.
-    send_line(&mut v4_client, "coexist-ping");
-    let expected = format!("reply:{pid}:coexist-ping");
-    wait_visible(&mut v4_client, |c| c.text().contains(&expected));
-    wait_visible(&mut v3_client, |c| c.text().contains(&expected));
-
-    drop(v3_client);
-    drop(v4_client);
-    runtime.shutdown(state.path());
 }

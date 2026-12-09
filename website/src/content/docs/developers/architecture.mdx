@@ -1,158 +1,180 @@
 ---
 title: 项目架构
-description: 进程边界、状态归属、Host 抽象与恢复规则。
+description: 三层保活运行时、23-crate 分层边界、状态归属、Host 抽象与 ADR 索引。
 sidebar:
   order: 2
 ---
 
 import { pushVersion, holderVersion, remoteRuntimeName } from '../../../lib/documented-protocol.mjs';
 
-Lyrel 是 Rust 原生终端工作台。GUI 与 CLI 通过独立 Session Daemon 管理本机或远端会话；窗口关闭不结束 daemon 持有的进程。
+Lyrel 是基于 Rust 与 GPUI Kit 构建的桌面终端工作台。桌面客户端（`lyrel-app`）与 `lyrel` CLI 均作为薄客户端连接到本机或远端的 **`lyrel-runtime`**（工作区权威、多路复用、收件箱与宿主 RPC），由其托管独立的每终端 **`lyrel-holder`** 进程持有真实 PTY；关闭窗口或原地升级都不会终止正在运行的任务。
 
-## Workspace 分层
+## Workspace 分层（23 个 crate）
 
-14 个 crate 按协议、核心、桌面能力和测试支持分层：
+全仓库共 23 个 crate（根包 `lyrel` + `crates/*` 下 22 个成员），按协议与传输（L0）、运行时内核（L1）、宿主与客户端（L2）、桌面呈现（L3）及测试支持分层：
 
-| crate | 核心职责 |
-|---|---|
-| `lyrel`（`lyrel-app`） | 窗口装配、标签页、文件／SCM、设置与系统凭据 |
-| `lyrel-ui-base` | 共享桌面配置、主题、通知、工作区视图与 Host 调度 |
-| `lyrel-terminal` | pane 客户端、终端输入与绘制，不拥有权威 PTY |
-| `lyrel-workbench-editor` | 文档生命周期、格式视图、Markdown、LSP 与 draw.io |
-| `lyrel-wire` | L0 纯协议线缆类型与版本常量（零平台 I/O） |
-| `lyrel-foundation` | 配置、Git/Worktree、SSH 凭据命名与共享基础原语 |
-| `lyrel-host` | `Host` 抽象、`LocalHost`、`NextRemoteHost`、SQLite 与远端自动部署 |
-| `lyrel-runtime` / `lyrel-holder` | 权威终端运行时、紧凑 VT 网格、保活 Holder 与工作区同步 |
-| `lyrel-cli` | `lyrel` 命令；生产路径基于 `lyrel-wire` / `lyrel-client` |
-| `lyrel-document` | GUI-free 文本 codec 与 `formats` 引擎 |
-| `lyrel-markdown-editor` | 原生 Markdown `Document` 与编辑呈现 |
-| `lyrel-insights` | skills、统计、GitHub 与桌面用量数据 |
-| `lyrel-content-diff` | 无 GPUI 的内容感知 Diff 引擎 |
-| `lyrel-updater` | Windows／macOS 更新程序与安装计划 |
-| `lyrel-test-support` | 跨包 PTY、协议和 SSH 测试夹具 |
+| 层级 | crate | 核心职责 |
+|---|---|---|
+| **L0 线缆与传输** | `lyrel-wire` | 零平台 I/O 纯协议类型：`push::VERSION`、`holder::VERSION`、`HostRequest`/`HostResponse`、扁平 `Block` 枚举与单表 `methods!` |
+| **L0 线缆与传输** | `lyrel-transport` | 11 字节帧头多路复用、本机认证 UDS/回环传输（`lyrel-local-runtime`）与 SSH 流帧封装 |
+| **L0 基础原语** | `lyrel-foundation` | 配置加载与 `v0.5.x` 只读前向迁移、规范运行时路径常量、Git/Worktree、Agent 钩子与内嵌 Skill |
+| **L1 终端与协议内核** | `lyrel-vt` | 服务端权威 VT 解析与紧凑单元格网格引擎 |
+| **L1 终端与协议内核** | `lyrel-tsp` | 带内 `TSP v1` 结构化表面文档树与命令透镜协议引擎 |
+| **L1 终端与协议内核** | `lyrel-luau` | 沙箱化双半区 Luau 插件运行时（`host.luau` + `window.luau`） |
+| **L1 运行时与保活** | `lyrel-runtime` | 权威工作区 `WorkspaceLayout`、终端调度、每 Block 收件箱、四重权限作用域、Host RPC 与 Holder 监管 |
+| **L1 运行时与保活** | `lyrel-holder` | 每终端独立 PTY 持有者进程、安全切点检查点与跨版本计划交接 |
+| **L2 宿主与客户端** | `lyrel-host` | `Host` 抽象、`LocalHost`、`RemoteHost`、`RuntimeDeployer`、SQLite 与原生后端（受 `native-backends` feature 隔离） |
+| **L2 宿主与客户端** | `lyrel-client` | 多路复用 `push` 协议客户端（`PushClient`）与流控 `BULK` 文件写通道 |
+| **L2 宿主与客户端** | `lyrel-sftp` | 纯 Rust SFTP 文件浏览与传输后端 |
+| **L2 宿主与客户端** | `lyrel-conpty` | Windows 可再分发 ConPTY 清单完整性核验与绝对路径加载 |
+| **L2 命令行与文档** | `lyrel-cli` | `lyrel` CLI 与零端口 stdio `lyrel mcp`；复用 `lyrel-host`（`default-features = false`） |
+| **L2 命令行与文档** | `lyrel-document` | GUI-free 文本 codec 与 `formats` 引擎（PDF/EPUB/SQLite/结构化视图） |
+| **L2 命令行与文档** | `lyrel-content-diff` | 无 GPUI 的 Tree-sitter 内容感知 Diff 引擎 |
+| **L2 命令行与文档** | `lyrel-insights` | Agent 技能、用量统计、主机指标与 GitHub 面板数据 |
+| **L3 桌面壳与界面** | `lyrel`（`lyrel-app`） | 桌面窗口装配、单轨 `BlockView`、客户本地 `DraftStore`、设置与系统凭据 |
+| **L3 桌面壳与界面** | `lyrel-ui-base` | 共享桌面配置、主题、通知、条头常量与 Host 调度 |
+| **L3 桌面壳与界面** | `lyrel-terminal` | 薄终端客户端、`TerminalView` 与 `TerminalElement` 唯一绘制管线 |
+| **L3 桌面壳与界面** | `lyrel-workbench-editor` | 文档生命周期、`DocumentBufferGroup`、LSP、SVG/HTML/draw.io 视图 |
+| **L3 桌面壳与界面** | `lyrel-markdown-editor` | 原生 Markdown `Document` 与 live/source 编辑呈现 |
+| **L3 桌面壳与界面** | `lyrel-updater` | Windows/macOS 更新程序、版本化安装计划与包完整性校验 |
+| **测试支持** | `lyrel-test-support` | GPUI-free 真实 PTY、协议、SSH 与图形测试夹具 |
 
-关键边界：protocol/core 不依赖 GPUI；CLI 不链接 SSH、Tokio、SQLite 或 PTY 引擎；terminal 与 workbench editor 不相互依赖。桌面七包只在 Windows／macOS 构建，Linux 使用 headless 选包。
+关键依赖防火墙边界（由 `.github/scripts/workspace-graph.cjs` 门禁）：
 
-## 进程与连接
+- `lyrel-wire` 绝不依赖 `lyrel-foundation` 或任何平台 I/O crate；
+- `lyrel-cli` 仅以 `default-features = false` 复用 `lyrel-host` 中的 `RemoteHost`，物理禁止传递依赖 `tokio`、`russh`、`rusqlite`、`lyrel-conpty`、`lyrel-sftp`、`rio-vt` 或 L1 运行时内核；
+- `lyrel-terminal` 与 `lyrel-workbench-editor` 不相互依赖；
+- 桌面七包（`lyrel`、`lyrel-ui-base`、`lyrel-terminal`、`lyrel-workbench-editor`、`lyrel-markdown-editor`、`lyrel-content-diff`、`lyrel-updater`）只在 Windows/macOS 构建，Linux 仅构建其余 headless/共享包。
+
+## 进程与连接拓扑
+
+### 本机三层保活与裸 SSH 终端
 
 ```mermaid
 flowchart LR
-    GUI[lyrel-app] <-->|control / pane| Local[本机 daemon]
-    CLI[lyrel CLI] <-->|control / pane| Local
-    Local <-->|SSH / WSL stdio| Bridge[lyrel-server bridge]
-    Bridge <-->|control / pane| Remote[远端 daemon]
-    Local --> PTY[本机 PTY 与程序]
-    Remote --> RPTY[远端 PTY、文件与 Git]
+    GUI[lyrel-app 桌面客户端] <-->|push v4 多路复用| Runtime[本机 lyrel-runtime]
+    CLI[lyrel CLI / lyrel mcp] <-->|push v4 多路复用| Runtime
+    Runtime <-->|holder v2| Holder[本机 lyrel-holder 池]
+    Holder --> PTY[本机 PTY 与子进程]
+    Runtime -.->|裸 SSH 通道| DirectSSH[未安装运行时的远端主机]
 ```
 
-远端 daemon 是远程工作区的会话权威，stdio bridge 只是连接进程。原生 SSH 窗格无需远端安装 server；远程工作区则需要。
+### 托管远端工作区与多端漫游
+
+```mermaid
+flowchart LR
+    GUI1[客户端 A: lyrel-app] <-->|push v4 over SSH| RemoteRT[远端 lyrel-runtime]
+    GUI2[客户端 B: lyrel-app / CLI] <-->|push v4 over SSH| RemoteRT
+    RemoteRT <-->|holder v2| RemoteHolder[远端 lyrel-holder 池]
+    RemoteHolder --> RPTY[远端 PTY、工作树与 Agent]
+    RemoteRT --> RHost[远端文件、Git 与 Host RPC]
+```
+
+本机工作区与托管远端工作区各自归属其所在主机的 `lyrel-runtime` 权威。裸 SSH 终端无需远端安装二进制，升级时由旧版本运行时平滑排空；托管远端工作区则在远端运行 `lyrel-runtime` + `lyrel-holder`，支持多客户端同时附着漫游。
 
 <a id="state-ownership"></a>
 ## 模块与状态归属
 
 | 状态 | 所有者 | 边界 |
 |---|---|---|
-| 机器、工作区、标签页与 pane 记录 | daemon 的 `MachineStore` | 唯一事务和持久化入口 |
-| PTY、SSH channel、历史与图片 | daemon pane | 持有真实进程和会话资源 |
-| 客户端机器镜像 | GUI `MachineMirrors` | 拉取期间重放本地写，不用旧快照覆盖新操作 |
-| 布局与可见呈现 | 窗口的 tab／pane 状态 | PiP 和停放不删除逻辑会话 |
-| 文件树与 SCM | 各窗口能力模块 | 结果核对 Host 实例和目标身份 |
-| 文档与保存 | `EditorPanelState`／`EditorBuffers` | 按 Host 和文档身份加载、保存、处理冲突 |
-| 终端客户端 | `RemoteTerminal`／`TerminalView` | 派生显示状态不替代 daemon |
-| 设置与凭据 | 桌面设置窗口 | 凭据留在系统安全存储，不下沉 server |
+| 工作区画布 `WorkspaceLayout` 与 `Block` 树 | 所属主机的 `lyrel-runtime` | 唯一 `layout_rev` 事务与 `op_id` 幂等回执入口 |
+| 终端 PTY、滚动历史检查点与图形状态 | `lyrel-holder` + `lyrel-runtime` | 持有真实进程与权威 VT 网格，跨升级保活 |
+| 未保存草稿（含未命名 `CodeBlock`/`MarkdownBlock`） | 桌面客户端 `DraftStore` | 按 `(WorkspaceId, BlockId)` 本地隔离，不进入跨端 `WorkspaceLayout` 广播 |
+| 布局聚焦、滚动位置与视图折叠 | 各客户端窗口 `BlockView` | 多端漫游时互不抢占焦点或滚动位置 |
+| 每 Block 收件箱与 PTY 注入令牌 | `lyrel-runtime` | 有界 FIFO 队列与四重权限作用域门控 |
+| 文件树、SCM 与 Host I/O | `Host` / `RemoteHost` | 所有远端写盘经 `StartSave + BULK + FinishSave` 流式通道 |
+| 文档与保存状态 | `lyrel-workbench-editor`（`DocumentBufferGroup`） | 保存未命名块后将 `path: Some(...)` 写回 `MutateWorkspace` 并迁移草稿键 |
+| 终端客户端渲染 | `lyrel-terminal`（`TerminalView` / `TerminalElement`） | 消费增量网格与 `TSP v1` 表面，不替代权威 VT |
+| 设置与 SSH 凭据 | 桌面设置与操作系统安全存储 | 密码与私钥口令不下沉配置文件或远端运行时 |
 
 <a id="host-boundary"></a>
 ## Host 与线程边界
 
-工作区路径属于对应机器。文件、Git、搜索、监视与进程操作必须经 `Host`／`SharedHost`，不能用本机文件系统解释远端路径。
+工作区路径属于对应主机。文件、Git、搜索、监视与进程操作必须经 `Host` / `SharedHost`，不能用本机文件系统解释远端路径。
 
-GUI 通过 `HostOps` 把阻塞 Host 操作放到工作线程；daemon 使用 std 线程/channel，SSH 引擎另有 Tokio runtime。不要在 UI 线程执行阻塞 I/O，也不要混用这些异步环境。
-
-异步结果必须核对目标身份和连接代次。重连后旧 Host 实例的迟到结果不能覆盖新状态。
+GUI 通过 `HostOps` 将阻塞 Host 操作派发到工作线程；`lyrel-runtime` 使用独立运行时通道与 `lyrel-holder` 交互，SSH 引擎使用独立异步运行时。不要在 UI 线程执行阻塞 I/O，异步结果须核对目标身份与连接代次，避免重连后旧 Host 实例的迟到结果覆盖新状态。
 
 <a id="ipc"></a>
 ## 两套 IPC 协议
 
 | 协议 | 当前版本 | 用途 |
 |---|---:|---|
-| push | {pushVersion} | 客户端与 `lyrel-runtime` 之间的多路复用控制、显示、事件、Surface 与工作区流 |
-| holder | {holderVersion} | `lyrel-runtime` 与 `lyrel-holder` 之间的私有 PTY 归属与计划交接协议 |
+| push | {pushVersion} | 客户端与 `lyrel-runtime` 之间的 11 字节帧头多路复用控制、网格、事件、`TSP` 与工作区流 |
+| holder | {holderVersion} | `lyrel-runtime` 与 `lyrel-holder` 之间的私有 PTY 归属、检查点与计划交接协议 |
 
-当前远端运行时主程序为 <code>{remoteRuntimeName}</code>（配套 <code>lyrel-holder</code>）。应用版本与线缆协议版本独立演进。版本协商与 Windows 文件名见[协议参考](/developers/protocol/#current-versions)。
-
-增删 control wire 变体须提升 `CONTROL_VERSION`；可忽略字段通过 feature 协商。pane 先协商版本与图形容量，再创建或附着会话。工作区接管与 pane 输入控制权是不同权限，observer 始终只读。
+当前远端运行时主程序为 <code>{remoteRuntimeName}</code>（配套 <code>lyrel-holder</code>）。应用版本与线缆协议版本独立演进。版本协商、权限映射与 Windows 文件名见[协议与 IPC](/developers/protocol/#current-versions)。
 
 <a id="terminal-data-flow"></a>
 ## 终端输出与绘制
 
-1. daemon 从 PTY 或 SSH channel 按序读取输出，维护文字、几何、模式与图形状态。
-2. 新客户端先取得一致回放基线，再进入实时输出。
-3. 客户端 reader／writer 分别处理有序流和输入背压。
-4. `TerminalView` 管理交互与生命周期，`TerminalElement` 负责唯一绘制管线。
-5. 隐藏 pane 继续消费必要状态，但普通输出不触发整窗重绘。
-
-同步更新只延迟桌面发布，不暂停 daemon 解析或协议应答。文字与图片资源有界；桌面缓存不能成为第二份会话权威。
+1. `lyrel-holder` 持有真实 PTY（或由 `lyrel-runtime` 持有裸 SSH 通道）并按序输出原始字节。
+2. `lyrel-runtime` 运行权威 `lyrel-vt` 与 `lyrel-tsp` 解析，维护逻辑行锚点、几何代次与流内表面。
+3. 新客户端附着时先取得一致的视口与历史基线，再通过 `push` 多路复用流接收增量更新。
+4. `TerminalView` 管理交互与输入背压，`TerminalElement` 负责唯一 GPUI 绘制管线；隐藏窗格继续维持必要状态但不触发整窗重绘。
 
 <a id="async-lifecycle"></a>
 ## 创建、重连与失效
 
-- 创建结果必须仍属于原工作区和 connecting slot。
-- attach-only 只附着原 pane；断流不等于 pane 已退出。
-- 替换连接先退休旧 reader／decoder，再接收 successor。
-- 自动重连不抢占其他客户端的工作区；显式接管与自动恢复权限不同。
-- 本地新操作优先于拉取返回的旧快照。
+- 工作区变更以 `op_id` 幂等提交并校验 `expected_layout_rev`，断线重连后可在保留期内按 `op_id` 查回结果回执。
+- 断流不等于终端退出；重连后重新附着原 `Block` 与 `TerminalId`。
+- 几何代次将终端控制权与网格尺寸绑定，防止窗口缩放或控制权切换期间误投递坐标敏感鼠标事件。
 
 <a id="persistence"></a>
 ## 持久化与恢复
 
 | 数据 | 位置／所有者 | 边界 |
 |---|---|---|
-| 配置与无秘密 SSH 资料 | 实例配置目录 | 系统凭据不序列化到机器树 |
-| 机器树与布局 | daemon `machine.json` | 恢复记录不复活已退出进程 |
-| 客户端视图与窗口 | `views.json`、`window.json` | 不替代机器树 |
-| 有界终端文字 | daemon replay 与 `scrollback/` | 存活附着与 daemon 重启后的恢复是不同路径 |
-| 图片 | 存活 daemon 的会话资源 | 不新增图片磁盘持久化 |
+| 配置与无秘密 SSH 资料 | 规范配置目录（`lyrel` / 便携 `data`） | 支持对 `v0.5.x` 配置与数据目录的只读前向迁移；凭据留在系统安全存储 |
+| 运行时端点与排空状态 | `{config}/runtime/runtime-endpoint.json` 与 `runtime-draining.json` | 可通过 `LYREL_RUNTIME_STATE_DIR` 覆盖 |
+| 工作区布局与终端检查点 | `lyrel-runtime` 状态存储 | 计划升级经安全切点交接存活 `lyrel-holder`；彻底重启后按记录重建 shell |
+| 未保存文档草稿 | 客户端本地 `DraftStore` | 随客户端本地隔离，不写入跨端布局帧 |
 
-关闭 GUI 后重连保留原会话；daemon 停止后重建的是新 shell。agent resume 是独立能力，不等于原进程仍存活。
+关闭 GUI 后重连保留原会话与全部运行中进程；Windows 通过 `runtime/{version}/` 版本化目录实现保活升级与旧裸 SSH 连接排空。
 
-## 编辑器与 agent
+## 编辑器、单轨 `BlockView` 与 Agent
 
-普通文本与 Markdown 使用原生视图；draw.io 使用固定离线 WebView 引擎。编辑器拥有 Host/path、dirty、保存与冲突，Markdown editor 只拥有文档和编辑呈现。live/source 共用原文与撤销历史；MDX 为 source-only。
+普通代码、未命名草稿与 Markdown 均已收敛到工作区单轨 `BlockView`（移除旧独立文档栏）：新建未命名文件直接以 `path: None` 的 `CodeBlock` / `MarkdownBlock` 打开在 `BlockView` 中，正文保存在客户端本地 `DraftStore`，首次 Save / Save As 落盘后经 `MutateWorkspace` 写回路径并迁移草稿键。
 
-coding agent 在自己的真实 PTY 中运行原生 TUI。状态 hooks、历史、resume／fork 与启动任务分别是独立能力，不能因识别命令名就假定全部可用。
+编程智能体直接运行在原生 PTY 中，协作默认通过每 Block 收件箱与四重作用域 `lyrel mcp`，不侵入或包裹原生 TUI。
 
 <a id="file-capability-design"></a>
 ## 文件能力
 
-工作台统一拥有文档身份、Host/path、打开、dirty、保存和冲突。格式引擎负责解析、投影与局部编辑，不直接操作文件树或绕过 Host 保存。
-
-大文件使用有界、版本化读取和独立传输预算；不能把不同版本的字节拼成成功原件。SQLite 在所属 Host 执行受限只读查询，不默认下载整个远端库。格式范围和限制见[支持的格式](/window/side-panel/#file-format-plan)。
+工作台统一拥有文档身份、Host/path、打开、dirty、保存和冲突处理；`BlockView::Code` 通过工作台单一读取通道加载文件，避免重复读盘。远端写盘统一经 `StartSave` → `16 KiB` 流控 `BULK` 分块 → `FinishSave` 原子替换与 SHA-256 校验完成。格式范围见[支持的格式](/window/side-panel/#file-format-plan)。
 
 <a id="file-source-reuse"></a>
 ## 上游源码复用
 
 第三方 Rust 依赖默认使用正式 registry，不引入 Git、自定义 path 或 `[patch]`。批准的固定源码例外仅限：
 
-- #236 Zorite MIT editor／bidi 与 #241 ratex GUI；
+- #236 Zorite MIT editor/bidi 与 #241 ratex GUI；
 - #279 清单中的固定 Glim MIT 与 Zorite MIT `gpui-pdf` 格式模块。
 
-逐文件来源、原始摘要、许可与本地适配以各模块 `UPSTREAM.toml`、crate notices 和根 `LICENSE` 为准。不得扩展到 GPL 应用代码或清单外资源。
+逐文件来源、原始摘要、许可与本地适配以各模块 `UPSTREAM.toml`、crate notices 和根 `LICENSE` 为准。不得扩展到 GPL/AGPL 代码或清单外资源。
 
 ## 修改位置与验证
 
-先修改领域所有者，再适配消费者，不在另一个入口复制实现。Host 错误使用 `io::Result`，二进制边界使用 `anyhow`；GUI 通过统一 Host 调度与错误通知呈现失败。
-
-验证匹配改动边界：core／server／CLI 走真实对应路径，GUI 行为还需实际窗口观察。Windows、macOS、Linux headless 与真实 SSH 的结果分别记录，不能互相替代。
+先修改领域所有者，再适配消费者，不在另一个入口复制实现。Host 错误使用 `io::Result`，二进制边界使用 `anyhow`。验证按改动边界运行对应测试，Windows、macOS、Linux headless 与真实 SSH 结果分别记录。
 
 <a id="spec-258-acceptance"></a>
-历史候选的测试计数、截图和未验证项保留在原 issue／PR，不在本页堆叠，也不作为当前源码已重新验收的声明。
+历史候选的测试计数、截图和未验证项保留在原 issue/PR，不在本页堆叠，也不作为当前源码已重新验收的声明。
 
-## 相关架构决策记录
+## 架构决策记录（ADR 0001–0015）
 
-- [ADR 0001：IME 与模糊](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
-- [ADR 0002：HTML 回环预览](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
-- [ADR 0003：结构化源码](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
-- [ADR 0004：LSP 与即时导航](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
-- [ADR 0005：GitHub Pages 文档站](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+- [ADR 0001：IME 预编辑与失焦策略](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0001-ime-composition-blur-policy.md)
+- [ADR 0002：基于 Host 回环服务的 HTML 预览](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0002-html-preview-via-host-loopback-server.md)
+- [ADR 0003：代码编辑器之上的结构化源码视图](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0003-structured-source-on-code-editor.md)
+- [ADR 0004：LSP 与零冷启动即时导航回退](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0004-lsp-with-instant-navigation-fallback.md)
+- [ADR 0005：基于 Astro Starlight 的 GitHub Pages 文档站](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0005-github-pages-docs-with-astro-starlight.md)
+- [ADR 0006：协议版本演进与增量能力协商](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0006-protocol-versioning-and-additive-feature-negotiation.md)
+- [ADR 0007：会话生命周期、休眠、撤销关闭与空闲回收](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0007-session-lifecycle-hibernation-undo-close-and-idle-reclamation.md)
+- [ADR 0008：视口优先序列与多客户端控制权归属](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0008-viewport-first-sequence-and-multi-client-control-ownership.md)
+- [ADR 0009：多路复用线缆协议与本机工作区权威](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0009-next-v3-wire-and-local-workspace-authority.md)
+- [ADR 0010：`TSP v1` 隔离与命令透镜统一](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0010-tsp-isolation-and-command-lens-unification.md)
+- [ADR 0011：收件箱优先的智能体编排与双半区 Luau 插件](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0011-inbox-first-agent-orchestration-and-dual-half-luau.md)
+- [ADR 0012：AST 内容感知 Diff、补丁审批卡与客户端渲染](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0012-ast-diff-patch-approval-and-client-side-rendering.md)
+- [ADR 0013：多模态块与多端漫游](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0013-m4-block-envelope-compatibility-and-multi-client-roaming.md)
+- [ADR 0014：通过 Foundation 与 Host 拆分退役旧版单仓包](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0014-legacy-crate-retirement-via-foundation-and-host-split.md)
+- [ADR 0015：规范运行时命名、强类型 Host RPC 与扁平 Block](https://github.com/dlivxpr/lyrel/blob/main/docs/adr/0015-canonical-runtime-naming-typed-host-rpc-and-flat-blocks.md)
 
 构建与测试入口见[构建与开发](/developers/building/)和[测试与验证](/developers/testing/)。

@@ -1,50 +1,12 @@
 use std::fmt;
 
-pub const ASSET_LINUX_X86_64: &str = "lyrel-server-linux-x86_64-musl";
+pub const ASSET_LINUX_X86_64: &str = "lyrel-runtime-linux-x86_64-musl.zip";
+pub const ASSET_LINUX_AARCH64: &str = "lyrel-runtime-linux-aarch64-musl.zip";
+pub const ASSET_MACOS_AARCH64: &str = "lyrel-runtime-macos-aarch64.zip";
+pub const ASSET_WINDOWS_X86_64: &str = "lyrel-runtime-windows-x86_64.zip";
 
-/// Legacy remote-server dialect numbers used during M4a transition before
-/// `lyrel-server` is retired in M4c. Checked against `lyrel-protocol` by a
-/// compile-time assertion.
-pub const LEGACY_REMOTE_CONTROL_VERSION: u32 = 32;
-pub const LEGACY_REMOTE_PROTOCOL_VERSION: u32 = 21;
-pub const ASSET_LINUX_AARCH64: &str = "lyrel-server-linux-aarch64-musl";
-
-/// The macOS server carries no libc suffix because there is nothing to choose:
-/// it links the system libSystem every macOS has, which is as portable there
-/// as static musl is on Linux. Same flat, version-free shape as the others —
-/// the tag in the download URL carries the version. Apple Silicon only, like
-/// the desktop app; Intel Macs are not a supported host.
-pub const ASSET_MACOS_AARCH64: &str = "lyrel-server-macos-aarch64";
-
-/// The Windows server publishes as a ZIP, not a bare executable: the daemon
-/// refuses to start a pane without the pinned ConPTY set beside the server
-/// (`daemon::conpty`), so the asset carries the whole set and the installer
-/// unpacks, validates and stages all of it. The architecture label and the
-/// checksums.txt lookup are unchanged — a checksum line is still looked up by
-/// exactly this name.
-pub const ASSET_WINDOWS_X86_64: &str = "lyrel-server-windows-x86_64.zip";
-
-const NEXT_LINUX_X86_64: &str = "lyrel-next-linux-x86_64-musl.zip";
-const NEXT_LINUX_AARCH64: &str = "lyrel-next-linux-aarch64-musl.zip";
-const NEXT_MACOS_AARCH64: &str = "lyrel-next-macos-aarch64.zip";
-const NEXT_WINDOWS_X86_64: &str = "lyrel-next-windows-x86_64.zip";
-
-/// A checked release package containing the matching Next Runtime and Holder.
-pub fn next_runtime_asset(server_asset: &str) -> Option<&'static str> {
-    match server_asset {
-        ASSET_LINUX_X86_64 => Some(NEXT_LINUX_X86_64),
-        ASSET_LINUX_AARCH64 => Some(NEXT_LINUX_AARCH64),
-        ASSET_MACOS_AARCH64 => Some(NEXT_MACOS_AARCH64),
-        ASSET_WINDOWS_X86_64 => Some(NEXT_WINDOWS_X86_64),
-        _ => None,
-    }
-}
-
-/// The server's own name inside the Windows ZIP. On the far end it is renamed
-/// to the dialect-named `lyrel-server-c{control}p{protocol}.exe`; the ZIP name
-/// only has to be stable between the release workflow and `install::package`'s
-/// reader, which lives in `lyrel-core` beside the rest of the installer.
-pub const WINDOWS_PACKAGE_EXE: &str = "lyrel-server.exe";
+/// Canonical runtime executable stem placed on remote hosts.
+pub const RUNTIME_BINARY_NAME: &str = "lyrel-runtime";
 
 /// Everything the Windows ZIP carries beside the server, in the order the
 /// installer stages it. The first three are the pinned ConPTY set the daemon
@@ -138,12 +100,12 @@ impl fmt::Display for UnsupportedTarget {
             ),
             Self::UnknownWindowsMachine { raw } => write!(
                 f,
-                "no lyrel-server is published for this Windows architecture \
+                "no lyrel-runtime is published for this Windows architecture \
                  (`PROCESSOR_ARCHITECTURE` = {raw:?}); supported: AMD64"
             ),
             Self::UnknownMachine { raw } => write!(
                 f,
-                "no lyrel-server is published for this architecture (`uname -sm` = {raw:?}); \
+                "no lyrel-runtime is published for this architecture (`uname -sm` = {raw:?}); \
                  supported: Linux on x86_64/amd64 and aarch64/arm64, macOS on arm64 (Apple Silicon)"
             ),
             Self::Unparseable { raw } => write!(
@@ -205,14 +167,10 @@ pub fn asset_for_windows_arch(arch: &str) -> Result<&'static str, UnsupportedTar
 
 pub fn interned(name: &str) -> &'static str {
     match name {
-        _ if name == ASSET_LINUX_X86_64 => ASSET_LINUX_X86_64,
-        _ if name == ASSET_LINUX_AARCH64 => ASSET_LINUX_AARCH64,
-        _ if name == ASSET_MACOS_AARCH64 => ASSET_MACOS_AARCH64,
-        _ if name == ASSET_WINDOWS_X86_64 => ASSET_WINDOWS_X86_64,
-        NEXT_LINUX_X86_64 => NEXT_LINUX_X86_64,
-        NEXT_LINUX_AARCH64 => NEXT_LINUX_AARCH64,
-        NEXT_MACOS_AARCH64 => NEXT_MACOS_AARCH64,
-        NEXT_WINDOWS_X86_64 => NEXT_WINDOWS_X86_64,
+        ASSET_LINUX_X86_64 => ASSET_LINUX_X86_64,
+        ASSET_LINUX_AARCH64 => ASSET_LINUX_AARCH64,
+        ASSET_MACOS_AARCH64 => ASSET_MACOS_AARCH64,
+        ASSET_WINDOWS_X86_64 => ASSET_WINDOWS_X86_64,
         _ => Box::leak(name.to_string().into_boxed_str()),
     }
 }
@@ -236,20 +194,15 @@ pub struct RemotePaths {
     pub platform: RemotePlatform,
 }
 
-pub fn remote_paths(home: &str, control: u32, protocol: u32) -> RemotePaths {
-    remote_paths_on(RemotePlatform::Unix, home, control, protocol)
+pub fn remote_paths(home: &str) -> RemotePaths {
+    remote_paths_on(RemotePlatform::Unix, home)
 }
 
 /// [`remote_paths`] for either kind of machine. The paths are always in the
 /// SFTP spelling — forward slashes, and on Windows a leading `/C:` — because
 /// SFTP is what writes them; [`windows_native_path`] turns one into what a
 /// Windows command line wants.
-pub fn remote_paths_on(
-    platform: RemotePlatform,
-    home: &str,
-    control: u32,
-    protocol: u32,
-) -> RemotePaths {
+pub fn remote_paths_on(platform: RemotePlatform, home: &str) -> RemotePaths {
     let home = home.trim_end_matches('/');
     let components = match platform {
         RemotePlatform::Unix => INSTALL_DIR_COMPONENTS,
@@ -262,15 +215,14 @@ pub fn remote_paths_on(
         dir_chain.push(cursor.clone());
     }
     let bin_dir = cursor;
-    let name = binary_name(control, protocol);
+    let name = RUNTIME_BINARY_NAME;
     let (binary, temp) = match platform {
         RemotePlatform::Unix => (
             format!("{bin_dir}/{name}"),
             format!("{bin_dir}/.{name}.tmp"),
         ),
         // The temp name keeps `.exe` last: a Windows shell hands a file with
-        // any other extension to its file association instead of running it,
-        // and the upload is run (`--protocol`) before it is renamed into place.
+        // any other extension to its file association instead of running it.
         RemotePlatform::Windows => (
             format!("{bin_dir}/{name}.exe"),
             format!("{bin_dir}/.{name}.tmp.exe"),
@@ -283,31 +235,6 @@ pub fn remote_paths_on(
         bin_dir,
         platform,
     }
-}
-
-pub fn binary_name(control: u32, protocol: u32) -> String {
-    format!("lyrel-server-c{control}p{protocol}")
-}
-
-pub fn remote_paths_for_binary(
-    home: &str,
-    binary: &str,
-    control: u32,
-    protocol: u32,
-) -> RemotePaths {
-    remote_paths_for_binary_on(RemotePlatform::Unix, home, binary, control, protocol)
-}
-
-pub fn remote_paths_for_binary_on(
-    platform: RemotePlatform,
-    home: &str,
-    binary: &str,
-    control: u32,
-    protocol: u32,
-) -> RemotePaths {
-    let mut paths = remote_paths_on(platform, home, control, protocol);
-    paths.binary = binary.to_string();
-    paths
 }
 
 /// Whether `path` is a Windows path as Windows OpenSSH's SFTP server spells
@@ -353,19 +280,6 @@ pub fn sftp_path_from_windows(native: &str) -> Option<String> {
     } else {
         sftp
     })
-}
-
-fn strip_exe(name: &str) -> &str {
-    match name.len().checked_sub(4) {
-        Some(i) if name.is_char_boundary(i) && name[i..].eq_ignore_ascii_case(".exe") => &name[..i],
-        _ => name,
-    }
-}
-
-pub fn dialect_from_path(path: &str) -> Option<(u32, u32)> {
-    let name = strip_exe(path.rsplit(['/', '\\']).next()?);
-    let (control, protocol) = name.strip_prefix("lyrel-server-c")?.split_once('p')?;
-    Some((control.parse().ok()?, protocol.parse().ok()?))
 }
 
 #[cfg(test)]
@@ -490,15 +404,15 @@ mod tests {
     fn download_urls_point_at_the_release_the_tag_names() {
         assert_eq!(
             download_url(&release_tag("26.7.5"), ASSET_LINUX_X86_64),
-            "https://github.com/dlivxpr/lyrel/releases/download/v26.7.5/lyrel-server-linux-x86_64-musl"
+            "https://github.com/dlivxpr/lyrel/releases/download/v26.7.5/lyrel-runtime-linux-x86_64-musl.zip"
         );
     }
 
     #[test]
     fn asset_names_are_the_ones_the_release_workflow_publishes() {
-        assert_eq!(ASSET_LINUX_X86_64, "lyrel-server-linux-x86_64-musl");
-        assert_eq!(ASSET_LINUX_AARCH64, "lyrel-server-linux-aarch64-musl");
-        assert_eq!(ASSET_MACOS_AARCH64, "lyrel-server-macos-aarch64");
+        assert_eq!(ASSET_LINUX_X86_64, "lyrel-runtime-linux-x86_64-musl.zip");
+        assert_eq!(ASSET_LINUX_AARCH64, "lyrel-runtime-linux-aarch64-musl.zip");
+        assert_eq!(ASSET_MACOS_AARCH64, "lyrel-runtime-macos-aarch64.zip");
 
         let all = [ASSET_LINUX_X86_64, ASSET_LINUX_AARCH64, ASSET_MACOS_AARCH64];
         for asset in all {
@@ -519,17 +433,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_paths_are_posix_and_named_by_dialect() {
-        let p = remote_paths("/home/me", 3, 4);
+    fn remote_paths_are_posix_and_use_canonical_runtime_binary() {
+        let p = remote_paths("/home/me");
         assert_eq!(p.bin_dir, "/home/me/.local/share/lyrel/bin");
-        assert_eq!(
-            p.binary,
-            "/home/me/.local/share/lyrel/bin/lyrel-server-c3p4"
-        );
-        assert_eq!(
-            p.temp,
-            "/home/me/.local/share/lyrel/bin/.lyrel-server-c3p4.tmp"
-        );
+        assert_eq!(p.binary, "/home/me/.local/share/lyrel/bin/lyrel-runtime");
+        assert_eq!(p.temp, "/home/me/.local/share/lyrel/bin/.lyrel-runtime.tmp");
         assert_eq!(
             p.dir_chain,
             vec![
@@ -547,7 +455,7 @@ mod tests {
 
     #[test]
     fn temp_path_is_a_hidden_sibling_of_the_binary() {
-        let p = remote_paths("/home/me", 3, 4);
+        let p = remote_paths("/home/me");
         let dir = |s: &str| s.rsplit_once('/').unwrap().0.to_string();
         assert_eq!(dir(&p.temp), dir(&p.binary));
         assert!(p.temp.rsplit('/').next().unwrap().starts_with('.'));
@@ -557,45 +465,10 @@ mod tests {
     #[test]
     fn trailing_slash_on_home_is_absorbed() {
         assert_eq!(
-            remote_paths("/root/", 1, 1).binary,
-            "/root/.local/share/lyrel/bin/lyrel-server-c1p1"
+            remote_paths("/root/").binary,
+            "/root/.local/share/lyrel/bin/lyrel-runtime"
         );
-        assert_eq!(remote_paths("/", 1, 1).bin_dir, "/.local/share/lyrel/bin");
-    }
-
-    #[test]
-    fn dialects_are_recoverable_from_an_install_path() {
-        assert_eq!(
-            dialect_from_path("/home/me/.local/share/lyrel/bin/lyrel-server-c3p4"),
-            Some((3, 4))
-        );
-        assert_eq!(dialect_from_path("lyrel-server-c12p30"), Some((12, 30)));
-        assert_eq!(dialect_from_path("/usr/bin/lyrel-server"), None);
-        assert_eq!(dialect_from_path("/bin/bash"), None);
-        assert_eq!(dialect_from_path("lyrel-server-c3"), None);
-        assert_eq!(dialect_from_path("lyrel-server-cxpy"), None);
-    }
-
-    #[test]
-    fn legacy_version_named_binaries_carry_no_dialect() {
-        for legacy in [
-            "/home/me/.local/share/lyrel/bin/lyrel-server-26.7.4",
-            "lyrel-server-26.7.6-nightly.20260727",
-            "lyrel-server-0.1.0",
-            "/usr/local/bin/lyrel-server-",
-        ] {
-            assert_eq!(dialect_from_path(legacy), None, "{legacy}");
-        }
-    }
-
-    #[test]
-    fn install_path_and_dialect_extraction_round_trip() {
-        for (c, p) in [(1u32, 1u32), (3, 4), (26, 7)] {
-            let paths = remote_paths("/home/me", c, p);
-            assert_eq!(dialect_from_path(&paths.binary), Some((c, p)));
-            let paths = remote_paths_on(RemotePlatform::Windows, "/C:/Users/me", c, p);
-            assert_eq!(dialect_from_path(&paths.binary), Some((c, p)));
-        }
+        assert_eq!(remote_paths("/").bin_dir, "/.local/share/lyrel/bin");
     }
 
     #[test]
@@ -649,16 +522,16 @@ mod tests {
 
     #[test]
     fn windows_remote_paths_live_under_local_app_data_and_end_in_exe() {
-        let p = remote_paths_on(RemotePlatform::Windows, "/C:/Users/me/", 3, 4);
+        let p = remote_paths_on(RemotePlatform::Windows, "/C:/Users/me/");
         assert_eq!(p.platform, RemotePlatform::Windows);
         assert_eq!(p.bin_dir, "/C:/Users/me/AppData/Local/lyrel/bin");
         assert_eq!(
             p.binary,
-            "/C:/Users/me/AppData/Local/lyrel/bin/lyrel-server-c3p4.exe"
+            "/C:/Users/me/AppData/Local/lyrel/bin/lyrel-runtime.exe"
         );
         assert_eq!(
             p.temp,
-            "/C:/Users/me/AppData/Local/lyrel/bin/.lyrel-server-c3p4.tmp.exe"
+            "/C:/Users/me/AppData/Local/lyrel/bin/.lyrel-runtime.tmp.exe"
         );
         assert_eq!(
             p.dir_chain,
@@ -670,7 +543,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            remote_paths("/home/me", 3, 4).platform,
+            remote_paths("/home/me").platform,
             RemotePlatform::Unix,
             "the unix spelling is unchanged and says so"
         );
@@ -723,7 +596,7 @@ mod tests {
             assert_eq!(sftp_path_from_windows(not_a_drive), None, "{not_a_drive:?}");
         }
 
-        let sftp = "/C:/Users/me/AppData/Local/lyrel/bin/lyrel-server-c3p4.exe";
+        let sftp = "/C:/Users/me/AppData/Local/lyrel/bin/lyrel-runtime.exe";
         assert_eq!(
             sftp_path_from_windows(&windows_native_path(sftp).unwrap()).as_deref(),
             Some(sftp)
@@ -731,21 +604,8 @@ mod tests {
     }
 
     #[test]
-    fn dialects_are_recoverable_from_a_windows_install_path() {
-        assert_eq!(
-            dialect_from_path(r"C:\Users\me\AppData\Local\lyrel\bin\lyrel-server-c3p4.exe"),
-            Some((3, 4))
-        );
-        assert_eq!(
-            dialect_from_path("/C:/Users/me/AppData/Local/lyrel/bin/lyrel-server-c3p4.EXE"),
-            Some((3, 4))
-        );
-        assert_eq!(dialect_from_path(r"C:\tools\lyrel-server.exe"), None);
-    }
-
-    #[test]
     fn windows_asset_names_are_distinct_and_intern_to_themselves() {
-        assert_eq!(ASSET_WINDOWS_X86_64, "lyrel-server-windows-x86_64.zip");
+        assert_eq!(ASSET_WINDOWS_X86_64, "lyrel-runtime-windows-x86_64.zip");
         let all = [
             ASSET_LINUX_X86_64,
             ASSET_LINUX_AARCH64,
@@ -760,12 +620,10 @@ mod tests {
         }
     }
 
-    /// The ZIP payload names are the contract the release workflow writes and
-    /// `install::package` (in `lyrel-core`) reads: flat files only, and no two
-    /// alike, or staging would be ambiguous.
+    /// The ZIP payload companion names are flat files only, with no duplicates.
     #[test]
     fn windows_package_layout_is_flat_and_unique() {
-        let mut all = vec![WINDOWS_PACKAGE_EXE];
+        let mut all = vec!["lyrel-runtime.exe", "lyrel-holder.exe"];
         all.extend(WINDOWS_PACKAGE_COMPANIONS);
         for (i, name) in all.iter().enumerate() {
             assert!(

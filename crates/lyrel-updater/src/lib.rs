@@ -39,25 +39,12 @@ use std::path::PathBuf;
 pub const HEALTH_FILE_ARG: &str = "--update-health-file";
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-const PUSH_ENDPOINT_FILE: &str = "terminal-runtime-v2.json";
+use lyrel_client::PUSH_ENDPOINT as PUSH_ENDPOINT_FILE;
 
-/// Candidate local Next runtime state directories for the current configuration.
+/// Local Lyrel runtime state directory for the current configuration.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn next_runtime_state_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(env_dir) = std::env::var_os("LYREL_NEXT_STATE_DIR")
-        && !env_dir.is_empty()
-    {
-        dirs.push(PathBuf::from(env_dir));
-    }
-    if let Some(base) = lyrel_foundation::core::config::config_dir_path() {
-        for candidate in [base.join("next-terminal"), base.join("next"), base] {
-            if !dirs.contains(&candidate) {
-                dirs.push(candidate);
-            }
-        }
-    }
-    dirs
+fn runtime_state_dir() -> Option<PathBuf> {
+    lyrel_foundation::runtime_helpers::runtime_state_dir()
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -132,27 +119,19 @@ pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
 /// active configuration directory.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn request_local_runtime_handover() -> Result<bool, String> {
-    let mut handed_over = false;
-    for dir in next_runtime_state_dirs() {
-        if request_runtime_handover(&dir)? {
-            handed_over = true;
-        }
-    }
-    Ok(handed_over)
+    let Some(dir) = runtime_state_dir() else {
+        return Ok(false);
+    };
+    request_runtime_handover(&dir)
 }
 
 /// Called by the replacement GUI after opening its window. The running GUI
 /// speaks the release's own Next protocol and verifies the local `lyrel-runtime`.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn report_launch_health(path: &Path) {
-    let candidates = next_runtime_state_dirs();
-    let active = candidates.iter().find(|dir| has_runtime_endpoint(dir));
-    let health = match active {
-        Some(dir) => check_runtime_health(dir),
-        None => match candidates.first() {
-            Some(dir) => check_runtime_health(dir),
-            None => Err("Next runtime configuration directory is unavailable".to_string()),
-        },
+    let health = match runtime_state_dir() {
+        Some(dir) => check_runtime_health(&dir),
+        None => Err("Next runtime configuration directory is unavailable".to_string()),
     };
     write_health_receipt(path, health);
 }

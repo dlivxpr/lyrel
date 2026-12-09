@@ -1,4 +1,6 @@
-use gpui_kit::{App, Global, KeyBinding, Keystroke, Modifiers};
+#[cfg(test)]
+use gpui_kit::Modifiers;
+use gpui_kit::{App, Global, KeyBinding, Keystroke};
 
 use crate::ui::theme::set_menus;
 use lyrel_foundation::core::config::KeybindingOverride;
@@ -1902,8 +1904,8 @@ pub(crate) fn effective_key(action: &str, cx: &App) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-#[allow(dead_code)]
-pub(crate) fn tab_badge_hold(cx: &App) -> Option<Modifiers> {
+#[cfg(test)]
+pub(crate) fn tab_badge_hold(cx: &App) -> Option<gpui_kit::Modifiers> {
     let spec = effective_key("ActivateTab1", cx)?;
     let mut chords = spec.split_whitespace();
     let (chord, None) = (chords.next()?, chords.next()) else {
@@ -2078,7 +2080,7 @@ pub(crate) fn same_chord(a: &str, b: &str) -> bool {
         || (folded_a.is_some() && folded_a == folded_b)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn key_chords(spec: &str) -> Vec<Vec<String>> {
     spec.split_whitespace().map(key_tokens).collect()
 }

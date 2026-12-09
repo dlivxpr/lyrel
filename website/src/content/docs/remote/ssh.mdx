@@ -13,7 +13,7 @@ Lyrel 使用原生 Rust SSH 栈，不在连接失败时回退到系统 `ssh`。�
 - **快速连接**：在全局搜索（<kbd>⌘ P</kbd>）输入 `me@devbox`、`me@devbox:2222` 或 `me@[2001:db8::1]:22`。
 - **已保存主机**：在**设置 → SSH → 主机**管理，并从全局搜索打开。
 - **SSH 别名**：读取 `~/.ssh/config` 的常用字段，也可导入为 Lyrel 主机。
-- **远程工作区**：让文件、Git 和窗格都由远端 server 提供，见[远程工作区](/remote/workspaces/)。
+- **远程工作区**：让文件、Git 和窗格都由远端 `lyrel-runtime` 提供，见[远程工作区](/remote/workspaces/)。
 
 <a id="profiles"></a>
 ## 主机配置
@@ -40,9 +40,9 @@ Lyrel 使用原生 Rust SSH 栈，不在连接失败时回退到系统 `ssh`。�
 
 独立的远端写入者仍可能在验证与替换之间修改文件。用于普通保存的替换操作需要服务器支持 `posix-rename@openssh.com`。Lyrel 跟随符号链接，保留目标文件的权限位和所有者。其他硬链接仍指向旧文件。无法验证原始内容或安全替换时，请用另存为或明确覆盖。
 
-### 升级 Next Runtime
+### 升级 `lyrel-runtime`
 
-托管远端的 Next Runtime 在远端交接运行中的终端。重新附着从观察模式开始，需要再次取得控制权。裸 SSH 会话继续由打开连接的 Runtime 提供服务，当前 Runtime 打开新连接并负责新的文件保存。更早一代的连接还在运行时，升级会列出阻塞的终端。你可以保留这些连接，或明确断开后继续升级。
+托管远端的 `lyrel-runtime` 在远端交接运行中的终端。重新附着从观察模式开始，需要再次取得控制权。裸 SSH 会话继续由打开连接的旧版 `lyrel-runtime` 提供服务，当前版本打开新连接并负责新的文件保存。更早一代的连接还在运行时，升级会列出阻塞的终端。你可以保留这些连接，或明确断开后继续升级。
 
 
 <a id="inline-images"></a>
@@ -55,13 +55,12 @@ Lyrel 使用原生 Rust SSH 栈，不在连接失败时回退到系统 `ssh`。�
 <a id="native-ssh-tests"></a>
 ### 维护者：真实 SSH 测试
 
-测试需要专用 Linux 账号、隔离 HOME、固定 host-key 和匹配版本的 `lyrel-server`。不要使用真实工作账号。
+测试需要专用 Linux 账号、隔离 HOME、固定 host-key 和匹配版本的 `lyrel-runtime`。不要使用真实工作账号。
 
 通过 `LYREL_TEST_SSH_HOST`、`PORT`、`USER`、`IDENTITY`、`KNOWN_HOSTS`、`REMOTE_HOME`、`NODE` 等变量提供测试端点；私钥只传本机路径，不写入日志。
 
 ```bash
-cargo test --locked -p lyrel-server --features native-ssh-tests \
-  --test native_ssh_graphics -- --ignored --nocapture --test-threads=1
+cargo test --locked -p lyrel-runtime --test suite native_ssh -- --ignored --nocapture --test-threads=1
 ```
 
 Windows 使用 `pwsh scripts/cargo-windows.ps1 test`，其余参数不变。其他目标与前提见[测试与验证](/developers/testing/)。
@@ -104,4 +103,4 @@ GSSAPI 仅在启用 `gssapi` feature 的 Unix 构建中可用，使用系统 Ker
 - 不支持 `~/.ssh/config` 的 `Match`、`canonicalize*` 或 GSSAPI 指令。
 - OpenSSH host certificate 的 CA 信任不在当前支持范围内。
 - 远程工作区与普通 SSH 窗格的文件、会话能力不同，不能混用本机路径。
-- 普通原生 SSH 窗格不运行远端 `lyrel-server`，因此不支持基于套接字的智能体状态钩子（见[状态与通知](/agents/status/#installing-the-hooks)）、服务端内容搜索或远端 LSP；需要这些能力请改用[远程工作区](/remote/workspaces/)。普通 SSH 窗格通过 Shell 集成的 `OSC 133;C` 标记识别运行中的智能体。
+- 普通原生 SSH 窗格不运行远端 `lyrel-runtime`，因此不支持基于套接字的智能体状态钩子（见[状态与通知](/agents/status/#installing-the-hooks)）、服务端内容搜索或远端 LSP；需要这些能力请改用[远程工作区](/remote/workspaces/)。普通 SSH 窗格通过 Shell 集成的 `OSC 133;C` 标记识别运行中的智能体。

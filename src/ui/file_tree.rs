@@ -1,7 +1,7 @@
 //! Host-routed File Tree panel for local and remote Next workspaces.
 //!
 //! All filesystem inspection and mutations run through [`SharedHost`]
-//! (`LocalHost`, `NextRemoteHost`, or `SftpHost`) — never `std::fs` directly.
+//! (`LocalHost`, `RemoteHost`, or `SftpHost`) — never `std::fs` directly.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -145,23 +145,6 @@ impl FileTreePanel {
         }
     }
 
-    pub(crate) fn reveal_path(&mut self, target: &Path, cx: &mut Context<Self>) {
-        if let Ok(rel) = target.strip_prefix(&self.root) {
-            let mut cur = self.root.clone();
-            if let Some(parent) = rel.parent() {
-                for comp in parent.components() {
-                    cur.push(comp);
-                    self.expanded.insert(cur.clone());
-                }
-            }
-            self.root_expanded = true;
-            self.selected = Some(target.to_path_buf());
-            self.selected_set.clear();
-            self.selected_set.insert(target.to_path_buf());
-            self.refresh(cx);
-        }
-    }
-
     fn git_badge_for(&self, path: &Path, is_dir: bool) -> Option<char> {
         let rel = path.strip_prefix(&self.root).ok()?;
         let rel_slash = rel.to_string_lossy().replace('\\', "/");
@@ -274,12 +257,7 @@ impl FileTreePanel {
         }
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn visible_paths(&self) -> Vec<PathBuf> {
         self.rows.iter().map(|r| r.path.clone()).collect()
     }

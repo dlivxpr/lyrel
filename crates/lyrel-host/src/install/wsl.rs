@@ -1,11 +1,11 @@
-//! WSL distribution validation and bundled musl Next archive discovery.
+//! WSL distribution validation and bundled musl runtime archive discovery.
 //!
 //! When deploying `lyrel-runtime + lyrel-holder` into a WSL Linux distribution
 //! (or any offline Linux host), Lyrel ships the musl archive and `checksums.txt`
 //! beside the desktop executable under `server/` (or in `LYREL_BUNDLED_SERVER_DIR`).
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::{InstallError, LoadedBinary, ServerBinarySource};
 
@@ -72,15 +72,15 @@ pub fn host_label(distro: &str) -> String {
     format!("wsl:{distro}")
 }
 
-/// Discovers bundled musl `lyrel-next-*.zip` archives shipped beside the
+/// Discovers bundled musl `lyrel-runtime-*.zip` archives shipped beside the
 /// desktop executable (e.g. `server/` next to `lyrel-app.exe`) or in
 /// `LYREL_BUNDLED_SERVER_DIR` for offline WSL injection.
 #[derive(Debug, Clone)]
-pub struct BundledNextBinary {
+pub struct BundledRuntimeBinary {
     roots: Vec<PathBuf>,
 }
 
-impl BundledNextBinary {
+impl BundledRuntimeBinary {
     pub fn in_dirs(roots: Vec<PathBuf>) -> Self {
         Self { roots }
     }
@@ -116,7 +116,7 @@ impl BundledNextBinary {
     }
 }
 
-impl ServerBinarySource for BundledNextBinary {
+impl ServerBinarySource for BundledRuntimeBinary {
     fn load(&self, _version: &str, asset: &'static str) -> Result<LoadedBinary, InstallError> {
         let path = self.locate(asset).ok_or_else(|| InstallError::Download {
             url: asset.to_string(),
@@ -132,6 +132,3 @@ impl ServerBinarySource for BundledNextBinary {
         })
     }
 }
-
-#[allow(dead_code)]
-fn _assert_path(_: &Path) {}

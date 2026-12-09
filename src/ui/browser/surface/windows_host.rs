@@ -723,22 +723,6 @@ impl Host {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn focus(&mut self) {
-        let controller = self.shared.borrow().controller.clone();
-        if let Some(controller) = controller {
-            unsafe {
-                let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
-            }
-        }
-    }
-
-    /// Whether the controller reports page focus.
-    #[allow(dead_code)]
-    pub fn has_focus(&self) -> bool {
-        self.shared.borrow().focused
-    }
-
     pub fn command(&mut self, command: BrowserCommand) -> Result<(), BrowserSurfaceError> {
         let webview = self.shared.borrow().webview.clone();
         let Some(webview) = webview else {
@@ -789,9 +773,6 @@ impl Host {
                     webview
                         .Navigate(&HSTRING::from(url.as_str()))
                         .map_err(|error| BrowserSurfaceError::Platform(error.to_string()))?;
-                }
-                BrowserCommand::SetRouteGuard { guard } => {
-                    self.shared.borrow_mut().guard = guard;
                 }
                 BrowserCommand::Capture { request } => {
                     // The stream is empty and owns its HGLOBAL; WebView2

@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::PreviewArgs;
-use crate::next;
+use crate::runtime_client;
 
 /// Request a Side Panel preview via Next v4 `lyrel-runtime` (`Command::Preview`).
 pub(super) fn preview(
@@ -22,13 +22,14 @@ pub(super) fn preview(
         PreviewTarget::HtmlFile(path) => (String::new(), Some(path.clone()), path.clone()),
     };
 
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block = args
         .pane
         .as_deref()
         .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
-        .or_else(|| next::resolve_block_id(None).ok());
-    let workspace = next::resolve_workspace_id(&mut client, None, ctx.ws.as_deref()).ok();
+        .or_else(|| runtime_client::resolve_block_id(None).ok());
+    let workspace = runtime_client::resolve_workspace_id(&mut client, None, ctx.ws.as_deref()).ok();
 
     let delivered = client.preview(workspace, block, req_url, req_file)?;
     if !delivered {

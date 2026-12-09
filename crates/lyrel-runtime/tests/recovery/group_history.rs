@@ -2,7 +2,7 @@
 #[test]
 fn full_history_group_retains_original_anchors_or_aborts_as_one() {
     use lyrel_transport::{Endpoint, PRIVATE};
-    use lyrel_wire::holder::{Evidence, Position, Request, Response, VERSION_V2, Writer};
+    use lyrel_wire::holder::{Evidence, Position, Request, Response, VERSION, Writer};
     use lyrel_wire::terminal::RecoveryReason;
 
     fn holder_status(root: &Path, terminal: Terminal) -> (Writer, Evidence) {
@@ -17,8 +17,8 @@ fn full_history_group_retains_original_anchors_or_aborts_as_one() {
                 serde_json::from_value::<Terminal>(entry["terminal"].clone()).unwrap() == terminal
             })
             .unwrap();
-        let endpoint: Endpoint = serde_json::from_value(entry["holder_v2"].clone()).unwrap();
-        let mut wire = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+        let endpoint: Endpoint = serde_json::from_value(entry["holder_endpoint"].clone()).unwrap();
+        let mut wire = endpoint.connect(VERSION, PRIVATE).unwrap();
         wire.send(&Request::Owner {
             owner: serde_json::from_value(catalog["owner"].clone()).unwrap(),
         })
@@ -44,8 +44,8 @@ fn full_history_group_retains_original_anchors_or_aborts_as_one() {
         let mut source = Runtime(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state.path())
-                .env("LYREL_NEXT_HANDOVER_TEST_ALLOWANCE", allowance.to_string())
-                .env("LYREL_NEXT_HANDOVER_TEST_WAIT", "1")
+                .env("LYREL_RUNTIME_HANDOVER_TEST_ALLOWANCE", allowance.to_string())
+                .env("LYREL_RUNTIME_HANDOVER_TEST_WAIT", "1")
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),

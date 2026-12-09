@@ -19,7 +19,9 @@ use lyrel_ui_base::notification_history::NotificationWindowExt as _;
 
 use super::convert::{self, Encoding};
 use super::{Freshen, LspCapability, LspStatus, LspStore, ServerEntryState};
-use crate::code_editor::{BarKind, BufferId, EditorPanelEvent, EditorPanelState, LspFile, TabCode};
+use crate::code_editor::{
+    BarKind, BufferId, DocumentBufferGroup, EditorPanelEvent, EditorPanelState, LspFile,
+};
 
 const OPEN_LOCATION_READ_LIMIT: u64 = 16 * 1024 * 1024;
 
@@ -97,7 +99,7 @@ impl EditorPanelState {
     /// Toggles workspace-level LSP opt-in for the active code buffer's
     /// workspace (command palette / action equivalent of the status-bar
     /// capsule's Enable/Disable item).
-    pub fn lsp_toggle_workspace(&mut self, code: &TabCode, cx: &mut Context<Self>) {
+    pub fn lsp_toggle_workspace(&mut self, code: &DocumentBufferGroup, cx: &mut Context<Self>) {
         let Some(f) = self.active_lsp_file(code) else {
             return;
         };
@@ -144,7 +146,7 @@ impl EditorPanelState {
     /// The front file and its capable server context for `cap`.
     fn lsp_active_for(
         &self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         cap: LspCapability,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -168,7 +170,7 @@ impl EditorPanelState {
     /// indexing (`!progress.is_empty()`), or lacks `cap`.
     pub(crate) fn lsp_ready_for(
         &self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         cap: LspCapability,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -190,7 +192,7 @@ impl EditorPanelState {
     /// Resolve workspace search roots for Instant Navigation cross-file lookups.
     pub(crate) fn instant_nav_roots(
         &self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         f: &LspFile,
         cx: &gpui_kit::App,
     ) -> Vec<PathBuf> {
@@ -300,7 +302,7 @@ impl EditorPanelState {
     /// `lsp_opt_in_if_on_demand` in parallel for `OnDemand` workspaces.
     pub fn lsp_go_to_definition(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -325,7 +327,7 @@ impl EditorPanelState {
 
     fn instant_go_to_definition(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         f: LspFile,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -405,7 +407,7 @@ impl EditorPanelState {
     /// Go to Type Definition (`textDocument/typeDefinition`) of the symbol under the cursor.
     pub fn lsp_go_to_type_definition(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -423,7 +425,7 @@ impl EditorPanelState {
     /// Go to Implementation (`textDocument/implementation`) of the symbol under the cursor.
     pub fn lsp_go_to_implementation(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -441,7 +443,7 @@ impl EditorPanelState {
     #[allow(clippy::too_many_arguments)]
     fn lsp_go_to_locations<F, Fut>(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         cap: LspCapability,
         heading: L10nKey,
         label: &'static str,
@@ -516,7 +518,7 @@ impl EditorPanelState {
     /// applied as edits so it undoes like one.
     pub fn lsp_format_document(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -573,7 +575,7 @@ impl EditorPanelState {
     /// the returned placeholder / range text.
     pub fn lsp_rename_start(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -727,7 +729,7 @@ impl EditorPanelState {
     /// own code-action menu.
     pub fn lsp_code_actions(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -787,7 +789,7 @@ impl EditorPanelState {
     /// enable/disable, per-server restart, and navigation to Editor Settings.
     pub fn render_lsp_status(
         &self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let f = self.active_lsp_file(code)?;

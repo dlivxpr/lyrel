@@ -1,6 +1,6 @@
 # Control 与 Pane 协议版本演进及增量能力协商
 
-- 状态：accepted
+- 状态：superseded by ADR-0015
 
 ## 背景与决策
 

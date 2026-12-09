@@ -1,14 +1,14 @@
 use super::*;
 use lyrel_wire::holder::{
-    COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, VERSION_V2,
+    COLD_INDEX_VERSION, COLD_PAGE_VERSION, ColdIndex, ColdKey, ColdPage, VERSION,
 };
 
 pub(super) fn start_logical(state: &Path, retained: usize) -> Runtime {
     Runtime(
         Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state)
-            .env("LYREL_NEXT_EVENT_BYTES", retained.to_string())
-            .env("LYREL_NEXT_LOGICAL_HANDOVER", "1")
+            .env("LYREL_RUNTIME_EVENT_BYTES", retained.to_string())
+            .env("LYREL_RUNTIME_LOGICAL_HANDOVER", "1")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -20,7 +20,7 @@ fn open_fixture(client: &mut Client, disk: bool) -> (Terminal, u32) {
         argv: vec![
             std::env::current_exe().unwrap().display().to_string(),
             "--exact".into(),
-            "local_terminal::recovery::holder_v2::foreground_fixture".into(),
+            "local_terminal::recovery::holder_recovery::foreground_fixture".into(),
             "--ignored".into(),
             "--nocapture".into(),
         ],
@@ -120,9 +120,9 @@ fn v2(state: &Path, terminal: Terminal) -> (Wire, Writer) {
             serde_json::from_value::<Terminal>(entry["terminal"].clone()).unwrap() == terminal
         })
         .unwrap();
-    let endpoint: Endpoint = serde_json::from_value(entry["holder_v2"].clone()).unwrap();
+    let endpoint: Endpoint = serde_json::from_value(entry["holder_endpoint"].clone()).unwrap();
     assert!(endpoint.connect(1, PRIVATE).is_err());
-    let mut link = endpoint.connect(VERSION_V2, PRIVATE).unwrap();
+    let mut link = endpoint.connect(VERSION, PRIVATE).unwrap();
     let owner = serde_json::from_value(record["owner"].clone()).unwrap();
     let Response::Claimed { writer, .. } = rpc(&mut link, Request::Owner { owner }) else {
         panic!("v2 Holder did not authenticate the current writer")
@@ -409,7 +409,7 @@ fn legacy_holder_takes_exact_prefix_then_reports_budget_blocker() {
         Command::new(baseline.join("lyrel-runtime"))
             .arg(state.path())
             .arg(baseline.join("lyrel-holder"))
-            .env("LYREL_NEXT_EVENT_BYTES", "262144")
+            .env("LYREL_RUNTIME_EVENT_BYTES", "262144")
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
@@ -418,7 +418,7 @@ fn legacy_holder_takes_exact_prefix_then_reports_budget_blocker() {
     let (terminal, pid) = open_fixture(&mut client, false);
     assert!(
         catalog(state.path())["entries"][0]
-            .get("holder_v2")
+            .get("holder_endpoint")
             .is_none()
     );
     assert!(matches!(

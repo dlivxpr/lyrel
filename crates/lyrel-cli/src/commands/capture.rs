@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::CaptureArgs;
-use crate::{next, output};
+use crate::{output, runtime_client};
 
 pub(super) fn capture(
     args: CaptureArgs,
@@ -15,13 +15,14 @@ pub(super) fn capture(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let target_str = match args.target.as_deref() {
         Some(t) => t.to_owned(),
-        None => next::resolve_block_id(None)?.to_string(),
+        None => runtime_client::resolve_block_id(None)?.to_string(),
     };
-    let terminal = next::resolve_terminal(&mut client, &target_str)?;
-    let rendered = next::capture_terminal_text(&mut client, terminal, args.scrollback)?;
+    let terminal = runtime_client::resolve_terminal(&mut client, &target_str)?;
+    let rendered = runtime_client::capture_terminal_text(&mut client, terminal, args.scrollback)?;
     let bytes = rendered.len();
     let text = match args.tail {
         Some(keep) => last_lines(&rendered, keep as usize),
@@ -44,9 +45,10 @@ pub(super) fn procs(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     if let Some(target_str) = target {
-        let terminal = next::resolve_terminal(&mut client, target_str)?;
+        let terminal = runtime_client::resolve_terminal(&mut client, target_str)?;
         let resume = client.resume_status(terminal)?;
         return report(
             format!(

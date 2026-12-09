@@ -33,12 +33,12 @@ Inside a lyrel pane the command always works, because panes inherit the app's en
 
 `lyrel doctor` reports this, and the GUI cannot open panes.
 
-Start the server with `lyrel server start`. If you are an agent or a script, **do not do this** — tell the user instead. Starting a server the user did not ask for changes what their GUI connects to.
+Start the runtime with `lyrel runtime start`. If you are an agent or a script, **do not do this** — tell the user instead. Starting a runtime the user did not ask for changes what their GUI connects to.
 
 Read the logs:
 
 ```bash
-lyrel server logs
+lyrel runtime logs
 ```
 
 The log level defaults to `info`; no environment variable is needed. `lyrel.log` records UTC dates, process role/PID, version, daemon lifecycle and recovery attempts, pane lifecycle, and persistence failures. Identical consecutive messages are logged at most five times per 30 seconds; when the next different message appears or the next time window begins, the number of suppressed messages is reported. `crash.log` keeps Rust panic backtraces, and `daemon-stderr.log` records the background server's stderr in size-bounded chunks.

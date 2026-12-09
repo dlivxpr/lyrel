@@ -1,5 +1,5 @@
 //! Whole-window consumer tests for ProgramStatus lifecycle snapshots in
-//! `NextTerminal` and `lyrel-foundation`.
+//! `TerminalView` and `lyrel-foundation`.
 
 use gpui_kit::TestAppContext;
 use lyrel_foundation::core::program_status::ProgramState;

@@ -25,15 +25,6 @@ use sysinfo::Networks;
 
 pub use lyrel_foundation::host::metrics::NetworkThroughput;
 
-/// Whether this platform's counter backend can be opened at all. The daemon
-/// advertises the network feature only when this holds; on the supported
-/// desktops the call is a cheap empty-map allocation, on the `unknown`
-/// backend it is the one `Unsupported` error.
-#[allow(dead_code)]
-pub(crate) fn supported() -> bool {
-    Networks::new().is_ok()
-}
-
 /// Byte-counter totals across the counted interfaces at one instant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Counters {
@@ -228,9 +219,12 @@ mod tests {
     fn the_first_read_primes_the_baseline_and_reports_nothing() {
         let Some(networks) = Networks::new().ok() else {
             // The counter backend cannot open on this platform (the `unknown`
-            // sysinfo backend); the sampler reports nothing at all, and the
-            // daemon withholds the wire feature instead.
-            assert!(!supported());
+            // sysinfo backend); the sampler reports nothing at all.
+            assert!(
+                Sampler::new(Instant::now())
+                    .sample(Instant::now())
+                    .is_none()
+            );
             return;
         };
         let start = Instant::now();

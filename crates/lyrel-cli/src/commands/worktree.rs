@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::WorktreeCmd;
-use crate::next;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: WorktreeCmd,
@@ -124,7 +124,7 @@ fn worktree_new(
     ctx: &Context,
 ) -> Result<Outcome> {
     let repo = repo_or_here(args.repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, ctx.config_dir.as_deref())?;
 
     // Validate `--agent` / `--task` BEFORE creating the git worktree so invalid
     // arguments never leave orphan worktrees behind.
@@ -191,10 +191,14 @@ fn worktree_new(
     let mut spawned_ws: Option<Uuid> = None;
     let mut spawned_terminal: Option<Terminal> = None;
     if let Ok(Some(mut client)) =
-        next::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
+        runtime_client::maybe_connect(runtime_dir, machine, ctx.config_dir.as_deref())
     {
-        let ws_id = next::resolve_workspace_id(&mut client, args.ws.as_deref(), ctx.ws.as_deref())
-            .unwrap_or_else(|_| Uuid::new_v4());
+        let ws_id = runtime_client::resolve_workspace_id(
+            &mut client,
+            args.ws.as_deref(),
+            ctx.ws.as_deref(),
+        )
+        .unwrap_or_else(|_| Uuid::new_v4());
         let shell_argv = default_shell_argv();
         let size = Size {
             cols: 120,
@@ -206,7 +210,7 @@ fn worktree_new(
             size,
         };
         if let Ok(ClientResponse::Opened(terminal)) =
-            client.request(next::open_terminal_request(launch, None))
+            client.request(runtime_client::open_terminal_request(launch, None))
         {
             let block_id = Uuid::new_v4();
             let rev = client
@@ -266,7 +270,7 @@ fn worktree_ls(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let repo = repo_or_here(repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let items = worktree::list(host.as_ref(), &repo).map_err(anyhow::Error::msg)?;
     let mut rows = Vec::with_capacity(items.len());
     let mut entries = Vec::with_capacity(items.len());
@@ -303,39 +307,40 @@ fn worktree_rm(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let repo = repo_or_here(repo, machine)?;
-    let host = next::host_for_machine(runtime_dir, machine, config_dir)?;
+    let host = runtime_client::host_for_machine(runtime_dir, machine, config_dir)?;
     let found = worktree::find(host.as_ref(), &repo, target).map_err(anyhow::Error::msg)?;
     let mut closed_terminals: Vec<Terminal> = Vec::new();
     if close_panes
-        && let Ok(Some(mut client)) = next::maybe_connect(runtime_dir, machine, config_dir)
+        && let Ok(Some(mut client)) =
+            runtime_client::maybe_connect(runtime_dir, machine, config_dir)
     {
         let sep = host.separator();
         // Query terminal metadata (including `cwd`) and close ONLY terminals whose
         // working directory is strictly inside the target worktree — never kill
         // unrelated terminals on the same machine.
         let matching_terminals: Vec<Terminal> =
-            match client.host_rpc("terminal_list_info", json!({})) {
-                Ok(Ok((serde_json::Value::Array(items), _))) => items
+            match client.host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo) {
+                Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => items
                     .into_iter()
                     .filter_map(|item| {
-                        if !item.get("alive").and_then(|v| v.as_bool()).unwrap_or(true) {
+                        if !item.alive {
                             return None;
                         }
-                        let cwd = item.get("cwd")?.as_str()?;
+                        let cwd = item.cwd.as_deref()?;
                         if !path_within(Path::new(cwd), &found.path, sep) {
                             return None;
                         }
-                        let id: Uuid = serde_json::from_value(item.get("id")?.clone()).ok()?;
-                        let generation: Uuid =
-                            serde_json::from_value(item.get("generation")?.clone()).ok()?;
-                        Some(Terminal { id, generation })
+                        Some(Terminal {
+                            id: item.id,
+                            generation: item.generation,
+                        })
                     })
                     .collect(),
                 _ => Vec::new(),
             };
 
         for term in &matching_terminals {
-            if let Ok(mut conn) = next::connect_required(runtime_dir, machine, config_dir)
+            if let Ok(mut conn) = runtime_client::connect_required(runtime_dir, machine, config_dir)
                 && conn
                     .attach(*term, Size { cols: 80, rows: 24 }, None)
                     .is_ok()
@@ -349,14 +354,12 @@ fn worktree_rm(
         if !closed_terminals.is_empty() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
             while std::time::Instant::now() < deadline {
-                let still_alive = match client.host_rpc("terminal_list_info", json!({})) {
-                    Ok(Ok((serde_json::Value::Array(items), _))) => items.iter().any(|item| {
-                        item.get("alive").and_then(|v| v.as_bool()).unwrap_or(false)
-                            && item
-                                .get("id")
-                                .and_then(|v| serde_json::from_value::<Uuid>(v.clone()).ok())
-                                .is_some_and(|id| closed_terminals.iter().any(|c| c.id == id))
-                    }),
+                let still_alive = match client
+                    .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
+                {
+                    Ok(Ok((lyrel_wire::host::HostResponse::TerminalListInfo(items), _))) => items
+                        .iter()
+                        .any(|item| item.alive && closed_terminals.iter().any(|c| c.id == item.id)),
                     _ => false,
                 };
                 if !still_alive {

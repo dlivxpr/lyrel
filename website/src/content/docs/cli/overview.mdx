@@ -7,7 +7,7 @@ sidebar:
 
 import { Aside, Card } from '@astrojs/starlight/components';
 
-`lyrel` 是 lyrel 服务器的轻量级非交互式客户端。每个子命令都会在执行后退出；`--json` 可使输出便于机器读取。**无需运行 GUI**——窗格由服务器管理。
+`lyrel` 是 `lyrel-runtime` 运行时的轻量级非交互式客户端。每个子命令都会在执行后退出；`--json` 可使输出便于机器读取。**无需运行 GUI**——窗格、工作区块（`Block`）与收件箱均由 `lyrel-runtime` 统一管理。可通过 `--runtime-dir <DIR>` 或 `LYREL_RUNTIME_STATE_DIR` 指定运行时状态目录（默认 `<config_dir>/runtime`）。
 
 它随每个安装程序一同提供，并在启动时加入 PATH，因此可以在这台机器上的任何终端中使用。[安装 →](/getting-started/installation/#the-lyrel-command)
 
@@ -18,9 +18,9 @@ import { Aside, Card } from '@astrojs/starlight/components';
 lyrel doctor
 ```
 
-一张表即可回答你在进行其他操作前需要了解的所有问题：能否连接服务器、服务器的通信协议是否与当前二进制文件匹配，以及是否设置了 `LYREL_CONFIG_DIR` / `LYREL_WS` / `LYREL_PANE`——也就是说，你是否正在 lyrel 窗格*内部*运行。
+一张表即可回答你在进行其他操作前需要了解的所有问题：能否连接 `lyrel-runtime`、运行时的通信协议是否与当前二进制文件匹配，以及是否设置了 `LYREL_CONFIG_DIR` / `LYREL_RUNTIME_STATE_DIR` / `LYREL_WS` / `LYREL_BLOCK_ID` / `LYREL_PANE`——也就是说，你是否正在 lyrel 窗格*内部*运行。
 
-是否位于窗格内部很重要，因为接受目标地址的子命令（`split`、`send`、`capture`、`procs`、`wait`、`pane close`）默认使用 `$LYREL_PANE`，而 `run --keep` 会将其窗格归入 `$LYREL_WS`。在窗格外部，你必须指定目标；错误信息会明确提示这一点，而不会自行猜测。
+是否位于窗格内部很重要，因为接受目标地址的子命令（`split`、`send`、`capture`、`procs`、`wait`、`pane close`）默认使用 `$LYREL_PANE`，块级收件箱命令默认使用 `$LYREL_BLOCK_ID`，而 `run --keep` 会将其窗格归入 `$LYREL_WS`。在窗格外部，你必须指定目标；错误信息会明确提示这一点，而不会自行猜测。
 
 <a id="addresses"></a>
 ## 地址
@@ -120,14 +120,26 @@ lyrel procs %83
 ```bash
 lyrel ls              # 所有工作区：标签页、窗格以及已连接的客户端
 lyrel ws tree api     # 以树形结构显示一个工作区
+lyrel block list      # 列出工作区画布中的全部一等 Block
 lyrel pane ls --all   # 所有窗格，包括不属于任何工作区的孤立窗格
 lyrel agents          # 所有编程智能体及其状态
-lyrel status          # 服务器 pid、运行时长、窗格数量、构建信息、套接字
+lyrel status          # 运行时 pid、运行时长、窗格数量、构建信息、端点路径
 lyrel machine ls      # 本机及所有已连接的远程机器
-lyrel events          # 流式输出服务器事件，直到被中断
+lyrel events          # 流式输出运行时事件，直到被中断
 ```
 
 这些命令均可使用 `--json`；使用 `-q` 可隐藏成功输出（错误仍会打印）。
+
+<a id="self-describing-api-and-workbench"></a>
+## 自描述 API、MCP、收件箱与工作台工具
+
+除传统的窗格控制外，`lyrel` 还直接暴露运行时的结构化工作台能力，适合编程智能体与自动化脚本优先使用：
+
+- **自描述 API 与 MCP（`api` / `mcp`）**：`lyrel api list` 与 `lyrel api describe <METHOD>` 实时查询全部运行时方法、参数与返回 Schema；`lyrel api export` 导出只读 `runtime-api/`（OpenRPC、布局 Schema 与 `plugin.d.luau`）；`lyrel mcp [--scopes ...]` 启动零端口 stdio MCP 服务，受 `read_status` / `deliver_inbox` / `mutate_workspace` / `inject_pty` 四重作用域约束（默认 `read_status,deliver_inbox`）。
+- **块级收件箱（`inbox`）**：`lyrel inbox deliver` / `read` / `ack` 通过运行时有界 FIFO 收件箱在 `Block` 间传递结构化消息，避免向终端注入按键。
+- **工作区块与 PTY 令牌（`block`）**：`lyrel block list|split|move|close` 通过幂等 `op_id` 与 `expected_rev` 操作画布布局；`lyrel block pty-token grant|revoke` 管理带 TTL 的 PTY 写入令牌。
+- **布局、插件与离屏截图（`layout` / `plugin` / `shot`）**：`lyrel layout check|list|show|receipt` 校验并检查权威布局树；`lyrel plugin check` 离线校验双半区 Luau 插件；`lyrel shot` 离屏渲染声明式布局并导出 PNG。
+- **运行时生命周期（`runtime`）**：`lyrel runtime status|logs|start|stop|restart [--hard]` 管理本机或 `-m` 远端 `lyrel-runtime`（保留隐藏兼容别名 `lyrel server`）。
 
 <a id="remote-machines"></a>
 ## 远程机器
@@ -137,11 +149,11 @@ lyrel -m devbox ls
 lyrel -m devbox run -- cargo test
 lyrel -m devbox new /srv/app --open
 lyrel -m devbox worktree new --repo /srv/app --agent opencode
-lyrel -m devbox server logs
+lyrel -m devbox runtime logs
 lyrel -m devbox doctor
 ```
 
-`-m` 通过本地服务器已有的连接进行路由，不会建立新连接——请先从 GUI 连接。指定 `-m` 时，CLI 会自动忽略本机终端继承的 `$LYREL_PANE` 与 `$LYREL_WS`，避免把本机窗格误当作远端目标；需要目标地址的命令请显式传入 `%pane`、`@tab` 或工作区。
+`-m` 通过本地 `lyrel-runtime` 已有的连接进行路由，不会建立新连接——请先从 GUI 连接。指定 `-m` 时，CLI 会自动忽略本机终端继承的 `$LYREL_BLOCK_ID`、`$LYREL_PANE` 与 `$LYREL_WS`，避免把本机窗格误当作远端目标；需要目标地址的命令请显式传入 `%pane`、`@tab` 或工作区。
 [远程工作区 →](/remote/workspaces/)
 
 <Card title="完整命令参考" icon="open-book">
@@ -157,14 +169,17 @@ CLI 的参数与别名由 `crates/lyrel-cli/src/cli.rs` 定义；
 
 | 所有者（`crates/lyrel-cli/src/commands/`） | 职责 |
 | --- | --- |
+| `api.rs`、`mcp.rs` | 自描述运行时 API 查询／导出，以及零端口 stdio MCP 服务与四重作用域校验 |
+| `inbox.rs`、`block.rs` | 块级有界 FIFO 收件箱投递／读取／确认，以及一等 `Block` 布局变更与 PTY 令牌管理 |
+| `layout.rs`、`plugin.rs`、`shot.rs` | 声明式布局校验／查询／回执、双半区 Luau 插件离线校验与离屏确定性截图 |
 | `workspace.rs`、`tab.rs` | 工作区创建／附着／移除，以及标签页查询、命名、排序和孤立窗格恢复 |
 | `pane.rs` | 窗格拆分、树与注册表查询、批量关闭；工作区／标签页移除后的挂断复用同一实现 |
 | `execution.rs` | `run` 的流式执行与保留，以及 `exec` 的 shell-integration 结果和退出码解释 |
-| `send.rs`、`capture.rs` | 输入目标消歧、按键／粘贴投递，以及原始／网格回放、尾行和进程查询 |
+| `send.rs`、`capture.rs`、`preview.rs` | 输入目标消歧、按键／粘贴投递，原始／网格回放、尾行、进程查询与侧面板预览 |
 | `wait.rs`、`agents.rs` | 等待状态、远端 freeness 判断，以及代理状态和缺失 hooks 的诊断 |
-| `server.rs`、`diagnostics.rs` | 服务器／机器查询、事件流、本机与远端 `restart`/`logs` 操作，以及 `doctor`（含远端钩子诊断与 `-m` 环境隔离） |
-| `worktree.rs`、`launch.rs` | 本机及远端（`-m`）Git worktree 工作流，以及本机 GUI 路径解析和投递 |
-| `target.rs` | 共用的机器快照读取与工作区目标解析，不保存第二份机器状态 |
+| `runtime.rs`、`diagnostics.rs` | 运行时／机器查询、事件流、本机与远端 `restart`/`logs` 操作，以及 `doctor`（含远端钩子诊断与 `-m` 环境隔离） |
+| `worktree.rs`、`cp.rs`、`forward.rs` | 本机及远端（`-m`）Git worktree 工作流、`BULK` 文件复制与端口转发 |
+| `launch.rs`、`skill.rs` | 本机 GUI 路径解析与投递，以及内嵌 `lyrel` Agent Skill 展示／安装／移除 |
 
 每个能力的执行契约测试位于相邻的 `<能力>/tests.rs`，仍通过真实参数解析和
 `commands::execute`／`Backend` 替换点验证；共享 fixture 只维护执行上下文和已知机器／窗格数据。

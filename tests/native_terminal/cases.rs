@@ -1,17 +1,17 @@
 //! Native main-thread terminal verification cases backed by real
-//! `lyrel-runtime + lyrel-holder` via `NextRuntimeProcess`.
+//! `lyrel-runtime + lyrel-holder` via `RuntimeProcess`.
 
 use lyrel::NativeCase;
-use lyrel_test_support::graphics_fixture::NextRuntimeProcess;
+use lyrel_test_support::graphics_fixture::RuntimeProcess;
 use lyrel_wire::terminal::{ClientRequest, ClientResponse};
 
 pub(super) fn run_fixture() -> Option<std::process::ExitCode> {
     None
 }
 
-fn next_runtime_serves_live_push_v4(cx: &mut gpui_kit::TestAppContext) {
+fn runtime_serves_live_push_v4(cx: &mut gpui_kit::TestAppContext) {
     cx.update(lyrel::init_native_terminal_test);
-    let runtime = NextRuntimeProcess::start();
+    let runtime = RuntimeProcess::start();
     let mut client = runtime.connect();
     let response = client
         .request(ClientRequest::List)
@@ -21,7 +21,7 @@ fn next_runtime_serves_live_push_v4(cx: &mut gpui_kit::TestAppContext) {
 
 pub(super) fn native_cases() -> Vec<NativeCase> {
     vec![NativeCase::new(
-        "next_runtime_serves_live_push_v4",
-        next_runtime_serves_live_push_v4,
+        "runtime_serves_live_push_v4",
+        runtime_serves_live_push_v4,
     )]
 }

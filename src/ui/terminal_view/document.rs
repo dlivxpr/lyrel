@@ -12,7 +12,7 @@ use lyrel_workbench_editor::code_editor::DocumentWriter;
 use smol::channel::{Receiver, Sender, bounded};
 use uuid::Uuid;
 
-use super::{Command, NextTerminal, Route};
+use super::{Command, Route, TerminalView};
 
 pub(super) struct Save {
     pub(super) id: Uuid,
@@ -74,7 +74,7 @@ type PendingSaves = Arc<Mutex<HashMap<String, Pending>>>;
 
 #[derive(Default)]
 struct DocumentRoutes {
-    endpoints: HashMap<(WindowId, HostId), Vec<WeakEntity<NextTerminal>>>,
+    endpoints: HashMap<(WindowId, HostId), Vec<WeakEntity<TerminalView>>>,
     // The operation ID outlives either attachment if a window closes or reconnects.
     pending: HashMap<HostId, PendingSaves>,
 }
@@ -83,7 +83,7 @@ impl Global for DocumentRoutes {}
 
 pub(in crate::ui) fn register_document_route(
     host: HostId,
-    view: &Entity<NextTerminal>,
+    view: &Entity<TerminalView>,
     window: &Window,
     cx: &mut App,
 ) {

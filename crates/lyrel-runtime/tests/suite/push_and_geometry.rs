@@ -5,10 +5,7 @@ use std::time::{Duration, Instant};
 use lyrel_client::{PushClient, PushNotice};
 use lyrel_transport::Endpoint;
 use lyrel_wire::frame::decode_payload;
-use lyrel_wire::push::{
-    CONTROL, Change, Command as PushCommand, Control, SURFACE, SurfaceFrame, VERSION, VERSION_V3,
-    WORKSPACE_EVENTS, WorkspaceEvent,
-};
+use lyrel_wire::push::{CONTROL, Change, Command as PushCommand, Control, VERSION, WorkspaceEvent};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size, WriteOutcome};
 use lyrel_wire::workspace::{
     Axis, Block, ReceiptOutcome, UnknownBlock, WorkspaceMutation, WorkspaceOp,
@@ -25,11 +22,11 @@ impl TestRuntime {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
         cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(id) = host_id {
-            cmd.env("LYREL_NEXT_HOST_ID", id);
+            cmd.env("LYREL_RUNTIME_HOST_ID", id);
         }
         let child = cmd.spawn().expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint in time"
@@ -89,7 +86,7 @@ fn fixture_state() -> FixtureState {
 }
 
 #[test]
-fn v4_hello_capabilities_unknown_command_error_and_v3_coexistence() {
+fn hello_capabilities_and_unknown_command_error() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-v4-host"));
 
@@ -99,8 +96,8 @@ fn v4_hello_capabilities_unknown_command_error_and_v3_coexistence() {
     let caps = v4.server_capabilities();
     assert!(caps.iter().any(|c| c == "v4"), "missing v4 cap: {caps:?}");
     assert!(
-        caps.iter().any(|c| c == "v3-fallback"),
-        "missing v3-fallback cap: {caps:?}"
+        !caps.iter().any(|c| c == "v3-fallback" || c == "v3"),
+        "retired v3 capability must not be advertised: {caps:?}"
     );
     assert!(
         caps.iter().any(|c| c == "workspace-events"),
@@ -181,43 +178,11 @@ fn v4_hello_capabilities_unknown_command_error_and_v3_coexistence() {
         "expected ApiList after unknown command error"
     );
 
-    // 3. v3 client coexists cleanly on v4 runtime, can still use SURFACE, cannot use WORKSPACE_EVENTS.
-    let mut v3 = PushClient::connect_v3(state.path()).unwrap();
-    assert_eq!(v3.protocol_version(), VERSION_V3);
-    assert!(v3.server_capabilities().is_empty());
-    v3.send_surface(&SurfaceFrame::PaintAck {
-        surface_id: "surf-v3".into(),
-        seq: 1,
-    })
-    .unwrap();
-    let v3_catalog = v3.api_list().unwrap();
-    assert_eq!(v3_catalog.protocol_version, VERSION_V3);
+    // 3. Legacy v2/v3 handshakes are strictly rejected by the v4 runtime.
+    assert!(endpoint.connect(2, lyrel_transport::PUBLIC).is_err());
+    assert!(endpoint.connect(3, lyrel_transport::PUBLIC).is_err());
 
-    // Raw v3 connection cannot send on WORKSPACE_EVENTS = 5.
-    let mut raw_v3 = endpoint.connect_push_version(VERSION_V3).unwrap();
-    assert_eq!(raw_v3.version(), VERSION_V3);
-    assert!(
-        raw_v3
-            .send(
-                WORKSPACE_EVENTS,
-                &serde_json::json!({ "kind": "layout_updated" })
-            )
-            .is_err()
-    );
-    // Raw v3 connection CAN still send on SURFACE = 4.
-    raw_v3
-        .send(
-            SURFACE,
-            &SurfaceFrame::PaintAck {
-                surface_id: "surf-v3-raw".into(),
-                seq: 2,
-            },
-        )
-        .unwrap();
-
-    drop(raw_v3);
     drop(raw_v4);
-    drop(v3);
     drop(v4);
     runtime.shutdown(state.path());
 }
@@ -244,7 +209,7 @@ fn echo_command() -> Vec<String> {
 }
 
 #[test]
-fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_event_continuity() {
+fn workspace_event_stream_works_without_terminals_and_preserves_terminal_event_continuity() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-ws-stream-host"));
 
@@ -348,8 +313,8 @@ fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_even
     let ws_snap = v4_term.subscribe_workspace(workspace_id).unwrap();
     assert_eq!(ws_snap.layout_rev, 2);
 
-    let mut v3_term = PushClient::connect_v3(state.path()).unwrap();
-    let v3_att = v3_term
+    let mut unsub_term = PushClient::connect(state.path()).unwrap();
+    let unsub_att = unsub_term
         .attach(terminal, Size { cols: 80, rows: 24 }, None)
         .unwrap();
 
@@ -406,35 +371,35 @@ fn v4_workspace_event_stream_works_without_terminals_and_preserves_terminal_even
         }
     }
 
-    // v3_term must observe the continuous terminal event without any v4-only variants or gaps.
-    let mut got_v3_controller = false;
-    let mut last_v3_seq = v3_att.cursor.sequence;
+    // Unsubscribed client must observe the continuous terminal event without receiving WorkspaceEvent.
+    let mut got_unsub_controller = false;
+    let mut last_unsub_seq = unsub_att.cursor.sequence;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !got_v3_controller {
+    while !got_unsub_controller {
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for v3 controller event"
+            "timed out waiting for unsubscribed controller event"
         );
-        match v3_term.next(Duration::from_millis(50)).unwrap() {
+        match unsub_term.next(Duration::from_millis(50)).unwrap() {
             Some(PushNotice::Event(ev)) => {
-                assert_eq!(ev.cursor.sequence, last_v3_seq + 1);
-                last_v3_seq = ev.cursor.sequence;
-                v3_term.acknowledge_event(ev.cursor).unwrap();
+                assert_eq!(ev.cursor.sequence, last_unsub_seq + 1);
+                last_unsub_seq = ev.cursor.sequence;
+                unsub_term.acknowledge_event(ev.cursor).unwrap();
                 if matches!(ev.change, Change::Controller(Some(id)) if id == v4_att.client) {
-                    got_v3_controller = true;
+                    got_unsub_controller = true;
                 }
             }
             Some(PushNotice::Display { .. }) => {
-                let _ = v3_term.acknowledge_display();
+                let _ = unsub_term.acknowledge_display();
             }
             Some(PushNotice::WorkspaceEvent(_)) => {
-                panic!("v3 client must never receive v4 WorkspaceEvent");
+                panic!("unsubscribed client must never receive WorkspaceEvent");
             }
             _ => {}
         }
     }
 
-    drop(v3_term);
+    drop(unsub_term);
     drop(v4_term);
     drop(writer);
     drop(sub);

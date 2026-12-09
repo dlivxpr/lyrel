@@ -521,7 +521,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-head-${{ needs.preflight.outputs.heavy_key || github.run_id }}-server-musl-${{ matrix.target }}
       queue: max
-    name: lyrel-next musl (${{ matrix.target }})
+    name: lyrel-runtime musl (${{ matrix.target }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -600,23 +600,23 @@ jobs:
           bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-runtime"
           bash .github/scripts/assert-static.sh "target/${{ matrix.target }}/release/lyrel-holder"
 
-      - name: Pack verified Next musl archive
+      - name: Pack verified runtime musl archive
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          stage="$RUNNER_TEMP/next-stage-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/runtime-stage-${{ matrix.target }}"
           rm -rf "$stage"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/lyrel-runtime" "$stage/lyrel-runtime"
           cp "target/${{ matrix.target }}/release/lyrel-holder" "$stage/lyrel-holder"
           cp LICENSE "$stage/LICENSE.txt"
-          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
-          node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
+          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-runtime-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
+          node .github/scripts/runtime-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-runtime-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-runtime-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          name: ci-server-${{ matrix.target }}
-          path: ${{ runner.temp }}/ci-server-${{ matrix.target }}
+          name: ci-runtime-${{ matrix.target }}
+          path: ${{ runner.temp }}/ci-runtime-${{ matrix.target }}
           compression-level: 0
           retention-days: 7
           if-no-files-found: error
@@ -634,7 +634,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-head-${{ needs.preflight.outputs.heavy_key || github.run_id }}-server-macos-${{ matrix.target }}
       queue: max
-    name: lyrel-next macOS (${{ matrix.target }})
+    name: lyrel-runtime macOS (${{ matrix.target }})
     runs-on: macos-15
     timeout-minutes: 45
     strategy:
@@ -658,26 +658,26 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
 
-      - name: Verify the standalone macOS server
-        run: bash .github/scripts/build-macos-server.sh
+      - name: Verify the standalone macOS runtime
+        run: bash .github/scripts/build-macos-runtime.sh
 
-      - name: Record verified Next macOS provenance
+      - name: Record verified runtime macOS provenance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          stage="$RUNNER_TEMP/next-stage-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/runtime-stage-${{ matrix.target }}"
           rm -rf "$stage"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/lyrel-runtime" "$stage/lyrel-runtime"
           cp "target/${{ matrix.target }}/release/lyrel-holder" "$stage/lyrel-holder"
           cp LICENSE "$stage/LICENSE.txt"
-          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
-          node .github/scripts/server-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-next-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-server-${{ matrix.target }}"
+          (cd "$stage" && zip -q -j "$RUNNER_TEMP/lyrel-runtime-${{ matrix.target }}.zip" lyrel-runtime lyrel-holder LICENSE.txt)
+          node .github/scripts/runtime-artifact.cjs create "${{ matrix.target }}" "$RUNNER_TEMP/lyrel-runtime-${{ matrix.target }}.zip" "$RUNNER_TEMP/ci-runtime-${{ matrix.target }}"
 
       - uses: actions/upload-artifact@v7
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
-          name: ci-server-${{ matrix.target }}
-          path: ${{ runner.temp }}/ci-server-${{ matrix.target }}
+          name: ci-runtime-${{ matrix.target }}
+          path: ${{ runner.temp }}/ci-runtime-${{ matrix.target }}
           compression-level: 0
           retention-days: 7
           if-no-files-found: error

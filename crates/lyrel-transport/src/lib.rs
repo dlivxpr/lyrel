@@ -1,4 +1,4 @@
-//! Authenticated loopback transport for Next terminals.
+//! Authenticated loopback transport for Lyrel runtime connections.
 mod mux;
 #[cfg(windows)]
 pub mod windows_mapping;
@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 pub use frame::{PRIVATE, PUBLIC};
 
-pub const PUSH_ENDPOINT: &str = "terminal-runtime-v2.json";
-pub const DRAINING_ENDPOINT: &str = "terminal-runtime-draining-v1.json";
+pub const PUSH_ENDPOINT: &str = "runtime-endpoint.json";
+pub const DRAINING_ENDPOINT: &str = "runtime-draining.json";
+pub const LOCAL_TRANSPORT_DOMAIN: &[u8] = b"lyrel-local-runtime\0";
 const TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -52,36 +53,8 @@ impl Endpoint {
     }
 
     pub fn connect_push(&self) -> io::Result<Mux> {
-        match self.connect_push_version(lyrel_wire::push::VERSION) {
-            Ok(mux) => Ok(mux),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::InvalidData
-                        | io::ErrorKind::UnexpectedEof
-                        | io::ErrorKind::ConnectionReset
-                        | io::ErrorKind::BrokenPipe
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                self.connect_push_version(lyrel_wire::push::VERSION_V3)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    pub fn connect_push_version(&self, version: u16) -> io::Result<Mux> {
-        if !matches!(
-            version,
-            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported push dialect version",
-            ));
-        }
-        let wire = self.connect(version, PUBLIC)?;
-        Ok(Mux::with_version(wire.stream, version))
+        let wire = self.connect(lyrel_wire::push::VERSION, PUBLIC)?;
+        Ok(Mux::with_version(wire.stream, lyrel_wire::push::VERSION))
     }
 
     pub fn accept_push(&self, mut stream: TcpStream) -> io::Result<Mux> {
@@ -92,10 +65,7 @@ impl Endpoint {
         let mut header = [0; frame::HEADER_LEN];
         stream.read_exact(&mut header)?;
         let version = u16::from_le_bytes(header[4..6].try_into().unwrap());
-        if !matches!(
-            version,
-            lyrel_wire::push::VERSION_V3 | lyrel_wire::push::VERSION
-        ) {
+        if version != lyrel_wire::push::VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unsupported push dialect version",
@@ -111,17 +81,11 @@ impl Endpoint {
         Ok(Mux::with_version(wire.stream, version))
     }
 
-    pub fn accept_push_version(&self, stream: TcpStream, version: u16) -> io::Result<Mux> {
-        let wire = self.accept(stream, version, PUBLIC)?;
-        wire.stream.set_nonblocking(true)?;
-        Ok(Mux::with_version(wire.stream, version))
-    }
-
     pub fn connect(&self, version: u16, dialect: u8) -> io::Result<Wire> {
         if self.address.ip() != IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "Next endpoint must be loopback",
+                "Lyrel runtime endpoint must be loopback",
             ));
         }
         let mut wire = Wire::new(
@@ -180,7 +144,7 @@ impl Endpoint {
         key[..16].copy_from_slice(first);
         key[16..].copy_from_slice(last);
         let mut hmac = Hmac::<Sha256>::new_from_slice(&key).expect("fixed HMAC key size");
-        hmac.update(b"lyrel-next-local-terminal\0");
+        hmac.update(LOCAL_TRANSPORT_DOMAIN);
         hmac.update(&[dialect, side]);
         hmac.update(&version.to_le_bytes());
         hmac.update(client.as_bytes());
@@ -192,7 +156,7 @@ impl Endpoint {
 fn auth_error(_: hmac::digest::MacError) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "Next endpoint authentication failed",
+        "Lyrel runtime endpoint authentication failed",
     )
 }
 

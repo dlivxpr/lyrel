@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use lyrel_client::PushClient;
 use lyrel_wire::methods::{Idempotency, PermissionScope};
-use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION, VERSION_V3};
+use lyrel_wire::push::{SURFACE_MAX_BYTES, SurfaceFrame, VERSION};
 use lyrel_wire::terminal::{ClientRequest, Terminal};
 use lyrel_wire::workspace::{
     Axis, Block, LayoutNode, ReceiptOutcome, RemoteTarget, UnknownBlock, WorkspaceMutation,
@@ -22,11 +22,11 @@ impl TestRuntime {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
         cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(id) = host_id {
-            cmd.env("LYREL_NEXT_HOST_ID", id);
+            cmd.env("LYREL_RUNTIME_HOST_ID", id);
         }
         let child = cmd.spawn().expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(8);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint in time"
@@ -92,15 +92,17 @@ fn cli_binary_path() -> PathBuf {
 }
 
 #[test]
-fn v4_and_v3_clients_coexist_on_live_runtime_with_surface_channel() {
+fn v4_client_uses_surface_channel_and_runtime_rejects_legacy_v3_handshake() {
     let state = fixture_state();
     let runtime = TestRuntime::start(state.path(), Some("local-v3-host"));
 
     let mut v4 = PushClient::connect(state.path()).unwrap();
     assert_eq!(v4.protocol_version(), VERSION);
 
-    let mut v3 = PushClient::connect_v3(state.path()).unwrap();
-    assert_eq!(v3.protocol_version(), VERSION_V3);
+    // Legacy v2/v3 handshakes must be rejected by the live v4 runtime.
+    let endpoint = lyrel_transport::Endpoint::push_runtime(state.path()).unwrap();
+    assert!(endpoint.connect(2, lyrel_transport::PUBLIC).is_err());
+    assert!(endpoint.connect(3, lyrel_transport::PUBLIC).is_err());
 
     // v4 accepts lightweight JSON SURFACE frames <= 64 KiB and rejects > 64 KiB.
     v4.send_surface(&SurfaceFrame::PaintAck {
@@ -115,18 +117,10 @@ fn v4_and_v3_clients_coexist_on_live_runtime_with_surface_channel() {
     };
     assert!(v4.send_surface(&oversize).is_err());
 
-    // v3 connection still supports SURFACE = 4.
-    v3.send_surface(&SurfaceFrame::PaintAck {
-        surface_id: "surf-v3".into(),
-        seq: 1,
-    })
-    .unwrap();
-
     // Live self-describing methods! API over v4.
     let catalog = v4.api_list().unwrap();
     assert_eq!(catalog.protocol_version, VERSION);
     assert!(catalog.capabilities.iter().any(|c| c == "v4"));
-    assert!(catalog.capabilities.iter().any(|c| c == "v3"));
     assert!(catalog.capabilities.iter().any(|c| c == "workspace"));
     assert!(
         catalog
@@ -146,7 +140,6 @@ fn v4_and_v3_clients_coexist_on_live_runtime_with_surface_channel() {
     );
     assert!(v4.api_describe("does.not.exist").unwrap().is_none());
 
-    drop(v3);
     drop(v4);
     runtime.shutdown(state.path());
 }
@@ -582,12 +575,11 @@ fn managed_remote_workspace_roams_across_devices_and_runtime_restart() {
 }
 
 #[test]
-fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
+fn multimodal_plugin_blocks_serialize_flat_and_roam_optimistically() {
     use lyrel_client::PushNotice;
     use lyrel_wire::push::WorkspaceEvent;
     use lyrel_wire::workspace::{
-        BLOCK_KIND_CODE, CodeBlock, DiffBlock, DocumentBlock, MarkdownBlock, PluginBlock,
-        WebviewBlock,
+        CodeBlock, DiffBlock, DocumentBlock, MarkdownBlock, PluginBlock, WebviewBlock,
     };
 
     let state = fixture_state();
@@ -600,17 +592,16 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
     let initial_b = client_b.subscribe_workspace(workspace_id).unwrap();
     assert_eq!(initial_b.layout_rev, 0);
 
-    // 1. Insert a Code Block deserialized from an M3-compatible envelope with
-    // non-canonical key order and future unknown fields, and verify retrying the
-    // exact same op_id does NOT trigger OpIdReused.
-    let raw_code_payload =
-        r#"{"z_future_flag":true,"path":"src/main.rs","a_extra":42,"host_id":"roam-host"}"#;
-    let code_block: Block = serde_json::from_value(serde_json::json!({
-        "type": "unknown",
-        "kind": BLOCK_KIND_CODE,
-        "raw_payload": raw_code_payload,
-    }))
-    .unwrap();
+    // 1. Insert a flat tagged Code Block and verify retrying the exact same op_id
+    // is idempotent and does NOT trigger OpIdReused.
+    let mut code = CodeBlock::new(Some("src/main.rs".into()));
+    code.host_id = Some("roam-host".into());
+    let code_block = Block::Code(code);
+    let encoded_code = serde_json::to_value(&code_block).unwrap();
+    assert_eq!(encoded_code["type"], "code");
+    assert_eq!(encoded_code["path"], "src/main.rs");
+    assert!(encoded_code.get("raw_payload").is_none());
+
     let code_id = Uuid::new_v4();
     let op_code = Uuid::new_v4();
     let code_mutation = WorkspaceMutation {
@@ -635,7 +626,7 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
     let r1_retry = client_a.mutate_workspace(retry_mutation).unwrap();
     assert_eq!(
         r1_retry, r1,
-        "byte-exact raw_payload must not trigger OpIdReused"
+        "identical flat block retry must not trigger OpIdReused"
     );
 
     // 2. Mount the remaining native multimodal types (Diff, Markdown, Document, Webview, Terminal) + Plugin.
@@ -722,8 +713,11 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
     assert_eq!(layout_b.layout_rev, 7);
     assert_eq!(layout_b.blocks.len(), 7);
     match layout_b.blocks.get(&code_id) {
-        Some(Block::Code(c)) => assert_eq!(c.raw_payload(), Some(raw_code_payload)),
-        other => panic!("expected Code block with preserved raw_payload, got {other:?}"),
+        Some(Block::Code(c)) => {
+            assert_eq!(c.path.as_deref(), Some("src/main.rs"));
+            assert_eq!(c.host_id.as_deref(), Some("roam-host"));
+        }
+        other => panic!("expected Code block, got {other:?}"),
     }
 
     // 3. Optimistic concurrent collaboration on non-terminal blocks:
@@ -804,7 +798,7 @@ fn m4_multimodal_plugin_blocks_preserve_raw_payload_and_roam_optimistically() {
             operation: WorkspaceOp::UpdateBlock {
                 block_id: term_id,
                 expected_block_rev: Some(0),
-                block: Block::Code(CodeBlock::new("hijack.rs")),
+                block: Block::Code(CodeBlock::new(Some("hijack.rs".into()))),
             },
         })
         .unwrap();

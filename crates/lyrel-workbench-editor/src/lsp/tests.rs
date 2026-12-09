@@ -1958,7 +1958,7 @@ fn document_color_provider_returns_inline_color_swatches(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppContext) {
-    use crate::code_editor::{EditorPanelEvent, EditorPanelState, TabCode};
+    use crate::code_editor::{DocumentBufferGroup, EditorPanelEvent, EditorPanelState};
     lyrel_ui_base::config::pin_test_config_dir();
     cx.executor().allow_parking();
     cx.update(|cx| {
@@ -2003,7 +2003,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
                 }
             })
             .detach();
-            let mut code = TabCode::default();
+            let mut code = DocumentBufferGroup::default();
             let shared_host: SharedHost = host.clone();
             let path = file.clone();
             let indent = lyrel_document::text::detect_indent(source, "rust");
@@ -2119,7 +2119,7 @@ fn go_to_type_definition_and_implementation_navigate_to_target(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext) {
-    use crate::code_editor::{EditorPanelState, TabCode};
+    use crate::code_editor::{DocumentBufferGroup, EditorPanelState};
     use gpui_kit::component::Root;
     use lyrel_ui_base::notification_history::{history, install};
     lyrel_ui_base::config::pin_test_config_dir();
@@ -2151,7 +2151,7 @@ fn prepare_rename_prefills_placeholder_and_rejects_null(cx: &mut TestAppContext)
     let (panel, code) = window
         .update(cx, |_, window, cx| {
             let panel = cx.new(|cx| EditorPanelState::new(window, cx));
-            let mut code = TabCode::default();
+            let mut code = DocumentBufferGroup::default();
             let shared_host: SharedHost = host.clone();
             let path = file.clone();
             let indent = lyrel_document::text::detect_indent(source, "rust");
@@ -2968,7 +2968,7 @@ fn superseded_requests_send_cancel_request_and_two_windows_isolate_workspace_sym
                 (panel, created_id)
             })
             .unwrap();
-        let mut code = crate::code_editor::TabCode::new();
+        let mut code = crate::code_editor::DocumentBufferGroup::new();
         code.files.push(buf_id);
         (win, panel, code, buf_id)
     };
@@ -4043,7 +4043,7 @@ fn open_panel_with_files(
 ) -> (
     gpui_kit::WindowHandle<EmptyView>,
     Entity<crate::code_editor::EditorPanelState>,
-    crate::code_editor::TabCode,
+    crate::code_editor::DocumentBufferGroup,
     Vec<BufferId>,
     Arc<Mutex<Vec<NavEvent>>>,
 ) {
@@ -4110,7 +4110,7 @@ fn open_panel_with_files(
             (panel, ids)
         })
         .unwrap();
-    let mut code = crate::code_editor::TabCode::new();
+    let mut code = crate::code_editor::DocumentBufferGroup::new();
     code.files = ids.clone();
     code.roots = roots;
     (win, panel, code, ids, events)

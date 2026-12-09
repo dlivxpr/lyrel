@@ -42,14 +42,14 @@ impl LiveRuntime {
         let child = Command::new(&runtime_bin)
             .arg(&state)
             .arg(&holder_bin)
-            .env("LYREL_NEXT_HOST_ID", host_id)
+            .env("LYREL_RUNTIME_HOST_ID", host_id)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             assert!(
                 Instant::now() < deadline,
                 "lyrel-runtime did not publish push endpoint at {}",
@@ -115,17 +115,22 @@ fn run_json(runtime_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Va
 }
 
 #[test]
-fn status_doctor_and_converged_ws_tab_pane_commands_work_against_next_v4_runtime() {
+fn status_doctor_and_converged_ws_tab_pane_commands_work_against_runtime() {
     let tmp = TempDir::new().unwrap();
     let rt = LiveRuntime::start(tmp.path(), "local-rt", "cli-v4-local");
 
-    // 1. status & doctor & server status
+    // 1. status & doctor & runtime status (plus hidden `server` compatibility alias)
     let status = run_json(&rt.state, &["status"], &[]);
     assert_eq!(status["host_id"], "cli-v4-local");
     assert_eq!(status["protocol_version"], 4);
 
+    let rt_status = run_json(&rt.state, &["runtime", "status"], &[]);
+    assert_eq!(rt_status["host_id"], "cli-v4-local");
+    assert_eq!(rt_status["pid"], status["pid"]);
+
     let srv_status = run_json(&rt.state, &["server", "status"], &[]);
     assert_eq!(srv_status["host_id"], "cli-v4-local");
+    assert_eq!(srv_status["pid"], status["pid"]);
 
     let doc = run_json(&rt.state, &["doctor"], &[]);
     assert_eq!(doc["runtime"]["reachable"], true);
@@ -172,7 +177,7 @@ fn cp_remote_m_targeting_preview_forward_launch_skill_and_worktree_run_end_to_en
     let local_rt = LiveRuntime::start(tmp.path(), "local-rt", "local-host");
     let remote_rt = LiveRuntime::start(tmp.path(), "remote-rt", "remote-box");
     let remote_dir_str = remote_rt.state.to_string_lossy().into_owned();
-    let env_remote = [("LYREL_NEXT_MACHINE_DIR_DEVBOX", remote_dir_str.as_str())];
+    let env_remote = [("LYREL_RUNTIME_MACHINE_DIR_DEVBOX", remote_dir_str.as_str())];
 
     // 1. `-m devbox status` targets the remote Next runtime.
     let remote_status = run_json(&local_rt.state, &["-m", "devbox", "status"], &env_remote);
@@ -365,16 +370,18 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
     // Verify production CLI opened the terminal with `disk_history = true` by default!
     let mut client = PushClient::connect(&rt.state).unwrap();
     let (infos, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    let arr = infos.as_array().expect("terminal_list_info array");
+    let lyrel_wire::host::HostResponse::TerminalListInfo(arr) = infos else {
+        panic!("expected TerminalListInfo response, got {infos:?}");
+    };
     assert_eq!(arr.len(), 1);
-    assert_eq!(
-        arr[0]["disk_history"], true,
+    assert!(
+        arr[0].disk_history,
         "production CLI must open terminals with disk_history=true by default"
     );
-    let unrelated_id = arr[0]["id"].as_str().unwrap().to_owned();
+    let unrelated_id = arr[0].id;
 
     // 2. Create a real Git repo and worktree.
     let repo_dir = tmp.path().join("git-repo");
@@ -434,10 +441,13 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
 
     // Now there should be 2 live terminals: the unrelated one + the worktree one.
     let (infos_before, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    assert_eq!(infos_before.as_array().unwrap().len(), 2);
+    let lyrel_wire::host::HostResponse::TerminalListInfo(before_arr) = infos_before else {
+        panic!("expected TerminalListInfo response, got {infos_before:?}");
+    };
+    assert_eq!(before_arr.len(), 2);
 
     // 3. Remove the worktree with `--close-panes` -> MUST close ONLY the worktree
     //    terminal and keep the unrelated terminal 100% alive!
@@ -458,19 +468,17 @@ fn worktree_rm_close_panes_preserves_unrelated_terminals_and_cli_enables_disk_hi
     assert_eq!(wt_rm["closed_terminals"], 1);
 
     let (infos_after, _) = client
-        .host_rpc("terminal_list_info", serde_json::json!({}))
+        .host_rpc(lyrel_wire::host::HostRequest::TerminalListInfo)
         .unwrap()
         .unwrap();
-    let alive_remaining: Vec<_> = infos_after
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["alive"] == true)
-        .collect();
+    let lyrel_wire::host::HostResponse::TerminalListInfo(after_arr) = infos_after else {
+        panic!("expected TerminalListInfo response, got {infos_after:?}");
+    };
+    let alive_remaining: Vec<_> = after_arr.iter().filter(|item| item.alive).collect();
     assert_eq!(
         alive_remaining.len(),
         1,
-        "only the unrelated terminal outside the worktree MUST remain alive, got: {infos_after}"
+        "only the unrelated terminal outside the worktree MUST remain alive, got: {after_arr:?}"
     );
-    assert_eq!(alive_remaining[0]["id"].as_str().unwrap(), unrelated_id);
+    assert_eq!(alive_remaining[0].id, unrelated_id);
 }

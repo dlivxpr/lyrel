@@ -1,5 +1,5 @@
 //! Next-native desktop window shell (`LyrelApp`) backed by `lyrel-runtime`,
-//! `NextTerminal`, `BlockView` / `RoamingWorkspace`, `ShellLayoutRuntime`,
+//! `TerminalView`, `BlockView` / `RoamingWorkspace`, `ShellLayoutRuntime`,
 //! `WindowPluginRuntime`, dynamic `SharedHost` routing, and restored 1:1 `main`
 //! desktop workbench UI/UX.
 
@@ -38,7 +38,7 @@ use lyrel_ui_base::session::{WindowState, WorkspaceId, WorkspaceStore};
 use lyrel_wire::layout::{RegionLayout, ShellLayout, ShellRegionId};
 use lyrel_wire::workspace::Axis as WireAxis;
 use lyrel_workbench_editor::code_editor::{
-    BarKind, BufferId, BufferKind, EditorPanelEvent, EditorPanelState, EditorStatusCommand, TabCode,
+    BarKind, EditorPanelEvent, EditorPanelState, EditorStatusCommand,
 };
 use uuid::Uuid;
 
@@ -46,16 +46,14 @@ use crate::core::keychain::{CredentialStore as _, OsCredentialStore};
 use crate::ui::block_diff::DiffBlockViewState;
 use crate::ui::block_view::RoamingWorkspace;
 use crate::ui::browser::{
-    BrowserView, HtmlPreviewService, RouteGuard, render_browser_column, render_browser_page_list,
+    BrowserView, RouteGuard, render_browser_column, render_browser_page_list,
 };
 use crate::ui::caffeine::CaffeineState;
-use crate::ui::document_column::{DocumentColumnCallbacks, render_document_column};
 use crate::ui::file_tree::FileTreePanel;
 use crate::ui::forwards::{ForwardManager, start_tunnel_blocking};
 use crate::ui::host_metrics::HostMetricsSampler;
 use crate::ui::insights::InsightsPanel;
 use crate::ui::keymap::ToggleComposer;
-use crate::ui::next_terminal::{self, NextTerminal, Route};
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
@@ -65,7 +63,7 @@ use crate::ui::right_panel::{
 };
 use crate::ui::scm::ScmPanel;
 use crate::ui::search::GlobalSearchPanel;
-use crate::ui::settings::{SettingsSection, SettingsView};
+use crate::ui::settings::SettingsSection;
 use crate::ui::sftp::SftpPanel;
 use crate::ui::shell_layout::ShellLayoutRuntime;
 use crate::ui::ssh_connect::SshConnectPanel;
@@ -82,6 +80,7 @@ use crate::ui::tab_sidebar::{
     DEFAULT_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH, SidebarTabItem, TabContextCommand, TabStatusKind,
     clean_shell_title, render_tab_sidebar, short_path_label,
 };
+use crate::ui::terminal_view::{self, Route, TerminalView};
 use crate::ui::tray::TrayState;
 use crate::ui::window_chrome::{ChromeCommand, PARK_ENTRY_W, WindowChrome, chrome_tile_variant};
 use crate::ui::window_plugins::{PluginSlotContent, WindowPluginRuntime};
@@ -103,7 +102,6 @@ pub(crate) struct WorkbenchTab {
     pub(crate) cwd: PathBuf,
     pub(crate) shell_name: String,
     pub(crate) roaming: Entity<RoamingWorkspace>,
-    pub(crate) code: Option<Box<TabCode>>,
     pub(crate) agent: Option<CLIAgent>,
     pub(crate) muted: bool,
     pub(crate) unread: bool,
@@ -119,7 +117,7 @@ enum ClosedEntry {
     SplitBlock {
         id: Uuid,
         tab_id: TabId,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         axis: WireAxis,
         _closed_at: Instant,
     },
@@ -246,8 +244,6 @@ fn effective_agent_launch_command(agent: CLIAgent, cfg: &Config) -> String {
 pub struct LyrelApp {
     focus: FocusHandle,
     workspace: WorkspaceId,
-    #[allow(dead_code)]
-    workspace_uuid: Uuid,
     workspace_name: String,
     route: Route,
     route_label: String,
@@ -281,8 +277,6 @@ pub struct LyrelApp {
     insights: Entity<InsightsPanel>,
     sidebar_browser: Entity<BrowserView>,
     editor: Entity<EditorPanelState>,
-    #[allow(dead_code)]
-    settings: Entity<SettingsView>,
     palette: Entity<CommandPalette>,
     switcher: Entity<WorkspaceSwitcher>,
     status_clock: Entity<Clock>,
@@ -294,7 +288,7 @@ pub struct LyrelApp {
     notification_filter: NotificationFilter,
     show_sftp_drawer: bool,
     show_ssh_drawer: bool,
-    parked_terminals: Vec<Entity<NextTerminal>>,
+    parked_terminals: Vec<Entity<TerminalView>>,
     folded_groups: BTreeSet<String>,
     past_sessions: Vec<lyrel_foundation::core::agent_history::PastSession>,
     monitor_range: MonitorRange,
@@ -484,7 +478,7 @@ impl LyrelApp {
         let _ = cx;
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn for_workspace_at(
         workspace: WorkspaceId,
         cwd: Option<PathBuf>,
@@ -533,8 +527,7 @@ impl LyrelApp {
             .or(launch_cwd)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_else(std::env::temp_dir);
-        let state_dir =
-            lyrel_foundation::core::config::config_dir_path().map(|dir| dir.join("next-terminal"));
+        let state_dir = lyrel_foundation::runtime_helpers::runtime_state_dir();
         let workspace_uuid = workspace
             .to_string()
             .parse::<Uuid>()
@@ -609,9 +602,9 @@ impl LyrelApp {
                 })
             } else {
                 let shell = tab_cmd.map(shell_for_command);
-                let launch = next_terminal::launch(Some(tab_cwd.clone()), shell);
+                let launch = terminal_view::launch(Some(tab_cwd.clone()), shell);
                 let terminal = cx.new(|cx| {
-                    NextTerminal::new(tab_route.clone(), launch, None, font_size, window, cx)
+                    TerminalView::new(tab_route.clone(), launch, None, font_size, window, cx)
                 });
                 cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
                 if focus_now {
@@ -756,7 +749,6 @@ impl LyrelApp {
                     cwd: tab_cwd,
                     shell_name: default_shell_name.clone(),
                     roaming: tab_roaming,
-                    code: None,
                     agent: persisted.agent,
                     muted: false,
                     unread: false,
@@ -790,7 +782,6 @@ impl LyrelApp {
                     cwd: workbench_cwd.clone(),
                     shell_name: default_shell_name,
                     roaming: initial_roaming,
-                    code: None,
                     agent: detected_agent,
                     muted: false,
                     unread: false,
@@ -816,7 +807,7 @@ impl LyrelApp {
             let mut panel = FileTreePanel::new(host.clone(), workbench_cwd.clone(), window, cx);
             panel.set_open_file_handler(Arc::new(move |path, window, cx| {
                 let _ = weak_files_open.update(cx, |app, cx| {
-                    app.open_file_in_document_column(path, window, cx);
+                    app.open_file_in_workspace_block(path, window, cx);
                 });
             }));
             panel.set_insert_path_handler(Arc::new(move |rel_path, _window, cx| {
@@ -927,7 +918,7 @@ impl LyrelApp {
             panel.set_open_handler(Arc::new(move |path, line, window, cx| {
                 let _ = weak_search_open.update(cx, |app, cx| {
                     let line0 = line.map(|l| l.saturating_sub(1) as usize);
-                    app.open_file_in_document_column_at(path, line0, None, window, cx);
+                    app.open_file_in_workspace_block_at(path, line0, None, window, cx);
                 });
             }));
             panel.set_back_to_files_handler(Arc::new(move |_, cx| {
@@ -1026,8 +1017,6 @@ impl LyrelApp {
             view
         });
 
-        let settings = cx.new(|_| SettingsView::new(SettingsSection::General));
-
         let weak_palette = weak_self.clone();
         let palette = cx.new(|cx| {
             let mut p = CommandPalette::new(window, cx);
@@ -1062,12 +1051,8 @@ impl LyrelApp {
                     let remote_key = route_owner_host(&Route::Managed(managed.clone()));
                     let remote_id = FoundationHostId::from_connection_key(&remote_key);
                     let bg = cx.background_executor().spawn(async move {
-                        lyrel_host::NextRemoteHost::connect_managed(
-                            remote_id,
-                            &runtime_bin,
-                            &managed,
-                        )
-                        .ok()
+                        lyrel_host::RemoteHost::connect_managed(remote_id, &runtime_bin, &managed)
+                            .ok()
                     });
                     cx.spawn(async move |this, cx| {
                         if let Some(connected) = bg.await {
@@ -1238,7 +1223,6 @@ impl LyrelApp {
         let app = Self {
             focus: cx.focus_handle(),
             workspace,
-            workspace_uuid,
             workspace_name,
             route,
             route_label,
@@ -1280,7 +1264,6 @@ impl LyrelApp {
             insights,
             sidebar_browser,
             editor,
-            settings,
             palette,
             switcher,
             status_clock,
@@ -1382,11 +1365,6 @@ impl LyrelApp {
             }
             true
         });
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_active_host(&mut self, host: SharedHost, cx: &mut Context<Self>) {
-        self.set_active_host_with_key(None, host, cx);
     }
 
     pub(crate) fn set_active_host_with_key(
@@ -1696,7 +1674,7 @@ impl LyrelApp {
     fn park_closed_split_terminal(
         &mut self,
         tab_id: TabId,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         axis: WireAxis,
         cx: &mut Context<Self>,
     ) {
@@ -1804,14 +1782,19 @@ impl LyrelApp {
             .expect("whole_window tests require an active tab")
     }
 
+    fn focused_workbench_view(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::ui::block_view::WorkbenchDocumentView>> {
+        self.active_roaming()
+            .and_then(|r| r.read(cx).focused_workbench_view())
+    }
+
     fn editor_has_focus(&self, window: &Window, cx: &App) -> bool {
         let Some(tab) = self.active_tab_ref() else {
             return false;
         };
-        let Some(code) = tab.code.as_deref() else {
-            return false;
-        };
-        if !code.visible || code.active_id().is_none() {
+        if tab.roaming.read(cx).focused_workbench_view().is_none() {
             return false;
         }
         // If focused terminal currently holds keyboard focus, the editor does NOT have focus.
@@ -1847,16 +1830,16 @@ impl LyrelApp {
         cx.notify();
     }
 
-    fn open_file_in_document_column(
+    fn open_file_in_workspace_block(
         &mut self,
         path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_file_in_document_column_at(path, None, None, window, cx);
+        self.open_file_in_workspace_block_at(path, None, None, window, cx);
     }
 
-    fn open_file_in_document_column_at(
+    fn open_file_in_workspace_block_at(
         &mut self,
         path: PathBuf,
         line: Option<usize>,
@@ -1875,45 +1858,26 @@ impl LyrelApp {
         cx.notify();
     }
 
-    fn editor_show_buffer_in_tab(
-        &mut self,
-        tab_id: TabId,
-        id: BufferId,
-        front: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+    fn editor_new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(roaming) = self.active_roaming() else {
             return;
         };
-        let code = tab.code.get_or_insert_with(|| Box::new(TabCode::new()));
-        if front {
-            self.sidebar_browser
-                .update(cx, |b, cx| b.set_column_open(false, cx));
-            code.show(id);
-            code.visible = true;
-            let code_ref: &TabCode = code;
-            self.editor.update(cx, |editor, cx| {
-                editor.focus_editor(tab_id, code_ref, window, cx);
-                editor.lsp_sync_buffers(cx);
-            });
-        } else {
-            code.append(id);
-            self.editor.update(cx, |ed, cx| ed.lsp_sync_buffers(cx));
-        }
+        let host_key = Some(route_owner_host(&self.route));
+        roaming.update(cx, |ws, cx| {
+            ws.open_untitled_code_block(host_key, None, window, cx);
+        });
         cx.notify();
     }
 
-    fn editor_new_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+    fn editor_new_markdown_untitled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(roaming) = self.active_roaming() else {
             return;
         };
-        let tab_id = tab.id;
-        let host = self.host.clone();
-        let id = self.editor.update(cx, |editor, cx| {
-            editor.new_untitled(host, BufferKind::Text, window, cx)
+        let host_key = Some(route_owner_host(&self.route));
+        roaming.update(cx, |ws, cx| {
+            ws.open_untitled_markdown_block(host_key, window, cx);
         });
-        self.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
+        cx.notify();
     }
 
     fn editor_open_text_in_untitled(
@@ -1922,151 +1886,14 @@ impl LyrelApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+        let Some(roaming) = self.active_roaming() else {
             return;
         };
-        let tab_id = tab.id;
-        let host = self.host.clone();
-        let id = self.editor.update(cx, |editor, cx| {
-            let id = editor.new_untitled(host, BufferKind::Text, window, cx);
-            if let Some(code_input) = editor
-                .buffers()
-                .get(id)
-                .and_then(|f| f.input.code().cloned())
-            {
-                code_input.update(cx, |st, cx| st.set_value(text, window, cx));
-            }
-            id
+        let host_key = Some(route_owner_host(&self.route));
+        roaming.update(cx, |ws, cx| {
+            ws.open_untitled_code_block(host_key, Some(text), window, cx);
         });
-        self.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
-    }
-
-    fn editor_close_buffer(&mut self, id: BufferId, window: &mut Window, cx: &mut Context<Self>) {
-        let dirty_label = self
-            .editor
-            .read(cx)
-            .buffers()
-            .get(id)
-            .filter(|b| b.dirty)
-            .map(|b| b.label().to_string());
-        if let Some(label) = dirty_label {
-            let is_zh = current_language_code() == "zh-CN";
-            let title = if is_zh {
-                format!("关闭未保存的文件“{label}”？")
-            } else {
-                format!("Close unsaved file \"{label}\"?")
-            };
-            let detail = if is_zh {
-                "如果不保存，未保存的更改将丢失。"
-            } else {
-                "Your changes will be lost if you don't save them."
-            };
-            let answer = window.prompt(
-                gpui_kit::PromptLevel::Warning,
-                &title,
-                Some(detail),
-                &[
-                    gpui_kit::PromptButton::cancel(t(L10nKey::Cancel)),
-                    gpui_kit::PromptButton::ok(if is_zh {
-                        "不保存并关闭"
-                    } else {
-                        "Don't Save"
-                    }),
-                    gpui_kit::PromptButton::ok(if is_zh { "保存并关闭" } else { "Save" }),
-                ],
-                cx,
-            );
-            let save_root = self
-                .active_tab_ref()
-                .map(|t| t.cwd.clone())
-                .unwrap_or_else(|| self.cwd.clone());
-            cx.spawn_in(window, async move |this, cx| match answer.await {
-                Ok(1) => {
-                    let _ = this.update_in(cx, |app, window, cx| {
-                        app.editor_force_close_buffer(id, window, cx);
-                    });
-                }
-                Ok(2) => {
-                    let _ = this.update_in(cx, |app, window, cx| {
-                        app.editor.update(cx, |ed, cx| {
-                            ed.save(id, false, &save_root, window, cx);
-                        });
-                        app.editor_force_close_buffer(id, window, cx);
-                    });
-                }
-                _ => {}
-            })
-            .detach();
-            return;
-        }
-        self.editor_force_close_buffer(id, window, cx);
-    }
-
-    fn editor_force_close_buffer(
-        &mut self,
-        id: BufferId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.editor
-            .update(cx, |ed, cx| ed.discard_code_draft(id, cx));
-        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
-            return;
-        };
-        let tab_id = tab.id;
-        if let Some(code) = tab.code.as_deref_mut() {
-            code.close_in_focused(id);
-            if code.files.is_empty() && !code.is_split() {
-                code.active = 0;
-                code.visible = false;
-                self.focus_active_terminal(window, cx);
-            } else {
-                let code_ref: &TabCode = code;
-                self.editor.update(cx, |editor, cx| {
-                    editor.focus_editor(tab_id, code_ref, window, cx);
-                });
-            }
-        }
-        self.editor.update(cx, |ed, cx| ed.lsp_sync_buffers(cx));
         cx.notify();
-    }
-
-    fn editor_close_other_buffers(
-        &mut self,
-        keep_id: BufferId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let others: Vec<BufferId> = self
-            .active_tab_ref()
-            .and_then(|t| t.code.as_deref())
-            .map(|c| {
-                c.files
-                    .iter()
-                    .copied()
-                    .filter(|&fid| fid != keep_id)
-                    .collect()
-            })
-            .unwrap_or_default();
-        for fid in others {
-            self.editor_close_buffer(fid, window, cx);
-        }
-    }
-
-    fn preview_html_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if !cx.has_global::<HtmlPreviewService>() {
-            return;
-        }
-        let service = cx.global::<HtmlPreviewService>().clone();
-        let host = self.host.clone();
-        if let Ok(mount) = crate::ui::off_ui_thread(move || service.mount_in_app(host, &path)) {
-            let url = mount.url().to_string();
-            self.sidebar_browser.update(cx, |b, cx| {
-                b.set_html_mount(mount);
-                b.navigate_typed(&url, window, cx);
-            });
-            self.open_right_tool(RightPanelTab::Browser, cx);
-        }
     }
 
     fn handle_editor_event(
@@ -2076,62 +1903,53 @@ impl LyrelApp {
         cx: &mut Context<Self>,
     ) {
         match event {
-            EditorPanelEvent::OpenCompleted { tab, id, front, .. } => {
-                self.editor_show_buffer_in_tab(*tab, *id, *front, window, cx);
-            }
-            EditorPanelEvent::BuffersDiscarded { ids } => {
-                for tab in &mut self.tabs {
-                    if let Some(code) = tab.code.as_deref_mut() {
-                        for id in ids {
-                            code.forget_everywhere(*id);
-                        }
-                        if code.files.is_empty() && !code.is_split() {
-                            code.active = 0;
-                            code.visible = false;
-                        }
-                    }
-                }
+            EditorPanelEvent::BuffersDiscarded { .. } => {
                 self.editor.update(cx, |ed, cx| ed.lsp_sync_buffers(cx));
                 cx.notify();
             }
             EditorPanelEvent::StatusCommand(cmd) => {
-                let Some(tab) = self.tabs.get(self.active_tab) else {
+                let Some(wb) = self.focused_workbench_view(cx) else {
                     return;
                 };
-                let tab_id = tab.id;
-                let Some(code) = tab.code.as_deref() else {
-                    return;
-                };
-                match cmd {
-                    EditorStatusCommand::TogglePreview => {
-                        self.editor.update(cx, |ed, cx| {
-                            ed.toggle_document_preview(tab_id, code, window, cx);
-                        });
-                    }
-                    EditorStatusCommand::ToggleWrap => {
-                        if let Some(wrap) = self
-                            .editor
-                            .update(cx, |ed, cx| ed.toggle_document_wrap(code, window, cx))
-                        {
-                            cx.update_global::<Config, _>(|cfg, _| {
-                                cfg.0.editor_soft_wrap = wrap;
-                                cfg.0.save();
+                wb.update(cx, |view, cx| {
+                    let tab_id = view.tab_id();
+                    let code = view.code_group();
+                    let panel = view.panel().clone();
+                    match cmd {
+                        EditorStatusCommand::TogglePreview => {
+                            panel.update(cx, |ed, cx| {
+                                ed.toggle_document_preview(tab_id, code, window, cx);
                             });
                         }
-                    }
-                    EditorStatusCommand::ToggleLineEnding => {
-                        self.editor.update(cx, |ed, cx| {
-                            ed.toggle_line_ending(code, cx);
-                        });
-                    }
-                    EditorStatusCommand::GoToLine => {
-                        if let Some(id) = code.active_id() {
-                            self.editor.update(cx, |ed, cx| {
-                                ed.open_bar(BarKind::GoToLine { id }, String::new(), window, cx);
+                        EditorStatusCommand::ToggleWrap => {
+                            if let Some(wrap) =
+                                panel.update(cx, |ed, cx| ed.toggle_document_wrap(code, window, cx))
+                            {
+                                cx.update_global::<Config, _>(|cfg, _| {
+                                    cfg.0.editor_soft_wrap = wrap;
+                                    cfg.0.save();
+                                });
+                            }
+                        }
+                        EditorStatusCommand::ToggleLineEnding => {
+                            panel.update(cx, |ed, cx| {
+                                ed.toggle_line_ending(code, cx);
                             });
                         }
+                        EditorStatusCommand::GoToLine => {
+                            if let Some(id) = view.buffer_id() {
+                                panel.update(cx, |ed, cx| {
+                                    ed.open_bar(
+                                        BarKind::GoToLine { id },
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }
                     }
-                }
+                });
                 cx.notify();
             }
             EditorPanelEvent::BufferSaved { id, .. } => {
@@ -2152,7 +1970,7 @@ impl LyrelApp {
             EditorPanelEvent::OpenLocationAt {
                 path, line, column, ..
             } => {
-                self.open_file_in_document_column_at(
+                self.open_file_in_workspace_block_at(
                     path.clone(),
                     Some(line.saturating_sub(1) as usize),
                     Some(column.saturating_sub(1) as usize),
@@ -2161,7 +1979,7 @@ impl LyrelApp {
                 );
             }
             EditorPanelEvent::FollowLink { path, .. } => {
-                self.open_file_in_document_column(path.clone(), window, cx);
+                self.open_file_in_workspace_block(path.clone(), window, cx);
             }
             _ => {}
         }
@@ -2223,7 +2041,9 @@ impl LyrelApp {
                         );
                     }
                     crate::ui::block_view::BlockView::Code { block, .. } => {
-                        return Some(block.path.clone());
+                        if let Some(p) = &block.path {
+                            return Some(p.clone());
+                        }
                     }
                     crate::ui::block_view::BlockView::Markdown { block, .. } => {
                         if let Some(p) = &block.path {
@@ -2237,22 +2057,7 @@ impl LyrelApp {
                 }
             }
         }
-        let tab = self.active_tab_ref()?;
-        let code = tab.code.as_deref()?;
-        if !code.visible {
-            return None;
-        }
-        let id = code.active_id()?;
-        let file = self.editor.read(cx).buffers().get(id)?;
-        if file.path.as_os_str().is_empty() {
-            None
-        } else {
-            Some(
-                lyrel_ui_base::path_display::native_separators(&file.path)
-                    .display()
-                    .to_string(),
-            )
-        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2273,9 +2078,9 @@ impl LyrelApp {
                     .map(|n| n.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| default_shell_display_name(&self.shells));
-        let launch = next_terminal::launch(Some(cwd.clone()), shell);
+        let launch = terminal_view::launch(Some(cwd.clone()), shell);
         let terminal = cx.new(|cx| {
-            NextTerminal::new(self.route.clone(), launch, None, self.font_size, window, cx)
+            TerminalView::new(self.route.clone(), launch, None, self.font_size, window, cx)
         });
         cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
         let fh = terminal.read(cx).terminal_focus_handle();
@@ -2293,7 +2098,7 @@ impl LyrelApp {
         shell_name: String,
         custom_name: Option<String>,
         agent: Option<CLIAgent>,
-        terminal: Entity<NextTerminal>,
+        terminal: Entity<TerminalView>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2366,7 +2171,6 @@ impl LyrelApp {
             cwd,
             shell_name,
             roaming,
-            code: None,
             agent,
             muted: false,
             unread: false,
@@ -2897,14 +2701,6 @@ impl LyrelApp {
     }
 
     fn close_active_pane_or_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor_has_focus(window, cx)
-            && let Some(tab) = self.active_tab_ref()
-            && let Some(code) = tab.code.as_deref()
-            && let Some(id) = code.active_id()
-        {
-            self.editor_close_buffer(id, window, cx);
-            return;
-        }
         let Some(roaming) = self.active_roaming() else {
             return;
         };
@@ -3831,6 +3627,7 @@ impl LyrelApp {
                 self.open_right_tool(RightPanelTab::Files, cx);
             }
             PaletteCommand::ToggleScm => self.open_right_tool(RightPanelTab::Scm, cx),
+            #[cfg(test)]
             PaletteCommand::ToggleSearch => {
                 self.files_search_mode = true;
                 self.open_right_tool(RightPanelTab::Files, cx);
@@ -3964,7 +3761,7 @@ impl LyrelApp {
                 }
             }
             PaletteCommand::OpenFileAt { path, line, col } => {
-                self.open_file_in_document_column_at(
+                self.open_file_in_workspace_block_at(
                     path,
                     line.map(|l| l.saturating_sub(1) as usize),
                     col.map(|c| c.saturating_sub(1) as usize),
@@ -5153,12 +4950,10 @@ impl LyrelApp {
                     return;
                 }
                 if let Some(tab) = this.active_tab_ref()
-                    && let Some(code) = tab.code.as_deref()
-                    && let Some(id) = code.active_id()
+                    && let Some(wb) = this.focused_workbench_view(cx)
                 {
                     let root = tab.cwd.clone();
-                    this.editor
-                        .update(cx, |ed, cx| ed.save(id, false, &root, window, cx));
+                    wb.update(cx, |w, cx| w.save(&root, window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorSaveAs, window, cx| {
@@ -5167,12 +4962,10 @@ impl LyrelApp {
                     return;
                 }
                 if let Some(tab) = this.active_tab_ref()
-                    && let Some(code) = tab.code.as_deref()
-                    && let Some(id) = code.active_id()
+                    && let Some(wb) = this.focused_workbench_view(cx)
                 {
                     let root = tab.cwd.clone();
-                    this.editor
-                        .update(cx, |ed, cx| ed.save_as(id, &root, window, cx));
+                    wb.update(cx, |w, cx| w.save_as(&root, window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorGoToLine, window, cx| {
@@ -5180,174 +4973,107 @@ impl LyrelApp {
                     cx.propagate();
                     return;
                 }
-                if let Some(tab) = this.active_tab_ref()
-                    && let Some(code) = tab.code.as_deref()
-                    && let Some(id) = code.active_id()
-                {
-                    this.editor.update(cx, |ed, cx| {
-                        ed.open_bar(BarKind::GoToLine { id }, String::new(), window, cx);
-                    });
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    let (panel, buf_id) = {
+                        let view = wb.read(cx);
+                        (view.panel().clone(), view.buffer_id())
+                    };
+                    if let Some(id) = buf_id {
+                        panel.update(cx, |ed, cx| {
+                            ed.open_bar(BarKind::GoToLine { id }, String::new(), window, cx);
+                        });
+                    }
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorNewFile, window, cx| {
                 this.editor_new_untitled(window, cx);
             }))
             .on_action(cx.listener(|this, _: &EditorNewMarkdownFile, window, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active_tab) {
-                    let tab_id = tab.id;
-                    let host = this.host.clone();
-                    let id = this.editor.update(cx, |ed, cx| {
-                        ed.new_untitled(host, BufferKind::Markdown, window, cx)
-                    });
-                    this.editor_show_buffer_in_tab(tab_id, id, true, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &EditorSplitRight, window, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active_tab)
-                    && let Some(code) = tab.code.as_deref_mut()
-                    && let Some(id) = code.active_id()
-                {
-                    let tid = tab.id;
-                    code.split_with(id);
-                    let code_ref: &TabCode = code;
-                    this.editor
-                        .update(cx, |ed, cx| ed.focus_editor(tid, code_ref, window, cx));
-                    cx.notify();
-                }
+                this.editor_new_markdown_untitled(window, cx);
             }))
             .on_action(cx.listener(|this, _: &EditorFocusLeftGroup, window, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active_tab)
-                    && let Some(code) = tab.code.as_deref_mut()
-                    && code.is_split()
-                    && !code.focus_is_left()
-                {
-                    let tid = tab.id;
-                    code.swap_focus();
-                    let code_ref: &TabCode = code;
-                    this.editor
-                        .update(cx, |ed, cx| ed.focus_editor(tid, code_ref, window, cx));
-                    cx.notify();
+                if let Some(roaming) = this.active_roaming() {
+                    roaming.update(cx, |ws, cx| {
+                        ws.focus_direction(-1, 0, window, cx);
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorFocusRightGroup, window, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active_tab)
-                    && let Some(code) = tab.code.as_deref_mut()
-                    && code.is_split()
-                    && code.focus_is_left()
-                {
-                    let tid = tab.id;
-                    code.swap_focus();
-                    let code_ref: &TabCode = code;
-                    this.editor
-                        .update(cx, |ed, cx| ed.focus_editor(tid, code_ref, window, cx));
-                    cx.notify();
+                if let Some(roaming) = this.active_roaming() {
+                    roaming.update(cx, |ws, cx| {
+                        ws.focus_direction(1, 0, window, cx);
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorGoToDefinition, window, cx| {
-                let active_ix = this.active_tab;
-                let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take()) else {
-                    return;
-                };
-                this.editor
-                    .update(cx, |ed, cx| ed.lsp_go_to_definition(&code, window, cx));
-                if let Some(t) = this.tabs.get_mut(active_ix)
-                    && t.code.is_none()
-                {
-                    t.code = Some(code);
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.lsp_go_to_definition(code, window, cx));
+                    });
                 }
             }))
             .on_action(
                 cx.listener(|this, _: &EditorGoToTypeDefinition, window, cx| {
-                    let active_ix = this.active_tab;
-                    let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take())
-                    else {
-                        return;
-                    };
-                    this.editor.update(cx, |ed, cx| {
-                        ed.lsp_go_to_type_definition(&code, window, cx);
-                    });
-                    if let Some(t) = this.tabs.get_mut(active_ix)
-                        && t.code.is_none()
-                    {
-                        t.code = Some(code);
+                    if let Some(wb) = this.focused_workbench_view(cx) {
+                        wb.update(cx, |view, cx| {
+                            let panel = view.panel().clone();
+                            let code = view.code_group();
+                            panel.update(cx, |ed, cx| {
+                                ed.lsp_go_to_type_definition(code, window, cx);
+                            });
+                        });
                     }
                 }),
             )
             .on_action(
                 cx.listener(|this, _: &EditorGoToImplementation, window, cx| {
-                    let active_ix = this.active_tab;
-                    let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take())
-                    else {
-                        return;
-                    };
-                    this.editor.update(cx, |ed, cx| {
-                        ed.lsp_go_to_implementation(&code, window, cx);
-                    });
-                    if let Some(t) = this.tabs.get_mut(active_ix)
-                        && t.code.is_none()
-                    {
-                        t.code = Some(code);
+                    if let Some(wb) = this.focused_workbench_view(cx) {
+                        wb.update(cx, |view, cx| {
+                            let panel = view.panel().clone();
+                            let code = view.code_group();
+                            panel.update(cx, |ed, cx| {
+                                ed.lsp_go_to_implementation(code, window, cx);
+                            });
+                        });
                     }
                 }),
             )
             .on_action(cx.listener(|this, _: &EditorFormatDocument, window, cx| {
-                let active_ix = this.active_tab;
-                let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take()) else {
-                    return;
-                };
-                this.editor
-                    .update(cx, |ed, cx| ed.lsp_format_document(&code, window, cx));
-                if let Some(t) = this.tabs.get_mut(active_ix)
-                    && t.code.is_none()
-                {
-                    t.code = Some(code);
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.lsp_format_document(code, window, cx));
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorRenameSymbol, window, cx| {
-                let active_ix = this.active_tab;
-                let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take()) else {
-                    return;
-                };
-                this.editor
-                    .update(cx, |ed, cx| ed.lsp_rename_start(&code, window, cx));
-                if let Some(t) = this.tabs.get_mut(active_ix)
-                    && t.code.is_none()
-                {
-                    t.code = Some(code);
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.lsp_rename_start(code, window, cx));
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorQuickFix, window, cx| {
-                let active_ix = this.active_tab;
-                let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take()) else {
-                    return;
-                };
-                this.editor
-                    .update(cx, |ed, cx| ed.lsp_code_actions(&code, window, cx));
-                if let Some(t) = this.tabs.get_mut(active_ix)
-                    && t.code.is_none()
-                {
-                    t.code = Some(code);
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.lsp_code_actions(code, window, cx));
+                    });
                 }
             }))
             .on_action(cx.listener(|this, _: &EditorToggleWorkspaceLsp, _, cx| {
-                let active_ix = this.active_tab;
-                let Some(code) = this.tabs.get_mut(active_ix).and_then(|t| t.code.take()) else {
-                    return;
-                };
-                this.editor
-                    .update(cx, |ed, cx| ed.lsp_toggle_workspace(&code, cx));
-                if let Some(t) = this.tabs.get_mut(active_ix)
-                    && t.code.is_none()
-                {
-                    t.code = Some(code);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ToggleCodePanel, _, cx| {
-                if let Some(tab) = this.tabs.get_mut(this.active_tab)
-                    && let Some(code) = tab.code.as_deref_mut()
-                {
-                    code.visible = !code.visible;
-                    cx.notify();
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.lsp_toggle_workspace(code, cx));
+                    });
                 }
             }))
             .on_action(cx.listener(|_this, _: &ToggleDocumentFill, _, cx| {
@@ -5370,28 +5096,32 @@ impl LyrelApp {
                 this.set_document_ratio(2.0 / 3.0, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDocumentPreview, window, cx| {
-                if let Some(tab) = this.active_tab_ref()
-                    && let Some(code) = tab.code.as_deref()
-                {
-                    let tab_id = tab.id;
-                    this.editor.update(cx, |ed, cx| {
-                        ed.toggle_document_preview(tab_id, code, window, cx);
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    wb.update(cx, |view, cx| {
+                        let tab_id = view.tab_id();
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| {
+                            ed.toggle_document_preview(tab_id, code, window, cx);
+                        });
                     });
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleDocumentWrap, window, cx| {
-                if let Some(tab) = this.active_tab_ref()
-                    && let Some(code) = tab.code.as_deref()
-                    && let Some(wrap) = this
-                        .editor
-                        .update(cx, |ed, cx| ed.toggle_document_wrap(code, window, cx))
-                {
-                    cx.update_global::<Config, _>(|c, _| {
-                        c.0.editor_soft_wrap = wrap;
-                        c.0.save();
+                if let Some(wb) = this.focused_workbench_view(cx) {
+                    let wrap = wb.update(cx, |view, cx| {
+                        let panel = view.panel().clone();
+                        let code = view.code_group();
+                        panel.update(cx, |ed, cx| ed.toggle_document_wrap(code, window, cx))
                     });
-                    cx.notify();
+                    if let Some(wrap) = wrap {
+                        cx.update_global::<Config, _>(|c, _| {
+                            c.0.editor_soft_wrap = wrap;
+                            c.0.save();
+                        });
+                        cx.notify();
+                    }
                 }
             }))
             .on_action(cx.listener(|_this, _: &ToggleDiffViewMode, _, cx| {
@@ -5427,7 +5157,7 @@ impl Render for LyrelApp {
             let paths = std::mem::take(&mut self.pending_open_paths);
             for path in paths {
                 if path.is_file() {
-                    self.open_file_in_document_column(path, window, cx);
+                    self.open_file_in_workspace_block(path, window, cx);
                 } else {
                     self.create_tab_with(path, None, None, window, cx);
                 }
@@ -5749,130 +5479,6 @@ impl Render for LyrelApp {
                             });
                         });
                     }),
-                    cx,
-                );
-                Some((el, doc_layout))
-            } else if let Some(tab) = self.active_tab_ref()
-                && let Some(code) = tab.code.as_deref()
-                && code.visible
-            {
-                let tab_id = tab.id;
-                let save_root = tab.cwd.clone();
-                let weak_s = cx.entity().downgrade();
-                let weak_cb = cx.entity().downgrade();
-                let weak_co = cx.entity().downgrade();
-                let weak_rv = cx.entity().downgrade();
-                let weak_ph = cx.entity().downgrade();
-                let weak_sw = cx.entity().downgrade();
-                let weak_nf = cx.entity().downgrade();
-                let weak_l = cx.entity().downgrade();
-                let weak_rt = cx.entity().downgrade();
-                let weak_cc = cx.entity().downgrade();
-                let weak_rs = cx.entity().downgrade();
-                let el = render_document_column(
-                    &self.editor,
-                    tab_id,
-                    code,
-                    save_root,
-                    doc_layout,
-                    Some(dock_width_px),
-                    DocumentColumnCallbacks {
-                        on_select_file: Rc::new(move |ix, window, cx| {
-                            let _ = weak_s.update(cx, |this, cx| {
-                                if let Some(t) = this.tabs.get_mut(this.active_tab)
-                                    && let Some(c) = t.code.as_deref_mut()
-                                {
-                                    let tid = t.id;
-                                    this.editor.update(cx, |ed, cx| {
-                                        ed.activate(ix, tid, c, window, cx);
-                                    });
-                                }
-                                cx.notify();
-                            });
-                        }),
-                        on_close_file: Rc::new(move |id, window, cx| {
-                            let _ = weak_cb.update(cx, |this, cx| {
-                                this.editor_close_buffer(id, window, cx);
-                            });
-                        }),
-                        on_close_other_files: Rc::new(move |keep_id, window, cx| {
-                            let _ = weak_co.update(cx, |this, cx| {
-                                this.editor_close_other_buffers(keep_id, window, cx);
-                            });
-                        }),
-                        on_reveal_in_tree: Rc::new(move |path, _window, cx| {
-                            let _ = weak_rv.update(cx, |this, cx| {
-                                this.files_search_mode = false;
-                                this.open_right_tool(RightPanelTab::Files, cx);
-                                this.file_tree
-                                    .update(cx, |ft, cx| ft.reveal_path(&path, cx));
-                            });
-                        }),
-                        on_preview_html: Rc::new(move |path, window, cx| {
-                            let _ = weak_ph.update(cx, |this, cx| {
-                                this.preview_html_file(path, window, cx);
-                            });
-                        }),
-                        on_swap_split_focus: Rc::new(move |window, cx| {
-                            let _ = weak_sw.update(cx, |this, cx| {
-                                if let Some(t) = this.tabs.get_mut(this.active_tab)
-                                    && let Some(c) = t.code.as_deref_mut()
-                                {
-                                    let tid = t.id;
-                                    c.swap_focus();
-                                    let c_ref: &TabCode = c;
-                                    this.editor.update(cx, |ed, cx| {
-                                        ed.focus_editor(tid, c_ref, window, cx);
-                                    });
-                                    cx.notify();
-                                }
-                            });
-                        }),
-                        on_new_file: Rc::new(move |window, cx| {
-                            let _ = weak_nf.update(cx, |this, cx| {
-                                this.editor_new_untitled(window, cx);
-                            });
-                        }),
-                        on_set_layout: Rc::new(move |lay: DocumentLayout, _, cx| {
-                            cx.update_global::<Config, _>(|c, _| {
-                                c.0.document_layout = lay;
-                                c.0.save();
-                            });
-                            let _ = weak_l.update(cx, |_, cx| cx.notify());
-                        }),
-                        on_return_to_terminal: Rc::new(move |window, cx| {
-                            cx.update_global::<Config, _>(|c, _| {
-                                c.0.document_layout = DocumentLayout::Dock;
-                                c.0.save();
-                            });
-                            let _ = weak_rt.update(cx, |this, cx| {
-                                this.focus_active_terminal(window, cx);
-                                cx.notify();
-                            });
-                        }),
-                        on_close_column: Rc::new(move |window, cx| {
-                            let _ = weak_cc.update(cx, |this, cx| {
-                                if let Some(t) = this.tabs.get_mut(this.active_tab)
-                                    && let Some(c) = t.code.as_deref_mut()
-                                {
-                                    c.visible = false;
-                                }
-                                this.focus_active_terminal(window, cx);
-                                cx.notify();
-                            });
-                        }),
-                        on_resize_start: Rc::new(move |start_x, _, cx| {
-                            let _ = weak_rs.update(cx, |this, cx| {
-                                let ratio = cx.global::<Config>().document_ratio.clamp(0.25, 0.75);
-                                this.panel_drag = Some(PanelDrag::Document {
-                                    start_x,
-                                    start_ratio: ratio,
-                                    canvas_w: canvas_avail_w,
-                                });
-                            });
-                        }),
-                    },
-                    window,
                     cx,
                 );
                 Some((el, doc_layout))

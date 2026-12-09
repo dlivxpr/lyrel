@@ -170,8 +170,8 @@ methods! {
         }),
     },
     "terminal.list" => {
-        summary: "List active and draining Next terminals owned by this runtime",
-        capabilities: ["v3", "terminal"],
+        summary: "List active and draining terminals owned by this runtime",
+        capabilities: ["terminal"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
         params: json!({
@@ -771,12 +771,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
             | ClientRequest::Shutdown
             | ClientRequest::File(_) => "terminal.open",
         },
-        Command::Host { op, .. } => match op.as_str() {
-            "write_file" | "create_file_new" | "create_dir" | "rename" | "remove" | "copy_path" => {
-                "terminal.open"
-            }
-            _ => "api.list",
-        },
+        Command::Host(req) => return Some(req.required_scope()),
         Command::SubscribeAppEvents | Command::UnsubscribeAppEvents | Command::RuntimeStatus => {
             "api.list"
         }
@@ -790,8 +785,6 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
 pub fn default_capabilities() -> Vec<String> {
     vec![
         "v4".into(),
-        "v3-fallback".into(),
-        "v3".into(),
         "hello".into(),
         "workspace-events".into(),
         "app-callbacks".into(),
@@ -838,7 +831,7 @@ pub fn openrpc_document(protocol_version: u16, capabilities: &[String]) -> Value
     json!({
         "openrpc": "1.3.2",
         "info": {
-            "title": "Lyrel Next Runtime API",
+            "title": "Lyrel Runtime API",
             "version": format!("v{protocol_version}"),
             "description": "Auto-generated read-only OpenRPC specification derived from lyrel-wire::methods::METHODS.",
         },

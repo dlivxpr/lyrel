@@ -14,9 +14,10 @@ import { Aside } from '@astrojs/starlight/components';
 
 | 标志 | 效果 |
 |---|---|
-| `-m, --machine <MACHINE>` | 通过本地服务器已有的连接，将请求路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或仅主机名（`devbox`）。仅支持已建立的机器连接；连接断开时拒绝请求并说明原因，不会自行拨号。传入 `-m` 时会自动忽略本机终端的 `$LYREL_PANE` 和 `$LYREL_WS`，需要目标地址的命令须显式传入 `%pane`、`@tab` 或工作区。 |
+| `-m, --machine <MACHINE>` | 通过本地 `lyrel-runtime` 已有的连接，将请求路由到已连接的机器。可匹配完整连接键（`me@devbox:22`）或仅主机名（`devbox`）。仅支持已建立的机器连接；连接断开时拒绝请求并说明原因，不会自行拨号。传入 `-m` 时会自动忽略本机终端的 `$LYREL_BLOCK_ID`、`$LYREL_PANE` 和 `$LYREL_WS`，需要目标地址的命令须显式传入 `%pane`、`@tab` 或工作区。 |
 | `--json` | 将结构化结果写入 stdout。`events` 输出 NDJSON。 |
 | `-q, --quiet` | 成功时不输出任何内容。错误仍输出到 stderr。 |
+| `--runtime-dir <DIR>` | 显式指定运行时状态目录（默认 `$LYREL_RUNTIME_STATE_DIR` 或 `<config_dir>/runtime`，存放 `runtime-endpoint.json` 等发现文件）。 |
 
 <a id="environment"></a>
 ## 环境变量
@@ -25,9 +26,11 @@ import { Aside } from '@astrojs/starlight/components';
 
 | 变量 | 含义 |
 |---|---|
+| `LYREL_BLOCK_ID` | 当前终端所属 `Block` 的 UUID，供 `inbox read`/`ack` 等块级命令作为默认目标。 |
 | `LYREL_PANE` | 当前窗格的 ID，例如 `71` 或 `%71`。支持地址的窗格命令可以从这里取默认目标。 |
 | `LYREL_WS` | 当前窗格的工作区 id。作为 `run --keep`、`tab new`、`tab ls`、`ws tree` 的默认工作区。 |
-| `LYREL_CONFIG_DIR` | 服务器的配置目录，CLI 据此找到正确的服务器。无需传入套接字路径。 |
+| `LYREL_CONFIG_DIR` | Lyrel 实例的配置目录，CLI 据此定位配置与默认运行时目录。无需传入套接字路径。 |
+| `LYREL_RUNTIME_STATE_DIR` | 覆盖 `<config_dir>/runtime` 运行时状态目录，优先级低于 `--runtime-dir`。 |
 
 在 lyrel shell 之外，需要指定目标地址的命令会失败，并显示：
 `not inside a lyrel shell — pass an explicit %pane/@tab/workspace`。
@@ -99,7 +102,7 @@ JSON：`{"workspaces":[{"id","name","tabs","panes","attached"}]}`。
 JSON 字段为 `pane`、`pane_id`（如 `"%6"`）、`kept`、`focus`、`waiting`。等待模式另有 `exit`、`exit_code_known`。`waiting: false` 表示命令退出码须另行获取。
 
 <a id="lyrel-exec-pane---timeout-secs---raw----cmd"></a>
-### `lyrel exec [%PANE] [--timeout SECS] [--raw] -- CMD...`
+### `lyrel exec [%PANE] [--timeout SECS] [--raw] [--pty-token SECRET] [--confirm-id UUID] -- CMD...`
 
 在现有窗格中执行命令，复用该 shell 的工作目录、环境和历史。目标需要已启用 shell 集成并处于提示符处。`--` 后的参数会拼成一行交给目标 shell，因此带运算符的命令应引用，例如 `lyrel exec %3 --timeout 90 -- 'make && ./run'`。
 
@@ -127,7 +130,7 @@ JSON 字段为 `pane`、`command`、`exit`、`exit_code_known`、`timed_out`、`
 打印 `%NN`。JSON：`{"pane"}`。
 
 <a id="lyrel-send-pane-text---enter---key-key"></a>
-### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]…`
+### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]… [--pty-token SECRET] [--confirm-id UUID]`
 
 以按键输入的方式向窗格输入 `TEXT`；`--enter` 是 `--key enter` 的简写，
 会在文本末尾追加 CR，没有文本时则单独按下 Enter。因此
@@ -322,12 +325,12 @@ JSON 返回 `pane`、`status`、`matched`、`stale`、`activity`、`message`、`
 <a id="lyrel-status"></a>
 ### `lyrel status`
 
-与 `server status` 相同：显示 pid、运行时长、窗格数量、通信方言版本、
-构建信息和套接字路径。JSON 即 `ServerStatus` 对象本身
+与 `runtime status` 相同：显示 pid、运行时长、窗格数量、通信方言版本、
+构建信息和端点路径。JSON 即 `ServerStatus` 对象本身
 （`pid`、`uptime_secs`、`panes`、`control_version`、
 `protocol_version`、`build`、`socket`）。
 
-`control_version` 和 `protocol_version` 分别是运行中的 daemon 使用的 control 与 pane 版本。要核对文档对应的构建，请查阅[当前协议版本](/developers/protocol/#current-versions)。
+`control_version` 和 `protocol_version` 分别是运行中的 `lyrel-runtime` 使用的 control 与 pane 版本。要核对文档对应的构建，请查阅[当前协议版本](/developers/protocol/#current-versions)。
 
 <a id="lyrel-doctor"></a>
 ### `lyrel doctor`
@@ -481,18 +484,70 @@ lyrel worktree new --agent opencode --task "修复不稳定的登录测试"
 `machine ls` 列出本机以及服务器持有的所有连接：
 `MACHINE KIND CONNECTED`。JSON：`{"machines":[{"key","kind","connected"}]}`。
 
+<a id="api-and-mcp"></a>
+## `api` 与 `mcp` — 自描述运行时 API 与零端口 MCP
+
+| 命令 | 参数 | 效果 |
+|---|---|---|
+| `api list` | `[--json]` | 列出运行中 `lyrel-runtime` 的全部自描述方法、协议版本、能力标签、所需作用域与幂等性 |
+| `api describe <METHOD>` | `[--json]` | 输出单个方法的 `params_schema` 与 `result_schema` |
+| `api export` | `[--out DIR]` | 导出只读 `runtime-api/` 契约包（`methods.openrpc.json`、`layout.schema.json`、`plugin.d.luau`） |
+| `mcp` | `[--scopes SCOPE,…]`（别名 `--allow`） | 启动零端口 stdio JSON-RPC 2.0 MCP 服务，默认作用域为 `read_status,deliver_inbox` |
+
+`lyrel mcp` 连接建立即下发 `restrict_scopes`，由客户端与 `lyrel-runtime` 双重校验四重作用域：`read_status`、`deliver_inbox`、`mutate_workspace`、`inject_pty`。未授权调用返回 JSON-RPC 错误码 `-32001` 与 `data.code = "PermissionDenied"`（含 `method` 与 `required_scope`）。
+
+<a id="inbox--block-inbox"></a>
+## `inbox` — 块级收件箱
+
+每个 `Block` 拥有运行时维护的有界 FIFO 收件箱，用于结构化报告与协作而不向终端注入按键。省略 `BLOCK_ID` 时默认读取 `$LYREL_BLOCK_ID`。
+
+| 命令 | 参数 | 所需作用域 | JSON |
+|---|---|---|---|
+| `inbox deliver <BLOCK_ID> <BODY>` | `[--kind KIND] [--metadata JSON]` | `deliver_inbox` | `{"block_id","message_id","dropped_count","sender"}` |
+| `inbox read [BLOCK_ID]`（别名 `ls`） | `[--consume] [--limit N]` | `read_status`（`--consume` 需确认/消费） | `{"block_id","messages":[…],"total_bytes","dropped_count"}` |
+| `inbox ack [BLOCK_ID]` | `[--id MSG_ID]… [--up-to MSG_ID]` | `deliver_inbox` | `{"block_id","acked","remaining"}` |
+
+<a id="block--workspace-blocks"></a>
+## `block` — 工作区块与 PTY 令牌
+
+工作区画布采用扁平一等 `Block` 枚举（`terminal` / `remote` / `diff` / `code` / `markdown` / `document` / `webview` / `plugin`，未知类型回退为 `unknown`）。布局变更支持幂等键 `--op-id` 与乐观并发检查 `--expected-rev`。
+
+| 命令 | 关键参数 | 所需作用域 |
+|---|---|---|
+| `block list` | `[--ws WORKSPACE_ID]` | `read_status` |
+| `block split <WS_ID>` | `[--anchor BLOCK_ID] [--block-id UUID] [--op-id UUID] [--expected-rev REV] [--horizontal\|--vertical] [--first] [--terminal TERM_ID:GEN]` | `mutate_workspace` |
+| `block move <WS_ID> <BLOCK_ID>` | `--anchor ANCHOR_ID [--op-id UUID] [--expected-rev REV] [--horizontal\|--vertical] [--first]` | `mutate_workspace` |
+| `block close <WS_ID> <BLOCK_ID>` | `[--op-id UUID] [--expected-rev REV]` | `mutate_workspace` |
+| `block pty-token grant` | `[--block BLOCK_ID] [--ws WORKSPACE_ID] [--ttl SECS]` | `inject_pty` |
+| `block pty-token revoke <TOKEN_ID>` | — | `inject_pty` |
+
+<a id="layout-plugin-shot"></a>
+## `layout`、`plugin` 与 `shot` — 布局、插件与离屏截图
+
+| 命令 | 参数 | 效果 |
+|---|---|---|
+| `layout check <FILE>` | — | 离线校验声明式窗口布局 JSON 是否符合 Schema |
+| `layout list` | `[--json]` | 列出运行时工作区及其当前 `layout_rev` |
+| `layout show <WORKSPACE_ID>` | `[--json]` | 查看工作区权威 `Block` 布局树 |
+| `layout receipt <WORKSPACE_ID> <OP_ID>` | `[--json]` | 查询指定 `op_id` 的布局变更回执 |
+| `plugin check <DIR>` | `[--json]` | 离线校验双半区 Luau 插件（`plugin.toml` 与 `--!strict` 脚本） |
+| `shot` | `[--layout NAME\|FILE] [--out PATH] [--width 1280] [--height 720] [--config-dir DIR]` | 离屏渲染声明式布局并导出确定性 PNG |
+
 <a id="server--the-daemon"></a>
-## `server` — 守护进程
+<a id="runtime--the-daemon"></a>
+## `runtime` — 运行时守护进程
+
+`lyrel runtime` 是规范子命令（保留隐藏兼容别名 `lyrel server`）。
 
 | 命令 | 效果 |
 |---|---|
-| `server status` | 与 `lyrel status` 相同（支持 `-m`） |
-| `server logs` | 打印日志路径和末尾最多 40 行，然后退出（支持 `-m` 读取远端 `lyrel.log`）。默认日志级别为 `info`，`LYREL_LOG=off` 可禁用 |
-| `server start` | 在本机启动服务器（仅限本机，不接受 `-m`） |
-| `server stop` | 停止服务器：**本机上的所有窗格都会终止**（仅限本机，不接受 `-m`） |
-| `server restart [--hard]` | 端点支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话；`--hard` 或端点不支持 handoff 时会停止再启动，结束原会话。支持配合 `-m` 重启已连接的远程 `lyrel-server` |
+| `runtime status` | 与 `lyrel status` 相同（支持 `-m`） |
+| `runtime logs` | 打印日志路径和末尾最多 40 行，然后退出（支持 `-m` 读取远端 `lyrel.log`）。默认日志级别为 `info`，`LYREL_LOG=off` 可禁用 |
+| `runtime start` | 在本机启动 `lyrel-runtime`（仅限本机，不接受 `-m`） |
+| `runtime stop` | 停止 `lyrel-runtime`：**本机上的所有窗格都会终止**（仅限本机，不接受 `-m`） |
+| `runtime restart [--hard]` | 端点支持 handoff 时默认尝试原位重启，可保留本地 PTY 会话；`--hard` 或端点不支持 handoff 时会停止再启动，结束原会话。支持配合 `-m` 重启已连接的远程 `lyrel-runtime` |
 
-本机 daemon 已在运行时，重启结果中的 `sessions_kept` 表示是否保留会话。远端重启结果报告 `restarted` 和 `machine`。原位重启被拒绝会报错。
+本机 `lyrel-runtime` 已在运行时，重启结果中的 `sessions_kept` 表示是否保留会话。远端重启结果报告 `restarted` 和 `machine`。原位重启被拒绝会报错。
 
 <Aside type="caution">
   不要代替他人运行 `start`、`stop` 或 `restart`。

@@ -12,9 +12,9 @@ pub mod core;
 pub mod host;
 #[cfg(feature = "known-hosts")]
 pub mod known_hosts;
-pub mod next_helpers;
 #[cfg(feature = "proxy")]
 pub mod proxy;
+pub mod runtime_helpers;
 pub mod shell_spec;
 pub mod ssh_spec;
 

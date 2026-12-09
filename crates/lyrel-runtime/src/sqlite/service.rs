@@ -338,18 +338,6 @@ impl SqliteService {
         true
     }
 
-    /// Retire every view. Used when the owning connection ends.
-    #[allow(dead_code)]
-    pub fn clear(&self) {
-        let handles = {
-            let mut views = self.inner.views.lock().unwrap_or_else(|e| e.into_inner());
-            views.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
-        };
-        for handle in handles {
-            retire(&handle);
-        }
-    }
-
     fn live_view(&self, view: u64, cancel: &SqliteCancel) -> io::Result<Arc<ViewHandle>> {
         cancel.check()?;
         let handle = {

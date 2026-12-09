@@ -39,13 +39,13 @@
 
 [Setup]
 ; lyrel 使用独立 AppId；后续升级保持此值，不接管其他产品的安装。
-AppId={code:InstallIdentity}
+AppId={{E57DD2B4-E65D-4F13-9E2E-8D929125780A}
 UsePreviousLanguage=no
 UsePreviousPrivileges=no
 AppName=lyrel
 AppVerName=lyrel
 ; 安装列表只显示产品名；版本和架构分别保留在版本字段与资产名中。
-UninstallDisplayName={code:InstallName}
+UninstallDisplayName=lyrel
 AppVersion={#AppVersion}
 VersionInfoVersion={#VersionInfoVersion}
 ; An updated helper leaves the DLL lock check to this Setup preflight.
@@ -54,7 +54,7 @@ AppPublisher=dlivxpr
 AppPublisherURL=https://github.com/dlivxpr/lyrel
 AppSupportURL=https://github.com/dlivxpr/lyrel/issues
 AppUpdatesURL=https://github.com/dlivxpr/lyrel/releases
-DefaultDirName={autopf}\{code:InstallDirectoryName}
+DefaultDirName={autopf}\lyrel
 DisableWelcomePage=no
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -78,9 +78,9 @@ WizardStyle=modern
 CloseApplications=yes
 ; PrepareToInstall checks the target version directory. Locks on a different
 ; version or a legacy root DLL do not prevent writing the new payload, and
-; versioned Next helpers (lyrel-runtime.exe, lyrel-holder.exe) stay alive
-; across planned handovers rather than being terminated by Restart Manager.
-CloseApplicationsFilterExcludes=conpty.dll,OpenConsole.exe,lyrel-runtime.exe,lyrel-holder.exe
+; versioned runtime helpers (runtime\<version>\lyrel-{runtime,holder}.exe) stay
+; alive across planned handovers rather than being terminated by Restart Manager.
+CloseApplicationsFilterExcludes=conpty.dll,OpenConsole.exe,runtime\*
 RestartApplications=no
 
 [Tasks]
@@ -90,7 +90,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 ; it. Off by default: the registry is user-visible system state. The keys land
 ; under HKCU even for an all-users install, so this only ever affects whoever
 ; ran the installer. Inno restores the previous choice when upgrading.
-Name: "explorermenu"; Description: "Add ""Open in lyrel"" to the folder context menu"; GroupDescription: "Shell integration:"; Flags: unchecked; Check: UsesExistingIdentity
+Name: "explorermenu"; Description: "Add ""Open in lyrel"" to the folder context menu"; GroupDescription: "Shell integration:"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\lyrel-app.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -109,8 +109,10 @@ Source: "{#StageDir}\conpty\{#ConptyVersion}\*"; DestDir: "{app}\conpty\{#Conpty
 Source: "{#StageDir}\ConPTY-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
-; WSL 使用随包提供的同架构 Linux musl server，缺失时必须阻止打包。
+; WSL 使用随包提供的同架构 Linux musl runtime 归档，缺失时必须阻止打包。
 Source: "{#StageDir}\server\*"; DestDir: "{app}\server"; Flags: ignoreversion recursesubdirs
+; 版本化 runtime 辅助目录（runtime\<version>\lyrel-{runtime,holder}.exe）。
+Source: "{#StageDir}\runtime\*"; DestDir: "{app}\runtime"; Flags: ignoreversion recursesubdirs
 
 ; AppUserModelID is what lets toast notifications carry the lyrel name and icon
 ; instead of the notify-rust PowerShell fallback: Windows only honors an
@@ -124,8 +126,8 @@ Source: "{#StageDir}\server\*"; DestDir: "{app}\server"; Flags: ignoreversion re
 ; Keep the activator CLSID in sync with desktop_notification/windows.rs.
 #define ToastActivator "E86B3F01-530C-4B00-90B8-41F99B69E6E7"
 [Icons]
-Name: "{autoprograms}\Lyrel Next"; Filename: "{app}\lyrel-app.exe"; AppUserModelID: "io.github.dlivxpr.lyrel.next"; AppUserModelToastActivatorCLSID: "{#ToastActivator}"
-Name: "{autodesktop}\Lyrel Next"; Filename: "{app}\lyrel-app.exe"; Tasks: desktopicon; AppUserModelID: "io.github.dlivxpr.lyrel.next"; AppUserModelToastActivatorCLSID: "{#ToastActivator}"
+Name: "{autoprograms}\lyrel"; Filename: "{app}\lyrel-app.exe"; AppUserModelID: "io.github.dlivxpr.lyrel"; AppUserModelToastActivatorCLSID: "{#ToastActivator}"
+Name: "{autodesktop}\lyrel"; Filename: "{app}\lyrel-app.exe"; Tasks: desktopicon; AppUserModelID: "io.github.dlivxpr.lyrel"; AppUserModelToastActivatorCLSID: "{#ToastActivator}"
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\CLSID\{{{#ToastActivator}}"; Flags: uninsdeletekeyifempty
@@ -143,7 +145,7 @@ Filename: "{app}\lyrel-app.exe"; Parameters: "--retire-conpty"; Flags: runhidden
 ; elevation the menu would land in the administrator's hive, not the user's.
 ; Skipping loses nothing: an upgrade keeps the install path, so the HKCU keys
 ; a ticked first install wrote still point at the right executable.
-Filename: "{app}\lyrel-app.exe"; Parameters: "--register-explorer-menu"; Tasks: explorermenu; Flags: runhidden waituntilterminated skipifsilent; Check: UsesExistingIdentity
+Filename: "{app}\lyrel-app.exe"; Parameters: "--register-explorer-menu"; Tasks: explorermenu; Flags: runhidden waituntilterminated skipifsilent
 Filename: "{app}\lyrel-app.exe"; Description: "{cm:LaunchProgram,lyrel}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -151,69 +153,18 @@ Filename: "{app}\lyrel-app.exe"; Description: "{cm:LaunchProgram,lyrel}"; Flags:
 ; menu registered and was later upgraded without the box ticked still holds the
 ; keys, and verbs pointing at a deleted exe are worse than a no-op. Removing keys
 ; that were never written succeeds silently.
-Filename: "{app}\lyrel-app.exe"; Parameters: "--unregister-explorer-menu"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterExplorerMenu"; Check: InstalledWithExistingIdentity
-
-[UninstallDelete]
-Type: files; Name: "{app}\.lyrel-side-by-side"
+Filename: "{app}\lyrel-app.exe"; Parameters: "--unregister-explorer-menu"; Flags: runhidden waituntilterminated; RunOnceId: "UnregisterExplorerMenu"
 
 [Code]
 var
   ReuseConpty: Boolean;
 
-function SideBySide(): Boolean;
-begin
-  Result := ExpandConstant('{param:SIDE-BY-SIDE|0}') = '1';
-end;
-
-function UsesExistingIdentity(): Boolean;
-begin
-  Result := not SideBySide();
-end;
-
-function InstalledWithExistingIdentity(): Boolean;
-begin
-  Result := not FileExists(ExpandConstant('{app}\.lyrel-side-by-side'));
-end;
-
-function InstallIdentity(Param: String): String;
-begin
-  if SideBySide() then
-    Result := '{9AD2869D-01BD-46A3-B607-4038FDEAF912}'
-  else
-    Result := '{E57DD2B4-E65D-4F13-9E2E-8D929125780A}';
-end;
-
-function InstallName(Param: String): String;
-begin
-  if SideBySide() then Result := 'Lyrel Next' else Result := 'lyrel';
-end;
-
-function InstallDirectoryName(Param: String): String;
-begin
-  if SideBySide() then Result := 'lyrel-next' else Result := 'lyrel';
-end;
-
-procedure InitializeWizard();
-begin
-  if SideBySide() then
-    WizardForm.WelcomeLabel2.Caption := 'Side-by-side install. Choose a separate folder. Your existing Lyrel installation and its running terminals stay available. In Lyrel Next, open Legacy sessions to find a surviving terminal.'
-  else
-    WizardForm.WelcomeLabel2.Caption := 'Installing over Lyrel stops its background service and ends running terminal processes. To keep them running, cancel and rerun setup with /SIDE-BY-SIDE=1 or extract the portable ZIP to a separate folder.';
-  Log(WizardForm.WelcomeLabel2.Caption);
-end;
-
 function NextButtonClick(PageID: Integer): Boolean;
 begin
   Result := True;
-  if (PageID = wpReady) and UsesExistingIdentity() and
+  if (PageID = wpReady) and
      FileExists(ExpandConstant('{app}\lyrel-app.exe')) and not WizardSilent() then
     Result := SuppressibleMsgBox('Replace this Lyrel installation and end its running terminals?', mbConfirmation, MB_YESNO, IDNO) = IDYES;
-end;
-
-procedure CurStepChanged(Step: TSetupStep);
-begin
-  if (Step = ssPostInstall) and SideBySide() then
-    SaveStringToFile(ExpandConstant('{app}\.lyrel-side-by-side'), '', False);
 end;
 
 function ShouldInstallConpty(): Boolean;
@@ -237,21 +188,10 @@ end;
   Run the new helper from {tmp} so older installations can migrate. *)
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Dir, RuntimeDir, Args: String;
-  ResultCode: Integer;
+  Dir, RuntimeDir: String;
 begin
   Result := '';
   Dir := ExpandConstant('{app}');
-  if SideBySide() and FileExists(Dir + '\lyrel-app.exe') and not FileExists(Dir + '\.lyrel-side-by-side') then
-  begin
-    Result := 'This folder contains a different Lyrel installation. Choose a separate folder for Lyrel Next.';
-    exit;
-  end;
-  if UsesExistingIdentity() and FileExists(Dir + '\.lyrel-side-by-side') then
-  begin
-    Result := 'This folder belongs to the side-by-side installation. Run setup with /SIDE-BY-SIDE=1 to update it.';
-    exit;
-  end;
   if not FileExists(Dir + '\lyrel-app.exe') then
     exit;
   RuntimeDir := Dir + '\conpty\{#ConptyVersion}';
@@ -263,7 +203,7 @@ begin
     Result := 'The ConPTY runtime at "' + RuntimeDir + '" is incomplete or damaged. Close Lyrel and remove this version directory before retrying.';
     exit;
   end;
-  // Versioned Next helpers (server\next\<version>\lyrel-{runtime,holder}.exe)
+  // Versioned runtime helpers (runtime\<version>\lyrel-{runtime,holder}.exe)
   // live in generation-isolated directories excluded from CloseApplications so
   // live Holders survive upgrades without image-lock conflicts.
 end;
@@ -347,6 +287,6 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     RemoveAppDirFromUserPath();
-    if InstalledWithExistingIdentity() then RemoveExplorerContextMenu();
+    RemoveExplorerContextMenu();
   end;
 end;

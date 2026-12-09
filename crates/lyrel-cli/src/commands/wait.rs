@@ -6,7 +6,7 @@ use lyrel_wire::agent::WaitFilter;
 use super::{Outcome, Report, report};
 use crate::address::Context;
 use crate::cli::WaitArgs;
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn wait(
     args: WaitArgs,
@@ -14,8 +14,9 @@ pub(super) fn wait(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
-    let block_id = next::resolve_block_id(args.target.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let block_id = runtime_client::resolve_block_id(args.target.as_deref())?;
     let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
     let mut filters = Vec::new();
     for raw in &args.filter {

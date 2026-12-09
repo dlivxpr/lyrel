@@ -22,7 +22,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "MACHINE",
-        help = "Route to that machine over the local server's existing link"
+        help = "Route to that machine over the local Lyrel runtime's existing link"
     )]
     pub machine: Option<String>,
 
@@ -40,7 +40,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "DIR",
-        help = "Next runtime state directory (defaults to $LYREL_NEXT_STATE_DIR or config dir)"
+        help = "Lyrel runtime state directory (defaults to $LYREL_RUNTIME_STATE_DIR or <config_dir>/runtime)"
     )]
     pub runtime_dir: Option<std::path::PathBuf>,
 
@@ -62,9 +62,11 @@ pub struct ApiArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ApiCmd {
-    #[command(about = "List live Next runtime methods, capabilities, permissions, and idempotency")]
+    #[command(
+        about = "List live Lyrel runtime methods, capabilities, permissions, and idempotency"
+    )]
     List,
-    #[command(about = "Describe a single Next runtime method schema")]
+    #[command(about = "Describe a single Lyrel runtime method schema")]
     Describe {
         #[arg(value_name = "METHOD")]
         method: String,
@@ -139,9 +141,9 @@ pub enum LayoutCmd {
         #[arg(value_name = "FILE")]
         file: std::path::PathBuf,
     },
-    #[command(about = "List Next runtime workspaces and their layout revisions")]
+    #[command(about = "List Lyrel runtime workspaces and their layout revisions")]
     List,
-    #[command(about = "Show the authoritative Next v3 Block layout tree for a workspace")]
+    #[command(about = "Show the authoritative Lyrel runtime Block layout tree for a workspace")]
     Show {
         #[arg(value_name = "WORKSPACE_ID")]
         workspace_id: String,
@@ -205,7 +207,7 @@ pub struct BlockArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BlockCmd {
-    #[command(about = "List Next v3 workspaces or blocks in a workspace")]
+    #[command(about = "List Lyrel runtime workspaces or blocks in a workspace")]
     List {
         #[arg(long, value_name = "WORKSPACE_ID")]
         ws: Option<String>,
@@ -308,22 +310,22 @@ pub enum Command {
     #[command(about = "This machine on one screen (= lyrel ws ls)")]
     Ls,
 
-    #[command(about = "Inspect live self-describing Next runtime API methods and schemas")]
+    #[command(about = "Inspect live self-describing Lyrel runtime API methods and schemas")]
     Api(ApiArgs),
 
     #[command(
-        about = "Run the four-permission stdio JSON-RPC 2.0 MCP server backed by Next runtime"
+        about = "Run the four-permission stdio JSON-RPC 2.0 MCP server backed by Lyrel runtime"
     )]
     Mcp(McpArgs),
 
-    #[command(about = "Deliver, read, and acknowledge per-Block Agent Inbox messages (Next v3)")]
+    #[command(about = "Deliver, read, and acknowledge per-Block Agent Inbox messages")]
     Inbox(InboxArgs),
 
-    #[command(about = "Manage Next v3 host-owned workspace Blocks and PTY injection tokens")]
+    #[command(about = "Manage host-owned workspace Blocks and PTY injection tokens")]
     Block(BlockArgs),
 
     #[command(
-        about = "Validate declarative layouts offline or inspect live Next v3 workspace layouts"
+        about = "Validate declarative layouts offline or inspect live Lyrel runtime workspace layouts"
     )]
     Layout(LayoutArgs),
 
@@ -413,10 +415,10 @@ pub enum Command {
     )]
     Wait(WaitArgs),
 
-    #[command(about = "Stream server events, one per line (NDJSON with --json)")]
+    #[command(about = "Stream Lyrel runtime events, one per line (NDJSON with --json)")]
     Events,
 
-    #[command(about = "Server health at a glance (= lyrel server status)")]
+    #[command(about = "Lyrel runtime health at a glance (= lyrel runtime status)")]
     Status,
 
     #[command(
@@ -427,7 +429,7 @@ pub enum Command {
 
     #[command(
         subcommand,
-        about = "Workspaces: the named trees of tabs and panes the server keeps alive"
+        about = "Workspaces: the named trees of tabs and panes the Lyrel runtime keeps alive"
     )]
     Ws(WsCmd),
 
@@ -445,12 +447,15 @@ pub enum Command {
 
     #[command(
         subcommand,
-        about = "Machines: this one plus every remote the server has a link to"
+        about = "Machines: this one plus every remote the Lyrel runtime has a link to"
     )]
     Machine(MachineCmd),
 
-    #[command(subcommand, about = "The lyrel-runtime process on this machine")]
-    Server(ServerCmd),
+    #[command(subcommand, about = "Manage the Lyrel runtime process on this machine")]
+    Runtime(RuntimeCmd),
+
+    #[command(subcommand, hide = true)]
+    Server(RuntimeCmd),
 
     #[command(
         subcommand,
@@ -581,14 +586,14 @@ pub struct ExecArgs {
     #[arg(
         long,
         value_name = "SECRET",
-        help = "Next v3 revocable PTY injection authorization token secret"
+        help = "Revocable PTY injection authorization token secret"
     )]
     pub pty_token: Option<String>,
 
     #[arg(
         long,
         value_name = "UUID",
-        help = "Next v3 live controller confirmation ID for PTY injection"
+        help = "Live controller confirmation ID for PTY injection"
     )]
     pub confirm_id: Option<String>,
 
@@ -708,54 +713,50 @@ pub struct SendArgs {
 
     #[arg(
         long,
-        help = "Next v3: explicitly inject bytes into an interactive PTY (fail-closed unless authorized)"
+        help = "Explicitly inject bytes into an interactive PTY (fail-closed unless authorized)"
     )]
     pub inject_pty: bool,
 
     #[arg(
         long,
-        help = "Next v3: submit after draft or PTY injection (enforces draft_wait & alt-screen guard)"
+        help = "Submit after draft or PTY injection (enforces draft_wait & alt-screen guard)"
     )]
     pub submit: bool,
 
     #[arg(
         long,
-        help = "Next v3: deliver a structured draft to a sendable TSP surface or editable Block"
+        help = "Deliver a structured draft to a sendable TSP surface or editable Block"
     )]
     pub draft: bool,
 
     #[arg(
         long,
         value_name = "SECRET",
-        help = "Next v3: revocable scoped PTY injection authorization token secret"
+        help = "Revocable scoped PTY injection authorization token secret"
     )]
     pub pty_token: Option<String>,
 
     #[arg(
         long,
         value_name = "UUID",
-        help = "Next v3: approved live controller confirmation ID"
+        help = "Approved live controller confirmation ID"
     )]
     pub confirm_id: Option<String>,
 
     #[arg(
         long,
         value_name = "MS",
-        help = "Next v3: quiescence wait in milliseconds before --submit"
+        help = "Quiescence wait in milliseconds before --submit"
     )]
     pub draft_wait_ms: Option<u64>,
 
     #[arg(
         long,
-        help = "Next v3: explicitly allow --submit while the terminal is in alt-screen"
+        help = "Explicitly allow --submit while the terminal is in alt-screen"
     )]
     pub allow_alt_screen: bool,
 
-    #[arg(
-        long,
-        value_name = "KIND",
-        help = "Next v3: optional Inbox message kind"
-    )]
+    #[arg(long, value_name = "KIND", help = "Optional Inbox message kind")]
     pub kind: Option<String>,
 }
 
@@ -846,7 +847,7 @@ pub struct WaitArgs {
     #[arg(
         long,
         value_name = "CURSOR",
-        help = "Next v3: atomic event cursor to resume from"
+        help = "Atomic event cursor to resume from"
     )]
     pub since_cursor: Option<u64>,
 
@@ -854,7 +855,7 @@ pub struct WaitArgs {
         long,
         value_name = "EVENT,...",
         value_delimiter = ',',
-        help = "Next v3: lifecycle event filter (any, process_exited, turn_completed, block_closed, terminal_hibernated)"
+        help = "Lifecycle event filter (any, process_exited, turn_completed, block_closed, terminal_hibernated)"
     )]
     pub filter: Vec<String>,
 }
@@ -1131,7 +1132,7 @@ pub enum PaneCmd {
         #[arg(
             long,
             conflicts_with = "ws",
-            help = "Every pane the server runs, including ones no workspace holds \
+            help = "Every pane the Lyrel runtime runs, including ones no workspace holds \
                     (an interrupted `run` leaves those behind)"
         )]
         all: bool,
@@ -1170,7 +1171,7 @@ pub enum MachineCmd {
         profile: String,
     },
 
-    #[command(about = "Drop the link; the remote server keeps running")]
+    #[command(about = "Drop the link; the remote Lyrel runtime keeps running")]
     Disconnect {
         #[arg(id = "disconnect_target", value_name = "MACHINE")]
         machine: String,
@@ -1178,11 +1179,11 @@ pub enum MachineCmd {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum ServerCmd {
-    #[command(about = "Start the server on this machine")]
+pub enum RuntimeCmd {
+    #[command(about = "Start the Lyrel runtime on this machine")]
     Start,
 
-    #[command(about = "Stop the server; sessions end")]
+    #[command(about = "Stop the Lyrel runtime; sessions end")]
     Stop,
 
     #[command(about = "Restart in place; sessions keep running (--hard: stop, then start)")]
@@ -1194,7 +1195,7 @@ pub enum ServerCmd {
     #[command(about = "Version, uptime, panes, links")]
     Status,
 
-    #[command(about = "Tail the server log")]
+    #[command(about = "Tail the Lyrel runtime log")]
     Logs,
 }
 
@@ -1658,26 +1659,60 @@ mod tests {
             Some(Command::Machine(MachineCmd::Disconnect { machine })) if machine == "devbox"
         ));
         for (verb, want) in [
-            ("start", ServerCmd::Start),
-            ("stop", ServerCmd::Stop),
-            ("restart", ServerCmd::Restart { hard: false }),
-            ("status", ServerCmd::Status),
-            ("logs", ServerCmd::Logs),
+            ("start", RuntimeCmd::Start),
+            ("stop", RuntimeCmd::Stop),
+            ("restart", RuntimeCmd::Restart { hard: false }),
+            ("status", RuntimeCmd::Status),
+            ("logs", RuntimeCmd::Logs),
         ] {
-            let cli = parse(&["lyrel", "server", verb]);
-            let Some(Command::Server(got)) = cli.command else {
-                panic!("server {verb} did not parse");
+            let cli = parse(&["lyrel", "runtime", verb]);
+            let Some(Command::Runtime(got)) = cli.command else {
+                panic!("runtime {verb} did not parse");
             };
             assert_eq!(
                 std::mem::discriminant(&got),
                 std::mem::discriminant(&want),
-                "server {verb} parsed as the wrong verb"
+                "runtime {verb} parsed as the wrong verb"
+            );
+
+            // Hidden compatibility alias `lyrel server` still parses identically.
+            let alias = parse(&["lyrel", "server", verb]);
+            let Some(Command::Server(alias_got)) = alias.command else {
+                panic!("hidden alias server {verb} did not parse");
+            };
+            assert_eq!(
+                std::mem::discriminant(&alias_got),
+                std::mem::discriminant(&want),
+                "hidden alias server {verb} parsed as the wrong verb"
             );
         }
         assert!(matches!(
-            parse(&["lyrel", "server", "restart", "--hard"]).command,
-            Some(Command::Server(ServerCmd::Restart { hard: true }))
+            parse(&["lyrel", "runtime", "restart", "--hard"]).command,
+            Some(Command::Runtime(RuntimeCmd::Restart { hard: true }))
         ));
+        assert!(matches!(
+            parse(&["lyrel", "server", "restart", "--hard"]).command,
+            Some(Command::Server(RuntimeCmd::Restart { hard: true }))
+        ));
+
+        // Top-level `--help` documents `runtime`, hides `server`, and contains no transitional
+        // "Next runtime" or "Next v3" phrasing.
+        use clap::CommandFactory;
+        let help = Cli::command().render_long_help().to_string();
+        assert!(
+            help.contains("runtime"),
+            "top-level help must list `runtime`"
+        );
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("server")),
+            "top-level help must hide the compatibility `server` alias:\n{help}"
+        );
+        assert!(
+            !help.contains("Next runtime") && !help.contains("Next v3"),
+            "top-level help must not contain transitional Next phrasing:\n{help}"
+        );
     }
 
     #[test]

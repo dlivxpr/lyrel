@@ -7,7 +7,7 @@ use serde_json::json;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::{ForwardCmd, ForwardOpenArgs, ForwardShareArgs};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: ForwardCmd,
@@ -84,13 +84,14 @@ fn open(
         );
     }
 
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block = args
         .pane
         .as_deref()
         .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
-        .or_else(|| next::resolve_block_id(None).ok());
-    let workspace = next::resolve_workspace_id(&mut client, None, ctx.ws.as_deref()).ok();
+        .or_else(|| runtime_client::resolve_block_id(None).ok());
+    let workspace = runtime_client::resolve_workspace_id(&mut client, None, ctx.ws.as_deref()).ok();
 
     let delivered = client.browser_open(workspace, block, resolved.url.clone())?;
     if !delivered {
@@ -208,11 +209,12 @@ fn share(
     })?;
 
     // Ensure the Next runtime is reachable on the target machine.
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let status = client.runtime_status()?;
 
     if let Some(remote_machine) = machine
-        && next::machine_env_override_dir(remote_machine).is_none()
+        && runtime_client::machine_env_override_dir(remote_machine).is_none()
     {
         let (local_port, tunnel_pid) =
             establish_ssh_local_forward(remote_machine, loopback.forward_host(), loopback.port)?;

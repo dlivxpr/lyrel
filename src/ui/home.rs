@@ -1,8 +1,7 @@
 //! Empty-state Home screen (`lyrel▌` + 5 interactive shortcut rows) matching `main` 1:1.
 
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
-use gpui_kit::{App, Keystroke, MouseButton, TestSupportExt as _, div, prelude::*, px, rems};
+use gpui_kit::{App, MouseButton, TestSupportExt as _, div, prelude::*, px, rems};
 
 use lyrel_ui_base::actions::{
     NewTab, OpenSettings, ReopenClosedTab, TogglePalette, ToggleSwitcher,
@@ -52,15 +51,6 @@ pub(crate) fn relative_time(now: u64, then: u64) -> String {
     }
 }
 
-pub(crate) fn key_stroke(action: &str, cx: &App) -> Option<Keystroke> {
-    if !cx.has_global::<lyrel_ui_base::config::Config>() {
-        return None;
-    }
-    let spec = crate::ui::keymap::effective_key(action, cx)?;
-    let first = spec.split_whitespace().next()?;
-    Keystroke::parse_with_os(first, cx.platform_info().os).ok()
-}
-
 pub(crate) fn key_tokens(action: &str, cx: &App) -> Option<Vec<String>> {
     if !cx.has_global::<lyrel_ui_base::config::Config>() {
         return None;
@@ -68,11 +58,6 @@ pub(crate) fn key_tokens(action: &str, cx: &App) -> Option<Vec<String>> {
     let spec = crate::ui::keymap::effective_key(action, cx)?;
     let first = spec.split_whitespace().next()?;
     Some(crate::ui::keymap::key_tokens(first))
-}
-
-#[allow(dead_code)]
-pub(crate) fn key_hint(action: &str, cx: &App) -> Option<String> {
-    Some(Kbd::format(&key_stroke(action, cx)?))
 }
 
 pub(crate) fn render_key_caps(tokens: &[String], cx: &App) -> gpui_kit::AnyElement {

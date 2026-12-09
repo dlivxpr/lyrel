@@ -34,7 +34,6 @@ pub struct GlyphView {
     /// Changes on every accepted registration for this codepoint, so a cached
     /// picture can never be served for a superseded definition. Retained now
     /// for the follow-on layout/retained-frame cache keys.
-    #[allow(dead_code)]
     pub revision: u64,
     pub outline: Arc<Outline>,
     pub upm: u16,

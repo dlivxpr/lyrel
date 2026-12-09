@@ -44,9 +44,8 @@ impl Route {
     }
 
     fn connect(&self, after_transfer: bool, terminal: Option<Terminal>) -> Result<TerminalClient> {
-        let state = lyrel_foundation::core::config::config_dir_path()
-            .context("No configuration directory for the Next terminal Runtime")?
-            .join("next-terminal");
+        let state = lyrel_foundation::runtime_helpers::runtime_state_dir()
+            .context("No configuration directory for the Lyrel terminal Runtime")?;
         match self {
             #[cfg(feature = "test-support")]
             Self::Fixture { runtime, managed } => PushClient::prefer_managed(runtime, managed)?
@@ -148,7 +147,6 @@ pub(super) enum Entry {
     Attach(Terminal),
 }
 
-#[allow(dead_code)]
 pub(super) enum Command {
     Input(Vec<u8>),
     PointerInput {
@@ -158,11 +156,9 @@ pub(super) enum Command {
     Resize(Size),
     History(u64, u16),
     TakeControl,
-    Handover,
     DisconnectDraining(Vec<Terminal>),
     Wake,
     Hibernate(Launch),
-    Interrupt,
     Close,
     #[cfg(feature = "test-support")]
     Save(Save),
@@ -203,7 +199,7 @@ pub(super) fn start(
     updates: Sender<Event>,
 ) -> Result<()> {
     thread::Builder::new()
-        .name("desktop-next-terminal".into())
+        .name("desktop-terminal".into())
         .spawn(move || {
             if let Err(error) = serve(route, entry, commands, &updates) {
                 let _ = updates.send_blocking(Event::Disconnected(format!("{error:#}")));
@@ -376,7 +372,6 @@ fn serve(
                         }
                         ClientRequest::Resize(size)
                     }
-                    Command::Handover => ClientRequest::Handover,
                     Command::DisconnectDraining(terminals) => {
                         ClientRequest::DisconnectDraining { terminals }
                     }
@@ -387,7 +382,6 @@ fn serve(
                             .terminal,
                     },
                     Command::Hibernate(launch) => ClientRequest::Hibernate(launch),
-                    Command::Interrupt => ClientRequest::Interrupt,
                     Command::Close => {
                         let _ = client.request(ClientRequest::TakeControl);
                         let _ = client.request(ClientRequest::Close);
@@ -686,7 +680,7 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
         .context("The application directory is unavailable")?;
     #[cfg(windows)]
     {
-        let _ = lyrel_foundation::next_helpers::reclaim_retired_dirs(
+        let _ = lyrel_foundation::runtime_helpers::reclaim_retired_dirs(
             install,
             env!("CARGO_PKG_VERSION"),
         );
@@ -694,7 +688,7 @@ fn helpers(state: &Path) -> Result<(PathBuf, PathBuf)> {
     let names = ["lyrel-runtime", "lyrel-holder"]
         .map(|name| format!("{name}{}", std::env::consts::EXE_SUFFIX));
     let (packaged, runtime, holder) = if let Some((runtime, holder)) =
-        lyrel_foundation::next_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
+        lyrel_foundation::runtime_helpers::resolve_helpers(install, Some(env!("CARGO_PKG_VERSION")))
     {
         (true, runtime, holder)
     } else {

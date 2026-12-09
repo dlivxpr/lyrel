@@ -1,0 +1,69 @@
+---
+title: "Window Layouts & Dual-Half Luau Plugins"
+description: "Declarative window layout JSON, --safe-mode and unbindable Ctrl+Alt+Shift+Esc escape hatches, dual-half sandboxed Luau (host.luau + window.luau), lyrel api export, and lyrel plugin/layout check."
+sidebar:
+  order: 5
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+Lyrel lets you compose top-level window regions with declarative JSON and extend Command Lenses, Plugin blocks, and status panels with sandboxed dual-half **Luau** plugins—while protecting desktop frame rates and recoverability with strict budgets and two escape hatches.
+
+<a id="declarative-window-layouts"></a>
+## Declarative Window Layout JSON
+
+Layout files (under `layouts/*.json` in your config directory) declare **top-level window slots**, mount built-in native component IDs, and embed Luau panels without rewriting the internals of native GPUI components.
+
+You can validate and preview layouts offline before loading them:
+
+```bash
+# Validate a layout JSON file against the schema
+lyrel layout check ~/.config/lyrel/layouts/focus.json
+
+# Render a deterministic offscreen PNG preview
+lyrel shot --layout ~/.config/lyrel/layouts/focus.json --out ./preview.png --width 1280 --height 720
+```
+
+<a id="escape-hatches"></a>
+## Two Escape Hatches: `--safe-mode` & `Ctrl+Alt+Shift+Esc`
+
+If a custom layout or plugin misbehaves, you can immediately return to the built-in default layout without **ever overwriting your user configuration**:
+
+| Escape hatch | When to use | Behavior |
+|---|---|---|
+| `lyrel-app --safe-mode` | Before launch | Skips custom layouts and plugins, booting cleanly with the built-in default layout |
+| <kbd>Ctrl Alt ⇧ Esc</kbd> | At runtime (**unbindable**) | Immediately reverts to the built-in default layout and trips misbehaving plugins |
+
+Both paths record recovery status in a separate `recovery-state.json`, leaving your `config.json` and `layouts/*.json` untouched so you can inspect and fix them.
+
+<a id="dual-half-luau"></a>
+## Dual-Half Sandboxed Luau (`host.luau` + `window.luau`)
+
+Powered by `crates/lyrel-luau`, plugins run inside a dual-half sandbox that strips unsafe stdlib modules (`io`, `os`, `package`, `debug`) and enforces hard CPU and memory budgets via `set_interrupt`. Any plugin that exceeds its quota is tripped in place without affecting the host or other plugins.
+
+| Half | Execution host | Responsibilities & isolation | Hard quotas |
+|---|---|---|---|
+| **`host.luau`** | `lyrel-runtime` worker pool | Produces roamable `Plugin` blocks (described with safe `TSP v1` nodes) and custom Command Lenses | `50 ms` sync / `2 s` async / `32 MiB` per plugin / `128 MiB` global |
+| **`window.luau`** | `lyrel-app` desktop UI | Local presentation formatting and message RPC only; **zero direct file, network, or process I/O** | `2 ms` per callback / `4 ms` total per frame / `16 MiB` per plugin / `64 MiB` global |
+
+To prevent a single C++ builtin call from bypassing `set_interrupt`, `window.luau` also caps formatter text inputs at **`≤ 1 KiB`** and constrains string patterns (`≤ 128 B` length, `≤ 4` quantifiers) so catastrophic backtracking can never stall UI frames.
+
+<a id="api-export-and-checks"></a>
+## Contract Export & Offline Static Checks
+
+Export read-only runtime contracts and type definitions directly from the running `lyrel-runtime`, and validate layouts and plugins offline before shipping:
+
+```bash
+# Export read-only runtime-api/ bundle (methods.openrpc.json, layout.schema.json, plugin.d.luau)
+lyrel api export --out ./runtime-api
+
+# Validate a declarative window layout JSON offline
+lyrel layout check ./my-layout.json
+
+# Validate a dual-half Luau plugin directory (plugin.toml and --!strict scripts) offline
+lyrel plugin check ./my-plugin --json
+```
+
+<Aside type="note">
+  Pair the exported `plugin.d.luau` with `--!strict` Luau type checking and bind `layout.schema.json` in your editor for live JSON completion and validation. See the [CLI Reference](/en/cli/reference/#layout-plugin-shot) for full flags.
+</Aside>

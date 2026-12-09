@@ -60,23 +60,28 @@ For operations that start, finish, and exit, the Bash-style tools an agent alrea
 
 - **Treat panes you did not create as read-only.** `send` and `exec` write into a live session. Check the target with `lyrel agents` first.
 - **Never close a pane, tab, or workspace you didn't create.**
-- **Let the user decide when to stop or restart the server.** An in-place restart attempts to preserve sessions when supported. A stop, hard restart, or restart without handoff ends panes.
-- When `doctor` reports the server is unreachable, **never run `lyrel server start` yourself** — starting a server the user didn't ask for changes what their GUI connects to. Tell the user instead.
+- **Let the user decide when to stop or restart `lyrel-runtime`.** An in-place handoff attempts to preserve sessions when supported. A stop, hard restart, or restart without handoff ends panes.
+- When `doctor` reports `lyrel-runtime` is unreachable, **never run `lyrel runtime start` yourself** — starting a runtime the user didn't ask for changes what their GUI connects to. Tell the user instead.
+- **Respect the four-scope boundary.** `lyrel mcp` defaults to `read_status,deliver_inbox`; before mutating layout (`mutate_workspace`) or injecting PTY input (`inject_pty`), prefer `lyrel inbox` or wait for explicit user authorization.
 - **Clean up what you create.** When a temporary pane has served its purpose, run `lyrel pane close %83`.
 
 <a id="the-reliable-idioms"></a>
 ### The reliable idioms
 
-The skill steers agents away from scraping screen contents and toward the primitives that actually answer the question:
+The skill steers agents away from scraping screen contents and toward the four-step workflow (**self-describing API / MCP → Inbox → Block → scope-gated PTY**):
 
 ```bash
-# Look at the process tree. Combine with the shell prompt or exit code to decide
-lyrel procs %83 --json
+# 1. Discover live runtime contracts and required scopes
+lyrel api list --json
 
-# Get the exit result from a new PTY. JSON goes to stdout and terminal output to stderr.
+# 2. Deliver a structured report to a target Block's bounded FIFO inbox (no keystroke injection)
+lyrel inbox deliver <BLOCK_ID> "tests passed" --kind report --json
+
+# 3. Inspect the process tree, or get the exit result from a new PTY (JSON to stdout, output to stderr)
+lyrel procs %83 --json
 lyrel run --json -- cargo test
 
-# Wait for a status or activity change after the first sample, then verify this round's result
+# 4. Wait for a status or activity change after the first sample, then verify this round's result
 lyrel wait %3 --until waiting,done --changed --timeout 600
 ```
 

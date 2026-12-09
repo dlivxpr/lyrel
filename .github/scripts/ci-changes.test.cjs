@@ -403,7 +403,7 @@ for (const [name, files, expected] of [
   ['embedded skill guides are build inputs even when changed with project notes', { 'skills/lyrel/references/commands.md': '# Commands', '.agent/skills/build/SKILL.md': '# Build' }, [true, true, false, false]],
   ['shared binary assertions also validate the release pipeline', { '.github/scripts/assert-static.sh': 'exit 1' }, [true, true, true, true]],
   ['Mach-O assertions validate the standalone server and release packaging', { '.github/scripts/assert-macho.sh': 'exit 1' }, [true, true, true, true]],
-  ['standalone macOS server build changes trigger server validation', { '.github/scripts/build-macos-server.sh': 'exit 1' }, [true, false, true, false]],
+  ['standalone macOS runtime build changes trigger server validation', { '.github/scripts/build-macos-runtime.sh': 'exit 1' }, [true, false, true, false]],
   ['desktop SDK selection also validates release packaging', { '.github/scripts/select-macos-sdk.sh': 'exit 1' }, [true, false, false, true]],
   ['project skill markdown uses preflight', { '.agent/skills/build/SKILL.md': '# Build', '.agent/skills/build/references/linux.md': '# Linux' }, [false, false, false, false]],
   ['executable skill resources select both test platforms', { '.agent/skills/build/scripts/check.sh': 'exit 1' }, [true, true, false, false]],
@@ -621,18 +621,32 @@ test('PR package selection narrows leaf and mid-layer crates via dynamic reverse
   assert.equal(blockViewChange.run_native_md, true);
   assert.equal(blockViewChange.run_native_term, true);
 
+  const blockDiffChange = selectPackages(['src/ui/block_diff.rs'], { allowNarrow: true });
+  assert.equal(blockDiffChange.run_native_md, true);
+  assert.equal(blockDiffChange.run_native_term, false);
+
   const appChange = selectPackages(['src/ui/app.rs'], { allowNarrow: true });
   assert.equal(appChange.run_native_md, true);
   assert.equal(appChange.run_native_term, true);
 
-  const nextTermChange = selectPackages(['src/ui/next_terminal/connection.rs'], { allowNarrow: true });
-  assert.equal(nextTermChange.run_native_term, true);
-  assert.equal(nextTermChange.run_native_md, false);
+  const termViewChange = selectPackages(['src/ui/terminal_view/connection.rs'], { allowNarrow: true });
+  assert.equal(termViewChange.run_native_term, true);
+  assert.equal(termViewChange.run_native_md, false);
 
   const nativeMdTestChange = selectPackages(['tests/native_markdown.rs'], { allowNarrow: true });
   assert.equal(nativeMdTestChange.desktop_packages, '-p lyrel');
   assert.equal(nativeMdTestChange.run_native_md, true);
   assert.equal(nativeMdTestChange.run_native_term, false);
+
+  const nativeMdDirChange = selectPackages(['tests/native_markdown/cases.rs'], { allowNarrow: true });
+  assert.equal(nativeMdDirChange.desktop_packages, '-p lyrel');
+  assert.equal(nativeMdDirChange.run_native_md, true);
+  assert.equal(nativeMdDirChange.run_native_term, false);
+
+  const nativeTermDirChange = selectPackages(['tests/native_terminal/cases.rs'], { allowNarrow: true });
+  assert.equal(nativeTermDirChange.desktop_packages, '-p lyrel');
+  assert.equal(nativeTermDirChange.run_native_term, true);
+  assert.equal(nativeTermDirChange.run_native_md, false);
 
   const docChange = selectPackages(['crates/lyrel-document/src/lib.rs'], { allowNarrow: true });
   assert.equal(docChange.linux_packages, '-p lyrel-document');
@@ -727,5 +741,8 @@ test('anti-rot: classifier hardcoded paths exist in repo and dynamic DAG covers 
   const memberIds = new Set(metadata.workspace_members);
   const memberNames = metadata.packages.filter(p => memberIds.has(p.id)).map(p => p.name).sort();
   const reverseDeps = buildReverseDeps(repoRoot);
+  assert.equal(memberNames.length, 23);
   assert.deepEqual(Object.keys(reverseDeps).sort(), memberNames);
+  assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel'));
+  assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel-host'));
 });

@@ -1,5 +1,5 @@
 //! Whole-window GPUI consumer integration test suites migrated onto the Next
-//! stack (`LyrelApp` + `RoamingWorkspace` + `NextTerminal` + `lyrel-runtime` +
+//! stack (`LyrelApp` + `RoamingWorkspace` + `TerminalView` + `lyrel-runtime` +
 //! `lyrel-host`), with zero dependency on `rio-vt` or retired legacy crates.
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext};
@@ -9,8 +9,8 @@ use lyrel_ui_base::session::WorkspaceId;
 use crate::ui::app::LyrelApp;
 use crate::ui::browser::HtmlPreviewService;
 use crate::ui::caffeine::CaffeineState;
-use crate::ui::next_terminal::{NextTerminal, Route};
 use crate::ui::shell_layout::ShellLayoutRuntime;
+use crate::ui::terminal_view::{Route, TerminalView};
 use crate::ui::tray::TrayState;
 use crate::ui::window_plugins::WindowPluginRuntime;
 
@@ -18,7 +18,7 @@ pub(super) fn boot_whole_window(
     cx: &mut TestAppContext,
 ) -> (
     Entity<LyrelApp>,
-    Entity<NextTerminal>,
+    Entity<TerminalView>,
     &mut VisualTestContext,
 ) {
     lyrel_ui_base::config::pin_test_config_dir();
@@ -38,7 +38,7 @@ pub(super) fn boot_whole_window(
         this.roaming()
             .read(cx)
             .focused_terminal()
-            .expect("initial LyrelApp window mounts a live NextTerminal")
+            .expect("initial LyrelApp window mounts a live TerminalView")
     });
     (app, term, cx_win)
 }

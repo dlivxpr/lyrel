@@ -1933,7 +1933,7 @@ struct PackageOffer {
 }
 
 impl PackageOffer {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg(any(target_os = "macos", test))]
     fn plain(name: String) -> Self {
         Self {
             name,
@@ -3654,8 +3654,7 @@ mod tests {
         assert!(
             win_all
                 .iter()
-                .any(|s| s.contains("ends its running terminal processes")
-                    && s.contains("/SIDE-BY-SIDE=1")),
+                .any(|s| s.contains("ends its running terminal processes")),
             "Windows EN update prompt must state running processes will end: {win_all:?}"
         );
         assert!(

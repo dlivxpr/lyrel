@@ -391,26 +391,21 @@ impl<'a> HookTarget<'a> {
 
     pub fn remote(host: &'a dyn Host, home: PathBuf) -> HookTarget<'a> {
         use crate::asset;
-        let (control, protocol) = (
-            asset::LEGACY_REMOTE_CONTROL_VERSION,
-            asset::LEGACY_REMOTE_PROTOCOL_VERSION,
-        );
         let home_str = home.to_string_lossy();
-        // A Windows server reports its home natively (`C:\Users\me`), and the
+        // A Windows host reports its home natively (`C:\Users\me`), and the
         // hook command runs there, so the binary is named the way that
         // machine's installer put it — and spelled natively again.
         let binary = match asset::sftp_path_from_windows(&home_str) {
             Some(sftp_home) => {
-                let installed = asset::remote_paths_on(
-                    asset::RemotePlatform::Windows,
-                    &sftp_home,
-                    control,
-                    protocol,
-                )
-                .binary;
+                let bin_dir =
+                    asset::remote_paths_on(asset::RemotePlatform::Windows, &sftp_home).bin_dir;
+                let installed = format!("{bin_dir}/{}.exe", asset::RUNTIME_BINARY_NAME);
                 asset::windows_native_path(&installed).unwrap_or(installed)
             }
-            None => asset::remote_paths(&home_str, control, protocol).binary,
+            None => {
+                let bin_dir = asset::remote_paths(&home_str).bin_dir;
+                format!("{bin_dir}/{}", asset::RUNTIME_BINARY_NAME)
+            }
         };
         HookTarget {
             host,
@@ -944,9 +939,10 @@ fn lyrel_hook_command(command: &str, marker: &str) -> bool {
     }
     let name = exe.rsplit(['/', '\\']).next().unwrap_or(exe);
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    if matches!(name, "lyrel" | "lyrel-app" | "lyrel-server")
-        || crate::asset::dialect_from_path(name).is_some()
-    {
+    if matches!(
+        name,
+        "lyrel" | "lyrel-app" | "lyrel-runtime" | "lyrel-server"
+    ) {
         return true;
     }
     // A runner may itself have been explicitly renamed. Its own exact path is
@@ -1241,10 +1237,7 @@ mod tests {
     #[test]
     fn a_remote_hook_names_the_server_its_own_installer_placed() {
         let host = crate::host::local::LocalHost::new();
-        let name = crate::asset::binary_name(
-            crate::asset::LEGACY_REMOTE_CONTROL_VERSION,
-            crate::asset::LEGACY_REMOTE_PROTOCOL_VERSION,
-        );
+        let name = crate::asset::RUNTIME_BINARY_NAME;
 
         let unix = HookTarget::remote(&*host, PathBuf::from("/home/me"));
         assert_eq!(
@@ -2000,11 +1993,7 @@ mod tests {
     fn the_hook_command_names_the_binary_on_that_machine() {
         let host = FakeRemote::shared();
         let target = HookTarget::remote(&*host, PathBuf::from("/home/me"));
-        let name = format!(
-            "lyrel-server-c{}p{}",
-            crate::asset::LEGACY_REMOTE_CONTROL_VERSION,
-            crate::asset::LEGACY_REMOTE_PROTOCOL_VERSION
-        );
+        let name = crate::asset::RUNTIME_BINARY_NAME;
         assert_eq!(
             target.hook_command(HookAgent::Kimi, "stop"),
             format!("\"/home/me/.local/share/lyrel/bin/{name}\" agent-hook kimi stop")
@@ -2181,11 +2170,11 @@ mod tests {
             install_hooks(&target, agent).expect("install succeeds");
             assert_eq!(hooks_state(&target, agent), HooksState::Installed);
             let path = agent.target_path(&target).unwrap();
-            assert!(std::fs::read_to_string(&path).unwrap().contains(&format!(
-                "lyrel-server-c{}p{}",
-                crate::asset::LEGACY_REMOTE_CONTROL_VERSION,
-                crate::asset::LEGACY_REMOTE_PROTOCOL_VERSION
-            )));
+            assert!(
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(crate::asset::RUNTIME_BINARY_NAME)
+            );
             uninstall_hooks(&target, agent).expect("uninstall succeeds");
             assert_eq!(hooks_state(&target, agent), HooksState::NotInstalled);
         }

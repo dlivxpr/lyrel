@@ -72,7 +72,6 @@ impl SearchScope {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
     NewTerminal,
@@ -89,6 +88,7 @@ pub(crate) enum PaletteCommand {
     ToggleRightPanel,
     ToggleFileTree,
     ToggleScm,
+    #[cfg(test)]
     ToggleSearch,
     ToggleBrowser,
     ToggleSftp,
@@ -226,7 +226,6 @@ pub(crate) struct CommandPalette {
     on_select: Option<PaletteActionHandler>,
 }
 
-#[allow(dead_code)]
 impl CommandPalette {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query_input =
@@ -511,30 +510,6 @@ impl CommandPalette {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_and_focus(
-        &mut self,
-        shells: &[DetectedShell],
-        tabs: Vec<(usize, String, String)>,
-        sessions: Vec<(usize, String, String)>,
-        hosts: Vec<(usize, String, String)>,
-        blocks: Vec<(lyrel_wire::workspace::BlockId, String, bool)>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_with_scope(
-            SearchScope::All,
-            shells,
-            tabs,
-            sessions,
-            hosts,
-            blocks,
-            None,
-            window,
-            cx,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_with_scope(
         &mut self,
         initial_scope: SearchScope,
@@ -705,26 +680,6 @@ impl CommandPalette {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn set_open_blocks(
-        &mut self,
-        blocks: Vec<(lyrel_wire::workspace::BlockId, String, bool)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.theme_picker_prev = None;
-        self.base_entries = Self::default_commands(&[]);
-        for (id, label, _) in blocks {
-            self.base_entries.push(PaletteEntry {
-                label: format!("Switch to: {label}"),
-                subtitle: None,
-                scope: SearchScope::Sessions,
-                action_name: None,
-                command: PaletteCommand::FocusBlock(id),
-            });
-        }
-        let q = self.query_input.read(cx).value().to_string();
-        self.filter(&q, cx);
     }
 
     pub(crate) fn filter(&mut self, query: &str, cx: &mut Context<Self>) {

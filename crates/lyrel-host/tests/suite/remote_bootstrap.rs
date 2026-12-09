@@ -1,6 +1,6 @@
 //! Real-process integration tests for automated remote deployment & bootstrap
 //! of `lyrel-runtime + lyrel-holder` (including Windows ConPTY unpacking and
-//! WSL bundled musl discovery) and connecting [`NextRemoteHost`] to the
+//! WSL bundled musl discovery) and connecting [`RemoteHost`] to the
 //! bootstrapped Runtime.
 
 use std::io::Write as _;
@@ -91,7 +91,7 @@ fn wsl_bundled_musl_discovery_and_validation() {
     assert!(wsl::validate_distro("-bad").is_err());
 
     let dir = tempfile::tempdir().unwrap();
-    let asset_name = asset::next_runtime_asset(asset::ASSET_LINUX_X86_64).unwrap();
+    let asset_name = asset::ASSET_LINUX_X86_64;
     let zip_bytes = build_stored_zip(&[
         ("lyrel-runtime", b"elf-runtime"),
         ("lyrel-holder", b"elf-holder"),
@@ -104,7 +104,7 @@ fn wsl_bundled_musl_discovery_and_validation() {
     std::fs::write(dir.path().join(asset_name), &zip_bytes).unwrap();
     std::fs::write(dir.path().join(asset::CHECKSUMS_ASSET), &manifest).unwrap();
 
-    let bundled = wsl::BundledNextBinary::in_dirs(vec![dir.path().to_path_buf()]);
+    let bundled = wsl::BundledRuntimeBinary::in_dirs(vec![dir.path().to_path_buf()]);
     let found = bundled.locate(asset_name).expect("locate bundled musl zip");
     assert_eq!(found, dir.path().join(asset_name));
 }
@@ -116,10 +116,10 @@ mod windows_bootstrap {
     use std::process::{Command, Stdio};
 
     use lyrel_host::install::{
-        AssetFetcher, ExecOutput, NextDeployer, RemoteOps, RemotePlatform, RemoteStat,
+        AssetFetcher, ExecOutput, RemoteOps, RemotePlatform, RemoteStat, RuntimeDeployer,
         WINDOWS_NAMES, asset, checksums, wsl,
     };
-    use lyrel_host::{Host, HostId, NextRemoteHost};
+    use lyrel_host::{Host, HostId, RemoteHost};
 
     use super::build_stored_zip;
 
@@ -276,7 +276,7 @@ mod windows_bootstrap {
     }
 
     #[test]
-    fn remote_next_bootstrap_unpacks_conpty_launches_runtime_and_serves_next_remote_host() {
+    fn remote_runtime_bootstrap_unpacks_conpty_launches_runtime_and_serves_remote_host() {
         let runtime_bin = sibling_bin("lyrel-runtime");
         let holder_bin = sibling_bin("lyrel-holder");
         let runtime_bytes = std::fs::read(&runtime_bin).unwrap();
@@ -319,7 +319,7 @@ mod windows_bootstrap {
         ]);
 
         let version = "0.5.6-test";
-        let next_asset = asset::next_runtime_asset(asset::ASSET_WINDOWS_X86_64).unwrap();
+        let next_asset = asset::ASSET_WINDOWS_X86_64;
         let checksums_txt = format!(
             "{}  {next_asset}\n",
             checksums::hex(&checksums::sha256(&zip_bytes))
@@ -335,9 +335,9 @@ mod windows_bootstrap {
 
         let fake_home = tempfile::tempdir().unwrap();
         let ops = LocalProcessRemoteOps::new(fake_home.path());
-        let deployer = NextDeployer::new(&ops, "win-remote-test")
+        let deployer = RuntimeDeployer::new(&ops, "win-remote-test")
             .with_version(version)
-            .with_bundled(wsl::BundledNextBinary::in_dirs(Vec::new()));
+            .with_bundled(wsl::BundledRuntimeBinary::in_dirs(Vec::new()));
 
         let deployed = deployer
             .ensure(&fetcher)
@@ -352,13 +352,13 @@ mod windows_bootstrap {
         assert!(conpty_deployed.join("OpenConsole.exe").is_file());
         assert!(conpty_deployed.join("LICENSE-ConPTY.txt").is_file());
 
-        // Connect NextRemoteHost directly to the freshly bootstrapped Runtime!
+        // Connect RemoteHost directly to the freshly bootstrapped Runtime!
         let state_path = PathBuf::from(&deployed.state_dir);
-        let host = NextRemoteHost::connect_runtime(
+        let host = RemoteHost::connect_runtime(
             HostId::from_connection_key("bootstrapped-win"),
             &state_path,
         )
-        .expect("connect NextRemoteHost to bootstrapped runtime");
+        .expect("connect RemoteHost to bootstrapped runtime");
 
         let probe_file = fake_home.path().join("bootstrapped.txt");
         host.write_file(&probe_file, b"bootstrapped-ok").unwrap();

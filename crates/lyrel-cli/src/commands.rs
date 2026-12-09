@@ -19,8 +19,8 @@ mod mcp;
 mod pane;
 mod plugin;
 mod preview;
+mod runtime;
 mod send;
-mod server;
 mod shot;
 mod skill;
 mod tab;
@@ -172,7 +172,7 @@ pub fn execute(cli: Cli, ctx: &Context) -> Result<Outcome> {
             machine.as_deref(),
             &command_ctx,
         ),
-        Some(Command::Events) => server::events(
+        Some(Command::Events) => runtime::events(
             json_mode,
             runtime_dir.as_deref(),
             machine.as_deref(),
@@ -189,12 +189,12 @@ pub fn execute(cli: Cli, ctx: &Context) -> Result<Outcome> {
             machine.as_deref(),
             &command_ctx,
         ),
-        Some(Command::Status) => server::status(
+        Some(Command::Status) => runtime::status(
             runtime_dir.as_deref(),
             machine.as_deref(),
             ctx.config_dir.as_deref(),
         ),
-        Some(Command::Server(cmd)) => server::execute(
+        Some(Command::Runtime(cmd) | Command::Server(cmd)) => runtime::execute(
             cmd,
             runtime_dir.as_deref(),
             machine.as_deref(),
@@ -219,7 +219,7 @@ pub fn execute(cli: Cli, ctx: &Context) -> Result<Outcome> {
             &command_ctx,
         ),
         Some(Command::Machine(cmd)) => {
-            server::machine(cmd, runtime_dir.as_deref(), ctx.config_dir.as_deref())
+            runtime::machine(cmd, runtime_dir.as_deref(), ctx.config_dir.as_deref())
         }
         Some(Command::Doctor) => {
             diagnostics::doctor(ctx, runtime_dir.as_deref(), machine.as_deref())

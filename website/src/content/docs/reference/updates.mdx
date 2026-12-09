@@ -85,8 +85,8 @@ lyrel 的独立初版版本／标签为 `0.1.0`／`v0.1.0`，发行源仅为
 需从本项目发布页手动安装包含修复的完整新包一次；修改源码不会替换已安装的旧 helper。
 不要删除签名、绕过 checksum 或只替换单个可执行文件。requirement 与 ad-hoc 的差异见
 [Apple TN3127](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)。
-新 GUI 在协议兼容时复用本地 server，使 shell 在更新后继续运行；协议不兼容时，
-明确询问用户保留还是重启 server。
+新 GUI 在协议兼容时复用本地 `lyrel-runtime`，使 shell 在更新后继续运行；协议不兼容时，
+明确询问用户保留还是重启 `lyrel-runtime`。
 
 </details>
 <details>
@@ -96,7 +96,7 @@ lyrel 的独立初版版本／标签为 `0.1.0`／`v0.1.0`，发行源仅为
 `.lyrel-inno-install` 必须为 `inno-v1`，`.lyrel-portable` 必须为 `portable-v1`；
 同时存在或内容无效时拒绝自动安装，不猜测安装形态。安装器使用独立 AppId
 `{E57DD2B4-E65D-4F13-9E2E-8D929125780A}`，不识别旧产品的安装注册。
-Windows 不能替换正在运行的 daemon 镜像，因此更新会先停止本产品服务，并在用户确认前说明影响。
+Windows 的桌面包现将 `lyrel-runtime.exe` 与 `lyrel-holder.exe` 按版本安装到 `runtime/{version}/`，支持保活升级与平滑切换；旧版无法替换运行中二进制时，更新会先停止本产品服务并在用户确认前说明影响。
 所有用户安装可能要求 UAC 提权；无法安全识别或替换的布局保留手动安装入口。
 Windows 桌面包将配对运行库和 MIT 通知安装到 `conpty/<ConPTY 包版本>/`。
 摘要匹配时复用已有目录，运行库换版则写入新目录。安装完成后，lyrel 会将旧式布局
@@ -121,10 +121,10 @@ Windows 桌面包将配对运行库和 MIT 通知安装到 `conpty/<ConPTY 包�
 
 ## 发行资产与验证前提
 
-桌面包、精确平台／架构后缀、WSL server 布局及手动构建入口见
+桌面包、精确平台／架构后缀、WSL `lyrel-runtime` 布局及手动构建入口见
 [安装与手动打包](/getting-started/installation/#在专用工作树中手动打包)。每次 stable
 发行使用统一版本，并附带 `checksums.txt`，其中每行是 SHA-256 和裸资产文件名。
-macOS 更新选择 ZIP，Windows 按安装形态选择 Setup 或便携 ZIP；不提供 Linux 桌面包或 AppImage 更新。Linux 远端 server 的安装与校验、Windows 随包 WSL server 不受影响。
+macOS 更新选择 ZIP，Windows 按安装形态选择 Setup 或便携 ZIP；不提供 Linux 桌面包或 AppImage 更新。Linux 远端 `lyrel-runtime` 的安装与校验、Windows 随包 WSL `lyrel-runtime` 不受影响。
 缺少精确包、checksum 条目或校验失败时不会执行替换。
 
 ### macOS 签名与公证状态
@@ -174,7 +174,7 @@ Windows 的离线 ConPTY 准备命令为 `pwsh scripts/prepare-conpty.ps1 -Offli
    例如，Windows 可将夹具 shell 配置为 `{"program":"cmd.exe","args":["/D"]}`，并输入 `for %I in (OK) do @echo LYREL448_7621%I`。
    macOS 可输入 `printf '%s%s\n' LYREL448_7621 OK`。两者都核对完整的独立结果行 `LYREL448_7621OK`，排除输入回显。
    用 `ws tree` 重新解析窗格并留存 capture 作为补充证据。Windows 成功替换会停止 daemon，验收是原布局和历史恢复到一个新 shell。
-   macOS 的兼容更新及替换前失败恢复应保留原有 shell。样本结束后关闭夹具 GUI，以同一配置执行 `lyrel server stop`，
+   macOS 的兼容更新及替换前失败恢复应保留原有 shell。样本结束后关闭夹具 GUI，以同一配置执行 `lyrel runtime stop`，
    保留证据，并清理本次样本创建的目录。
 
 下表参数按位置传递，路径含空格时作为单个参数。替换命令均追加 `--config-dir <config> --result-file <outcome.json>`。
@@ -187,9 +187,9 @@ Windows 的离线 ConPTY 准备命令为 `pwsh scripts/prepare-conpty.ps1 -Offli
 计时点分别为开始验证／安装包、首次显示可用 shell、开始预检、启动替换 helper、helper 退出、重开窗口显示新命令的结果。  在同一预留硬件上交替运行基线和候选，记录各阶段时长、样本数、运行间波动，以及 GUI、daemon、updater 和相关子进程的 CPU 时间和内存峰值。
 
 <a id="the-background-server-is-still-running-build"></a>
-## 后台 server 仍在运行旧版本
+## 后台 `lyrel-runtime` 仍在运行旧版本
 
-GUI 更新后，窗格可能仍由此前启动的 server 提供服务。 设置会显示其 build。
+GUI 更新后，窗格可能仍由此前启动的 `lyrel-runtime` 提供服务。设置会显示其 build。
 
 <a id="proxies"></a>
 ## 代理

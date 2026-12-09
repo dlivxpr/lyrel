@@ -1,6 +1,6 @@
 # 视口优先输出序号模型与多客户端只读观察 / 显式接管
 
-- 状态：accepted
+- 状态：superseded by ADR-0015（多端单控与视口权威语义由 `lyrel-runtime` 继承）
 
 ## 背景与决策
 

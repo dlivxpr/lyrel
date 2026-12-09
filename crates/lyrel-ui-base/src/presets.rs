@@ -140,7 +140,6 @@ pub struct Surface {
     pub pressed: u32,
     /// The top rung. No surface paints it today; the ladder tests hold the
     /// rungs below it apart against it.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub cursor: u32,
     pub text_resting: u32,
     pub text_selected: u32,

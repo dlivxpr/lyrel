@@ -53,7 +53,7 @@ impl LiveRuntime {
             .spawn()
             .expect("spawn lyrel-runtime");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !state.join("terminal-runtime-v2.json").exists() {
+        while !state.join("runtime-endpoint.json").exists() {
             if let Ok(Some(status)) = child.try_wait() {
                 panic!("lyrel-runtime exited prematurely with {status}");
             }
@@ -146,7 +146,7 @@ fn interactive_shell_cmd() -> Vec<String> {
 }
 
 #[test]
-fn cli_core_commands_operate_end_to_end_against_next_v3_runtime() {
+fn cli_core_commands_operate_end_to_end_against_runtime() {
     let dir = TempDir::new().unwrap();
     let rt = LiveRuntime::start(dir.path());
 

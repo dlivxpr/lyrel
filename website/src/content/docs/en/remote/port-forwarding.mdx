@@ -21,7 +21,7 @@ As long as the local port is free, the same port number as the remote is used. I
 The whole feature can be turned off under **Settings → Terminal → Links → Forward Remote Ports** (`ssh_loopback_forward: false`).
 
 <Aside type="note">
-  Remote workspaces are sampled by `lyrel-server` on the target machine. When the tool or endpoint does not support sampling, the ports section explains why. Sessions where you run `ssh` manually from a local shell also provide no remote port list.
+  Remote workspaces are sampled by `lyrel-runtime` on the target machine. When the tool or endpoint does not support sampling, the ports section explains why. Sessions where you run `ssh` manually from a local shell also provide no remote port list.
 </Aside>
 
 <a id="the-three-kinds"></a>
@@ -98,4 +98,4 @@ The real-forwarding cases reuse the isolated SSH fixture from `lyrel-test-suppor
 cargo test --locked -p lyrel --lib managed_forward_real_routes_reject_recover_and_continue_editing -- --ignored --test-threads=1 --nocapture
 ```
 
-Prerequisites are a locally built `lyrel-server` from the same commit and an explicitly authorized isolated Linux SSH endpoint. Reuse the fixture's `LYREL_TEST_SSH_LOCAL_SERVER`, `LYREL_TEST_SSH_HOST`, `LYREL_TEST_SSH_PORT`, `LYREL_TEST_SSH_USER`, `LYREL_TEST_SSH_IDENTITY`, `LYREL_TEST_SSH_KNOWN_HOSTS`, `LYREL_TEST_SSH_REMOTE_HOME`, and `LYREL_TEST_SSH_NODE`; the private key and pinned host public key must belong to that fixture, and the remote Node uses a Linux absolute path—it cannot point at Windows' `node.exe`. All configuration, routing daemons, remote processes, and directories are isolated by the fixture; an installed daemon or user workspace must never serve as a test subject. Without these prerequisites, real forwarding stays unverified; GPUI tests also do not replace focus, Return/Escape, and error-visibility smoke on native Windows/macOS windows.
+Prerequisites are a locally built `lyrel-runtime` from the same commit and an explicitly authorized isolated Linux SSH endpoint. Reuse the fixture's `LYREL_TEST_SSH_LOCAL_SERVER`, `LYREL_TEST_SSH_HOST`, `LYREL_TEST_SSH_PORT`, `LYREL_TEST_SSH_USER`, `LYREL_TEST_SSH_IDENTITY`, `LYREL_TEST_SSH_KNOWN_HOSTS`, `LYREL_TEST_SSH_REMOTE_HOME`, and `LYREL_TEST_SSH_NODE`; the private key and pinned host public key must belong to that fixture, and the remote Node uses a Linux absolute path—it cannot point at Windows' `node.exe`. All configuration, routing runtimes, remote processes, and directories are isolated by the fixture; an installed runtime or user workspace must never serve as a test subject. Without these prerequisites, real forwarding stays unverified; GPUI tests also do not replace focus, Return/Escape, and error-visibility smoke on native Windows/macOS windows.

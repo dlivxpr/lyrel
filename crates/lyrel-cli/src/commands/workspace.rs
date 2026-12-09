@@ -11,8 +11,8 @@ use uuid::Uuid;
 use super::{Outcome, report};
 use crate::address::Context;
 use crate::cli::WsCmd;
-use crate::next;
 use crate::output;
+use crate::runtime_client;
 
 pub(super) fn execute(
     cmd: WsCmd,
@@ -38,7 +38,7 @@ pub(super) fn ws_ls(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     let workspaces = client.list_workspaces()?;
     let mut rows = Vec::with_capacity(workspaces.len());
     for ws in &workspaces {
@@ -63,8 +63,9 @@ fn ws_tree(
     machine: Option<&str>,
     ctx: &Context,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
-    let ws_id = next::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())?;
+    let mut client =
+        runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, ws, ctx.ws.as_deref())?;
     let layout = client.workspace_snapshot(ws_id)?;
     let mut lines = vec![format!(
         "workspace {} (host={}, rev={})",
@@ -82,7 +83,7 @@ fn ws_new(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     let ws_id = Uuid::new_v4();
     let launch = Launch {
         argv: default_shell_argv(),
@@ -93,7 +94,7 @@ fn ws_new(
         },
     };
     let ClientResponse::Opened(terminal) =
-        client.request(next::open_terminal_request(launch, None))?
+        client.request(runtime_client::open_terminal_request(launch, None))?
     else {
         bail!("unexpected response opening terminal for new workspace");
     };
@@ -129,7 +130,7 @@ pub(super) fn new_workspace(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
     let ws_id = Uuid::new_v4();
     let cwd = path;
     let launch = Launch {
@@ -141,7 +142,7 @@ pub(super) fn new_workspace(
         },
     };
     let ClientResponse::Opened(terminal) =
-        client.request(next::open_terminal_request(launch, None))?
+        client.request(runtime_client::open_terminal_request(launch, None))?
     else {
         bail!("unexpected response opening terminal for new workspace");
     };
@@ -185,8 +186,8 @@ fn ws_rename(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = next::resolve_workspace_id(&mut client, Some(ws), None)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
     report(
         format!("workspace {ws_id} label noted as '{name}'"),
         json!({ "workspace_id": ws_id, "name": name }),
@@ -199,8 +200,8 @@ fn ws_stop(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = next::resolve_workspace_id(&mut client, Some(ws), None)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
     let layout = client.workspace_snapshot(ws_id)?;
     let mut closed = 0usize;
     for block in layout.blocks.values() {
@@ -225,8 +226,8 @@ fn ws_rm(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = next::resolve_workspace_id(&mut client, Some(ws), None)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
     let mut layout = client.workspace_snapshot(ws_id)?;
     let block_ids: Vec<Uuid> = layout.blocks.keys().copied().collect();
     for block_id in &block_ids {
@@ -262,8 +263,8 @@ fn ws_attach(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = next::resolve_workspace_id(&mut client, Some(ws), None)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
     let layout = client.subscribe_workspace(ws_id)?;
     report(
         format!(
@@ -285,8 +286,8 @@ fn ws_detach(
     machine: Option<&str>,
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
-    let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = next::resolve_workspace_id(&mut client, Some(ws), None)?;
+    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
     client.unsubscribe_workspace(ws_id)?;
     report(
         format!("detached from workspace {ws_id}"),

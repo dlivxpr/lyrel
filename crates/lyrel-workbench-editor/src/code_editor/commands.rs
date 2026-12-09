@@ -3,7 +3,7 @@ use std::ops::Range;
 use gpui_kit::{Context, Window};
 use lyrel_foundation::core::machine::TabId;
 
-use super::{EditorPanelState, TabCode};
+use super::{DocumentBufferGroup, EditorPanelState};
 
 // Application-owned IDE commands, not aliases for the old component fork.
 gpui_kit::actions!(
@@ -661,7 +661,7 @@ impl EditorPanelState {
         &mut self,
         command: Command,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {

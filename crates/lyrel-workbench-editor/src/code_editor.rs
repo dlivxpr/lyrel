@@ -517,7 +517,7 @@ pub struct StripNav {
 
 /// One tab's view of the editor: which buffers it shows, in the order its
 /// strip draws them, and which one is in front.
-pub struct TabCode {
+pub struct DocumentBufferGroup {
     pub group: split::GroupId,
     pub visible: bool,
     pub files: Vec<BufferId>,
@@ -542,7 +542,7 @@ pub struct TabCode {
     pub strip_nav: std::collections::HashMap<split::GroupId, StripNav>,
 }
 
-impl TabCode {
+impl DocumentBufferGroup {
     pub fn new() -> Self {
         Self {
             group: split::GroupId::default(),
@@ -615,7 +615,7 @@ impl TabCode {
     }
 }
 
-impl Default for TabCode {
+impl Default for DocumentBufferGroup {
     fn default() -> Self {
         Self::new()
     }
@@ -1546,68 +1546,72 @@ fn selected_lines(
 
 impl EditorPanelState {
     /// The buffer in front of the given tab's editor.
-    pub fn active_file(&self, code: &TabCode) -> Option<&OpenFile> {
+    pub fn active_file(&self, code: &DocumentBufferGroup) -> Option<&OpenFile> {
         self.buffers.get(code.active_id()?)
     }
 
-    pub fn markdown_active(&self, code: &TabCode) -> bool {
+    pub fn markdown_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.markdown().is_some())
     }
 
-    pub fn image_active(&self, code: &TabCode) -> bool {
+    pub fn image_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.image().is_some())
     }
 
-    pub fn sqlite_active(&self, code: &TabCode) -> bool {
+    pub fn sqlite_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.sqlite().is_some())
     }
 
-    pub fn pdf_active(&self, code: &TabCode) -> bool {
+    pub fn pdf_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.pdf().is_some())
     }
 
-    pub fn svg_active(&self, code: &TabCode) -> bool {
+    pub fn svg_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.svg().is_some())
     }
 
-    pub fn json_active(&self, code: &TabCode) -> bool {
+    pub fn json_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.json().is_some())
     }
 
-    pub fn yaml_active(&self, code: &TabCode) -> bool {
+    pub fn yaml_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.yaml().is_some())
     }
 
-    pub fn toml_active(&self, code: &TabCode) -> bool {
+    pub fn toml_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.toml().is_some())
     }
 
-    pub fn csv_active(&self, code: &TabCode) -> bool {
+    pub fn csv_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.csv().is_some())
     }
 
-    pub fn xml_active(&self, code: &TabCode) -> bool {
+    pub fn xml_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.xml().is_some())
     }
 
-    pub fn drawio_active(&self, code: &TabCode) -> bool {
+    pub fn drawio_active(&self, code: &DocumentBufferGroup) -> bool {
         self.active_file(code)
             .is_some_and(|file| file.input.drawio().is_some())
     }
 
     /// The input of the buffer in front of `code`, preferring the
     /// presentation that already exists for this tab and group.
-    pub fn active_editor_input(&self, tab: TabId, code: &TabCode) -> Option<EditorInput> {
+    pub fn active_editor_input(
+        &self,
+        tab: TabId,
+        code: &DocumentBufferGroup,
+    ) -> Option<EditorInput> {
         self.editor_input_for(code.active_id()?, tab, code.group)
     }
 
@@ -1683,16 +1687,16 @@ impl EditorPanelState {
         )
     }
 
-    pub fn active_local_file(&self, code: &TabCode) -> Option<LocalFile> {
+    pub fn active_local_file(&self, code: &DocumentBufferGroup) -> Option<LocalFile> {
         self.active_file(code).and_then(OpenFile::local)
     }
 
-    pub fn active_lsp_file(&self, code: &TabCode) -> Option<LspFile> {
+    pub fn active_lsp_file(&self, code: &DocumentBufferGroup) -> Option<LspFile> {
         self.active_file(code).and_then(OpenFile::lsp_file)
     }
 
     /// The host/path the front buffer of `code` lives at, for the status bar.
-    pub fn active_location(&self, code: &TabCode) -> Option<(HostId, &Path)> {
+    pub fn active_location(&self, code: &DocumentBufferGroup) -> Option<(HostId, &Path)> {
         let file = self.active_file(code)?;
         Some((file.host.id(), file.path.as_path()))
     }
@@ -1960,7 +1964,7 @@ impl EditorPanelState {
     pub fn focus_editor(
         &mut self,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2021,7 +2025,7 @@ impl EditorPanelState {
         &mut self,
         pos: usize,
         tab: TabId,
-        code: &mut TabCode,
+        code: &mut DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2039,7 +2043,7 @@ impl EditorPanelState {
     pub fn toggle_document_preview(
         &mut self,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2093,7 +2097,7 @@ impl EditorPanelState {
     /// next file opens with. The shell writes the returned state to config.
     pub fn toggle_document_wrap(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<bool> {
@@ -2112,7 +2116,7 @@ impl EditorPanelState {
     /// The status bar's line-ending button: flips the file between LF and
     /// CRLF. The buffer itself always holds `\n`; this only changes what a
     /// save writes, so it marks the file unsaved without touching its text.
-    pub fn toggle_line_ending(&mut self, code: &TabCode, cx: &mut Context<Self>) {
+    pub fn toggle_line_ending(&mut self, code: &DocumentBufferGroup, cx: &mut Context<Self>) {
         let Some(id) = code.active_id() else {
             return;
         };
@@ -2483,7 +2487,7 @@ impl EditorPanelState {
         id: BufferId,
         slot: usize,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -2795,7 +2799,7 @@ impl EditorPanelState {
     pub fn render_status(
         &self,
         tab: TabId,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         lsp: Option<AnyElement>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -3749,7 +3753,7 @@ impl EditorPanelState {
     /// for the active buffer in `code` without changing its file path.
     pub fn set_active_language(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         language: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -4086,7 +4090,7 @@ mod tests {
     #[test]
     fn a_strip_opens_new_files_beside_the_current_one_and_closes_toward_the_right() {
         let ids: Vec<BufferId> = (0..4).map(|_| BufferId::new()).collect();
-        let mut code = TabCode::new();
+        let mut code = DocumentBufferGroup::new();
         code.show(ids[0]);
         code.show(ids[1]);
         assert_eq!(code.files, vec![ids[0], ids[1]]);
@@ -4123,7 +4127,7 @@ mod tests {
     #[test]
     fn files_arriving_in_the_background_keep_their_order_and_the_front_file() {
         let ids: Vec<BufferId> = (0..4).map(|_| BufferId::new()).collect();
-        let mut code = TabCode::new();
+        let mut code = DocumentBufferGroup::new();
         code.show(ids[0]);
         // A restore lists files in the order they were recorded; showing each
         // beside the active one would have reversed them.
@@ -4142,7 +4146,7 @@ mod tests {
         panel: Entity<EditorPanelState>,
         id: BufferId,
         tab: TabId,
-        code: TabCode,
+        code: DocumentBufferGroup,
         context_menu_opens: Option<Arc<std::sync::atomic::AtomicUsize>>,
     }
 
@@ -4172,7 +4176,7 @@ mod tests {
         input: Entity<EditorState>,
         id: BufferId,
         tab: TabId,
-        code: TabCode,
+        code: DocumentBufferGroup,
         vcx: gpui_kit::VisualTestContext,
     }
 
@@ -4220,7 +4224,7 @@ mod tests {
                         panel
                     });
                     let id = buf_id.unwrap();
-                    let mut code = TabCode::new();
+                    let mut code = DocumentBufferGroup::new();
                     code.show(id);
                     panel_entity = Some(panel.clone());
                     let view = cx.new(|_| WorkbenchBodyHost {
@@ -4236,7 +4240,7 @@ mod tests {
             .unwrap();
 
         let id = buf_id.unwrap();
-        let mut code = TabCode::new();
+        let mut code = DocumentBufferGroup::new();
         code.show(id);
         WorkbenchBodyHarness {
             panel: panel_entity.unwrap(),

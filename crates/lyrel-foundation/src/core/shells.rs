@@ -4,49 +4,7 @@ use std::path::Path;
 #[cfg(windows)]
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DetectedShell {
-    pub label: String,
-    pub program: String,
-    pub args: Vec<String>,
-    /// Marks arguments supplied by lyrel's shell detection rather than by the user.
-    /// Older peers omit this field, and their inventory arguments were all treated
-    /// as lyrel defaults, so `true` preserves the previous protocol behavior.
-    #[serde(default = "default_true")]
-    pub args_are_lyrel_defaults: bool,
-    /// Marks a row the user wrote into `custom_shells` rather than one lyrel
-    /// found. Detection is what Settings offers to stand in for the platform
-    /// default; an entry the user added is a menu extra, and a picker that
-    /// carries only a program would quietly drop the arguments that make it
-    /// what it is. Older peers omit this field and had no such rows, so `false`
-    /// is the honest reading of their inventory.
-    #[serde(default)]
-    pub user_authored: bool,
-}
-
-impl DetectedShell {
-    fn bare(label: impl Into<String>, program: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            program: program.into(),
-            args: Vec::new(),
-            args_are_lyrel_defaults: true,
-            user_authored: false,
-        }
-    }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShellInventory {
-    pub shells: Vec<DetectedShell>,
-    pub default_name: String,
-}
+pub use lyrel_wire::host::{DetectedShell, ShellInventory};
 
 pub fn inventory() -> ShellInventory {
     // One read for both halves: `shell_command()` would open and parse
@@ -250,7 +208,7 @@ pub fn login_shell() -> String {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn pick_login_shell(passwd: Option<String>, env: Option<String>) -> String {
     passwd
         .into_iter()
@@ -312,6 +270,7 @@ fn basename(program: &str) -> String {
 
 /// Keeps conventional executable names for POSIX shells while giving Nushell
 /// the same product name in the menu on every supported desktop platform.
+#[cfg(any(unix, test))]
 fn shell_label(name: &str) -> String {
     if name.eq_ignore_ascii_case("nu") {
         "Nushell".to_string()
@@ -320,7 +279,7 @@ fn shell_label(name: &str) -> String {
     }
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn parse_etc_shells(content: &str) -> Vec<String> {
     content
         .lines()
@@ -330,7 +289,7 @@ fn parse_etc_shells(content: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn unix_shells_from(
     candidates: impl IntoIterator<Item = String>,
     exists: impl Fn(&str) -> bool,
@@ -356,12 +315,12 @@ fn unix_shells_from(
 /// that wins the name is `/bin/bash` — macOS's 3.2 from 2007, which is old
 /// enough that bash-completion 2.x refuses to load. Probing `$PATH` first makes
 /// the menu's "bash" the same binary typing `bash` would reach.
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 const PATH_PROBED_SHELLS: [&str; 12] = [
     "bash", "zsh", "fish", "nu", "pwsh", "elvish", "xonsh", "sh", "ksh", "dash", "tcsh", "csh",
 ];
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(any(unix, test))]
 fn path_shell_candidates(path_var: &str) -> Vec<String> {
     let dirs: Vec<&str> = path_var.split(':').filter(|d| d.starts_with('/')).collect();
     PATH_PROBED_SHELLS
@@ -728,10 +687,10 @@ fn find_git_bash() -> Option<PathBuf> {
 const WSL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Distros that exist to carry a container runtime, not to be typed into.
-#[cfg_attr(unix, allow(dead_code))]
+#[cfg(any(windows, test))]
 const NOT_FOR_TYPING: [&str; 2] = ["docker-desktop", "rancher-desktop"];
 
-#[cfg_attr(unix, allow(dead_code))]
+#[cfg(any(windows, test))]
 fn worth_offering(name: &str) -> bool {
     !name.is_empty() && !NOT_FOR_TYPING.iter().any(|hidden| name.starts_with(hidden))
 }
@@ -900,7 +859,7 @@ fn list_wsl_distros() -> Option<Vec<String>> {
     Some(parse_wsl_list(&output.stdout))
 }
 
-#[cfg_attr(unix, allow(dead_code))]
+#[cfg(any(windows, test))]
 fn parse_wsl_list(bytes: &[u8]) -> Vec<String> {
     let units: Vec<u16> = bytes
         .as_chunks::<2>()

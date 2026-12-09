@@ -9,7 +9,7 @@ use lsp_types::{Documentation, ParameterLabel, SignatureHelp, SignatureHelpTrigg
 
 use super::convert::{self, Encoding};
 use super::{Freshen, LspCapability, LspStore};
-use crate::code_editor::{EditorPanelState, LspFile, TabCode};
+use crate::code_editor::{DocumentBufferGroup, EditorPanelState, LspFile};
 
 /// Characters that open signature help when the server names none.
 const DEFAULT_TRIGGERS: [&str; 2] = ["(", ","];
@@ -179,7 +179,7 @@ impl EditorPanelState {
     /// signature help on demand at the cursor.
     pub fn lsp_trigger_signature_help(
         &self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
 use crate::terminal::Terminal;
@@ -42,10 +41,7 @@ pub struct UnknownBlock {
     pub raw_payload: String,
 }
 
-/// Typed `core.diff` multimodal block (ADR-0013).
-///
-/// Serialized inside M3's `{ "type": "unknown", "kind": "core.diff", "raw_payload": "..." }`
-/// envelope. Preserves exact original `raw_payload` bytes whenever unmodified.
+/// Typed `core.diff` multimodal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,8 +59,6 @@ pub struct DiffBlock {
     pub original_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modified_text: Option<String>,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl DiffBlock {
@@ -78,40 +72,29 @@ impl DiffBlock {
             block_rev: 0,
             original_text: None,
             modified_text: None,
-            raw_payload: None,
         }
-    }
-
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
     }
 
     pub fn set_path(&mut self, path: impl Into<String>) {
         self.path = path.into();
-        self.raw_payload = None;
     }
 
     pub fn set_staged(&mut self, staged: bool) {
         self.staged = staged;
-        self.raw_payload = None;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
-/// Typed `core.code` multimodal block (ADR-0013).
+/// Typed `core.code` multimodal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
-    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,43 +103,30 @@ pub struct CodeBlock {
     pub read_only: bool,
     #[serde(default)]
     pub block_rev: u64,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl CodeBlock {
-    pub fn new(path: impl Into<String>) -> Self {
+    pub fn new(path: Option<String>) -> Self {
         Self {
             host_id: None,
-            path: path.into(),
+            path,
             title: None,
             language: None,
             read_only: false,
             block_rev: 0,
-            raw_payload: None,
         }
     }
 
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
-    }
-
-    pub fn set_path(&mut self, path: impl Into<String>) {
-        self.path = path.into();
-        self.raw_payload = None;
+    pub fn set_path(&mut self, path: Option<String>) {
+        self.path = path;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
-/// Typed `core.markdown` multimodal block (ADR-0013).
+/// Typed `core.markdown` multimodal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkdownBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,8 +141,6 @@ pub struct MarkdownBlock {
     pub read_only: bool,
     #[serde(default)]
     pub block_rev: u64,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl MarkdownBlock {
@@ -184,30 +152,23 @@ impl MarkdownBlock {
             content: None,
             read_only: false,
             block_rev: 0,
-            raw_payload: None,
         }
     }
 
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
+    pub fn set_path(&mut self, path: Option<String>) {
+        self.path = path;
     }
 
     pub fn set_content(&mut self, content: Option<String>) {
         self.content = content;
-        self.raw_payload = None;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
-/// Typed `core.document` multimodal block (ADR-0013).
+/// Typed `core.document` multimodal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocumentBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,8 +180,6 @@ pub struct DocumentBlock {
     pub mime: Option<String>,
     #[serde(default)]
     pub block_rev: u64,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl DocumentBlock {
@@ -231,25 +190,15 @@ impl DocumentBlock {
             title: None,
             mime: None,
             block_rev: 0,
-            raw_payload: None,
         }
-    }
-
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
-/// Typed `core.webview` multimodal block (ADR-0013).
+/// Typed `core.webview` multimodal block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebviewBlock {
     pub url: String,
@@ -259,8 +208,6 @@ pub struct WebviewBlock {
     pub host_id: Option<HostId>,
     #[serde(default)]
     pub block_rev: u64,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl WebviewBlock {
@@ -270,31 +217,20 @@ impl WebviewBlock {
             title: None,
             host_id: None,
             block_rev: 0,
-            raw_payload: None,
         }
-    }
-
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
     }
 
     pub fn set_url(&mut self, url: impl Into<String>) {
         self.url = url.into();
-        self.raw_payload = None;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
 /// Typed programmable `plugin` block emitted by `host.luau` and rendered via
-/// `SAFE_KINDS`-constrained TSP node trees (ADR-0013).
+/// `SAFE_KINDS`-constrained TSP node trees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginBlock {
     pub plugin_id: String,
@@ -308,8 +244,6 @@ pub struct PluginBlock {
     pub tsp_nodes: Vec<serde_json::Value>,
     #[serde(default)]
     pub payload: serde_json::Value,
-    #[serde(skip)]
-    raw_payload: Option<String>,
 }
 
 impl PluginBlock {
@@ -327,35 +261,24 @@ impl PluginBlock {
             block_rev: 0,
             tsp_nodes,
             payload,
-            raw_payload: None,
         }
-    }
-
-    pub fn raw_payload(&self) -> Option<&str> {
-        self.raw_payload.as_deref()
     }
 
     pub fn set_tsp_nodes(&mut self, nodes: Vec<serde_json::Value>) {
         self.tsp_nodes = nodes;
-        self.raw_payload = None;
     }
 
     pub fn set_payload(&mut self, payload: serde_json::Value) {
         self.payload = payload;
-        self.raw_payload = None;
     }
 
     pub fn set_block_rev(&mut self, rev: u64) {
         self.block_rev = rev;
-        self.raw_payload = None;
-    }
-
-    pub fn mark_modified(&mut self) {
-        self.raw_payload = None;
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     Terminal {
         terminal: Terminal,
@@ -417,101 +340,6 @@ impl Block {
     }
 }
 
-fn serialize_unknown_envelope<S, T>(
-    serializer: S,
-    kind: &str,
-    raw_payload: Option<&str>,
-    value: &T,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-    T: Serialize + serde::de::DeserializeOwned,
-{
-    let owned;
-    let payload_str = match raw_payload {
-        Some(exact) if raw_payload_matches(exact, value) => exact,
-        _ => {
-            owned = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
-            owned.as_str()
-        }
-    };
-    let mut map = serializer.serialize_map(Some(3))?;
-    map.serialize_entry("type", "unknown")?;
-    map.serialize_entry("kind", kind)?;
-    map.serialize_entry("raw_payload", payload_str)?;
-    map.end()
-}
-
-fn raw_payload_matches<T: Serialize + serde::de::DeserializeOwned>(exact: &str, value: &T) -> bool {
-    let Ok(baseline) = serde_json::from_str::<T>(exact) else {
-        return false;
-    };
-    let Ok(baseline_val) = serde_json::to_value(&baseline) else {
-        return false;
-    };
-    let Ok(current_val) = serde_json::to_value(value) else {
-        return false;
-    };
-    baseline_val == current_val
-}
-
-impl Serialize for Block {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Terminal { terminal } => {
-                let mut map = serializer.serialize_map(Some(2))?;
-                map.serialize_entry("type", "terminal")?;
-                map.serialize_entry("terminal", terminal)?;
-                map.end()
-            }
-            Self::Remote { host_id, target } => {
-                let mut map = serializer.serialize_map(Some(3))?;
-                map.serialize_entry("type", "remote")?;
-                map.serialize_entry("host_id", host_id)?;
-                map.serialize_entry("target", target)?;
-                map.end()
-            }
-            Self::Diff(b) => {
-                serialize_unknown_envelope(serializer, BLOCK_KIND_DIFF, b.raw_payload.as_deref(), b)
-            }
-            Self::Code(b) => {
-                serialize_unknown_envelope(serializer, BLOCK_KIND_CODE, b.raw_payload.as_deref(), b)
-            }
-            Self::Markdown(b) => serialize_unknown_envelope(
-                serializer,
-                BLOCK_KIND_MARKDOWN,
-                b.raw_payload.as_deref(),
-                b,
-            ),
-            Self::Document(b) => serialize_unknown_envelope(
-                serializer,
-                BLOCK_KIND_DOCUMENT,
-                b.raw_payload.as_deref(),
-                b,
-            ),
-            Self::Webview(b) => serialize_unknown_envelope(
-                serializer,
-                BLOCK_KIND_WEBVIEW,
-                b.raw_payload.as_deref(),
-                b,
-            ),
-            Self::Plugin(b) => serialize_unknown_envelope(
-                serializer,
-                BLOCK_KIND_PLUGIN,
-                b.raw_payload.as_deref(),
-                b,
-            ),
-            Self::Unknown(u) => {
-                let mut map = serializer.serialize_map(Some(3))?;
-                map.serialize_entry("type", "unknown")?;
-                map.serialize_entry("kind", &u.kind)?;
-                map.serialize_entry("raw_payload", &u.raw_payload)?;
-                map.end()
-            }
-        }
-    }
-}
-
 impl<'de> Deserialize<'de> for Block {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
@@ -543,11 +371,27 @@ impl<'de> Deserialize<'de> for Block {
                     target: helper.target,
                 })
             }
-            "unknown" => {
-                let unknown: UnknownBlock =
-                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
-                Ok(decode_unknown_envelope(unknown))
-            }
+            "diff" => serde_json::from_value(value)
+                .map(Self::Diff)
+                .map_err(serde::de::Error::custom),
+            "code" => serde_json::from_value(value)
+                .map(Self::Code)
+                .map_err(serde::de::Error::custom),
+            "markdown" => serde_json::from_value(value)
+                .map(Self::Markdown)
+                .map_err(serde::de::Error::custom),
+            "document" => serde_json::from_value(value)
+                .map(Self::Document)
+                .map_err(serde::de::Error::custom),
+            "webview" => serde_json::from_value(value)
+                .map(Self::Webview)
+                .map_err(serde::de::Error::custom),
+            "plugin" => serde_json::from_value(value)
+                .map(Self::Plugin)
+                .map_err(serde::de::Error::custom),
+            "unknown" => serde_json::from_value(value)
+                .map(Self::Unknown)
+                .map_err(serde::de::Error::custom),
             other => {
                 let kind = other.to_owned();
                 let raw_payload =
@@ -555,54 +399,6 @@ impl<'de> Deserialize<'de> for Block {
                 Ok(Self::Unknown(UnknownBlock { kind, raw_payload }))
             }
         }
-    }
-}
-
-fn decode_unknown_envelope(unknown: UnknownBlock) -> Block {
-    match unknown.kind.as_str() {
-        BLOCK_KIND_DIFF => match serde_json::from_str::<DiffBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Diff(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        BLOCK_KIND_CODE => match serde_json::from_str::<CodeBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Code(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        BLOCK_KIND_MARKDOWN => match serde_json::from_str::<MarkdownBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Markdown(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        BLOCK_KIND_DOCUMENT => match serde_json::from_str::<DocumentBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Document(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        BLOCK_KIND_WEBVIEW => match serde_json::from_str::<WebviewBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Webview(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        BLOCK_KIND_PLUGIN => match serde_json::from_str::<PluginBlock>(&unknown.raw_payload) {
-            Ok(mut block) => {
-                block.raw_payload = Some(unknown.raw_payload);
-                Block::Plugin(block)
-            }
-            Err(_) => Block::Unknown(unknown),
-        },
-        _ => Block::Unknown(unknown),
     }
 }
 
@@ -859,20 +655,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn multimodal_and_plugin_blocks_serialize_in_m3_unknown_envelope() {
-        let cases: Vec<(Block, &str)> = vec![
-            (Block::Diff(DiffBlock::new("src/lib.rs")), BLOCK_KIND_DIFF),
-            (Block::Code(CodeBlock::new("src/main.rs")), BLOCK_KIND_CODE),
+    fn multimodal_and_plugin_blocks_serialize_as_flat_tagged_enum() {
+        let cases: Vec<(Block, &str, &str)> = vec![
+            (
+                Block::Diff(DiffBlock::new("src/lib.rs")),
+                "diff",
+                BLOCK_KIND_DIFF,
+            ),
+            (
+                Block::Code(CodeBlock::new(Some("src/main.rs".into()))),
+                "code",
+                BLOCK_KIND_CODE,
+            ),
             (
                 Block::Markdown(MarkdownBlock::new(Some("README.md".into()))),
+                "markdown",
                 BLOCK_KIND_MARKDOWN,
             ),
             (
                 Block::Document(DocumentBlock::new("docs/arch.pdf")),
+                "document",
                 BLOCK_KIND_DOCUMENT,
             ),
             (
                 Block::Webview(WebviewBlock::new("https://example.com")),
+                "webview",
                 BLOCK_KIND_WEBVIEW,
             ),
             (
@@ -883,86 +690,52 @@ mod tests {
                     vec![json!({"id": "t1", "k": "text", "p": {"text": "ok"}})],
                     json!({"count": 1}),
                 )),
+                "plugin",
                 BLOCK_KIND_PLUGIN,
             ),
         ];
 
-        for (block, expected_kind) in cases {
+        for (block, expected_tag, expected_kind) in cases {
             let encoded = serde_json::to_value(&block).expect("serialize block");
-            assert_eq!(encoded["type"], "unknown");
-            assert_eq!(encoded["kind"], expected_kind);
-            assert!(encoded["raw_payload"].is_string());
+            assert_eq!(encoded["type"], expected_tag);
+            assert!(
+                encoded.get("raw_payload").is_none(),
+                "flat block must not carry double-escaped raw_payload: {encoded}"
+            );
 
             let roundtripped: Block = serde_json::from_value(encoded).expect("deserialize block");
+            assert_eq!(roundtripped, block);
             assert_eq!(roundtripped.kind_name(), expected_kind);
         }
     }
 
     #[test]
-    fn unmodified_m4_block_preserves_exact_raw_payload_bytes() {
-        let non_canonical =
-            r#"{"z_future":99,"path":"src/lib.rs","a_extra":{"nested":true},"staged":true}"#;
-        let wire_json = json!({
-            "type": "unknown",
-            "kind": BLOCK_KIND_DIFF,
-            "raw_payload": non_canonical,
-        });
+    fn mutating_flat_block_fields_roundtrips_cleanly() {
+        let mut diff = DiffBlock::new("src/lib.rs");
+        diff.staged = true;
+        let block = Block::Diff(diff);
+        let encoded = serde_json::to_value(&block).expect("encode diff block");
+        assert_eq!(encoded["type"], "diff");
+        assert_eq!(encoded["path"], "src/lib.rs");
+        assert_eq!(encoded["staged"], true);
 
-        let block: Block = serde_json::from_value(wire_json.clone()).expect("decode diff block");
-        match &block {
-            Block::Diff(diff) => {
-                assert_eq!(diff.path, "src/lib.rs");
-                assert!(diff.staged);
-                assert_eq!(diff.raw_payload(), Some(non_canonical));
-            }
-            other => panic!("expected Block::Diff, got {other:?}"),
-        }
-
-        // Re-serializing without modification MUST emit byte-identical raw_payload.
-        let reencoded = serde_json::to_value(&block).expect("re-encode diff block");
-        assert_eq!(reencoded, wire_json);
-
-        // Mutating a field clears preserved raw_payload and re-encodes updated value.
-        let mut mutated = block.clone();
-        if let Block::Diff(diff) = &mut mutated {
-            diff.set_path("src/other.rs");
-            assert_eq!(diff.raw_payload(), None);
+        let mut mutated = block;
+        if let Block::Diff(d) = &mut mutated {
+            d.set_path("src/other.rs");
+            d.set_staged(false);
         }
         let mutated_json = serde_json::to_value(&mutated).expect("re-encode mutated diff");
-        assert_eq!(mutated_json["type"], "unknown");
-        assert_eq!(mutated_json["kind"], BLOCK_KIND_DIFF);
-        assert!(
-            mutated_json["raw_payload"]
-                .as_str()
-                .unwrap()
-                .contains("src/other.rs")
-        );
+        assert_eq!(mutated_json["type"], "diff");
+        assert_eq!(mutated_json["path"], "src/other.rs");
+        assert_eq!(mutated_json["staged"], false);
 
-        // Direct pub-field mutation without calling `set_*` or `mark_modified()` must
-        // never silently emit stale `raw_payload` bytes.
-        let mut direct_mut = block;
-        if let Block::Diff(diff) = &mut direct_mut {
-            diff.path = "src/direct_mutation.rs".into();
-            diff.staged = false;
-        }
-        let direct_json = serde_json::to_value(&direct_mut).expect("re-encode directly mutated");
-        let direct_payload = direct_json["raw_payload"].as_str().unwrap();
-        assert!(
-            direct_payload.contains("src/direct_mutation.rs"),
-            "direct field mutation must invalidate stale raw_payload, got: {direct_payload}"
-        );
-        let reparsed: Block = serde_json::from_value(direct_json).expect("reparse mutated block");
-        if let Block::Diff(diff) = reparsed {
-            assert_eq!(diff.path, "src/direct_mutation.rs");
-            assert!(!diff.staged);
-        } else {
-            panic!("expected Diff block");
-        }
+        let reparsed: Block = serde_json::from_value(mutated_json).expect("reparse mutated block");
+        assert_eq!(reparsed, mutated);
     }
 
     #[test]
-    fn catch_all_deserialize_preserves_future_types_and_invalid_payloads() {
-        // 1. Future unknown `kind` inside `type: "unknown"`.
+    fn catch_all_deserialize_preserves_unknown_and_future_types() {
+        // 1. Explicit `type: "unknown"` block round-trips without data loss.
         let future_kind = json!({
             "type": "unknown",
             "kind": "future.canvas",
@@ -979,7 +752,7 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&decoded).unwrap(), future_kind);
 
-        // 2. Future top-level `type` tag never fails deserialization.
+        // 2. Future top-level `type` tag falls back to Block::Unknown without failing.
         let future_tag = json!({
             "type": "future_v2_block",
             "custom": "value",
@@ -990,25 +763,36 @@ mod tests {
             Block::Unknown(u) => {
                 assert_eq!(u.kind, "future_v2_block");
                 assert!(u.raw_payload.contains("future_v2_block"));
+                assert!(u.raw_payload.contains("value"));
             }
             other => panic!("expected Block::Unknown fallback, got {other:?}"),
         }
+    }
 
-        // 3. Unparseable raw_payload for a known M4 kind falls back to Unknown losslessly.
-        let malformed = json!({
-            "type": "unknown",
-            "kind": BLOCK_KIND_CODE,
-            "raw_payload": "not-json-at-all",
-        });
-        let decoded_bad: Block =
-            serde_json::from_value(malformed.clone()).expect("fallback decode");
-        assert_eq!(
-            decoded_bad,
-            Block::Unknown(UnknownBlock {
-                kind: BLOCK_KIND_CODE.into(),
-                raw_payload: "not-json-at-all".into(),
-            })
+    #[test]
+    fn untitled_code_block_omits_path_and_roundtrips_after_save() {
+        let mut code = CodeBlock::new(None);
+        code.title = Some("Untitled-1".into());
+        let untitled = Block::Code(code);
+        let encoded = serde_json::to_value(&untitled).expect("encode untitled code block");
+        assert_eq!(encoded["type"], "code");
+        assert!(
+            encoded.get("path").is_none(),
+            "untitled CodeBlock must omit path in wire JSON: {encoded}"
         );
-        assert_eq!(serde_json::to_value(&decoded_bad).unwrap(), malformed);
+        let decoded: Block = serde_json::from_value(encoded).expect("decode untitled code block");
+        assert_eq!(decoded, untitled);
+
+        let mut saved = decoded;
+        if let Block::Code(ref mut c) = saved {
+            c.set_path(Some("src/new_file.rs".into()));
+            c.set_block_rev(1);
+        }
+        let saved_json = serde_json::to_value(&saved).expect("encode saved code block");
+        assert_eq!(saved_json["path"], "src/new_file.rs");
+        assert_eq!(
+            serde_json::from_value::<Block>(saved_json).expect("decode saved code block"),
+            saved
+        );
     }
 }

@@ -11,43 +11,43 @@ This page is for contributors compiling and running Lyrel locally. For user-faci
 
 ## Toolchain and lockfile
 
-- Rust uses edition 2024 on the stable toolchain. The repository pins neither a specific toolchain version nor an MSRV — do not write your local version down as a requirement.
-- Every Cargo build, test, and check runs with `--locked`. A `Cargo.lock` that disagrees with `Cargo.toml` fails locally instead of being silently rewritten — without it, the drift is invisible to CI and lands on every contributor's working tree.
-- rustfmt is the formatter (`cargo fmt --check`); Clippy forbids `dbg!` / `todo!`.
-- Third-party Rust dependencies come from the official registry only: no Git dependencies, no custom third-party path dependencies, no `[patch]`, and no editing downloaded sources. The only source-import exceptions (#236's Zorite editor/bidi, #241's ratex GUI, and #279's approved Glim MIT and Zorite MIT `gpui-pdf`) are recorded file by file in each crate's `UPSTREAM.toml`; see [Architecture](/en/developers/architecture/#file-source-reuse) for the rules.
+- Rust uses edition 2024 on the stable toolchain. The repository does not pin a single toolchain version or MSRV.
+- All Cargo builds, tests, and checks pass `--locked` so `Cargo.lock` drift fails immediately instead of rewriting the lockfile silently.
+- Follow `cargo fmt --check`; Clippy forbids `dbg!` and `todo!`.
+- Third-party Rust dependencies come from the official registry only—no Git dependencies, custom paths, or `[patch]` overrides. Approved pinned source exceptions are recorded in each crate's `UPSTREAM.toml`; see [Architecture](/en/developers/architecture/#file-source-reuse).
 
-## Building per platform
+## Platform builds
 
 <Tabs>
   <TabItem label="Windows">
 
-The Windows desktop app and the Windows server support x86_64 only; remote ARM64 Windows is explicitly refused. The installer's x64-emulation compatibility does not mean an ARM64 target ships.
+Windows desktop and Windows runtime builds support x86_64 only; remote ARM64 Windows is explicitly rejected.
 
-**Preparing the ConPTY inputs.** Windows panes use the official redistributable ConPTY shipped with the app, not the in-box `conhost.exe` (which swallows panes' `OSC 11` background-color queries). The repository keeps no binary copies; on a first build, or when the prepared directory is stale, run:
+**Preparing ConPTY.** Windows panes use Microsoft's redistributable ConPTY instead of the in-box `conhost.exe` (which swallows `OSC 11` background color queries). The repository does not commit binaries; before your first build, run:
 
 ```powershell
 pwsh scripts/prepare-conpty.ps1
 ```
 
-The script downloads the nupkg pinned by `assets/windows/conpty/manifest.json`, verifies the package and every file against the manifest's SHA-512/SHA-256, checks the Authenticode signature and file version, and outputs to `.conpty/` (gitignored). `LYREL_CONPTY_DIR` can point at a shared prepared directory; `scripts/prepare-conpty.ps1 -Offline` re-verifies from the cache without downloading. The pinned package, digests, and update contract live in the [ConPTY README](https://github.com/dlivxpr/lyrel/blob/main/assets/windows/conpty/README.md).
+The script downloads the nupkg pinned in `assets/windows/conpty/manifest.json`, verifies SHA-512/SHA-256, Authenticode signatures, and file versions, and writes `.conpty/` (gitignored). Set `LYREL_CONPTY_DIR` to share a prepared directory across worktrees, or run `scripts/prepare-conpty.ps1 -Offline` to re-verify from cache. See the [ConPTY README](https://github.com/dlivxpr/lyrel/blob/main/assets/windows/conpty/README.md).
 
-**The Cargo wrapper.** Source builds and tests go through the wrapper — do not invoke bare `cargo build` / `cargo test`:
+**Cargo wrapper.** Build and test through the wrapper rather than bare `cargo build` / `cargo test`:
 
 ```powershell
 pwsh scripts/cargo-windows.ps1 build --locked
 pwsh scripts/cargo-windows.ps1 test --locked
 ```
 
-The wrapper takes the real artifact paths from Cargo's JSON `compiler-artifact.executable` messages and stages the verified `conpty.dll`, `OpenConsole.exe`, and `LICENSE-ConPTY.txt` into `conpty/<packageVersion>/` beside each binary; do not rely on fixed `deps/` or `OUT_DIR` nesting. The wrapper also owns `--message-format` (passing your own is rejected) and sets `opt-level=0` for the root `lyrel` package in the `test` profile. With cargo-nextest installed, use `pwsh scripts/cargo-windows.ps1 nextest run ...`: it generates binary metadata, finishes staging, then runs from that metadata instead of launching PowerShell per test case. Run a same-configuration wrapper build before `cargo dev` / `cargo run`.
+The wrapper reads actual executable paths from Cargo JSON and stages `conpty.dll`, `OpenConsole.exe`, and `LICENSE-ConPTY.txt` into `conpty/<packageVersion>/` alongside each binary. When `cargo-nextest` is installed, you can run `pwsh scripts/cargo-windows.ps1 nextest run ...`. Run a matching wrapper build before `cargo dev` or `cargo run`.
 
-**Fail-closed boundaries.** `crates/lyrel-core/build.rs` only verifies explicitly prepared inputs and never downloads at build time; before a daemon creates its first pane it validates the file pair, license, architecture, and version, and fails instead of silently falling back to the system ConPTY. Release packages are checked against the bundled `ConPTY-manifest.json` — a standalone manifest next to an existing install cannot replace that trust source.
+**Fail-closed boundary.** `crates/lyrel-conpty/src/lib.rs` embeds the manifest and verifies staged inputs at runtime without network access; `lyrel-holder` refuses to spawn a PTY if files, license, architecture, or version checks fail, never silently falling back to in-box ConPTY. Release packages verify the bundled `ConPTY-manifest.json` and deploy versioned helpers under `runtime/<version>/`.
 
-**Static CRT.** `.cargo/config.toml` sets `+crt-static` for `x86_64-pc-windows-msvc` so the binaries do not depend on the Visual C++ Redistributable (winget's install validation failed on machines missing it, #902). Do not set the `RUSTFLAGS` environment variable for a Windows build — it replaces these flags wholesale rather than adding to them; `.github/scripts/assert-no-vcruntime.ps1` is the backstop.
+**Static CRT.** `.cargo/config.toml` sets `+crt-static` for `x86_64-pc-windows-msvc` so binaries do not depend on Visual C++ Redistributable. Do not override `RUSTFLAGS` on Windows; `.github/scripts/assert-no-vcruntime.ps1` enforces this in CI.
 
   </TabItem>
   <TabItem label="macOS">
 
-Building the macOS desktop app requires a full Xcode and the macOS SDK 26+. CI and releases use `.github/scripts/select-macos-sdk.sh` to pick a compatible toolchain from an explicit `DEVELOPER_DIR` or an installed Xcode, recording the actual SDK, clang, and metal paths plus `MACOSX_DEPLOYMENT_TARGET=15.0`. The desktop app's deployment floor is macOS 15; the standalone headless server does not go through this SDK selection.
+macOS desktop builds require full Xcode and macOS SDK 26+. CI and Release use `.github/scripts/select-macos-sdk.sh` with `MACOSX_DEPLOYMENT_TARGET=15.0` (the desktop runtime floor is macOS 15; standalone headless runtime builds skip this step).
 
 ```bash
 source .github/scripts/select-macos-sdk.sh
@@ -55,12 +55,12 @@ cargo build --locked          # Debug
 cargo build --release --locked
 ```
 
-The workspace and its dependencies default to `opt-level = 1` for Debug/test builds, while rendering/parsing hot-path dependencies keep an explicit level 3; the Release profile is unchanged. The build produces `lyrel-app` (GUI), `lyrel` (CLI), `lyrel-server` (headless), and `lyrel-updater`.
+Build outputs include `lyrel-app` (GUI), `lyrel` (CLI), `lyrel-runtime`, `lyrel-holder`, and `lyrel-updater`.
 
   </TabItem>
   <TabItem label="Linux headless">
 
-Linux ships no GUI, AppImage, or desktop tray — it keeps the headless daemon, the CLI, and remote development. The seven desktop crates (`lyrel`, `lyrel-markdown-editor`, `lyrel-updater`, `lyrel-ui-base`, `lyrel-terminal`, `lyrel-workbench-editor`, `lyrel-content-diff`) build only on Windows/macOS; Linux explicitly excludes them and keeps the other seven: protocol, core, server, CLI, the GUI-free document engine, insights, and `lyrel-test-support`:
+Linux has no desktop GUI or tray; it builds headless `lyrel-runtime`, `lyrel-holder`, `lyrel` CLI, and remote workspace support. Exclude the seven desktop crates (`lyrel`, `lyrel-markdown-editor`, `lyrel-updater`, `lyrel-ui-base`, `lyrel-terminal`, `lyrel-workbench-editor`, `lyrel-content-diff`) to build the remaining 16 headless/shared crates:
 
 ```bash
 cargo build --locked --workspace \
@@ -69,23 +69,22 @@ cargo build --locked --workspace \
   --exclude lyrel-content-diff
 ```
 
-- Full features need the MIT Kerberos development package (`libkrb5-dev` on Debian/Ubuntu) and `LIBGSSAPI_IMPL=mit`; the `gssapi` feature goes to `lyrel-core` only, and the standalone musl server build does not enable it.
-- The pi bridge contract tests require the current platform's Node.js 22.19+ on `PATH`; Linux never substitutes a Windows `node.exe` for Linux Node.
-- Prefer a Docker container matching the target libc; fall back to WSL only when Docker is unavailable or cannot cover the target behavior (such as WSL-specific cases), and record the reason.
+- The `pi` bridge contract test requires native Node.js 22.19+ on `PATH` (do not substitute Windows `node.exe` on Linux).
+- Prefer a libc-compatible Docker container; fall back to WSL only when Docker is unavailable or WSL-specific behavior is being tested.
 
-The three real-SSH integration targets need an explicit feature and `--ignored`; see [Testing & Verification](/en/developers/testing/).
+Real SSH integration targets require explicit features and `--ignored`; see [Testing & Verification](/en/developers/testing/).
 
   </TabItem>
 </Tabs>
 
-## Isolated dev instances
+## Isolated dev instance
 
-`cargo dev` is an alias in `.cargo/config.toml` equivalent to `cargo run -- --config-dir .lyrel-dev`: the dev instance uses the repository's `.lyrel-dev/` config directory and never touches your real `~/.config/lyrel` ( `%APPDATA%\lyrel` on Windows). Extra arguments pass through, e.g. `cargo dev -- --foo`.
+`cargo dev` is a `.cargo/config.toml` alias for `cargo run -- --config-dir .lyrel-dev`, keeping development state inside `.lyrel-dev/` instead of touching your real `~/.config/lyrel` (`%APPDATA%\lyrel` on Windows). Extra flags pass through as usual, e.g., `cargo dev -- --safe-mode`.
 
-The config directory resolution order is `--config-dir` → `LYREL_CONFIG_DIR` → portable mode → the default directory; the machine tree and appearance hints follow the instance's config directory by default, and an explicit `LYREL_DATA_DIR` overrides both. Tests and debugging must stay isolated and never co-write a real instance's data.
+Configuration directory precedence is `--config-dir` → `LYREL_CONFIG_DIR` → portable mode (`data`) → canonical default (`lyrel`). Runtime state defaults to `<config_dir>/runtime` and can be overridden with `--runtime-dir` or `LYREL_RUNTIME_STATE_DIR`.
 
 <Aside type="caution">
-On Windows, `cargo dev` / `cargo run` start artifacts whose ConPTY pair was staged by a wrapper build; skipping the wrapper and running a bare `cargo build` artifact fails to create panes for lack of the paired `conpty.dll`.
+On Windows, `cargo dev` and `cargo run` execute binaries staged by the Cargo wrapper. Running a bare `cargo build` output without staged ConPTY files will fail when creating terminals.
 </Aside>
 
 ## Common commands
@@ -94,25 +93,26 @@ On Windows, `cargo dev` / `cargo run` start artifacts whose ConPTY pair was stag
 | --- | --- |
 | Desktop Debug / Release build | `cargo build --locked` / `cargo build --release --locked` |
 | Isolated desktop instance | `cargo dev` |
-| CLI usage | `cargo run --locked -p lyrel-cli -- --help` |
-| Isolated headless daemon | `cargo run --locked -p lyrel-server -- --daemon --config-dir .lyrel-dev` |
-| Default-member / full-workspace tests | `cargo test --locked` / `cargo test --workspace --locked` |
+| CLI help | `cargo run --locked -p lyrel-cli -- --help` |
+| Isolated headless runtime | `cargo run --locked -p lyrel-runtime -- --state-dir .lyrel-dev/runtime` |
+| Default / full workspace tests | `cargo test --locked` / `cargo test --workspace --locked` |
 | Format check / write | `cargo fmt --check` / `cargo fmt` |
 | Host boundary check | `bash .github/scripts/check-host-boundary.sh` |
-| Workspace production dependency graph | `node .github/scripts/workspace-graph.cjs` |
-| Supplementary lint | `cargo clippy --workspace --all-targets --locked` |
+| Workspace dependency firewall | `node .github/scripts/workspace-graph.cjs` |
+| Clippy lint | `cargo clippy --workspace --all-targets --locked` |
 
-On Windows, replace `cargo build` / `cargo test` in the table with the matching wrapper invocation; all other arguments stay the same. `.cargo/config.toml` also provides the `t-check`, `t-protocol`, `t-core`, `t-lib`, `t-editor`, `t-cli`, `t-native-md`, and `t-native-term` test aliases (via the wrapper on Windows, e.g. `pwsh scripts/cargo-windows.ps1 t-lib`); desktop normal/native tests uniformly enable `native-markdown-tests,test-support`.
+On Windows, replace `cargo build` / `cargo test` with `pwsh scripts/cargo-windows.ps1 ...`.
 
-The Host boundary script requires an LF working tree; on `$'\r': command not found` or `invalid option name`, check line endings first — never widen the allowlist to hide them. When running it manually, make Node.js 22.19+ findable on the same Bash's `PATH`.
+`check-host-boundary.sh` requires an LF worktree and Node.js 22.19+ on `PATH`.
 
-## Dev aliases and dependency-graph boundaries
+## Dependency-graph firewall
 
-CI's `workspace-graph.cjs` checks workspace members, per-target direct dependency declarations, and the transitive production dependencies of selected targets, so the layering cannot erode silently:
+CI's `workspace-graph.cjs` validates direct and transitive production dependencies across all 23 workspace crates:
 
-- `lyrel-wire`, `lyrel-foundation`, and `lyrel-host` do not depend on GPUI; the CLI's production path communicates through `lyrel-wire` / `lyrel-client` and links no SSH, Tokio, SQLite, or PTY engine.
-- `lyrel-runtime` and `lyrel-holder` are standalone headless runtime binaries.
-- The terminal and the document workbench do not depend on each other; the workbench does not take the installer-only `async_zip`.
-- `check-host-boundary.sh` scans the four desktop Host consumers (the root package, UI base, terminal, and the editor), preventing bypasses of the `Host` abstraction that touch the file system directly.
+- `lyrel-wire` has zero platform I/O and never depends on `lyrel-foundation` or GPUI;
+- `lyrel-cli` depends on `lyrel-host` with `default-features = false` and cannot transitively pull `tokio`, `russh`, `rusqlite`, `lyrel-conpty`, `lyrel-sftp`, `rio-vt`, or L1 kernel crates;
+- `lyrel-runtime` and `lyrel-holder` stay headless and independent;
+- `lyrel-terminal` and `lyrel-workbench-editor` never depend on each other;
+- `check-host-boundary.sh` scans the four desktop Host consumers to prevent direct local filesystem access bypassing `Host`.
 
-Read [Architecture](/en/developers/architecture/) before changing the layering; see [Testing & Verification](/en/developers/testing/) for test selection and process isolation.
+Read [Architecture](/en/developers/architecture/) before modifying crate boundaries, and [Testing & Verification](/en/developers/testing/) for test selection and isolation.

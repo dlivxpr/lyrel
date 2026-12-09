@@ -3,10 +3,9 @@ mod cli;
 mod commands;
 mod gui;
 mod keys;
-mod next;
-mod next_host;
 mod output;
-mod server;
+mod runtime_client;
+mod runtime_lifecycle;
 mod stdio;
 
 use clap::Parser;

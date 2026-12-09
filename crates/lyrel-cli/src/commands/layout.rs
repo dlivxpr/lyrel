@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{Outcome, Report, report};
 use crate::cli::{LayoutArgs, LayoutCmd};
-use crate::next;
+use crate::runtime_client;
 
 pub(super) fn execute(
     args: LayoutArgs,
@@ -21,7 +21,7 @@ pub(super) fn execute(
     match args.command {
         LayoutCmd::Check { file } => check_file(&file),
         LayoutCmd::List => {
-            let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+            let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
             let workspaces = client.list_workspaces()?;
             let mut human = String::new();
             for ws in &workspaces {
@@ -34,7 +34,7 @@ pub(super) fn execute(
             report(human, json!({ "workspaces": workspaces }))
         }
         LayoutCmd::Show { workspace_id } => {
-            let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+            let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
             let ws_id = Uuid::parse_str(workspace_id.trim())
                 .with_context(|| format!("invalid workspace UUID '{workspace_id}'"))?;
             let layout = client.workspace_snapshot(ws_id)?;
@@ -51,7 +51,7 @@ pub(super) fn execute(
             workspace_id,
             op_id,
         } => {
-            let mut client = next::connect_required(runtime_dir, machine, config_dir)?;
+            let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
             let ws_id = Uuid::parse_str(workspace_id.trim())
                 .with_context(|| format!("invalid workspace UUID '{workspace_id}'"))?;
             let op_id = Uuid::parse_str(op_id.trim())

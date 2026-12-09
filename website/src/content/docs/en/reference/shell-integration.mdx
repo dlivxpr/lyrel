@@ -77,16 +77,11 @@ For other agents, drop omp's `PI_NO_DECCARA`; Hermes may add `KITTY_WINDOW_ID=ly
 The following new consumer commands were **not executed** during this sub-ticket's implementation; a zero test exit still requires checking for `skipping:` — a missing shell must not be recorded as a pass. POSIX cases compile only on Unix and need real Bash/zsh/fish with a PTY; Bash must be pointed at 3.2, 4.4+, and 5.1+ respectively via `LYREL_TEST_BASH`. Structured-shell cases need `pwsh`/`nu`, with executables specifiable via `LYREL_TEST_PWSH`/`LYREL_TEST_NU`; Windows additionally needs the repository's verified ConPTY. The PowerShell cases must run separately against Windows PowerShell 5.1's `powershell.exe` and an installed `pwsh` 7; both cover public jobs, with pwsh 7 additionally covering the background operator. The fixes for PS5.1 empty assignment and the background parse error have not been rerun; pre-fix pwsh 7 pass records are not carried over as evidence for this commit. Remote bootstrap additionally needs an isolated SSH host and the original pin/Host prerequisites; the local PTYs below do not substitute for remote acceptance.
 
 ```text
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::bash_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::zsh_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::fish_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::powershell_manual_agent_scope_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core daemon::shell_integration::tests::nushell_manual_agent_wrappers_and_restoration_over_a_real_pty -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::every_known_agent_wrapper_receives_scoped_identity -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::nushell_scoped_launch_preserves_arguments_and_parent_environment -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::known_hermes_launch_preserves_inherited_and_command_marker_values -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core host::session_operations::tests::prepared_resume_delivers_identity_and_explicit_policy_to_a_native_child -- --exact --nocapture --test-threads=1
-cargo test --locked -p lyrel-core core::agent_hooks::tests::hook_process_preserves_terminal_scope_without_inline_config_or_credentials -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::every_known_agent_wrapper_receives_scoped_identity -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::nushell_scoped_launch_preserves_arguments_and_parent_environment -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::known_hermes_launch_preserves_inherited_and_command_marker_values -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation host::session_operations::tests::prepared_resume_delivers_identity_and_explicit_policy_to_a_native_child -- --exact --nocapture --test-threads=1
+cargo test --locked -p lyrel-foundation core::agent_hooks::tests::hook_process_preserves_terminal_scope_without_inline_config_or_credentials -- --exact --nocapture --test-threads=1
 cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_mapped_launch_keeps_its_agent_environment -- --exact --nocapture --test-threads=1
 cargo test --locked -p lyrel --lib ui::pending_pane::creation::consumer_tests::a_connecting_known_launch_keeps_opaque_wrapper_intent -- --exact --nocapture --test-threads=1
 ```
@@ -114,9 +109,7 @@ Only these boundaries may update Windows's shell-command recognition basis; gene
 do not clear the icon of an agent still running. The attribute distinguishes protocol origins; it is not a security credential.
 Newly created shell panes load the new injection scripts after an update; already-running shells are never rewritten or restarted automatically.
 
-The daemon's foreground facts are maintained by the private `PaneFacts` in `crates/lyrel-core/src/daemon/pane/facts.rs`;
-`facts/output_marks.rs` interprets shell/agent marks, directories, and titles, `facts/reader.rs`
-holds the parse state and sampling cadence of the single output stream, and `facts/probes.rs` handles platform process observation.
+Foreground facts are maintained by `lyrel-runtime` (status and output-mark interpretation, sampling cadence, and platform process probing live under `crates/lyrel-runtime/src/` and `crates/lyrel-foundation/src/`).
 PTY and native SSH output enter fact conversion in the same order; pane clients receive ordered state frames, and machine clients
 read the changed facts. Facts still use the original pane-state lock — no separate lock or async output consumer is created for sampling;
 machine facts are published only after that lock is released. Shell launch injection and bounded replay remain with the original `launch` and `replay` modules.
@@ -145,7 +138,7 @@ The Lyrel prompt editor needs the shell to report the current prompt. Without a 
 
 Command-finish notifications and failure marks need reliable command boundaries and exit codes. Directory tracking can use the foreground-process probing supported on the corresponding platform.
 
-The working-directory fallback deserves a closer look, because it is not available everywhere. Where lyrel can see a pane's processes, it instead reads the foreground process's own working directory — including local panes on macOS or Linux, and panes in remote workspaces, where the host's `lyrel-server` does the reading. This is polling, not active reporting: it samples only while the pane produces output, at most twice per second, so after a `cd` the displayed directory may not update until the pane prints again. **Windows** local panes and panes connected to an **SSH host** have no fallback at all — the process table on the far side of `ssh` cannot be read, so if the shell does not report its directory, the pane keeps showing the last reported one.
+The working-directory fallback deserves a closer look, because it is not available everywhere. Where lyrel can see a pane's processes, it instead reads the foreground process's own working directory — including local panes on macOS or Linux, and panes in remote workspaces, where the host's `lyrel-runtime` does the reading. This is polling, not active reporting: it samples only while the pane produces output, at most twice per second, so after a `cd` the displayed directory may not update until the pane prints again. **Windows** local panes and panes connected to an **SSH host** have no fallback at all — the process table on the far side of `ssh` cannot be read, so if the shell does not report its directory, the pane keeps showing the last reported one.
 
 <a id="shells-you-start-yourself"></a>
 ## Shells you start yourself

@@ -234,7 +234,7 @@ impl Runtime {
         let target = preparation.target;
         let mut blockers = Vec::new();
         let allowance = if cfg!(feature = "cold-test-hooks") {
-            std::env::var("LYREL_NEXT_HANDOVER_TEST_ALLOWANCE")
+            std::env::var("LYREL_RUNTIME_HANDOVER_TEST_ALLOWANCE")
                 .ok()
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(HISTORY_ALLOWANCE)
@@ -487,7 +487,7 @@ impl Runtime {
         }
 
         #[cfg(feature = "cold-test-hooks")]
-        if std::env::var_os("LYREL_NEXT_HANDOVER_TEST_WAIT").is_some() {
+        if std::env::var_os("LYREL_RUNTIME_HANDOVER_TEST_WAIT").is_some() {
             let deadline = Instant::now() + Duration::from_secs(8);
             while !self.root.join("group-fixture-continue").exists() {
                 self.check_preparation()?;

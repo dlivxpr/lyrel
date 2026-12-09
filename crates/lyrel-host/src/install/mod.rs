@@ -46,10 +46,10 @@ pub fn under_sh(script: &str) -> String {
 pub const BINARY_MODE: u32 = 0o755;
 pub const DIR_MODE: u32 = 0o700;
 
-pub const NEXT_ROOT: &str = "next";
-pub const READY: &str = "lyrel-next: ready";
-pub const OFFLINE: &str = "lyrel-next: offline";
-pub const TRANSFERRING: &str = "lyrel-next: transferring";
+pub const RUNTIME_ROOT: &str = lyrel_foundation::runtime_helpers::RUNTIME_DIR;
+pub const READY: &str = lyrel_foundation::runtime_helpers::PROBE_READY;
+pub const OFFLINE: &str = lyrel_foundation::runtime_helpers::PROBE_OFFLINE;
+pub const TRANSFERRING: &str = lyrel_foundation::runtime_helpers::PROBE_TRANSFERRING;
 
 pub const UNIX_NAMES: &[&str] = &["lyrel-runtime", "lyrel-holder", "LICENSE.txt"];
 pub const WINDOWS_NAMES: &[&str] = &[
@@ -144,23 +144,6 @@ impl fmt::Debug for LoadedBinary {
             .field("bytes", &format_args!("{} bytes", self.bytes.len()))
             .field("origin", &self.origin)
             .finish()
-    }
-}
-
-/// Validated Windows server package layout kept for `package::unpack`.
-pub struct WindowsServerPackage {
-    pub server: Vec<u8>,
-    pub companions: Vec<(&'static str, Vec<u8>)>,
-}
-
-impl WindowsServerPackage {
-    pub fn total_bytes(&self) -> u64 {
-        self.server.len() as u64
-            + self
-                .companions
-                .iter()
-                .map(|(_, bytes)| bytes.len() as u64)
-                .sum::<u64>()
     }
 }
 
@@ -320,24 +303,24 @@ pub struct DeployedRuntime {
 
 /// Automated deployer/upgrader for `lyrel-runtime + lyrel-holder` over any
 /// [`RemoteOps`] transport (SSH, WSL, or test harness).
-pub struct NextDeployer<'a> {
+pub struct RuntimeDeployer<'a> {
     pub ops: &'a dyn RemoteOps,
     pub confirm: &'a dyn InstallConfirm,
     pub progress: &'a dyn InstallProgress,
-    pub bundled: wsl::BundledNextBinary,
+    pub bundled: wsl::BundledRuntimeBinary,
     pub host: String,
     pub version: String,
     pub startup_timeout: Duration,
     pub poll_interval: Duration,
 }
 
-impl<'a> NextDeployer<'a> {
+impl<'a> RuntimeDeployer<'a> {
     pub fn new(ops: &'a dyn RemoteOps, host: impl Into<String>) -> Self {
         Self {
             ops,
             confirm: &AutoApprove,
             progress: &NoopProgress,
-            bundled: wsl::BundledNextBinary::discover(),
+            bundled: wsl::BundledRuntimeBinary::discover(),
             host: host.into(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             startup_timeout: REMOTE_STARTUP_TIMEOUT,
@@ -350,7 +333,7 @@ impl<'a> NextDeployer<'a> {
         self
     }
 
-    pub fn with_bundled(mut self, bundled: wsl::BundledNextBinary) -> Self {
+    pub fn with_bundled(mut self, bundled: wsl::BundledRuntimeBinary) -> Self {
         self.bundled = bundled;
         self
     }
@@ -371,15 +354,9 @@ impl<'a> NextDeployer<'a> {
     /// offline.
     pub fn ensure(&self, fetch: &dyn AssetFetcher) -> io::Result<DeployedRuntime> {
         let home = self.ops.home_dir().map_err(InstallError::NoHome)?;
-        let (platform, server_asset) = self.detect_target(&home)?;
-        let package = asset::next_runtime_asset(server_asset).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "managed Next Runtime package unavailable for this platform",
-            )
-        })?;
-        let paths = asset::remote_paths_on(platform, &home, 0, 0);
-        let root = format!("{}/{NEXT_ROOT}", paths.bin_dir);
+        let (platform, package) = self.detect_target(&home)?;
+        let paths = asset::remote_paths_on(platform, &home);
+        let root = format!("{}/{RUNTIME_ROOT}", paths.bin_dir);
         let release = format!("{root}/{}", self.version);
         let state = format!("{root}/state");
         let names = match platform {
@@ -618,7 +595,7 @@ impl<'a> NextDeployer<'a> {
                             shell_quote(&format!("{state}.startup.log")),
                         )),
                         RemotePlatform::Windows => {
-                            windows_host::next_runtime_launch(runtime, state, holder)
+                            windows_host::runtime_launch(runtime, state, holder)
                         }
                     };
                     self.ops.spawn_detached(&launch).map_err(io::Error::other)?;

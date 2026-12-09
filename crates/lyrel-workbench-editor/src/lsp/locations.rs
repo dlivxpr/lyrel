@@ -13,7 +13,7 @@ use lyrel_host::{HostId, SharedHost};
 
 use super::convert::{self, Encoding};
 use super::{Freshen, LspCapability, LspStore};
-use crate::code_editor::{BufferId, EditorPanelEvent, EditorPanelState, TabCode};
+use crate::code_editor::{BufferId, DocumentBufferGroup, EditorPanelEvent, EditorPanelState};
 use lyrel_ui_base::i18n::L10nKey;
 
 /// One place, in the editor's terms: 0-based, the column counted in chars,
@@ -114,7 +114,7 @@ impl EditorPanelState {
     /// Whether any attached server for the front file answers project-wide
     /// symbol queries — what the shell's Symbols tab asks before offering the
     /// query box.
-    pub fn lsp_project_symbols_available(&self, code: &TabCode, cx: &mut App) -> bool {
+    pub fn lsp_project_symbols_available(&self, code: &DocumentBufferGroup, cx: &mut App) -> bool {
         let Some(f) = self.active_lsp_file(code) else {
             return false;
         };
@@ -180,7 +180,7 @@ impl EditorPanelState {
     /// workspaces.
     pub fn lsp_find_references(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -242,7 +242,7 @@ impl EditorPanelState {
 
     pub(crate) fn instant_find_usages(
         &mut self,
-        code: &TabCode,
+        code: &DocumentBufferGroup,
         f: crate::code_editor::LspFile,
         window: &mut Window,
         cx: &mut Context<Self>,

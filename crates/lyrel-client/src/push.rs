@@ -18,8 +18,7 @@ use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
-    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, VERSION_V3, WORKSPACE_EVENTS,
-    WorkspaceEvent,
+    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, WORKSPACE_EVENTS, WorkspaceEvent,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
@@ -128,14 +127,6 @@ pub struct PushClient {
 impl PushClient {
     pub fn connect(state: &Path) -> Result<Self> {
         Self::dial(&Endpoint::push_runtime(state)?, None)
-    }
-
-    pub fn connect_v3(state: &Path) -> Result<Self> {
-        let endpoint = Endpoint::push_runtime(state)?;
-        let wire = endpoint
-            .connect_push_version(VERSION_V3)
-            .context("v3 Runtime endpoint unavailable, unauthenticated, or incompatible")?;
-        Ok(Self::from_wire(wire, None))
     }
 
     pub fn protocol_version(&self) -> u16 {
@@ -273,24 +264,17 @@ impl PushClient {
         bail!("blob bulk transfer timed out")
     }
 
-    /// Executes a v4 Host RPC over `CONTROL` and, when the reply declares a
-    /// `bulk_bytes` payload, streams those bytes over 16 KiB `BULK` fragments
-    /// with `BulkCredit` flow control.
+    /// Executes a strongly typed v4 Host RPC over `CONTROL` and, when the reply
+    /// declares a `bulk_bytes` payload, streams those bytes over 16 KiB `BULK`
+    /// fragments with `BulkCredit` flow control.
     pub fn host_rpc(
         &mut self,
-        op: impl Into<String>,
-        params: serde_json::Value,
-    ) -> Result<Result<(serde_json::Value, Option<Vec<u8>>), HostRpcError>> {
+        request: lyrel_wire::host::HostRequest,
+    ) -> Result<Result<(lyrel_wire::host::HostResponse, Option<Vec<u8>>), HostRpcError>> {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire.send(
-            CONTROL,
-            &Command::Host {
-                op: op.into(),
-                params,
-            },
-        )?;
+        self.wire.send(CONTROL, &Command::Host(request))?;
         let (result, bulk_bytes) = match self.control()? {
             Control::Host { result, bulk_bytes } => (result, bulk_bytes),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -300,15 +284,15 @@ impl PushClient {
             }
             _ => bail!("expected host RPC reply"),
         };
-        let value = match result {
+        let response = match result {
             Ok(v) => v,
             Err(err) => return Ok(Err(err)),
         };
         let Some(total_bytes) = bulk_bytes else {
-            return Ok(Ok((value, None)));
+            return Ok(Ok((response, None)));
         };
         if total_bytes == 0 {
-            return Ok(Ok((value, Some(Vec::new()))));
+            return Ok(Ok((response, Some(Vec::new()))));
         }
         if total_bytes > lyrel_wire::push::RUNTIME_STAGING_BYTES {
             bail!("host RPC bulk payload exceeds 64 MiB limit");
@@ -324,7 +308,7 @@ impl PushClient {
             match incoming {
                 Incoming::ImageProgress => continue,
                 Incoming::BulkDone(BulkKind::HostPayload, data) => {
-                    return Ok(Ok((value, Some(data))));
+                    return Ok(Ok((response, Some(data))));
                 }
                 other => self.notices.push_back(other),
             }
@@ -345,22 +329,28 @@ impl PushClient {
         let candidate = Version::of(&bytes);
         self.start_save(id, target, baseline, candidate, std::io::Cursor::new(bytes))?;
         let deadline = Instant::now() + RESPONSE_TIMEOUT;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))?
-                && let PushNotice::Save {
-                    id: got, outcome, ..
-                } = notice
-                && got == id
-            {
-                let reply = outcome?;
-                let _ = self.request(ClientRequest::File(
-                    lyrel_wire::file::Request::Acknowledge { id },
-                ));
-                return Ok(reply);
+        let result = (|| {
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Some(notice) = self.next(remaining.min(Duration::from_millis(200)))?
+                    && let PushNotice::Save {
+                        id: got, outcome, ..
+                    } = notice
+                    && got == id
+                {
+                    let reply = outcome?;
+                    let _ = self.request(ClientRequest::File(
+                        lyrel_wire::file::Request::Acknowledge { id },
+                    ));
+                    return Ok(reply);
+                }
             }
+            bail!("streamed document save timed out")
+        })();
+        if result.is_err() && self.upload.as_ref().is_some_and(|upload| upload.id == id) {
+            self.upload = None;
         }
-        bail!("streamed document save timed out")
+        result
     }
 
     pub fn api_list(&mut self) -> Result<ApiCatalog> {
@@ -1123,6 +1113,18 @@ impl PushClient {
                     peak_in_flight: upload.peak,
                 }))
             }
+            Control::Reply(response) if self.upload.is_some() => {
+                let upload = self.upload.take().unwrap();
+                let outcome = check_response(response).and_then(|response| match response {
+                    ClientResponse::File(reply) => Ok(reply),
+                    _ => bail!("invalid streamed save receipt"),
+                });
+                Ok(Some(PushNotice::Save {
+                    id: upload.id,
+                    outcome,
+                    peak_in_flight: upload.peak,
+                }))
+            }
             _ => bail!("unsolicited terminal control response"),
         }
     }
@@ -1502,6 +1504,12 @@ impl PushClient {
 
 fn check_response(response: ClientResponse) -> Result<ClientResponse> {
     match response {
+        ClientResponse::Error { code, message } if code == "PermissionDenied" => {
+            Err(anyhow::Error::new(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{code}: {message}"),
+            )))
+        }
         ClientResponse::Error { code, message } => bail!("{code}: {message}"),
         response => Ok(response),
     }
