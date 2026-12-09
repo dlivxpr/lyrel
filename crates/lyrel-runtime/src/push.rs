@@ -239,15 +239,45 @@ fn with_source<T>(
     read(local.frame_source(id), &local.journal, local.controller)
 }
 
+/// Owns a push connection's terminal view and runs the three-step
+/// per-connection cleanup — shared-memory mapping retirement, terminal
+/// view/control release, and client-slot decrement — unconditionally on drop,
+/// so a panic inside the connection handler can never leak client slots or
+/// terminal control ownership.
+struct ConnectionGuard {
+    runtime: Arc<Runtime>,
+    id: Uuid,
+    view: Option<View>,
+}
+
+impl ConnectionGuard {
+    fn new(runtime: Arc<Runtime>, id: Uuid) -> Self {
+        Self {
+            runtime,
+            id,
+            view: None,
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        self.runtime.mappings.lock().unwrap().retire(self.id);
+        self.runtime.release(self.id, self.view.as_ref());
+        self.runtime.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
     let id = Uuid::new_v4();
-    let mut view = None;
+    let mut guard = ConnectionGuard::new(Arc::clone(&runtime), id);
     let _ = endpoint
         .accept_push(stream)
         .map_err(Into::into)
         .and_then(|mut wire| {
             wire.track_queues(runtime.transport_peak.clone());
-            let result = serve(&runtime, id, &mut view, &mut wire);
+            let result = serve(&runtime, id, &mut guard.view, &mut wire);
             if std::env::var_os(lyrel_foundation::runtime_helpers::ENV_RUNTIME_TRANSFER_TRACE)
                 .is_some()
             {
@@ -259,10 +289,6 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
             }
             result
         });
-    #[cfg(any(target_os = "linux", windows))]
-    runtime.mappings.lock().unwrap().retire(id);
-    runtime.release(id, view.as_ref());
-    runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
 struct BytesDownload {
@@ -332,6 +358,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut bytes_download = None::<BytesDownload>;
     let mut bulk_due = false;
     let mut surface_cursor: u64 = 0;
+    // Surface IDs this connection has told the client about. On a journal
+    // wrap-around gap, surfaces absent from the authoritative engine are
+    // explicitly closed so no ghosts survive resynchronization (#650).
+    let mut known_surfaces: HashSet<String> = HashSet::new();
     let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
     let mut workspace_subs: HashMap<WorkspaceId, u64> = HashMap::new();
     let mut workspace_seq: u64 = 0;
@@ -589,6 +619,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     local.tsp.set_window_visibility(id, true);
                                     surface_cursor = local.surface_seq;
                                     for snapshot in local.tsp.all_snapshots() {
+                                        known_surfaces.insert(snapshot.id.clone());
                                         let bytes = serde_json::to_vec(&snapshot)
                                             .map(|v| v.len())
                                             .unwrap_or(0);
@@ -1121,31 +1152,79 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 {
                     let local = handle.lock().unwrap();
                     if local.surface_seq > surface_cursor {
-                        for (seq_id, update) in &local.surface_journal {
-                            if *seq_id <= surface_cursor {
-                                continue;
+                        // Journal wrap-around detection (#650): when entries
+                        // were evicted before this connection queued them, the
+                        // oldest retained sequence exceeds the client's next
+                        // expected one. Streaming the remaining deltas would
+                        // silently corrupt the client's surface tree, so
+                        // fast-forward to the latest sequence, close every
+                        // known surface that disappeared inside the evicted
+                        // window, and fall back to authoritative snapshots for
+                        // the still-active surfaces (clients pull them over
+                        // BULK per ADR-0009).
+                        let gap = match local.surface_journal.front() {
+                            Some((oldest, _)) => *oldest > surface_cursor + 1,
+                            None => true,
+                        };
+                        if gap {
+                            surface_cursor = local.surface_seq;
+                            for surface_id in &known_surfaces {
+                                if !local.tsp.surfaces().contains_key(surface_id) {
+                                    pending_surface_frames.push_back(SurfaceFrame::Ops {
+                                        surface_id: surface_id.clone(),
+                                        seq: local.surface_seq,
+                                        payload: serde_json::json!({
+                                            "op": "close",
+                                            "keep": false,
+                                        }),
+                                    });
+                                }
                             }
-                            surface_cursor = *seq_id;
-                            let frame = SurfaceFrame::Ops {
-                                surface_id: update.surface_id.clone(),
-                                seq: update.seq,
-                                payload: update.payload.clone(),
-                            };
-                            let encoded_len = serde_json::to_vec(&frame)
-                                .map(|v| v.len())
-                                .unwrap_or(usize::MAX);
-                            if encoded_len <= SURFACE_MAX_BYTES {
-                                pending_surface_frames.push_back(frame);
-                            } else if let Some(snapshot) =
-                                local.tsp.surface_snapshot(&update.surface_id)
-                            {
+                            let active: Vec<String> =
+                                local.tsp.surfaces().keys().cloned().collect();
+                            for snapshot in local.tsp.all_snapshots() {
                                 let bytes =
                                     serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
-                                pending_surface_frames.push_back(SurfaceFrame::SnapshotAvailable {
-                                    surface_id: snapshot.id,
-                                    seq: snapshot.seq,
-                                    bytes,
-                                });
+                                pending_surface_frames.push_back(
+                                    SurfaceFrame::SnapshotAvailable {
+                                        surface_id: snapshot.id,
+                                        seq: snapshot.seq,
+                                        bytes,
+                                    },
+                                );
+                            }
+                            known_surfaces = active.into_iter().collect();
+                        } else {
+                            for (seq_id, update) in &local.surface_journal {
+                                if *seq_id <= surface_cursor {
+                                    continue;
+                                }
+                                surface_cursor = *seq_id;
+                                known_surfaces.insert(update.surface_id.clone());
+                                let frame = SurfaceFrame::Ops {
+                                    surface_id: update.surface_id.clone(),
+                                    seq: update.seq,
+                                    payload: update.payload.clone(),
+                                };
+                                let encoded_len = serde_json::to_vec(&frame)
+                                    .map(|v| v.len())
+                                    .unwrap_or(usize::MAX);
+                                if encoded_len <= SURFACE_MAX_BYTES {
+                                    pending_surface_frames.push_back(frame);
+                                } else if let Some(snapshot) =
+                                    local.tsp.surface_snapshot(&update.surface_id)
+                                {
+                                    let bytes = serde_json::to_vec(&snapshot)
+                                        .map(|v| v.len())
+                                        .unwrap_or(0);
+                                    pending_surface_frames.push_back(
+                                        SurfaceFrame::SnapshotAvailable {
+                                            surface_id: snapshot.id,
+                                            seq: snapshot.seq,
+                                            bytes,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }

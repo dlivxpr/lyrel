@@ -924,6 +924,11 @@ impl AgentHub {
         timeout_ms: u64,
         filter: &[WaitFilter],
     ) -> WaitResult {
+        // Cap one server-side wait slice (ADR-0016) so an extreme client timeout
+        // can neither overflow the deadline math below nor hold the shared state
+        // lock longer than the slice; clients re-loop across slices via
+        // `since_cursor`.
+        let timeout_ms = timeout_ms.min(lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS);
         let mut state = self.state.lock().unwrap();
         let lc = state
             .lifecycles
@@ -956,7 +961,9 @@ impl AgentHub {
             };
         }
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(timeout_ms))
+            .expect("clamped wait slice cannot overflow an Instant deadline");
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1167,7 +1174,12 @@ pub(crate) fn handle_agent_request(
                     let timeout_ms = draft_wait_timeout_ms.unwrap_or(DEFAULT_DRAFT_WAIT_TIMEOUT_MS);
                     if wait_ms > 0 {
                         let quiet_window = Duration::from_millis(wait_ms);
-                        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                        // Overflow-safe: an extreme `draft_wait_timeout_ms`
+                        // saturates to a far-future deadline (wait for
+                        // quiescence) instead of panicking the connection.
+                        let deadline = Instant::now()
+                            .checked_add(Duration::from_millis(timeout_ms))
+                            .unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400));
                         loop {
                             let elapsed = handle.lock().unwrap().last_output_at.elapsed();
                             if elapsed >= quiet_window {

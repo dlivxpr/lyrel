@@ -1329,6 +1329,11 @@ impl TerminalView {
                 self.history_pending = false;
                 self.connected = false;
                 self.error = Some(error);
+                // Remote Host connections dropping must release every HTML
+                // Preview mount bound to a now-dead Host (ADR-0002).
+                if let Some(svc) = cx.try_global::<crate::ui::browser::HtmlPreviewService>() {
+                    svc.clone().purge_disconnected();
+                }
             }
             Event::Reconnected => self.error = None,
         }

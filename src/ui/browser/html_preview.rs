@@ -17,13 +17,16 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use lyrel_foundation::core::web::is_html_preview_path;
-#[cfg(test)]
-use lyrel_ui_base::host_ops::HostId;
-use lyrel_ui_base::host_ops::SharedHost;
+use lyrel_ui_base::host_ops::{HostId, SharedHost};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC};
 
 /// Maximum number of external system-browser mounts kept alive simultaneously.
 pub(crate) const EXTERNAL_MOUNT_CAP: usize = 32;
+
+/// Maximum concurrent in-flight preview request workers; excess connections
+/// are rejected with `503 Service Unavailable` instead of spawning unbounded
+/// OS threads.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
 
 /// Upper bound for any single served asset (64 MiB).
 const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
@@ -93,7 +96,6 @@ impl HtmlPreviewService {
         let entry = MountEntry {
             token: token.clone(),
             host,
-            #[cfg(test)]
             host_id: resolved.host_id,
             #[cfg(test)]
             separator: resolved.separator,
@@ -120,14 +122,11 @@ impl HtmlPreviewService {
             service: Arc::clone(&self.inner),
             token,
             url,
-            #[cfg(test)]
             origin,
+            canonical_root: resolved.canonical_root,
+            separator: resolved.separator,
             #[cfg(test)]
             canonical_file: resolved.canonical_file,
-            #[cfg(test)]
-            canonical_root: resolved.canonical_root,
-            #[cfg(test)]
-            separator: resolved.separator,
         })
     }
 
@@ -182,7 +181,6 @@ impl HtmlPreviewService {
 
     /// Immediately removes every in-app and external mount belonging to
     /// `host_id` and stops the listener if no active mounts remain.
-    #[cfg(test)]
     pub(crate) fn purge_host(&self, host_id: HostId) {
         let stopped = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,6 +192,25 @@ impl HtmlPreviewService {
             server.stop_and_join();
         }
     }
+
+    /// Drops every mount whose backing Host reports `is_connected() == false`
+    /// (remote disconnect or replaced connection), stopping the listener when
+    /// no mounts remain. ADR-0002: preview mounts never outlive their Host.
+    pub(crate) fn purge_disconnected(&self) {
+        let dead_hosts: Vec<HostId> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dead: Vec<HostId> = Vec::new();
+            for entry in inner.in_app.values().chain(inner.external.iter()) {
+                if !entry.host.is_connected() && !dead.contains(&entry.host_id) {
+                    dead.push(entry.host_id);
+                }
+            }
+            dead
+        };
+        for host_id in dead_hosts {
+            self.purge_host(host_id);
+        }
+    }
 }
 
 /// RAII handle for an active in-app HTML preview mount.
@@ -201,14 +218,11 @@ pub(crate) struct HtmlPreviewMount {
     service: Arc<Mutex<ServiceInner>>,
     token: String,
     url: String,
-    #[cfg(test)]
     origin: String,
+    canonical_root: PathBuf,
+    separator: char,
     #[cfg(test)]
     canonical_file: PathBuf,
-    #[cfg(test)]
-    canonical_root: PathBuf,
-    #[cfg(test)]
-    separator: char,
 }
 
 impl HtmlPreviewMount {
@@ -229,7 +243,6 @@ impl HtmlPreviewMount {
     /// Translates a surface URL on this mount's `/p/{token}/...` prefix back to
     /// a clean Host path string so internal loopback URLs never leak into the
     /// address bar.
-    #[cfg(test)]
     pub(crate) fn display_path_for_url(&self, url: &str) -> Option<String> {
         let stripped = strip_query_and_fragment(url);
         let raw_rel = stripped
@@ -357,7 +370,6 @@ impl RunningServer {
 struct MountEntry {
     token: String,
     host: SharedHost,
-    #[cfg(test)]
     host_id: HostId,
     #[cfg(test)]
     separator: char,
@@ -369,9 +381,7 @@ struct MountEntry {
 }
 
 struct ResolvedMount {
-    #[cfg(test)]
     host_id: HostId,
-    #[cfg(test)]
     separator: char,
     #[cfg(test)]
     canonical_file: PathBuf,
@@ -415,9 +425,7 @@ fn resolve_mount_target(host: &SharedHost, html_file: &Path) -> io::Result<Resol
         ));
     }
     Ok(ResolvedMount {
-        #[cfg(test)]
         host_id: host.id(),
-        #[cfg(test)]
         separator: sep,
         #[cfg(test)]
         canonical_file,
@@ -440,7 +448,38 @@ fn mount_url(addr: SocketAddr, token: &str, entry_name: &str) -> String {
     format!("http://{addr}/p/{token}/{encoded_name}")
 }
 
+/// Counting semaphore capping in-flight preview request workers.
+struct RequestSlots {
+    active: Mutex<usize>,
+}
+
+impl RequestSlots {
+    fn new() -> Self {
+        Self {
+            active: Mutex::new(0),
+        }
+    }
+
+    fn try_acquire(&self) -> bool {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active < MAX_CONCURRENT_REQUESTS {
+            *active += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release(&self) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+    }
+}
+
 fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, inner: Weak<Mutex<ServiceInner>>) {
+    let slots = Arc::new(RequestSlots::new());
+    let bound_host = listener.local_addr().map(|addr| addr.to_string()).unwrap_or_default();
+    let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
             break;
@@ -454,13 +493,63 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, inner: Weak<Mutex<S
         let Some(service) = inner.upgrade() else {
             break;
         };
-        let _ = std::thread::Builder::new()
+        // Reap finished request workers so the handle list stays bounded.
+        workers.retain(|handle| !handle.is_finished());
+        if !slots.try_acquire() {
+            // All request workers busy: reject fast without spawning a thread.
+            // Drain the request head first (bounded) so the client receives
+            // the 503 instead of a RST from unread receive data.
+            let mut stream = stream;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            let mut drained = Vec::new();
+            let mut byte = [0u8; 1];
+            while drained.len() < MAX_REQUEST_HEADER_BYTES {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        drained.push(byte[0]);
+                        if drained.ends_with(b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = write_simple_response(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &[("Retry-After", "1")],
+            );
+            continue;
+        }
+        let slot = Arc::clone(&slots);
+        let expected_host = bound_host.clone();
+        let spawn_slot = Arc::clone(&slot);
+        match std::thread::Builder::new()
             .name("lyrel-html-preview-req".into())
-            .spawn(move || handle_connection(stream, &service));
+            .spawn(move || {
+                handle_connection(stream, &service, &expected_host);
+                spawn_slot.release();
+            }) {
+            Ok(handle) => workers.push(handle),
+            Err(_) => slot.release(),
+        }
+    }
+    // Clean shutdown: drain and join in-flight workers (each is bounded by the
+    // socket read/write timeouts, and error out promptly once clients close).
+    for handle in workers {
+        if !handle.is_finished() {
+            let _ = handle.join();
+        }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, service: &Arc<Mutex<ServiceInner>>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    service: &Arc<Mutex<ServiceInner>>,
+    bound_host: &str,
+) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
@@ -471,6 +560,21 @@ fn handle_connection(mut stream: TcpStream, service: &Arc<Mutex<ServiceInner>>) 
             return;
         }
     };
+
+    // Host validation: DNS-rebinding / cross-origin probes must not reach
+    // capability-token mounts. The bound loopback address is the only valid
+    // authority.
+    match request.host.as_deref() {
+        Some(host) if host.eq_ignore_ascii_case(bound_host) => {}
+        Some(_) => {
+            let _ = write_simple_response(&mut stream, 403, "Forbidden", &[]);
+            return;
+        }
+        None => {
+            let _ = write_simple_response(&mut stream, 400, "Bad Request", &[]);
+            return;
+        }
+    }
 
     let is_head = match request.method.as_str() {
         "GET" => false,
@@ -582,6 +686,7 @@ fn handle_connection(mut stream: TcpStream, service: &Arc<Mutex<ServiceInner>>) 
 struct ParsedRequestLine {
     method: String,
     target: String,
+    host: Option<String>,
 }
 
 fn read_request_line(stream: &TcpStream) -> Result<ParsedRequestLine, ()> {
@@ -598,7 +703,9 @@ fn read_request_line(stream: &TcpStream) -> Result<ParsedRequestLine, ()> {
     total += n;
 
     // Drain remaining headers until the blank line so the client sees a clean
-    // HTTP exchange before the response is sent.
+    // HTTP exchange before the response is sent. The Host header is captured
+    // for validation against the bound loopback address.
+    let mut host = None;
     let mut header_line = String::new();
     loop {
         header_line.clear();
@@ -614,6 +721,12 @@ fn read_request_line(stream: &TcpStream) -> Result<ParsedRequestLine, ()> {
             break;
         }
         total += read;
+        if host.is_none()
+            && let Some((name, value)) = header_line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("host")
+        {
+            host = Some(value.trim().to_string());
+        }
     }
 
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
@@ -631,6 +744,7 @@ fn read_request_line(stream: &TcpStream) -> Result<ParsedRequestLine, ()> {
     Ok(ParsedRequestLine {
         method: method.to_string(),
         target: target.to_string(),
+        host,
     })
 }
 
@@ -641,7 +755,7 @@ fn write_simple_response(
     extra_headers: &[(&str, &str)],
 ) -> io::Result<()> {
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Length: 0\r\nConnection: close\r\n"
+        "HTTP/1.1 {status} {reason}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Length: 0\r\nConnection: close\r\n"
     );
     for (name, value) in extra_headers {
         head.push_str(name);
@@ -661,7 +775,7 @@ fn write_asset_response(
     is_head: bool,
 ) -> io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nConnection: close\r\n\r\n",
         bytes.len()
     );
     stream.write_all(head.as_bytes())?;
@@ -1009,8 +1123,20 @@ mod tests {
     }
 
     fn http_request(addr: SocketAddr, method: &str, path: &str) -> HttpResponse {
+        http_request_with_host(addr, method, path, Some(&addr.to_string()))
+    }
+
+    fn http_request_with_host(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        host: Option<&str>,
+    ) -> HttpResponse {
         let mut stream = TcpStream::connect(addr).expect("connect to loopback preview server");
-        let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+        let host_line = host
+            .map(|h| format!("Host: {h}\r\n"))
+            .unwrap_or_default();
+        let req = format!("{method} {path} HTTP/1.1\r\n{host_line}Connection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
         stream.flush().unwrap();
 
@@ -1271,8 +1397,7 @@ mod tests {
     }
 
     #[test]
-    fn external_mounts_deduplicate_evict_lru_and_purge_host() {
-        let dir = tempfile::tempdir().unwrap();
+    fn external_mounts_deduplicate_evict_lru_and_purge_host() {        let dir = tempfile::tempdir().unwrap();
         let local = LocalHost::new();
         let remote_dir = tempfile::tempdir().unwrap();
         let remote =
@@ -1341,6 +1466,97 @@ mod tests {
         assert!(
             !service.is_running(),
             "server shuts down when all mounts are purged"
+        );
+    }
+
+    #[test]
+    fn emits_isolation_headers_and_validates_host_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = dir.path().join("index.html");
+        std::fs::write(&html, "<h1>hi</h1>").unwrap();
+
+        let service = HtmlPreviewService::default();
+        let host = LocalHost::new();
+        let mount = service.mount_in_app(host, &html).unwrap();
+        let addr = service.bound_addr().unwrap();
+        let entry_path = url_path(mount.url());
+
+        // Both asset and error responses carry strict isolation headers so
+        // capability tokens cannot leak via referrers or cross-origin reads.
+        let ok = http_request(addr, "GET", entry_path);
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.header("Referrer-Policy"), Some("no-referrer"));
+        assert_eq!(
+            ok.header("Cross-Origin-Resource-Policy"),
+            Some("same-origin")
+        );
+
+        let not_found = http_request(addr, "GET", "/p/0000deadbeef/index.html");
+        assert_eq!(not_found.status, 404);
+        assert_eq!(not_found.header("Referrer-Policy"), Some("no-referrer"));
+        assert_eq!(
+            not_found.header("Cross-Origin-Resource-Policy"),
+            Some("same-origin")
+        );
+
+        // Mismatched Host (DNS-rebinding probe) is rejected before any mount
+        // lookup, as is a missing Host header on HTTP/1.1.
+        let evil = http_request_with_host(addr, "GET", entry_path, Some("evil.example"));
+        assert_eq!(evil.status, 403);
+        let missing = http_request_with_host(addr, "GET", entry_path, None);
+        assert_eq!(missing.status, 400);
+        // The bound loopback authority itself still works.
+        let custom = http_request_with_host(addr, "GET", entry_path, Some(&addr.to_string()));
+        assert_eq!(custom.status, 200);
+        assert_eq!(custom.body, b"<h1>hi</h1>");
+    }
+
+    #[test]
+    fn rejects_overflow_beyond_sixteen_workers_with_503_and_drains_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = dir.path().join("index.html");
+        std::fs::write(&html, "<h1>x</h1>").unwrap();
+
+        let service = HtmlPreviewService::default();
+        let host = LocalHost::new();
+        let mount = service.mount_in_app(host, &html).unwrap();
+        let addr = service.bound_addr().unwrap();
+        let entry_path = url_path(mount.url());
+
+        // Occupy every request worker with a connection that never completes
+        // its request (the worker blocks in the bounded socket read), which
+        // is exactly the slow-loris shape the slot cap must absorb.
+        let mut holders = Vec::new();
+        for _ in 0..MAX_CONCURRENT_REQUESTS {
+            holders.push(TcpStream::connect(addr).expect("connect holder"));
+        }
+
+        // The 17th concurrent connection is rejected without spawning a thread.
+        let overflow = http_request(addr, "GET", entry_path);
+        assert_eq!(overflow.status, 503);
+        assert_eq!(overflow.header("Referrer-Policy"), Some("no-referrer"));
+
+        // Releasing the stalled connections restores capacity.
+        drop(holders);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut restored = false;
+        while std::time::Instant::now() < deadline {
+            if http_request(addr, "GET", entry_path).status == 200 {
+                restored = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(restored, "capacity must be restored once workers finish");
+
+        // Clean shutdown drains and joins worker capacity promptly.
+        let stop_start = std::time::Instant::now();
+        drop(mount);
+        assert!(!service.is_running());
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(5),
+            "shutdown drain took too long: {:?}",
+            stop_start.elapsed()
         );
     }
 }

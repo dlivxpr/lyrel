@@ -25,6 +25,20 @@ pub const HOST_PLUGIN_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 /// Host-half global memory cap across all loaded plugins (128 MiB, ADR-0011).
 pub const HOST_GLOBAL_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 
+/// Per-worker host command queue depth; excess callers fail fast as "busy"
+/// instead of piling up behind a stalled worker.
+pub const HOST_WORKER_QUEUE_DEPTH: usize = 16;
+
+/// Slack added to a call's own time budget when waiting for its reply, so a
+/// queued-but-healthy command is not mistaken for a stalled worker.
+pub const HOST_CALL_SLACK: Duration = Duration::from_millis(100);
+
+/// Host-half `lyrel.fs.read` cap per call (4 MiB, ADR-0011 hardening).
+pub const HOST_FS_READ_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Host-half `lyrel.process.exec` combined stdout/stderr cap (1 MiB).
+pub const HOST_PROCESS_EXEC_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Window-half per-callback time quota (2 ms, ADR-0011).
 pub const WINDOW_CALLBACK_TIMEOUT: Duration = Duration::from_millis(2);
 

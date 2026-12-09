@@ -9,8 +9,10 @@
 //!   healthy sibling plugins.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -23,7 +25,9 @@ use serde_json::Value as JsonValue;
 use crate::manifest::{DiscoveredPlugin, PluginCapabilities, PluginManifest, discover_plugins};
 use crate::sandbox::{ExecutionGuard, create_sandboxed_vm};
 use crate::{
-    HOST_ASYNC_TIMEOUT, HOST_GLOBAL_MEMORY_BYTES, HOST_PLUGIN_MEMORY_BYTES, HOST_SYNC_TIMEOUT,
+    HOST_ASYNC_TIMEOUT, HOST_CALL_SLACK, HOST_FS_READ_MAX_BYTES, HOST_GLOBAL_MEMORY_BYTES,
+    HOST_PLUGIN_MEMORY_BYTES, HOST_PROCESS_EXEC_OUTPUT_BYTES, HOST_SYNC_TIMEOUT,
+    HOST_WORKER_QUEUE_DEPTH,
 };
 
 /// Cross-client reconstructible Host Block emitted by a `host.luau` plugin.
@@ -80,18 +84,20 @@ enum WorkerCommand {
         ctx: HostLensContext,
         reply: mpsc::Sender<Result<Option<HostLensOutput>>>,
     },
-    MemoryUsage {
-        reply: mpsc::Sender<usize>,
-    },
     Shutdown,
 }
 
 struct HostWorkerHandle {
+    plugin_id: String,
     _manifest: PluginManifest,
     status: Mutex<HostPluginStatus>,
     guard: Arc<ExecutionGuard>,
-    tx: Mutex<Option<mpsc::Sender<WorkerCommand>>>,
+    tx: Mutex<Option<mpsc::SyncSender<WorkerCommand>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    shared: Arc<PoolShared>,
+    /// Latest VM memory reading, stored by the worker after every call so the
+    /// global memory-cap probe never has to queue behind busy workers.
+    latest_memory: Arc<AtomicUsize>,
 }
 
 impl HostWorkerHandle {
@@ -100,14 +106,16 @@ impl HostWorkerHandle {
         *status = HostPluginStatus::Quarantined { reason };
         self.guard.cancel();
         if let Some(tx) = self.tx.lock().unwrap().take() {
-            let _ = tx.send(WorkerCommand::Shutdown);
+            let _ = tx.try_send(WorkerCommand::Shutdown);
         }
+        drop(status);
+        self.remove_lens_registrations();
     }
 
     fn shutdown(&self) {
         self.guard.cancel();
         if let Some(tx) = self.tx.lock().unwrap().take() {
-            let _ = tx.send(WorkerCommand::Shutdown);
+            let _ = tx.try_send(WorkerCommand::Shutdown);
         }
         if let Some(handle) = self.join.lock().unwrap().take() {
             let _ = handle.join();
@@ -116,6 +124,18 @@ impl HostWorkerHandle {
         if matches!(*status, HostPluginStatus::Active) {
             *status = HostPluginStatus::Unloaded;
         }
+        drop(status);
+        self.remove_lens_registrations();
+    }
+
+    /// Drop this plugin's Command Lens registrations so quarantined, shut
+    /// down, or replaced workers never leave zombie lenses behind.
+    fn remove_lens_registrations(&self) {
+        self.shared
+            .lenses
+            .lock()
+            .unwrap()
+            .retain(|lens| lens.plugin_id != self.plugin_id);
     }
 
     fn status(&self) -> HostPluginStatus {
@@ -179,6 +199,17 @@ impl HostPluginPool {
             return;
         };
         let plugin_id = plugin.manifest.id.clone();
+
+        // Reloading a plugin id stops the previous worker thread and drops its
+        // stale lens registrations before the new worker boots.
+        let replaced: Option<Arc<HostWorkerHandle>> = {
+            let mut workers = self.workers.lock().unwrap();
+            workers.remove(&plugin_id)
+        };
+        if let Some(old) = replaced {
+            old.shutdown();
+        }
+
         let source = match std::fs::read_to_string(&script_path) {
             Ok(src) => src,
             Err(err) => {
@@ -192,25 +223,30 @@ impl HostPluginPool {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let guard = ExecutionGuard::new(cancelled);
-        let (tx, rx) = mpsc::channel::<WorkerCommand>();
+        let (tx, rx) = mpsc::sync_channel::<WorkerCommand>(HOST_WORKER_QUEUE_DEPTH);
         let (init_tx, init_rx) = mpsc::channel::<Result<()>>();
         let shared = Arc::clone(&self.shared);
         let manifest = plugin.manifest.clone();
         let worker_guard = Arc::clone(&guard);
         let global_cancel = Arc::clone(&self.global_cancel);
+        let latest_memory = Arc::new(AtomicUsize::new(0));
 
         let join = thread::Builder::new()
             .name(format!("lyrel-host-luau-{plugin_id}"))
-            .spawn(move || {
-                run_host_worker(
-                    manifest,
-                    source,
-                    worker_guard,
-                    global_cancel,
-                    shared,
-                    rx,
-                    init_tx,
-                );
+            .spawn({
+                let latest_memory = Arc::clone(&latest_memory);
+                move || {
+                    run_host_worker(
+                        manifest,
+                        source,
+                        worker_guard,
+                        global_cancel,
+                        shared,
+                        rx,
+                        init_tx,
+                        latest_memory,
+                    );
+                }
             });
 
         match join {
@@ -222,7 +258,7 @@ impl HostPluginPool {
                     Ok(()) => HostPluginStatus::Active,
                     Err(err) => {
                         guard.cancel();
-                        let _ = tx.send(WorkerCommand::Shutdown);
+                        let _ = tx.try_send(WorkerCommand::Shutdown);
                         HostPluginStatus::Quarantined {
                             reason: err.to_string(),
                         }
@@ -230,12 +266,19 @@ impl HostPluginPool {
                 };
                 let is_active = matches!(status, HostPluginStatus::Active);
                 let worker = Arc::new(HostWorkerHandle {
+                    plugin_id: plugin_id.clone(),
                     _manifest: plugin.manifest,
                     status: Mutex::new(status),
                     guard,
                     tx: Mutex::new(is_active.then_some(tx)),
                     join: Mutex::new(Some(handle)),
+                    shared: Arc::clone(&self.shared),
+                    latest_memory,
                 });
+                if !is_active {
+                    // A failed init may already have registered lenses; drop them.
+                    worker.remove_lens_registrations();
+                }
                 self.workers
                     .lock()
                     .unwrap()
@@ -256,12 +299,16 @@ impl HostPluginPool {
     fn insert_quarantined(&self, manifest: PluginManifest, reason: String) {
         let id = manifest.id.clone();
         let worker = Arc::new(HostWorkerHandle {
+            plugin_id: id.clone(),
             _manifest: manifest,
             status: Mutex::new(HostPluginStatus::Quarantined { reason }),
             guard: ExecutionGuard::new(Arc::new(AtomicBool::new(true))),
             tx: Mutex::new(None),
             join: Mutex::new(None),
+            shared: Arc::clone(&self.shared),
+            latest_memory: Arc::new(AtomicUsize::new(0)),
         });
+        worker.remove_lens_registrations();
         self.workers.lock().unwrap().insert(id, worker);
     }
 
@@ -329,13 +376,13 @@ impl HostPluginPool {
             .name(format!("lyrel-host-async-{pid}"))
             .spawn(move || {
                 let (reply_tx, reply_rx) = mpsc::channel();
-                tx.send(WorkerCommand::CallJson {
+                tx.try_send(WorkerCommand::CallJson {
                     fn_name,
                     arg,
                     timeout: HOST_ASYNC_TIMEOUT,
                     reply: reply_tx,
                 })
-                .map_err(|_| anyhow!("host plugin {pid:?} worker terminated"))?;
+                .map_err(|_| anyhow!("host plugin {pid:?} worker busy or terminated"))?;
                 let res = reply_rx
                     .recv()
                     .map_err(|_| anyhow!("host plugin {pid:?} cancelled or terminated"))?;
@@ -363,10 +410,14 @@ impl HostPluginPool {
         };
 
         for (plugin_id, lens_id) in candidates {
-            let worker = {
+            let Some(worker) = ({
                 let workers = self.workers.lock().unwrap();
                 workers.get(&plugin_id).cloned()
-            }?;
+            }) else {
+                // Missing worker (e.g. raced unload): skip this candidate and
+                // keep trying healthy downstream lenses.
+                continue;
+            };
             if !matches!(worker.status(), HostPluginStatus::Active) {
                 continue;
             }
@@ -375,7 +426,7 @@ impl HostPluginPool {
             };
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
-                .send(WorkerCommand::RenderLens {
+                .try_send(WorkerCommand::RenderLens {
                     lens_id,
                     ctx: ctx.clone(),
                     reply: reply_tx,
@@ -384,7 +435,9 @@ impl HostPluginPool {
             {
                 continue;
             }
-            match reply_rx.recv() {
+            // Terminal output processing is a hot path: never block behind a
+            // stalled worker longer than the sync budget plus slack.
+            match reply_rx.recv_timeout(HOST_SYNC_TIMEOUT + HOST_CALL_SLACK) {
                 Ok(Ok(Some(output))) => return Some(output),
                 Ok(Ok(None)) => continue,
                 Ok(Err(err)) => {
@@ -437,17 +490,27 @@ impl HostPluginPool {
             .ok_or_else(|| anyhow!("host plugin {plugin_id:?} worker is closed"))?;
 
         let (reply_tx, reply_rx) = mpsc::channel();
-        tx.send(WorkerCommand::CallJson {
+        tx.try_send(WorkerCommand::CallJson {
             fn_name: fn_name.to_owned(),
             arg,
             timeout,
             reply: reply_tx,
         })
-        .map_err(|_| anyhow!("host plugin {plugin_id:?} worker terminated"))?;
+        .map_err(|_| anyhow!("host plugin {plugin_id:?} worker busy or terminated"))?;
 
-        let res = reply_rx
-            .recv()
-            .map_err(|_| anyhow!("host plugin {plugin_id:?} terminated"))?;
+        // The worker arms the same `timeout` budget once it dequeues the
+        // command, so the reply lands within `timeout` plus queueing slack;
+        // anything longer means the worker is stuck behind async work and the
+        // caller must degrade instead of blocking its own hot path.
+        let res = match reply_rx.recv_timeout(timeout + HOST_CALL_SLACK) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                bail!("host plugin {plugin_id:?} worker busy: call not answered within budget");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!("host plugin {plugin_id:?} terminated");
+            }
+        };
         if let Err(ref err) = res {
             if is_quota_or_memory_error(err) {
                 worker.quarantine(err.to_string());
@@ -470,16 +533,7 @@ impl HostPluginPool {
             if !matches!(worker.status(), HostPluginStatus::Active) {
                 continue;
             }
-            if let Some(tx) = worker.tx.lock().unwrap().clone() {
-                let (reply_tx, reply_rx) = mpsc::channel();
-                if tx
-                    .send(WorkerCommand::MemoryUsage { reply: reply_tx })
-                    .is_ok()
-                    && let Ok(bytes) = reply_rx.recv_timeout(Duration::from_millis(20))
-                {
-                    total = total.saturating_add(bytes);
-                }
-            }
+            total = total.saturating_add(worker.latest_memory.load(Ordering::Acquire));
         }
         if total > self.global_memory_cap
             && let Some((_, offender)) = workers.iter().find(|(id, _)| id == offender_id)
@@ -514,6 +568,7 @@ fn run_host_worker(
     shared: Arc<PoolShared>,
     rx: mpsc::Receiver<WorkerCommand>,
     init_tx: mpsc::Sender<Result<()>>,
+    latest_memory: Arc<AtomicUsize>,
 ) {
     let lua = match create_sandboxed_vm(HOST_PLUGIN_MEMORY_BYTES, Arc::clone(&guard), false) {
         Ok(lua) => lua,
@@ -531,6 +586,8 @@ fn run_host_worker(
         &manifest,
         Arc::clone(&shared),
         Arc::clone(&lens_callbacks),
+        Arc::clone(&guard),
+        Arc::clone(&global_cancel),
     ) {
         let _ = init_tx.send(Err(anyhow!("failed to install host API: {err}")));
         return;
@@ -565,6 +622,7 @@ fn run_host_worker(
             return;
         }
     };
+    latest_memory.store(lua.used_memory(), Ordering::Release);
 
     for cmd in rx {
         if global_cancel.load(Ordering::Acquire) || guard.is_cancelled() {
@@ -639,11 +697,9 @@ fn run_host_worker(
                 guard.disarm();
                 let _ = reply.send(result);
             }
-            WorkerCommand::MemoryUsage { reply } => {
-                let _ = reply.send(lua.used_memory());
-            }
             WorkerCommand::Shutdown => break,
         }
+        latest_memory.store(lua.used_memory(), Ordering::Release);
     }
 }
 
@@ -652,6 +708,8 @@ fn install_host_api(
     manifest: &PluginManifest,
     shared: Arc<PoolShared>,
     lens_callbacks: Arc<Mutex<HashMap<String, RegistryKey>>>,
+    guard: Arc<ExecutionGuard>,
+    global_cancel: Arc<AtomicBool>,
 ) -> mlua::Result<()> {
     let lyrel_tbl = lua.create_table()?;
     let plugin_id = manifest.id.clone();
@@ -723,8 +781,35 @@ fn install_host_api(
                     "capability denied: fs_read for {path_str:?} not permitted by plugin.toml"
                 )));
             }
-            std::fs::read_to_string(&target)
-                .map_err(|err| LuaError::RuntimeError(format!("fs.read failed: {err}")))
+            // Reject non-regular files (FIFOs, device nodes, sockets, symlinks)
+            // and oversize files before allocating inside the VM.
+            let meta = std::fs::symlink_metadata(&target).map_err(|err| {
+                LuaError::RuntimeError(format!("fs.read failed: {err}"))
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(LuaError::RuntimeError(format!(
+                    "fs.read failed: {path_str:?} is not a regular file"
+                )));
+            }
+            if meta.len() > HOST_FS_READ_MAX_BYTES as u64 {
+                return Err(LuaError::RuntimeError(format!(
+                    "fs.read failed: {path_str:?} is {} bytes, exceeding the {HOST_FS_READ_MAX_BYTES}-byte cap",
+                    meta.len()
+                )));
+            }
+            let file = std::fs::File::open(&target)
+                .map_err(|err| LuaError::RuntimeError(format!("fs.read failed: {err}")))?;
+            let mut buf = Vec::with_capacity(meta.len() as usize);
+            file.take(HOST_FS_READ_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|err| LuaError::RuntimeError(format!("fs.read failed: {err}")))?;
+            if buf.len() > HOST_FS_READ_MAX_BYTES {
+                return Err(LuaError::RuntimeError(format!(
+                    "fs.read failed: {path_str:?} exceeds the {HOST_FS_READ_MAX_BYTES}-byte cap"
+                )));
+            }
+            String::from_utf8(buf)
+                .map_err(|_| LuaError::RuntimeError("fs.read failed: file is not valid UTF-8".to_owned()))
         })?;
         fs_tbl.set("read", fs_read)?;
 
@@ -765,17 +850,15 @@ fn install_host_api(
     {
         let proc_tbl = lua.create_table()?;
         let allowed_cmds = caps.process_exec.clone();
+        let exec_guard = Arc::clone(&guard);
+        let exec_cancel = Arc::clone(&global_cancel);
         let proc_exec = lua.create_function(move |_, (cmd, args): (String, Vec<String>)| {
             if !is_command_allowed(&cmd, &allowed_cmds) {
                 return Err(LuaError::RuntimeError(format!(
                     "capability denied: process_exec for {cmd:?} not permitted by plugin.toml"
                 )));
             }
-            let output = std::process::Command::new(&cmd)
-                .args(&args)
-                .output()
-                .map_err(|err| LuaError::RuntimeError(format!("process.exec failed: {err}")))?;
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+            run_process_exec(&cmd, &args, &exec_guard, &exec_cancel)
         })?;
         proc_tbl.set("exec", proc_exec)?;
         lyrel_tbl.set("process", proc_tbl)?;
@@ -816,12 +899,145 @@ fn is_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
         .any(|allowed| allowed.trim().to_ascii_lowercase() == lower)
 }
 
+/// A command counts as a bare name only when it carries no path separator, so
+/// an allowlisted bare name can never be used to smuggle in a caller-supplied
+/// path.
+fn is_bare_command_name(cmd: &str) -> bool {
+    !cmd.contains(['/', '\\'])
+}
+
 fn is_command_allowed(cmd: &str, allowed_cmds: &[String]) -> bool {
-    let base = Path::new(cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cmd);
-    allowed_cmds.iter().any(|allowed| allowed == base)
+    let cmd_bare = is_bare_command_name(cmd);
+    allowed_cmds.iter().any(|allowed| {
+        if is_bare_command_name(allowed) {
+            // Bare allowlist entries match only bare commands, resolved
+            // exclusively via the trusted system PATH at spawn time.
+            cmd_bare && allowed == cmd
+        } else {
+            // Path-qualified allowlist entries must equal the command's exact
+            // canonical path.
+            !cmd_bare
+                && canonicalize_best_effort(Path::new(cmd))
+                    == canonicalize_best_effort(Path::new(allowed))
+        }
+    })
+}
+
+/// Spawn `cmd` without blocking the worker thread, enforcing the armed
+/// time budget (sync/async quota), global cancellation, and a combined
+/// 1 MiB stdout/stderr cap. The child is killed and reaped on budget
+/// exhaustion or unload so runtime shutdown never hangs on a stalled
+/// subprocess.
+fn run_process_exec(
+    cmd: &str,
+    args: &[String],
+    guard: &ExecutionGuard,
+    global_cancel: &AtomicBool,
+) -> mlua::Result<String> {
+    let mut child = std::process::Command::new(cmd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| LuaError::RuntimeError(format!("process.exec failed to spawn: {err}")))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .expect("piped stdout");
+    let stderr = child
+        .stderr
+        .take()
+        .expect("piped stderr");
+
+    // Reader threads drain both pipes concurrently so the child never stalls
+    // on a full pipe; together they keep at most HOST_PROCESS_EXEC_OUTPUT_BYTES.
+    let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let shared_total = Arc::new(AtomicUsize::new(0));
+    let stdout_reader = spawn_pipe_limited_reader(
+        stdout,
+        Arc::clone(&stdout_buf),
+        Arc::clone(&shared_total),
+    );
+    let stderr_reader = spawn_pipe_limited_reader(
+        stderr,
+        Arc::new(Mutex::new(Vec::<u8>::new())),
+        Arc::clone(&shared_total),
+    );
+
+    enum Outcome {
+        Exited,
+        Cancelled(&'static str),
+    }
+    let outcome = loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break Outcome::Exited,
+            Ok(None) => {}
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(LuaError::RuntimeError(format!(
+                    "process.exec failed to poll child: {err}"
+                )));
+            }
+        }
+        if global_cancel.load(Ordering::Acquire) || guard.is_cancelled() {
+            break Outcome::Cancelled("plugin unloading");
+        }
+        if let Some(remaining) = guard.remaining()
+            && remaining.is_zero()
+        {
+            break Outcome::Cancelled("time budget exceeded");
+        }
+        thread::sleep(Duration::from_millis(2));
+    };
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = stdout_reader.join();
+    let _ = stderr_reader.join();
+
+    match outcome {
+        Outcome::Exited => {
+            let out = std::mem::take(&mut *stdout_buf.lock().unwrap());
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        }
+        Outcome::Cancelled(reason) => Err(LuaError::RuntimeError(format!(
+            "process.exec cancelled: {reason}"
+        ))),
+    }
+}
+
+/// Copies `reader` into `sink`, capped across all readers by `shared_total`;
+/// bytes past the cap are drained and discarded so the child never blocks.
+fn spawn_pipe_limited_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    sink: Arc<Mutex<Vec<u8>>>,
+    shared_total: Arc<AtomicUsize>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("lyrel-host-exec-reader".to_owned())
+        .spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let total = shared_total.load(Ordering::Acquire);
+                        let keep = n.min(HOST_PROCESS_EXEC_OUTPUT_BYTES.saturating_sub(total));
+                        if keep > 0 {
+                            sink.lock().unwrap().extend_from_slice(&chunk[..keep]);
+                            shared_total.store(total + keep, Ordering::Release);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn exec pipe reader")
 }
 
 /// Helper for tests / diagnostics to inspect capability policy directly.

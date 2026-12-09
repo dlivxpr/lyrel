@@ -1142,3 +1142,119 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
 
     runtime.shutdown(&state);
 }
+
+#[test]
+fn extreme_wait_deadline_is_overflow_safe_and_capped_to_server_slice() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let state = sandbox.path().join("state");
+    let runtime = TestRuntime::start(&state, &[]);
+
+    let mut client = PushClient::connect(&state).expect("connect client");
+    let block = Uuid::new_v4();
+
+    // `agent.wait` with `timeout_ms = u64::MAX` must not overflow the deadline
+    // math or poison the shared AgentHub mutex. The server caps one wait slice
+    // at 5s and answers with a clean `timed_out` result; the client-side
+    // re-loop across slices lands in Batch H2.
+    let started = Instant::now();
+    let extreme = client
+        .agent_wait(block, Some(0), u64::MAX, vec![])
+        .expect("u64::MAX wait must produce a clean reply, not a dropped connection");
+    let elapsed = started.elapsed();
+    assert!(
+        extreme.timed_out,
+        "u64::MAX wait must time out cleanly: {extreme:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4) && elapsed < Duration::from_secs(8),
+        "single server wait slice must be capped near 5s, took {elapsed:?}"
+    );
+
+    // Ordinary large timeouts are capped to the same 5s slice.
+    let started = Instant::now();
+    let capped = client
+        .agent_wait(block, Some(0), 60_000, vec![])
+        .expect("large-timeout wait reply");
+    let elapsed = started.elapsed();
+    assert!(capped.timed_out, "large wait must time out: {capped:?}");
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "60s-class wait must return after the 5s slice, took {elapsed:?}"
+    );
+
+    // The AgentHub stays healthy afterwards: lifecycle events still flow.
+    let term = open_fixture(&mut client, &["--short-exit", "3"], None, false);
+    let block2 = Uuid::new_v4();
+    bind_block(&mut client, Uuid::new_v4(), 0, None, block2, term);
+    let seen = client
+        .agent_wait(block2, Some(0), 5000, vec![WaitFilter::ProcessExited])
+        .expect("post-overflow wait still healthy");
+    assert!(
+        seen.events.iter().any(|e| matches!(
+            e.kind,
+            LifecycleEventKind::ProcessExited { exit_code: 3, .. }
+        )),
+        "agent hub must keep delivering lifecycle events: {seen:?}"
+    );
+
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn extreme_draft_wait_timeout_never_panics_connection() {
+    let sandbox = TempDir::new().expect("tempdir");
+    let state = sandbox.path().join("state");
+    let runtime = TestRuntime::start(&state, &[]);
+
+    let mut controller = PushClient::connect(&state).expect("connect controller");
+    let mut agent = PushClient::connect(&state).expect("connect agent");
+    let ws_id = Uuid::new_v4();
+    let term = open_fixture(&mut controller, &[], None, false);
+    let block = Uuid::new_v4();
+    bind_block(&mut controller, ws_id, 0, None, block, term);
+    controller
+        .attach(
+            term,
+            Size {
+                cols: 100,
+                rows: 30,
+            },
+            None,
+        )
+        .expect("attach");
+    controller
+        .request(ClientRequest::TakeControl)
+        .expect("take control");
+    wait_for_text(&mut controller, "FIXTURE_READY", Duration::from_secs(5));
+    let token = controller
+        .grant_pty_token(PtyTokenScope::Block { block_id: block }, Some(60))
+        .expect("grant token");
+
+    // The quiet terminal quiesces well inside the overflowing draft timeout;
+    // the deadline math must stay overflow-safe and the reply must be a clean
+    // PtyInjected, not a panicked connection thread.
+    let outcome = agent
+        .agent_send(
+            block,
+            "EXTREME_DRAFT",
+            SendMode::InjectPty {
+                submit: true,
+                token: Some(token.secret),
+                confirm_id: None,
+                draft_wait_ms: Some(80),
+                draft_wait_timeout_ms: Some(u64::MAX),
+                allow_alt_screen: false,
+            },
+        )
+        .expect("extreme draft wait must produce a clean reply");
+    assert_eq!(outcome, SendOutcome::PtyInjected { submitted: true });
+    wait_for_text(&mut controller, "LINE:EXTREME_DRAFT", Duration::from_secs(5));
+
+    // The agent RPC path stays healthy afterwards.
+    let snap = agent
+        .report_hook(block, BlockActivityState::Idle, None, None, false)
+        .expect("report hook after extreme draft wait");
+    assert_eq!(snap.state, BlockActivityState::Idle);
+
+    runtime.shutdown(&state);
+}
