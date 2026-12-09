@@ -28,6 +28,7 @@ impl Runtime {
     }
 
     fn start_with_event_bytes(state: &Path, event_bytes: usize) -> Self {
+        crate::ensure_sibling_binaries();
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
@@ -39,6 +40,7 @@ impl Runtime {
     }
 
     fn with_limit(state: &Path, limit: usize) -> Self {
+        crate::ensure_sibling_binaries();
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)
@@ -92,6 +94,7 @@ impl FixtureState {
 }
 
 fn fixture_state() -> FixtureState {
+    crate::ensure_sibling_binaries();
     let sandbox = tempfile::Builder::new()
         .prefix("lyrel-runtime-test-")
         .tempdir()

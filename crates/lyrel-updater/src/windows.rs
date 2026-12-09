@@ -849,7 +849,7 @@ fn install_inner(plan: &InstallPlan, completion: Completion) -> Result<(), Strin
 
     log_line(
         &plan.log,
-        "requesting Next runtime planned handover (keeping live lyrel-holder processes running)",
+        "requesting Lyrel runtime planned handover (keeping live lyrel-holder processes running)",
     );
     // From here until the relaunch, a `lyrel` CLI call or a manual launch
     // must not spawn a competing runtime while Setup is replacing files.
@@ -1591,7 +1591,7 @@ fn install_portable_inner(plan: &PortableInstallPlan) -> Result<(), String> {
 
     log_line(
         &plan.log,
-        "requesting Next runtime planned handover before replacing portable files",
+        "requesting Lyrel runtime planned handover before replacing portable files",
     );
     // Held for the whole replacement, exactly as in `install`.
     hold_update_guard();

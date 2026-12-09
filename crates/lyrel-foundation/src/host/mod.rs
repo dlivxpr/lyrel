@@ -844,7 +844,7 @@ pub trait Host: Send + Sync + 'static {
     }
 
     /// Whether this Host represents a full machine (local or remote
-    /// lyrel-server) rather than a pane-scoped adapter such as `SftpHost`.
+    /// lyrel-runtime) rather than a pane-scoped adapter such as `SftpHost`.
     fn is_machine_host(&self) -> bool {
         true
     }

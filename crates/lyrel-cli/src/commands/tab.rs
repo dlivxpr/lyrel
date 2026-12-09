@@ -1,4 +1,4 @@
-//! `tab` subcommand converged onto Next v4 `block` / `layout` semantics.
+//! `tab` subcommand converged onto Lyrel runtime `block` / `layout` semantics.
 
 use std::path::Path;
 

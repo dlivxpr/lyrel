@@ -37,7 +37,7 @@ fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo provides the target OS");
     assert!(
         matches!(target_os.as_str(), "windows" | "macos"),
-        "lyrel desktop supports Windows and macOS only; for Linux use cargo build --workspace --exclude lyrel (lyrel-core, lyrel-server and lyrel-cli remain supported)"
+        "lyrel desktop supports Windows and macOS only; for Linux build headless packages (lyrel-runtime, lyrel-holder, lyrel-cli) by excluding desktop crates"
     );
     if target_os == "macos" {
         // Keep the desktop runtime floor independent of the SDK selected for Fast.

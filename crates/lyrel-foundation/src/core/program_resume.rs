@@ -2,7 +2,7 @@
 //! declarative TOML trust rules, and diagnostic redaction.
 //!
 //! This module is GPUI-free and pure value/policy logic so `lyrel-protocol`,
-//! `lyrel-core`, `lyrel-server`, and `lyrel-cli` share one authoritative
+//! `lyrel-core`, `lyrel-runtime`, and `lyrel-cli` share one authoritative
 //! contract without pulling PTY or Tokio dependencies into the protocol crate.
 //!
 //! Security model:

@@ -337,7 +337,7 @@ fn store_root<H: Host + ?Sized>(
         .ok_or_else(|| {
             failure(
                 SessionErrorKind::Directory,
-                "Antigravity history requires the owning Host's home directory; this Host did not report one (update lyrel-server if it predates agent-environment)",
+                "Antigravity history requires the owning Host's home directory; this Host did not report one (upgrade lyrel-runtime if it predates agent-environment)",
             )
         })?;
     if !host.is_absolute(&home) {

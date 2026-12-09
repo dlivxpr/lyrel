@@ -1,6 +1,6 @@
 //! Controlled stdio child-process channel for [`super::Host`] (ADR-0003).
 //!
-//! Both `LocalHost` and `RemoteHost` (over `lyrel-server` control v25+) expose
+//! Both `LocalHost` and `RemoteHost` (over `lyrel-runtime` control v25+) expose
 //! the same bidirectional stdio handle so consumers such as `LspClient` can
 //! spawn and manage language servers identically on local and remote hosts.
 

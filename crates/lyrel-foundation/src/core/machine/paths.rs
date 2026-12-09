@@ -133,12 +133,12 @@ fn adopt_into(current: Option<&Path>, legacy: Option<&Path>, machines_instance: 
 /// out from under the first — this bug wearing a different hat, the primary
 /// coming up owning nothing and every workspace with no window on it gone. It
 /// would also fire in our own test suite, where `routed_pane` and friends
-/// launch a real `lyrel-server --config-dir <TempDir>` under the developer's own
+/// launch a real `lyrel-runtime --config-dir <TempDir>` under the developer's own
 /// `HOME`: a start-order rule moves the developer's real `machine.json` into a
 /// scratch directory and deletes it with the `TempDir`.
 ///
 /// Counting `$LYREL_CONFIG_DIR` as the machine's is what keeps remote hosts
-/// upgrading: a remote `lyrel-server` is launched with no `--config-dir` and
+/// upgrading: a remote `lyrel-runtime` is launched with no `--config-dir` and
 /// finds its config directory exactly this way (see
 /// `daemon::remote_link::remote_control_socket`), so a rule written against
 /// `$HOME` alone would strand the tree on every box that names one.

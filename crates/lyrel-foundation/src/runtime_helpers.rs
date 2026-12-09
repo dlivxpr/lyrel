@@ -108,7 +108,7 @@ fn resolve_in_runtime_root<T>(
         }
     }
 
-    probe(&root)
+    None
 }
 
 /// Resolves `(lyrel-runtime, lyrel-holder)` under `<install_dir>/runtime/`.
@@ -118,7 +118,6 @@ fn resolve_in_runtime_root<T>(
 ///    when `preferred_version` is provided and contains both executables.
 /// 2. Highest versioned subdirectory under `<install_dir>/runtime/` that
 ///    contains both executables (semver-aware ordering with lexicographic tie-break).
-/// 3. Flat `<install_dir>/runtime/` fallback.
 pub fn resolve_helpers(
     install_dir: &Path,
     preferred_version: Option<&str>,
@@ -133,7 +132,7 @@ pub fn resolve_helpers(
 }
 
 /// Resolves `lyrel-runtime` under `<install_dir>/runtime/`, preferring
-/// `preferred_version`, then the highest versioned directory, then flat.
+/// `preferred_version`, then the highest versioned directory.
 pub fn resolve_runtime(install_dir: &Path, preferred_version: Option<&str>) -> Option<PathBuf> {
     let runtime_name = bin_name(RUNTIME_BIN);
     resolve_in_runtime_root(install_dir, preferred_version, |dir| {
@@ -286,23 +285,12 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_flat_directory_during_transition() {
+    fn ignores_unversioned_flat_binaries_in_runtime_root() {
         let root = tempfile::tempdir().unwrap();
         write_helper_pair(&runtime_helpers_root(root.path()));
 
-        let (rt, holder) = resolve_helpers(root.path(), Some("0.6.0")).unwrap();
-        assert_eq!(
-            rt,
-            runtime_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
-        );
-        assert_eq!(
-            holder,
-            runtime_helpers_root(root.path()).join(bin_name(HOLDER_BIN))
-        );
-        assert_eq!(
-            resolve_runtime(root.path(), Some("0.6.0")).unwrap(),
-            runtime_helpers_root(root.path()).join(bin_name(RUNTIME_BIN))
-        );
+        assert!(resolve_helpers(root.path(), Some("0.6.0")).is_none());
+        assert!(resolve_runtime(root.path(), Some("0.6.0")).is_none());
     }
 
     #[test]

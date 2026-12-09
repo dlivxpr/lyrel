@@ -3,7 +3,7 @@
 //! `lyrel-foundation` sits below L1 kernel crates (`lyrel-runtime`,
 //! `lyrel-sftp`) and L2/desktop crates (`lyrel-ui-base`, `lyrel-host`,
 //! `lyrel-workbench-editor`, `lyrel-insights`). It has zero dependency on
-//! `lyrel-protocol`, `lyrel-core`, `lyrel-server`, `lyrel-terminal`, L1 kernel
+//! `lyrel-protocol`, `lyrel-core`, `lyrel-runtime`, `lyrel-terminal`, L1 kernel
 //! crates, or GPUI.
 
 pub mod asset;

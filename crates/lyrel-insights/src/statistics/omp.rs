@@ -22,7 +22,7 @@ pub fn discover_omp(host: &dyn Host, launch: &HashMap<String, String>) -> io::Re
     .ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "selected Host does not report home; upgrade lyrel-server",
+            "selected Host does not report home; upgrade lyrel-runtime",
         )
     })?;
     let target = HookTarget::remote(host, home.into()).with_launch_commands(launch);

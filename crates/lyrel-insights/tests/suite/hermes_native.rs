@@ -112,7 +112,7 @@ fn native_hermes_statistics_marks_502_session_history_as_windowed() {
 }
 
 #[test]
-#[ignore = "requires isolated Next runtime state dir, official native Hermes launcher and seeded work profile in LYREL_HERMES_NEXT_*"]
+#[ignore = "requires isolated Lyrel runtime state dir, official native Hermes launcher and seeded work profile in LYREL_HERMES_NEXT_*"]
 fn native_hermes_statistics_real_ssh_host_preserves_profile_and_disconnects() {
     let state_dir = PathBuf::from(std::env::var("LYREL_HERMES_NEXT_STATE").unwrap());
     let home = std::env::var("LYREL_HERMES_SSH_HOME").unwrap();

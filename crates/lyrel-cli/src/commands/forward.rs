@@ -208,7 +208,7 @@ fn share(
         anyhow::anyhow!("forward share requires a localhost port or loopback URL")
     })?;
 
-    // Ensure the Next runtime is reachable on the target machine.
+    // Ensure the Lyrel runtime is reachable on the target machine.
     let mut client =
         runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let status = client.runtime_status()?;

@@ -98,7 +98,7 @@ pub struct ApiCatalog {
     pub methods: Vec<MethodDescriptor>,
 }
 
-/// Single-table macro declaring all Next runtime RPC methods, capabilities,
+/// Single-table macro declaring all Lyrel runtime RPC methods, capabilities,
 /// permission scopes, `op_id` idempotency metadata, and JSON schemas.
 #[macro_export]
 macro_rules! methods {
@@ -132,7 +132,7 @@ macro_rules! methods {
 
 methods! {
     "api.list" => {
-        summary: "List live Next runtime methods, capabilities, permission scopes, and idempotency metadata",
+        summary: "List live Lyrel runtime methods, capabilities, permission scopes, and idempotency metadata",
         capabilities: ["v3", "api"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
@@ -152,7 +152,7 @@ methods! {
         }),
     },
     "api.describe" => {
-        summary: "Describe a single Next runtime method with its capabilities, permissions, idempotency, and JSON schemas",
+        summary: "Describe a single Lyrel runtime method with its capabilities, permissions, idempotency, and JSON schemas",
         capabilities: ["v3", "api"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
