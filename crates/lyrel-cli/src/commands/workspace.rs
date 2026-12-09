@@ -25,7 +25,6 @@ pub(super) fn execute(
         WsCmd::Ls => ws_ls(runtime_dir, machine, cfg),
         WsCmd::Tree { ws } => ws_tree(ws.as_deref(), runtime_dir, machine, ctx),
         WsCmd::New { name } => ws_new(name, runtime_dir, machine, cfg),
-        WsCmd::Rename { ws, name } => ws_rename(&ws, &name, runtime_dir, machine, cfg),
         WsCmd::Stop { ws } => ws_stop(&ws, runtime_dir, machine, cfg),
         WsCmd::Rm { ws } => ws_rm(&ws, runtime_dir, machine, cfg),
         WsCmd::Attach { ws } => ws_attach(&ws, runtime_dir, machine, cfg),
@@ -176,21 +175,6 @@ pub(super) fn new_workspace(
             "opened": opened_in_gui,
             "receipt": receipt,
         }),
-    )
-}
-
-fn ws_rename(
-    ws: &str,
-    name: &str,
-    runtime_dir: Option<&Path>,
-    machine: Option<&str>,
-    config_dir: Option<&str>,
-) -> Result<Outcome> {
-    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
-    let ws_id = runtime_client::resolve_workspace_id(&mut client, Some(ws), None)?;
-    report(
-        format!("workspace {ws_id} label noted as '{name}'"),
-        json!({ "workspace_id": ws_id, "name": name }),
     )
 }
 

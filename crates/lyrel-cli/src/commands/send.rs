@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use lyrel_wire::agent::SendMode;
 use uuid::Uuid;
 
@@ -39,6 +39,12 @@ pub(super) fn send(
             (Some(first), None) => {
                 if Uuid::parse_str(first.trim()).is_ok() {
                     (Some(first.as_str()), String::new())
+                } else if first.trim_start().starts_with('%') {
+                    // Retired one-generation pane addresses must never fall
+                    // through to "text into my own Inbox" (ADR-0016).
+                    bail!(
+                        "'{first}' is a retired % pane address — pass the target Block UUID instead"
+                    );
                 } else {
                     (None, first.clone())
                 }
@@ -57,26 +63,75 @@ pub(super) fn send(
         })
         .transpose()?;
 
-    let mode = if args.inject_pty
+    // `--key` and `--paste` deliver real terminal input, so they run strictly
+    // through fail-closed PTY injection (ADR-0011): unauthorized means an
+    // error, never a silent empty Inbox delivery.
+    let key_payload: Vec<u8> = args
+        .keys
+        .iter()
+        .flat_map(|key| key.bytes.iter().copied())
+        .collect();
+    let inject_bytes = if !key_payload.is_empty() || args.paste {
+        let mut bytes = Vec::new();
+        if args.paste && !text.is_empty() {
+            bytes.extend_from_slice(&lyrel_foundation::core::paste::paste_bytes(
+                text.as_bytes(),
+                true,
+            ));
+        } else {
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        if args.enter {
+            bytes.push(b'\r');
+        }
+        bytes.extend_from_slice(&key_payload);
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let (text, mode) = if let Some(bytes) = inject_bytes {
+        (
+            String::from_utf8_lossy(&bytes).into_owned(),
+            SendMode::InjectPty {
+                // Keys and paste carry their own framing; nothing here submits.
+                submit: false,
+                token: args.pty_token.clone(),
+                confirm_id,
+                draft_wait_ms: None,
+                draft_wait_timeout_ms: None,
+                allow_alt_screen: false,
+            },
+        )
+    } else if args.inject_pty
         || args.pty_token.is_some()
         || confirm_id.is_some()
         || (submit && !args.draft)
     {
-        SendMode::InjectPty {
-            submit,
-            token: args.pty_token.clone(),
-            confirm_id,
-            draft_wait_ms: args.draft_wait_ms,
-            draft_wait_timeout_ms: None,
-            allow_alt_screen: args.allow_alt_screen,
-        }
+        (
+            text,
+            SendMode::InjectPty {
+                submit,
+                token: args.pty_token.clone(),
+                confirm_id,
+                draft_wait_ms: args.draft_wait_ms,
+                draft_wait_timeout_ms: None,
+                allow_alt_screen: args.allow_alt_screen,
+            },
+        )
     } else if args.draft {
-        SendMode::Draft { submit }
+        (
+            text,
+            SendMode::Draft { submit },
+        )
     } else {
-        SendMode::Inbox {
-            kind: args.kind.clone(),
-            metadata: None,
-        }
+        (
+            text,
+            SendMode::Inbox {
+                kind: args.kind.clone(),
+                metadata: None,
+            },
+        )
     };
 
     let outcome = client.agent_send(block_id, text, mode)?;

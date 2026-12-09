@@ -42,15 +42,15 @@ lyrel inbox ack --up-to <MSG_ID> --json
 
 `lyrel-runtime` 按 **`osc7501 > hook > osc133`** 优先级裁决每个块的活跃状态，并精确区分进程退出（`process_exited`）、单轮结束（`turn_completed`）、块关闭（`block_closed`）与终端休眠（`terminal_hibernated`）。
 
-配合 `--changed` 标志时，`lyrel wait` 跟踪状态与活动代次游标，避免把上一轮残留的 `done` 或 `waiting` 误判为本轮完成：
+`lyrel wait` 以原子事件游标衔接多轮等待：每轮返回的 `cursor` 是下一轮的 `--since-cursor` 起点，事件既不重复也不遗漏：
 
 ```bash
-# 仅在相对首次采样发生变化后，等待进入 waiting 或 done
-lyrel wait %42 --until waiting,done --changed --timeout 600 --json
+# 等待单轮结束；用上一轮返回的游标作起点，区分本轮与上一轮残留
+lyrel wait "$LYREL_BLOCK_ID" --filter turn_completed --since-cursor "$CURSOR" --timeout 600 --json
 ```
 
-- 匹配返回退出码 `0`；超时返回 `124`；窗格提前退出或无法判断空闲返回 `1` 并附带 `status` 与诊断字段。
-- 详细状态矩阵与示例见[智能体编排](/agents/orchestration/)与[命令参考](/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms)。
+- 匹配返回退出码 `0`；超时返回 `124`（无论是否传入 `--since-cursor`）；省略 `--timeout` 时无限等待，由客户端按 5 秒原子切片衔接，不会触发传输超时。
+- 详细事件矩阵与示例见[智能体编排](/agents/orchestration/)与[命令参考](/cli/reference/#lyrel-wait-pane---since-cursor---filter-event---timeout-secs)。
 
 <a id="four-scope-mcp"></a>
 ## 四重最小权限 `lyrel mcp`（零端口 stdio 服务）
@@ -63,7 +63,7 @@ lyrel wait %42 --until waiting,done --changed --timeout 600 --json
 |---|---|---|
 | `read_status` | **默认开启** | 查询工作区、块列表、进程树、收件箱只读窥视与只读 Git 子命令 |
 | `deliver_inbox` | **默认开启** | 向目标 Block 收件箱投递结构化消息及显式 `ack` |
-| `mutate_workspace` | 默认关闭 | 拆分／移动／关闭块、写文件、写操作 Git 子命令与补丁审批 |
+| `mutate_workspace` | 默认关闭 | 拆分／移动／关闭／更新块、调整分屏比例、写文件与写操作 Git 子命令（不含 `patch.apply`，见下） |
 | `inject_pty` | 默认关闭 | 向 PTY 写入文本／按键、授权 PTY 令牌及带外部命令参数的 Git 调用 |
 
 ```bash
@@ -75,6 +75,8 @@ lyrel mcp --scopes read_status,deliver_inbox,mutate_workspace
 ```
 
 当 MCP 客户端调用超出当前作用域的方法时，服务端直接返回 JSON-RPC 错误码 **`-32001`**，并在 `data` 中附带 `code: "PermissionDenied"`、`method` 与 `required_scope`，方便智能体清晰地向用户请求授权或改走收件箱路径。
+
+此外，`patch.apply`（补丁审批卡执行）**不在** `lyrel mcp` 暴露面内：`METHODS` 表中的 `mcp_exposed` 元数据把它排除在 `tools/list` 之外，直接调用返回 `data.code = "NotMcpExposed"`。布局授权的外部 Agent 因此永远无法绕过 ADR-0012 人类审批卡直接落盘（ADR-0016）；桌面端 Patch Approval Card 与 `lyrel api` 不受影响。控制连接超时或断开时，`lyrel mcp` 自动重建连接并重放会话作用域（绝不静默上浮授权）。
 
 <Aside type="tip">
   搭配内置[智能体技能](/cli/agent-skill/)使用时，智能体会优先通过 `lyrel api list --json` 自发现可用方法与所需作用域，再按「收件箱 → 块操作 → 受控 PTY」顺序安全协作。

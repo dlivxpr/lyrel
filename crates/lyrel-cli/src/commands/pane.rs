@@ -5,7 +5,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
-use lyrel_wire::workspace::{Axis, Block, WorkspaceMutation, WorkspaceOp};
+use lyrel_wire::workspace::{Axis, Block, LayoutNode, WorkspaceMutation, WorkspaceOp};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -105,23 +105,29 @@ pub(super) fn pane_split(
 ) -> Result<Outcome> {
     let mut client =
         runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
-    let anchor = args
-        .target
-        .as_deref()
-        .and_then(|s| Uuid::parse_str(s.trim().trim_start_matches('%')).ok())
-        .or_else(|| runtime_client::resolve_block_id(None).ok());
+    // Strict target: a retired `%42` pane address is an error, never a silent
+    // fallback to another workspace (ADR-0016).
+    let anchor = match args.target.as_deref() {
+        Some(raw) => Some(runtime_client::resolve_block_id(Some(raw))?),
+        None => runtime_client::resolve_block_id(None).ok(),
+    };
 
-    let (ws_id, expected_rev) = if let Some(anchor_id) = anchor {
+    let (ws_id, expected_rev, anchor_path) = if let Some(anchor_id) = anchor {
         let mut found = None;
         for ws in client.list_workspaces()? {
             let layout = client.workspace_snapshot(ws.workspace_id)?;
             if layout.blocks.contains_key(&anchor_id) {
-                found = Some((ws.workspace_id, layout.layout_rev));
+                let mut path = Vec::new();
+                let in_root = layout
+                    .root
+                    .as_ref()
+                    .is_some_and(|root| split_path_to(root, anchor_id, &mut path));
+                found = Some((ws.workspace_id, layout.layout_rev, in_root.then_some(path)));
                 break;
             }
         }
         match found {
-            Some(pair) => pair,
+            Some(triple) => triple,
             None => bail!("anchor block {anchor_id} not found in any workspace"),
         }
     } else {
@@ -131,7 +137,7 @@ pub(super) fn pane_split(
             .workspace_snapshot(ws_id)
             .map(|l| l.layout_rev)
             .unwrap_or(0);
-        (ws_id, rev)
+        (ws_id, rev, None)
     };
 
     let launch = Launch {
@@ -165,8 +171,37 @@ pub(super) fn pane_split(
             first: false,
         },
     })?;
+    // The new split node sits exactly where the anchor leaf was, so the
+    // anchor's former path now addresses the split: honor --ratio with one
+    // idempotent-keyed resize op.
+    let ratio_receipt = match anchor_path {
+        Some(path) => Some(client.mutate_workspace(WorkspaceMutation {
+            workspace_id: ws_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: receipt.layout_rev,
+            operation: WorkspaceOp::ResizeSplit {
+                path,
+                ratio_bps: u16::try_from(args.ratio).expect("clap range keeps ratio within u16"),
+            },
+        })?),
+        None => None,
+    };
+    if let Some(resize) = &ratio_receipt {
+        return report(
+            new_block_id.to_string(),
+            json!({
+                "workspace_id": ws_id,
+                "block_id": new_block_id,
+                "anchor": anchor,
+                "axis": if args.vertical { "vertical" } else { "horizontal" },
+                "ratio_bps": args.ratio,
+                "terminal": terminal,
+                "receipt": resize,
+            }),
+        );
+    }
     report(
-        format!("split workspace {ws_id} with new block {new_block_id}"),
+        new_block_id.to_string(),
         json!({
             "workspace_id": ws_id,
             "block_id": new_block_id,
@@ -176,6 +211,27 @@ pub(super) fn pane_split(
             "receipt": receipt,
         }),
     )
+}
+
+/// DFS for the split-path addressing the node that holds `target`: `false`
+/// selects `first`, `true` selects `second` at every split on the way down.
+fn split_path_to(node: &LayoutNode, target: Uuid, path: &mut Vec<bool>) -> bool {
+    match node {
+        LayoutNode::Leaf { block_id } => *block_id == target,
+        LayoutNode::Split { first, second, .. } => {
+            path.push(false);
+            if split_path_to(first, target, path) {
+                return true;
+            }
+            path.pop();
+            path.push(true);
+            if split_path_to(second, target, path) {
+                return true;
+            }
+            path.pop();
+            false
+        }
+    }
 }
 
 fn pane_close(

@@ -85,13 +85,13 @@ lyrel run -- cargo test
 lyrel run --keep --ws "$LYREL_WS" --wait=false -- npm run dev
 
 # 在已有空闲 shell 窗格中执行一行命令（依赖 OSC 133；若受门控则传入 --pty-token）
-lyrel exec "$PANE" --timeout 900 --pty-token "$TOKEN" -- 'cargo test --locked'
+lyrel exec "$LYREL_BLOCK_ID" --timeout 900 --pty-token "$TOKEN" -- 'cargo test --locked'
 
 # 向自己创建的窗格发送文本/按键，并用 wait + capture 观察进展
-PANE=$(lyrel split --v)
-lyrel send "$PANE" 'npm run dev' --enter
-lyrel wait "$PANE" --until waiting,done,free --changed --timeout 900 --json
-lyrel capture "$PANE" --plain --scrollback --tail 30
+BLOCK=$(lyrel split --v)
+lyrel send "$BLOCK" 'npm run dev' --enter --pty-token "$TOKEN"
+lyrel wait "$BLOCK" --filter turn_completed --timeout 900 --json
+lyrel capture "$BLOCK" --scrollback --tail 30
 ```
 
 ---
@@ -101,11 +101,11 @@ lyrel capture "$PANE" --plain --scrollback --tail 30
 | 形式 | 含义 | 稳定性 |
 |---|---|---|
 | `<Block UUID>` | 工作区画布中的不可复用 `Block` 标识（`$LYREL_BLOCK_ID`） | 稳定——永不复用 |
-| `%42` | 终端窗格地址（`$LYREL_PANE`） | 稳定——整个生命周期不变 |
 | `@<tab UUID>` / `@7` | 标签页 UUID 或整机树序编号 | UUID 稳定；`@N` 会随增删变化，须即时解析 |
 | `api` / 唯一前缀 / 完整 UUID | 工作区名称或 ID（`$LYREL_WS`） | 跨步骤保存完整 UUID |
 
-- 在 Lyrel 终端内部，`LYREL_BLOCK_ID`、`LYREL_PANE`、`LYREL_WS`、`LYREL_CONFIG_DIR`（及可选 `LYREL_RUNTIME_STATE_DIR`）自动注入；显式参数优先于环境变量。
+- 已退役的 `%42` 窗格地址**不再被接受**：`send`、`pane split` 等命令遇到 `%` 前缀目标会直接报错，请一律改用 Block UUID。
+- 在 Lyrel 终端内部，`LYREL_BLOCK_ID`、`LYREL_WS`、`LYREL_CONFIG_DIR`（及可选 `LYREL_RUNTIME_STATE_DIR`）自动注入；显式参数优先于环境变量。
 - 跨机器操作使用 `-m <MACHINE>`（完整连接键如 `me@devbox:22` 或主机名），经本机 `lyrel-runtime` 既有链路路由，忽略本机上下文环境变量，所有目标须显式传参。CLI 不主动建立新 SSH 连接。
 
 ---
@@ -118,8 +118,10 @@ lyrel capture "$PANE" --plain --scrollback --tail 30
 |---|---|---|
 | `read_status` | `api.list/describe`、`terminal.list`、`workspace.list/snapshot/receipt`、`inbox.read`、`agent.list/wait/resume_status`、只读 Git 查询 | 是 |
 | `deliver_inbox` | `inbox.deliver`、`inbox.ack`、`agent.send`（草稿/收件箱模式）、`agent.hook` | 是 |
-| `mutate_workspace` | `terminal.open`、`workspace.split/move/close/update/resize`、`patch.apply`、写盘与变更类 Git 操作 | 否（需显式授予） |
+| `mutate_workspace` | `terminal.open`、`workspace.split/move/close/update/resize`、写盘与变更类 Git 操作 | 否（需显式授予） |
 | `inject_pty` | 向未协商草稿输入的普通终端注入原始按键、`agent.pty_token.grant/revoke`、`agent.pty_confirm.respond` | 否（需显式授予或交互确认） |
+
+> `patch.apply`（补丁审批卡执行）**不在** `lyrel mcp` 暴露面内：它在 `METHODS` 中保留给桌面端 Patch Approval Card 与 `lyrel api`，MCP 直接调用会被 `NotMcpExposed` 拒绝——布局授权的外部 Agent 因此永远无法绕过人类审批直接落盘（ADR-0016）。
 
 当调用超出当前连接作用域时，MCP 返回 JSON-RPC 错误码 `-32001` 且 `data.code == "PermissionDenied"`（并指明 `required_scope`）；CLI 以非零退出码退出并在 stderr 报告缺失的作用域或 `pty-token`。遇到权限拒绝时：
 

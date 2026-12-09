@@ -42,15 +42,15 @@ A single keystroke (`Enter` or `y`) inside an active terminal can trigger irreve
 
 `lyrel-runtime` arbitrates per-block activity with **`osc7501 > hook > osc133`** precedence and distinguishes `process_exited`, `turn_completed`, `block_closed`, and `terminal_hibernated` transitions.
 
-With `--changed`, `lyrel wait` tracks the `(status, activity)` generation cursor so a stale `done` or `waiting` state from a previous turn is never mistaken for the current turn's completion:
+`lyrel wait` chains rounds through an atomic event cursor: the `cursor` each wait returns is the next round's `--since-cursor` starting point, so events are neither repeated nor missed:
 
 ```bash
-# Wait for waiting or done only after state/activity advances past the initial sample
-lyrel wait %42 --until waiting,done --changed --timeout 600 --json
+# Wait for the turn to complete; start from the previous cursor to separate rounds
+lyrel wait "$LYREL_BLOCK_ID" --filter turn_completed --since-cursor "$CURSOR" --timeout 600 --json
 ```
 
-- Exit code `0` means a requested state matched; `124` means timeout; `1` reports early pane exit or indeterminable idle state along with structured JSON diagnostics.
-- See [Agent Orchestration](/en/agents/orchestration/) and the [CLI Reference](/en/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms) for the full state table.
+- Exit code `0` on a matching event; `124` on timeout (with or without `--since-cursor`). Omitting `--timeout` waits indefinitely; the client chains 5-second atomic slices, so the transport reply timeout is never hit.
+- See [Agent Orchestration](/en/agents/orchestration/) and the [CLI Reference](/en/cli/reference/#lyrel-wait-pane---since-cursor---filter-event---timeout-secs) for the full event matrix.
 
 <a id="four-scope-mcp"></a>
 ## Four-Scope Least-Privilege `lyrel mcp` (Zero-Port stdio Server)
@@ -63,7 +63,7 @@ Immediately upon connecting, `lyrel mcp` sends `restrict_scopes` so both the cli
 |---|---|---|
 | `read_status` | **Enabled** | Inspect workspaces, blocks, process trees, inbox peek, and read-only Git subcommands |
 | `deliver_inbox` | **Enabled** | Deliver structured messages to a Block's inbox and submit explicit `ack` |
-| `mutate_workspace` | Disabled | Split/move/close blocks, file writes, mutating Git subcommands, and patch approvals |
+| `mutate_workspace` | Disabled | Split/move/close/update blocks, resize splits, file writes, and mutating Git subcommands (`patch.apply` excluded—see below) |
 | `inject_pty` | Disabled | Write text/keys to a PTY, manage PTY tokens, and Git invocations with command-executing flags |
 
 ```bash
@@ -75,6 +75,8 @@ lyrel mcp --scopes read_status,deliver_inbox,mutate_workspace
 ```
 
 Any call outside the granted scopes fails with JSON-RPC error **`-32001`** and `data.code = "PermissionDenied"` (including `method` and `required_scope`), allowing agents to fall back to inbox delivery or ask the user for explicit authorization.
+
+In addition, `patch.apply` (Patch Approval Card execution) is **not** part of the `lyrel mcp` surface: the `mcp_exposed` metadata in the `METHODS` table keeps it out of `tools/list`, and a direct call receives `data.code = "NotMcpExposed"`. A layout-authorized external agent can therefore never bypass the ADR-0012 human approval card and write to the repository directly (ADR-0016); desktop Patch Approval Cards and `lyrel api` are unaffected. After a control-channel timeout or dropped connection, `lyrel mcp` transparently reconnects and re-applies the session's scopes (never silently widening authorization).
 
 <Aside type="tip">
   Paired with the bundled [Agent Skill](/en/cli/agent-skill/), agents discover live contracts via `lyrel api list --json` first and follow the safe **Inbox → Block → Scope-Gated PTY** workflow.
