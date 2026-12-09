@@ -239,11 +239,13 @@ JSON (no target): `{"terminals":[{"id","generation"}]}`; with a target: `{"targe
 <a id="lyrel-agents"></a>
 ### `lyrel agents`
 
-Lists every Block tracked by the runtime. Table:
+Lists every active Block tracked by the runtime (closed Blocks are hidden by
+default; pass `--all` to include the bounded closed-block tombstones the daemon
+retains briefly for recent `wait` observers). Table:
 `BLOCK AGENT STATUS FOR MESSAGE`, with status one of `idle` / `working` / `waiting` /
 `done`. `FOR` is how long the state has held continuously (e.g. `45s`, `3m`, `2h`, `4d`);
 when an old server provides no timestamp it shows `-` rather than treating the state as just entered.
-JSON: `{"agents":[...]}`, where each entry's `state.since_ms` is the Unix millisecond timestamp on the daemon clock when the state was entered;
+JSON: `{"agents":[...]}` (or `lyrel mcp agent.list` with `"all": true`), where each entry's `state.since_ms` is the Unix-millisecond timestamp on the daemon clock when the state was entered;
 the field may be absent, and when the remote clock runs ahead the displayed duration floors at zero. Repeated events with the same state do not reset the duration.
 When an agent's status hooks are missing or outdated, a `"diagnostics"` array is attached as well.
 The table gained the `FOR` column, so scripts parsing by fixed column positions need updating; automation should prefer `--json`.

@@ -6,6 +6,7 @@ mod managed_ssh_and_scopes;
 mod native_ssh;
 mod protocol_compat;
 mod push_and_geometry;
+mod state_bounds;
 mod surface_and_patch_approval;
 mod tsp_v1_interop;
 mod workspace_and_api;

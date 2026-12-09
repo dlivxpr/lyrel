@@ -589,14 +589,16 @@ methods! {
         }),
     },
     "agent.list" => {
-        summary: "List unified lifecycle snapshots for all tracked Blocks in this runtime",
+        summary: "List unified lifecycle snapshots for tracked Blocks in this runtime (active by default; pass all=true to include bounded closed tombstones)",
         capabilities: ["v3", "agent", "wait"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
         mcp: true,
         params: json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "all": { "type": "boolean", "description": "include retained closed-block tombstones (default false)" }
+            },
             "additionalProperties": false
         }),
         result: json!({
@@ -774,7 +776,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         Command::Agent(req) => match req {
             AgentRequest::InboxRead { .. } => "inbox.read",
             AgentRequest::Wait { .. } => "agent.wait",
-            AgentRequest::ListAgents => "agent.list",
+            AgentRequest::ListAgents { .. } => "agent.list",
             AgentRequest::ResumeStatus { .. } => "agent.resume_status",
             AgentRequest::ReadEditableDraft { .. } => "inbox.read",
             AgentRequest::InboxDeliver { .. } => "inbox.deliver",

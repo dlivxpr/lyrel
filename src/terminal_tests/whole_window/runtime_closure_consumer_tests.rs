@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{AppContext as _, TestAppContext};
 use lyrel_client::PushClient;
@@ -222,7 +222,9 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
         })
         .unwrap();
 
-    // Now open a real terminal in lyrel-runtime, commit root + split block, and verify roaming to win_b.
+    // Now open a real terminal in lyrel-runtime, commit the root block through
+    // the runtime authority, and start the roaming actor so GUI splits submit
+    // asynchronously like a production tab.
     let mut client = PushClient::connect(&state_dir).unwrap();
     let opened = match client
         .request(ClientRequest::Open(Launch {
@@ -240,6 +242,22 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
         other => panic!("expected Opened, got {other:?}"),
     };
 
+    let r1 = client
+        .mutate_workspace(WorkspaceMutation {
+            workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: 0,
+            operation: WorkspaceOp::SplitBlock {
+                anchor: None,
+                axis: Axis::Horizontal,
+                first: false,
+                new_block_id: init_block_id,
+                block: Block::Terminal { terminal: opened },
+            },
+        })
+        .unwrap();
+    assert_eq!(r1.outcome, ReceiptOutcome::Applied);
+
     let sample = sandbox.path().join("roam.rs");
     lyrel_host::local::shared()
         .write_file(&sample, b"pub fn roamed() {}\n")
@@ -247,36 +265,40 @@ fn whole_window_runtime_roaming_bootstrap_split_and_tab_persistence(cx: &mut Tes
 
     win_a
         .update(cx, |ws, window, cx| {
-            let r1 = ws
-                .submit_mutation(
-                    WorkspaceMutation {
-                        workspace_id,
-                        op_id: Uuid::new_v4(),
-                        expected_layout_rev: 0,
-                        operation: WorkspaceOp::SplitBlock {
-                            anchor: None,
-                            axis: Axis::Horizontal,
-                            first: false,
-                            new_block_id: init_block_id,
-                            block: Block::Terminal { terminal: opened },
-                        },
-                    },
-                    window,
-                    cx,
-                )
-                .unwrap();
-            assert_eq!(r1.outcome, ReceiptOutcome::Applied);
-
-            // GUI split via open_local_path must mutate authoritative runtime layout_rev!
-            ws.open_local_path(sample.clone(), window, cx);
-            assert!(ws.layout().layout_rev >= 2);
-            assert_eq!(ws.views().len(), 2);
+            ws.apply_remote_layout(client.workspace_snapshot(workspace_id).unwrap(), window, cx);
+            ws.attach_actor(state_dir.clone(), window, cx);
         })
         .unwrap();
 
-    let snap = client.workspace_snapshot(workspace_id).unwrap();
+    // GUI split via open_local_path must reach the authoritative runtime via
+    // the roaming actor and roam to win_b.
+    win_a
+        .update(cx, |ws, window, cx| {
+            ws.open_local_path(sample.clone(), window, cx);
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let snap = loop {
+        cx.run_until_parked();
+        let snap = client.workspace_snapshot(workspace_id).unwrap();
+        if snap.blocks.len() == 2 {
+            break snap;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "open_local_path split did not reach the runtime"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(snap.layout_rev >= 2);
-    assert_eq!(snap.blocks.len(), 2);
+
+    win_a
+        .update(cx, |ws, window, cx| {
+            ws.apply_remote_layout(snap.clone(), window, cx);
+            assert_eq!(ws.layout().layout_rev, snap.layout_rev);
+            assert_eq!(ws.views().len(), 2);
+        })
+        .unwrap();
 
     win_b
         .update(cx, |ws, window, cx| {

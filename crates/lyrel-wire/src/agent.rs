@@ -377,7 +377,13 @@ pub enum AgentRequest {
         #[serde(default)]
         filter: Vec<WaitFilter>,
     },
-    ListAgents,
+    /// Lifecycle snapshots for tracked Blocks. Defaults to active Blocks only;
+    /// `include_closed` adds the bounded closed-block tombstones retained for
+    /// recent `wait(BlockClosed)` observers (#652).
+    ListAgents {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_closed: bool,
+    },
     ResumeStatus {
         terminal: Terminal,
     },

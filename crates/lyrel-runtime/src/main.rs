@@ -60,7 +60,7 @@ struct Runtime {
     workspace_seq: std::sync::atomic::AtomicU64,
     started_at: std::time::Instant,
     app_event_subscribers:
-        Mutex<HashMap<Uuid, std::sync::mpsc::Sender<lyrel_wire::push::WorkspaceEvent>>>,
+        Mutex<HashMap<Uuid, std::sync::mpsc::SyncSender<lyrel_wire::push::WorkspaceEvent>>>,
     agent: Arc<agent::AgentHub>,
     host_id: String,
     staged_bytes: AtomicUsize,
@@ -864,6 +864,9 @@ fn run() -> Result<()> {
     while !runtime.stopping.load(Ordering::Acquire) {
         if runtime.transferred.load(Ordering::Acquire) {
             if lock.is_some() {
+                // No workspace mutation may still be in flight when the new
+                // Runtime takes over the state directory.
+                runtime.workspaces.lock().unwrap().shutdown();
                 std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
                 drop(lock.take());
                 runtime.terminals.lock().unwrap().clear();
@@ -880,6 +883,9 @@ fn run() -> Result<()> {
     if lock.is_some() {
         std::fs::remove_file(runtime.root.join(PUSH_ENDPOINT))?;
     }
+    // Drain the sequential workspace persistence writer so acknowledged
+    // mutations are on disk before the daemon exits (#652).
+    runtime.workspaces.lock().unwrap().shutdown();
     Ok(())
 }
 

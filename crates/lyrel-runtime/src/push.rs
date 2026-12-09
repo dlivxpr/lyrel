@@ -23,7 +23,12 @@ use crate::streamed_save::Upload;
 use crate::{Runtime, View, continuity::FrameSource};
 
 const RETAINED_BYTES: u64 = 16 * 1024;
-const POLL: Duration = Duration::from_millis(1);
+/// Bounded `SubscribeAppEvents` backpressure capacity (#652).
+const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
+/// Active polling stays at 1 ms; an idle connection backs off exponentially to
+/// this ceiling and resets to 1 ms on any frame/event activity (#652).
+const ACTIVE_POLL: Duration = Duration::from_millis(1);
+const MAX_IDLE_POLL: Duration = Duration::from_millis(25);
 
 struct Entry {
     sequence: u64,
@@ -332,11 +337,15 @@ fn broadcast_app_event(runtime: &Arc<Runtime>, event: WorkspaceEvent) -> bool {
     let mut subs = runtime.app_event_subscribers.lock().unwrap();
     let mut delivered = 0usize;
     subs.retain(|_, tx| {
-        if tx.send(event.clone()).is_ok() {
-            delivered += 1;
-            true
-        } else {
-            false
+        // Bounded backpressure (#652): a stalled subscriber is disconnected on
+        // overflow instead of letting its channel grow without limit.
+        match tx.try_send(event.clone()) {
+            Ok(()) => {
+                delivered += 1;
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => false,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         }
     });
     delivered > 0
@@ -367,6 +376,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut workspace_seq: u64 = 0;
     let mut pending_workspace_events: VecDeque<WorkspaceEvent> = VecDeque::new();
     let mut app_events_rx: Option<Receiver<WorkspaceEvent>> = None;
+    let mut idle_poll = ACTIVE_POLL;
     struct AppEventGuard<'a> {
         runtime: &'a Arc<Runtime>,
         id: Uuid,
@@ -467,7 +477,8 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             reply = Some(Control::WorkspaceUnsubscribed { workspace_id });
                         }
                         Command::SubscribeAppEvents => {
-                            let (tx, rx) = std::sync::mpsc::channel();
+                            let (tx, rx) =
+                                std::sync::mpsc::sync_channel(APP_EVENT_CHANNEL_CAPACITY);
                             runtime.app_event_subscribers.lock().unwrap().insert(id, tx);
                             app_events_rx = Some(rx);
                             reply = Some(Control::AppEventsSubscribed);
@@ -1185,13 +1196,11 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             for snapshot in local.tsp.all_snapshots() {
                                 let bytes =
                                     serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
-                                pending_surface_frames.push_back(
-                                    SurfaceFrame::SnapshotAvailable {
-                                        surface_id: snapshot.id,
-                                        seq: snapshot.seq,
-                                        bytes,
-                                    },
-                                );
+                                pending_surface_frames.push_back(SurfaceFrame::SnapshotAvailable {
+                                    surface_id: snapshot.id,
+                                    seq: snapshot.seq,
+                                    bytes,
+                                });
                             }
                             known_surfaces = active.into_iter().collect();
                         } else {
@@ -1214,9 +1223,8 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 } else if let Some(snapshot) =
                                     local.tsp.surface_snapshot(&update.surface_id)
                                 {
-                                    let bytes = serde_json::to_vec(&snapshot)
-                                        .map(|v| v.len())
-                                        .unwrap_or(0);
+                                    let bytes =
+                                        serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
                                     pending_surface_frames.push_back(
                                         SurfaceFrame::SnapshotAvailable {
                                             surface_id: snapshot.id,
@@ -1272,7 +1280,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             }
         }
         if !progressed {
-            std::thread::sleep(POLL);
+            std::thread::sleep(idle_poll);
+            idle_poll = (idle_poll + idle_poll).min(MAX_IDLE_POLL);
+        } else {
+            idle_poll = ACTIVE_POLL;
         }
     }
 }

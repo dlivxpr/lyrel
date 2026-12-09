@@ -245,11 +245,12 @@ JSON（无目标）：`{"terminals":[{"id","generation"}]}`；带目标：`{"tar
 <a id="lyrel-agents"></a>
 ### `lyrel agents`
 
-列出所有正在运行已识别编程代理的窗格。表格：
+列出运行时跟踪的所有活跃 Block（默认隐藏已关闭 Block；传 `--all` 可一并列出
+daemon 为 `wait` 观察者短期保留的有界关闭墓碑）。表格：
 `PANE AGENT STATUS FOR MESSAGE`，状态为 `idle` / `working` / `waiting` /
 `done` 之一。`FOR` 表示连续保持该状态的时长（如 `45s`、`3m`、`2h`、`4d`）；
 旧服务器未提供时间戳时显示 `-`，不会当作刚刚进入状态。
-JSON：`{"agents":[...]}`，每项的 `state.since_ms` 为进入状态时 daemon 时钟的 Unix 毫秒数；
+JSON：`{"agents":[...]}`（`lyrel mcp agent.list` 对应参数 `"all": true`），每项的 `state.since_ms` 为进入状态时 daemon 时钟的 Unix 毫秒数；
 字段可缺省，远端时钟领先时显示的时长最低为零。重复同状态事件不重置时长。
 当代理的状态钩子缺失或过时时，还会附带 `"diagnostics"` 数组。
 表格新增 `FOR` 列，按固定列位置解析的脚本需要更新；自动化应优先使用 `--json`。

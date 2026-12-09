@@ -868,8 +868,11 @@ impl PushClient {
         }
     }
 
-    pub fn list_agents(&mut self) -> Result<Vec<BlockLifecycleSnapshot>> {
-        match self.agent_request(AgentRequest::ListAgents)? {
+    /// Lifecycle snapshots for tracked Blocks. Defaults to active Blocks only;
+    /// pass `include_closed` to also list the bounded retained closed
+    /// tombstones (#652).
+    pub fn list_agents(&mut self, include_closed: bool) -> Result<Vec<BlockLifecycleSnapshot>> {
+        match self.agent_request(AgentRequest::ListAgents { include_closed })? {
             AgentResponse::Agents { agents } => Ok(agents),
             _ => bail!("expected Agents response"),
         }

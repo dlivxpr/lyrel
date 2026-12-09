@@ -414,8 +414,15 @@ pub enum Command {
         target: Option<String>,
     },
 
-    #[command(about = "Every agent on this machine: running, waiting for a reply, idle")]
-    Agents,
+    #[command(
+        about = "Every agent on this machine: running, waiting for a reply, idle \
+                 (active Blocks by default; pass --all to include recently closed Blocks)"
+    )]
+    Agents {
+        /// Include retained closed-block tombstones alongside active Blocks.
+        #[arg(long)]
+        all: bool,
+    },
 
     #[command(
         about = "Block until a Block's agent needs input, finishes a turn, or the Block's \
@@ -1352,7 +1359,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["lyrel", "agents"]).command,
-            Some(Command::Agents)
+            Some(Command::Agents { all: false })
+        ));
+        assert!(matches!(
+            parse(&["lyrel", "agents", "--all"]).command,
+            Some(Command::Agents { all: true })
         ));
         assert!(matches!(
             parse(&["lyrel", "events"]).command,
