@@ -1,8 +1,8 @@
 //! [`RemoteHost`]: L2 [`Host`] implementation over `lyrel-client::PushClient`
 //! multiplexed RPC (`CONTROL`) and 16 KiB `BULK` streaming.
 //!
-//! Replaces legacy `RemoteHost` and `ControlHost` with zero dependency on
-//! `lyrel-core` or `lyrel-protocol`.
+//! Replaces legacy `RemoteHost` and `ControlHost` with zero dependency on the
+//! desktop shell or daemon crates.
 
 use std::collections::BTreeMap;
 use std::io;

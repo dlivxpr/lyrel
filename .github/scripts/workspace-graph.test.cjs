@@ -29,6 +29,7 @@ function graph() {
       { name: 'lyrel-tsp', dependencies: [] },
       { name: 'lyrel-luau', dependencies: [] },
       { name: 'lyrel-sftp', dependencies: [workspaceDep('lyrel-foundation'), dep('russh-sftp')] },
+      { name: 'lyrel-sqlite', dependencies: [workspaceDep('lyrel-foundation')] },
       { name: 'lyrel-document', dependencies: [] },
       { name: 'lyrel-content-diff', dependencies: [dep('tree-sitter'), dep('lyrel-document')] },
       { name: 'lyrel-insights', dependencies: [workspaceDep('lyrel-foundation'), workspaceDep('lyrel-host')] },
@@ -43,13 +44,14 @@ function graph() {
       ['lyrel', new Set(['lyrel-updater', 'lyrel-client', 'lyrel-transport', 'lyrel-wire'])],
       ['lyrel-cli', new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-client', 'lyrel-transport'])],
       ['lyrel-foundation', new Set()],
-      ['lyrel-host', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-sftp', 'rusqlite'])],
+      ['lyrel-host', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-sftp', 'lyrel-sqlite', 'rusqlite'])],
       ['lyrel-wire', new Set()],
       ['lyrel-transport', new Set(['lyrel-wire', 'hmac'])],
       ['lyrel-client', new Set(['lyrel-transport', 'lyrel-wire', 'hmac'])],
       ['lyrel-holder', new Set(['lyrel-conpty', 'lyrel-transport', 'lyrel-wire', 'hmac', 'portable-pty'])],
-      ['lyrel-runtime', new Set(['lyrel-foundation', 'lyrel-sftp', 'lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
+      ['lyrel-runtime', new Set(['lyrel-foundation', 'lyrel-sftp', 'lyrel-sqlite', 'lyrel-transport', 'lyrel-wire', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'hmac', 'rio-vt'])],
       ['lyrel-sftp', new Set(['lyrel-foundation', 'russh-sftp'])],
+      ['lyrel-sqlite', new Set(['lyrel-foundation', 'rusqlite'])],
       ['lyrel-updater', new Set(['lyrel-foundation', 'lyrel-client', 'lyrel-transport', 'lyrel-wire', 'lyrel-conpty'])],
       ['lyrel-vt', new Set(['lyrel-wire', 'rio-vt'])],
       ['lyrel-tsp', new Set()],
@@ -60,7 +62,7 @@ function graph() {
       ['lyrel-workbench-editor', new Set(['lyrel-ui-base', 'lyrel-document', 'lyrel-foundation', 'lyrel-host', 'wry'])],
       ['lyrel-insights', new Set(['lyrel-foundation', 'lyrel-host'])],
     ]),
-    headless: new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-cli', 'lyrel-sftp', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
+    headless: new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-cli', 'lyrel-sftp', 'lyrel-sqlite', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support']),
   };
 }
 
@@ -384,6 +386,25 @@ test('forbids lyrel-cli from depending on lyrel-protocol, lyrel-core, or rio-vt 
     'lyrel-cli declares a dependency on forbidden legacy crate rio-vt',
     'lyrel-cli reaches lyrel-protocol through normal dependencies',
     'lyrel-cli reaches rio-vt through normal dependencies',
+  ]) {
+    assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
+  }
+});
+
+test('keeps lyrel-sqlite GUI-free and out of CLI and foundation graphs', () => {
+  const input = graph();
+  input.normal.get('lyrel-sqlite').add('lyrel-runtime');
+  input.normal.get('lyrel-sqlite').add('lyrel-client');
+  input.normal.get('lyrel-sqlite').add('lyrel-ui-base');
+  input.normal.get('lyrel-cli').add('lyrel-sqlite');
+  input.normal.get('lyrel-foundation').add('lyrel-sqlite');
+  const violations = check(input);
+  for (const expected of [
+    'lyrel-sqlite reaches lyrel-runtime through normal dependencies',
+    'lyrel-sqlite reaches lyrel-client through normal dependencies',
+    'lyrel-sqlite reaches lyrel-ui-base through normal dependencies',
+    'lyrel-cli reaches lyrel-sqlite through normal dependencies',
+    'lyrel-foundation reaches lyrel-sqlite through normal dependencies',
   ]) {
     assert.ok(violations.includes(expected), `missing violation: ${expected}\nactual: ${violations.join('\n')}`);
   }

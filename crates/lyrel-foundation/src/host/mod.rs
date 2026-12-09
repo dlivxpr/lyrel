@@ -2,7 +2,7 @@
 //!
 //! Everything a thin client needs to speak to a machine's files, git, search
 //! and agent sessions lives here, free of PTY engines, SSH stacks, SQLite C
-//! bindings and sampling libraries. `lyrel-core` re-exports this module
+//! bindings and sampling libraries. `lyrel-host` re-exports this module
 //! wholesale and adds the heavyweight adapters: the read-only SQLite engine,
 //! whole-host metrics sampling, the remote SSH host and the server listener.
 

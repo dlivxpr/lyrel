@@ -18,6 +18,7 @@ lyrel-transport = { path = "../lyrel-transport" }
 lyrel-wire = { path = "../lyrel-wire" }
 lyrel-foundation = { path = "../lyrel-foundation" }
 lyrel-sftp = { path = "../lyrel-sftp" }
+lyrel-sqlite = { path = "../lyrel-sqlite" }
 lyrel-tsp = { path = "../lyrel-tsp" }
 lyrel-luau = { path = "../lyrel-luau" }
 lyrel-vt = { path = "../lyrel-vt" }
@@ -29,7 +30,6 @@ sha2 = "0.11.1"
 base64 = "0.22"
 subtle = "2"
 russh = "=0.65.1"
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
 tokio = { version = "1.53.3", features = ["rt", "net", "io-util", "sync", "macros", "time"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -42,6 +42,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 rio-vt = { workspace = true, features = ["graphics"] }
 rio-graphics.workspace = true
 lyrel-client = { path = "../lyrel-client" }
+lyrel-test-support = { path = "../lyrel-test-support" }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
 tern-sdk = "=0.2.0"
 
 [lints]

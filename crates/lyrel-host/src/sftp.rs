@@ -1,7 +1,7 @@
 //! Bare-SSH SFTP file access shaped like a [`Host`].
 //!
-//! Relocated from `lyrel-terminal` into `lyrel-host` and decoupled from legacy
-//! `lyrel-core`/`lyrel-protocol` daemon SFTP ops. Speaks directly through an
+//! Relocated from `lyrel-terminal` into `lyrel-host` and decoupled from the
+//! legacy daemon SFTP ops. Speaks directly through an
 //! [`SftpTransport`] (with a concrete `russh-sftp` + `lyrel-sftp` backend
 //! [`RusshSftpTransport`]) and an optional [`DocumentWriter`] hook for
 //! conditional saves.

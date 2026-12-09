@@ -124,32 +124,11 @@ mod windows_bootstrap {
     use super::build_stored_zip;
 
     fn sibling_bin(name: &str) -> PathBuf {
-        let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-        if let Ok(exe) = std::env::current_exe() {
-            for ancestor in exe.ancestors().skip(1) {
-                let candidate = ancestor.join(&bin_name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-        }
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("workspace root");
-        for profile in ["debug", "release"] {
-            if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
-                let candidate = Path::new(&target_dir).join(profile).join(&bin_name);
-                if candidate.is_file() {
-                    return candidate;
-                }
-            }
-            let candidate = workspace_root.join("target").join(profile).join(&bin_name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        panic!("expected {name} binary (build with `-p lyrel-runtime -p lyrel-holder` first)");
+        let bin_dir = lyrel_test_support::sibling_bins::ensure_sibling_bins(&[
+            "lyrel-runtime",
+            "lyrel-holder",
+        ]);
+        bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
     }
 
     struct MapFetcher {

@@ -1,7 +1,7 @@
 //! Structured Editor & LSP configuration types and built-in language server presets.
 //!
-//! Pure data and helpers live here in `lyrel-protocol` (GPUI-free) so both the
-//! Settings UI (`src/ui/settings/`) and the editor LSP engine
+//! Pure data and helpers live here in `lyrel-foundation` (GPUI-free) so both
+//! the Settings UI (`src/ui/settings/`) and the editor LSP engine
 //! (`crates/lyrel-workbench-editor/src/lsp/`) share a single source of truth.
 //!
 //! **Security boundary**: executable commands, arguments, and environment

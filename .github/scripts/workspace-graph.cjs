@@ -15,13 +15,13 @@ const retiredLegacyCrates = ['lyrel-protocol', 'lyrel-core', 'lyrel-server'];
 const workspaceMembers = new Set([
   'lyrel-foundation', 'lyrel-host', 'lyrel-cli',
   'lyrel-wire', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau',
-  'lyrel-conpty', 'lyrel-sftp',
+  'lyrel-conpty', 'lyrel-sftp', 'lyrel-sqlite',
   'lyrel-document', 'lyrel-insights', 'lyrel-test-support', ...desktopMembers,
 ]);
 const desktopTargets = ['x86_64-pc-windows-msvc', 'aarch64-apple-darwin'];
 const headlessTargets = ['x86_64-unknown-linux-gnu', 'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
 const editorEngines = ['lyrel-document', 'lyrel-markdown-editor', 'webview2-com', 'wry', 'merman'];
-const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-foundation', 'lyrel-host', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau']);
+const guiFreeRoots = new Set(['lyrel-cli', 'lyrel-foundation', 'lyrel-host', 'lyrel-sftp', 'lyrel-wire', 'lyrel-transport', 'lyrel-conpty', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'lyrel-sqlite']);
 const gpuiFrameworks = new Set(['gpui', 'gpui-base', 'gpui-component', 'gpui-fast', 'gpui-kit', 'gpui-pre']);
 const cliAllowedDirectWorkspaceDeps = new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-client', 'lyrel-luau']);
 const cliAllowedTransitiveWorkspaceDeps = new Set(['lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-client', 'lyrel-transport', 'lyrel-luau']);
@@ -30,8 +30,8 @@ const cliForbiddenAllKinds = [...retiredLegacyCrates, 'rio-vt'];
 const clientNoRioVtCrates = ['lyrel', 'lyrel-cli', terminal, 'lyrel-client'];
 const forbidden = {
   'lyrel': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt'],
-  'lyrel-cli': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt', 'lyrel-conpty', 'lyrel-sftp', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
-  'lyrel-foundation': [...l1KernelCrates, ...retiredLegacyCrates, terminal, 'lyrel-client', contentDiff, 'rio-vt'],
+  'lyrel-cli': [...l1KernelCrates, ...retiredLegacyCrates, 'rio-vt', 'lyrel-conpty', 'lyrel-sftp', 'lyrel-sqlite', 'russh', 'russh-sftp', 'tokio', 'rusqlite', 'portable-pty', contentDiff],
+  'lyrel-foundation': [...l1KernelCrates, ...retiredLegacyCrates, terminal, 'lyrel-client', 'lyrel-sqlite', contentDiff, 'rio-vt'],
   'lyrel-host': [...l1KernelCrates, ...retiredLegacyCrates, terminal, contentDiff, 'rio-vt'],
   'lyrel-wire': ['lyrel-foundation', 'lyrel-transport', 'lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'rio-vt', 'portable-pty', 'hmac'],
   'lyrel-transport': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'rio-vt', 'portable-pty'],
@@ -43,6 +43,7 @@ const forbidden = {
   'lyrel-vt': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-tsp', 'portable-pty'],
   'lyrel-tsp': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
   'lyrel-luau': ['lyrel-runtime', 'lyrel-holder', 'lyrel-client', ...retiredLegacyCrates, 'lyrel-transport', 'lyrel-vt', 'rio-vt', 'portable-pty'],
+  'lyrel-sqlite': [...l1KernelCrates, ...desktopMembers, ...retiredLegacyCrates, 'lyrel-client', 'rio-vt'],
   [contentDiff]: ['gpui-kit', ...retiredLegacyCrates],
   'lyrel-ui-base': ['lyrel', ...retiredLegacyCrates, terminal, editor, 'rio-vt', 'rio-graphics', ...editorEngines],
   [terminal]: ['lyrel', ...retiredLegacyCrates, 'rio-vt', editor, ...editorEngines],

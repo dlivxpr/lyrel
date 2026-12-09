@@ -29,7 +29,7 @@ const COALESCE_WINDOW: Duration = Duration::from_millis(100);
 const WSL_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How a full local Host answers [`Host::host_metrics`]. The platform
-/// sampler lives in the crate that owns its dependencies (`lyrel-core` pulls
+/// sampler lives in the crate that owns its dependencies (`lyrel-host` pulls
 /// `sysinfo`); the C-free base constructor leaves this `None` and reports
 /// metrics as unsupported, exactly like every transport without a link to
 /// measure.
@@ -94,8 +94,8 @@ fn no_prompt_env() -> Vec<(&'static str, Option<&'static str>)> {
 ///
 /// The base [`LocalHost::new`] is C-free: it answers every filesystem, git,
 /// search, watch and native agent-session request, and reports read-only
-/// SQLite, metrics and disk scans as `Unsupported`. `lyrel-core` adds those
-/// capabilities and live pane scopes through [`LocalHost::with_capabilities`].
+/// SQLite, metrics and disk scans as `Unsupported`. `lyrel-host` adds those
+/// capabilities through [`LocalHost::with_capabilities`].
 pub struct LocalHost {
     gitignore: Arc<Mutex<GitignoreChain>>,
     /// Read-only SQLite views opened on this machine. One per Host so a
@@ -1877,8 +1877,9 @@ mod tests {
     }
 
     /// The C-free base constructor must not pretend to browse databases: the
-    /// full Host's engine is injected by `lyrel-core`, and until then every
-    /// sqlite method answers the `Host` trait's honest `Unsupported`.
+    /// full Host's engine is injected by `lyrel-host` (from the shared
+    /// `lyrel-sqlite` crate), and until then every sqlite method answers the
+    /// `Host` trait's honest `Unsupported`.
     #[test]
     fn the_bare_base_reports_sqlite_browsing_as_unsupported() {
         let host = LocalHost::new();

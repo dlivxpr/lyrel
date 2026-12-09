@@ -19,14 +19,9 @@ fn lyrel_bin() -> PathBuf {
 }
 
 fn sibling_bin(name: &str) -> PathBuf {
-    let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    let candidate = lyrel_bin().with_file_name(&exe);
-    assert!(
-        candidate.exists(),
-        "expected {name} binary at {} (build with `-p lyrel-runtime -p lyrel-holder -p lyrel-cli` first)",
-        candidate.display()
-    );
-    candidate
+    let bin_dir =
+        lyrel_test_support::sibling_bins::ensure_sibling_bins(&["lyrel-runtime", "lyrel-holder"]);
+    bin_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
 struct LiveRuntime {

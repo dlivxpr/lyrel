@@ -5,8 +5,7 @@
 //! `CancelOnDrop` 链式取消语义：令牌可以由多个 owner 共享，任何一方触发都
 //! 让所有持有者看到取消；`CancelOnDrop` 在作用域退出时置位。Lyrel 适配去掉
 //! `anyhow`，改为本 crate 的 [`Cancelled`]，并增加显式 [`CancelToken::cancel`]
-//! 供关闭/替换目标的消费者调用。原始摘要与保留范围见
-//! `crates/lyrel-protocol/UPSTREAM.toml`。
+//! 供关闭/替换目标的消费者调用。
 
 use std::fmt;
 use std::io;
