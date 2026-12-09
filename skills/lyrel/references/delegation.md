@@ -26,9 +26,9 @@ REPO=/path/to/repo
 WT=/tmp/agent-wt/parser-tests
 git -C "$REPO" worktree add "$WT" -b agent/parser-tests
 
-# 一次创建独立工作区与首窗格，同时拿到工作区 UUID 与 %PANE
-read -r WS PANE < <(lyrel new --json "$WT" \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], "%%%d" % d["pane"])')
+# 一次创建独立工作区与首 Block，同时拿到工作区 UUID 与 Block UUID
+read -r WS BLOCK < <(lyrel new --json "$WT" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["workspace_id"], d["block_id"])')
 
 # 记录派发前的基线提交，便于第 5 步精确核对差异
 BASE=$(git -C "$WT" rev-parse HEAD)
@@ -44,10 +44,9 @@ BASE=$(git -C "$WT" rev-parse HEAD)
 
 1. **优先使用结构化 Inbox**：若目标智能体已接入 `lyrel mcp` 或定期读取本 Block 收件箱，优先通过 `lyrel inbox deliver "$BLOCK_ID" ... --kind task` 下发任务，不向 PTY 强行注入按键。
 2. **原生交互入口投递**：若目标智能体需要经原生 TUI 接收任务，先启动其交互入口（参考[智能体概览](https://dlivxpr.github.io/lyrel/agents/overview/#which-agents)），不要用会丢失交互界面的 `-p`/纯管道模式。
-3. **检查括号粘贴与 PTY 授权**：
-   - 发送多行任务前，用 `lyrel procs "$PANE" --json` 确认 `context.bracketed_paste` 为 `true`。
-   - 将任务写入临时文件，使用 `lyrel send "$PANE" --stdin --paste < "$TASK_FILE"`（若连接受作用域限制，需提供用户签发的 `--pty-token` 或经控制端交互确认的 `--confirm-id`）。
-   - 核对任务完整到达输入框后再单独执行 `lyrel send "$PANE" --enter` 提交。
+3. **检查 PTY 授权**：
+   - 发送多行任务时使用 `lyrel send "$BLOCK" --stdin --paste < "$TASK_FILE"`：`--paste` 以括号粘贴帧（`ESC[200~ … ESC[201~`）整块投递，多行文本不会被逐行提交；需要用户签发的 `--pty-token` 或经控制端交互确认的 `--confirm-id`（fail-closed，未授权直接报错，绝不回落收件箱）。
+   - 核对任务完整到达输入框后再单独执行 `lyrel send "$BLOCK" --enter` 提交。
 4. **提示词中写明两项硬约束**：
    - **交付约定**：明确在当前分支通过 Git 提交或工作树差异交付，并记录实际运行的验证命令与结果。
    - **安全边界**：明确修改范围、禁止 `git push` 或破坏性清理，并约定遇到超出授权的决定时停下等待确认。
@@ -61,8 +60,8 @@ BASE=$(git -C "$WT" rev-parse HEAD)
 
 | 故障现象 | 排查方式 | 处理建议 |
 |---|---|---|
-| 新 shell 初始化吞掉 Enter | `lyrel capture "$PANE" --plain --tail 3` | 仅当整条启动命令仍停在 shell 提示符时，再补一次 `lyrel send "$PANE" --enter` |
-| `lyrel agents` 状态陈旧 | 对照 `capture --plain --tail 20` 与本轮产物 | 结合屏幕进度和文件变更核验，勿盲信旧状态 |
+| 新 shell 初始化吞掉 Enter | `lyrel capture "$BLOCK" --tail 3` | 仅当整条启动命令仍停在 shell 提示符时，再补一次带授权的 `lyrel send "$BLOCK" --enter` |
+| `lyrel agents` 状态陈旧 | 对照 `capture --tail 20` 与本轮产物 | 结合屏幕进度和文件变更核验，勿盲信旧状态 |
 | 钩子缺失或过期导致不报状态 | `lyrel doctor --json` 查看 `hooks` 字段 | 提示用户在桌面端「设置 → 集成」安装或刷新钩子 |
 
 ### 底层机制：双栈状态上报与 `OSC 7577` 程序恢复
@@ -80,25 +79,17 @@ BASE=$(git -C "$WT" rev-parse HEAD)
 ## 4. 等待与照看循环
 
 ```bash
-lyrel wait "$PANE" --until waiting,done --changed --timeout 1800 --json
+lyrel wait "$BLOCK" --filter turn_completed --timeout 1800 --json
 ```
 
 ### 状态语义与任务代次
 
-| 状态 | 含义 |
-|---|---|
-| `working` | 智能体正在执行当前轮次 |
-| `waiting` | **已暂停等待输入**（权限确认、澄清问题等） |
-| `done` | 已完成本轮任务 |
-| `idle` | 智能体空闲（注意：普通 shell 跑命令时状态是 `no-agent`，等待普通命令完成须用 `free`） |
-| `free` | 进程树与提示符证据表明窗格已回到空闲 shell |
-| `no-agent` | 无智能体状态上报 |
-| `exit` | 窗格已退出（无论是否列入 `--until` 都会结束等待） |
+`lyrel-runtime` 按 **`osc7501 > hook > osc133`** 优先级裁决每个 Block 的活跃状态，等待以原子事件游标衔接（`--since-cursor`），状态是**持续状态而非事件**：`done` 会保持到下一轮开始，`waiting` 会保持到智能体再次行动。
 
-- `--changed` 结合任务代次与 `(status, activity)` 避免直接命中上一轮遗留的 `done`/`waiting`；若转换发生在首次采样之前，可用无 `--changed` 的 `wait` 或检查 `stale` 字段配合 `capture` 核对。
-- 看到 `waiting` 时先执行 `lyrel capture "$PANE" --plain --tail 20` 读清界面提示：
-  - 在既有授权范围内：按界面要求发送 `--key` 或核对后的回复。
-  - 涉及扩大范围、破坏性操作、凭据或代码审批：把窗格 ID 与当前提示交给用户接管。
+- 等待返回的 `cursor` 是后续等待的衔接点；长时间等待在客户端按 5 秒切片循环，省略 `--timeout` 即无限等待，不会因传输超时断开。
+- 看到 `waiting` 时先执行 `lyrel capture "$BLOCK" --tail 20` 读清界面提示：
+  - 在既有授权范围内：按界面要求发送 `--key`（带 `--pty-token` / `--confirm-id`）或核对后的回复。
+  - 涉及扩大范围、破坏性操作、凭据或代码审批：把 Block UUID 与当前提示交给用户接管。
 - **识别意外中止的 `working`**：若长时间无进展，抓取末尾 20 行检查输入框上方是否出现 API 断连或速率限制错误；此时交互会话上下文仍然完好，可在确认安全后发送继续指令恢复。
 
 ---
@@ -131,4 +122,4 @@ git -C "$REPO" worktree remove "$WT"
 
 若同时运行多个 worker：
 - 始终采用**星形拓扑**：由协调者分配互不重叠的任务与独立分支，worker 之间不互相合并分支或直接互相注入 PTY。
-- 协调者用有界超时的 `lyrel wait --json --until waiting,done --timeout 60` 轮询各 worker，或让各 worker 完成后统一向协调者 Block 发送 `lyrel inbox deliver` 汇报，再由协调者逐一按 Git 证据验收合并。
+- 协调者用有界超时的 `lyrel wait --json --filter turn_completed --timeout 60` 轮询各 worker，或让各 worker 完成后统一向协调者 Block 发送 `lyrel inbox deliver` 汇报，再由协调者逐一按 Git 证据验收合并。

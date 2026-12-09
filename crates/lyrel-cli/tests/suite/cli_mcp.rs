@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use uuid::Uuid;
 
 fn lyrel_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lyrel"))
@@ -274,11 +275,12 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
     );
     let secret = token_grant["secret"].as_str().unwrap().to_owned();
 
-    // Wait briefly until shell prints READY_SHELL, then verify `lyrel capture --plain`
+    // Wait briefly until shell prints READY_SHELL, then verify `lyrel capture`
+    // (always rendered grid text) shows it.
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut captured_ready = false;
     while Instant::now() < deadline {
-        let cap = run_cli_json(&rt.state, &["capture", block_id, "--plain"]);
+        let cap = run_cli_json(&rt.state, &["capture", block_id]);
         if cap["text"].as_str().unwrap_or("").contains("READY_SHELL") {
             captured_ready = true;
             break;
@@ -305,11 +307,11 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
     assert_eq!(injected["outcome"], "pty_injected");
     assert_eq!(injected["submitted"], true);
 
-    // Verify echoed output appears in `lyrel capture --plain`
+    // Verify echoed output appears in `lyrel capture`
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut saw_echo = false;
     while Instant::now() < deadline {
-        let cap = run_cli_json(&rt.state, &["capture", block_id, "--plain"]);
+        let cap = run_cli_json(&rt.state, &["capture", block_id]);
         if cap["text"]
             .as_str()
             .unwrap_or("")
@@ -322,10 +324,13 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
     }
     assert!(saw_echo, "expected ECHO:ping_from_cli in `lyrel capture`");
 
-    // 8. `lyrel exec` against the live Next block with authorized PTY token
-    let exec_res = run_cli_json(
+    // 8. `lyrel exec` against the live block with authorized PTY token: the
+    //    echo shell emits no TurnCompleted, so the wait runs the full
+    //    --timeout and the exit code is 124 (the `timeout(1)` convention).
+    let exec_out = run_cli(
         &rt.state,
         &[
+            "--json",
             "exec",
             block_id,
             "--pty-token",
@@ -336,13 +341,33 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
             "exec_probe_42",
         ],
     );
-    assert!(
-        exec_res["output"]
+    assert_eq!(
+        exec_out.status.code(),
+        Some(124),
+        "exec must exit 124 on timeout: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_res: Value = serde_json::from_slice(&exec_out.stdout).unwrap();
+    assert_eq!(exec_res["timed_out"], true);
+    assert_eq!(exec_res["submitted"], true);
+    assert_eq!(exec_res["block_id"], json!(block_id));
+
+    // The echoed line still lands in the pane while the wait runs.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_exec_echo = false;
+    while Instant::now() < deadline {
+        let cap = run_cli_json(&rt.state, &["capture", block_id]);
+        if cap["text"]
             .as_str()
             .unwrap_or("")
             .contains("ECHO:exec_probe_42")
-            || exec_res["submitted"] == true
-    );
+        {
+            saw_exec_echo = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_exec_echo, "expected ECHO:exec_probe_42 in `lyrel capture`");
 
     // 9. `lyrel wait` returns atomic snapshot + cursor & `lyrel agents` lists the block
     let wait_res = run_cli_json(&rt.state, &["wait", block_id, "--timeout", "0"]);
@@ -433,7 +458,8 @@ fn lyrel_mcp_enforces_four_way_permissions_default_filtering_and_explicit_scope_
     assert!(tool_names.contains(&"agent.wait"));
     assert!(tool_names.contains(&"agent.send"));
 
-    // Default scopes MUST NOT expose mutate_workspace or inject_pty tools:
+    // Default scopes MUST NOT expose mutate_workspace or inject_pty tools,
+    // and `patch.apply` MUST NEVER be exposed regardless of scopes (ADR-0016).
     assert!(!tool_names.contains(&"workspace.split_block"));
     assert!(!tool_names.contains(&"workspace.move_block"));
     assert!(!tool_names.contains(&"workspace.close_block_leaf"));
@@ -441,6 +467,7 @@ fn lyrel_mcp_enforces_four_way_permissions_default_filtering_and_explicit_scope_
     assert!(!tool_names.contains(&"agent.pty_token.grant"));
     assert!(!tool_names.contains(&"agent.pty_token.revoke"));
     assert!(!tool_names.contains(&"agent.pty_confirm.respond"));
+    assert!(!tool_names.contains(&"patch.apply"));
 
     // Calling unauthorized mutate_workspace tool directly must fail with PermissionDenied.
     let denied_mutate = default_mcp.call(
@@ -543,8 +570,11 @@ fn lyrel_mcp_enforces_four_way_permissions_default_filtering_and_explicit_scope_
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert!(full_names.contains(&"workspace.split_block"));
+    assert!(full_names.contains(&"workspace.update_block"));
+    assert!(full_names.contains(&"workspace.resize_split"));
     assert!(full_names.contains(&"terminal.open"));
     assert!(full_names.contains(&"agent.pty_token.grant"));
+    assert!(!full_names.contains(&"patch.apply"));
 
     // Open a real terminal via MCP `terminal.open`
     let shell_cmd = interactive_shell_cmd();
@@ -645,5 +675,652 @@ fn lyrel_mcp_enforces_four_way_permissions_default_filtering_and_explicit_scope_
     assert_eq!(
         ok_inject["result"]["structuredContent"]["outcome"],
         "pty_injected"
+    );
+}
+
+/// Derive structurally valid (not necessarily semantically meaningful) tool
+/// arguments from a method's declared `params_schema` so the exhaustive
+/// contract test can invoke every MCP-exposed method.
+fn schema_derived_args(entry: &lyrel_wire::methods::MethodEntry) -> Value {
+    fn value_for(schema: &Value) -> Value {
+        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+            return values.first().cloned().unwrap_or(Value::Null);
+        }
+        let types = schema
+            .get("type")
+            .map(|t| {
+                if let Some(arr) = t.as_array() {
+                    arr.iter().filter_map(Value::as_str).collect::<Vec<_>>()
+                } else {
+                    vec![t.as_str().unwrap_or_default()]
+                }
+            })
+            .unwrap_or_default();
+        let ty = types
+            .iter()
+            .find(|t| **t != "null")
+            .copied()
+            .unwrap_or("string");
+        match ty {
+            "string" => {
+                if schema.get("format").and_then(Value::as_str) == Some("uuid") {
+                    json!("22222222-2222-4222-8222-222222222222")
+                } else {
+                    json!("probe")
+                }
+            }
+            "integer" => json!(schema.get("minimum").and_then(Value::as_u64).unwrap_or(1)),
+            "boolean" => json!(true),
+            "array" => json!([]),
+            "object" => {
+                let mut obj = serde_json::Map::new();
+                if let Some(props) = schema.get("properties").and_then(Value::as_object)
+                    && let Some(required) = schema.get("required").and_then(Value::as_array)
+                {
+                    for field in required {
+                        let Some(name) = field.as_str() else { continue };
+                        let Some(field_schema) = props.get(name) else {
+                            continue;
+                        };
+                        obj.insert(name.to_string(), value_for(field_schema));
+                    }
+                }
+                Value::Object(obj)
+            }
+            _ => Value::Null,
+        }
+    }
+    let schema = (entry.params_schema)();
+    value_for(&schema)
+}
+
+#[test]
+fn mcp_methods_contract_is_exhaustive_over_the_canonical_table() {
+    use std::collections::HashSet as StdHashSet;
+    let dir = TempDir::new().unwrap();
+    let rt = LiveRuntime::start(dir.path());
+
+    let mut mcp = McpProcess::start(
+        &rt.state,
+        &[
+            "--scopes",
+            "read_status,deliver_inbox,mutate_workspace,inject_pty",
+        ],
+    );
+    let _ = mcp.call(1, "initialize", json!({}));
+
+    // 1. `tools/list` exposes EXACTLY the mcp_exposed methods — no more, no less.
+    let tools = mcp.call(2, "tools/list", json!({}));
+    let names: StdHashSet<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    let expected: StdHashSet<&str> = lyrel_wire::methods::METHODS
+        .iter()
+        .filter(|entry| entry.mcp_exposed)
+        .map(|entry| entry.name)
+        .collect();
+    assert_eq!(names, expected, "tools/list must mirror mcp_exposed exactly");
+
+    // 2. Every mcp_exposed method has a real dispatch branch: invoking it may
+    //    fail with domain errors, but never with UnknownMethod / NotMcpExposed.
+    for (seq, entry) in lyrel_wire::methods::METHODS
+        .iter()
+        .filter(|entry| entry.mcp_exposed)
+        .enumerate()
+    {
+        let response = mcp.call(
+            10 + seq as u64,
+            "tools/call",
+            json!({
+                "name": entry.name,
+                "arguments": schema_derived_args(entry),
+            }),
+        );
+        let text = response.to_string();
+        assert!(
+            !text.contains("UnknownMethod") && !text.contains("NotMcpExposed"),
+            "{} must dispatch over MCP, got: {text}",
+            entry.name
+        );
+    }
+
+    // 3. `patch.apply` is rejected at the MCP boundary even with full scopes.
+    let patch = mcp.call(
+        99,
+        "tools/call",
+        json!({
+            "name": "patch.apply",
+            "arguments": {
+                "op_id": "33333333-3333-4333-8333-333333333333",
+                "surface_id": "probe",
+                "node_id": "probe",
+                "patch_sha256": "00".repeat(32),
+                "files": []
+            }
+        }),
+    );
+    assert_eq!(
+        patch["error"]["data"]["code"], "NotMcpExposed",
+        "patch.apply must never dispatch over MCP: {patch}"
+    );
+
+    // 4. Positive dispatch for the two H2-wired workspace mutations.
+    let ws_id = "44444444-4444-4444-8444-444444444444";
+    let block_id = "55555555-5555-4555-8555-555555555555";
+    let second_block = "66666666-6666-4666-8666-666666666666";
+    let unknown_block = |kind: &str| json!({
+        "type": "unknown", "kind": kind, "raw_payload": "{}"
+    });
+    let split_root = mcp.call(
+        100,
+        "tools/call",
+        json!({
+            "name": "workspace.split_block",
+            "arguments": {
+                "workspace_id": ws_id,
+                "op_id": "33333333-3333-4333-8333-333333333333",
+                "expected_layout_rev": 0,
+                "new_block_id": block_id,
+                "block": unknown_block("mcp.contract"),
+                "axis": "horizontal",
+                "first": false
+            }
+        }),
+    );
+    assert_eq!(split_root["result"]["isError"], false, "{split_root}");
+
+    let split_pair = mcp.call(
+        101,
+        "tools/call",
+        json!({
+            "name": "workspace.split_block",
+            "arguments": {
+                "workspace_id": ws_id,
+                "op_id": "33333333-3333-4333-8333-333333333334",
+                "expected_layout_rev": 1,
+                "anchor": block_id,
+                "new_block_id": second_block,
+                "block": unknown_block("mcp.contract.second"),
+                "axis": "vertical",
+                "first": false
+            }
+        }),
+    );
+    assert_eq!(split_pair["result"]["isError"], false, "{split_pair}");
+
+    let updated = mcp.call(
+        102,
+        "tools/call",
+        json!({
+            "name": "workspace.update_block",
+            "arguments": {
+                "workspace_id": ws_id,
+                "op_id": "33333333-3333-4333-8333-333333333335",
+                "expected_layout_rev": 2,
+                "block_id": block_id,
+                "expected_block_rev": null,
+                "block": unknown_block("mcp.contract.updated")
+            }
+        }),
+    );
+    assert_eq!(updated["result"]["isError"], false, "{updated}");
+    assert_eq!(
+        updated["result"]["structuredContent"]["layout_rev"],
+        3,
+        "update_block must commit a new layout rev: {updated}"
+    );
+
+    let resized = mcp.call(
+        103,
+        "tools/call",
+        json!({
+            "name": "workspace.resize_split",
+            "arguments": {
+                "workspace_id": ws_id,
+                "op_id": "33333333-3333-4333-8333-333333333336",
+                "expected_layout_rev": 3,
+                "path": [],
+                "ratio_bps": 3000
+            }
+        }),
+    );
+    assert_eq!(resized["result"]["isError"], false, "{resized}");
+
+    let snapshot = mcp.call(
+        104,
+        "tools/call",
+        json!({
+            "name": "workspace.snapshot",
+            "arguments": { "workspace_id": ws_id }
+        }),
+    );
+    let root = &snapshot["result"]["structuredContent"]["root"];
+    assert_eq!(root["node"], "split", "{snapshot}");
+    assert_eq!(root["ratio_bps"], 3000, "resize_split must stick: {snapshot}");
+    assert_eq!(
+        snapshot["result"]["structuredContent"]["blocks"][block_id]["kind"],
+        "mcp.contract.updated",
+        "update_block must replace the payload: {snapshot}"
+    );
+}
+
+
+#[test]
+fn mcp_reconnects_and_reapplies_scopes_after_runtime_restart() {
+    let dir = TempDir::new().unwrap();
+    let mut rt = LiveRuntime::start(dir.path());
+
+    // Default scopes on purpose: PermissionDenied after reconnect proves the
+    // session's exact scope set was re-applied, never widened.
+    let mut mcp = McpProcess::start(&rt.state, &[]);
+    let init = mcp.call(1, "initialize", json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "lyrel-mcp");
+    let listed = mcp.call(2, "tools/list", json!({}));
+    assert!(listed["result"]["tools"].as_array().unwrap().len() >= 8);
+
+    // Kill the runtime under the live MCP session.
+    let _ = rt.child.kill();
+    let _ = rt.child.wait();
+
+    let failed = mcp.call(
+        3,
+        "tools/call",
+        json!({
+            "name": "inbox.deliver",
+            "arguments": {
+                "target_block": "55555555-5555-4555-8555-555555555555",
+                "body": "while runtime is down"
+            }
+        }),
+    );
+    assert_eq!(
+        failed["result"]["isError"], true,
+        "dead runtime must fail: {failed}"
+    );
+
+    // Restart the runtime on the same state directory.
+    let _rt2 = LiveRuntime::start(dir.path());
+
+    // Subsequent tool calls transparently reconnect...
+    let mut recovered = Value::Null;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let attempt = mcp.call(
+            4,
+            "tools/call",
+            json!({
+                "name": "api.list",
+                "arguments": {}
+            }),
+        );
+        if attempt["result"]["isError"] == false {
+            recovered = attempt;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        recovered["result"]["isError"], false,
+        "tools/call must recover after runtime restart"
+    );
+
+    // ...with the configured scopes still restricted: mutate_workspace stays denied.
+    let denied = mcp.call(
+        5,
+        "tools/call",
+        json!({
+            "name": "workspace.split_block",
+            "arguments": {
+                "workspace_id": "44444444-4444-4444-8444-444444444444",
+                "op_id": "33333333-3333-4333-8333-333333333333",
+                "expected_layout_rev": 0,
+                "new_block_id": "55555555-5555-4555-8555-555555555555",
+                "block": { "type": "unknown", "kind": "mcp.test", "raw_payload": "{}" },
+                "axis": "horizontal",
+                "first": false
+            }
+        }),
+    );
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("PermissionDenied"),
+        "scopes must be re-applied after reconnect, got: {denied}"
+    );
+}
+
+#[test]
+fn mcp_long_wait_crosses_the_transport_timeout_without_frame_misalignment() {
+    let dir = TempDir::new().unwrap();
+    let rt = LiveRuntime::start(dir.path());
+
+    let mut mcp = McpProcess::start(&rt.state, &[]);
+    let _ = mcp.call(1, "initialize", json!({}));
+
+    // 13 s > 12 s transport reply timeout: chunked slices must carry the wait,
+    // and the very next tool call on the same stdio session must still align.
+    let quiet_block = "77777777-7777-4777-8777-777777777777";
+    let started = Instant::now();
+    let waited = mcp.call(
+        2,
+        "tools/call",
+        json!({
+            "name": "agent.wait",
+            "arguments": {
+                "block_id": quiet_block,
+                "timeout_ms": 13000
+            }
+        }),
+    );
+    let elapsed = started.elapsed();
+    assert_eq!(waited["result"]["isError"], false, "{waited}");
+    assert_eq!(
+        waited["result"]["structuredContent"]["timed_out"], true,
+        "a quiet block must time out: {waited}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(12),
+        "the wait must run past the 12s transport timeout, took {elapsed:?}"
+    );
+
+    let after = mcp.call(
+        3,
+        "tools/call",
+        json!({
+            "name": "inbox.deliver",
+            "arguments": {
+                "target_block": quiet_block,
+                "body": "after the long wait"
+            }
+        }),
+    );
+    assert_eq!(
+        after["result"]["isError"], false,
+        "late frames must not misalign the next call: {after}"
+    );
+    assert_eq!(
+        after["result"]["structuredContent"]["message_id"],
+        1,
+        "{after}"
+    );
+}
+
+
+#[test]
+fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
+    let dir = TempDir::new().unwrap();
+    let rt = LiveRuntime::start(dir.path());
+
+    let created = run_cli_json(&rt.state, &["ws", "new"]);
+    let ws_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let first_block = created["block_id"].as_str().unwrap().to_owned();
+
+    // 1. `pane split` honors --ratio (basis points) and prints the bare new
+    //    Block UUID for scripts.
+    let split = run_cli(
+        &rt.state,
+        &["pane", "split", &first_block, "--h", "--ratio", "3000"],
+    );
+    assert!(
+        split.status.success(),
+        "pane split failed: {}",
+        String::from_utf8_lossy(&split.stderr)
+    );
+    let new_block = String::from_utf8_lossy(&split.stdout).trim().to_owned();
+    assert!(
+        Uuid::parse_str(&new_block).is_ok(),
+        "non-JSON pane split stdout must be the bare new Block UUID, got: {new_block:?}"
+    );
+    let layout = run_cli_json(&rt.state, &["layout", "show", &ws_id]);
+    assert_eq!(
+        layout["root"]["ratio_bps"],
+        3000,
+        "--ratio must reach the layout: {layout}"
+    );
+
+    // 2. A retired `%42` pane address is rejected by `pane split` and `send`.
+    let bad_split = run_cli(&rt.state, &["pane", "split", "%42", "--h"]);
+    assert!(!bad_split.status.success(), "%42 split must fail");
+    let bad_send = run_cli(&rt.state, &["send", "%42", "hello"]);
+    assert!(!bad_send.status.success(), "%42 send must fail");
+    let stderr = String::from_utf8_lossy(&bad_send.stderr);
+    assert!(
+        stderr.contains("retired") || stderr.contains("Block UUID"),
+        "error must explain the retired address: {stderr}"
+    );
+
+    // 3. `lyrel wait` exits 124 on timeout — with and without --since-cursor.
+    for extra in [&[][..], &["--since-cursor", "0"][..]] {
+        let mut args = vec!["wait", &new_block, "--timeout", "1"];
+        args.extend_from_slice(extra);
+        let out = run_cli(&rt.state, &args);
+        assert_eq!(
+            out.status.code(),
+            Some(124),
+            "lyrel wait {:?} must exit 124 on timeout (stdout: {})",
+            args,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 4. `lyrel wait` without --timeout blocks until a lifecycle event arrives.
+    let mut waiting = Command::new(lyrel_bin())
+        .arg("--runtime-dir")
+        .arg(&rt.state)
+        .args(["wait", &new_block])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn indefinite lyrel wait");
+    std::thread::sleep(Duration::from_millis(700));
+    let mut direct = lyrel_client::PushClient::connect(&rt.state).unwrap();
+    direct
+        .report_hook(
+            Uuid::parse_str(&new_block).unwrap(),
+            lyrel_wire::agent::BlockActivityState::Working,
+            Some("turn started".to_string()),
+            None,
+            false,
+        )
+        .unwrap();
+    let status = waiting.wait().expect("wait for indefinite lyrel wait");
+    assert!(
+        status.success(),
+        "indefinite lyrel wait must exit 0 once an event arrives"
+    );
+
+    // 5. Ghost flags and the removed `ws rename` are usage errors (exit 2).
+    for ghost in [
+        vec!["wait", "--until", "done"],
+        vec!["wait", "--changed"],
+        vec!["wait", "--interval", "500"],
+        vec!["capture", "--plain"],
+        vec!["ws", "rename", "a", "b"],
+    ] {
+        let out = run_cli(&rt.state, &ghost);
+        assert_eq!(out.status.code(), Some(2), "{ghost:?} must be a usage error");
+    }
+
+    // 6. An echo shell, filed into the workspace, gives observable keystroke
+    //    and paste effects.
+    let shell_cmd = interactive_shell_cmd();
+    let mut run_args = vec!["run", "--wait=false", "--keep", "--ws", &ws_id, "--"];
+    let shell_refs: Vec<&str> = shell_cmd.iter().map(String::as_str).collect();
+    run_args.extend_from_slice(&shell_refs);
+    let spawned = run_cli_json(&rt.state, &run_args);
+    let echo_term_id = spawned["terminal"]["id"].as_str().unwrap().to_owned();
+    let echo_term_gen = spawned["terminal"]["generation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let layout = run_cli_json(&rt.state, &["layout", "show", &ws_id]);
+    let rev = layout["layout_rev"].as_u64().unwrap();
+    let echo_block = Uuid::new_v4().to_string();
+    let echo_op = Uuid::new_v4().to_string();
+    let term_spec = format!("{echo_term_id}:{echo_term_gen}");
+    let filed = run_cli_json(
+        &rt.state,
+        &[
+            "block",
+            "split",
+            &ws_id,
+            "--anchor",
+            &first_block,
+            "--block-id",
+            &echo_block,
+            "--op-id",
+            &echo_op,
+            "--expected-rev",
+            &rev.to_string(),
+            "--horizontal",
+            "--terminal",
+            &term_spec,
+        ],
+    );
+    assert_eq!(filed["layout_rev"], rev + 1, "echo block filed: {filed}");
+    // Wait for the fixture to reach its echo loop.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        let cap = run_cli_json(&rt.state, &["capture", &echo_block]);
+        if cap["text"].as_str().unwrap_or("").contains("READY_SHELL") {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "echo fixture must print READY_SHELL");
+
+    // 7. `lyrel exec` waits the full timeout (never truncated at ~500 ms) and
+    //    exits 124 when the turn never completes.
+    let grant = run_cli_json(
+        &rt.state,
+        &[
+            "block",
+            "pty-token",
+            "grant",
+            "--block",
+            &echo_block,
+            "--ttl",
+            "120",
+        ],
+    );
+    let secret = grant["secret"].as_str().unwrap().to_owned();
+    let started = Instant::now();
+    let exec = run_cli(
+        &rt.state,
+        &[
+            "--json",
+            "exec",
+            &echo_block,
+            "--pty-token",
+            &secret,
+            "--timeout",
+            "2",
+            "--",
+            "exec_slow_probe",
+        ],
+    );
+    let exec_elapsed = started.elapsed();
+    assert_eq!(
+        exec.status.code(),
+        Some(124),
+        "exec on a turn-less shell must time out with 124: {}",
+        String::from_utf8_lossy(&exec.stderr)
+    );
+    assert!(
+        exec_elapsed >= Duration::from_secs(2),
+        "exec must wait the full timeout, took {exec_elapsed:?}"
+    );
+
+    // 8. `send --key` is fail-closed: unauthorized injection is refused and
+    //    nothing lands in the Inbox.
+    let unauth = run_cli(&rt.state, &["send", &echo_block, "--key", "enter"]);
+    assert!(!unauth.status.success(), "unauthorized --key must fail");
+    let unauth_stderr = String::from_utf8_lossy(&unauth.stderr);
+    assert!(
+        unauth_stderr.contains("PtyInjectionDenied"),
+        "expected PtyInjectionDenied, got: {unauth_stderr}"
+    );
+    let inbox = run_cli_json(&rt.state, &["inbox", "read", &echo_block]);
+    assert_eq!(
+        inbox["messages"].as_array().unwrap().len(),
+        0,
+        "fail-closed --key must never fall back to the Inbox: {inbox}"
+    );
+
+    // 9. Authorized `--key enter` injects a real keystroke: the echo shell
+    //    answers with one more `ECHO:` line than before.
+    let count_echo_lines = |text: &str| text.matches("ECHO:").count();
+    let before_text = run_cli_json(&rt.state, &["capture", &echo_block])["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let before_count = count_echo_lines(&before_text);
+    let authed = run_cli_json(
+        &rt.state,
+        &[
+            "send",
+            &echo_block,
+            "--key",
+            "enter",
+            "--pty-token",
+            &secret,
+        ],
+    );
+    assert_eq!(authed["outcome"], "pty_injected", "{authed}");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_key = false;
+    while Instant::now() < deadline {
+        let cap = run_cli_json(&rt.state, &["capture", &echo_block]);
+        let text = cap["text"].as_str().unwrap_or("");
+        if count_echo_lines(text) > before_count {
+            saw_key = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_key, "authorized --key enter must reach the terminal");
+
+    // 10. Authorized `--paste` delivers the payload to the terminal.
+    let pasted = run_cli_json(
+        &rt.state,
+        &[
+            "send",
+            &echo_block,
+            "paste_probe_alpha",
+            "--paste",
+            "--pty-token",
+            &secret,
+        ],
+    );
+    assert_eq!(pasted["outcome"], "pty_injected", "{pasted}");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut saw_paste = false;
+    while Instant::now() < deadline {
+        let cap = run_cli_json(&rt.state, &["capture", &echo_block]);
+        if cap["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("paste_probe_alpha")
+        {
+            saw_paste = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_paste, "authorized --paste must reach the terminal");
+
+    // 11. `doctor` reports the canonical restart command.
+    let doctor = run_cli_json(&rt.state, &["doctor"]);
+    let restart = doctor["runtime"]["restart_command"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        restart.contains("runtime restart") && !restart.contains("server restart"),
+        "doctor must recommend `lyrel runtime restart`, got: {restart}"
     );
 }
