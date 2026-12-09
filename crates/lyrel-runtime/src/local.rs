@@ -25,6 +25,11 @@ mod cold_swap;
 use crate::cold::{ColdSwap, ColdWriter};
 use crate::{grid::Grid, resume::Resume};
 
+/// Retained `surface_journal` entries per terminal. Push connections detect
+/// wrap-around gaps (`front > surface_cursor + 1`) and resynchronize clients
+/// from authoritative snapshots instead of streaming evicted deltas (#650).
+pub(crate) const SURFACE_JOURNAL_CAP: usize = 256;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub(crate) terminal: Terminal,
@@ -737,7 +742,9 @@ impl Local {
                                     for update in updates {
                                         self.surface_seq += 1;
                                         self.surface_journal.push_back((self.surface_seq, update));
-                                        while self.surface_journal.len() > 256 {
+                                        while self.surface_journal.len()
+                                            > crate::local::SURFACE_JOURNAL_CAP
+                                        {
                                             self.surface_journal.pop_front();
                                         }
                                     }
@@ -796,7 +803,7 @@ impl Local {
                     for update in outcome.updates {
                         self.surface_seq += 1;
                         self.surface_journal.push_back((self.surface_seq, update));
-                        while self.surface_journal.len() > 256 {
+                        while self.surface_journal.len() > crate::local::SURFACE_JOURNAL_CAP {
                             self.surface_journal.pop_front();
                         }
                     }

@@ -847,3 +847,279 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
     let _ = controller.request(ClientRequest::Close);
     runtime.shutdown(&state);
 }
+
+#[test]
+fn surface_journal_wraparound_resyncs_slow_client_and_removes_ghost_surfaces() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::SurfaceFrame;
+    use std::collections::HashSet;
+
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let out = sandbox.path().join("burst-resync.json");
+    let start_trigger = sandbox.path().join("start.trigger");
+    let burst_trigger = sandbox.path().join("burst.trigger");
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "burst-resync".into(),
+                out.to_string_lossy().into_owned(),
+                start_trigger.to_string_lossy().into_owned(),
+                burst_trigger.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+            size: Size {
+                cols: 120,
+                rows: 30,
+            },
+        }))
+        .expect("open burst demo")
+    else {
+        panic!("expected Opened");
+    };
+    client
+        .attach(
+            terminal,
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            None,
+        )
+        .expect("attach");
+
+    // Phase 1: both surfaces open; drain until the client has learned both
+    // (which also means the push connection queued them -> known surfaces).
+    std::fs::write(&start_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut learned: HashSet<String> = HashSet::new();
+    while learned.len() < 2 && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && payload.get("op").and_then(Value::as_str) == Some("open")
+        {
+            learned.insert(surface_id);
+        }
+    }
+    assert!(
+        learned.contains("burst-a") && learned.contains("burst-b"),
+        "client must learn both surfaces before the burst: {learned:?}"
+    );
+
+    // Phase 2: a 1200-frame burst (far beyond the 256-entry surface journal)
+    // with a mid-burst close of `burst-b`. The client reads nothing until the
+    // burst settles, so entries are evicted before they are queued: the push
+    // connection must detect the wrap-around, synthesize a close for the
+    // disappeared surface, and fall back to SnapshotAvailable for the
+    // still-active one.
+    std::fs::write(&burst_trigger, b"go").unwrap();
+    let result = wait_for_json(&out, Duration::from_secs(20));
+    assert_eq!(result["emitted"], true);
+    std::thread::sleep(Duration::from_millis(400));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut quiet = 0u32;
+    let mut saw_snapshot_a = false;
+    let mut saw_close_b = false;
+    let mut live: HashSet<String> = learned.clone();
+    while Instant::now() < deadline {
+        match client.next(Duration::from_millis(200)) {
+            Ok(Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable {
+                surface_id,
+                ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-a" {
+                    saw_snapshot_a = true;
+                }
+                live.insert(surface_id);
+            }
+            Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+                surface_id,
+                payload,
+                ..
+            }))) => {
+                quiet = 0;
+                match payload.get("op").and_then(Value::as_str) {
+                    Some("open" | "adopt") => {
+                        live.insert(surface_id);
+                    }
+                    Some("close") => {
+                        if surface_id == "burst-b" {
+                            saw_close_b = true;
+                        }
+                        live.remove(&surface_id);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(_)) => {
+                quiet = 0;
+            }
+            Ok(None) | Err(_) => {
+                quiet += 1;
+                if saw_snapshot_a && quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_snapshot_a,
+        "journal wrap-around must trigger a SnapshotAvailable resync for the active surface"
+    );
+    assert!(
+        saw_close_b,
+        "the surface closed mid-burst must be explicitly closed after resync"
+    );
+    assert!(live.contains("burst-a"), "burst-a must remain live");
+    assert!(
+        !live.contains("burst-b"),
+        "no ghost surfaces: burst-b must be removed on the client"
+    );
+
+    // The resynchronized snapshot is authoritative for the final frame.
+    let (_, bytes) = client
+        .read_surface_snapshot("burst-a".to_owned())
+        .expect("burst-a snapshot after resync");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("frame-01200"),
+        "resynced snapshot must reflect the final burst frame: {text}"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_writes() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str, confirmed: bool| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: confirmed,
+            })
+            .unwrap()
+    };
+
+    // 1. NTFS alternate data streams are a hard error, never confirmable.
+    for (idx, (rel_path, tag)) in [
+        ("src/main.rs:secret", "ads"),
+        ("SRC/PROGRA~1.TXT", "short-name"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rejected = apply(&mut client, rel_path, &format!("{tag}-{idx}-a"), false);
+        assert_eq!(
+            rejected.status,
+            PatchApplyStatus::Invalid,
+            "{rel_path} must be rejected as Invalid"
+        );
+        let confirmed = apply(&mut client, rel_path, &format!("{tag}-{idx}-b"), true);
+        assert_eq!(
+            confirmed.status,
+            PatchApplyStatus::Invalid,
+            "{rel_path} must stay Invalid even with secondary confirmation"
+        );
+    }
+
+    // 2. Trailing dots/spaces alias the canonical sensitive names and trigger
+    //    the same mandatory secondary confirmation (ADR-0012, #650).
+    for (idx, (rel_path, expected)) in [
+        (".git./config", SensitiveReason::GitInternal),
+        (".git /hooks/pre-commit", SensitiveReason::GitInternal),
+        (".gitmodules.", SensitiveReason::SubmoduleConfig),
+        (".vscode./tasks.json.", SensitiveReason::VscodeTasks),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let unconfirmed = apply(&mut client, rel_path, &format!("trailing-{idx}-a"), false);
+        assert_eq!(
+            unconfirmed.status,
+            PatchApplyStatus::ConfirmationRequired,
+            "{rel_path} must require secondary confirmation"
+        );
+        assert!(
+            unconfirmed
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == *expected),
+            "{rel_path}: expected {expected:?} in {:?}",
+            unconfirmed.sensitive_reasons
+        );
+        let confirmed = apply(&mut client, rel_path, &format!("trailing-{idx}-b"), true);
+        if confirmed.status != PatchApplyStatus::Applied {
+            panic!(
+                "{rel_path} confirmed apply failed: {}",
+                confirmed.message
+            );
+        }
+    }
+
+    // 3. Control: ordinary paths still apply cleanly.
+    let control = apply(&mut client, "src/plain.txt", "control", false);
+    assert_eq!(control.status, PatchApplyStatus::Applied);
+
+    // 4. Anchored writes refuse symlink-traversing parents even after the
+    //    user confirms the sensitive path: no write-through, fail closed.
+    let external_dir = sandbox.path().join("alias-external");
+    fs::create_dir_all(&external_dir).unwrap();
+    let link_dir = workspace.join("alias-linked");
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&external_dir, &link_dir).is_ok();
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_dir(&external_dir, &link_dir).is_ok();
+    if symlink_created {
+        let refused = apply(&mut client, "alias-linked/escaped.txt", "escape", true);
+        assert_eq!(
+            refused.status,
+            PatchApplyStatus::Error,
+            "anchored write through a symlinked parent must fail closed"
+        );
+        assert!(
+            !external_dir.join("escaped.txt").exists(),
+            "no file may land in the external directory"
+        );
+    }
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}

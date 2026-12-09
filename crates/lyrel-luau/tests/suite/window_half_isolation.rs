@@ -251,3 +251,80 @@ fn window_plugin_enforces_2ms_callback_4ms_frame_16mib_oom_and_escape_hatch_unlo
     assert_eq!(host.active_count(), 0);
     assert_eq!(host.status("ok"), Some(WindowPluginStatus::Unloaded));
 }
+
+#[test]
+fn window_plugin_interrupts_legal_four_quantifier_pattern_within_two_ms_budget() {
+    // Regression (#650): a legal 4-quantifier pattern ("a*a*a*a*b" passes
+    // `validate_safe_pattern`: 8 bytes, exactly 4 non-adjacent quantifiers)
+    // on 1 KiB input triggers catastrophic backtracking that the fast
+    // pre-reject layer cannot catch. Vendored Luau 0.663 checks
+    // `interrupt(L, -1)` inside `lstrlib` matching recursion, so the armed
+    // 2 ms callback budget must interrupt it: the plugin is quarantined and
+    // the UI thread never freezes.
+    let plugins_dir = tempfile::tempdir().unwrap();
+    let pat_dir = plugins_dir.path().join("pattern-user");
+    fs::create_dir_all(&pat_dir).unwrap();
+    fs::write(
+        pat_dir.join("plugin.toml"),
+        "id = \"pattern-user\"\nname = \"Pattern User\"\nversion = \"1.0.0\"\napi_version = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        pat_dir.join("window.luau"),
+        r#"--!strict
+local M = {}
+function M.match_4q(input: string): any
+    return string.find(input, "a*a*a*a*b")
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    // Healthy sibling proving the UI thread stays responsive.
+    let ok_dir = plugins_dir.path().join("ok");
+    fs::create_dir_all(&ok_dir).unwrap();
+    fs::write(
+        ok_dir.join("plugin.toml"),
+        "id = \"ok\"\nname = \"OK\"\nversion = \"1.0.0\"\napi_version = 1\n",
+    )
+    .unwrap();
+    fs::write(
+        ok_dir.join("window.luau"),
+        "--!strict\nlocal M = {}\nfunction M.ping(): string return \"ok\" end\nreturn M\n",
+    )
+    .unwrap();
+
+    let mut host = WindowPluginHost::load_from_dir(plugins_dir.path(), None);
+    assert_eq!(
+        host.status("pattern-user"),
+        Some(WindowPluginStatus::Active)
+    );
+
+    let input = "a".repeat(1024);
+    let mut budget = FrameBudget::new();
+    let start = Instant::now();
+    let err = host
+        .call_json("pattern-user", "match_4q", json!(input), &mut budget)
+        .expect_err("4-quantifier backtracking on 1 KiB input must be interrupted");
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "UI thread must not freeze on pathological backtracking, took {elapsed:?}"
+    );
+    assert!(
+        err.to_string().contains("quota") || err.to_string().contains("timeout"),
+        "must be interrupted by the runtime budget (not a pre-rejection), got: {err}"
+    );
+    assert!(matches!(
+        host.status("pattern-user"),
+        Some(WindowPluginStatus::Quarantined { .. })
+    ));
+
+    // The UI thread is alive and healthy siblings still run.
+    let mut budget2 = FrameBudget::with_budgets(Duration::from_secs(2), Duration::from_secs(1));
+    let res = host
+        .call_json("ok", "ping", Value::Null, &mut budget2)
+        .expect("healthy sibling must still run");
+    assert_eq!(res, json!("ok"));
+}

@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 use mlua::{Error as LuaError, Lua, Result as LuaResult, StdLib, Table, Value, VmState};
 
 /// Maximum text input length (1 KiB) allowed into window-half formatters and
-/// string pattern operations so a single C++ builtin call cannot bypass
-/// `set_interrupt`.
+/// string pattern operations. This is a fast pre-rejection layer on top of the
+/// runtime guarantee: vendored Luau 0.663 checks `interrupt(L, -1)` inside
+/// `lstrlib` pattern-matching recursion, so backtracking cannot stall past the
+/// armed deadline even without these caps.
 pub const WINDOW_FORMATTER_MAX_BYTES: usize = 1024;
 
 /// Maximum Lua pattern length permitted in window-half string matching.
@@ -58,6 +60,19 @@ impl ExecutionGuard {
 
     pub fn did_timeout(&self) -> bool {
         self.timed_out.load(Ordering::Acquire)
+    }
+
+    /// Remaining time on the armed deadline, or `None` when disarmed. Unlike
+    /// `did_timeout` (which only flips when the Lua interrupt fires) this is
+    /// authoritative for Rust-side polling loops such as `lyrel.process.exec`
+    /// that hold the worker thread outside VM execution.
+    pub fn remaining(&self) -> Option<Duration> {
+        let deadline = self.deadline_ns.load(Ordering::Acquire);
+        if deadline == u64::MAX {
+            return None;
+        }
+        let now_ns = self.epoch.elapsed().as_nanos() as u64;
+        Some(Duration::from_nanos(deadline.saturating_sub(now_ns)))
     }
 
     pub fn cancel(&self) {
@@ -202,9 +217,10 @@ pub fn validate_safe_pattern(pattern: &str) -> Result<(), String> {
 }
 
 /// Wraps `string.find`, `string.match`, `string.gmatch`, and `string.gsub`
-/// inside window-half VMs before `lua.sandbox(true)` freezes globals, enforcing
-/// both the `<= 1 KiB` input cap and `validate_safe_pattern` so a single C++
-/// builtin call cannot stall the UI thread past `set_interrupt`.
+/// inside window-half VMs before `lua.sandbox(true)` freezes globals. These
+/// caps are a fast pre-rejection layer: vendored Luau 0.663 already checks
+/// `interrupt(L, -1)` inside `lstrlib` pattern-matching recursion, so anything
+/// that passes pre-rejection is still bounded by the armed callback deadline.
 fn install_pattern_backtracking_guards(lua: &Lua) -> LuaResult<()> {
     let globals = lua.globals();
     let string_tbl: Table = globals.get("string")?;

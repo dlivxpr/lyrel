@@ -82,7 +82,7 @@ pub(crate) struct BrowserView {
     show_share_composer: bool,
     element_picker_active: bool,
     use_test_surface: bool,
-    _html_mount: Option<HtmlPreviewMount>,
+    html_mount: Option<HtmlPreviewMount>,
     on_share: Option<ShareFeedbackHandler>,
 }
 
@@ -197,7 +197,7 @@ impl BrowserView {
             show_share_composer: false,
             element_picker_active: false,
             use_test_surface: cfg!(test),
-            _html_mount: None,
+            html_mount: None,
             on_share: None,
         }
     }
@@ -206,8 +206,42 @@ impl BrowserView {
         self.on_share = Some(handler);
     }
 
-    pub(crate) fn set_html_mount(&mut self, mount: HtmlPreviewMount) {
-        self._html_mount = Some(mount);
+    /// Attaches the HTML Preview mount backing the current page and reveals
+    /// the workspace file path in the address bar instead of the internal
+    /// `/p/<token>/...` URL (ADR-0002).
+    pub(crate) fn set_html_mount(
+        &mut self,
+        mount: HtmlPreviewMount,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(display) = mount.display_path_for_url(&self.url) {
+            self.address_input.update(cx, |input, cx| {
+                input.set_value(display, window, cx);
+            });
+        }
+        self.html_mount = Some(mount);
+    }
+
+    /// Translates an internal preview URL into its workspace display path;
+    /// any other URL passes through unchanged.
+    fn display_url(&self, url: &str) -> String {
+        self.html_mount
+            .as_ref()
+            .and_then(|mount| mount.display_path_for_url(url))
+            .unwrap_or_else(|| url.to_string())
+    }
+
+    /// Drops the HTML Preview mount as soon as the active page navigates away
+    /// from the mount's loopback URL (ADR-0002 navigation-away unmount).
+    fn unmount_html_if_left(&mut self, url: &str) {
+        if self
+            .html_mount
+            .as_ref()
+            .is_some_and(|mount| mount.display_path_for_url(url).is_none())
+        {
+            self.html_mount = None;
+        }
     }
 
     pub(crate) fn set_surface_visible(&self, visible: bool) {
@@ -286,6 +320,8 @@ impl BrowserView {
             self.active_page = 0;
             self.has_page = false;
             self.column_open = false;
+            // The last page is gone: release its HTML Preview mount (ADR-0002).
+            self.html_mount = None;
             cx.notify();
         }
     }
@@ -321,8 +357,9 @@ impl BrowserView {
             slot.0 = completed.clone();
         }
         self.status_message = None;
+        let shown = self.display_url(&completed);
         self.address_input.update(cx, |input, cx| {
-            input.set_value(completed.clone(), window, cx);
+            input.set_value(shown, window, cx);
         });
         self.send_command(BrowserCommand::Navigate { url: completed });
         cx.notify();
@@ -413,14 +450,16 @@ impl BrowserView {
                 can_back,
                 can_forward,
             } => {
+                self.unmount_html_if_left(&url);
                 self.url = url.clone();
                 self.can_back = can_back;
                 self.can_forward = can_forward;
                 if let Some(slot) = self.pages.get_mut(self.active_page) {
                     slot.0 = url.clone();
                 }
+                let shown = self.display_url(&url);
                 self.address_input.update(cx, |input, cx| {
-                    input.set_value(url, window, cx);
+                    input.set_value(shown, window, cx);
                 });
             }
             BrowserEvent::TitleChanged { title } => {
@@ -591,6 +630,7 @@ pub(crate) fn render_browser_page_list(entity: &Entity<BrowserView>, cx: &App) -
         } else {
             p_title.clone()
         };
+        let display_path = entity.read(cx).display_url(&p_url);
         let ent_sel = entity.clone();
         let ent_close = entity.clone();
         let nav_url = p_url.clone();
@@ -643,7 +683,7 @@ pub(crate) fn render_browser_page_list(entity: &Entity<BrowserView>, cx: &App) -
                                 .text_size(px(11.))
                                 .text_color(theme.muted_foreground)
                                 .truncate()
-                                .child(p_url),
+                                .child(display_path),
                         ),
                 )
                 .child(

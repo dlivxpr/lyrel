@@ -1663,7 +1663,7 @@ impl RoamingWorkspace {
                 let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 let block_id = self.open_webview_url(url, title, window, cx);
                 if let Some(BlockView::Webview { browser, .. }) = self.views.get(&block_id) {
-                    browser.update(cx, |b, _| b.set_html_mount(mount));
+                    browser.update(cx, |b, cx| b.set_html_mount(mount, window, cx));
                 }
                 return block_id;
             }

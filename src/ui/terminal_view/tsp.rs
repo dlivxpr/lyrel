@@ -435,6 +435,14 @@ impl TspSurfaceStore {
                             id: surface_id.clone(),
                             ..Default::default()
                         });
+                // Defensive sequence continuity (#650): a frame that does not
+                // advance a known surface would replay stale/duplicate ops
+                // into newer state. The runtime resynchronizes via
+                // SnapshotAvailable on journal wrap-around; drop the stale
+                // frame instead of corrupting the surface.
+                if surface.seq != 0 && seq <= surface.seq {
+                    return;
+                }
                 surface.seq = surface.seq.max(seq);
                 if let Some(listen) = payload.get("listen").and_then(Value::as_bool) {
                     surface.listen = listen;
@@ -1920,6 +1928,43 @@ mod gpui_tests {
         assert!(
             !js_summary.contains("· 0 structural"),
             "expected non-zero structural changes for JS edit, got: {js_summary}"
+        );
+    }
+
+    #[test]
+    fn apply_frame_drops_stale_or_duplicate_frame_ops_for_known_surfaces() {
+        let mut store = TspSurfaceStore::default();
+        store.apply_frame(SurfaceFrame::Ops {
+            surface_id: "s".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": { "id": "s", "mode": "flow", "open": true, "seq": 1 }
+            }),
+        });
+        let add_node = |name: &str, seq: u64| SurfaceFrame::Ops {
+            surface_id: "s".into(),
+            seq,
+            payload: json!({
+                "op": "frame",
+                "s": seq,
+                "ops": [["add", name, "main", null, {"id": name, "k": "text", "p": {"text": name}}]]
+            }),
+        };
+        // Legitimate frame applies.
+        store.apply_frame(add_node("a", 2));
+        // Duplicate (same seq) and regressing (older seq) frames must not
+        // replay their ops into the newer surface state (#650).
+        store.apply_frame(add_node("b", 2));
+        store.apply_frame(add_node("c", 1));
+
+        let surface = store.surfaces.get("s").expect("surface");
+        assert_eq!(surface.seq, 2, "surface seq must advance to the latest frame");
+        let ids: Vec<&str> = surface.main.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["a"],
+            "stale/duplicate frames must not corrupt the surface: {ids:?}"
         );
     }
 }
