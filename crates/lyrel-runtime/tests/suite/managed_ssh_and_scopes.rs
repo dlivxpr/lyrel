@@ -114,7 +114,7 @@ fn runtime_enforces_four_way_permission_scopes_monotonically() {
     // Allowed: read_status & deliver_inbox operations succeed.
     let catalog = client.api_list().unwrap();
     assert!(catalog.methods.iter().any(|m| m.name == "agent.list"));
-    let agents = client.list_agents().unwrap();
+    let agents = client.list_agents(false).unwrap();
     assert!(agents.iter().any(|snap| snap.block_id == block_id));
     let (msg_id, _, _) = client
         .inbox_deliver(block_id, "status report", Some("report".into()), None)

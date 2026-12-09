@@ -25,6 +25,15 @@ use serde_json::Value;
 use uuid::Uuid;
 
 const MAX_LIFECYCLE_EVENTS_PER_BLOCK: usize = 512;
+/// Closed-block tombstones stay queryable briefly for concurrent
+/// `wait(BlockClosed)` observers, then are reclaimed (#652).
+const CLOSED_TOMBSTONE_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_CLOSED_TOMBSTONES: usize = 256;
+/// Lazy `AgentState` maintenance throttle for hot-path entry points.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+/// Consumed/denied confirmation records and unanswered prompts do not live
+/// forever.
+const PTY_CONFIRM_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BlockInbox {
@@ -134,6 +143,7 @@ struct PendingConfirm {
     submit: bool,
     approved: Option<bool>,
     consumed: bool,
+    created_at: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +328,7 @@ struct AgentState {
     pty_confirms: HashMap<Uuid, PendingConfirm>,
     editable_drafts: HashMap<BlockId, EditableDraftState>,
     lifecycles: HashMap<BlockId, BlockLifecycle>,
+    last_maintain_at: Option<u64>,
 }
 
 impl Default for AgentState {
@@ -332,6 +343,7 @@ impl Default for AgentState {
             pty_confirms: HashMap::new(),
             editable_drafts: HashMap::new(),
             lifecycles: HashMap::new(),
+            last_maintain_at: None,
         }
     }
 }
@@ -557,6 +569,7 @@ impl AgentHub {
                 submit,
                 approved: None,
                 consumed: false,
+                created_at: unix_now_ms(),
             },
         );
         confirm_id
@@ -901,22 +914,89 @@ impl AgentHub {
         ev
     }
 
-    /// Atomic snapshot-plus-cursor `wait` RPC.
-    ///
-    /// Acquires the lifecycle lock once to capture the current snapshot + cursor
-    /// and check/wait for subsequent matching events, so short-lived task exits
-    /// never race past subscription setup.
-    pub(crate) fn list_snapshots(&self) -> Vec<BlockLifecycleSnapshot> {
-        let state = self.state.lock().unwrap();
+    /// Lifecycle snapshots for tracked Blocks. Defaults to active Blocks;
+    /// `include_closed` adds the bounded closed-block tombstones retained for
+    /// recent `wait(BlockClosed)` observers (#652).
+    pub(crate) fn list_snapshots(&self, include_closed: bool) -> Vec<BlockLifecycleSnapshot> {
+        let mut state = self.state.lock().unwrap();
+        self.maintain(&mut state);
         let mut out: Vec<BlockLifecycleSnapshot> = state
             .lifecycles
             .values()
+            .filter(|lc| include_closed || lc.state != BlockActivityState::Closed)
             .map(BlockLifecycle::snapshot)
             .collect();
         out.sort_by_key(|snap| snap.block_id);
         out
     }
 
+    /// Bounded lazy maintenance for long-lived daemon state (#652): reclaims
+    /// closed lifecycle tombstones past their retention window, expired or
+    /// revoked PTY tokens, and consumed/denied/expired PTY confirmations.
+    /// Runs at most every [`MAINTENANCE_INTERVAL`] unless the closed-tombstone
+    /// cap is already exceeded.
+    fn maintain(&self, state: &mut AgentState) {
+        let now = unix_now_ms();
+        let interval_ms = u64::try_from(MAINTENANCE_INTERVAL.as_millis()).unwrap_or(u64::MAX);
+        let due = state
+            .last_maintain_at
+            .is_none_or(|at| now.saturating_sub(at) >= interval_ms);
+        let closed_count = state
+            .lifecycles
+            .values()
+            .filter(|lc| lc.state == BlockActivityState::Closed)
+            .count();
+        if !due && closed_count <= MAX_CLOSED_TOMBSTONES {
+            return;
+        }
+        state.last_maintain_at = Some(now);
+
+        let ttl_ms = u64::try_from(CLOSED_TOMBSTONE_TTL.as_millis()).unwrap_or(u64::MAX);
+        let cutoff = now.saturating_sub(ttl_ms);
+        let mut closed: Vec<(u64, BlockId)> = state
+            .lifecycles
+            .iter()
+            .filter(|(_, lc)| lc.state == BlockActivityState::Closed)
+            .map(|(id, lc)| (lc.observed_at, *id))
+            .collect();
+        closed.sort_unstable();
+        let mut to_remove: Vec<BlockId> = closed
+            .iter()
+            .take_while(|(observed_at, _)| *observed_at < cutoff)
+            .map(|(_, id)| *id)
+            .collect();
+        let retained_after_ttl = closed.len().saturating_sub(to_remove.len());
+        if retained_after_ttl > MAX_CLOSED_TOMBSTONES {
+            let extra = retained_after_ttl - MAX_CLOSED_TOMBSTONES;
+            let first_retained = closed.len() - retained_after_ttl;
+            to_remove.extend(
+                closed[first_retained..first_retained + extra]
+                    .iter()
+                    .map(|(_, id)| *id),
+            );
+        }
+        for id in to_remove {
+            state.lifecycles.remove(&id);
+        }
+
+        state
+            .pty_tokens
+            .retain(|_, tok| !tok.revoked && tok.expires_at.is_none_or(|exp| now < exp));
+        state.pty_confirms.retain(|_, confirm| {
+            !confirm.consumed
+                && confirm.approved != Some(false)
+                && now.saturating_sub(confirm.created_at)
+                    < u64::try_from(PTY_CONFIRM_TTL.as_millis()).unwrap_or(u64::MAX)
+        });
+    }
+
+    /// Atomic snapshot-plus-cursor `wait` RPC.
+    ///
+    /// Acquires the lifecycle lock once to capture the current snapshot + cursor
+    /// and check/wait for subsequent matching events, so short-lived task exits
+    /// never race past subscription setup. Querying an unknown `block_id` never
+    /// allocates a permanent phantom lifecycle entry (#652): the wait blocks on
+    /// the condvar and reports an ephemeral snapshot if the block stays unknown.
     pub(crate) fn wait(
         &self,
         block_id: BlockId,
@@ -930,15 +1010,17 @@ impl AgentHub {
         // `since_cursor`.
         let timeout_ms = timeout_ms.min(lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS);
         let mut state = self.state.lock().unwrap();
-        let lc = state
-            .lifecycles
-            .entry(block_id)
-            .or_insert_with(|| BlockLifecycle::new(block_id));
-        let base_cursor = since_cursor.unwrap_or(lc.cursor);
+        self.maintain(&mut state);
+        let base_cursor = match state.lifecycles.get(&block_id) {
+            Some(lc) => since_cursor.unwrap_or(lc.cursor),
+            None => since_cursor.unwrap_or(0),
+        };
 
         // If the caller supplied a prior cursor and matching events already arrived,
         // return immediately without blocking.
-        if since_cursor.is_some() {
+        if since_cursor.is_some()
+            && let Some(lc) = state.lifecycles.get(&block_id)
+        {
             let matching = lc.events_since(base_cursor, filter);
             if !matching.is_empty() {
                 let cursor = lc.cursor;
@@ -952,9 +1034,12 @@ impl AgentHub {
         }
 
         if timeout_ms == 0 {
-            let cursor = lc.cursor;
+            let (snapshot, cursor) = match state.lifecycles.get(&block_id) {
+                Some(lc) => (lc.snapshot(), lc.cursor),
+                None => (orphan_snapshot(block_id), 0),
+            };
             return WaitResult {
-                snapshot: lc.snapshot(),
+                snapshot,
                 events: Vec::new(),
                 cursor,
                 timed_out: false,
@@ -967,13 +1052,12 @@ impl AgentHub {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                let lc = state
-                    .lifecycles
-                    .entry(block_id)
-                    .or_insert_with(|| BlockLifecycle::new(block_id));
-                let cursor = lc.cursor;
+                let (snapshot, cursor) = match state.lifecycles.get(&block_id) {
+                    Some(lc) => (lc.snapshot(), lc.cursor),
+                    None => (orphan_snapshot(block_id), 0),
+                };
                 return WaitResult {
-                    snapshot: lc.snapshot(),
+                    snapshot,
                     events: Vec::new(),
                     cursor,
                     timed_out: true,
@@ -981,22 +1065,26 @@ impl AgentHub {
             }
             let (guard, _) = self.wait_cv.wait_timeout(state, remaining).unwrap();
             state = guard;
-            let lc = state
-                .lifecycles
-                .entry(block_id)
-                .or_insert_with(|| BlockLifecycle::new(block_id));
-            let matching = lc.events_since(base_cursor, filter);
-            if !matching.is_empty() {
-                let cursor = lc.cursor;
-                return WaitResult {
-                    snapshot: lc.snapshot(),
-                    events: matching,
-                    cursor,
-                    timed_out: false,
-                };
+            if let Some(lc) = state.lifecycles.get(&block_id) {
+                let matching = lc.events_since(base_cursor, filter);
+                if !matching.is_empty() {
+                    let cursor = lc.cursor;
+                    return WaitResult {
+                        snapshot: lc.snapshot(),
+                        events: matching,
+                        cursor,
+                        timed_out: false,
+                    };
+                }
             }
         }
     }
+}
+
+/// Ephemeral snapshot reported for `block_id`s the runtime has never tracked,
+/// without persisting a phantom lifecycle entry.
+fn orphan_snapshot(block_id: BlockId) -> BlockLifecycleSnapshot {
+    BlockLifecycle::new(block_id).snapshot()
 }
 
 fn estimate_message_bytes(body: &str, kind: Option<&str>, metadata: Option<&Value>) -> usize {
@@ -1340,8 +1428,8 @@ pub(crate) fn handle_agent_request(
             timeout_ms,
             &filter,
         ))),
-        AgentRequest::ListAgents => Ok(AgentResponse::Agents {
-            agents: runtime.agent.list_snapshots(),
+        AgentRequest::ListAgents { include_closed } => Ok(AgentResponse::Agents {
+            agents: runtime.agent.list_snapshots(include_closed),
         }),
         AgentRequest::ResumeStatus { terminal } => {
             let handle = runtime

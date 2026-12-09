@@ -178,7 +178,8 @@ pub fn execute(cli: Cli, ctx: &Context) -> Result<Outcome> {
             machine.as_deref(),
             ctx.config_dir.as_deref(),
         ),
-        Some(Command::Agents) => agents::agents(
+        Some(Command::Agents { all }) => agents::agents(
+            all,
             runtime_dir.as_deref(),
             machine.as_deref(),
             ctx.config_dir.as_deref(),

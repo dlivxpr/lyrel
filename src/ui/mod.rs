@@ -19,6 +19,7 @@ pub(crate) mod palette;
 #[cfg(target_os = "macos")]
 pub mod platform;
 pub(crate) mod right_panel;
+pub(crate) mod roaming;
 pub(crate) mod scm;
 pub(crate) mod search;
 pub(crate) mod settings;

@@ -43,6 +43,7 @@ use lyrel_wire::terminal::{
 use smol::channel::Sender;
 
 pub(crate) use self::connection::Route;
+pub(crate) use self::connection::connect_push;
 use self::connection::{Command, Entry, Event};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

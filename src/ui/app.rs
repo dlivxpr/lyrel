@@ -19,7 +19,6 @@ use gpui_kit::{
     Entity, FocusHandle, Focusable, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Render,
     SharedString, Subscription, Window, div, prelude::*, px, rems,
 };
-use lyrel_client::PushClient;
 use lyrel_foundation::core::cli_agent::CLIAgent;
 use lyrel_foundation::core::config::{DiffViewMode, DocumentLayout, RightPanelTab};
 use lyrel_foundation::core::machine::TabId;
@@ -572,36 +571,44 @@ impl LyrelApp {
                                  cx: &mut Context<Self>|
          -> Entity<RoamingWorkspace> {
             let tab_owner_host = route_owner_host(tab_route);
-            let hydrated_layout = if matches!(tab_route, Route::Local)
-                && tab_cmd.is_none()
-                && let Some(dir) = state_dir.as_deref()
-                && dir.is_dir()
-            {
-                PushClient::connect(dir)
-                    .ok()
-                    .and_then(|mut c| c.workspace_snapshot(tab_ws_uuid).ok())
-                    .filter(|snap| snap.root.is_some() && !snap.blocks.is_empty())
-            } else {
-                None
-            };
             let editor_ref = editor.clone();
             let repo_root_ref = tab_cwd.clone();
-            let roaming = if let Some(existing_layout) = hydrated_layout {
-                cx.new(|cx| {
-                    let mut ws = RoamingWorkspace::new(
-                        tab_ws_uuid,
-                        tab_owner_host,
-                        state_dir.clone(),
-                        tab_route.clone(),
-                        font_size,
-                    );
-                    ws.set_shared_editor(editor_ref, workspace);
-                    ws.set_repo_root(repo_root_ref);
-                    ws.apply_remote_layout(existing_layout, window, cx);
-                    ws
-                })
+            let roaming = cx.new(|_cx| {
+                let mut ws = RoamingWorkspace::new(
+                    tab_ws_uuid,
+                    tab_owner_host,
+                    state_dir.clone(),
+                    tab_route.clone(),
+                    font_size,
+                );
+                ws.set_shared_editor(editor_ref, workspace);
+                ws.set_repo_root(repo_root_ref);
+                ws
+            });
+            // Hydration is asynchronous (#652): the Route-aware background
+            // actor pulls the authoritative snapshot off the UI thread; an
+            // empty snapshot bootstraps the tab's initial terminal.
+            let runtime_ready = match tab_route {
+                Route::Managed(_) => true,
+                _ => state_dir.as_deref().is_some_and(|d| d.is_dir()),
+            };
+            if let Some(dir) = state_dir.clone().filter(|_| runtime_ready) {
+                Self::start_tab_roaming_actor(
+                    &roaming,
+                    tab_route,
+                    tab_cwd,
+                    tab_cmd.clone(),
+                    focus_now,
+                    dir,
+                    font_size,
+                    window,
+                    cx,
+                );
             } else {
-                let shell = tab_cmd.map(shell_for_command);
+                // No runtime authority for this tab (pure-local mode or an
+                // unavailable route): nothing hydrates asynchronously, so the
+                // initial terminal mounts synchronously like before #652.
+                let shell = tab_cmd.clone().map(shell_for_command);
                 let launch = terminal_view::launch(Some(tab_cwd.clone()), shell);
                 let terminal = cx.new(|cx| {
                     TerminalView::new(tab_route.clone(), launch, None, font_size, window, cx)
@@ -611,32 +618,9 @@ impl LyrelApp {
                     let fh = terminal.read(cx).terminal_focus_handle();
                     window.focus(&fh, cx);
                 }
-                let initial_block_id = Uuid::new_v4();
-                cx.new(|cx| {
-                    let mut ws = RoamingWorkspace::new(
-                        tab_ws_uuid,
-                        tab_owner_host,
-                        state_dir.clone(),
-                        tab_route.clone(),
-                        font_size,
-                    );
-                    ws.set_shared_editor(editor_ref, workspace);
-                    ws.set_repo_root(repo_root_ref);
-                    ws.mount_initial_terminal(initial_block_id, terminal, cx);
-                    ws
-                })
-            };
-            if matches!(tab_route, Route::Local)
-                && let Some(dir) = state_dir.clone()
-                && dir.is_dir()
-            {
-                RoamingWorkspace::start_roaming_subscription(
-                    &roaming,
-                    dir,
-                    tab_ws_uuid,
-                    window,
-                    cx,
-                );
+                roaming.update(cx, |ws, cx| {
+                    ws.mount_initial_terminal(Uuid::new_v4(), terminal, cx);
+                });
             }
             let weak_park = weak_self.clone();
             let weak_close_term = weak_self.clone();
@@ -2091,7 +2075,82 @@ impl LyrelApp {
         self.mount_terminal_as_new_tab(cwd, shell_name, custom_name, agent, terminal, window, cx);
     }
 
+    /// Starts the Route-aware background roaming actor for a workspace tab and
+    /// pumps its events into the `RoamingWorkspace` entity. Hydration decides
+    /// the tab's fate off the UI thread: an authoritative non-empty snapshot
+    /// restores the tab, while an empty one bootstraps the initial terminal.
     #[allow(clippy::too_many_arguments)]
+    fn start_tab_roaming_actor(
+        roaming: &Entity<RoamingWorkspace>,
+        tab_route: &Route,
+        tab_cwd: &Path,
+        tab_cmd: Option<String>,
+        focus_now: bool,
+        state_dir: PathBuf,
+        font_size: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let workspace_id = roaming.read(cx).layout().workspace_id;
+        let (actor, events) = crate::ui::roaming::start(tab_route.clone(), state_dir, workspace_id);
+        roaming.update(cx, |ws, _| ws.set_actor(actor));
+        let weak = roaming.downgrade();
+        let tab_route = tab_route.clone();
+        let tab_cwd = tab_cwd.to_path_buf();
+        window
+            .spawn(cx, async move |cx| {
+                loop {
+                    let event = match events.try_recv() {
+                        Ok(event) => event,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            // The actor thread is a plain OS thread and cannot
+                            // wake the executor across threads; poll on a short
+                            // timer instead (see `attach_actor`).
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                            continue;
+                        }
+                    };
+                    let bootstrap_initial = matches!(
+                        &event,
+                        crate::ui::roaming::Event::Hydrated(layout)
+                            if layout.root.is_none() && layout.blocks.is_empty()
+                    );
+                    if weak
+                        .update_in(cx, |ws, window, cx| {
+                            ws.handle_roaming_event(event, window, cx);
+                            if bootstrap_initial && ws.needs_initial_terminal() {
+                                let shell = tab_cmd.clone().map(shell_for_command);
+                                let launch = terminal_view::launch(Some(tab_cwd.clone()), shell);
+                                let terminal = cx.new(|cx| {
+                                    TerminalView::new(
+                                        tab_route.clone(),
+                                        launch,
+                                        None,
+                                        font_size,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                cx.observe(&terminal, |_, _, cx| cx.notify()).detach();
+                                if focus_now {
+                                    let fh = terminal.read(cx).terminal_focus_handle();
+                                    window.focus(&fh, cx);
+                                }
+                                ws.mount_initial_terminal(Uuid::new_v4(), terminal, cx);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn mount_terminal_as_new_tab(
         &mut self,
         cwd: PathBuf,
@@ -2151,11 +2210,12 @@ impl LyrelApp {
             ws
         });
 
-        if matches!(self.route, Route::Local)
-            && let Some(dir) = self.state_dir.clone()
-            && dir.is_dir()
-        {
-            RoamingWorkspace::start_roaming_subscription(&roaming, dir, tab_ws_id, window, cx);
+        let runtime_ready = match self.route {
+            Route::Managed(_) => true,
+            _ => self.state_dir.as_deref().is_some_and(|d| d.is_dir()),
+        };
+        if let Some(dir) = self.state_dir.clone().filter(|_| runtime_ready) {
+            RoamingWorkspace::start_roaming_actor(&roaming, dir, window, cx);
         }
 
         let repo_name = matches!(self.route, Route::Local)

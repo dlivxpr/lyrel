@@ -649,7 +649,10 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
                 filter,
             )?)?)
         }
-        "agent.list" => Ok(serde_json::to_value(client.list_agents()?)?),
+        "agent.list" => {
+            let include_closed = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            Ok(serde_json::to_value(client.list_agents(include_closed)?)?)
+        }
         "agent.resume_status" => {
             let terminal: Terminal = serde_json::from_value(
                 args.get("terminal")

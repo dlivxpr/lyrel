@@ -188,53 +188,51 @@ mod whole_window_runtime {
             json!({ "runs": 0 }),
         );
 
+        // Window A mounts Terminal + Code + staged Diff + Plugin on the real
+        // runtime; submissions go through the runtime authority directly and
+        // each window reconciles the authoritative snapshots (the async actor
+        // submission path is covered by the `roaming` module tests).
+        let r1 = client
+            .mutate_workspace(WorkspaceMutation {
+                workspace_id,
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: 0,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: None,
+                    new_block_id: term_block_id,
+                    block: Block::Terminal { terminal: term },
+                    axis: Axis::Horizontal,
+                    first: false,
+                },
+            })
+            .unwrap();
+        assert_eq!(r1.outcome, ReceiptOutcome::Applied);
+
+        for (rev, id, blk) in [
+            (1, code_block_id, Block::Code(code.clone())),
+            (2, diff_block_id, Block::Diff(diff.clone())),
+            (3, plugin_block_id, Block::Plugin(plugin.clone())),
+        ] {
+            let r = client
+                .mutate_workspace(WorkspaceMutation {
+                    workspace_id,
+                    op_id: Uuid::new_v4(),
+                    expected_layout_rev: rev,
+                    operation: WorkspaceOp::SplitBlock {
+                        anchor: Some(term_block_id),
+                        new_block_id: id,
+                        block: blk,
+                        axis: Axis::Horizontal,
+                        first: false,
+                    },
+                })
+                .unwrap();
+            assert_eq!(r.outcome, ReceiptOutcome::Applied);
+        }
+        let mounted = client.workspace_snapshot(workspace_id).unwrap();
         win_a
             .update(cx, |this, window, cx| {
-                let r1 = this
-                    .submit_mutation(
-                        WorkspaceMutation {
-                            workspace_id,
-                            op_id: Uuid::new_v4(),
-                            expected_layout_rev: 0,
-                            operation: WorkspaceOp::SplitBlock {
-                                anchor: None,
-                                new_block_id: term_block_id,
-                                block: Block::Terminal { terminal: term },
-                                axis: Axis::Horizontal,
-                                first: false,
-                            },
-                        },
-                        window,
-                        cx,
-                    )
-                    .unwrap();
-                assert_eq!(r1.outcome, ReceiptOutcome::Applied);
-
-                for (rev, id, blk) in [
-                    (1, code_block_id, Block::Code(code.clone())),
-                    (2, diff_block_id, Block::Diff(diff.clone())),
-                    (3, plugin_block_id, Block::Plugin(plugin.clone())),
-                ] {
-                    let r = this
-                        .submit_mutation(
-                            WorkspaceMutation {
-                                workspace_id,
-                                op_id: Uuid::new_v4(),
-                                expected_layout_rev: rev,
-                                operation: WorkspaceOp::SplitBlock {
-                                    anchor: Some(term_block_id),
-                                    new_block_id: id,
-                                    block: blk,
-                                    axis: Axis::Horizontal,
-                                    first: false,
-                                },
-                            },
-                            window,
-                            cx,
-                        )
-                        .unwrap();
-                    assert_eq!(r.outcome, ReceiptOutcome::Applied);
-                }
+                this.apply_remote_layout(mounted, window, cx);
             })
             .unwrap();
 
@@ -254,41 +252,47 @@ mod whole_window_runtime {
             })
             .unwrap();
 
-        // Window A triggers a Plugin button event with op_id idempotency on real runtime.
+        // A Plugin button event carries `op_id` idempotency on the real runtime:
+        // the deterministic `last_event` merge rebases to the runtime, and a
+        // replayed op_id returns the identical receipt.
         let button_op = Uuid::new_v4();
+        let mut updated_plugin = plugin.clone();
+        let mut obj = match &updated_plugin.payload {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("last_event".into(), json!({ "ev": "run", "id": "btn-go" }));
+        updated_plugin.set_payload(serde_json::Value::Object(obj));
+        updated_plugin.set_block_rev(updated_plugin.block_rev.saturating_add(1));
+        let button_mutation = WorkspaceMutation {
+            workspace_id,
+            op_id: button_op,
+            expected_layout_rev: 4,
+            operation: WorkspaceOp::UpdateBlock {
+                block_id: plugin_block_id,
+                expected_block_rev: Some(0),
+                block: Block::Plugin(updated_plugin),
+            },
+        };
+        let receipt = client.mutate_workspace(button_mutation.clone()).unwrap();
+        assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
+        let replay = client.mutate_workspace(button_mutation).unwrap();
+        assert_eq!(replay.outcome, ReceiptOutcome::Applied);
+        assert_eq!(replay.layout_rev, receipt.layout_rev);
+        let after_button = client.workspace_snapshot(workspace_id).unwrap();
         win_a
             .update(cx, |this, window, cx| {
-                let receipt = this
-                    .handle_plugin_button_event(
-                        plugin_block_id,
-                        json!({ "ev": "run", "id": "btn-go" }),
-                        button_op,
-                        window,
-                        cx,
-                    )
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
-            })
-            .unwrap();
-
-        // Window A closes the staged Diff block; Window B reconciles and retains Code + draft!
-        win_a
-            .update(cx, |this, window, cx| {
+                this.apply_remote_layout(after_button, window, cx);
                 let rev = this.layout().layout_rev;
-                let r = this
-                    .submit_mutation(
-                        WorkspaceMutation {
-                            workspace_id,
-                            op_id: Uuid::new_v4(),
-                            expected_layout_rev: rev,
-                            operation: WorkspaceOp::CloseBlockLeaf {
-                                block_id: diff_block_id,
-                            },
+                let r = client
+                    .mutate_workspace(WorkspaceMutation {
+                        workspace_id,
+                        op_id: Uuid::new_v4(),
+                        expected_layout_rev: rev,
+                        operation: WorkspaceOp::CloseBlockLeaf {
+                            block_id: diff_block_id,
                         },
-                        window,
-                        cx,
-                    )
+                    })
                     .unwrap();
                 assert_eq!(r.outcome, ReceiptOutcome::Applied);
             })
