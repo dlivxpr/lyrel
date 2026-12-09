@@ -1,5 +1,8 @@
 //! 独立 960×700 无边框设置窗口，与 main 1:1 对齐。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Root, Sizable as _, TitleBar, h_flex};
@@ -18,7 +21,10 @@ const DEFAULT_SIZE: (f32, f32) = (960., 700.);
 const MIN_SIZE: (f32, f32) = (720., 480.);
 
 #[derive(Default)]
-struct OpenSettingsWindow(Option<(AnyWindowHandle, Entity<SettingsView>)>);
+struct OpenSettingsWindow {
+    opening: Option<SettingsSection>,
+    open: Option<(AnyWindowHandle, Entity<SettingsView>)>,
+}
 impl Global for OpenSettingsWindow {}
 
 pub(crate) struct SettingsWindow {
@@ -107,9 +113,10 @@ impl Render for SettingsWindow {
 }
 
 pub(crate) fn open_or_focus(section: SettingsSection, cx: &mut App) {
-    if let Some((handle, view)) = cx
-        .try_global::<OpenSettingsWindow>()
-        .and_then(|g| g.0.clone())
+    if !cx.has_global::<OpenSettingsWindow>() {
+        cx.set_global(OpenSettingsWindow::default());
+    }
+    if let Some((handle, view)) = cx.global::<OpenSettingsWindow>().open.clone()
         && handle
             .update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.set_section(section, cx));
@@ -119,6 +126,14 @@ pub(crate) fn open_or_focus(section: SettingsSection, cx: &mut App) {
     {
         return;
     }
+
+    let global = cx.global_mut::<OpenSettingsWindow>();
+    if global.opening.is_some() {
+        global.opening = Some(section);
+        return;
+    }
+    global.open = None;
+    global.opening = Some(section);
 
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
@@ -138,20 +153,85 @@ pub(crate) fn open_or_focus(section: SettingsSection, cx: &mut App) {
         ..Default::default()
     };
 
-    let mut created_view: Option<Entity<SettingsView>> = None;
-    if let Ok(handle) = cx.open_window(options, |window, cx| {
+    let created_view = Rc::new(RefCell::new(None));
+    let created_in_window = created_view.clone();
+    let opened = cx.open_window(options, move |window, cx| {
         crate::ui::theme::apply_theme(Some(window), cx);
+        let window_id = window.window_handle().window_id();
         let win = cx.new(|cx| SettingsWindow::new(section, window, cx));
-        created_view = Some(win.read(cx).view.clone());
-        cx.observe_release(&win, |_, cx| {
+        created_in_window
+            .borrow_mut()
+            .replace(win.read(cx).view.clone());
+        cx.observe_release(&win, move |_, cx| {
             if cx.has_global::<OpenSettingsWindow>() {
-                cx.global_mut::<OpenSettingsWindow>().0 = None;
+                let global = cx.global_mut::<OpenSettingsWindow>();
+                if global
+                    .open
+                    .as_ref()
+                    .is_some_and(|(handle, _)| handle.window_id() == window_id)
+                {
+                    global.open = None;
+                }
             }
         })
         .detach();
         cx.new(|cx| Root::new(win, window, cx))
-    }) && let Some(view) = created_view
-    {
-        cx.set_global(OpenSettingsWindow(Some((handle.into(), view))));
+    });
+    cx.spawn(async move |cx| match opened.await {
+        Ok(handle) => {
+            let view = created_view
+                .borrow_mut()
+                .take()
+                .expect("open_window ran its build closure");
+            cx.update(|cx| {
+                if handle.update(cx, |_, _, _| {}).is_err() {
+                    cx.global_mut::<OpenSettingsWindow>().opening = None;
+                    return;
+                }
+                let section = cx
+                    .global_mut::<OpenSettingsWindow>()
+                    .opening
+                    .take()
+                    .unwrap_or(section);
+                view.update(cx, |view, cx| view.set_section(section, cx));
+                cx.global_mut::<OpenSettingsWindow>().open = Some((handle.into(), view));
+            });
+        }
+        Err(error) => {
+            log::error!("failed to open settings window: {error}");
+            cx.update(|cx| cx.global_mut::<OpenSettingsWindow>().opening = None);
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{TestAppContext, test::TestWindowExt as _};
+
+    #[gpui_kit::test]
+    async fn repeated_requests_open_one_settings_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Config::default());
+        });
+
+        cx.update(|cx| {
+            open_or_focus(SettingsSection::General, cx);
+            open_or_focus(SettingsSection::About, cx);
+        });
+        cx.spawn(|_| async {}).await;
+
+        let windows = cx.update(|cx| cx.windows());
+        assert_eq!(windows.len(), 1);
+        cx.update_window(windows[0], |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("settings-window-root").is_some());
+        })
+        .unwrap();
+
+        cx.update(|cx| open_or_focus(SettingsSection::Input, cx));
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
     }
 }

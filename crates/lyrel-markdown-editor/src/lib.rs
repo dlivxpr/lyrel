@@ -6192,12 +6192,7 @@ mod tests {
     /// be read against the document — it landed mid-character and crashed.
     #[gpui_kit::test]
     fn ime_composition_caret_is_relative_to_the_composed_text(cx: &mut gpui_kit::TestAppContext) {
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| EditorState::new(window, cx).with_text("abc", cx))
-            })
-            .unwrap()
-        });
+        let editor = cx.add_window(|window, cx| EditorState::new(window, cx).with_text("abc", cx));
         editor
             .update(cx, |e, window, cx| {
                 e.selection.selected_range = 3..3;
@@ -6224,12 +6219,8 @@ mod tests {
     /// panicked slicing the run. Undo must drop them (the host re-checks).
     #[gpui_kit::test]
     fn undo_drops_stale_diagnostics(cx: &mut gpui_kit::TestAppContext) {
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| EditorState::new(window, cx).with_text("今日\n회의가", cx))
-            })
-            .unwrap()
-        });
+        let editor =
+            cx.add_window(|window, cx| EditorState::new(window, cx).with_text("今日\n회의가", cx));
         editor
             .update(cx, |e, window, cx| {
                 e.set_diagnostics(vec![super::Diagnostic { range: 7..16 }], cx);
@@ -6247,12 +6238,7 @@ mod tests {
     fn coloring_inside_a_highlight_keeps_tags_nested(cx: &mut gpui_kit::TestAppContext) {
         let mark = "<mark style=\"background:#fff3a0\">";
         let text = format!("a {mark}yellow mark</mark>, b");
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| EditorState::new(window, cx).with_text(&text, cx))
-            })
-            .unwrap()
-        });
+        let editor = cx.add_window(|window, cx| EditorState::new(window, cx).with_text(&text, cx));
         editor
             .update(cx, |e, _window, cx| {
                 // The rendered word ends where the hidden `</mark>` does, so a
@@ -6289,12 +6275,8 @@ mod tests {
 
     #[gpui_kit::test]
     fn windows_word_and_document_keys(cx: &mut gpui_kit::TestAppContext) {
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| EditorState::new(window, cx).with_text("one two\nthree", cx))
-            })
-            .unwrap()
-        });
+        let editor = cx
+            .add_window(|window, cx| EditorState::new(window, cx).with_text("one two\nthree", cx));
         editor
             .update(cx, |e, window, cx| {
                 e.selection.selected_range = 7..7;
@@ -6598,16 +6580,11 @@ mod tests {
 
     #[gpui_kit::test]
     fn table_cells_render_inline_markdown_markers(cx: &mut gpui_kit::TestAppContext) {
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    EditorState::new(window, cx).with_text(
-                        "| Link | Emphasis | Code |\n| --- | --- | --- |\n| [Guide](https://example.com) | **bold** | `cargo test` |",
-                        cx,
-                    )
-                })
-            })
-            .unwrap()
+        let editor = cx.add_window(|window, cx| {
+            EditorState::new(window, cx).with_text(
+                "| Link | Emphasis | Code |\n| --- | --- | --- |\n| [Guide](https://example.com) | **bold** | `cargo test` |",
+                cx,
+            )
         });
         let window = editor
             .update(cx, |editor, window, cx| {
@@ -6633,12 +6610,7 @@ mod tests {
         let code_bg = gpui_kit::hsla(0.6, 0.2, 0.2, 1.0);
         let link_color = gpui_kit::hsla(0.58, 0.9, 0.55, 1.0);
         let selection_color = gpui_kit::hsla(0.58, 0.9, 0.55, 0.25);
-        let editor = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| EditorState::new(window, cx).with_text(source, cx))
-            })
-            .unwrap()
-        });
+        let editor = cx.add_window(|window, cx| EditorState::new(window, cx).with_text(source, cx));
         let window = editor
             .update(cx, |editor, window, cx| {
                 let style = super::SyntaxStyle {

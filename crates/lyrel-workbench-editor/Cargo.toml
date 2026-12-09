@@ -58,7 +58,7 @@ ureq = { version = "3", default-features = false, features = ["rustls", "win-sys
 percent-encoding = "2"
 notify.workspace = true
 yaml-edit = { version = "=0.3.6", default-features = false }
-tree-sitter = "=0.26.13"
+tree-sitter = "=0.27.2"
 # Pure-Rust TextMate/Syntect fallback for long-tail languages without compiled
 # Tree-sitter grammars. `regex-fancy` / `syntect-fancy` avoids Oniguruma C FFI
 # so Windows MSVC `+crt-static` and macOS/Linux build cleanly.

@@ -1900,25 +1900,13 @@ mod tests {
     ) {
         use gpui_kit::component::Root;
         use gpui_kit::{
-            AppContext as _, Bounds, MouseButton, Point, ScrollDelta, ScrollEvent, Size,
-            WindowBounds, WindowOptions, test::TestEventExt as _, test::TestWindowExt as _,
+            AppContext as _, MouseButton, ScrollDelta, ScrollEvent, Size, test::TestEventExt as _,
+            test::TestWindowExt as _,
         };
-        let window = cx.update(|cx| {
-            gpui_kit::component::init(cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Point::default(),
-                        Size::new(px(1200.), px(800.)),
-                    ))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let root = cx.new(|_| EmptyRoot);
-                    cx.new(|cx| Root::new(root, window, cx))
-                },
-            )
-            .unwrap()
+        cx.update(gpui_kit::component::init);
+        let window = cx.open_window(Size::new(px(1200.), px(800.)), |window, cx| {
+            let root = cx.new(|_| EmptyRoot);
+            Root::new(root, window, cx)
         });
         let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
         let preview = vcx.update(|window, cx| {
@@ -2041,8 +2029,8 @@ mod tests {
         use gpui_kit::component::Root;
         use gpui_kit::test::TestWindowExt as _;
         use gpui_kit::{
-            AppContext as _, Bounds, FocusHandle, InteractiveElement as _, ParentElement as _,
-            Point, Render, Size, WindowBounds, WindowOptions, div,
+            AppContext as _, FocusHandle, InteractiveElement as _, ParentElement as _, Render,
+            Size, div,
         };
 
         struct FocusHost {
@@ -2059,29 +2047,17 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let mut handles: Option<(FocusHandle, FocusHandle)> = None;
-        let window = cx.update(|cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Point::default(),
-                        Size::new(px(1200.), px(800.)),
-                    ))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let host = cx.new(|cx| {
-                        let editor_focus = cx.focus_handle();
-                        let toolbar_focus = cx.focus_handle();
-                        handles = Some((editor_focus.clone(), toolbar_focus.clone()));
-                        FocusHost {
-                            editor_focus,
-                            toolbar_focus,
-                        }
-                    });
-                    cx.new(|cx| Root::new(host, window, cx))
-                },
-            )
-            .unwrap()
+        let window = cx.open_window(Size::new(px(1200.), px(800.)), |window, cx| {
+            let host = cx.new(|cx| {
+                let editor_focus = cx.focus_handle();
+                let toolbar_focus = cx.focus_handle();
+                handles = Some((editor_focus.clone(), toolbar_focus.clone()));
+                FocusHost {
+                    editor_focus,
+                    toolbar_focus,
+                }
+            });
+            Root::new(host, window, cx)
         });
         let (editor_focus, toolbar_focus) = handles.expect("focus handles created");
         let mut vcx = gpui_kit::VisualTestContext::from_window(window.into(), cx);

@@ -2533,4 +2533,61 @@ mod tests {
             "the printable bytes keep their ASCII column: {text}"
         );
     }
+
+    struct SplitSqliteViews {
+        first: Entity<SqliteView>,
+        second: Entity<SqliteView>,
+    }
+
+    impl gpui_kit::Render for SplitSqliteViews {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(self.first.clone())
+                .child(self.second.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn split_sqlite_views_have_distinct_table_identities(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_host::sqlite::{SqliteObject, SqliteObjectKind, SqliteOpened};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let host = lyrel_host::local::new();
+        let opened = SqliteOpened {
+            view: 1,
+            objects: vec![SqliteObject {
+                name: "items".into(),
+                kind: SqliteObjectKind::Table,
+                sql: "CREATE TABLE items(id INTEGER PRIMARY KEY)".into(),
+            }],
+            journal_mode: "wal".into(),
+            idle_millis: 0,
+            max_age_millis: 0,
+        };
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let document = cx.new(|cx| {
+                SqliteDocument::new(host, PathBuf::from("identity.sqlite"), Ok(opened), cx)
+            });
+            SplitSqliteViews {
+                first: cx.new(|cx| SqliteView::new(document.clone(), window, cx)),
+                second: cx.new(|cx| SqliteView::new(document, window, cx)),
+            }
+        });
+        let tables = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.find_all("sqlite-table")
+        });
+
+        assert_eq!(tables.len(), 2);
+        assert_ne!(
+            tables[0].path(),
+            tables[1].path(),
+            "split database presentations must not share table element identity"
+        );
+    }
 }

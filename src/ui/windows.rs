@@ -1,11 +1,13 @@
 //! Desktop window registry, geometry persistence, and workspace window lifecycle for Next `LyrelApp`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Entity, Global, TitlebarOptions, WeakEntity,
+    AnyWindowHandle, App, AppContext as _, Bounds, Global, TitlebarOptions, WeakEntity,
     WindowBounds, WindowDecorations, WindowId, WindowOptions, point, px, size,
 };
 use lyrel_ui_base::config::Config;
@@ -201,6 +203,24 @@ pub fn open_at(cx: &mut App, workspace: Option<WorkspaceId>, open_path: Option<P
     open_with_route(cx, workspace, open_path, Route::Local, None);
 }
 
+pub fn open_at_with_callback(
+    cx: &mut App,
+    workspace: Option<WorkspaceId>,
+    open_path: Option<PathBuf>,
+    on_open: impl FnOnce(&mut App) + 'static,
+) {
+    open_full(
+        cx,
+        workspace,
+        None,
+        open_path,
+        Route::Local,
+        None,
+        None,
+        Some(Box::new(on_open)),
+    );
+}
+
 fn resolved_window_bounds(workspace: WorkspaceId, cx: &App) -> WindowBounds {
     let saved = WorkspaceStore::all(cx)
         .get(workspace)
@@ -226,7 +246,16 @@ pub(crate) fn open_with_route(
     route: Route,
     initial_command: Option<String>,
 ) {
-    open_full(cx, workspace, None, open_path, route, initial_command, None);
+    open_full(
+        cx,
+        workspace,
+        None,
+        open_path,
+        route,
+        initial_command,
+        None,
+        None,
+    );
 }
 
 pub(crate) fn open_named_with_route(
@@ -236,12 +265,21 @@ pub(crate) fn open_named_with_route(
     open_path: Option<PathBuf>,
     route: Route,
 ) {
-    open_full(cx, workspace, custom_name, open_path, route, None, None);
+    open_full(
+        cx,
+        workspace,
+        custom_name,
+        open_path,
+        route,
+        None,
+        None,
+        None,
+    );
 }
 
 pub(crate) fn open_with_transferred_tab(cx: &mut App, tab: WorkbenchTab, route: Route) {
     let cwd = tab.cwd.clone();
-    open_full(cx, None, None, Some(cwd), route, None, Some(tab));
+    open_full(cx, None, None, Some(cwd), route, None, Some(tab), None);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -253,6 +291,7 @@ fn open_full(
     route: Route,
     initial_command: Option<String>,
     transferred_tab: Option<WorkbenchTab>,
+    on_open: Option<Box<dyn FnOnce(&mut App)>>,
 ) {
     WindowRegistry::init(cx);
     let workspace = if cx.has_global::<WorkspaceStore>() {
@@ -274,8 +313,9 @@ fn open_full(
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
         ..Default::default()
     };
-    let mut created: Option<Entity<LyrelApp>> = None;
-    let opened = cx.open_window(options, |window, cx| {
+    let created = Rc::new(RefCell::new(None));
+    let created_in_window = created.clone();
+    let opened = cx.open_window(options, move |window, cx| {
         crate::ui::theme::apply_theme(Some(window), cx);
         let window_id = window.window_handle().window_id();
         let app = cx.new(|cx| {
@@ -296,24 +336,32 @@ fn open_full(
             WindowRegistry::unregister(cx, window_id);
         })
         .detach();
-        created = Some(app.clone());
+        created_in_window.borrow_mut().replace(app.clone());
         cx.new(|cx| Root::new(app, window, cx))
     });
-    match (opened, created) {
-        (Ok(handle), Some(app)) => {
-            WindowRegistry::register(
-                cx,
-                handle.window_id(),
-                workspace,
-                handle.into(),
-                app.downgrade(),
-            );
+    cx.spawn(async move |cx| match opened.await {
+        Ok(handle) => {
+            let app = created.borrow_mut().take();
+            let Some(app) = app else {
+                log::error!("opened Next window without its application");
+                return;
+            };
+            cx.update(|cx| {
+                WindowRegistry::register(
+                    cx,
+                    handle.window_id(),
+                    workspace,
+                    handle.into(),
+                    app.downgrade(),
+                );
+                if let Some(on_open) = on_open {
+                    on_open(cx);
+                }
+            });
         }
-        (Err(error), _) => {
-            log::error!("failed to open Next window: {error}");
-        }
-        _ => {}
-    }
+        Err(error) => log::error!("failed to open Next window: {error}"),
+    })
+    .detach();
 }
 
 pub fn open_from_cli(cx: &mut App, path: Option<PathBuf>) {
@@ -403,12 +451,13 @@ pub fn open_browser_url(cx: &mut App, url: String) {
             return;
         }
     }
-    open_at(cx, None, None);
-    if let Some(ws) = WindowRegistry::most_recent(cx)
-        && let Some(app) = WindowRegistry::app_for(cx, ws).and_then(|w| w.upgrade())
-    {
-        app.update(cx, |app, cx| app.open_url(url, None, cx));
-    }
+    open_at_with_callback(cx, None, None, move |cx| {
+        if let Some(ws) = WindowRegistry::most_recent(cx)
+            && let Some(app) = WindowRegistry::app_for(cx, ws).and_then(|w| w.upgrade())
+        {
+            app.update(cx, |app, cx| app.open_url(url, None, cx));
+        }
+    });
 }
 
 pub fn deliver_open_path(cx: &mut App, path: Option<PathBuf>) {

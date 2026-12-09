@@ -41,10 +41,11 @@ fn two_presentations_share_host_edits_and_history_without_sharing_selection(
         assert_eq!(second.read(cx).selected_range(), 7..7);
     });
     assert_eq!(*observed.borrow(), vec![(1, vec![(4..4, "新".into())])]);
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, _| second.clone())
-            .unwrap()
+    let opened = cx.update(|cx| {
+        let content = second.clone();
+        cx.open_window(Default::default(), move |_, _| content)
     });
+    let window = cx.foreground_executor().block_test(opened).unwrap();
     window
         .update(cx, |view, window, cx| {
             view.focus_handle(cx).focus(window, cx)
@@ -87,12 +88,7 @@ fn source_representation_is_atomic_for_batch_edits_and_native_undo(cx: &mut Test
         .unwrap()
         .unwrap();
     let document = cx.update(|cx| cx.new(|_| Document::new(decoded.text, decoded.format)));
-    let editor = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| EditorState::for_document(document.clone(), cx))
-        })
-        .unwrap()
-    });
+    let editor = cx.add_window(|_, cx| EditorState::for_document(document.clone(), cx));
     editor
         .update(cx, |view, _, cx| {
             view.replace_ranges(vec![(0..0, "new\n".into()), (8..12, "BETA".into())], cx);

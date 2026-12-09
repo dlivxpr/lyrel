@@ -9,9 +9,9 @@
 //! leaving that window drops the state and its parsed tree, while the
 //! document keeps a bounded chapter cache and the illustration texture leases.
 //!
-//! HTML has no range-highlight or source-map APIs in Kit 0.9.1, so search
-//! marks are injected into a block's sanitized HTML. Links are handled through
-//! a queue (the `TextView` resolver must be `Send + Sync`) and never open an
+//! Kit's source hit testing does not paint range highlights, so search marks
+//! are injected into a block's sanitized HTML. Links are handled through a
+//! queue (the `TextView` resolver must be `Send + Sync`) and never open an
 //! external URL.
 
 use super::book_document::{BookDocument, BookState, ChapterData, IndexState};

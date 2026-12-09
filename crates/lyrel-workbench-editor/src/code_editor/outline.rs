@@ -412,7 +412,7 @@ pub fn outline_from_tree(language: &str, tree: &tree_sitter::Tree, text: &TextSn
         let mut name_parts: Vec<(usize, String)> = Vec::new();
         let mut body = None;
         let mut receiver = None;
-        for cap in m.captures {
+        for cap in m.captures() {
             let capture = names[cap.index as usize];
             let node = cap.node;
             if let Some(kind) = capture.strip_prefix("item.") {
