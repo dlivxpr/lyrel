@@ -395,7 +395,8 @@ where
                     PopupMenuItem::new(t(L10nKey::Close))
                         .on_click(move |_, w, cx| c_close(RightPanelCommand::CloseTab(tab), w, cx)),
                 )
-            });
+            })
+            .occlude(true);
 
         strip = strip.child(pill);
     }
@@ -1953,6 +1954,7 @@ pub(crate) fn render_sessions_tab(
                             }),
                         )
                     })
+                    .occlude(true)
                     .child(
                         h_flex()
                             .w_full()

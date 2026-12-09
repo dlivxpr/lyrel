@@ -753,7 +753,8 @@ where
                         on_menu.clone(),
                         cx,
                     )
-                });
+                })
+                .occlude(true);
 
             block = block.child(row);
         }
@@ -774,7 +775,8 @@ where
                     PopupMenuItem::new(t(L10nKey::AppMenuNewTab))
                         .on_click(move |_, window, cx| cb(TabContextCommand::NewTab, window, cx)),
                 )
-            }),
+            })
+            .occlude(true),
     );
 
     let resize_handle = div()

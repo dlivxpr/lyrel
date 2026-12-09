@@ -461,6 +461,7 @@ impl Render for WorkspaceSwitcher {
                             }
                             menu
                         })
+                        .occlude(true)
                         .child(
                             div()
                                 .flex_none()

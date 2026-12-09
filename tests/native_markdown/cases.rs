@@ -46,15 +46,10 @@ $$\n";
 
     let document =
         cx.update(|cx| cx.new(|_| Document::new(sample.to_owned(), TextFormat::default())));
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| {
-                let mut view = EditorState::for_document(document.clone(), cx);
-                configure(&mut view, cx);
-                view
-            })
-        })
-        .unwrap()
+    let window = cx.add_window(|_, cx| {
+        let mut view = EditorState::for_document(document.clone(), cx);
+        configure(&mut view, cx);
+        view
     });
 
     window
@@ -83,10 +78,11 @@ fn readonly_tsp_markdown_surface_renders_with_native_fonts(cx: &mut TestAppConte
 
     let content = "# Inline TSP Surface\n\n- **Status**: ready\n- 中文与 `code` 渲染\n";
     let view = cx.update(|cx| new_readonly_markdown_view(content, cx));
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, _| view.clone())
-            .unwrap()
+    let opened = cx.update(|cx| {
+        let content = view.clone();
+        cx.open_window(Default::default(), move |_, _| content)
     });
+    let window = cx.foreground_executor().block_test(opened).unwrap();
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -123,10 +119,11 @@ fn shared_document_edit_ime_and_undo_redo_fidelity(cx: &mut TestAppContext) {
         (document, first, second)
     });
 
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, _| second.clone())
-            .unwrap()
+    let opened = cx.update(|cx| {
+        let content = second.clone();
+        cx.open_window(Default::default(), move |_, _| content)
     });
+    let window = cx.foreground_executor().block_test(opened).unwrap();
 
     // Edit through EntityInputHandler (IME commit path) after rendering a real frame.
     window
@@ -181,15 +178,10 @@ fn document_history_441(cx: &mut TestAppContext) {
     let fixture = Fixture::with_params(64 * 1024, 20);
     let decoded = decode_source(&fixture.original).unwrap().unwrap();
     let document = cx.update(|cx| cx.new(|_| Document::new(decoded.text, decoded.format)));
-    let window = cx.update(|cx| {
-        cx.open_window(Default::default(), |_, cx| {
-            cx.new(|cx| {
-                let mut view = EditorState::for_document(document.clone(), cx);
-                configure(&mut view, cx);
-                view
-            })
-        })
-        .unwrap()
+    let window = cx.add_window(|_, cx| {
+        let mut view = EditorState::for_document(document.clone(), cx);
+        configure(&mut view, cx);
+        view
     });
 
     window

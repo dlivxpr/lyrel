@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use lyrel_foundation::host::{Entry, SharedHost};
 use lyrel_ui_base::i18n::{L10nKey, t};
@@ -641,6 +641,7 @@ impl Render for FileTreePanel {
                         .id(ElementId::Name(SharedString::from(format!(
                             "file-tree-row-{idx}"
                         ))))
+                        .test_support()
                         .flex_none()
                         .h(px(25.))
                         .pl(px(indent_px))
@@ -991,7 +992,8 @@ impl Render for FileTreePanel {
                                         },
                                     ),
                                 )
-                        }),
+                        })
+                        .occlude(true),
                 );
             }
         }
@@ -1056,5 +1058,56 @@ mod tests {
                     .any(|p| p.ends_with("notes.txt"))
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn dismissing_a_context_menu_does_not_open_the_file_under_pointer(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::init);
+        let dir = tempfile::tempdir().unwrap();
+        let host = lyrel_host::local::shared();
+        for index in 0..24 {
+            host.write_file(&dir.path().join(format!("file-{index:02}.txt")), b"content")
+                .unwrap();
+        }
+
+        let root = dir.path().to_path_buf();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let opened_in_handler = opened.clone();
+        let window = cx.add_window(|window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = FileTreePanel::new(host, root.clone(), window, cx);
+                panel.set_open_file_handler(Arc::new(move |_, _, _| {
+                    opened_in_handler.fetch_add(1, Ordering::SeqCst);
+                }));
+                panel
+            });
+            gpui_kit::component::Root::new(panel, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+
+        vcx.update(|window, cx| window.right_click("file-tree-row-0", cx));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_some());
+            window.click("file-tree-row-23", cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(
+            opened.load(Ordering::SeqCst),
+            0,
+            "the click that dismisses a menu must not open the file below it"
+        );
+
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+            window.click("file-tree-row-23", cx);
+        });
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
     }
 }

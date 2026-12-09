@@ -4198,46 +4198,42 @@ mod tests {
         let mut input_entity = None;
         let mut buf_id = None;
 
-        let window = cx
-            .update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    let panel = cx.new(|cx| {
-                        let mut panel = EditorPanelState::new(window, cx);
-                        let indent = lyrel_document::text::detect_indent("", "rust");
-                        let id = panel.buffers.create(
-                            host.clone(),
-                            PathBuf::from(path),
-                            None,
-                            BufferKind::Text,
-                            content.to_string(),
-                            TextFormat::default(),
-                            EditorConfig::default(),
-                            indent,
-                            None,
-                            window,
-                            cx,
-                            |p: &mut EditorPanelState| &mut p.buffers,
-                            |_, _, _| {},
-                        );
-                        input_entity = panel.buffers.get(id).and_then(|f| f.input.code()).cloned();
-                        buf_id = Some(id);
-                        panel
-                    });
-                    let id = buf_id.unwrap();
-                    let mut code = DocumentBufferGroup::new();
-                    code.show(id);
-                    panel_entity = Some(panel.clone());
-                    let view = cx.new(|_| WorkbenchBodyHost {
-                        panel,
-                        id,
-                        tab,
-                        code,
-                        context_menu_opens,
-                    });
-                    cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
-                })
-            })
-            .unwrap();
+        let window = cx.add_window(|window, cx| {
+            let panel = cx.new(|cx| {
+                let mut panel = EditorPanelState::new(window, cx);
+                let indent = lyrel_document::text::detect_indent("", "rust");
+                let id = panel.buffers.create(
+                    host.clone(),
+                    PathBuf::from(path),
+                    None,
+                    BufferKind::Text,
+                    content.to_string(),
+                    TextFormat::default(),
+                    EditorConfig::default(),
+                    indent,
+                    None,
+                    window,
+                    cx,
+                    |p: &mut EditorPanelState| &mut p.buffers,
+                    |_, _, _| {},
+                );
+                input_entity = panel.buffers.get(id).and_then(|f| f.input.code()).cloned();
+                buf_id = Some(id);
+                panel
+            });
+            let id = buf_id.unwrap();
+            let mut code = DocumentBufferGroup::new();
+            code.show(id);
+            panel_entity = Some(panel.clone());
+            let view = cx.new(|_| WorkbenchBodyHost {
+                panel,
+                id,
+                tab,
+                code,
+                context_menu_opens,
+            });
+            gpui_kit::component::Root::new(view, window, cx)
+        });
 
         let id = buf_id.unwrap();
         let mut code = DocumentBufferGroup::new();

@@ -4491,6 +4491,7 @@ impl RoamingWorkspace {
                         can_pip,
                     )
                 })
+                .occlude(true)
                 .into_any_element();
         }
         frame.into_any_element()

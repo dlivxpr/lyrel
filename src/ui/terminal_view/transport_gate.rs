@@ -132,10 +132,13 @@ pub(crate) fn run() -> Result<()> {
                     cx.new(|cx| gpui_kit::component::Root::new(view, window, cx))
                 },
             );
-            if let Err(error) = open {
-                eprintln!("{error:#}");
-                cx.quit();
-            }
+            cx.spawn(async move |cx| {
+                if let Err(error) = open.await {
+                    eprintln!("{error:#}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
         });
     result
         .lock()

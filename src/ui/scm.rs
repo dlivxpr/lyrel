@@ -2040,6 +2040,7 @@ impl ScmPanel {
                             }),
                         )
                     })
+                    .occlude(true)
                     // Reserve gutter width for multi-lane canvas overlay (or single dot while filtering)
                     .child(
                         h_flex()
