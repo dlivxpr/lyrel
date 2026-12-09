@@ -8,7 +8,7 @@
 //!
 //! Every function here takes the owning [`super::Host`]'s separator (`'\\'` for
 //! Windows hosts, `'/'` for POSIX hosts) and operates purely on string syntax,
-//! so a macOS client talking to a Windows remote `lyrel-server` (or vice versa)
+//! so a macOS client talking to a Windows remote `lyrel-runtime` (or vice versa)
 //! gets identical path semantics regardless of the desktop OS.
 
 use std::path::{Path, PathBuf};

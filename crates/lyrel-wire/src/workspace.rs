@@ -1,4 +1,4 @@
-//! Host-owned workspace and Block layout types for Next v3 (ADR-0009).
+//! Host-owned workspace and Block layout types for Lyrel runtime (ADR-0009).
 
 use std::collections::BTreeMap;
 

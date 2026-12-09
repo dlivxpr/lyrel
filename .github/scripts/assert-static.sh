@@ -3,7 +3,7 @@
 # Fail unless the binary is a fully static ELF — no dynamic loader, no shared
 # library dependencies.
 #
-# This is the mechanical guard behind decision D10: one `lyrel-server` binary
+# This is the mechanical guard behind decision D10: one `lyrel-runtime` binary
 # is pushed to arbitrary remote machines and must run
 # there regardless of what libc, and what *version* of it, that machine has. A
 # build that silently picked up a dynamic dependency would still pass a

@@ -1,12 +1,12 @@
 # The thin console CLI: the `lyrel` on the user's PATH.
-# A control/pane-protocol client of lyrel-server — the GUI is never required.
+# A control/pane-protocol client of lyrel-runtime — the GUI is never required.
 # Kept apart from the GUI binary on purpose (subsystem, upgrade file locks,
 # millisecond cold start).
 [package]
 name = "lyrel-cli"
 version.workspace = true
 edition.workspace = true
-description = "lyrel's command line: a thin client for the lyrel server — workspaces, tabs, panes, agents, no GUI required"
+description = "lyrel's command line: a thin client for the lyrel-runtime — workspaces, tabs, panes, agents, no GUI required"
 repository = "https://github.com/dlivxpr/lyrel"
 license = "Apache-2.0"
 publish = false

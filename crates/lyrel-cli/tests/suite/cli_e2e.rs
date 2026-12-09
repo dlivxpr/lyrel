@@ -179,7 +179,7 @@ fn cp_remote_m_targeting_preview_forward_launch_skill_and_worktree_run_end_to_en
     let remote_dir_str = remote_rt.state.to_string_lossy().into_owned();
     let env_remote = [("LYREL_RUNTIME_MACHINE_DIR_DEVBOX", remote_dir_str.as_str())];
 
-    // 1. `-m devbox status` targets the remote Next runtime.
+    // 1. `-m devbox status` targets the remote Lyrel runtime.
     let remote_status = run_json(&local_rt.state, &["-m", "devbox", "status"], &env_remote);
     assert_eq!(remote_status["host_id"], "remote-box");
 

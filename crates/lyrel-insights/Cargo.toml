@@ -11,7 +11,7 @@ publish = false
 # package does not link the Session Daemon, PTY, SSH, or GPUI.
 #
 # The crate is a production dependency of the root `lyrel` GUI package only;
-# `lyrel-server`, `lyrel-cli` and the static musl server never depend on it.
+# `lyrel-runtime`, `lyrel-cli` and the static musl server never depend on it.
 # The usage module (models, provider scrapers and browser session readers)
 # is desktop-only. Linux builds the skills/statistics/github modules.
 

@@ -190,7 +190,7 @@ pub(crate) fn find_local_runtime_binary() -> Result<PathBuf> {
     )))
 }
 
-/// Connects to a Next v4 runtime, failing if none can be located.
+/// Connects to a Lyrel runtime, failing if none can be located.
 pub(crate) fn connect_required(
     explicit: Option<&Path>,
     machine: Option<&str>,
@@ -204,7 +204,7 @@ pub(crate) fn connect_required(
         .with_context(|| format!("connecting to Lyrel runtime at {}", dir.display()))
 }
 
-/// Connects to a Next v4 runtime when active, or returns `Ok(None)` if no local endpoint exists.
+/// Connects to a Lyrel runtime when active, or returns `Ok(None)` if no local endpoint exists.
 pub(crate) fn maybe_connect(
     explicit: Option<&Path>,
     machine: Option<&str>,

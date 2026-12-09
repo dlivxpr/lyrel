@@ -22,6 +22,7 @@ struct TestRuntime {
 
 impl TestRuntime {
     fn start(state: &Path) -> Self {
+        crate::ensure_sibling_binaries();
         let mut child = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
             .arg(state)
             .stdout(Stdio::null())

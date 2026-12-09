@@ -177,7 +177,7 @@ impl UiState {
 /// panel shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqliteDocumentEvent {
-    /// Request updating the managed remote `lyrel-server` owning this database.
+    /// Request updating the managed remote `lyrel-runtime` owning this database.
     UpdateRemoteServer(lyrel_host::HostId),
 }
 

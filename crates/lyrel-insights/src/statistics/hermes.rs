@@ -34,7 +34,7 @@ pub fn discover_hermes(
     .ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "Hermes Host home unavailable; update lyrel-server",
+            "Hermes Host home unavailable; upgrade lyrel-runtime",
         )
     })?;
     let target = HookTarget::remote(host, home.into()).with_launch_commands(launch);

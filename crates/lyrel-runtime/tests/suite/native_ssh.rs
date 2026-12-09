@@ -201,6 +201,7 @@ struct LocalRuntime(Child);
 
 impl LocalRuntime {
     fn start(state: &Path) -> Self {
+        crate::ensure_sibling_binaries();
         Self(
             Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"))
                 .arg(state)

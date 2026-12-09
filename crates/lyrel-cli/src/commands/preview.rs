@@ -9,7 +9,7 @@ use crate::address::Context;
 use crate::cli::PreviewArgs;
 use crate::runtime_client;
 
-/// Request a Side Panel preview via Next v4 `lyrel-runtime` (`Command::Preview`).
+/// Request a Side Panel preview via `lyrel-runtime` (`Command::Preview`).
 pub(super) fn preview(
     args: PreviewArgs,
     runtime_dir: Option<&Path>,

@@ -506,7 +506,7 @@ pub(super) fn agent_roots(
                 Some("macos") => Some(PathBuf::from("/Library/Application Support/opencode")),
                 Some("linux") => Some(PathBuf::from("/etc/opencode")),
                 _ => {
-                    problems.push("OpenCode system skill source requires selected Host OS metadata; upgrade lyrel-server".into());
+                    problems.push("OpenCode system skill source requires selected Host OS metadata; upgrade lyrel-runtime".into());
                     None
                 }
             };

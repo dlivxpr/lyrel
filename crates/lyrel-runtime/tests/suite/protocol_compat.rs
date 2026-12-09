@@ -29,6 +29,7 @@ struct RuntimeProc {
 
 impl RuntimeProc {
     fn start(bin_dir: &Path, state: &Path, host_id: Option<&str>) -> Self {
+        crate::ensure_sibling_binaries();
         let runtime_exe = exe_path(bin_dir, "lyrel-runtime");
         let holder_exe = exe_path(bin_dir, "lyrel-holder");
         assert!(

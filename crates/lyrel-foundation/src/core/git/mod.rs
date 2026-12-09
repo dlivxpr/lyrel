@@ -6,7 +6,7 @@
 //! - [`log`] — what the history looks like, and how to lay it out in lanes
 //! - [`ops`] — how to *change* the repository
 //!
-//! Nothing here depends on gpui: the headless `lyrel-server` answers the same
+//! Nothing here depends on gpui: the headless `lyrel-runtime` answers the same
 //! questions for a remote workspace that `LocalHost` answers for this machine,
 //! and the conformance suite holds the two to the same behaviour.
 pub mod diff;

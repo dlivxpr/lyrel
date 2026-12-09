@@ -1102,11 +1102,11 @@ console.log(JSON.stringify({tokens:baseline.tokens+forkAfter.tokens-forkBefore.t
 }
 
 #[test]
-#[ignore = "requires isolated Next runtime state dir, native pi store and oracle in LYREL_PI_NEXT_*"]
+#[ignore = "requires isolated Lyrel runtime state dir, native pi store and oracle in LYREL_PI_NEXT_*"]
 fn statistics_pi_real_ssh_host_reads_official_persisted_history() {
     use lyrel_host::{HostId, RemoteHost};
     let state_dir = std::path::PathBuf::from(
-        std::env::var("LYREL_PI_NEXT_STATE").expect("isolated Next runtime state dir required"),
+        std::env::var("LYREL_PI_NEXT_STATE").expect("isolated Lyrel runtime state dir required"),
     );
     let store = std::env::var("LYREL_PI_SSH_STORE").expect("isolated native pi store required");
     let oracle: serde_json::Value = serde_json::from_str(

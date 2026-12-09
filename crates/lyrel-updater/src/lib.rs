@@ -62,14 +62,14 @@ pub fn check_runtime_health(state_dir: &Path) -> Result<(), String> {
         Ok(mut client) => client.request(ClientRequest::List),
         Err(push_err) => {
             return Err(format!(
-                "connecting to Next runtime at {}: {push_err}",
+                "connecting to Lyrel runtime at {}: {push_err}",
                 state_dir.display()
             ));
         }
     };
     match response {
         Ok(ClientResponse::Listed(_)) => Ok(()),
-        Ok(other) => Err(format!("unexpected Next runtime health reply: {other:?}")),
+        Ok(other) => Err(format!("unexpected Lyrel runtime health reply: {other:?}")),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -107,11 +107,13 @@ pub fn request_runtime_handover(state_dir: &Path) -> Result<bool, String> {
             Ok(true)
         }
         Ok(ClientResponse::HandoverBlocked { blockers }) => Err(format!(
-            "Next runtime planned handover blocked by {} issue(s)",
+            "Lyrel runtime planned handover blocked by {} issue(s)",
             blockers.len()
         )),
-        Ok(other) => Err(format!("unexpected Next runtime handover reply: {other:?}")),
-        Err(error) => Err(format!("requesting Next runtime handover: {error}")),
+        Ok(other) => Err(format!(
+            "unexpected Lyrel runtime handover reply: {other:?}"
+        )),
+        Err(error) => Err(format!("requesting Lyrel runtime handover: {error}")),
     }
 }
 
@@ -131,7 +133,7 @@ pub fn request_local_runtime_handover() -> Result<bool, String> {
 pub fn report_launch_health(path: &Path) {
     let health = match runtime_state_dir() {
         Some(dir) => check_runtime_health(&dir),
-        None => Err("Next runtime configuration directory is unavailable".to_string()),
+        None => Err("Lyrel runtime configuration directory is unavailable".to_string()),
     };
     write_health_receipt(path, health);
 }
@@ -473,6 +475,6 @@ mod tests {
     fn runtime_health_check_fails_when_no_runtime_is_listening() {
         let dir = tempfile::tempdir().unwrap();
         let err = check_runtime_health(dir.path()).unwrap_err();
-        assert!(err.contains("connecting to Next runtime"), "{err}");
+        assert!(err.contains("connecting to Lyrel runtime"), "{err}");
     }
 }

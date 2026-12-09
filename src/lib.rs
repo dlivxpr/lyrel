@@ -468,7 +468,7 @@ fn forward_open_path_with(
 fn forward_open_path(open_path: Option<&std::path::Path>) -> bool {
     forward_open_path_with(open_path, runtime_endpoint_missing, |path| {
         let dir = runtime_state_dir()
-            .ok_or_else(|| anyhow::anyhow!("no Next runtime state directory"))?;
+            .ok_or_else(|| anyhow::anyhow!("no Lyrel runtime state directory"))?;
         let mut client = lyrel_client::PushClient::connect(&dir)?;
         client.gui_open(path, None, None)
     })
@@ -595,7 +595,7 @@ fn run_browser_open(args: &[String]) -> i32 {
         }
     };
     let Some(dir) = runtime_state_dir() else {
-        eprintln!("lyrel browser-open: unable to locate Next runtime state directory");
+        eprintln!("lyrel browser-open: unable to locate Lyrel runtime state directory");
         return 1;
     };
     let delivered = match lyrel_client::PushClient::connect(&dir).and_then(|mut client| {

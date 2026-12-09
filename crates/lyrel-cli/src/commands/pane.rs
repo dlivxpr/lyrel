@@ -1,4 +1,4 @@
-//! `pane` / `split` subcommands converged onto Next v4 `block` / `layout` semantics.
+//! `pane` / `split` subcommands converged onto Lyrel runtime `block` / `layout` semantics.
 
 use std::collections::HashSet;
 use std::path::Path;

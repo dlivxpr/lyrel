@@ -161,7 +161,7 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
     let desc = run_cli_json(&rt.state, &["api", "describe", "workspace.split_block"]);
     assert_eq!(desc["method"]["idempotency"], "op_id");
 
-    // 2. `lyrel run` executes a command in Next runtime, captures exit code & output
+    // 2. `lyrel run` executes a command in Lyrel runtime, captures exit code & output
     let run_cmd = echo_shell_cmd("NEXT_V3_RUN_OK");
     let mut run_args = vec!["run", "--"];
     let run_refs: Vec<&str> = run_cmd.iter().map(String::as_str).collect();

@@ -1,7 +1,7 @@
 //! The engine behind [`Host::search_content`](super::Host::search_content):
 //! "find in files" over one machine's filesystem.
 //!
-//! The local host runs it directly and a remote `lyrel-server` runs the very
+//! The local host runs it directly and a remote `lyrel-runtime` runs the very
 //! same code on its side of the wire, so what a query matches, which files it
 //! skips and where each cap bites cannot differ between a local and a remote
 //! pane.

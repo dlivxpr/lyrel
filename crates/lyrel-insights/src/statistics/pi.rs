@@ -15,7 +15,7 @@ pub fn discover_pi(host: &dyn Host, launch: &HashMap<String, String>) -> io::Res
     let home = keys
         .into_iter()
         .find_map(|k| environment.get(k).filter(|v| !v.is_empty()))
-        .ok_or_else(|| unsupported("selected Host does not report home; upgrade lyrel-server"))?;
+        .ok_or_else(|| unsupported("selected Host does not report home; upgrade lyrel-runtime"))?;
     let target = HookTarget::remote(host, home.into()).with_launch_commands(launch);
     let environment = target.agent_environment(HookAgent::Pi)?;
     let home = target.agent_home(&environment)?;

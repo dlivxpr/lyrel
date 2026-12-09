@@ -305,7 +305,7 @@ fi
 # macOS 26 user read "contains Intel parts" off the Apple Silicon bundle (#687).
 # The published bundles turned out clean — every Mach-O in them thin arm64 —
 # but nothing here had ever checked: assert-macho.sh only ever pointed at the
-# standalone lyrel-server asset, so a helper built without --target, a dylib
+# standalone lyrel-runtime asset, so a helper built without --target, a dylib
 # dragged in from the runner, or a universal binary would have shipped, and been
 # found by a user rather than by this script.
 #

@@ -1,4 +1,4 @@
-//! `ws` / `ls` / `new` subcommands converged onto Next v4 `Workspaces` (`block` / `layout`).
+//! `ws` / `ls` / `new` subcommands converged onto Lyrel runtime `Workspaces` (`block` / `layout`).
 
 use std::path::Path;
 

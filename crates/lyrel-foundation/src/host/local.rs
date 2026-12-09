@@ -54,7 +54,7 @@ pub type HostEndProcessHandler =
 /// `fetch`/`pull`/`push` — `status`, `diff` and `log` have nothing to prompt
 /// about, so carrying it on the read path too costs nothing and buys the one
 /// thing we cannot get any other way: the wire carries a single `Git` request
-/// with no "this one talks to a network" bit, so the remote `lyrel-server`
+/// with no "this one talks to a network" bit, so the remote `lyrel-runtime`
 /// arrives here with the same args and is protected by the same rule, without a
 /// protocol change.
 ///

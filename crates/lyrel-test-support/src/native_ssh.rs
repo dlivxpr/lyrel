@@ -81,6 +81,6 @@ impl NativeSshFixture {
 
     pub fn connect(&self) -> Result<PushClient> {
         PushClient::prefer_managed_bootstrap(&self.local_runtime, &self.spec, None)?
-            .ok_or_else(|| anyhow::anyhow!("remote managed Next runtime unavailable"))
+            .ok_or_else(|| anyhow::anyhow!("remote managed Lyrel runtime unavailable"))
     }
 }

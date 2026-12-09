@@ -19,6 +19,7 @@ struct TestRuntime {
 
 impl TestRuntime {
     fn start(state: &Path, host_id: Option<&str>) -> Self {
+        crate::ensure_sibling_binaries();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_lyrel-runtime"));
         cmd.arg(state).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(id) = host_id {

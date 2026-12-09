@@ -32,7 +32,7 @@ pub fn discover_opencode(
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "OpenCode Host home is unavailable; upgrade lyrel-server",
+                "OpenCode Host home is unavailable; upgrade lyrel-runtime",
             )
         })?;
     let cwd = PathBuf::from(home);
