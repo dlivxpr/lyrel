@@ -341,10 +341,11 @@ fn open_full(
     });
     cx.spawn(async move |cx| match opened.await {
         Ok(handle) => {
-            let app = created
-                .borrow_mut()
-                .take()
-                .expect("open_window ran its build closure");
+            let app = created.borrow_mut().take();
+            let Some(app) = app else {
+                log::error!("opened Next window without its application");
+                return;
+            };
             cx.update(|cx| {
                 WindowRegistry::register(
                     cx,

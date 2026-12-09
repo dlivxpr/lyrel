@@ -184,6 +184,10 @@ pub(crate) fn open_or_focus(section: SettingsSection, cx: &mut App) {
                 .take()
                 .expect("open_window ran its build closure");
             cx.update(|cx| {
+                if handle.update(cx, |_, _, _| {}).is_err() {
+                    cx.global_mut::<OpenSettingsWindow>().opening = None;
+                    return;
+                }
                 let section = cx
                     .global_mut::<OpenSettingsWindow>()
                     .opening

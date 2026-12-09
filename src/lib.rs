@@ -1276,11 +1276,11 @@ pub fn run() {
                         .detach();
                 }
                 crate::ui::windows::announce_detached_at_launch(cx, reopen);
+                if config_outcome.failed() {
+                    notify_config_load_failed(cx, config_outcome, true);
+                }
             },
         );
-        if config_outcome.failed() {
-            notify_config_load_failed(cx, config_outcome, true);
-        }
     });
 }
 
