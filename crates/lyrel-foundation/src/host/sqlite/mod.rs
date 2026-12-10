@@ -2,8 +2,9 @@
 //! and the operation-scoped cancellation token.
 //!
 //! The read-only engine behind these types — the `rusqlite` connection pool,
-//! per-view transaction and sweeper — stays in `lyrel-core`; it implements
-//! [`SqliteEngine`] and a full local Host gets it injected at construction.
+//! per-view transaction and sweeper — lives in the standalone GUI-free
+//! `lyrel-sqlite` crate; it implements [`SqliteEngine`] and a full local
+//! Host gets it injected at construction.
 //! The C-free base `LocalHost` carries no engine and reports `Unsupported`,
 //! exactly like a transport that cannot browse at all.
 //!

@@ -14,6 +14,11 @@ pub const DEFAULT_INBOX_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_DRAFT_WAIT_MS: u64 = 150;
 pub const DEFAULT_DRAFT_WAIT_TIMEOUT_MS: u64 = 3000;
 
+/// Maximum duration a single server-side `AgentHub::wait` call blocks before
+/// answering `timed_out`; longer waits are the client's job to loop across
+/// atomic `since_cursor` slices (ADR-0016).
+pub const MAX_AGENT_WAIT_SLICE_MS: u64 = 5_000;
+
 /// Authenticated sender identity populated strictly by `lyrel-runtime` from the
 /// authenticated connection (never trusted from `$LYREL_BLOCK_ID` or client claims).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,7 +377,13 @@ pub enum AgentRequest {
         #[serde(default)]
         filter: Vec<WaitFilter>,
     },
-    ListAgents,
+    /// Lifecycle snapshots for tracked Blocks. Defaults to active Blocks only;
+    /// `include_closed` adds the bounded closed-block tombstones retained for
+    /// recent `wait(BlockClosed)` observers (#652).
+    ListAgents {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_closed: bool,
+    },
     ResumeStatus {
         terminal: Terminal,
     },

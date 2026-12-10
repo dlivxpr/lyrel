@@ -3,10 +3,11 @@
 
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_client::PushClient;
+use lyrel_client::{AgentListing, PushClient};
 use lyrel_wire::agent::{BlockActivityState, PtyTokenScope, SendMode, WaitFilter};
 use lyrel_wire::methods::{METHODS, PermissionScope};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Terminal};
@@ -20,6 +21,98 @@ use crate::runtime_client;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// One MCP stdio session's runtime connection. The client is created up front
+/// and, after any poisoned or dropped connection, transparently rebuilt with
+/// the session's exact scope set re-applied via `restrict_scopes` — a
+/// reconnect must never silently widen what the configured `--scopes` granted
+/// (ADR-0016).
+struct Session {
+    client: PushClient,
+    scopes: Vec<PermissionScope>,
+    active_scopes: HashSet<PermissionScope>,
+    runtime_dir: Option<PathBuf>,
+    machine: Option<String>,
+    config_dir: Option<String>,
+    broken: bool,
+}
+
+impl Session {
+    fn connect(
+        scopes: Vec<PermissionScope>,
+        runtime_dir: Option<&Path>,
+        machine: Option<&str>,
+        config_dir: Option<&str>,
+    ) -> Result<Self> {
+        let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
+        // Enforce the exact same permission scopes inside `lyrel-runtime` on this connection!
+        let granted = client
+            .restrict_scopes(&scopes)
+            .context("restricting runtime connection permission scopes")?;
+        Ok(Self {
+            client,
+            scopes,
+            active_scopes: granted.into_iter().collect(),
+            runtime_dir: runtime_dir.map(Path::to_path_buf),
+            machine: machine.map(str::to_owned),
+            config_dir: config_dir.map(str::to_owned),
+            broken: false,
+        })
+    }
+
+    /// Reconnect a fresh client and unconditionally re-apply the session's
+    /// configured scopes before any further dispatch.
+    fn reconnect(&mut self) -> Result<()> {
+        let mut client = runtime_client::connect_required(
+            self.runtime_dir.as_deref(),
+            self.machine.as_deref(),
+            self.config_dir.as_deref(),
+        )?;
+        let granted = client
+            .restrict_scopes(&self.scopes)
+            .context("re-applying permission scopes after MCP reconnect")?;
+        self.client = client;
+        self.active_scopes = granted.into_iter().collect();
+        self.broken = false;
+        Ok(())
+    }
+
+    /// Tool calls start on a live connection: rebuild after a previously
+    /// detected break so a stale socket can never serve the next call.
+    fn ensure_connected(&mut self) -> Result<()> {
+        if self.broken {
+            self.reconnect()?;
+        }
+        Ok(())
+    }
+
+    /// After a tool call, eagerly rebuild a broken connection so subsequent
+    /// calls never read mismatched late frames. Best-effort: a runtime that is
+    /// still down surfaces its error on the next call instead.
+    fn recover_if_broken(&mut self) {
+        if self.broken {
+            let _ = self.reconnect();
+        }
+    }
+}
+
+/// A dropped connection surfaces as an I/O error (reset, EOF, timed-out read);
+/// domain errors such as `PermissionDenied` must not trigger a reconnect.
+fn is_connection_failure(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<io::Error>())
+        .is_some_and(|io_err| {
+            matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+            )
+        })
+}
+
 pub(super) fn execute(
     args: McpArgs,
     runtime_dir: Option<&Path>,
@@ -27,12 +120,7 @@ pub(super) fn execute(
     config_dir: Option<&str>,
 ) -> Result<Outcome> {
     let scopes = parse_scopes(args.scopes.as_deref())?;
-    let mut client = runtime_client::connect_required(runtime_dir, machine, config_dir)?;
-    // Enforce the exact same permission scopes inside `lyrel-runtime` on this connection!
-    let granted = client
-        .restrict_scopes(&scopes)
-        .context("restricting runtime connection permission scopes")?;
-    let active_scopes: HashSet<PermissionScope> = granted.into_iter().collect();
+    let mut session = Session::connect(scopes, runtime_dir, machine, config_dir)?;
 
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -87,7 +175,7 @@ pub(super) fn execute(
                     },
                     "x-scopes": PermissionScope::ALL
                         .iter()
-                        .filter(|s| active_scopes.contains(s))
+                        .filter(|s| session.active_scopes.contains(s))
                         .map(|s| s.as_str())
                         .collect::<Vec<_>>(),
                 }
@@ -100,11 +188,12 @@ pub(super) fn execute(
             "tools/list" => {
                 let tools: Vec<Value> = METHODS
                     .iter()
+                    .filter(|entry| entry.mcp_exposed)
                     .filter(|entry| {
                         entry
                             .permissions
                             .iter()
-                            .all(|perm| active_scopes.contains(perm))
+                            .all(|perm| session.active_scopes.contains(perm))
                     })
                     .map(|entry| {
                         json!({
@@ -122,7 +211,11 @@ pub(super) fn execute(
                     }
                 })
             }
-            "tools/call" => handle_tool_call(&mut client, &active_scopes, id, params),
+            "tools/call" => {
+                let response = handle_tool_call(&mut session, id, params);
+                session.recover_if_broken();
+                response
+            }
             _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -174,12 +267,7 @@ fn write_json_line(out: &mut impl Write, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn handle_tool_call(
-    client: &mut PushClient,
-    active_scopes: &HashSet<PermissionScope>,
-    id: Value,
-    params: Value,
-) -> Value {
+fn handle_tool_call(session: &mut Session, id: Value, params: Value) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return json!({
             "jsonrpc": "2.0",
@@ -195,6 +283,33 @@ fn handle_tool_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    // MCP exposure is declared per method in the canonical METHODS table
+    // (ADR-0016): `patch.apply` stays available to desktop Patch Approval
+    // Cards and `lyrel api`, but never to MCP tool surfaces.
+    let Some(entry) = METHODS.iter().find(|entry| entry.name == name) else {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32602,
+                "message": format!("UnknownMethod: '{name}'"),
+                "data": { "code": "UnknownMethod", "method": name }
+            }
+        });
+    };
+    if !entry.mcp_exposed {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32602,
+                "message": format!(
+                    "tool '{name}' is not exposed over MCP (reserved for desktop Patch Approval Cards and `lyrel api`)"
+                ),
+                "data": { "code": "NotMcpExposed", "method": name }
+            }
+        });
+    }
     let Some(required_scopes) =
         lyrel_wire::methods::required_scopes_for_call(name, Some(&arguments))
     else {
@@ -211,12 +326,28 @@ fn handle_tool_call(
 
     // MCP-layer permission enforcement derived from single source `lyrel_wire::methods::METHODS`.
     for required in required_scopes {
-        if !active_scopes.contains(&required) {
+        if !session.active_scopes.contains(&required) {
             return permission_denied_error(id, name, required);
         }
     }
 
-    match dispatch_method(client, name, arguments) {
+    if let Err(err) = session.ensure_connected() {
+        let (code, message) = runtime_client::split_runtime_error(&err);
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "content": [{ "type": "text", "text": format!("{code}: {message}") }],
+                "structuredContent": {
+                    "code": code,
+                    "message": message,
+                },
+                "isError": true,
+            }
+        });
+    }
+
+    match dispatch_method(&mut session.client, name, arguments) {
         Ok(value) => {
             let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
             json!({
@@ -230,6 +361,9 @@ fn handle_tool_call(
             })
         }
         Err(err) => {
+            if session.client.is_poisoned() || is_connection_failure(&err) {
+                session.broken = true;
+            }
             let (code, message) = runtime_client::split_runtime_error(&err);
             json!({
                 "jsonrpc": "2.0",
@@ -355,6 +489,48 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             })?;
             Ok(serde_json::to_value(receipt)?)
         }
+        "workspace.update_block" => {
+            let workspace_id = req_uuid(&args, "workspace_id")?;
+            let op_id = req_uuid(&args, "op_id")?;
+            let expected_layout_rev = req_u64(&args, "expected_layout_rev")?;
+            let block_id = req_uuid(&args, "block_id")?;
+            let expected_block_rev = args.get("expected_block_rev").and_then(Value::as_u64);
+            let block: Block =
+                serde_json::from_value(args.get("block").cloned().context("missing 'block'")?)?;
+            let receipt = client.mutate_workspace(WorkspaceMutation {
+                workspace_id,
+                op_id,
+                expected_layout_rev,
+                operation: WorkspaceOp::UpdateBlock {
+                    block_id,
+                    expected_block_rev,
+                    block,
+                },
+            })?;
+            Ok(serde_json::to_value(receipt)?)
+        }
+        "workspace.resize_split" => {
+            let workspace_id = req_uuid(&args, "workspace_id")?;
+            let op_id = req_uuid(&args, "op_id")?;
+            let expected_layout_rev = req_u64(&args, "expected_layout_rev")?;
+            let path: Vec<bool> = args
+                .get("path")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(|v| v.as_bool().unwrap_or(false)).collect())
+                .with_context(|| "missing boolean array parameter 'path'")?;
+            let ratio_bps = args
+                .get("ratio_bps")
+                .and_then(Value::as_u64)
+                .and_then(|v| u16::try_from(v).ok())
+                .with_context(|| "missing integer parameter 'ratio_bps'")?;
+            let receipt = client.mutate_workspace(WorkspaceMutation {
+                workspace_id,
+                op_id,
+                expected_layout_rev,
+                operation: WorkspaceOp::ResizeSplit { path, ratio_bps },
+            })?;
+            Ok(serde_json::to_value(receipt)?)
+        }
         "workspace.receipt" => {
             let workspace_id = req_uuid(&args, "workspace_id")?;
             let op_id = req_uuid(&args, "op_id")?;
@@ -470,11 +646,19 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             Ok(serde_json::to_value(client.agent_wait(
                 block_id,
                 since_cursor,
-                timeout_ms,
+                Some(Duration::from_millis(timeout_ms)),
                 filter,
             )?)?)
         }
-        "agent.list" => Ok(serde_json::to_value(client.list_agents()?)?),
+        "agent.list" => {
+            let include_closed = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let listing = if include_closed {
+                AgentListing::IncludeClosed
+            } else {
+                AgentListing::Active
+            };
+            Ok(serde_json::to_value(client.list_agents(listing)?)?)
+        }
         "agent.resume_status" => {
             let terminal: Terminal = serde_json::from_value(
                 args.get("terminal")

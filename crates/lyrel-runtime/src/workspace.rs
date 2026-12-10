@@ -1,15 +1,17 @@
 //! Host-owned workspace and Block layout authority (ADR-0009).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use lyrel_wire::workspace::{
     BlockId, DEFAULT_SPLIT_RATIO_BPS, HostId, LayoutNode, OpReceipt, ReceiptOutcome,
-    WORKSPACE_MAX_BLOCKS, WORKSPACE_RECEIPT_LIMIT, WORKSPACE_RECEIPT_TTL_SECONDS, WorkspaceId,
-    WorkspaceLayout, WorkspaceMutation, WorkspaceOp, WorkspaceRequest, WorkspaceResponse,
-    WorkspaceSummary,
+    WORKSPACE_CLOSED_TOMBSTONE_LIMIT, WORKSPACE_MAX_BLOCKS, WORKSPACE_RECEIPT_LIMIT,
+    WORKSPACE_RECEIPT_TTL_SECONDS, WorkspaceId, WorkspaceLayout, WorkspaceMutation, WorkspaceOp,
+    WorkspaceRequest, WorkspaceResponse, WorkspaceSummary,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -36,9 +38,18 @@ struct StoredReceipt {
 struct StoredWorkspace {
     format: u32,
     layout: WorkspaceLayout,
+    /// Replay guard for currently active Blocks only. Closed ids move to the
+    /// bounded `closed_block_tombstones` queue so this set stays flat (#652).
     used_block_ids: BTreeSet<BlockId>,
+    /// Bounded FIFO of recently closed Block ids (non-reusable while retained).
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    closed_block_tombstones: VecDeque<BlockId>,
     receipts: VecDeque<StoredReceipt>,
     seen: BTreeMap<Uuid, [u8; 32]>,
+    /// Insertion order of `seen`, aligned 1:1 with `receipts` so TTL/cap
+    /// eviction drops idempotency entries together with their receipts.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    seen_order: VecDeque<Uuid>,
 }
 
 impl StoredWorkspace {
@@ -53,20 +64,39 @@ impl StoredWorkspace {
                 blocks: BTreeMap::new(),
             },
             used_block_ids: BTreeSet::new(),
+            closed_block_tombstones: VecDeque::new(),
             receipts: VecDeque::new(),
             seen: BTreeMap::new(),
+            seen_order: VecDeque::new(),
         }
     }
 }
 
 const WORKSPACE_EVENT_HISTORY_LIMIT: usize = 64;
 
+/// One full-snapshot disk write awaiting the sequential persistence writer.
+/// Every entry supersedes earlier entries for the same workspace, which is
+/// what allows bursty `ResizeSplit` writes to coalesce.
+struct PendingWrite {
+    workspace_id: WorkspaceId,
+    coalesce: bool,
+    stored: StoredWorkspace,
+}
+
+#[derive(Default)]
+struct PendingWrites {
+    queue: Mutex<VecDeque<PendingWrite>>,
+    wake: Condvar,
+    stop: AtomicBool,
+}
+
 pub(crate) struct Workspaces {
-    root: PathBuf,
     host_id: HostId,
     entries: HashMap<WorkspaceId, StoredWorkspace>,
     revision_seq: u64,
     history: VecDeque<(u64, WorkspaceLayout)>,
+    pending: Arc<PendingWrites>,
+    writer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Workspaces {
@@ -105,21 +135,46 @@ impl Workspaces {
             let Ok(workspace_id) = Uuid::parse_str(id_str) else {
                 continue;
             };
-            if let Some(stored) = store::read::<StoredWorkspace>(root, name)?
+            if let Some(mut stored) = store::read::<StoredWorkspace>(root, name)?
                 && stored.format == WORKSPACE_FORMAT_V1
                 && stored.layout.workspace_id == workspace_id
             {
+                migrate_bounded_state(&mut stored);
                 entries.insert(workspace_id, stored);
             }
         }
 
+        let pending = Arc::new(PendingWrites::default());
+        let writer = spawn_persistence_writer(root.to_path_buf(), Arc::clone(&pending));
+
         Ok(Self {
-            root: root.to_path_buf(),
             host_id,
             entries,
             revision_seq: 0,
             history: VecDeque::new(),
+            pending,
+            writer: Some(writer),
         })
+    }
+
+    /// Drains the sequential persistence writer on graceful shutdown so no
+    /// acknowledged mutation is lost when the daemon exits.
+    pub(crate) fn shutdown(&mut self) {
+        self.pending.stop.store(true, Ordering::Release);
+        self.pending.wake.notify_all();
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+    }
+
+    fn enqueue_write(&self, workspace_id: WorkspaceId, coalesce: bool, stored: StoredWorkspace) {
+        let mut queue = self.pending.queue.lock().unwrap();
+        queue.push_back(PendingWrite {
+            workspace_id,
+            coalesce,
+            stored,
+        });
+        self.pending.wake.notify_one();
     }
 
     pub(crate) fn subscribe(&self, workspace_id: WorkspaceId) -> (u64, WorkspaceLayout) {
@@ -283,6 +338,7 @@ impl Workspaces {
     fn mutate(&mut self, mutation: WorkspaceMutation) -> Result<OpReceipt> {
         let workspace_id = mutation.workspace_id;
         let op_id = mutation.op_id;
+        let coalesce = matches!(mutation.operation, WorkspaceOp::ResizeSplit { .. });
         let binding: [u8; 32] = Sha256::digest(serde_json::to_vec(&mutation)?).into();
         let now = unix_now();
 
@@ -291,9 +347,20 @@ impl Workspaces {
             .entry(workspace_id)
             .or_insert_with(|| StoredWorkspace::empty(workspace_id, self.host_id.clone()));
 
-        stored
-            .receipts
-            .retain(|entry| now.saturating_sub(entry.at) < WORKSPACE_RECEIPT_TTL_SECONDS);
+        // Align `seen` eviction with the receipt window: every receipt expired
+        // by TTL evicts its idempotency entry too, and both are capped together.
+        let expired = {
+            let before = stored.receipts.len();
+            stored
+                .receipts
+                .retain(|entry| now.saturating_sub(entry.at) < WORKSPACE_RECEIPT_TTL_SECONDS);
+            before - stored.receipts.len()
+        };
+        for _ in 0..expired {
+            if let Some(id) = stored.seen_order.pop_front() {
+                stored.seen.remove(&id);
+            }
+        }
 
         if let Some(previous) = stored.seen.get(&op_id) {
             if previous != &binding {
@@ -329,6 +396,7 @@ impl Workspaces {
             match apply_op(
                 &mut stored.layout,
                 &mut stored.used_block_ids,
+                &mut stored.closed_block_tombstones,
                 mutation.operation,
             ) {
                 Ok(()) => {
@@ -352,6 +420,12 @@ impl Workspaces {
             layout_rev: stored.layout.layout_rev,
         };
         stored.seen.insert(op_id, binding);
+        stored.seen_order.push_back(op_id);
+        while stored.seen.len() > WORKSPACE_RECEIPT_LIMIT
+            && let Some(id) = stored.seen_order.pop_front()
+        {
+            stored.seen.remove(&id);
+        }
         stored.receipts.push_back(StoredReceipt {
             op_id,
             at: now,
@@ -361,8 +435,11 @@ impl Workspaces {
             stored.receipts.pop_front();
         }
 
-        let filename = format!("workspace-{workspace_id}.json");
-        store::write(&self.root, &filename, stored)?;
+        // Persistence moved off the global workspace lock (#652): the mutation
+        // is already authoritative in memory; the sequential writer serializes,
+        // fsyncs, and coalesces bursts outside this lock.
+        let snapshot = stored.clone();
+        self.enqueue_write(workspace_id, coalesce, snapshot);
         Ok(receipt)
     }
 }
@@ -375,6 +452,7 @@ enum ApplyOpError {
 fn apply_op(
     layout: &mut WorkspaceLayout,
     used_block_ids: &mut BTreeSet<BlockId>,
+    closed_block_tombstones: &mut VecDeque<BlockId>,
     operation: WorkspaceOp,
 ) -> std::result::Result<(), ApplyOpError> {
     match operation {
@@ -385,7 +463,10 @@ fn apply_op(
             axis,
             first,
         } => {
-            if used_block_ids.contains(&new_block_id) || layout.blocks.contains_key(&new_block_id) {
+            if used_block_ids.contains(&new_block_id)
+                || layout.blocks.contains_key(&new_block_id)
+                || closed_block_tombstones.contains(&new_block_id)
+            {
                 return Err(ApplyOpError::Invalid(
                     "BlockId is non-reusable and already used".into(),
                 ));
@@ -470,6 +551,12 @@ fn apply_op(
                 None => layout.root = None,
             }
             layout.blocks.remove(&block_id);
+            // Retired ids stay non-reusable while their tombstone is retained.
+            used_block_ids.remove(&block_id);
+            closed_block_tombstones.push_back(block_id);
+            while closed_block_tombstones.len() > WORKSPACE_CLOSED_TOMBSTONE_LIMIT {
+                closed_block_tombstones.pop_front();
+            }
             Ok(())
         }
         WorkspaceOp::UpdateBlock {
@@ -519,4 +606,83 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Migrates a persisted workspace written before the #652 bounds to the new
+/// bounded shape: `used_block_ids` shrinks to the active Block set with recent
+/// closes becoming the bounded tombstone queue, and `seen_order` is rebuilt
+/// from the insertion-ordered receipts so aligned eviction can resume.
+fn migrate_bounded_state(stored: &mut StoredWorkspace) {
+    let active: BTreeSet<BlockId> = stored.layout.blocks.keys().copied().collect();
+    if stored.used_block_ids != active {
+        let retired: Vec<BlockId> = stored.used_block_ids.difference(&active).copied().collect();
+        let keep = retired
+            .len()
+            .saturating_sub(WORKSPACE_CLOSED_TOMBSTONE_LIMIT);
+        stored.closed_block_tombstones = retired[keep..].iter().copied().collect();
+        stored.used_block_ids = active;
+    }
+    if stored.seen_order.len() != stored.seen.len() {
+        let retained: HashSet<Uuid> = stored.receipts.iter().map(|entry| entry.op_id).collect();
+        stored.seen.retain(|op_id, _| retained.contains(op_id));
+        stored.seen_order = stored.receipts.iter().map(|entry| entry.op_id).collect();
+    }
+}
+
+/// Runs the sequential workspace persistence writer: a single background
+/// thread that owns all serialized writes/`fsync`s outside the global
+/// workspace lock, preserving per-workspace `layout_rev` write order and
+/// coalescing superseded bursty `ResizeSplit` snapshots.
+fn spawn_persistence_writer(
+    root: PathBuf,
+    pending: Arc<PendingWrites>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("workspace-persist".into())
+        .spawn(move || {
+            loop {
+                let next = {
+                    let mut queue = pending.queue.lock().unwrap();
+                    loop {
+                        if pending.stop.load(Ordering::Acquire) && queue.is_empty() {
+                            return;
+                        }
+                        if let Some(write) = queue.pop_front() {
+                            // Each pending write is a full snapshot, so a queued
+                            // ResizeSplit write superseded by a newer write for the
+                            // same workspace can be skipped without losing state.
+                            if write.coalesce
+                                && queue
+                                    .iter()
+                                    .any(|later| later.workspace_id == write.workspace_id)
+                            {
+                                continue;
+                            }
+                            break Some(write);
+                        }
+                        queue = pending.wake.wait(queue).unwrap();
+                    }
+                };
+                let Some(write) = next else { return };
+                let filename = format!("workspace-{}.json", write.workspace_id);
+                let mut outcome = store::write(&root, &filename, &write.stored);
+                for attempt in 1..3 {
+                    if outcome.is_ok() {
+                        break;
+                    }
+                    // Transient platform locks (indexers, antivirus) can briefly
+                    // reject the atomic rename; memory stays authoritative and the
+                    // next enqueued full snapshot self-heals a persistent failure.
+                    std::thread::sleep(Duration::from_millis(25 * attempt));
+                    outcome = store::write(&root, &filename, &write.stored);
+                }
+                if let Err(error) = outcome {
+                    eprintln!(
+                        "lyrel-runtime: persisting workspace {} failed: {error:#}",
+                        write.workspace_id
+                    );
+                }
+            }
+        })
+        .expect("spawn workspace persistence writer")
 }

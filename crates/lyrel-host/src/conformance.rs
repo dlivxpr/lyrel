@@ -1618,7 +1618,10 @@ pub fn sqlite_schema_pages_and_typed_values(h: &dyn Host, sb: &dyn Sandbox) {
     {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
-            .execute_batch(include_str!("../tests/fixtures/glim-reader-sqlite.sql"))
+            // The fixture schema lives with the engine in `lyrel-sqlite`.
+            .execute_batch(include_str!(
+                "../../lyrel-sqlite/tests/fixtures/glim-reader-sqlite.sql"
+            ))
             .unwrap();
         connection
             .execute_batch(

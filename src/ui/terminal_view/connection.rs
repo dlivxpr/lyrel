@@ -93,6 +93,25 @@ impl Route {
     }
 }
 
+/// Dials the workspace-authority `PushClient` for a [`Route`]: the local
+/// runtime for `Local`/`BareSsh`, the managed remote runtime for `Managed`
+/// (never the local authority), and the fixture runtime under test support.
+/// Returns `Ok(None)` when the route transiently has no push endpoint (e.g. a
+/// draining handover).
+pub(crate) fn connect_push(route: &Route, state: &Path) -> Result<Option<PushClient>> {
+    match route {
+        #[cfg(feature = "test-support")]
+        Route::Fixture { runtime, managed } => Ok(PushClient::prefer_managed(runtime, managed)?),
+        Route::Managed(managed) => {
+            let (runtime, _) = helpers(state)?;
+            Ok(PushClient::prefer_managed_bootstrap(
+                &runtime, managed, None,
+            )?)
+        }
+        Route::Local | Route::BareSsh(_) => PushClient::prefer_current(state),
+    }
+}
+
 fn attach(
     client: &mut TerminalClient,
     terminal: Terminal,

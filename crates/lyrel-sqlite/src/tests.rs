@@ -1,5 +1,5 @@
 use super::*;
-use crate::sqlite::SqliteCellRead;
+use crate::SqliteCellRead;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -356,7 +356,7 @@ fn pagination_reads_the_column_window_and_reports_more() {
     let (_dir, path) = temp_db();
     write_sql(
         &path,
-        include_str!("../../tests/fixtures/glim-reader-sqlite.sql"),
+        include_str!("../tests/fixtures/glim-reader-sqlite.sql"),
     );
     let service = SqliteService::new();
     let cancel = SqliteCancel::default();

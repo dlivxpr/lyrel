@@ -142,6 +142,10 @@ pub enum PatchApplyStatus {
     AlreadyConsumed,
     BareSshReadOnly,
     ReadOnlyRejected,
+    /// Hard rejection for structurally forbidden target paths (NTFS alternate
+    /// data streams, 8.3 short-name aliases). Never overridable via secondary
+    /// confirmation (#650).
+    Invalid,
     Error,
 }
 
@@ -156,6 +160,7 @@ impl PatchApplyStatus {
             Self::AlreadyConsumed => "already_consumed",
             Self::BareSshReadOnly => "bare_ssh_read_only",
             Self::ReadOnlyRejected => "read_only_rejected",
+            Self::Invalid => "invalid",
             Self::Error => "error",
         }
     }

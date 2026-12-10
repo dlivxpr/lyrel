@@ -1,7 +1,7 @@
 //! Disk-usage wire values: one bounded directory scan and its containing volume.
 //!
 //! The scan itself — walking without following links, bounding the walk,
-//! reading the volume table — lives in `lyrel-core`, which injects it into
+//! reading the volume table — lives in `lyrel-host`, which injects it into
 //! the full local Host; this module owns only the values that cross the
 //! wire, so a peer and its client read one schema. The answer is stamped by
 //! the answering daemon exactly like

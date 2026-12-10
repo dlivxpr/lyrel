@@ -2,7 +2,7 @@
 //!
 //! Serves `RemoteHost` operations over the `CONTROL` + 16 KiB `BULK`
 //! multiplexed channels using `lyrel_foundation::host::local::LocalHost` with
-//! `lyrel-runtime`'s read-only `SqliteService` attached.
+//! the shared `lyrel-sqlite` read-only `SqliteService` attached.
 
 use std::collections::HashSet;
 use std::io;
@@ -16,7 +16,7 @@ use lyrel_wire::host::{HostInfo, HostRequest, HostResponse};
 use lyrel_wire::methods::PermissionScope;
 use lyrel_wire::push::{HostRpcError, HostRpcErrorKind};
 
-use crate::sqlite::SqliteService;
+use lyrel_sqlite::SqliteService;
 
 pub(crate) struct HostRpcService {
     host: SharedHost,
@@ -57,6 +57,13 @@ impl HostRpcService {
             Ok((resp, bulk)) => (Ok(resp), bulk),
             Err(err) => (Err(HostRpcError::from_io(&err)), None),
         }
+    }
+
+    /// Retire one read view through the engine seam. A push connection's RAII
+    /// cleanup calls this for every view the connection still owns when it
+    /// ends (#653); unknown ids are already closed.
+    pub(crate) fn close_sqlite_view(&self, view: u64) {
+        self.host.sqlite_close(view);
     }
 
     fn dispatch_inner(&self, req: HostRequest) -> io::Result<(HostResponse, Option<Vec<u8>>)> {

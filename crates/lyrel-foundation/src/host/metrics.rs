@@ -1,7 +1,7 @@
 //! Whole-host metrics wire values.
 //!
 //! The sampler itself — the `sysinfo`-backed platform work — lives in
-//! `lyrel-core`, which injects it into the local Host at construction; this
+//! `lyrel-host`, which injects it into the local Host at construction; this
 //! module owns only the values that cross the wire, so a peer and its client
 //! read one schema. The native sampler refreshes host CPU, RAM, GPU and
 //! network counters on demand without enumerating the system process table.
@@ -20,7 +20,7 @@ pub struct HostMetrics {
 }
 
 impl HostMetrics {
-    /// One snapshot stamped by the owning sampler (`lyrel-core` injects it
+    /// One snapshot stamped by the owning sampler (`lyrel-host` injects it
     /// into the full local Host). Fields stay private so the only way to make
     /// a sample is to actually sample.
     pub fn new(

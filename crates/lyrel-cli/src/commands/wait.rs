@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use lyrel_wire::agent::WaitFilter;
@@ -17,12 +18,15 @@ pub(super) fn wait(
     let mut client =
         runtime_client::connect_required(runtime_dir, machine, ctx.config_dir.as_deref())?;
     let block_id = runtime_client::resolve_block_id(args.target.as_deref())?;
-    let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
+    // No --timeout means wait indefinitely: the client loops across atomic
+    // 5-second slices, so even a multi-hour wait never blocks the FIFO
+    // CONTROL reply path past the transport timeout.
+    let timeout = args.timeout.map(Duration::from_secs);
     let mut filters = Vec::new();
     for raw in &args.filter {
         filters.push(parse_wait_filter(raw)?);
     }
-    let result = client.agent_wait(block_id, args.since_cursor, timeout_ms, filters)?;
+    let result = client.agent_wait(block_id, args.since_cursor, timeout, filters)?;
     let human = format!(
         "{}  state={:?}  task_gen={}  source={:?}  freshness={:?}  cursor={}  events={}\n",
         result.snapshot.block_id,
@@ -34,7 +38,7 @@ pub(super) fn wait(
         result.events.len()
     );
     let json_val = serde_json::to_value(&result)?;
-    if result.timed_out && args.since_cursor.is_some() {
+    if result.timed_out {
         Ok(Outcome::Exit(
             124,
             Report {

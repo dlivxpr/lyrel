@@ -23,7 +23,12 @@ use crate::streamed_save::Upload;
 use crate::{Runtime, View, continuity::FrameSource};
 
 const RETAINED_BYTES: u64 = 16 * 1024;
-const POLL: Duration = Duration::from_millis(1);
+/// Bounded `SubscribeAppEvents` backpressure capacity (#652).
+const APP_EVENT_CHANNEL_CAPACITY: usize = 256;
+/// Active polling stays at 1 ms; an idle connection backs off exponentially to
+/// this ceiling and resets to 1 ms on any frame/event activity (#652).
+const ACTIVE_POLL: Duration = Duration::from_millis(1);
+const MAX_IDLE_POLL: Duration = Duration::from_millis(25);
 
 struct Entry {
     sequence: u64,
@@ -239,15 +244,45 @@ fn with_source<T>(
     read(local.frame_source(id), &local.journal, local.controller)
 }
 
+/// Owns a push connection's terminal view and runs the three-step
+/// per-connection cleanup — shared-memory mapping retirement, terminal
+/// view/control release, and client-slot decrement — unconditionally on drop,
+/// so a panic inside the connection handler can never leak client slots or
+/// terminal control ownership.
+struct ConnectionGuard {
+    runtime: Arc<Runtime>,
+    id: Uuid,
+    view: Option<View>,
+}
+
+impl ConnectionGuard {
+    fn new(runtime: Arc<Runtime>, id: Uuid) -> Self {
+        Self {
+            runtime,
+            id,
+            view: None,
+        }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        self.runtime.mappings.lock().unwrap().retire(self.id);
+        self.runtime.release(self.id, self.view.as_ref());
+        self.runtime.clients.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpStream) {
     let id = Uuid::new_v4();
-    let mut view = None;
+    let mut guard = ConnectionGuard::new(Arc::clone(&runtime), id);
     let _ = endpoint
         .accept_push(stream)
         .map_err(Into::into)
         .and_then(|mut wire| {
             wire.track_queues(runtime.transport_peak.clone());
-            let result = serve(&runtime, id, &mut view, &mut wire);
+            let result = serve(&runtime, id, &mut guard.view, &mut wire);
             if std::env::var_os(lyrel_foundation::runtime_helpers::ENV_RUNTIME_TRANSFER_TRACE)
                 .is_some()
             {
@@ -259,10 +294,6 @@ pub(crate) fn connection(runtime: Arc<Runtime>, endpoint: Endpoint, stream: TcpS
             }
             result
         });
-    #[cfg(any(target_os = "linux", windows))]
-    runtime.mappings.lock().unwrap().retire(id);
-    runtime.release(id, view.as_ref());
-    runtime.clients.fetch_sub(1, Ordering::AcqRel);
 }
 
 struct BytesDownload {
@@ -306,11 +337,15 @@ fn broadcast_app_event(runtime: &Arc<Runtime>, event: WorkspaceEvent) -> bool {
     let mut subs = runtime.app_event_subscribers.lock().unwrap();
     let mut delivered = 0usize;
     subs.retain(|_, tx| {
-        if tx.send(event.clone()).is_ok() {
-            delivered += 1;
-            true
-        } else {
-            false
+        // Bounded backpressure (#652): a stalled subscriber is disconnected on
+        // overflow instead of letting its channel grow without limit.
+        match tx.try_send(event.clone()) {
+            Ok(()) => {
+                delivered += 1;
+                true
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => false,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
         }
     });
     delivered > 0
@@ -332,11 +367,16 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
     let mut bytes_download = None::<BytesDownload>;
     let mut bulk_due = false;
     let mut surface_cursor: u64 = 0;
+    // Surface IDs this connection has told the client about. On a journal
+    // wrap-around gap, surfaces absent from the authoritative engine are
+    // explicitly closed so no ghosts survive resynchronization (#650).
+    let mut known_surfaces: HashSet<String> = HashSet::new();
     let mut pending_surface_frames: VecDeque<SurfaceFrame> = VecDeque::new();
     let mut workspace_subs: HashMap<WorkspaceId, u64> = HashMap::new();
     let mut workspace_seq: u64 = 0;
     let mut pending_workspace_events: VecDeque<WorkspaceEvent> = VecDeque::new();
     let mut app_events_rx: Option<Receiver<WorkspaceEvent>> = None;
+    let mut idle_poll = ACTIVE_POLL;
     struct AppEventGuard<'a> {
         runtime: &'a Arc<Runtime>,
         id: Uuid,
@@ -351,6 +391,27 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
         }
     }
     let _app_event_guard = AppEventGuard { runtime, id };
+    // SQLite read views this connection opened and still owns (#653). Every
+    // request below that names a view checks membership, and the guard retires
+    // whatever remains when the connection ends — a disconnect releases views
+    // immediately instead of waiting for the process-wide idle sweeper, and a
+    // panic in the loop cannot leak them.
+    struct SqliteViewGuard<'a> {
+        runtime: &'a Arc<Runtime>,
+        views: HashSet<u64>,
+    }
+    impl Drop for SqliteViewGuard<'_> {
+        fn drop(&mut self) {
+            for view in self.views.drain() {
+                self.runtime.host_rpc.close_sqlite_view(view);
+            }
+        }
+    }
+    let mut sqlite_guard = SqliteViewGuard {
+        runtime,
+        views: HashSet::new(),
+    };
+    let sqlite_views = &mut sqlite_guard.views;
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -437,7 +498,8 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             reply = Some(Control::WorkspaceUnsubscribed { workspace_id });
                         }
                         Command::SubscribeAppEvents => {
-                            let (tx, rx) = std::sync::mpsc::channel();
+                            let (tx, rx) =
+                                std::sync::mpsc::sync_channel(APP_EVENT_CHANNEL_CAPACITY);
                             runtime.app_event_subscribers.lock().unwrap().insert(id, tx);
                             app_events_rx = Some(rx);
                             reply = Some(Control::AppEventsSubscribed);
@@ -589,6 +651,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     local.tsp.set_window_visibility(id, true);
                                     surface_cursor = local.surface_seq;
                                     for snapshot in local.tsp.all_snapshots() {
+                                        known_surfaces.insert(snapshot.id.clone());
                                         let bytes = serde_json::to_vec(&snapshot)
                                             .map(|v| v.len())
                                             .unwrap_or(0);
@@ -904,15 +967,47 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     bulk_bytes: None,
                                 });
                             } else {
-                                let (result, bulk) =
-                                    runtime.host_rpc.dispatch(req, &allowed_scopes);
-                                let bulk_bytes = bulk.as_ref().map(Vec::len);
-                                if let Some(data) = bulk
-                                    && !data.is_empty()
+                                // SQLite read views are owned per connection
+                                // (#653): a connection may only use or close a
+                                // view it opened itself.
+                                let sqlite_view_op = req.sqlite_view();
+                                if let Some(view) = sqlite_view_op
+                                    && !sqlite_views.contains(&view)
                                 {
-                                    bytes_download = Some(BytesDownload::new(data));
+                                    let error = lyrel_foundation::host::sqlite::stale_view(view);
+                                    reply = Some(Control::Host {
+                                        result: Err(lyrel_wire::push::HostRpcError::from_io(
+                                            &error,
+                                        )),
+                                        bulk_bytes: None,
+                                    });
+                                } else {
+                                    let was_close = matches!(
+                                        req,
+                                        lyrel_wire::host::HostRequest::SqliteClose { .. }
+                                    );
+                                    let (result, bulk) =
+                                        runtime.host_rpc.dispatch(req, &allowed_scopes);
+                                    if let Ok(lyrel_wire::host::HostResponse::SqliteOpened(
+                                        opened,
+                                    )) = &result
+                                    {
+                                        sqlite_views.insert(opened.view);
+                                    }
+                                    if was_close
+                                        && result.is_ok()
+                                        && let Some(view) = sqlite_view_op
+                                    {
+                                        sqlite_views.remove(&view);
+                                    }
+                                    let bulk_bytes = bulk.as_ref().map(Vec::len);
+                                    if let Some(data) = bulk
+                                        && !data.is_empty()
+                                    {
+                                        bytes_download = Some(BytesDownload::new(data));
+                                    }
+                                    reply = Some(Control::Host { result, bulk_bytes });
                                 }
-                                reply = Some(Control::Host { result, bulk_bytes });
                             }
                         }
                         Command::Request(request)
@@ -1121,24 +1216,37 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                 {
                     let local = handle.lock().unwrap();
                     if local.surface_seq > surface_cursor {
-                        for (seq_id, update) in &local.surface_journal {
-                            if *seq_id <= surface_cursor {
-                                continue;
+                        // Journal wrap-around detection (#650): when entries
+                        // were evicted before this connection queued them, the
+                        // oldest retained sequence exceeds the client's next
+                        // expected one. Streaming the remaining deltas would
+                        // silently corrupt the client's surface tree, so
+                        // fast-forward to the latest sequence, close every
+                        // known surface that disappeared inside the evicted
+                        // window, and fall back to authoritative snapshots for
+                        // the still-active surfaces (clients pull them over
+                        // BULK per ADR-0009).
+                        let gap = match local.surface_journal.front() {
+                            Some((oldest, _)) => *oldest > surface_cursor + 1,
+                            None => true,
+                        };
+                        if gap {
+                            surface_cursor = local.surface_seq;
+                            for surface_id in &known_surfaces {
+                                if !local.tsp.surfaces().contains_key(surface_id) {
+                                    pending_surface_frames.push_back(SurfaceFrame::Ops {
+                                        surface_id: surface_id.clone(),
+                                        seq: local.surface_seq,
+                                        payload: serde_json::json!({
+                                            "op": "close",
+                                            "keep": false,
+                                        }),
+                                    });
+                                }
                             }
-                            surface_cursor = *seq_id;
-                            let frame = SurfaceFrame::Ops {
-                                surface_id: update.surface_id.clone(),
-                                seq: update.seq,
-                                payload: update.payload.clone(),
-                            };
-                            let encoded_len = serde_json::to_vec(&frame)
-                                .map(|v| v.len())
-                                .unwrap_or(usize::MAX);
-                            if encoded_len <= SURFACE_MAX_BYTES {
-                                pending_surface_frames.push_back(frame);
-                            } else if let Some(snapshot) =
-                                local.tsp.surface_snapshot(&update.surface_id)
-                            {
+                            let active: Vec<String> =
+                                local.tsp.surfaces().keys().cloned().collect();
+                            for snapshot in local.tsp.all_snapshots() {
                                 let bytes =
                                     serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
                                 pending_surface_frames.push_back(SurfaceFrame::SnapshotAvailable {
@@ -1146,6 +1254,48 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     seq: snapshot.seq,
                                     bytes,
                                 });
+                            }
+                            known_surfaces = active.into_iter().collect();
+                        } else {
+                            for (seq_id, update) in &local.surface_journal {
+                                if *seq_id <= surface_cursor {
+                                    continue;
+                                }
+                                surface_cursor = *seq_id;
+                                // A close delivered here is final for this
+                                // connection: prune it so a later wrap-around
+                                // only re-closes surfaces that disappeared
+                                // inside the evicted window (#652 review).
+                                if update.payload.get("op").and_then(serde_json::Value::as_str)
+                                    == Some("close")
+                                {
+                                    known_surfaces.remove(&update.surface_id);
+                                } else {
+                                    known_surfaces.insert(update.surface_id.clone());
+                                }
+                                let frame = SurfaceFrame::Ops {
+                                    surface_id: update.surface_id.clone(),
+                                    seq: update.seq,
+                                    payload: update.payload.clone(),
+                                };
+                                let encoded_len = serde_json::to_vec(&frame)
+                                    .map(|v| v.len())
+                                    .unwrap_or(usize::MAX);
+                                if encoded_len <= SURFACE_MAX_BYTES {
+                                    pending_surface_frames.push_back(frame);
+                                } else if let Some(snapshot) =
+                                    local.tsp.surface_snapshot(&update.surface_id)
+                                {
+                                    let bytes =
+                                        serde_json::to_vec(&snapshot).map(|v| v.len()).unwrap_or(0);
+                                    pending_surface_frames.push_back(
+                                        SurfaceFrame::SnapshotAvailable {
+                                            surface_id: snapshot.id,
+                                            seq: snapshot.seq,
+                                            bytes,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }
@@ -1193,7 +1343,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
             }
         }
         if !progressed {
-            std::thread::sleep(POLL);
+            std::thread::sleep(idle_poll);
+            idle_poll = (idle_poll + idle_poll).min(MAX_IDLE_POLL);
+        } else {
+            idle_poll = ACTIVE_POLL;
         }
     }
 }

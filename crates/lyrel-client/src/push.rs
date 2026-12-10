@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use lyrel_transport::{Endpoint, Mux};
 use lyrel_wire::agent::{
     AgentRequest, AgentResponse, BlockActivityState, BlockLifecycleSnapshot, InboxSnapshot,
-    PtyTokenGrant, PtyTokenScope, ResumeStatus, SendMode, SendOutcome, SenderIdentity, WaitFilter,
-    WaitResult,
+    MAX_AGENT_WAIT_SLICE_MS, PtyTokenGrant, PtyTokenScope, ResumeStatus, SendMode, SendOutcome,
+    SenderIdentity, WaitFilter, WaitResult,
 };
 use lyrel_wire::file::{Baseline, Reply, Target, Version};
 use lyrel_wire::frame::decode_payload;
@@ -34,6 +34,30 @@ use crate::{Tunnel, apply_frame, draining_endpoint, managed_endpoint, render};
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(12);
 const INPUT_WINDOW: usize = 256 * 1024;
 const INPUT_QUANTUM: usize = 4 * FRAGMENT_BYTES;
+
+/// Error prefix refusing any further use of a poisoned connection. CONTROL
+/// frames are FIFO without request IDs (ADR-0016), so once a reply timed out
+/// every late frame would misalign the next call: reconnect instead.
+const POISONED: &str =
+    "lyrel client connection poisoned: a previous control reply timed out; reconnect required";
+
+/// Which Block lifecycle snapshots [`PushClient::list_agents`] returns (#652).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentListing {
+    /// Active Blocks only.
+    Active,
+    /// Active Blocks plus the bounded retained closed tombstones.
+    IncludeClosed,
+}
+
+impl AgentListing {
+    pub(crate) fn include_closed(self) -> bool {
+        match self {
+            Self::Active => false,
+            Self::IncludeClosed => true,
+        }
+    }
+}
 
 pub enum PushNotice {
     Display {
@@ -122,6 +146,8 @@ pub struct PushClient {
     _tunnel: Option<Tunnel>,
     attachment_id: Option<uuid::Uuid>,
     server_capabilities: Vec<String>,
+    poisoned: bool,
+    response_timeout: Duration,
 }
 
 impl PushClient {
@@ -137,8 +163,14 @@ impl PushClient {
         &self.server_capabilities
     }
 
+    /// A control reply timed out on this connection and the socket was closed.
+    /// Every further call fails fast; build a fresh client instead.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     pub fn hello(&mut self, capabilities: Vec<String>) -> Result<(u16, Vec<String>)> {
-        self.wire.send(CONTROL, &Command::Hello { capabilities })?;
+        self.request_send(&Command::Hello { capabilities })?;
         match self.control()? {
             Control::Hello {
                 protocol_version,
@@ -274,7 +306,7 @@ impl PushClient {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire.send(CONTROL, &Command::Host(request))?;
+        self.request_send(&Command::Host(request))?;
         let (result, bulk_bytes) = match self.control()? {
             Control::Host { result, bulk_bytes } => (result, bulk_bytes),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -354,7 +386,7 @@ impl PushClient {
     }
 
     pub fn api_list(&mut self) -> Result<ApiCatalog> {
-        self.wire.send(CONTROL, &Command::ApiList)?;
+        self.request_send(&Command::ApiList)?;
         match self.control()? {
             Control::ApiList(catalog) => Ok(catalog),
             Control::Reply(response) => {
@@ -366,7 +398,7 @@ impl PushClient {
     }
 
     pub fn list_host_blocks(&mut self) -> Result<Vec<lyrel_wire::push::HostBlockInfo>> {
-        self.wire.send(CONTROL, &Command::ListHostBlocks)?;
+        self.request_send(&Command::ListHostBlocks)?;
         match self.control()? {
             Control::HostBlocks(blocks) => Ok(blocks),
             Control::Reply(response) => {
@@ -395,7 +427,7 @@ impl PushClient {
     }
 
     pub fn workspace_request(&mut self, request: WorkspaceRequest) -> Result<WorkspaceResponse> {
-        self.wire.send(CONTROL, &Command::Workspace(request))?;
+        self.request_send(&Command::Workspace(request))?;
         match self.control()? {
             Control::Workspace(response) => Ok(response),
             Control::Reply(response) => {
@@ -474,7 +506,7 @@ impl PushClient {
 
     /// Execute a `CONTROL`-channel `MutateWorkspace`-gated Patch Approval Card on the runtime.
     pub fn apply_patch(&mut self, request: PatchApplyRequest) -> Result<PatchApplyResult> {
-        self.wire.send(CONTROL, &Command::ApplyPatch(request))?;
+        self.request_send(&Command::ApplyPatch(request))?;
         match self.control()? {
             Control::PatchApplied(result) => Ok(result),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -488,7 +520,7 @@ impl PushClient {
 
     /// Subscribe to desktop app callbacks (`GuiOpen`, `BrowserOpen`, `Preview`) on `WORKSPACE_EVENTS` (v4+).
     pub fn subscribe_app_events(&mut self) -> Result<()> {
-        self.wire.send(CONTROL, &Command::SubscribeAppEvents)?;
+        self.request_send(&Command::SubscribeAppEvents)?;
         match self.control()? {
             Control::AppEventsSubscribed => Ok(()),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -502,7 +534,7 @@ impl PushClient {
 
     /// Unsubscribe from desktop app callbacks (v4+).
     pub fn unsubscribe_app_events(&mut self) -> Result<()> {
-        self.wire.send(CONTROL, &Command::UnsubscribeAppEvents)?;
+        self.request_send(&Command::UnsubscribeAppEvents)?;
         match self.control()? {
             Control::AppEventsUnsubscribed => Ok(()),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -596,7 +628,7 @@ impl PushClient {
 
     /// Query runtime process status and diagnostics (`lyrel status` / `lyrel doctor`).
     pub fn runtime_status(&mut self) -> Result<lyrel_wire::push::RuntimeStatusInfo> {
-        self.wire.send(CONTROL, &Command::RuntimeStatus)?;
+        self.request_send(&Command::RuntimeStatus)?;
         match self.control()? {
             Control::RuntimeStatus(info) => Ok(info),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -609,7 +641,7 @@ impl PushClient {
     }
 
     pub fn agent_request(&mut self, request: AgentRequest) -> Result<AgentResponse> {
-        self.wire.send(CONTROL, &Command::Agent(request))?;
+        self.request_send(&Command::Agent(request))?;
         match self.control()? {
             Control::Agent(response) => Ok(response),
             Control::Reply(response) => {
@@ -770,7 +802,58 @@ impl PushClient {
         }
     }
 
+    /// Wait for a Block lifecycle event, looping across atomic `since_cursor`
+    /// slices of at most [`lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS`] so a
+    /// long wait never blocks the FIFO `CONTROL` reply path past the transport
+    /// timeout (ADR-0016). `timeout` is the *total* budget; `None` waits
+    /// indefinitely. Every timed-out slice chains its returned cursor into the
+    /// next request, so no event is observed twice or missed.
     pub fn agent_wait(
+        &mut self,
+        block_id: BlockId,
+        since_cursor: Option<u64>,
+        timeout: Option<Duration>,
+        filter: Vec<WaitFilter>,
+    ) -> Result<WaitResult> {
+        let started = Instant::now();
+        let total_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let elapsed_ms = |total_ms: u64| {
+            u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .min(total_ms)
+        };
+        let mut cursor = since_cursor;
+        loop {
+            let remaining = match total_ms {
+                None => MAX_AGENT_WAIT_SLICE_MS,
+                Some(total_ms) => total_ms - elapsed_ms(total_ms),
+            };
+            let result = self.agent_wait_slice(
+                block_id,
+                cursor,
+                remaining.min(MAX_AGENT_WAIT_SLICE_MS),
+                filter.clone(),
+            )?;
+            if !result.timed_out {
+                return Ok(result);
+            }
+            match total_ms {
+                None => cursor = Some(result.cursor),
+                Some(total_ms) => {
+                    if elapsed_ms(total_ms) >= total_ms {
+                        return Ok(result);
+                    }
+                    cursor = Some(result.cursor);
+                }
+            }
+        }
+    }
+
+    /// One atomic `agent.wait` round trip: a single `timeout_ms` slice with no
+    /// client-side looping. The server caps one blocking slice at
+    /// [`lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS`]; callers wanting a total
+    /// budget use [`PushClient::agent_wait`].
+    pub fn agent_wait_slice(
         &mut self,
         block_id: BlockId,
         since_cursor: Option<u64>,
@@ -805,8 +888,13 @@ impl PushClient {
         }
     }
 
-    pub fn list_agents(&mut self) -> Result<Vec<BlockLifecycleSnapshot>> {
-        match self.agent_request(AgentRequest::ListAgents)? {
+    /// Lifecycle snapshots for tracked Blocks: [`AgentListing::Active`] lists
+    /// active Blocks only, [`AgentListing::IncludeClosed`] adds the bounded
+    /// retained closed tombstones (#652).
+    pub fn list_agents(&mut self, listing: AgentListing) -> Result<Vec<BlockLifecycleSnapshot>> {
+        match self.agent_request(AgentRequest::ListAgents {
+            include_closed: listing.include_closed(),
+        })? {
             AgentResponse::Agents { agents } => Ok(agents),
             _ => bail!("expected Agents response"),
         }
@@ -907,6 +995,8 @@ impl PushClient {
             _tunnel: tunnel,
             attachment_id: None,
             server_capabilities: Vec::new(),
+            poisoned: false,
+            response_timeout: RESPONSE_TIMEOUT,
         }
     }
 
@@ -946,7 +1036,7 @@ impl PushClient {
 
     pub fn request(&mut self, request: ClientRequest) -> Result<ClientResponse> {
         self.flush_input(usize::MAX)?;
-        self.wire.send(CONTROL, &Command::Request(request))?;
+        self.request_send(&Command::Request(request))?;
         match self.control()? {
             Control::Reply(response) => check_response(response),
             _ => bail!("expected a terminal operation reply"),
@@ -970,7 +1060,7 @@ impl PushClient {
         if !self.logical_history {
             bail!("this Runtime does not support logical history");
         }
-        self.wire.send(CONTROL, &Command::History(request))?;
+        self.request_send(&Command::History(request))?;
         match self.control()? {
             Control::History(page) if page.terminal == request.terminal => Ok(page),
             Control::Reply(response) => {
@@ -1469,8 +1559,21 @@ impl PushClient {
         }))
     }
 
+    /// Send a CONTROL request frame, refusing to write anything on a poisoned
+    /// connection so reuse fails with the poisoned error rather than a bare
+    /// broken-pipe write failure.
+    fn request_send(&mut self, message: &Command) -> Result<()> {
+        if self.poisoned {
+            bail!(POISONED);
+        }
+        Ok(self.wire.send(CONTROL, message)?)
+    }
+
     fn control(&mut self) -> Result<Control> {
-        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        if self.poisoned {
+            bail!(POISONED);
+        }
+        let deadline = Instant::now() + self.response_timeout;
         while let Some(incoming) = self.receive(deadline)? {
             if matches!(incoming, Incoming::ImageProgress) {
                 continue;
@@ -1498,6 +1601,11 @@ impl PushClient {
                 notice => self.notices.push_back(notice),
             }
         }
+        // CONTROL frames carry no request IDs: after a timed-out reply the
+        // stream is permanently misaligned, so poison this client and drop the
+        // socket instead of letting the next call read a stale late frame.
+        self.poisoned = true;
+        let _ = self.wire.close();
         bail!("terminal control reply timed out")
     }
 }
@@ -1512,5 +1620,229 @@ fn check_response(response: ClientResponse) -> Result<ClientResponse> {
         }
         ClientResponse::Error { code, message } => bail!("{code}: {message}"),
         response => Ok(response),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use lyrel_transport::Endpoint;
+    use lyrel_wire::agent::{
+        AgentRequest, AgentResponse, BlockActivityState, BlockLifecycleSnapshot, Freshness,
+        SignalSource, WaitResult,
+    };
+    use lyrel_wire::frame;
+    use lyrel_wire::push::Control;
+
+    use super::*;
+
+    /// Handshake a real loopback connection pair through the public `Endpoint`
+    /// machinery so tests exercise the true `Mux` framing path.
+    fn handshaken_pair() -> (PushClient, Mux) {
+        let listener =
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind loopback test listener");
+        let endpoint = Endpoint::new(listener.local_addr().unwrap());
+        let server_endpoint = endpoint.clone();
+        let accept = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept test connection");
+            server_endpoint
+                .accept_push(stream)
+                .expect("server handshake")
+        });
+        let client_wire = endpoint.connect_push().expect("client handshake");
+        let server_wire = accept.join().expect("server thread");
+        (PushClient::from_wire(client_wire, None), server_wire)
+    }
+
+    fn fake_snapshot(block: uuid::Uuid, cursor: u64) -> BlockLifecycleSnapshot {
+        BlockLifecycleSnapshot {
+            block_id: block,
+            state: BlockActivityState::Idle,
+            task_gen: 0,
+            source: SignalSource::Runtime,
+            observed_at: 0,
+            freshness: Freshness::Unknown,
+            cursor,
+            exit_code: None,
+            message: None,
+        }
+    }
+
+    fn recv_command(wire: &mut Mux) -> Option<Command> {
+        loop {
+            match wire.receive() {
+                Ok(Some((_channel, payload))) => {
+                    if let Ok(command) = frame::decode_payload::<Command>(payload) {
+                        return Some(command);
+                    }
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// One silent server that never answers CONTROL requests: the client's
+    /// reply wait must hit its (shortened) timeout.
+    #[test]
+    fn control_reply_timeout_poisons_client_closes_socket_and_refuses_reuse() {
+        let (mut client, mut server) = handshaken_pair();
+        client.response_timeout = Duration::from_millis(60);
+
+        let err = client
+            .api_list()
+            .expect_err("silent server must time out the control reply");
+        assert!(
+            format!("{err:#}").contains("timed out"),
+            "unexpected error: {err:#}"
+        );
+        assert!(client.is_poisoned(), "timeout must poison the client");
+
+        // The dropped frame is still readable, but the socket must then be at
+        // EOF: the poisoned client closed its side for good.
+        let (_channel, _payload) = server
+            .receive()
+            .expect("server reads the in-flight request")
+            .expect("request frame");
+        assert!(
+            server.receive().is_err(),
+            "server must observe the closed socket after poison"
+        );
+
+        let started = Instant::now();
+        let again = client
+            .api_list()
+            .expect_err("poisoned client must refuse reuse");
+        assert!(
+            format!("{again:#}").contains("poisoned"),
+            "reuse error must name the poisoned state: {again:#}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "poisoned refusal must fail fast, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Drive `agent_wait` against a scripted server: every slice must respect
+    /// `MAX_AGENT_WAIT_SLICE_MS`, the loop must keep consuming the total
+    /// budget, and each request must chain the previous cursor.
+    #[test]
+    fn agent_wait_chunks_total_timeout_into_atomic_cursor_slices() {
+        let (mut client, mut server) = handshaken_pair();
+        let block = uuid::Uuid::new_v4();
+        let seen: Arc<Mutex<Vec<(u64, Option<u64>)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let server_thread = std::thread::spawn(move || {
+            let mut seq = 0u64;
+            while let Some(command) = recv_command(&mut server) {
+                match command {
+                    Command::Agent(AgentRequest::Wait {
+                        timeout_ms,
+                        since_cursor,
+                        ..
+                    }) => {
+                        seen_server.lock().unwrap().push((timeout_ms, since_cursor));
+                        server
+                            .send(
+                                CONTROL,
+                                &Control::Agent(AgentResponse::Wait(WaitResult {
+                                    snapshot: fake_snapshot(block, seq + 1),
+                                    events: Vec::new(),
+                                    cursor: seq + 1,
+                                    timed_out: true,
+                                })),
+                            )
+                            .expect("server reply");
+                        seq += 1;
+                    }
+                    other => panic!("unexpected test request: {other:?}"),
+                }
+            }
+        });
+
+        let result = client
+            .agent_wait(block, None, Some(Duration::from_millis(30)), Vec::new())
+            .expect("chunked wait");
+        assert!(result.timed_out);
+        let requests = seen.lock().unwrap().clone();
+        drop(client);
+        server_thread.join().expect("server thread");
+
+        assert!(
+            requests.len() > 1,
+            "a 30 ms total budget must slice more than once: {requests:?}"
+        );
+        for (slice_ms, _) in &requests {
+            assert!(
+                *slice_ms <= lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS,
+                "no slice may exceed the server-side cap: {requests:?}"
+            );
+        }
+        // Cursors chain atomically: each request resumes where the last replied.
+        let mut expected_cursor = None;
+        for (_, since_cursor) in &requests {
+            assert_eq!(since_cursor, &expected_cursor, "cursor chain: {requests:?}");
+            expected_cursor = Some(expected_cursor.unwrap_or(0) + 1);
+        }
+    }
+
+    /// With no total timeout the wait loops across 5-second slices until an
+    /// event finally arrives, chaining cursors the whole way.
+    #[test]
+    fn agent_wait_without_budget_loops_until_event_and_chains_cursor() {
+        let (mut client, mut server) = handshaken_pair();
+        let block = uuid::Uuid::new_v4();
+        let server_thread = std::thread::spawn(move || {
+            for seq in 0u64.. {
+                match recv_command(&mut server) {
+                    Some(Command::Agent(AgentRequest::Wait {
+                        timeout_ms,
+                        since_cursor,
+                        ..
+                    })) => {
+                        assert_eq!(
+                            timeout_ms,
+                            lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS,
+                            "indefinite waits use the full server slice"
+                        );
+                        // The very first slice starts from the caller's cursor
+                        // (None here); every later slice chains the last reply.
+                        assert_eq!(
+                            since_cursor,
+                            if seq == 0 { None } else { Some(seq) },
+                            "cursor chain broken at {seq}"
+                        );
+                        let timed_out = seq < 2;
+                        server
+                            .send(
+                                CONTROL,
+                                &Control::Agent(AgentResponse::Wait(WaitResult {
+                                    snapshot: fake_snapshot(block, seq + 1),
+                                    events: Vec::new(),
+                                    cursor: seq + 1,
+                                    timed_out,
+                                })),
+                            )
+                            .expect("server reply");
+                        if !timed_out {
+                            return;
+                        }
+                    }
+                    other => panic!("unexpected test request: {other:?}"),
+                }
+            }
+        });
+
+        let result = client
+            .agent_wait(block, None, None, Vec::new())
+            .expect("indefinite wait ends on event");
+        assert!(!result.timed_out, "event arrival ends the loop");
+        assert_eq!(result.cursor, 3);
+        drop(client);
+        server_thread.join().expect("server thread");
     }
 }

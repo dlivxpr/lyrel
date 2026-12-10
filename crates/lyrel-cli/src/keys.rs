@@ -82,20 +82,24 @@ pub fn vocabulary() -> String {
 pub fn send_long_help() -> String {
     let aliases: Vec<&str> = ALIASES.iter().map(|(from, _)| *from).collect();
     format!(
-        "Types TEXT into the pane exactly as a keyboard would.\n\n\
+        "Types TEXT into the target Block's terminal exactly as a keyboard would.\n\n\
+         The target is a Block UUID (or $LYREL_BLOCK_ID when omitted); retired `%42` pane \
+         addresses are refused with an error. Text goes to the Block's Inbox by default — \
+         the non-intrusive channel that never touches the terminal.\n\n\
          --key sends a keystroke rather than characters, which is what a pane wants once \
          something is already running in it: answering a prompt that only takes arrow keys, \
-         closing a TUI with escape, stopping a build with C-c. Repeat it for a sequence.\n\n\
+         closing a TUI with escape, stopping a build with C-c. Repeat it for a sequence. \
+         Keys always travel through fail-closed PTY injection: without a --pty-token or \
+         --confirm-id the send is refused, never silently delivered elsewhere.\n\n\
          --enter is shorthand for --key enter: it presses Enter after TEXT, or on its own \
-         when there is none, so `send %42 --enter` runs whatever is already typed in pane 42. \
-         An unmarked id is not a target for it — `send 83 --enter` is refused, because it \
-         reads just as much like typing 83 into your own pane; write %83 to mean the pane.\n\n\
+         when there is none, so `lyrel send \"$LYREL_BLOCK_ID\" --enter` runs whatever is \
+         already typed in the current Block. It conflicts with --paste.\n\n\
          --stdin and --from-file take the text from there instead, byte for byte — the way \
          to send a secret, which as TEXT is visible to every local user in `ps` and lands in \
-         your shell history. The one positional is then the pane.\n\n\
-         --paste sends the text the way the GUI pastes: framed in bracketed paste when the \
-         pane has switched it on, so a multi-line text arrives as one block of text instead \
-         of running line by line. --json reports whether it was framed.\n\n\
+         your shell history. The one positional is then the Block UUID.\n\n\
+         --paste sends the text the way the GUI pastes: framed in bracketed paste \
+         (ESC[200~ … ESC[201~), so the lines of a multi-line text arrive as one block of \
+         text rather than each running on its own.\n\n\
          Keys: {}. Aliases: {}.",
         vocabulary(),
         aliases.join(", ")

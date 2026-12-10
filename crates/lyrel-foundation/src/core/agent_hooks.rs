@@ -2,8 +2,8 @@
 //!
 //! The hook *runner* (`run_agent_hook`) reports through the pane client and
 //! falls back to the controlling terminal; it needs the daemon's pane/client
-//! surface and therefore stays in `lyrel-core`
-//! (`lyrel_core::core::agent_hooks::run_agent_hook`).
+//! surface and therefore stays in the desktop shell crate
+//! (`lyrel::run_agent_hook_with`).
 
 mod pi;
 
@@ -26,7 +26,8 @@ pub const LYREL_ENV_MARKER: &str = "LYREL";
 pub const LYREL_AGENT_HOOK_EXE_ENV: &str = "LYREL_AGENT_HOOK_EXE";
 
 /// The passive stdout answer an Antigravity hook command owes `agy` for the
-/// upstream event it ran under. Re-exported for the runner in `lyrel-core`.
+/// upstream event it ran under. Re-exported for the runner in the desktop
+/// shell crate.
 pub fn antigravity_response(upstream: &str) -> &'static str {
     antigravity::response(upstream)
 }

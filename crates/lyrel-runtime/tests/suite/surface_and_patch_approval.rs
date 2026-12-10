@@ -554,6 +554,66 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
     runtime.shutdown(&state);
 }
 
+#[cfg(unix)]
+#[test]
+fn patch_approval_supports_confirmed_write_beside_symlinked_workspace() {
+    let sandbox = TempDir::new().unwrap();
+    let real_parent = sandbox.path().join("actual");
+    let workspace = real_parent.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let alias_parent = sandbox.path().join("alias");
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+    let aliased_workspace = alias_parent.join("workspace");
+    let state = sandbox.path().join("state");
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "normal.txt");
+    let files = vec![PatchFileEdit {
+        path: "../outside.txt".into(),
+        baseline: PatchBaseline::Absent,
+        edit: PatchEdit::CreateFile {
+            content: "outside\n".into(),
+        },
+    }];
+    let request = PatchApplyRequest {
+        op_id: Uuid::new_v4(),
+        surface_id: "sf-symlinked-root".into(),
+        node_id: "outside".into(),
+        origin: diff_origin,
+        terminal: Some(terminal),
+        target_host_id: None,
+        workspace_root: Some(aliased_workspace.to_string_lossy().into_owned()),
+        patch_sha256: compute_patch_sha256(&files),
+        files,
+        confirmed_sensitive: false,
+    };
+    let unconfirmed = client.apply_patch(request.clone()).unwrap();
+    assert_eq!(unconfirmed.status, PatchApplyStatus::ConfirmationRequired);
+
+    let confirmed = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            confirmed_sensitive: true,
+            ..request
+        })
+        .unwrap();
+    assert_eq!(
+        confirmed.status,
+        PatchApplyStatus::Applied,
+        "confirmed write beside symlinked workspace failed: {}",
+        confirmed.message
+    );
+    assert_eq!(
+        fs::read_to_string(real_parent.join("outside.txt")).unwrap(),
+        "outside\n"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
 #[test]
 fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_paths() {
     let sandbox = TempDir::new().unwrap();
@@ -631,7 +691,12 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 confirmed_sensitive: true,
             })
             .unwrap();
-        assert_eq!(confirmed.status, PatchApplyStatus::Applied);
+        assert_eq!(
+            confirmed.status,
+            PatchApplyStatus::Applied,
+            "confirmed case {idx} ({rel_path}, host={target_host:?}) failed: {}",
+            confirmed.message
+        );
     }
 
     // Symlink traversal check (when OS permits creating symlinks in temp dir).
@@ -845,5 +910,609 @@ fn patch_approval_blocks_terminal_none_and_forged_uuid_bypass_and_keeps_disk_his
     assert!(!state.join("patch-approvals-v1.json").exists());
 
     let _ = controller.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn surface_journal_wraparound_resyncs_slow_client_and_removes_ghost_surfaces() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::SurfaceFrame;
+    use std::collections::HashSet;
+
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let out = sandbox.path().join("burst-resync.json");
+    let start_trigger = sandbox.path().join("start.trigger");
+    let burst_trigger = sandbox.path().join("burst.trigger");
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "burst-resync".into(),
+                out.to_string_lossy().into_owned(),
+                start_trigger.to_string_lossy().into_owned(),
+                burst_trigger.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+            size: Size {
+                cols: 120,
+                rows: 30,
+            },
+        }))
+        .expect("open burst demo")
+    else {
+        panic!("expected Opened");
+    };
+    client
+        .attach(
+            terminal,
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            None,
+        )
+        .expect("attach");
+
+    // Phase 1: both surfaces open; drain until the client has learned both
+    // (which also means the push connection queued them -> known surfaces).
+    std::fs::write(&start_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut learned: HashSet<String> = HashSet::new();
+    while learned.len() < 2 && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && payload.get("op").and_then(Value::as_str) == Some("open")
+        {
+            learned.insert(surface_id);
+        }
+    }
+    assert!(
+        learned.contains("burst-a") && learned.contains("burst-b"),
+        "client must learn both surfaces before the burst: {learned:?}"
+    );
+
+    // Phase 2: a 1200-frame burst (far beyond the 256-entry surface journal)
+    // with a mid-burst close of `burst-b`. The client reads nothing until the
+    // burst settles, so entries are evicted before they are queued: the push
+    // connection must detect the wrap-around, synthesize a close for the
+    // disappeared surface, and fall back to SnapshotAvailable for the
+    // still-active one.
+    std::fs::write(&burst_trigger, b"go").unwrap();
+    let result = wait_for_json(&out, Duration::from_secs(20));
+    assert_eq!(result["emitted"], true);
+    std::thread::sleep(Duration::from_millis(400));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut quiet = 0u32;
+    let mut saw_snapshot_a = false;
+    let mut saw_close_b = false;
+    let mut live: HashSet<String> = learned.clone();
+    while Instant::now() < deadline {
+        match client.next(Duration::from_millis(200)) {
+            Ok(Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable {
+                surface_id, ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-a" {
+                    saw_snapshot_a = true;
+                }
+                live.insert(surface_id);
+            }
+            Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+                surface_id,
+                payload,
+                ..
+            }))) => {
+                quiet = 0;
+                match payload.get("op").and_then(Value::as_str) {
+                    Some("open" | "adopt") => {
+                        live.insert(surface_id);
+                    }
+                    Some("close") => {
+                        if surface_id == "burst-b" {
+                            saw_close_b = true;
+                        }
+                        live.remove(&surface_id);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Some(_)) => {
+                quiet = 0;
+            }
+            Ok(None) | Err(_) => {
+                quiet += 1;
+                if saw_snapshot_a && quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_snapshot_a,
+        "journal wrap-around must trigger a SnapshotAvailable resync for the active surface"
+    );
+    assert!(
+        saw_close_b,
+        "the surface closed mid-burst must be explicitly closed after resync"
+    );
+    assert!(live.contains("burst-a"), "burst-a must remain live");
+    assert!(
+        !live.contains("burst-b"),
+        "no ghost surfaces: burst-b must be removed on the client"
+    );
+
+    // The resynchronized snapshot is authoritative for the final frame.
+    let (_, bytes) = client
+        .read_surface_snapshot("burst-a".to_owned())
+        .expect("burst-a snapshot after resync");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("frame-01200"),
+        "resynced snapshot must reflect the final burst frame: {text}"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn surface_journal_wraparound_does_not_reclose_surface_closed_before_the_gap() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::SurfaceFrame;
+    use std::collections::HashSet;
+
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let out = sandbox.path().join("burst-close-first.json");
+    let start_trigger = sandbox.path().join("start.trigger");
+    let close_trigger = sandbox.path().join("close.trigger");
+    let burst_trigger = sandbox.path().join("burst.trigger");
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "burst-close-first".into(),
+                out.to_string_lossy().into_owned(),
+                start_trigger.to_string_lossy().into_owned(),
+                close_trigger.to_string_lossy().into_owned(),
+                burst_trigger.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+            size: Size {
+                cols: 120,
+                rows: 30,
+            },
+        }))
+        .expect("open burst-close-first demo")
+    else {
+        panic!("expected Opened");
+    };
+    client
+        .attach(
+            terminal,
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            None,
+        )
+        .expect("attach");
+
+    // Phase 1: both surfaces open; drain until this connection learned both
+    // (which also means the push connection queued them -> known surfaces).
+    std::fs::write(&start_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut learned: HashSet<String> = HashSet::new();
+    while learned.len() < 2 && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && payload.get("op").and_then(Value::as_str) == Some("open")
+        {
+            learned.insert(surface_id);
+        }
+    }
+    assert!(
+        learned.contains("burst-a") && learned.contains("burst-b"),
+        "client must learn both surfaces before the close: {learned:?}"
+    );
+
+    // Phase 2: a NORMAL close of burst-b, received by this connection long
+    // before the evicted window. The push connection must prune it from its
+    // known surfaces now, not rediscover it as a ghost during a later gap.
+    std::fs::write(&close_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut normal_close_seen = false;
+    while !normal_close_seen && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && surface_id == "burst-b"
+            && payload.get("op").and_then(Value::as_str) == Some("close")
+        {
+            normal_close_seen = true;
+        }
+    }
+    assert!(
+        normal_close_seen,
+        "the normal close of burst-b must be delivered before the burst"
+    );
+
+    // Phase 3: a 1200-frame burst (far beyond the 256-entry surface journal)
+    // forces a wrap-around resync. The resync must refresh the surviving
+    // surface without re-closing burst-b: its close was already delivered
+    // normally, long before the evicted range.
+    std::fs::write(&burst_trigger, b"go").unwrap();
+    let result = wait_for_json(&out, Duration::from_secs(20));
+    assert_eq!(result["emitted"], true);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut quiet = 0u32;
+    let mut saw_snapshot_a = false;
+    let mut stale_close_b = false;
+    while Instant::now() < deadline {
+        match client.next(Duration::from_millis(200)) {
+            Ok(Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable {
+                surface_id, ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-a" {
+                    saw_snapshot_a = true;
+                }
+            }
+            Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+                surface_id,
+                payload,
+                ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-b"
+                    && payload.get("op").and_then(Value::as_str) == Some("close")
+                {
+                    stale_close_b = true;
+                }
+            }
+            Ok(Some(_)) => {
+                quiet = 0;
+            }
+            Ok(None) | Err(_) => {
+                quiet += 1;
+                if saw_snapshot_a && quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_snapshot_a,
+        "journal wrap-around must trigger a SnapshotAvailable resync for the active surface"
+    );
+    assert!(
+        !stale_close_b,
+        "burst-b closed normally before the gap must not be re-closed by the resync"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
+fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_writes() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str, confirmed: bool| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: confirmed,
+            })
+            .unwrap()
+    };
+
+    // 1. NTFS alternate data streams are a hard error, never confirmable
+    //    (#650 user story 16 scopes ADS/8.3 rejection to Windows; the same
+    //    spellings are legal Unix names, covered by the counterpart test).
+    #[cfg(windows)]
+    for (idx, (rel_path, tag)) in [
+        ("src/main.rs:secret", "ads"),
+        ("SRC/PROGRA~1.TXT", "short-name"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rejected = apply(&mut client, rel_path, &format!("{tag}-{idx}-a"), false);
+        assert_eq!(
+            rejected.status,
+            PatchApplyStatus::Invalid,
+            "{rel_path} must be rejected as Invalid"
+        );
+        let confirmed = apply(&mut client, rel_path, &format!("{tag}-{idx}-b"), true);
+        assert_eq!(
+            confirmed.status,
+            PatchApplyStatus::Invalid,
+            "{rel_path} must stay Invalid even with secondary confirmation"
+        );
+    }
+
+    // 2. Trailing dots/spaces alias the canonical sensitive names and trigger
+    //    the same mandatory secondary confirmation (ADR-0012, #650 user story
+    //    17 scopes this NTFS behavior to Windows).
+    #[cfg(windows)]
+    for (idx, (rel_path, expected)) in [
+        (".git./config", SensitiveReason::GitInternal),
+        (".git /hooks/pre-commit", SensitiveReason::GitInternal),
+        (".gitmodules.", SensitiveReason::SubmoduleConfig),
+        (".vscode./tasks.json.", SensitiveReason::VscodeTasks),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let unconfirmed = apply(&mut client, rel_path, &format!("trailing-{idx}-a"), false);
+        assert_eq!(
+            unconfirmed.status,
+            PatchApplyStatus::ConfirmationRequired,
+            "{rel_path} must require secondary confirmation"
+        );
+        assert!(
+            unconfirmed
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == *expected),
+            "{rel_path}: expected {expected:?} in {:?}",
+            unconfirmed.sensitive_reasons
+        );
+        let confirmed = apply(&mut client, rel_path, &format!("trailing-{idx}-b"), true);
+        if confirmed.status != PatchApplyStatus::Applied {
+            panic!("{rel_path} confirmed apply failed: {}", confirmed.message);
+        }
+    }
+
+    // 3. Control: ordinary paths still apply cleanly.
+    let control = apply(&mut client, "src/plain.txt", "control", false);
+    assert_eq!(control.status, PatchApplyStatus::Applied);
+
+    // 4. Anchored writes refuse symlink-traversing parents even after the
+    //    user confirms the sensitive path: no write-through, fail closed.
+    let external_dir = sandbox.path().join("alias-external");
+    fs::create_dir_all(&external_dir).unwrap();
+    let link_dir = workspace.join("alias-linked");
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&external_dir, &link_dir).is_ok();
+    #[cfg(windows)]
+    let symlink_created = std::os::windows::fs::symlink_dir(&external_dir, &link_dir).is_ok();
+    if symlink_created {
+        let refused = apply(&mut client, "alias-linked/escaped.txt", "escape", true);
+        assert_eq!(
+            refused.status,
+            PatchApplyStatus::Error,
+            "anchored write through a symlinked parent must fail closed"
+        );
+        assert!(
+            !external_dir.join("escaped.txt").exists(),
+            "no file may land in the external directory"
+        );
+    }
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+/// #650 user story 16 rejects ADS/8.3 aliases only in components the patch
+/// author controls. The GitHub Actions Windows runner places `%TEMP%` under
+/// the `RUNNER~1` 8.3 short name, so a legal workspace root has an
+/// environment-owned `~1` ancestor there: such a patch must apply (CI run
+/// 48481749151 regression), while a `~N` component in the declared target
+/// stays a hard `Invalid`.
+#[test]
+#[cfg(windows)]
+fn patch_approval_ignores_env_owned_83_ancestors_but_still_rejects_declared_aliases() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    // Simulate the runner layout: the workspace root lives below an 8.3
+    // short-name directory the patch author does not control.
+    let workspace = sandbox.path().join("RUNNER~1").join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "root-alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-root-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: false,
+            })
+            .unwrap()
+    };
+
+    // Legal target: applies despite the RUNNER~1 ancestor of the root.
+    let legal = apply(&mut client, "src/main.rs", "legal");
+    assert_eq!(
+        legal.status,
+        PatchApplyStatus::Applied,
+        "legal patch must apply below a workspace root with an 8.3 ancestor: {}",
+        legal.message
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/main.rs")).unwrap(),
+        "legal\n"
+    );
+
+    // Malicious 8.3 component inside the declared target: still Invalid,
+    // even under a root whose own ancestors carry a short name.
+    let evil = apply(&mut client, "evil~1/out.txt", "evil");
+    assert_eq!(
+        evil.status,
+        PatchApplyStatus::Invalid,
+        "declared 8.3 short-name components must stay Invalid"
+    );
+    assert!(!workspace.join("evil~1").exists());
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+/// #650 user stories 16-17 scope ADS/8.3/trailing-dot handling to Windows:
+/// on Unix those spellings are legal file names and must apply cleanly, while
+/// the canonical sensitive-path and symlink protections stay fully enforced.
+#[test]
+#[cfg(not(windows))]
+fn patch_approval_accepts_legal_unix_alias_names_and_keeps_sensitive_guards() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str, confirmed: bool| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: confirmed,
+            })
+            .unwrap()
+    };
+
+    // Names that would be Windows aliases are ordinary files here.
+    for (idx, rel_path) in [
+        "src/data~1.txt",
+        "SRC/PROGRA~1.TXT",
+        "src/main.rs:secret",
+        ".git./config",
+        ".gitmodules.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let applied = apply(&mut client, rel_path, &format!("unix-alias-{idx}"), false);
+        assert_eq!(
+            applied.status,
+            PatchApplyStatus::Applied,
+            "{rel_path} is a legal Unix name and must apply cleanly"
+        );
+    }
+
+    // Canonical sensitive names stay confirmation-gated on every platform.
+    for (idx, (rel_path, expected)) in [
+        (".git/config", SensitiveReason::GitInternal),
+        (".gitmodules", SensitiveReason::SubmoduleConfig),
+        (".vscode/tasks.json", SensitiveReason::VscodeTasks),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let unconfirmed = apply(
+            &mut client,
+            rel_path,
+            &format!("unix-sensitive-{idx}-a"),
+            false,
+        );
+        assert_eq!(
+            unconfirmed.status,
+            PatchApplyStatus::ConfirmationRequired,
+            "{rel_path} must require secondary confirmation"
+        );
+        assert!(
+            unconfirmed
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == *expected),
+            "{rel_path}: expected {expected:?} in {:?}",
+            unconfirmed.sensitive_reasons
+        );
+        let confirmed = apply(
+            &mut client,
+            rel_path,
+            &format!("unix-sensitive-{idx}-b"),
+            true,
+        );
+        if confirmed.status != PatchApplyStatus::Applied {
+            panic!("{rel_path} confirmed apply failed: {}", confirmed.message);
+        }
+    }
+
+    let _ = client.request(ClientRequest::Close);
     runtime.shutdown(&state);
 }

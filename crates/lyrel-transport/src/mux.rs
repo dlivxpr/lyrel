@@ -125,6 +125,13 @@ impl Mux {
         self.stream.set_read_timeout(Some(timeout))
     }
 
+    /// Immediately shut down both directions of the underlying socket. Further
+    /// reads return EOF and writes fail, so a client that timed out on a FIFO
+    /// reply can never read a stale late frame from the old connection.
+    pub fn close(&mut self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
+    }
+
     pub fn receive(&mut self) -> io::Result<Option<(u32, &[u8])>> {
         if self.header_read < self.header.len() {
             self.input_queued = self.header_read;

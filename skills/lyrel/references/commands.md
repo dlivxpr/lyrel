@@ -22,7 +22,7 @@
 
 | 标志 | 作用 |
 |---|---|
-| `-m, --machine <MACHINE>` | 经本机 `lyrel-runtime` 既有连接路由至远端主机（完整连接键或主机名）。不主动发起连接，并忽略本机 `LYREL_BLOCK_ID` / `LYREL_PANE` / `LYREL_WS`。 |
+| `-m, --machine <MACHINE>` | 经本机 `lyrel-runtime` 既有连接路由至远端主机（完整连接键或主机名）。不主动发起连接，并忽略本机 `LYREL_BLOCK_ID` / `LYREL_WS`。 |
 | `--json` | 输出单行结构化 JSON 对象到 stdout（`events` 为 NDJSON）。 |
 | `-q, --quiet` | 成功时不输出任何内容；错误仍输出到 stderr。 |
 | `--runtime-dir <DIR>` | 显式指定运行时状态目录（默认 `$LYREL_RUNTIME_STATE_DIR` 或 `<config_dir>/runtime`）。 |
@@ -31,11 +31,12 @@
 
 | 变量 | 含义 |
 |---|---|
-| `LYREL_BLOCK_ID` | 当前终端所属 `Block` 的 UUID；`inbox read/ack` 等块级命令的默认目标。 |
-| `LYREL_PANE` | 当前窗格 ID（如 `71` 或 `%71`）；`split`、`send`、`exec`、`capture`、`procs`、`wait`、`pane close` 的默认目标。 |
+| `LYREL_BLOCK_ID` | 当前终端所属 `Block` 的 UUID；`send`、`exec`、`capture`、`procs`、`wait`、`pane close` 的默认目标，也是 `inbox read/ack` 等块级命令的默认目标。 |
 | `LYREL_WS` | 当前工作区 UUID；`run --keep`、`tab new/ls`、`ws tree` 的默认目标。 |
 | `LYREL_CONFIG_DIR` | 指定当前 Lyrel 实例配置目录（开发实例常见为 `.lyrel-dev`）。 |
 | `LYREL_RUNTIME_STATE_DIR` | 覆盖 `<config_dir>/runtime` 运行时状态目录（存放 `runtime-endpoint.json` 等发现文件）。 |
+
+已退役：旧版 `$LYREL_PANE` / `%42` 窗格地址不再注入也不再被接受；遇到 `%` 前缀目标会直接报错，请改用 Block UUID。
 
 ---
 
@@ -45,7 +46,7 @@
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功 |
-| `1` | 执行失败（stderr 带 `lyrel:` 前缀），或 `wait` 遇到窗格提前退出 / `unknown` |
+| `1` | 执行失败（stderr 带 `lyrel:` 前缀） |
 | `2` | 用法错误（clap 参数校验失败，写入任何数据之前即返回） |
 | `124` | `lyrel wait` 或 `lyrel exec` 超时（遵循 `timeout(1)` 惯例） |
 | `141` | 仅 Unix：下游管道关闭触发 `SIGPIPE` |
@@ -84,6 +85,8 @@
 | `lyrel api describe <METHOD>` | `--json` | 输出单个方法的 `params_schema` 与 `result_schema` |
 | `lyrel api export` | `[--out DIR]` | 导出只读 `runtime-api/`（`methods.openrpc.json`、`layout.schema.json`、`plugin.d.luau`） |
 | `lyrel mcp` | `[--scopes SCOPE,...]`（别名 `--allow`） | 启动零端口 stdio JSON-RPC 2.0 MCP 服务；默认作用域 `read_status,deliver_inbox` |
+
+`lyrel mcp` 连接建立即下发 `restrict_scopes`，由客户端与 `lyrel-runtime` 双重校验四重作用域。控制连接超时或被断开时，服务自动重建连接并按会话配置**无条件重放** `restrict_scopes`（绝不上浮授权）。`patch.apply` 不在 MCP 暴露面内：直接调用返回 `data.code == "NotMcpExposed"`（ADR-0016）。
 
 `lyrel api list --json` 返回结构示例：
 
@@ -167,52 +170,56 @@
 在新 PTY 中直接执行 `CMD`（不经 shell 解释）。默认等待并透传退出码；`--json` 模式下终端输出走 stderr，stdout 输出单条 JSON：
 
 ```json
-{"pane": 6, "pane_id": "%6", "kept": true, "focus": false, "waiting": true, "exit": 0, "exit_code_known": true}
+{"terminal": {"id": "…", "generation": "…"}, "kept": true, "focus": false, "waiting": true, "exit": 0, "exit_code_known": true, "output": "…"}
 ```
 
 常用标志：`--keep`（需 `--ws` 或 `LYREL_WS`）、`--cwd DIR`、`--ws WORKSPACE`、`--focus[=true|false]`、`--wait[=true|false]`。
 
-### `lyrel exec [%PANE] [--timeout SECS] [--raw] [--pty-token SECRET] [--confirm-id UUID] -- CMD...`
+### `lyrel exec [BLOCK_ID] [--timeout SECS] [--raw] [--pty-token SECRET] [--confirm-id UUID] -- CMD...`
 
-向处于空闲提示符的已有 shell 窗格输入一行命令，依赖 shell 集成的 OSC 133 `C`/`D` 标记界定输出与退出码。目标 shell 解释 `--` 后的内容（`&&`、管道需引号包裹）。若窗格未启用 shell 集成、当前忙碌、或包含控制字符则直接拒绝。
+向处于空闲提示符的已有 Block 的 shell 输入一行命令，依赖 shell 集成的 OSC 133 `C`/`D` 标记界定输出与退出码。目标 shell 解释 `--` 后的内容（`&&`、管道需引号包裹）。若目标未启用 shell 集成、当前忙碌、或包含控制字符则直接拒绝。注入按 ADR-0011 fail-closed 门控：需要 `--pty-token` 或 `--confirm-id`，否则以 `PtyInjectionDenied` 失败。
 
-JSON：`{"pane","command","exit","exit_code_known","timed_out","pane_exited","output","bytes","elapsed_ms"}`。
+等待覆盖整个 `--timeout`（内部按 5 秒原子切片衔接，跨片不换连接）；超时以 `124` 退出，命令留在窗格中继续运行。省略 `--timeout` 时默认等待 5 秒。
 
-### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]... [--pty-token SECRET] [--confirm-id UUID]`
+JSON：`{"block_id","terminal","submitted","exit","output","timed_out"}`（`--raw` 时 `output` 保留原始字节渲染结果；超时 `exit` 为 `124` 且 `timed_out: true`）。
 
-向窗格写入文本或按键（不等待结果）：
+### `lyrel send [BLOCK_ID] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]... [--pty-token SECRET] [--confirm-id UUID]`
 
-- `--stdin` / `--from-file`：敏感内容避开 argv 与 shell 历史，JSON 中 `"sent": null`。
-- `--paste`：当窗格开启括号粘贴（模式 2004）时使用 `ESC[200~ ... ESC[201~` 包裹并移除裸 `ESC`；未开启时逐行发送并提示 stderr。
-- `--key KEY`（可重复，逐键间隔 200 ms，首键无延迟）：
-  - 命名键：`enter` `escape` `tab` `backtab` `space` `backspace` `delete` `up` `down` `right` `left` `home` `end` `pageup` `pagedown`
-  - 组合键：`C-<char>`（Ctrl）、`M-<char>`（Alt = ESC 前缀，区分大小写）
-  - 别名：`return` `cr` `esc` `del` `bs` `shift-tab` `pgup` `pgdn` `pgdown`
+向目标 Block 写入文本或按键（不等待结果）。目标是 Block UUID（或 `$LYREL_BLOCK_ID`）；已退役的 `%42` 窗格地址会被直接拒绝。默认投递到 Block 的 Inbox（非侵入）；`--draft` 投递到 TSP/可编辑草稿：
 
-JSON：`{"pane","sent","source","bytes","paste","bracketed","bracketed_paste_mode","enter","keys"}`。
+- `--stdin` / `--from-file`：敏感内容避开 argv 与 shell 历史。
+- `--key KEY`（可重复）：发送真实按键字节（`C-c` = `0x03`、`up` = `ESC[A`、……）。按键始终走 fail-closed PTY 注入——未授权时报 `PtyInjectionDenied`，绝不会把空消息落进 Inbox。
+- `--paste`：把文本以括号粘贴帧（`ESC[200~ … ESC[201~`）发送，多行文本作为一块到达；与 `--enter` 互斥（粘贴块不会自动提交，需要时单独发 Enter）。
+- `--enter`：等价 `--key enter`，在文本末尾追加 CR（可与 TEXT 一起构成"输入并运行"）；受门控时需 `--pty-token` / `--confirm-id`。
 
-### `lyrel capture [%PANE] [--plain] [--scrollback] [--tail N]`
+JSON：`SendOutcome`——`{"outcome":"inbox_delivered","message_id","dropped_count","sender"}` / `{"outcome":"pty_injected","submitted"}` / `{"outcome":"tsp_draft_delivered",...}`。
 
-读取窗格输出快照。默认读取最新分段原始字节；GUI 中窗口尺寸可能变化，需跨分段读取时加 `--scrollback`，给人或模型阅读时加 `--plain`（经与 GUI 同版终端网格重放），配合 `--tail N` 截取末尾。
+### `lyrel capture [BLOCK_ID] [--scrollback] [--tail N]`
 
-JSON：`{"pane","text","bytes"}`。
+读取 Block 的**渲染后终端网格文本**（无 ANSI 转义、折行重连、覆写已应用）。默认读取最新回滚分段；`--scrollback` 读取整个环形缓冲；`--tail N` 只保留末尾 N 行（裁剪发生在渲染之后）。
 
-### `lyrel preview <URL|PATH> [--pane %PANE]`
+JSON：`{"target","terminal","text","bytes"}`。
+
+### `lyrel preview <URL|PATH> [--pane BLOCK_ID]`
 
 在当前工作区侧面板打开 `http(s)` URL 或本地/远端 `.html`/`.htm`/`.xhtml` 预览，不抢占键盘焦点；远端回环地址由所属 Host 自动转发。
 
-### `lyrel wait [%PANE] [--until STATE,...] [--changed] [--timeout SECS] [--interval MS]`
+### `lyrel wait [BLOCK_ID] [--since-cursor CURSOR] [--filter EVENT,...] [--timeout SECS]`
 
-阻塞直到窗格进入指定状态之一（默认 `--until waiting,done,exit`，轮询间隔默认 `500` ms）：
+阻塞等待目标 Block 的生命周期事件，返回原子快照 + 事件游标（ADR-0011 原子等待原语）：
 
-- 状态：`idle`、`working`、`waiting`、`done`、`no-agent`、`free`、`exit`。
-- `--changed`：要求 `(status, activity)` 相对首次采样发生变化；等待 `free` 时要求先观测到忙碌。
-- JSON：`{"pane","status","matched","stale","activity","message","session_id"}`（无法判断空闲时附带 `free_unknown`）。
+- `--filter`：`any`（默认）、`process_exited`、`turn_completed`、`block_closed`、`terminal_hibernated`。
+- `--since-cursor`：从上一次等待返回的游标继续，事件既不重复也不遗漏。
+- `--timeout`：总等待秒数；超时一律以退出码 `124` 结束。**省略 `--timeout` 时无限等待**（客户端按 5 秒切片跨 `since_cursor` 衔接，长时间等待也不会触发传输超时）。
 
-### `lyrel agents` / `lyrel procs [%PANE]` / `lyrel events`
+退出码：`0` 收到匹配事件；`124` 超时。
 
-- `lyrel agents`：列出全部已识别编程智能体状态（`idle`/`working`/`waiting`/`done`）及钩子缺失/过期 `diagnostics`。
-- `lyrel procs [%PANE]`：列出进程树、前台进程 `*`、监听端口与 `context`（`local_pty`、`remote`、`at_prompt`、`bracketed_paste`）。
+JSON：`WaitResult`——`{"snapshot":{"block_id","state","task_gen","source","observed_at","freshness","cursor"},"events":[...],"cursor","timed_out"}`。
+
+### `lyrel agents` / `lyrel procs [BLOCK_ID]` / `lyrel events`
+
+- `lyrel agents`：列出全部已跟踪 Block 的统一生命周期快照（`idle`/`working`/`waiting`/`done`/…）。
+- `lyrel procs`：不带目标时列出运行时全部活动终端（id 与 generation）；带 Block 目标时显示该终端经双栈 `OSC 7577` 核验的恢复记录与跳过决策（`resume_status`）。它不枚举进程树或监听端口。
 - `lyrel events`：持续流式输出运行时事件（`--json` 输出 NDJSON）。
 
 ---
@@ -223,15 +230,15 @@ JSON：`{"pane","text","bytes"}`。
 | 族 | 常用子命令 | 说明 |
 |---|---|---|
 | `lyrel [PATH]` | — | 启动或激活本机 GUI，可选在 `PATH` 打开新标签页 |
-| `lyrel ls` / `ws` | `ws ls\|tree\|new\|rename\|rm\|attach\|detach`、`lyrel new [PATH] [--open]` | 管理运行时持有的工作区树；`lyrel new --json <PATH>` 一次返回 `id` 与 `pane` |
+| `lyrel ls` / `ws` | `ws ls\|tree\|new\|rm\|attach\|detach`、`lyrel new [PATH] [--open]` | 管理运行时持有的工作区树；`lyrel new --json <PATH>` 一次返回工作区与首 Block UUID |
 | `tab` | `tab ls\|new\|close\|rename\|move` | 按 `@<uuid>` 或 `@N` 管理标签页 |
-| `pane` / `split` | `pane ls [--all]`、`pane split`（别名 `split --h\|--v [--ratio R]`）、`pane close [%PANE...]` | 管理窗格；`--orphans` 仅供用户手动清理 |
+| `pane` / `split` | `pane ls [--all]`、`pane split`（别名 `split --h\|--v [--ratio BPS]`）、`pane close [BLOCK_ID...]` | 管理窗格；`pane split` 非 JSON 输出仅打印新 Block UUID，`--ratio` 取 1500–8500 基点（默认 5000）；`--orphans` 仅供用户手动清理 |
 | `worktree` | `worktree ls\|new\|rm` | 为独立任务创建/管理 Git worktree |
 | `machine` | `machine ls` | 列出本机及已链接的托管远端主机 |
 | `cp` | `cp [-n] [--no-retry-unknown] <SRC>... <DST>` | 经 `BULK` 流式通道与原子临时文件在本机与 `<machine>:<path>` 间复制文件 |
 | `forward` | `forward ls\|open\|share` | 查看或分享端口转发，或将 HTTP(S) URL 交给桌面浏览器 |
 
-> 未接线子命令：`ws stop`、`machine connect`、`machine disconnect` 会以退出码 `1` 返回未实现提示；远端连接由桌面端连接管理器维护。
+> 未接线子命令：`machine connect`、`machine disconnect` 会以退出码 `1` 返回未实现提示；远端连接由桌面端连接管理器维护。一代占位子命令 `ws rename` 已从语法中移除。
 
 ---
 

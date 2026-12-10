@@ -30,7 +30,6 @@ use gpui_kit::{
     IntoElement, MouseButton, ParentElement as _, Render, Role, SharedString, Styled as _,
     Subscription, Window, div, prelude::*, px,
 };
-use lyrel_client::PushClient;
 use lyrel_foundation::core::config::DiffViewMode;
 use lyrel_foundation::core::machine::TabId;
 use lyrel_foundation::core::session::WorkspaceId as SessionWorkspaceId;
@@ -43,11 +42,10 @@ use lyrel_ui_base::i18n::{L10nKey, t};
 use lyrel_wire::patch::{
     PatchApplyRequest, PatchBaseline, PatchEdit, PatchFileEdit, PatchOrigin, compute_patch_sha256,
 };
-use lyrel_wire::push::WorkspaceEvent;
 use lyrel_wire::workspace::{
     Axis as WireAxis, Block, BlockId, CodeBlock, DiffBlock, DocumentBlock, HostId, LayoutNode,
-    MarkdownBlock, OpReceipt, PluginBlock, ReceiptOutcome, UnknownBlock, WebviewBlock, WorkspaceId,
-    WorkspaceLayout, WorkspaceMutation, WorkspaceOp,
+    MarkdownBlock, PluginBlock, UnknownBlock, WebviewBlock, WorkspaceId, WorkspaceLayout,
+    WorkspaceMutation, WorkspaceOp,
 };
 use lyrel_workbench_editor::code_editor::markdown::{
     EditorState as MarkdownEditorState, new_readonly_markdown_view,
@@ -60,6 +58,7 @@ use uuid::Uuid;
 
 use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view};
 use crate::ui::browser::{BrowserView, RouteGuard};
+use crate::ui::roaming::{self, ActorHandle, Event as RoamingEvent, SplitRequest};
 use crate::ui::terminal_view::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
 };
@@ -1204,6 +1203,9 @@ struct PendingTerminalBlock {
 pub(crate) struct RoamingWorkspace {
     state_dir: Option<PathBuf>,
     route: Route,
+    /// Background workspace actor owning the persistent `PushClient` for this
+    /// tab's `(Route, WorkspaceId)`; `None` in pure-local mode (ADR-0016 §3).
+    actor: Option<ActorHandle>,
     font_size: f32,
     shared_editor: Option<Entity<EditorPanelState>>,
     session_workspace: SessionWorkspaceId,
@@ -1220,6 +1222,8 @@ pub(crate) struct RoamingWorkspace {
     focus_history_cursor: usize,
     active_split_drag: Option<(Vec<bool>, WireAxis, f32, f32, u16)>,
     canvas_size: gpui_kit::Size<gpui_kit::Pixels>,
+    /// Lightweight roaming status (disconnects, dropped offline changes).
+    roaming_notice: Option<String>,
     on_park_terminal: Option<ParkTerminalHandler>,
     on_close_terminal: Option<CloseTerminalHandler>,
     on_scm_refresh: Option<DiffScmRefreshHandler>,
@@ -1240,6 +1244,7 @@ impl RoamingWorkspace {
         Self {
             state_dir,
             route,
+            actor: None,
             font_size,
             shared_editor: None,
             session_workspace: SessionWorkspaceId::new(),
@@ -1262,6 +1267,7 @@ impl RoamingWorkspace {
             focus_history_cursor: 0,
             active_split_drag: None,
             canvas_size: gpui_kit::size(gpui_kit::px(1200.), gpui_kit::px(800.)),
+            roaming_notice: None,
             on_park_terminal: None,
             on_close_terminal: None,
             on_scm_refresh: None,
@@ -1495,7 +1501,7 @@ impl RoamingWorkspace {
         &mut self,
         block_id: BlockId,
         real_terminal: lyrel_wire::terminal::Terminal,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pending) = self.pending_terminal_ops.get(&block_id).cloned() else {
@@ -1504,7 +1510,7 @@ impl RoamingWorkspace {
         let wire_block = Block::Terminal {
             terminal: real_terminal,
         };
-        if self.state_dir.is_none() {
+        if self.actor.is_none() {
             self.pending_terminal_ops.remove(&block_id);
             self.layout.blocks.insert(block_id, wire_block);
             cx.notify();
@@ -1522,8 +1528,6 @@ impl RoamingWorkspace {
                 wire_block.clone(),
                 pending.axis,
                 pending.first,
-                Some(window),
-                cx,
             )
             .is_ok();
         if ok {
@@ -1549,7 +1553,7 @@ impl RoamingWorkspace {
         let wire_block = Block::Terminal {
             terminal: real_terminal,
         };
-        if self.state_dir.is_none() {
+        if self.actor.is_none() {
             self.pending_terminal_ops.remove(&block_id);
             self.layout.blocks.insert(block_id, wire_block);
             cx.notify();
@@ -1566,8 +1570,6 @@ impl RoamingWorkspace {
             wire_block.clone(),
             pending.axis,
             pending.first,
-            None,
-            cx,
         );
         self.pending_terminal_ops.remove(&block_id);
         self.layout.blocks.entry(block_id).or_insert(wire_block);
@@ -1663,7 +1665,7 @@ impl RoamingWorkspace {
                 let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 let block_id = self.open_webview_url(url, title, window, cx);
                 if let Some(BlockView::Webview { browser, .. }) = self.views.get(&block_id) {
-                    browser.update(cx, |b, _| b.set_html_mount(mount));
+                    browser.update(cx, |b, cx| b.set_html_mount(mount, window, cx));
                 }
                 return block_id;
             }
@@ -1886,9 +1888,8 @@ impl RoamingWorkspace {
         if self.local.focused_block == Some(block_id) {
             self.local.focused_block = self.views.keys().next().copied();
         }
-        if self.state_dir.is_some() && was_in_layout {
-            let _ =
-                self.submit_layout_mutation_rebased(WorkspaceOp::CloseBlockLeaf { block_id }, cx);
+        if self.actor.is_some() && was_in_layout {
+            let _ = self.submit_layout_mutation_rebased(WorkspaceOp::CloseBlockLeaf { block_id });
         }
         if notify_terminal_close && let BlockView::Terminal { view } = removed_view {
             if let Some(cb) = self.on_close_terminal.clone() {
@@ -2554,7 +2555,7 @@ impl RoamingWorkspace {
         });
         self.zoomed_block = None;
         self.local.focused_block = Some(block_id);
-        if self.state_dir.is_some() {
+        if self.actor.is_some() {
             if self
                 .submit_split_with_rebase(
                     Uuid::new_v4(),
@@ -2563,8 +2564,6 @@ impl RoamingWorkspace {
                     block.clone(),
                     axis,
                     false,
-                    Some(window),
-                    cx,
                 )
                 .is_err()
             {
@@ -2723,7 +2722,7 @@ impl RoamingWorkspace {
         }
 
         if let Some(wire_block) = updated_wire_block {
-            if self.state_dir.is_some() {
+            if self.actor.is_some() {
                 let _ = self.submit_mutation(
                     WorkspaceMutation {
                         workspace_id,
@@ -3091,7 +3090,6 @@ impl RoamingWorkspace {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn layout(&self) -> &WorkspaceLayout {
         &self.layout
     }
@@ -3250,141 +3248,58 @@ impl RoamingWorkspace {
         cx.notify();
     }
 
-    /// Submits a `WorkspaceMutation` to `lyrel-runtime` and reconciles the
-    /// resulting authoritative snapshot locally if applied.
+    /// Submits a `WorkspaceMutation` to the background roaming actor and
+    /// returns immediately; the resulting authoritative layout arrives
+    /// asynchronously as a [`RoamingEvent::Updated`] (ADR-0016 §3, #652).
     pub(crate) fn submit_mutation(
         &mut self,
         mutation: WorkspaceMutation,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<OpReceipt> {
-        let Some(state_dir) = &self.state_dir else {
-            anyhow::bail!("RoamingWorkspace has no runtime state_dir configured");
-        };
-        let mut client = PushClient::connect(state_dir)?;
-        let workspace_id = mutation.workspace_id;
-        let receipt = client.mutate_workspace(mutation)?;
-        let snap = client.workspace_snapshot(workspace_id)?;
-        self.apply_remote_layout(snap, window, cx);
-        Ok(receipt)
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        if let Some(actor) = &self.actor {
+            return actor.submit(mutation);
+        }
+        anyhow::bail!("roaming workspace actor is not running");
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Enqueues an idempotent terminal-block split; the actor serializes it
+    /// against the freshest authoritative layout and rebases on conflicts.
     fn submit_split_with_rebase(
         &mut self,
-        mut op_id: Uuid,
-        mut anchor: Option<BlockId>,
+        op_id: Uuid,
+        anchor: Option<BlockId>,
         new_block_id: BlockId,
         block: Block,
         axis: WireAxis,
         first: bool,
-        mut window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<OpReceipt> {
-        let Some(state_dir) = self.state_dir.clone() else {
-            anyhow::bail!("RoamingWorkspace has no runtime state_dir configured");
-        };
-        let workspace_id = self.layout.workspace_id;
-        let mut client = PushClient::connect(&state_dir)?;
-        for attempt in 0..3 {
-            let snap = client.workspace_snapshot(workspace_id)?;
-            if snap.blocks.contains_key(&new_block_id) {
-                if let Some(w) = window.as_deref_mut() {
-                    self.apply_remote_layout(snap, w, cx);
-                } else {
-                    self.layout = snap;
-                }
-                return Ok(OpReceipt {
-                    op_id,
-                    workspace_id,
-                    outcome: ReceiptOutcome::Applied,
-                    layout_rev: self.layout.layout_rev,
-                });
-            }
-            let effective_anchor = if snap.root.is_none() {
-                None
-            } else {
-                anchor
-                    .filter(|a| snap.blocks.contains_key(a))
-                    .or_else(|| snap.blocks.keys().next().copied())
-            };
-            let mutation = WorkspaceMutation {
-                workspace_id,
+    ) -> anyhow::Result<()> {
+        if let Some(actor) = &self.actor {
+            return actor.submit_split(SplitRequest {
                 op_id,
-                expected_layout_rev: snap.layout_rev,
-                operation: WorkspaceOp::SplitBlock {
-                    anchor: effective_anchor,
-                    new_block_id,
-                    block: block.clone(),
-                    axis,
-                    first,
-                },
-            };
-            let receipt = client.mutate_workspace(mutation)?;
-            match receipt.outcome {
-                ReceiptOutcome::Applied => {
-                    let latest = client.workspace_snapshot(workspace_id)?;
-                    if let Some(w) = window.as_deref_mut() {
-                        self.apply_remote_layout(latest, w, cx);
-                    } else {
-                        self.layout = latest;
-                    }
-                    return Ok(receipt);
-                }
-                ReceiptOutcome::Conflict { .. } if attempt < 2 => {
-                    op_id = Uuid::new_v4();
-                    anchor = effective_anchor;
-                    continue;
-                }
-                _ => {
-                    let latest = client.workspace_snapshot(workspace_id)?;
-                    if let Some(w) = window.as_deref_mut() {
-                        self.apply_remote_layout(latest, w, cx);
-                    } else {
-                        self.layout = latest;
-                    }
-                    return Ok(receipt);
-                }
-            }
+                anchor,
+                new_block_id,
+                block,
+                axis,
+                first,
+            });
         }
-        anyhow::bail!("exhausted split mutation retries")
+        anyhow::bail!("roaming workspace actor is not running");
     }
 
-    fn submit_layout_mutation_rebased(
-        &mut self,
-        operation: WorkspaceOp,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<OpReceipt> {
-        let Some(state_dir) = self.state_dir.clone() else {
-            anyhow::bail!("RoamingWorkspace has no runtime state_dir configured");
+    /// Enqueues a layout mutation (close/move/resize); the actor rebases on
+    /// normal conflicts and converges to the authoritative snapshot.
+    fn submit_layout_mutation_rebased(&mut self, operation: WorkspaceOp) -> anyhow::Result<()> {
+        let mutation = WorkspaceMutation {
+            workspace_id: self.layout.workspace_id,
+            op_id: Uuid::new_v4(),
+            expected_layout_rev: self.layout.layout_rev,
+            operation,
         };
-        let workspace_id = self.layout.workspace_id;
-        let mut client = PushClient::connect(&state_dir)?;
-        for attempt in 0..3 {
-            let snap = client.workspace_snapshot(workspace_id)?;
-            let mutation = WorkspaceMutation {
-                workspace_id,
-                op_id: Uuid::new_v4(),
-                expected_layout_rev: snap.layout_rev,
-                operation: operation.clone(),
-            };
-            let receipt = client.mutate_workspace(mutation)?;
-            match receipt.outcome {
-                ReceiptOutcome::Applied => {
-                    let latest = client.workspace_snapshot(workspace_id)?;
-                    self.layout = latest;
-                    cx.notify();
-                    return Ok(receipt);
-                }
-                ReceiptOutcome::Conflict { .. } if attempt < 2 => continue,
-                _ => {
-                    self.layout = client.workspace_snapshot(workspace_id)?;
-                    cx.notify();
-                    return Ok(receipt);
-                }
-            }
+        if let Some(actor) = &self.actor {
+            return actor.submit(mutation);
         }
-        anyhow::bail!("exhausted layout mutation retries")
+        anyhow::bail!("roaming workspace actor is not running");
     }
 
     fn commit_split_ratio(&mut self, path: Vec<bool>, ratio_bps: u16, cx: &mut Context<Self>) {
@@ -3392,14 +3307,11 @@ impl RoamingWorkspace {
         if let Some(root) = self.layout.root.as_mut() {
             set_split_ratio_at(root, &path, clamped);
         }
-        if self.state_dir.is_some() {
-            let _ = self.submit_layout_mutation_rebased(
-                WorkspaceOp::ResizeSplit {
-                    path,
-                    ratio_bps: clamped,
-                },
-                cx,
-            );
+        if self.actor.is_some() {
+            let _ = self.submit_layout_mutation_rebased(WorkspaceOp::ResizeSplit {
+                path,
+                ratio_bps: clamped,
+            });
         }
         cx.notify();
     }
@@ -3417,9 +3329,9 @@ impl RoamingWorkspace {
         op_id: Uuid,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> anyhow::Result<Option<OpReceipt>> {
+    ) -> anyhow::Result<()> {
         let Some(Block::Plugin(mut plugin)) = self.layout.blocks.get(&block_id).cloned() else {
-            return Ok(None);
+            return Ok(());
         };
         let expected_block_rev = plugin.block_rev;
         let plugin_id = plugin.plugin_id.clone();
@@ -3459,9 +3371,8 @@ impl RoamingWorkspace {
                 block: Block::Plugin(plugin),
             },
         };
-        if self.state_dir.is_some() {
-            let receipt = self.submit_mutation(mutation, window, cx)?;
-            Ok(Some(receipt))
+        if self.actor.is_some() {
+            self.submit_mutation(mutation, window, cx)
         } else {
             if let Some(Block::Plugin(updated)) = match &mutation.operation {
                 WorkspaceOp::UpdateBlock { block, .. } => Some(block.clone()),
@@ -3475,50 +3386,43 @@ impl RoamingWorkspace {
                 }
             }
             cx.notify();
-            Ok(None)
+            Ok(())
         }
     }
 
-    /// Starts a background v4 `WORKSPACE_EVENTS` subscription task that pushes
-    /// live remote layout changes into this `RoamingWorkspace` entity.
-    pub(crate) fn start_roaming_subscription(
+    /// Starts the background Route-aware roaming workspace actor for this tab
+    /// and pumps its events into this entity. All hydration, mutation
+    /// submission, and live updates happen off the UI thread (ADR-0016 §3).
+    pub(crate) fn start_roaming_actor(
         entity: &Entity<Self>,
         state_dir: PathBuf,
-        workspace_id: WorkspaceId,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (tx, rx) = smol::channel::bounded::<WorkspaceLayout>(16);
-        std::thread::Builder::new()
-            .name(format!("workspace-roam-{workspace_id}"))
-            .spawn(move || {
-                let Ok(mut client) = PushClient::connect(&state_dir) else {
-                    return;
-                };
-                if let Ok(initial) = client.subscribe_workspace(workspace_id) {
-                    let _ = tx.send_blocking(initial);
-                } else {
-                    return;
-                }
-                while let Ok(notice) = client.next(std::time::Duration::from_millis(50)) {
-                    if let Some(lyrel_client::PushNotice::WorkspaceEvent(
-                        WorkspaceEvent::LayoutUpdated { layout },
-                    )) = notice
-                        && tx.send_blocking(layout).is_err()
-                    {
-                        break;
-                    }
-                }
-            })
-            .ok();
+        entity.update(cx, |this, cx| this.attach_actor(state_dir, window, cx));
+    }
 
-        let weak = entity.downgrade();
+    /// Context-based actor attachment for callers already inside an entity
+    /// update (avoids nested `update` panics).
+    pub(crate) fn attach_actor(
+        &mut self,
+        state_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (actor, events) =
+            roaming::start(self.route.clone(), state_dir, self.layout.workspace_id);
+        self.actor = Some(actor);
+        let weak = cx.entity().downgrade();
+        // The actor thread is a plain OS thread: it cannot wake the GPUI
+        // executor across threads, so its std-channel events are polled here
+        // on a short timer instead of an async channel recv.
         window
             .spawn(cx, async move |cx| {
-                while let Ok(layout) = rx.recv().await {
+                while let Some(event) = roaming::next_event(&events, cx).await {
                     if weak
                         .update_in(cx, |this, window, cx| {
-                            this.apply_remote_layout(layout, window, cx);
+                            this.handle_roaming_event(event, window, cx)
                         })
                         .is_err()
                     {
@@ -3527,6 +3431,66 @@ impl RoamingWorkspace {
                 }
             })
             .detach();
+    }
+
+    pub(crate) fn set_actor(&mut self, actor: ActorHandle) {
+        self.actor = Some(actor);
+    }
+
+    /// True while the workspace has nothing mounted and no terminal open
+    /// handshake pending, i.e. an empty authoritative snapshot means the tab
+    /// should bootstrap its initial terminal.
+    pub(crate) fn needs_initial_terminal(&self) -> bool {
+        self.layout.root.is_none() && self.views.is_empty() && self.pending_terminal_ops.is_empty()
+    }
+
+    /// Applies one actor event: authoritative layouts reconcile exactly like
+    /// remote roaming edits; reconnect drops surface as a lightweight notice.
+    pub(crate) fn handle_roaming_event(
+        &mut self,
+        event: RoamingEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            RoamingEvent::Hydrated(layout) => {
+                self.apply_remote_layout(layout, window, cx);
+            }
+            RoamingEvent::Updated(layout) => {
+                if layout.layout_rev >= self.layout.layout_rev {
+                    self.apply_remote_layout(layout, window, cx);
+                }
+            }
+            RoamingEvent::Resynced {
+                layout,
+                dropped_offline,
+            } => {
+                self.roaming_notice = (dropped_offline > 0).then(|| {
+                    format!(
+                        "{dropped_offline} offline workspace change{} dropped — converged to the runtime's latest layout",
+                        if dropped_offline == 1 { "" } else { "s" }
+                    )
+                });
+                self.apply_remote_layout(layout, window, cx);
+            }
+            RoamingEvent::Disconnected(reason) => {
+                let reason = reason.chars().take(80).collect::<String>();
+                self.roaming_notice = Some(format!(
+                    "Workspace connection lost ({reason}) — reconnecting…"
+                ));
+                cx.notify();
+            }
+            RoamingEvent::Error(message) => {
+                self.roaming_notice = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Clears the transient roaming notice (e.g. once the user acknowledges it).
+    #[cfg(test)]
+    pub(crate) fn roaming_notice(&self) -> Option<&str> {
+        self.roaming_notice.as_deref()
     }
 
     fn render_node(
@@ -5142,6 +5106,21 @@ impl Render for RoamingWorkspace {
             )
             .child(content)
             .children(pip_overlay)
+            .children(self.roaming_notice.as_ref().map(|notice| {
+                let theme = cx.theme();
+                div()
+                    .absolute()
+                    .top_3()
+                    .left_1_2()
+                    .mx_auto()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .bg(theme.secondary.opacity(0.9))
+                    .text_xs()
+                    .text_color(theme.secondary_foreground)
+                    .child(notice.clone())
+            }))
             .into_any_element()
     }
 }
@@ -5760,6 +5739,63 @@ mod tests {
                 }
                 other => panic!("expected updated Block::Code in layout, got {other:?}"),
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn roaming_resync_notice_reports_dropped_offline_changes(cx: &mut TestAppContext) {
+        init_gpui(cx);
+        let workspace_id = Uuid::new_v4();
+        let code_id = Uuid::new_v4();
+        let (ws, cx) = cx.add_window_view(|_window, _cx| {
+            RoamingWorkspace::new(workspace_id, "local".into(), None, Route::Local, 14.0)
+        });
+
+        let mut blocks = BTreeMap::new();
+        blocks.insert(
+            code_id,
+            Block::Code(CodeBlock::new(Some("/r/lib.rs".into()))),
+        );
+        let layout = WorkspaceLayout {
+            workspace_id,
+            owner_host: "local".into(),
+            layout_rev: 7,
+            root: Some(LayoutNode::Leaf { block_id: code_id }),
+            blocks,
+        };
+
+        ws.update_in(cx, |this, window, cx| {
+            this.handle_roaming_event(
+                RoamingEvent::Resynced {
+                    layout: layout.clone(),
+                    dropped_offline: 2,
+                },
+                window,
+                cx,
+            );
+        });
+        ws.read_with(cx, |this, _| {
+            let notice = this.roaming_notice().expect("drop notice must be set");
+            assert!(
+                notice.contains("2 offline workspace changes dropped"),
+                "unexpected notice: {notice}"
+            );
+            assert_eq!(this.layout().layout_rev, 7, "authoritative layout applies");
+        });
+
+        // A clean resync clears the notice again.
+        ws.update_in(cx, |this, window, cx| {
+            this.handle_roaming_event(
+                RoamingEvent::Resynced {
+                    layout,
+                    dropped_offline: 0,
+                },
+                window,
+                cx,
+            );
+        });
+        ws.read_with(cx, |this, _| {
+            assert_eq!(this.roaming_notice(), None);
         });
     }
 }

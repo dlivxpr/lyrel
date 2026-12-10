@@ -13,7 +13,7 @@ mod push;
 pub use file_writer::FileWriter;
 pub use history::HistorySelection;
 pub use lyrel_transport::{DRAINING_ENDPOINT, PUSH_ENDPOINT};
-pub use push::{PushClient, PushNotice};
+pub use push::{AgentListing, PushClient, PushNotice};
 
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write};

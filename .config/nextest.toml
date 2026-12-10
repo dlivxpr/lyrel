@@ -30,6 +30,19 @@ retries = 0
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
 
+# Nextest 采用首个匹配的 override，特定长测必须放在通用 heavy-daemon 之前。
+# 两项测试都执行上千次真实 durable mutation；Linux 约 60s，macOS 文件
+# 系统负载下会超过通用 180s 硬上限。仅这两项将终止阈值设为 600s，不重试、不断言降级。
+[[profile.ci.overrides]]
+filter = 'test(workspace_seen_and_used_ids_stay_bounded_with_durable_persistence)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+filter = 'test(used_block_id_replay_guard_covers_active_blocks_plus_recent_tombstones)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "300s", terminate-after = 2, grace-period = "10s" }
+
 [[profile.ci.overrides]]
 filter = '(package(lyrel-runtime) | package(lyrel-cli) | package(lyrel-host)) & kind(test)'
 test-group = 'heavy-daemon'

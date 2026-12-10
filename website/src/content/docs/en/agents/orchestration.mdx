@@ -14,19 +14,19 @@ Once an agent's status can be queried programmatically, one agent can run anothe
 
 ```bash
 # 1. Give the worker agent a pane
-PANE=$(lyrel split --v)
+BLOCK=$(lyrel split --v)
 
-# 2. Hand it a task
-lyrel send "$PANE" 'omp "Add tests for the parser"' --enter
+# 2. Hand it a task (injection is fail-closed: needs --pty-token or --confirm-id)
+lyrel send "$BLOCK" 'omp "Add tests for the parser"' --enter --pty-token "$TOKEN"
 
-# 3. Wait until it needs you or finishes
-lyrel wait "$PANE" --until waiting,done --changed --timeout 600
+# 3. Wait until it finishes this turn (omit --timeout to wait indefinitely)
+lyrel wait "$BLOCK" --filter turn_completed --timeout 600
 
 # 4. Read what happened
-lyrel capture "$PANE" --plain
+lyrel capture "$BLOCK"
 
 # 5. Clean up
-lyrel pane close "$PANE"
+lyrel pane close "$BLOCK"
 ```
 
 That is the whole flow. The interesting part is step three.
@@ -35,81 +35,49 @@ That is the whole flow. The interesting part is step three.
 ## `lyrel wait`
 
 ```bash
-lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval MS]
+lyrel wait [BLOCK_ID] [--since-cursor CURSOR] [--filter EVENT,...] [--timeout SECS]
 ```
 
-Blocks until the pane enters one of the states you specify.
+Blocks until one of the lifecycle events you specify arrives for the target Block.
 
 | Flag | Default | |
 |---|---|---|
-| `--until` | `waiting,done,exit` | Which states end the wait—see below |
-| `--changed` | off | Compares the current report against the first poll. Waiting for `free` also requires observing busy first |
-| `--timeout` | none | Gives up after the specified seconds and exits with code 124 |
-| `--interval` | 500 ms | Polling interval |
+| `--since-cursor` | none | Resume from the cursor a previous wait returned; events are neither repeated nor missed |
+| `--filter` | `any` | `any`, `process_exited`, `turn_completed`, `block_closed`, `terminal_hibernated` |
+| `--timeout` | none | Total seconds to wait; on timeout the exit code is `124`. Omitted means wait indefinitely |
 
 The exit codes are designed for scripts:
 
 | Exit code | Meaning |
 |---|---|
-| `0` | One of your specified states was reached |
-| `124` | The wait timed out—following the `timeout(1)` convention, so you can tell "not done yet" apart from "something broke" |
-| `1` | When the pane exits first without matching, the JSON `status` is `exit`. When waiting only for `free` or `free,exit` and idleness cannot be determined, `status` is `unknown` and `free_unknown` gives the reason |
+| `0` | A matching event arrived |
+| `124` | The wait timed out—following the `timeout(1)` convention, so you can tell "not done yet" apart from "something broke" (with or without `--since-cursor`) |
 
-The response includes the agent's own message and its native session ID, so you can act on it the moment you wake up.
+The client loops across 5-second atomic slices chained by `since_cursor` (ADR-0016): even a long wait never hits the 12-second transport reply timeout, and subsequent calls never read misaligned late frames. `lyrel-runtime` resolves each Block's activity with `osc7501 > hook > osc133` precedence and distinguishes process exit, turn completion, block close, and terminal hibernation. State is persistent, not an event—to separate rounds, start from the cursor the previous wait returned.
 
 <a id="the-states"></a>
-### The states
+### Events and states
 
-Four of these are the agent's own [states](/en/agents/status/). The other three are about the pane, because agents are not the only thing worth waiting for:
-
-| State | Meaning |
-|---|---|
-| `idle` `working` `waiting` `done` | The state most recently reported by the agent's hooks |
-| `no-agent` | No program in this pane is reporting status—it could be a plain shell or an agent missing its hooks |
-| `free` | The foreground command has exited; the pane is back to a shell with no foreground command running |
-| `exit` | The pane no longer exists. It ends every wait whether you listed it or not |
+`agent.wait` returns a unified lifecycle snapshot (`state` is one of `idle`/`working`/`waiting`/`done`/`blocked`/`error`/`exited`/`closed`/`hibernated`) plus the list of matching events. To tell "this turn finished" apart from "last turn's leftover", start this round at the `cursor` the previous wait returned.
 
 <a id="waiting-on-a-command-instead-of-an-agent"></a>
 ### Waiting on a command instead of an agent
 
-Ordinary commands do not report agent state. If a command is already running in an interactive shell, you can wait for the pane to become idle.
-
-```bash
-lyrel wait "$PANE" --until free --timeout 900
-```
-
-Checking `free` adds one polling request. Lyrel only queries whether a pane is idle when `free` was explicitly requested and that poll read none of the listed agent states.
-
-<Aside type="caution">
-  Local panes can use the process tree and shell prompt markers to determine idleness. For SSH panes where only the connection's local end is observable, the remote prompt marker is the basis for judging remote activity. A pane created by `lyrel run` may look idle because the command is the root process—use `run`'s exit result directly. For the exact conditions, see the [`wait` reference](/en/cli/reference/#lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms).
-</Aside>
-
-<Aside type="note">
-  A pane with no agent reports `no-agent`, **not** `idle`. That is why `--until idle` cannot mean "the command finished"—`idle` is an agent describing its own state, and a busy shell never reports it.
-</Aside>
-
-<a id="why-changed-matters"></a>
-### Why `--changed` matters
-
-The state `lyrel-runtime` holds is a **persistent state, not an event**. `done` stays until the next turn starts; `waiting` stays until the agent acts again.
-
-`--changed` compares the current `(status, activity)` against the values from the first poll. It reduces false positives from the previous turn's state, but if the new state arrives before the first sample, the wait may run to timeout. The activity counter can also change within the same state. Judge progress by combining `stale`, `activity`, and the turn's actual output.
-
-When waiting for `free`, `--changed` requires observing busy before returning to idle. Polling faster narrows the window in which a short command can be missed. When you need to reliably associate a command with its exit code, use `lyrel exec`, `lyrel run`, or wait for a result file unique to that command to appear.
+Ordinary commands do not report agent state. When a command is already running in an interactive shell and you need its output and exit code reliably, use `lyrel exec` (or `lyrel run`); when an event signal is enough, wait for `process_exited` or `turn_completed`.
 
 <a id="answering-a-prompt"></a>
 ## Answering a prompt
 
-When a worker agent stops at `waiting`, it is usually showing something that needs a keystroke rather than text—say a permission prompt navigated with arrow keys, a menu, or a TUI that needs dismissing. `send --key` simulates keystrokes:
+When a worker agent stops at `waiting`, it is usually showing something that needs a keystroke rather than text—say a permission prompt navigated with arrow keys, a menu, or a TUI that needs dismissing. `send --key` simulates keystrokes (fail-closed injection per ADR-0011: it needs `--pty-token` or `--confirm-id`):
 
 ```bash
-lyrel wait "$PANE" --until waiting --changed   # it needs you
-lyrel capture "$PANE" --plain | tail -20       # see what it is asking
-lyrel send "$PANE" --key down --key enter      # answer it
-lyrel send "$PANE" --key C-c                   # or just stop it
+lyrel wait "$BLOCK" --filter turn_completed --since-cursor "$CURSOR"  # it needs you
+lyrel capture "$BLOCK" | tail -20                                    # see what it is asking
+lyrel send "$BLOCK" --key down --key enter --pty-token "$TOKEN"      # answer it
+lyrel send "$BLOCK" --key C-c --pty-token "$TOKEN"                   # or just stop it
 ```
 
-Keys are sent as individual events, 200 ms apart, so a TUI in raw mode recognizes them as a key sequence rather than a paste. The [full key list](/en/cli/reference/#lyrel-send-pane-text---enter---key-key) is in the reference.
+The [full key list](/en/cli/reference/#lyrel-send-pane-text---enter---key-key) is in the reference.
 
 <a id="when-an-agent-never-moves"></a>
 ## When an agent never moves
@@ -146,10 +114,6 @@ A skill was chosen deliberately over a global instruction: until it is needed, o
 - **Never `send` to a pane you did not open.** Check `lyrel agents` first.
 - **Never close a pane, tab, or workspace you did not create.**
 - **Never run `runtime stop` or `runtime restart` on your own initiative.** Stopping or hard-restarting terminates the sessions that runtime manages.
-- **Clean up what you created**—run `lyrel pane close %83` when done.
-  An interrupted `run` leaves its pane behind; `lyrel pane ls --all` shows those panes and
-  `lyrel pane close --orphans` clears them. That last command is a cleanup tool
-  for humans, not for agents: it closes every orphaned pane on this machine, including
-  ones other people left behind mid-command.
+- **Clean up what you created**—run `lyrel pane close <BLOCK_ID>` when done.
 
 The complete agent-facing contract is in the [skill documentation](/en/cli/agent-skill/).

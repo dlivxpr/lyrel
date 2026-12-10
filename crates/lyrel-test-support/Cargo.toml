@@ -19,12 +19,11 @@ name = "lyrel-graphics-fixture"
 path = "src/main.rs"
 test = false
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-# Cross-process locking for the on-demand graphics-fixture build and its
-# ConPTY staging (the consumer tests may all race the first build).
-fs2 = "0.4"
-
 [dependencies]
+# Cross-process locking for the on-demand sibling-binary and graphics-fixture
+# builds (the consumer tests may all race the first build). Pure Rust; safe
+# on every platform the workspace tests run on.
+fs2 = "0.4"
 anyhow.workspace = true
 lyrel-client = { path = "../lyrel-client" }
 lyrel-transport = { path = "../lyrel-transport" }

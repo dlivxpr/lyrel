@@ -17,8 +17,8 @@ pub(super) fn doctor(
 ) -> Result<Outcome> {
     let cli_build = env!("CARGO_PKG_VERSION");
     let restart_command = match machine {
-        Some(target) => format!("lyrel -m {target} server restart"),
-        None => "lyrel server restart".to_string(),
+        Some(target) => format!("lyrel -m {target} runtime restart"),
+        None => "lyrel runtime restart".to_string(),
     };
     let mark = |v: &Option<String>| match v {
         Some(value) => format!("set ({value})"),
@@ -30,7 +30,14 @@ pub(super) fn doctor(
         vec!["protocol".to_string(), format!("Next push v{PUSH_VERSION}")],
         vec![address::ENV_CONFIG_DIR.to_string(), mark(&ctx.config_dir)],
         vec![address::ENV_WS.to_string(), mark(&ctx.ws)],
-        vec![address::ENV_PANE.to_string(), mark(&ctx.pane)],
+        vec![
+            address::ENV_BLOCK_ID.to_string(),
+            mark(
+                &std::env::var(address::ENV_BLOCK_ID)
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            ),
+        ],
     ];
 
     let mut runtime_json = json!({

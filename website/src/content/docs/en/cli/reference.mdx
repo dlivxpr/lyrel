@@ -14,7 +14,7 @@ May appear anywhere on the command line, before or after the subcommand.
 
 | Flag | Effect |
 |---|---|
-| `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local `lyrel-runtime` already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). Uses only already-connected machine links; if the connection is down, the request is refused with an explanation rather than reconnecting. When `-m` is specified, local `$LYREL_BLOCK_ID`, `$LYREL_PANE`, and `$LYREL_WS` from your local shell are ignored; pass an explicit `%pane`, `@tab`, or workspace for address commands. |
+| `-m, --machine <MACHINE>` | Route the request to a connected machine through a connection the local `lyrel-runtime` already holds. Matches a full connection key (`me@devbox:22`) or just a hostname (`devbox`). Uses only already-connected machine links; if the connection is down, the request is refused with an explanation rather than reconnecting. When `-m` is specified, local `$LYREL_BLOCK_ID` and `$LYREL_WS` from your local shell are ignored; pass an explicit Block UUID, `@tab`, or workspace for address commands. |
 | `--json` | Write structured results to stdout. `events` writes NDJSON. |
 | `-q, --quiet` | Print nothing on success. Errors still go to stderr. |
 | `--runtime-dir <DIR>` | Explicitly specify the runtime state directory (defaults to `$LYREL_RUNTIME_STATE_DIR` or `<config_dir>/runtime`, holding `runtime-endpoint.json` and related discovery files). |
@@ -26,19 +26,17 @@ Set inside every lyrel pane and inherited by everything launched from it.
 
 | Variable | Meaning |
 |---|---|
-| `LYREL_BLOCK_ID` | UUID of the `Block` owning the current terminal; default target for block-level commands such as `inbox read`/`ack`. |
-| `LYREL_PANE` | The current pane's ID, such as `71` or `%71`. Pane commands that accept an address can use it as their default target. |
+| `LYREL_BLOCK_ID` | UUID of the `Block` owning the current terminal; default target for `send`, `exec`, `capture`, `procs`, `wait`, `pane close`, and block-level commands such as `inbox read`/`ack`. |
 | `LYREL_WS` | The current pane's workspace id. Default workspace for `run --keep`, `tab new`, `tab ls`, and `ws tree`. |
 | `LYREL_CONFIG_DIR` | The Lyrel instance's config directory, used to locate configuration and the default runtime directory. No socket path needed. |
 | `LYREL_RUNTIME_STATE_DIR` | Overrides `<config_dir>/runtime` as the runtime state directory; overridden by `--runtime-dir`. |
 
-Outside a lyrel shell, commands that need a target address fail with:
-`not inside a lyrel shell — pass an explicit %pane/@tab/workspace`.
+Retired: the legacy `$LYREL_PANE` / `%42` pane addresses are no longer injected or accepted. Commands that need a target explain that a Block UUID is required instead of ever treating `%42` as text delivered into your own inbox. Outside a lyrel shell without an explicit target, the command fails explaining the missing `BLOCK_ID`.
 
-Picture-in-picture (PiP) and parked panes still belong to their original workspace and tab, keeping the same `%PANE`, ownership, and session identity.
+Picture-in-picture (PiP) and parked panes still belong to their original workspace and tab, keeping the same Block identity, ownership, and session identity.
 `pane ls`/`tab ls`/`ws tree` discover them through the full logical tree, and `send`, `capture`, `procs`, and `wait`
 keep addressing the original pane; even when every pane is parked, no extra shell is created. Parking clears neither shell environment variables nor history,
-and restoring only changes where the pane is displayed — it does not restart the command. `pane close %PANE` still closes exactly that target and no other parked pane.
+and restoring only changes where the pane is displayed — it does not restart the command. `pane close BLOCK_ID` still closes exactly that target and no other parked pane.
 
 PiP and parking are presentation states, not new CLI pane types; there are currently no dedicated CLI PiP/Park subcommands.
 A control client uses `PaneSetPresentation { workspace, pane, pip, fallback, restore }` to change PiP,
@@ -99,16 +97,16 @@ Runs the program and arguments after `--` in a new PTY. By default, it streams t
 - `--wait=false` returns the pane ID immediately while the command keeps running. Add `--keep` to make that pane available as a tab in the GUI.
 - `--cwd` sets the working directory. Interrupting `run` can leave a running orphan pane. See `pane ls --all`.
 
-JSON fields are `pane`, `pane_id` (such as `"%6"`), `kept`, `focus`, and `waiting`. Waiting mode adds `exit` and `exit_code_known`. With `waiting: false`, obtain the command's exit code separately.
+JSON fields are `terminal` (`{"id","generation"}`), `kept`, `focus`, and `waiting`. Waiting mode adds `exit`, `exit_code_known`, and `output`. With `waiting: false`, obtain the command's exit code separately.
 
 <a id="lyrel-exec-pane---timeout-secs---raw----cmd"></a>
-### `lyrel exec [%PANE] [--timeout SECS] [--raw] [--pty-token SECRET] [--confirm-id UUID] -- CMD...`
+### `lyrel exec [BLOCK_ID] [--timeout SECS] [--raw] [--pty-token SECRET] [--confirm-id UUID] -- CMD...`
 
-Runs a command in an existing pane using its shell's working directory, environment, and history. The target shell must have Lyrel shell integration and be at its prompt. Arguments after `--` are joined into one line for that shell to interpret. Quote shell operators, as in `lyrel exec %3 --timeout 90 -- 'make && ./run'`.
+Runs a command in an existing Block's shell using that shell's working directory, environment, and history. The target shell must have Lyrel shell integration and be at its prompt. Arguments after `--` are joined into one line for that shell to interpret. Quote shell operators, as in `lyrel exec "$LYREL_BLOCK_ID" --timeout 90 --pty-token "$TOKEN" -- 'make && ./run'`.
 
-Output is rendered as terminal text by default. `--raw` preserves escape sequences. A completed command passes its exit code through. A timeout returns 124 and leaves any running command or incomplete shell input in place.
+Injection is fail-closed per ADR-0011: it needs `--pty-token` or `--confirm-id`, otherwise it fails with `PtyInjectionDenied`. Output is the rendered terminal grid text; `--raw` keeps the raw-byte rendering. A completed command passes its exit code through. The wait covers the whole `--timeout` (internally chained across 5-second atomic slices); on timeout it returns 124 and leaves any running command or incomplete shell input in place. Without `--timeout` the default wait is 5 seconds.
 
-JSON fields are `pane`, `command`, `exit`, `exit_code_known`, `timed_out`, `pane_exited`, `output`, `bytes`, and `elapsed_ms`. `bytes` counts retained raw output bytes.
+JSON fields are `block_id`, `terminal`, `submitted`, `exit`, `output`, and `timed_out` (`exit` is `124` and `timed_out: true` on timeout).
 
 <a id="lyrel-new-path---open"></a>
 ### `lyrel new [PATH] [--open]`
@@ -120,38 +118,29 @@ If a GUI is running on this machine, `--open` also opens a window showing the wo
 Without it the workspace still appears in the switcher, just waiting to be opened.
 
 <a id="lyrel-split-pane---v--h---ratio-r"></a>
-### `lyrel split [%PANE] (--v|--h) [--ratio R]`
+### `lyrel split [BLOCK_ID] (--v|--h) [--ratio BPS]`
 
-Alias of `pane split`. Splits `%PANE` (default `$LYREL_PANE`),
+Alias of `pane split`. Splits the target `Block` (default `$LYREL_BLOCK_ID`),
 starting a shell in the same working directory. Exactly one axis is required:
 `--v`/`--vertical` places the new pane below, `--h`/`--horizontal` places it to the right.
-`--ratio` (default `0.5`) is the share the *existing* pane keeps, clamped to
-`0.05`–`0.95`; e.g. `--ratio 70` silently becomes `0.95` rather than erroring.
-Prints `%NN`. JSON: `{"pane"}`.
+`--ratio` is the share the *existing* pane keeps, in basis points, ranging 1500–8500
+(default 5000, an even 50/50 split); out-of-range values are usage errors.
+In non-JSON mode it prints only the new Block UUID, so scripts like
+`BLK=$(lyrel split --v)` can target the result immediately. JSON: `{"workspace_id","block_id","anchor","axis","terminal","receipt"}`.
 
 <a id="lyrel-send-pane-text---enter---key-key"></a>
-### `lyrel send [%PANE] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]… [--pty-token SECRET] [--confirm-id UUID]`
+### `lyrel send [BLOCK_ID] [TEXT | --stdin | --from-file PATH] [--paste] [--enter] [--key KEY]… [--pty-token SECRET] [--confirm-id UUID]`
 
-Types `TEXT` into the pane as keystrokes; `--enter` is shorthand for `--key enter`,
-appending a CR after the text, or pressing Enter alone when there is no text. So
-`lyrel send %42 --enter` executes whatever is already typed in pane 42.
-With a single argument, that argument is the text and the pane comes from `$LYREL_PANE`;
-but a bare `%42` (or unprefixed `42`, the form `pane ls --json` prints)
-is treated as an error about missing text rather than as input, unless `--key` says what to do.
-Only the `%`-marked form makes `--enter` count as that keystroke:
-`lyrel send 83 --enter` is rejected because it could mean typing `83` into the current pane
-or pressing Enter in pane 83. The error message gives both disambiguated spellings
-(`send %83 --enter`, `send %PANE 83 --enter`).
-A `%` followed by digits that still fails to parse (like `%3x`) is an address error
-and is never sent to the current pane as text; text that merely starts with `%`
-(`%s/foo/bar/`, `%!sort`) is typed verbatim, as is content with no marker that is not purely numeric
-(`3x`, `+5`). To type an address-shaped string, name the pane as well:
-`lyrel send %42 %3x`.
+Types into the target `Block`'s terminal; the target is a Block UUID (or `$LYREL_BLOCK_ID`). Retired `%42` pane addresses are refused with an error pointing at the Block UUID — never treated as text delivered into your own inbox.
+
+By default (no `--key`/`--paste`/`--inject-pty`) `TEXT` is delivered to the Block's bounded FIFO inbox without touching the terminal; `--draft` targets a TSP/editable draft instead.
+
+`--enter` is shorthand for `--key enter`, appending a CR after the text, or pressing Enter alone when there is no text — so `lyrel send "$LYREL_BLOCK_ID" --enter` (with authorization) executes whatever is already typed in the current Block. It conflicts with `--paste`.
 
 `--key` presses a key instead of typing characters. It is usually what you want
 when a program is already running in the pane: answering a prompt that only takes arrow keys,
 using `escape` to dismiss a TUI, or `C-c` to stop a build. Repeat it to form key sequences,
-and combine it with `TEXT`; the text is sent first.
+and combine it with `TEXT` (the text is sent first). Keys always travel through fail-closed PTY injection: without `--pty-token` or `--confirm-id` the send fails with `PtyInjectionDenied` and never silently falls back to the inbox.
 
 | | |
 |---|---|
@@ -163,17 +152,18 @@ Key names are case-insensitive; an unknown name is a usage error (exit code `2`)
 raised before anything is sent: sending half a key sequence to a running pane is worse than sending nothing.
 There is one case exception: Alt is implemented by prefixing ESC, so its character is sent strictly as written —
 `M-X` is not `M-x` (Ctrl is unaffected; `C-c` and `C-C` are the same byte).
-Each key is delivered as an independent event, 200 milliseconds apart,
-so a raw-mode TUI reads the sequence as keystrokes rather than a paste.
 
-Use `--stdin` or `--from-file` for authorized secrets to keep them out of argv and shell history. Check that the receiving program suppresses echo. `--paste` sends multiline input as one block only when the target enables bracketed paste. Otherwise, each line break may submit input.
+Use `--stdin` or `--from-file` for authorized secrets to keep them out of argv and shell history. Check that the receiving program suppresses echo. `--paste` sends multiline input as one block framed in bracketed paste (`ESC[200~ … ESC[201~`), so line breaks do not submit input; a pasted block never auto-submits — send Enter separately when needed.
 
-JSON fields are `pane`, `sent`, `source`, `bytes`, `paste`, `bracketed`, `bracketed_paste_mode`, `enter`, and `keys`. `sent` is `null` for stdin and file input.
+JSON fields are the `SendOutcome`: `{"outcome":"inbox_delivered","message_id","dropped_count","sender"}`, `{"outcome":"pty_injected","submitted"}`, or the TSP/draft delivery result.
 
-<a id="lyrel-capture-pane---plain---scrollback---tail-n"></a>
-### `lyrel capture [%PANE] [--plain] [--scrollback] [--tail N]`
+<a id="lyrel-capture-pane---scrollback---tail-n"></a>
+### `lyrel capture [BLOCK_ID] [--scrollback] [--tail N]`
 
-Replays pane contents. Three independent options:
+Reads the target Block's **rendered terminal grid text**: the stored output
+replayed through a terminal grid, with escape sequences resolved, soft-wrapped
+lines rejoined, and overwrites applied. That is the only output form — there is
+no "raw bytes" switch. Two independent options:
 
 **Replay range**: by default the newest scrollback segment; with `--scrollback`, the entire ring buffer.
 Resizing splits the ring buffer into segments, so for a pane that has never been resized
@@ -190,36 +180,28 @@ the two are identical.
   add `--tail N` if you want the end rather than the whole ring buffer.
 </Aside>
 
-**Output form**: without `--plain`, the stored bytes come out with ANSI escape sequences intact,
-decoded as UTF-8 (invalid bytes become U+FFFD). With `--plain`,
-the bytes are replayed through the terminal grid and the text they produce is printed.
-
-`--plain` uses the terminal state received and parsed live this time, not a cache of the GUI's last painted frame; it works with no GUI attached. Even when an application has begun a synchronized update (DEC mode 2026) but not yet sent the terminator, the text received is still captured. The GUI keeps showing the last complete frame until the terminator or the 150 ms presentation fail-safe, so during synchronization the CLI can run ahead of the picture; capture itself never waits for that presentation deadline.
-
-Post-sync comparisons must use the same replay range, terminal geometry, and modes: the current GUI viewport cannot be compared directly against a capture that includes the full scrollback. The range and resize segmentation rules above still apply; 150 ms does not change capture's existing replay collection.
+`capture` uses the terminal state received and parsed live this time, not a cache of the GUI's last painted frame; it works with no GUI attached. The GUI keeps showing the last complete frame until the synchronized-update (DEC mode 2026) terminator or the 150 ms presentation fail-safe, so during synchronization the CLI can run ahead of the picture; capture itself never waits for that presentation deadline.
 
 **Line count**: by default every line is printed; `--tail N` prints only the last `N` lines,
 answering "how did the last command end?" without piping through `tail(1)`
-(which Windows does not have).
-Trimming happens last, after `--plain` has decided how to break lines:
-a soft-wrapped logical line still counts as one line in the grid, so `--plain --tail 1`
+(which Windows does not have). Trimming happens last, after the grid has decided what a line is:
+a soft-wrapped logical line still counts as one line in the grid, so `--tail 1`
 returns the complete final line, not just the row it ended up displayed on.
 `N` must be at least 1, otherwise returning nothing could be mistaken for a blank pane.
 Trimming does not change the replay range requested from the daemon.
 
-What is returned is a snapshot at subscription time. A daemon that supports the replay-end marker replays terminal bytes and pane state to the CLI without waiting for image replay. If the connection drops before the snapshot is confirmed complete, the CLI reports failure.
+What is returned is a snapshot at subscription time. If the connection drops before the snapshot is confirmed complete, the CLI reports failure.
 
-JSON: `{"pane","text","bytes"}`. `text` is what was printed, with `--tail` applied;
-`bytes` is the number of bytes the replay carried, counted before `--plain` rendering or `--tail` trimming.
-It helps distinguish the cases where `text` is empty. `0` means this replay carried no bytes.
-a non-zero byte count with no text means those bytes produced nothing visible on screen
-(e.g. the pane was cleared). The latter case also prints a line on stderr,
+JSON: `{"target","terminal","text","bytes"}`. `text` is what was printed, with `--tail` applied;
+`bytes` is the number of bytes the replay carried, counted before rendering or trimming.
+`0` means this replay carried no bytes. A non-zero byte count with no text means those bytes produced nothing visible on screen
+(e.g. the pane was cleared); the latter case also prints a line on stderr,
 so the hint is visible even to scripts that never read the JSON.
 
 <a id="lyrel-preview-url---pane-pane"></a>
-### `lyrel preview URL_OR_PATH [--pane %PANE]`
+### `lyrel preview URL_OR_PATH [--pane BLOCK_ID]`
 
-Requests a preview in the "Browser" of the workspace this pane belongs to. The target may be an absolute `http`/`https` URL, a `.html`/`.htm`/`.xhtml` file path, or a `file://` URI of the same kind whose host part is empty or `localhost`. Relative paths are resolved by the owning daemon against the pane's working directory. HTML file preview requires the server and the receiving window to support `preview-html-v1`. `about:blank`, non-HTML files, remote `file://` hosts, and other protocols are refused. When `--pane` is omitted, `$LYREL_PANE` is used.
+Requests a preview in the "Browser" of the workspace this pane belongs to. The target may be an absolute `http`/`https` URL, a `.html`/`.htm`/`.xhtml` file path, or a `file://` URI of the same kind whose host part is empty or `localhost`. Relative paths are resolved by the owning daemon against the pane's working directory. HTML file preview requires the server and the receiving window to support `preview-html-v1`. `about:blank`, non-HTML files, remote `file://` hosts, and other protocols are refused. When `--pane` is omitted, `$LYREL_BLOCK_ID` is used.
 
 ```bash
 lyrel preview http://localhost:5173
@@ -242,77 +224,58 @@ handshake; when no such GUI consumes the request, the command fails with a non-z
 
 A successful JSON response contains `pane`, `workspace`, `delivered`. URL targets return `url`; HTML file targets return `file`.
 
-<a id="lyrel-procs-pane"></a>
-### `lyrel procs [%PANE]`
-
-Shows the process tree inside the pane, indented by depth, with the foreground process marked `*`;
 a second table then lists the ports those processes are listening on. When both are empty it prints
-`nothing running in this pane`.
+<a id="lyrel-procs-pane"></a>
+### `lyrel procs [BLOCK_ID]`
 
-JSON: `{"procs":[{"pid","name","depth","foreground"}],"ports":[{"port","pid","name","addr"}],"context":{...}}`.
-`addr` is the address the socket is bound to (`*`, `0.0.0.0`, `127.0.0.1`,
-`[::1]`, or a specific interface address).
+Lists the runtime's active terminals: with no target, a table of every
+terminal's id and generation; with a Block UUID target, the terminal's
+dual-stack `OSC 7577` verified resume record and live-Holder skip decision
+(`resume_status`) for diagnosing session recovery. It does not enumerate
+process trees or listening ports.
 
-`context` says how much of the pane the process listing actually covers:
-`{"remote","local_pty","at_prompt","remote_prompt_seen"}`.
-The process tree always belongs to *this* machine, so for a pane sitting at the local end of a connection
-it lists tunnel processes, not the work running remotely.
-For a pane routed to a remote daemon, `local_pty` is `false`
-(there is no local process table to walk); in the other cases `remote` names the host.
-`at_prompt` comes from the pane's own shell integration and does not appear before its first mark.
-Older servers omit `context` entirely.
+JSON (no target): `{"terminals":[{"id","generation"}]}`; with a target: `{"target","terminal","resume"}`.
 
 <a id="lyrel-agents"></a>
 ### `lyrel agents`
 
-Lists every pane running a recognized coding agent. Table:
-`PANE AGENT STATUS FOR MESSAGE`, with status one of `idle` / `working` / `waiting` /
+Lists every active Block tracked by the runtime (closed Blocks are hidden by
+default; pass `--all` to include the bounded closed-block tombstones the daemon
+retains briefly for recent `wait` observers). Table:
+`BLOCK AGENT STATUS FOR MESSAGE`, with status one of `idle` / `working` / `waiting` /
 `done`. `FOR` is how long the state has held continuously (e.g. `45s`, `3m`, `2h`, `4d`);
 when an old server provides no timestamp it shows `-` rather than treating the state as just entered.
-JSON: `{"agents":[...]}`, where each entry's `state.since_ms` is the Unix millisecond timestamp on the daemon clock when the state was entered;
+JSON: `{"agents":[...]}` (or `lyrel mcp agent.list` with `"all": true`), where each entry's `state.since_ms` is the Unix-millisecond timestamp on the daemon clock when the state was entered;
 the field may be absent, and when the remote clock runs ahead the displayed duration floors at zero. Repeated events with the same state do not reset the duration.
 When an agent's status hooks are missing or outdated, a `"diagnostics"` array is attached as well.
 The table gained the `FOR` column, so scripts parsing by fixed column positions need updating; automation should prefer `--json`.
 
-<a id="lyrel-wait-pane---until-state---changed---timeout-secs---interval-ms"></a>
-### `lyrel wait [%PANE] [--until STATE,…] [--changed] [--timeout SECS] [--interval MS]`
+<a id="lyrel-wait-pane---since-cursor---filter-event---timeout-secs"></a>
+### `lyrel wait [BLOCK_ID] [--since-cursor CURSOR] [--filter EVENT,…] [--timeout SECS]`
 
-Blocks until the pane reaches one of the given states.
+Blocks until a lifecycle event arrives for the target Block (the ADR-0011 atomic
+wait primitive), returning an atomic snapshot plus the subsequent event cursor.
 
 | Flag | Default | |
 |---|---|---|
-| `--until` | `waiting,done,exit` | See the state table below |
-| `--changed` | off | Only accept reports that changed relative to the first poll. `free` additionally requires having observed busy; `exit` always ends the wait |
-| `--timeout` | none | Give up after N seconds, exiting `124` |
-| `--interval` | `500` | Poll interval in milliseconds (50–3,600,000) |
+| `--since-cursor` | none | Resume from the cursor a previous wait returned; events are neither repeated nor missed |
+| `--filter` | `any` | `any`, `process_exited`, `turn_completed`, `block_closed`, `terminal_hibernated` (comma-separated) |
+| `--timeout` | none | Total seconds to wait; on timeout the exit code is always `124` (with or without `--since-cursor`). Omitted means wait indefinitely |
 
-States come from two sources. Four of them are the agent's own status as reported by its [hooks](/en/agents/status/);
-the last three describe the pane itself:
+The client loops across 5-second atomic slices chained by `since_cursor` (ADR-0016):
+even a multi-hour wait never hits the 12-second transport reply timeout, and subsequent
+calls never read misaligned late frames. State precedence is `osc7501 > hook > osc133`,
+distinguishing process exit, turn completion, block close, and terminal hibernation;
+to separate rounds, start from the cursor the previous wait returned.
 
-| State | Meaning |
-|---|---|
-| `idle` `working` `waiting` `done` | The agent's status |
-| `no-agent` | Nothing here is reporting status: could be a plain shell, or an agent without hooks installed |
-| `free` | The pane's shell has no program running in the foreground and can accept input now |
-| `exit` | The pane itself no longer exists. Ends every wait whether or not it was requested |
-| `unknown` | Only ever reported, never a wait target: there is simply no way to tell whether it is idle. See below |
+Exit code `0` on a matching event; `124` on timeout.
 
-`free` waits for a **command** rather than an agent, and it is the only state that makes each poll issue one extra request,
-so it is checked only when explicitly requested and none of the requested agent states has matched yet.
-When waiting for `free`, `--changed` requires observing busy first and idle after. A command that starts and finishes before the first sample or between two samples can make the wait time out. When you need to reliably correlate one command's result, use `lyrel exec` or `lyrel run` to get the output and exit code.
-
-A local pane is judged idle through its process tree and [shell prompt marks](/en/reference/shell-integration/). Even with deeper processes present, being confirmed at the prompt counts as idle. If an SSH process tree only describes the local end of the connection, the remote shell prompt is the evidence for remote activity.
-
-If the remote host has no shell integration loaded, there is no local way to tell an idle remote prompt from a running remote command.
-`wait` reports exactly that: `status: unknown`, exit code `1`, and a `free_unknown` string naming the host,
-instead of polling until `--timeout`. It first allows one poll of grace so a handshake still in progress can finish;
-and it gives up only when `free` is the only state that could still produce an answer:
-`--until done,free` keeps waiting for `done`.
-
-For agent states, `--changed` compares the current `(status, activity)` with the first poll's values. When the state changed before the first sample, that state may be missed. An activity-count change within the same state also satisfies the condition.
-
-JSON returns `pane`, `status`, `matched`, `stale`, `activity`, `message`, `session_id`. `stale: true` means the result did not change relative to the first sample and may belong to the previous round. Exit code `0` on a match. If the pane exits first without matching, returns `1` with `status: "exit"`. When idleness cannot be determined it may also return `1`, with `status` `unknown` and `free_unknown` explaining why. On timeout it exits `124`, returning `matched: false`, `timed_out: true`, and `free_unknown` where applicable.
+JSON returns the `WaitResult`: `{"snapshot":{"block_id","state","task_gen","source","observed_at","freshness","cursor"},"events":[...],"cursor","timed_out"}`.
 [Orchestration →](/en/agents/orchestration/)
+
+`protocol_version`, `build`, `socket`).
+
+`control_version` and `protocol_version` report the running `lyrel-runtime`'s control and pane versions, respectively. Compare them with the [documented build's protocol versions](/en/developers/protocol/#current-versions).
 
 <a id="lyrel-events"></a>
 ### `lyrel events`
@@ -344,7 +307,7 @@ The hooks line explains a common confusion: without hooks an agent reports no st
 so `lyrel agents` shows it sitting still and `lyrel wait` waits until it times out.
 Outdated hooks fail in the same silent way. With `-m <machine>`, both `doctor` and `agents`
 inspect agent hook state on that remote machine over the control connection, and `doctor`
-explicitly notes that local `$LYREL_WS`/`$LYREL_PANE` are ignored for `-m`.
+explicitly notes that local `$LYREL_WS`/`$LYREL_BLOCK_ID` are ignored for `-m`, and the restart hint names `lyrel runtime restart`.
 
 JSON: `{"context":{"config_dir","workspace","pane"},"server":{"reachable","dialect_ok","build","status","routes"},"hooks":{"installed","outdated","not_installed"}}` (with `-m`, `context` also includes `"machine"` and the top-level object adds `"local_env":{"workspace","pane"}`).
 The context booleans reflect the effective context for this command; each `hooks` field is a list of agent slugs.
@@ -360,7 +323,6 @@ A workspace may be named by name, full id, or unique id prefix (the 8-character 
 | `ws ls` | List all workspaces | `{"workspaces":[...]}` |
 | `ws tree [WORKSPACE]` | Show one workspace as a tree: tabs, split axes and ratios, panes and their working directories | The full workspace object: `{"id","name","last_active","active_tab","groups":{"pinned":[…]},"tabs":[{"id","name","group","last_auto","root",…}]}` |
 | `ws new [NAME]` | Create an empty workspace (no tabs, no panes) | `{"id","name"}` |
-| `ws rename WORKSPACE NAME` | Name or rename | `{"id","name"}` |
 | `ws rm WORKSPACE` | Remove the workspace and hang up its panes | `{"removed"}` |
 | `ws attach WORKSPACE` | Become its controlling client | `{"attached","took_over_from"}` |
 | `ws detach WORKSPACE` | Release control without interrupting anything | `{"detached"}` |
@@ -391,7 +353,7 @@ Full tab UUIDs are also accepted: `@<uuid>`.
 |---|---|---|
 | `tab ls [WORKSPACE]` | List a workspace's tabs | `{"workspace","tabs":[{"ordinal","id","name","label","agent","group","panes":[…],"hibernated"}]}` |
 | `tab new [WORKSPACE] [--cwd DIR]` | Add a tab holding a new shell | `{"tab","pane"}` |
-| `tab new [WORKSPACE] --pane %PANE` | Add a tab for a pane that is already running | `{"tab","pane"}` |
+| `tab new [WORKSPACE] --pane BLOCK_ID` | Add a tab for a terminal that is already running | `{"tab","pane"}` |
 | `tab close @TAB` | Close the tab and every pane in it | `{"closed"}` |
 | `tab rename @TAB NAME` | Name or rename | `{"tab","name"}` |
 | `tab move @TAB INDEX` | Reposition within its workspace | `{"tab","to"}` |
@@ -447,8 +409,8 @@ pass `--close-panes` to close those panes first.
 |---|---|---|
 | `pane ls [WORKSPACE]` | List panes with their workspace, tab, working directory, and liveness marker (`asleep` for panes of hibernated tabs) | `{"panes":[…]}` |
 | `pane ls --all` | List the server's full pane registry, including orphans | `{"panes":[…],"orphans":N}` |
-| `pane split …` | Exactly the top-level `split` | `{"pane"}` |
-| `pane close [%PANE…]` | Close panes; their shells are hung up | `{"closed":[…]}` |
+| `pane split …` | Exactly the top-level `split` | new Block UUID + layout receipt |
+| `pane close [BLOCK_ID…]` | Close panes; their shells are hung up | `{"closed":[…]}` |
 | `pane close --orphans` | Close every pane not held by any workspace | `{"closed":[…]}` |
 
 `--all` exposes leaked panes. Each entry looks like
@@ -494,7 +456,9 @@ so `pane ls --all --json` can quickly find "the pane running X".
 | `api export` | `[--out DIR]` | Export the read-only `runtime-api/` bundle (`methods.openrpc.json`, `layout.schema.json`, `plugin.d.luau`) |
 | `mcp` | `[--scopes SCOPE,…]` (alias `--allow`) | Start a zero-port stdio JSON-RPC 2.0 MCP server; defaults to `read_status,deliver_inbox` |
 
-On connection, `lyrel mcp` issues `restrict_scopes` so both client and `lyrel-runtime` enforce the four scopes: `read_status`, `deliver_inbox`, `mutate_workspace`, and `inject_pty`. Unauthorized tool calls fail with JSON-RPC error code `-32001` and `data.code = "PermissionDenied"` (including `method` and `required_scope`).
+On connection, `lyrel mcp` issues `restrict_scopes` so both client and `lyrel-runtime` enforce the four scopes: `read_status`, `deliver_inbox`, `mutate_workspace`, and `inject_pty`. Unauthorized tool calls fail with JSON-RPC error code `-32001` and `data.code = "PermissionDenied"` (including `method` and `required_scope`). After a control-channel timeout or a dropped connection, the server transparently reconnects and re-applies the session's configured scopes (never silently widening authorization).
+
+The `tools/list` surface is driven by the `mcp_exposed` metadata in the `METHODS` table: `patch.apply` stays in the table for desktop Patch Approval Cards and `lyrel api`, but is **not** exposed to MCP — a direct call receives `data.code = "NotMcpExposed"` (ADR-0016). `agent.wait` accepts any total duration on the MCP side and waits internally in 5-second atomic slices without dropping the connection.
 
 <a id="inbox--block-inbox"></a>
 ## `inbox` — block inbox
@@ -559,5 +523,4 @@ When a local `lyrel-runtime` was already running, the restart result's `sessions
 
 The following commands parse, then exit 1 with an explanation:
 
-- `ws stop`: the control dialect has no stop-workspace request yet
 - `machine connect` / `machine disconnect`: use the GUI's connection manager

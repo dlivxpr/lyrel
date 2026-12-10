@@ -349,7 +349,7 @@ jobs:
           "${cmd[@]}" test --locked "${pkg_args[@]}" "${feat_args[@]}" --target "${{ matrix.target }}" --lib --bins --tests --no-run
           helper_pkgs=("${pkg_args[@]}")
           if [[ "${pkg_args[0]}" != "--workspace" ]]; then
-            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli -p lyrel-test-support)
+            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli -p lyrel-luau -p lyrel-test-support)
             if [[ "$RUNNER_OS" == Windows && "${{ needs.preflight.outputs.production }}" != "true" ]]; then
               helper_pkgs+=(-p lyrel-updater)
             fi
@@ -359,7 +359,7 @@ jobs:
             bin_args+=(--bin lyrel-updater)
           fi
           "${cmd[@]}" build --locked "${helper_pkgs[@]}" "${feat_args[@]}" "${bin_args[@]}" \
-            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture \
+            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture --example host_exec_fixture \
             --target "${{ matrix.target }}"
 
       - name: Assert the PR binaries need no VC++ redistributable
@@ -476,11 +476,11 @@ jobs:
           cargo clippy --locked "${pkg_args[@]}" "${feat_args[@]}" --all-targets --target "${{ matrix.target }}" -- -D warnings
           helper_pkgs=("${pkg_args[@]}")
           if [[ "${pkg_args[0]}" != "--workspace" ]]; then
-            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli)
+            helper_pkgs+=(-p lyrel-runtime -p lyrel-holder -p lyrel-client -p lyrel-cli -p lyrel-luau)
           fi
           cargo build --locked "${helper_pkgs[@]}" "${feat_args[@]}" \
             --bin lyrel-runtime --bin lyrel-holder --bin lyrel-client --bin lyrel \
-            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture \
+            --example tern_sdk_demo --example handover_lens_fixture --example agent_inbox_wait_fixture --example host_exec_fixture \
             --target "${{ matrix.target }}"
           cargo nextest run --locked "${pkg_args[@]}" --lib --bins --tests \
             "${feat_args[@]}" \

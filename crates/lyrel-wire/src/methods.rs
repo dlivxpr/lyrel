@@ -60,6 +60,11 @@ pub struct MethodEntry {
     pub capabilities: &'static [&'static str],
     pub permissions: &'static [PermissionScope],
     pub idempotency: Idempotency,
+    /// Whether `lyrel mcp` advertises and dispatches this method. Methods that
+    /// must stay out of MCP tool surfaces (e.g. `patch.apply`, reserved for
+    /// desktop Patch Approval Cards and `lyrel api`) set this to `false` while
+    /// remaining in the canonical table (ADR-0016).
+    pub mcp_exposed: bool,
     pub params_schema: fn() -> Value,
     pub result_schema: fn() -> Value,
 }
@@ -109,6 +114,7 @@ macro_rules! methods {
                 capabilities: [$($cap:literal),* $(,)?],
                 permissions: [$($perm:expr),* $(,)?],
                 idempotency: $idempotency:expr,
+                mcp: $mcp:expr,
                 params: $params:expr,
                 result: $result:expr $(,)?
             }
@@ -122,6 +128,7 @@ macro_rules! methods {
                     capabilities: &[$($cap),*],
                     permissions: &[$($perm),*],
                     idempotency: $idempotency,
+                    mcp_exposed: $mcp,
                     params_schema: || $params,
                     result_schema: || $result,
                 },
@@ -136,6 +143,7 @@ methods! {
         capabilities: ["v3", "api"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "properties": {},
@@ -156,6 +164,7 @@ methods! {
         capabilities: ["v3", "api"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["method"],
@@ -174,6 +183,7 @@ methods! {
         capabilities: ["terminal"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "properties": {},
@@ -192,12 +202,14 @@ methods! {
         capabilities: ["v3", "terminal"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["argv", "size"],
             "properties": {
                 "argv": { "type": "array", "items": { "type": "string" } },
                 "cwd": { "type": ["string", "null"] },
+                "disk_history": { "type": ["boolean", "null"] },
                 "size": {
                     "type": "object",
                     "required": ["cols", "rows"],
@@ -218,6 +230,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "properties": {},
@@ -236,6 +249,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id"],
@@ -254,6 +268,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id", "expected_layout_rev", "new_block_id", "block", "axis", "first"],
@@ -278,6 +293,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id", "expected_layout_rev", "block_id", "anchor", "axis", "first"],
@@ -301,6 +317,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id", "expected_layout_rev", "block_id"],
@@ -321,6 +338,7 @@ methods! {
         capabilities: ["v4", "workspace"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id", "expected_layout_rev", "block_id", "block"],
@@ -343,6 +361,7 @@ methods! {
         capabilities: ["v4", "workspace"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id", "expected_layout_rev", "path", "ratio_bps"],
@@ -364,6 +383,7 @@ methods! {
         capabilities: ["v3", "workspace"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["workspace_id", "op_id"],
@@ -388,6 +408,7 @@ methods! {
         capabilities: ["v3", "agent", "inbox"],
         permissions: [PermissionScope::DeliverInbox],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["target_block", "body"],
@@ -409,6 +430,7 @@ methods! {
         capabilities: ["v3", "agent", "inbox"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["block_id"],
@@ -429,6 +451,7 @@ methods! {
         capabilities: ["v3", "agent", "inbox"],
         permissions: [PermissionScope::DeliverInbox],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["block_id"],
@@ -449,6 +472,7 @@ methods! {
         capabilities: ["v3", "agent", "inbox"],
         permissions: [PermissionScope::DeliverInbox],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["target_block", "text"],
@@ -468,6 +492,7 @@ methods! {
         capabilities: ["v3", "agent", "pty-auth"],
         permissions: [PermissionScope::InjectPty],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["scope"],
@@ -486,6 +511,7 @@ methods! {
         capabilities: ["v3", "agent", "pty-auth"],
         permissions: [PermissionScope::InjectPty],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["token_id"],
@@ -504,6 +530,7 @@ methods! {
         capabilities: ["v3", "agent", "pty-auth"],
         permissions: [PermissionScope::InjectPty],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["confirm_id", "approved"],
@@ -523,6 +550,7 @@ methods! {
         capabilities: ["v3", "agent", "wait"],
         permissions: [PermissionScope::DeliverInbox],
         idempotency: Idempotency::None,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["block_id", "state"],
@@ -544,6 +572,7 @@ methods! {
         capabilities: ["v3", "agent", "wait"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["block_id"],
@@ -560,13 +589,16 @@ methods! {
         }),
     },
     "agent.list" => {
-        summary: "List unified lifecycle snapshots for all tracked Blocks in this runtime",
+        summary: "List unified lifecycle snapshots for tracked Blocks in this runtime (active by default; pass all=true to include bounded closed tombstones)",
         capabilities: ["v3", "agent", "wait"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
-            "properties": {},
+            "properties": {
+                "all": { "type": "boolean", "description": "include retained closed-block tombstones (default false)" }
+            },
             "additionalProperties": false
         }),
         result: json!({
@@ -582,6 +614,7 @@ methods! {
         capabilities: ["v3", "agent", "resume"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "required": ["terminal"],
@@ -599,6 +632,7 @@ methods! {
         capabilities: ["v3", "plugin"],
         permissions: [PermissionScope::ReadStatus],
         idempotency: Idempotency::ReadOnly,
+        mcp: true,
         params: json!({
             "type": "object",
             "properties": {},
@@ -617,6 +651,10 @@ methods! {
         capabilities: ["v4", "patch"],
         permissions: [PermissionScope::MutateWorkspace],
         idempotency: Idempotency::OpId,
+        // ADR-0016: withheld from `lyrel mcp` so a layout-authorized MCP agent can
+        // never bypass ADR-0012 Patch Approval Cards. Kept in METHODS for the
+        // desktop approval-card flow and `lyrel api`.
+        mcp: false,
         params: json!({
             "type": "object",
             "required": ["op_id", "surface_id", "node_id", "patch_sha256", "files"],
@@ -624,7 +662,21 @@ methods! {
                 "op_id": { "type": "string", "format": "uuid" },
                 "surface_id": { "type": "string" },
                 "node_id": { "type": "string" },
-                "terminal": { "type": ["string", "null"], "format": "uuid" },
+                "origin": {
+                    "type": "object",
+                    "required": ["origin"],
+                    "properties": {
+                        "origin": { "type": "string", "enum": ["tsp_surface", "diff_block"] }
+                    }
+                },
+                "terminal": {
+                    "type": ["object", "null"],
+                    "required": ["id", "generation"],
+                    "properties": {
+                        "id": { "type": "string", "format": "uuid" },
+                        "generation": { "type": "string", "format": "uuid" }
+                    }
+                },
                 "target_host_id": { "type": ["string", "null"] },
                 "workspace_root": { "type": ["string", "null"] },
                 "patch_sha256": { "type": "string" },
@@ -724,7 +776,7 @@ pub fn required_scope_for_command(command: &crate::push::Command) -> Option<Perm
         Command::Agent(req) => match req {
             AgentRequest::InboxRead { .. } => "inbox.read",
             AgentRequest::Wait { .. } => "agent.wait",
-            AgentRequest::ListAgents => "agent.list",
+            AgentRequest::ListAgents { .. } => "agent.list",
             AgentRequest::ResumeStatus { .. } => "agent.resume_status",
             AgentRequest::ReadEditableDraft { .. } => "inbox.read",
             AgentRequest::InboxDeliver { .. } => "inbox.deliver",
@@ -916,6 +968,76 @@ mod tests {
         assert_eq!(
             required_scope_for_command(&Command::Pong(uuid::Uuid::nil())),
             None
+        );
+    }
+
+    #[test]
+    fn mcp_exposure_is_explicit_and_only_patch_apply_is_withheld() {
+        assert_eq!(
+            METHODS.len(),
+            25,
+            "METHODS table grew; update this contract"
+        );
+        let exposed: Vec<&str> = METHODS
+            .iter()
+            .filter(|entry| entry.mcp_exposed)
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(exposed.len(), 24);
+        assert!(
+            !METHODS
+                .iter()
+                .find(|e| e.name == "patch.apply")
+                .unwrap()
+                .mcp_exposed
+        );
+        for entry in METHODS {
+            if entry.name == "patch.apply" {
+                continue;
+            }
+            assert!(entry.mcp_exposed, "{} must stay MCP-exposed", entry.name);
+        }
+        // `patch.apply` stays in METHODS for desktop Patch Approval Cards and `lyrel api`.
+        assert!(describe("patch.apply").is_some());
+        assert_eq!(
+            required_scopes("patch.apply"),
+            Some(&[PermissionScope::MutateWorkspace][..])
+        );
+    }
+
+    #[test]
+    fn patch_apply_params_schema_matches_the_wire_dto() {
+        let desc = describe("patch.apply").expect("patch.apply");
+        let params = &desc.params_schema;
+        // `PatchApplyRequest.terminal` is an optional `Terminal { id, generation }`
+        // object — never a bare UUID string.
+        let terminal = &params["properties"]["terminal"];
+        assert_eq!(terminal["type"], json!(["object", "null"]));
+        assert_eq!(terminal["required"], json!(["id", "generation"]));
+        assert!(params["properties"].get("origin").is_some());
+        for required in ["op_id", "surface_id", "node_id", "patch_sha256", "files"] {
+            assert!(
+                params["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == required),
+                "patch.apply params must require '{required}'"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_open_params_schema_declares_disk_history() {
+        let desc = describe("terminal.open").expect("terminal.open");
+        let params = &desc.params_schema;
+        assert_eq!(
+            params["properties"]["disk_history"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(
+            params["properties"]["cwd"]["type"],
+            json!(["string", "null"])
         );
     }
 

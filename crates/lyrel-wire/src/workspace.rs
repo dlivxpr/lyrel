@@ -15,6 +15,9 @@ pub const DEFAULT_SPLIT_RATIO_BPS: u16 = 5000;
 pub const WORKSPACE_RECEIPT_LIMIT: usize = 1024;
 pub const WORKSPACE_RECEIPT_TTL_SECONDS: u64 = 24 * 60 * 60;
 pub const WORKSPACE_MAX_BLOCKS: usize = 128;
+/// Recently closed Block ids kept as a bounded replay guard so retired ids can
+/// eventually be recycled without allowing immediate resurrection (#652).
+pub const WORKSPACE_CLOSED_TOMBSTONE_LIMIT: usize = 1024;
 
 pub const BLOCK_KIND_DIFF: &str = "core.diff";
 pub const BLOCK_KIND_CODE: &str = "core.code";

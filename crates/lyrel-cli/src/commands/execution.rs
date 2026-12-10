@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::PushNotice;
@@ -129,7 +129,7 @@ pub(super) fn exec(
         })
         .transpose()?;
 
-    let before = client.agent_wait(block_id, None, 0, Vec::new())?;
+    let before = client.agent_wait(block_id, None, Some(Duration::ZERO), Vec::new())?;
     let before_text =
         runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
 
@@ -146,21 +146,41 @@ pub(super) fn exec(
         },
     )?;
 
-    let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    // The wait runs across atomic 5-second slices for the *full* requested
+    // timeout, so a 30-second command is never truncated at ~500 ms and never
+    // trips the 12-second transport reply timeout.
+    let timeout = args
+        .timeout
+        .map_or(Duration::from_millis(5_000), Duration::from_secs);
     let wait_res = client.agent_wait(
         block_id,
         Some(before.cursor),
-        timeout_ms.min(500),
+        Some(timeout),
         vec![lyrel_wire::agent::WaitFilter::TurnCompleted],
     )?;
 
     let mut after_text =
         runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
-    if after_text == before_text && Instant::now() < deadline {
+    if !wait_res.timed_out && after_text == before_text {
         std::thread::sleep(Duration::from_millis(120));
         after_text =
             runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
+    }
+    if wait_res.timed_out {
+        return Ok(Outcome::Exit(
+            124,
+            Report {
+                human: after_text.clone(),
+                json: json!({
+                    "block_id": block_id,
+                    "terminal": terminal,
+                    "submitted": true,
+                    "exit": 124,
+                    "output": after_text,
+                    "timed_out": true,
+                }),
+            },
+        ));
     }
     let exit_code = wait_res.snapshot.exit_code.unwrap_or(0);
     Ok(Outcome::Exit(
@@ -173,7 +193,7 @@ pub(super) fn exec(
                 "submitted": true,
                 "exit": exit_code,
                 "output": after_text,
-                "timed_out": wait_res.timed_out,
+                "timed_out": false,
             }),
         },
     ))

@@ -370,9 +370,9 @@ pub enum Command {
     // types a line into a shell that is already sitting at its prompt, and
     // none of `run`'s flags (`--keep`, `--cwd`, `--ws`) mean anything here.
     #[command(
-        about = "Run a command line in an existing pane's shell, wait for its prompt to \
+        about = "Run a command line in an existing Block's shell, wait for its prompt to \
                  come back, print what the command printed, and exit with its exit code",
-        long_about = "Run a command line in an existing pane's shell, wait for its prompt to \
+        long_about = "Run a command line in an existing Block's shell, wait for its prompt to \
                       come back, print what the command printed, and exit with its exit code.\n\n\
                       The line is typed at the shell's prompt, exactly as `send … --enter` \
                       would, so it runs with that shell's cwd, environment and history. The \
@@ -381,16 +381,22 @@ pub enum Command {
                       marks yet) is refused rather than waited on, and so is a pane that is not \
                       at a prompt. The output is what the pane printed between the command \
                       starting and the prompt coming back, replayed through a terminal to \
-                      text the way `capture --plain` does — or as raw bytes with `--raw`.\n\n\
+                      plain grid text — or as raw bytes with `--raw`.\n\n\
                       A line the shell never runs — an unclosed quote waiting on a continuation \
-                      prompt — has no end to wait for; pass --timeout in anything unattended."
+                      prompt — has no end to wait for; pass --timeout in anything unattended. \
+                      On timeout the wait stops with exit code 124 and the command is left \
+                      running in the pane."
     )]
     Exec(ExecArgs),
 
     #[command(
-        about = "Print a pane's output — as text with `--plain`, otherwise with its ANSI \
-                 escapes intact, decoded as UTF-8 (invalid bytes become U+FFFD): the \
-                 newest scrollback segment by default"
+        about = "Print a Block's rendered terminal grid text (newest scrollback segment by \
+                 default; no ANSI escapes, wrapped lines rejoined)",
+        long_about = "Print a Block's rendered terminal grid text: the stored output replayed \
+                      through a terminal grid, so escapes are resolved, wrapped lines are \
+                      rejoined, and overwrites are applied. The newest scrollback segment is \
+                      printed unless --scrollback reads the whole ring, and --tail N keeps \
+                      only the last N lines."
     )]
     Capture(CaptureArgs),
 
@@ -400,18 +406,28 @@ pub enum Command {
     )]
     Preview(PreviewArgs),
 
-    #[command(about = "Processes and listening ports inside a pane")]
+    #[command(
+        about = "List active terminals (or one Block's OSC 7577 resume status with a target)"
+    )]
     Procs {
-        #[arg(value_name = "%PANE")]
+        #[arg(value_name = "BLOCK_ID")]
         target: Option<String>,
     },
 
-    #[command(about = "Every agent on this machine: running, waiting for a reply, idle")]
-    Agents,
+    #[command(
+        about = "Every agent on this machine: running, waiting for a reply, idle \
+                 (active Blocks by default; pass --all to include recently closed Blocks)"
+    )]
+    Agents {
+        /// Include retained closed-block tombstones alongside active Blocks.
+        #[arg(long)]
+        all: bool,
+    },
 
     #[command(
-        about = "Block until a pane's agent needs input, finishes its turn, or the pane \
-                 exits — the orchestration primitive: `lyrel wait %3 && lyrel capture %3 --plain`"
+        about = "Block until a Block's agent needs input, finishes a turn, or the Block's \
+                 terminal exits — the orchestration primitive: `lyrel wait $LYREL_BLOCK_ID && \
+                 lyrel capture $LYREL_BLOCK_ID`"
     )]
     Wait(WaitArgs),
 
@@ -557,8 +573,8 @@ pub struct RunArgs {
 #[derive(Debug, Args)]
 pub struct ExecArgs {
     #[arg(
-        value_name = "%PANE",
-        help = "Pane whose shell runs the command; defaults to $LYREL_PANE inside a lyrel shell"
+        value_name = "BLOCK_ID",
+        help = "Block whose shell runs the command; defaults to $LYREL_BLOCK_ID"
     )]
     pub target: Option<String>,
 
@@ -613,8 +629,8 @@ pub struct ExecArgs {
 #[command(group = ArgGroup::new("axis").required(true))]
 pub struct SplitArgs {
     #[arg(
-        value_name = "%PANE",
-        help = "Pane to split; defaults to $LYREL_PANE inside a lyrel shell"
+        value_name = "BLOCK_ID",
+        help = "Block to split; defaults to $LYREL_BLOCK_ID"
     )]
     pub target: Option<String>,
 
@@ -638,11 +654,13 @@ pub struct SplitArgs {
 
     #[arg(
         long,
-        default_value_t = 0.5,
-        value_name = "RATIO",
-        help = "Share kept by the existing pane"
+        default_value_t = 5000,
+        value_parser = clap::value_parser!(u64).range(1500..=8500),
+        value_name = "BPS",
+        help = "Share kept by the existing pane, in basis points (1500-8500; \
+                5000 = an even 50/50 split)"
     )]
-    pub ratio: f32,
+    pub ratio: u64,
 
     #[arg(
         long,
@@ -657,7 +675,7 @@ pub struct SplitArgs {
 
 #[derive(Debug, Args)]
 pub struct SendArgs {
-    #[arg(value_name = "%PANE|TEXT")]
+    #[arg(value_name = "BLOCK_ID|TEXT")]
     pub first: Option<String>,
 
     #[arg(value_name = "TEXT")]
@@ -665,8 +683,10 @@ pub struct SendArgs {
 
     #[arg(
         long,
+        conflicts_with = "paste",
         help = "Press Enter after the text, or on its own when there is none \
-                (= --key enter)"
+                (= --key enter). Conflicts with --paste: a pasted block never \
+                auto-submits, send Enter separately"
     )]
     pub enter: bool,
 
@@ -706,8 +726,8 @@ pub struct SendArgs {
     #[arg(
         long,
         help = "Send the text as a paste, the way the GUI pastes: framed in bracketed \
-                paste when the pane has switched it on, so the lines of a multi-line text \
-                arrive as text rather than each running on its own"
+                paste (ESC[200~ … ESC[201~]), so the lines of a multi-line text arrive as \
+                text rather than each running on its own. Never auto-submits"
     )]
     pub paste: bool,
 
@@ -760,89 +780,21 @@ pub struct SendArgs {
     pub kind: Option<String>,
 }
 
-/// One resting place a `wait` can end on. Three ontologies meet here, which is
-/// why the list is longer than the agent ladder: `Idle`/`Working`/`Waiting`/
-/// `Done` are the agent status the server keeps from hook events, `NoAgent`
-/// and `Free` describe the pane itself, and `Exit` is the pane being gone.
-///
-/// `NoAgent` exists because the alternative was worse: a pane with nothing
-/// reporting used to read as `idle`, so `--until idle` answered "yes, done"
-/// about a shell that was midway through a build. Saying "no agent is
-/// reporting here" is both true and the thing a caller needs in order to
-/// switch to `Free`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub enum WaitState {
-    Idle,
-    Working,
-    Waiting,
-    Done,
-    /// Nothing is reporting agent status in this pane — a plain shell, or an
-    /// agent whose hooks are not installed. Watch `Free` for those.
-    #[value(name = "no-agent")]
-    NoAgent,
-    /// The pane is back to its bare shell: the foreground command has exited.
-    /// Costs one extra request per poll, so it is only checked when asked for.
-    Free,
-    Exit,
-}
-
 #[derive(Debug, Args)]
 pub struct WaitArgs {
     #[arg(
-        value_name = "%PANE",
-        help = "Pane to watch; defaults to $LYREL_PANE inside a lyrel shell"
+        value_name = "BLOCK_ID",
+        help = "Block to watch; defaults to $LYREL_BLOCK_ID"
     )]
     pub target: Option<String>,
-
-    // The default is the two states worth waking for plus the one nobody can
-    // wait past: "my peer needs input", "my peer finished", "my peer died".
-    // `free` is deliberately not in it — it is the answer for a pane running a
-    // command rather than an agent, and it costs a second request per poll.
-    #[arg(
-        long,
-        value_name = "STATE,…",
-        value_delimiter = ',',
-        default_values = ["waiting", "done", "exit"],
-        help = "States that end the wait; `free` waits for a plain command to finish"
-    )]
-    pub until: Vec<WaitState>,
 
     #[arg(
         long,
         value_name = "SECS",
-        help = "Give up after this many seconds, with exit code 124 (the `timeout(1)` \
-                convention, so scripts can tell \"not yet\" from \"broken\")"
+        help = "Wait at most this many seconds and exit 124 on timeout; without \
+                --timeout the wait runs indefinitely"
     )]
     pub timeout: Option<u64>,
-
-    // The agent status the server keeps is a level, not an edge: `done` stands
-    // until the next turn starts, `waiting` until the agent moves again. So a
-    // wait issued right after a `send` would answer with last turn's status
-    // before the agent has even read the input. `--changed` refuses the state
-    // the pane was already in, which is what a delegation loop wants on every
-    // round after the first.
-    //
-    // `free` is level-triggered the same way and needs the same guard, but a
-    // shell that goes free → busy → free returns to the state it started in,
-    // so comparing against a baseline would miss it. There the rule is instead
-    // "we watched something run": `free` only counts once the pane has been
-    // seen busy, which is exactly "the command I just sent has finished".
-    #[arg(
-        long,
-        help = "Ignore the state the pane was already in — only wake on a state it \
-                moved into after the wait began; with `free`, wait until something \
-                has actually run (use this after `send`)"
-    )]
-    pub changed: bool,
-
-    #[arg(
-        long,
-        value_name = "MS",
-        default_value_t = 500,
-        value_parser = clap::value_parser!(u64).range(50..=3_600_000),
-        help = "Poll every this many milliseconds"
-    )]
-    pub interval: u64,
 
     #[arg(
         long,
@@ -863,8 +815,8 @@ pub struct WaitArgs {
 #[derive(Debug, Args)]
 pub struct CaptureArgs {
     #[arg(
-        value_name = "%PANE",
-        help = "Pane to read; defaults to $LYREL_PANE inside a lyrel shell"
+        value_name = "BLOCK_ID",
+        help = "Block to read; defaults to $LYREL_BLOCK_ID"
     )]
     pub target: Option<String>,
 
@@ -876,17 +828,10 @@ pub struct CaptureArgs {
     )]
     pub scrollback: bool,
 
-    #[arg(
-        long,
-        help = "Replay the output through a terminal and print the resulting text: no \
-                escapes, wrapped lines rejoined, overwrites and cursor moves applied"
-    )]
-    pub plain: bool,
-
     // "How did the last command end?" is the common question, and answering it
     // meant `| tail -n 5` — a pipe that only exists to throw most of the answer
     // away, and one more thing a script has to have on PATH (Windows does not).
-    // The trim is the last thing that happens, after `--plain` has decided what
+    // The trim is the last thing that happens, after the grid has decided what
     // a line even is: a wrapped line is one line to the grid and three to a
     // byte counter, so trimming earlier would answer a different question than
     // the one the flag composes with.
@@ -932,14 +877,6 @@ pub enum WsCmd {
     New {
         #[arg(value_name = "NAME")]
         name: Option<String>,
-    },
-
-    #[command(about = "Name or rename a workspace")]
-    Rename {
-        #[arg(value_name = "WORKSPACE")]
-        ws: String,
-        #[arg(value_name = "NAME")]
-        name: String,
     },
 
     #[command(about = "End the shells in a workspace, keeping its layout")]
@@ -1422,7 +1359,11 @@ mod tests {
         ));
         assert!(matches!(
             parse(&["lyrel", "agents"]).command,
-            Some(Command::Agents)
+            Some(Command::Agents { all: false })
+        ));
+        assert!(matches!(
+            parse(&["lyrel", "agents", "--all"]).command,
+            Some(Command::Agents { all: true })
         ));
         assert!(matches!(
             parse(&["lyrel", "events"]).command,
@@ -1476,16 +1417,35 @@ mod tests {
             panic!("split did not parse");
         };
         assert!(args.vertical && !args.horizontal);
-        assert!(args.target.is_none(), "the pane comes from $LYREL_PANE");
-        assert_eq!(args.ratio, 0.5);
+        assert!(
+            args.target.is_none(),
+            "the block comes from $LYREL_BLOCK_ID"
+        );
+        assert_eq!(args.ratio, 5000, "even split is the default");
 
-        let cli = parse(&["lyrel", "pane", "split", "%42", "--h", "--ratio", "0.3"]);
+        let cli = parse(&[
+            "lyrel",
+            "pane",
+            "split",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--h",
+            "--ratio",
+            "3000",
+        ]);
         let Some(Command::Pane(PaneCmd::Split(args))) = cli.command else {
             panic!("pane split did not parse");
         };
         assert!(args.horizontal);
-        assert_eq!(args.target.as_deref(), Some("%42"));
-        assert_eq!(args.ratio, 0.3);
+        assert_eq!(
+            args.target.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
+        assert_eq!(args.ratio, 3000);
+
+        let err = Cli::try_parse_from(["lyrel", "split", "--v", "--ratio", "1000"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "ratio below 1500 bps is a usage error");
+        let err = Cli::try_parse_from(["lyrel", "split", "--v", "--ratio", "9000"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "ratio above 8500 bps is a usage error");
 
         let err = Cli::try_parse_from(["lyrel", "split", "%1"]).unwrap_err();
         assert_eq!(
@@ -1503,11 +1463,20 @@ mod tests {
 
     #[test]
     fn send_takes_an_optional_address_then_text() {
-        let cli = parse(&["lyrel", "send", "%42", "make -j8", "--enter"]);
+        let cli = parse(&[
+            "lyrel",
+            "send",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "make -j8",
+            "--enter",
+        ]);
         let Some(Command::Send(args)) = cli.command else {
             panic!("send did not parse");
         };
-        assert_eq!(args.first.as_deref(), Some("%42"));
+        assert_eq!(
+            args.first.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
         assert_eq!(args.second.as_deref(), Some("make -j8"));
         assert!(args.enter);
 
@@ -1519,15 +1488,24 @@ mod tests {
         assert!(args.second.is_none());
     }
 
-    /// `--key` is the reason TEXT became optional: `send %42 --key C-c` has an
+    /// `--key` is the reason TEXT became optional: `send <block> --key C-c` has an
     /// address and no text, which every other shape would read as a mistake.
     #[test]
     fn send_accepts_keys_with_or_without_text() {
-        let cli = parse(&["lyrel", "send", "%42", "--key", "C-c"]);
+        let cli = parse(&[
+            "lyrel",
+            "send",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--key",
+            "C-c",
+        ]);
         let Some(Command::Send(args)) = cli.command else {
             panic!("send did not parse");
         };
-        assert_eq!(args.first.as_deref(), Some("%42"));
+        assert_eq!(
+            args.first.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
         assert!(args.second.is_none());
         assert_eq!(args.keys.len(), 1);
         assert_eq!(args.keys[0].bytes, vec![0x03]);
@@ -1538,7 +1516,7 @@ mod tests {
         let Some(Command::Send(args)) = cli.command else {
             panic!("send did not parse");
         };
-        assert!(args.first.is_none(), "the pane comes from $LYREL_PANE");
+        assert!(args.first.is_none(), "the block comes from $LYREL_BLOCK_ID");
         let names: Vec<&str> = args.keys.iter().map(|k| k.name.as_str()).collect();
         assert_eq!(names, vec!["down", "enter"]);
 
@@ -1561,10 +1539,6 @@ mod tests {
         assert!(matches!(
             parse(&["lyrel", "ws", "new", "api"]).command,
             Some(Command::Ws(WsCmd::New { name: Some(n) })) if n == "api"
-        ));
-        assert!(matches!(
-            parse(&["lyrel", "ws", "rename", "api", "web"]).command,
-            Some(Command::Ws(WsCmd::Rename { ws, name })) if ws == "api" && name == "web"
         ));
         assert!(matches!(
             parse(&["lyrel", "ws", "stop", "api"]).command,
@@ -1726,44 +1700,112 @@ mod tests {
         assert!(cli.quiet);
         assert_eq!(cli.machine.as_deref(), Some("devbox"));
 
-        let cli = parse(&["lyrel", "capture", "%3", "--scrollback", "--json"]);
+        let cli = parse(&[
+            "lyrel",
+            "capture",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--scrollback",
+            "--json",
+        ]);
         assert!(cli.json);
         let Some(Command::Capture(args)) = cli.command else {
             panic!("capture did not parse");
         };
         assert!(args.scrollback);
-        assert!(!args.plain, "raw bytes stay the default");
-        assert_eq!(args.target.as_deref(), Some("%3"));
+        assert_eq!(
+            args.target.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
     }
 
     #[test]
-    fn capture_plain_is_its_own_flag_and_composes_with_scrollback() {
-        // The two answer different questions — how much to replay, and whether
-        // to replay it through a grid — so neither implies or excludes the other.
-        let Some(Command::Capture(args)) = parse(&["lyrel", "capture", "--plain"]).command else {
+    fn capture_renders_grid_text_and_composes_scrollback_with_tail() {
+        // Output is always the replayed terminal grid text; the retired
+        // `--plain` switch is gone from the grammar entirely.
+        let err = Cli::try_parse_from(["lyrel", "capture", "--plain"]).unwrap_err();
+        assert_eq!(err.exit_code(), 2, "--plain is no longer a flag");
+
+        let Some(Command::Capture(args)) = parse(&["lyrel", "capture"]).command else {
             panic!("capture did not parse");
         };
-        assert!(args.plain && !args.scrollback);
-        assert!(args.target.is_none(), "the pane comes from $LYREL_PANE");
+        assert!(!args.scrollback);
+        assert_eq!(args.tail, None);
+        assert!(
+            args.target.is_none(),
+            "the block comes from $LYREL_BLOCK_ID"
+        );
 
-        let Some(Command::Capture(args)) =
-            parse(&["lyrel", "capture", "%3", "--plain", "--scrollback"]).command
+        let Some(Command::Capture(args)) = parse(&[
+            "lyrel",
+            "capture",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--scrollback",
+            "--tail",
+            "5",
+        ])
+        .command
         else {
             panic!("capture did not parse");
         };
-        assert!(args.plain && args.scrollback);
+        assert!(args.scrollback);
+        assert_eq!(args.tail, Some(5));
+    }
+
+    #[test]
+    fn wait_accepts_only_the_atomic_cursor_contract() {
+        let Some(Command::Wait(args)) = parse(&[
+            "lyrel",
+            "wait",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--since-cursor",
+            "7",
+            "--filter",
+            "process_exited,turn_completed",
+            "--timeout",
+            "30",
+        ])
+        .command
+        else {
+            panic!("wait did not parse");
+        };
+        assert_eq!(
+            args.target.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
+        assert_eq!(args.since_cursor, Some(7));
+        assert_eq!(args.filter, vec!["process_exited", "turn_completed"]);
+        assert_eq!(args.timeout, Some(30));
+
+        // The retired one-generation polling flags are gone: every remaining
+        // option is genuinely honored.
+        for ghost in [
+            vec!["lyrel", "wait", "--until", "done"],
+            vec!["lyrel", "wait", "--changed"],
+            vec!["lyrel", "wait", "--interval", "500"],
+        ] {
+            let err = Cli::try_parse_from(&ghost).unwrap_err();
+            assert_eq!(err.exit_code(), 2, "{ghost:?} should be a usage error");
+        }
     }
 
     #[test]
     fn capture_tail_takes_a_count_and_refuses_zero() {
-        let Some(Command::Capture(args)) =
-            parse(&["lyrel", "capture", "%3", "--tail", "5"]).command
+        let Some(Command::Capture(args)) = parse(&[
+            "lyrel",
+            "capture",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--tail",
+            "5",
+        ])
+        .command
         else {
             panic!("capture did not parse");
         };
         assert_eq!(args.tail, Some(5));
 
-        let Some(Command::Capture(args)) = parse(&["lyrel", "capture", "%3"]).command else {
+        let Some(Command::Capture(args)) =
+            parse(&["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001"]).command
+        else {
             panic!("capture did not parse");
         };
         assert_eq!(args.tail, None, "the whole answer stays the default");
@@ -1772,9 +1814,27 @@ mod tests {
         // and it would read as a blank pane, which is the very ambiguity #841
         // is about.
         for bad in [
-            vec!["lyrel", "capture", "%3", "--tail", "0"],
-            vec!["lyrel", "capture", "%3", "--tail", "-1"],
-            vec!["lyrel", "capture", "%3", "--tail", "lots"],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "0",
+            ],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "-1",
+            ],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "lots",
+            ],
         ] {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
@@ -1798,7 +1858,7 @@ mod tests {
         let Some(Command::Exec(args)) = parse(&[
             "lyrel",
             "exec",
-            "%3",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
             "--timeout",
             "5",
             "--",
@@ -1809,7 +1869,10 @@ mod tests {
         else {
             panic!("exec did not parse");
         };
-        assert_eq!(args.target.as_deref(), Some("%3"));
+        assert_eq!(
+            args.target.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
         assert_eq!(args.timeout, Some(5));
         assert!(!args.raw, "after `--` a flag belongs to the command");
         assert_eq!(args.cmd, ["make", "--raw"]);
@@ -1817,7 +1880,10 @@ mod tests {
         let Some(Command::Exec(args)) = parse(&["lyrel", "exec", "--", "ls"]).command else {
             panic!("exec without an address did not parse");
         };
-        assert_eq!(args.target, None, "the pane then comes from $LYREL_PANE");
+        assert_eq!(
+            args.target, None,
+            "the block then comes from $LYREL_BLOCK_ID"
+        );
 
         let err = Cli::try_parse_from(["lyrel", "exec", "%3"]).unwrap_err();
         assert_eq!(err.exit_code(), 2, "a command is required");
@@ -1825,18 +1891,58 @@ mod tests {
 
     #[test]
     fn send_reads_its_text_from_one_place() {
-        let Some(Command::Send(args)) =
-            parse(&["lyrel", "send", "%3", "--stdin", "--paste", "--enter"]).command
+        let Some(Command::Send(args)) = parse(&[
+            "lyrel",
+            "send",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--stdin",
+            "--paste",
+        ])
+        .command
         else {
             panic!("send --stdin did not parse");
         };
-        assert!(args.stdin && args.paste && args.enter);
-        assert_eq!(args.first.as_deref(), Some("%3"));
+        assert!(args.stdin && args.paste);
+        assert_eq!(
+            args.first.as_deref(),
+            Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
+        );
+
+        // A pasted block never auto-submits, so --enter is a contradiction.
+        let err = Cli::try_parse_from([
+            "lyrel",
+            "send",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--paste",
+            "--enter",
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
 
         for bad in [
-            vec!["lyrel", "send", "%3", "text", "--stdin"],
-            vec!["lyrel", "send", "%3", "text", "--from-file", "f"],
-            vec!["lyrel", "send", "%3", "--stdin", "--from-file", "f"],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "text",
+                "--stdin",
+            ],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "text",
+                "--from-file",
+                "f",
+            ],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--stdin",
+                "--from-file",
+                "f",
+            ],
         ] {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");

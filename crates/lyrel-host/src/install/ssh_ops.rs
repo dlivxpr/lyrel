@@ -1,6 +1,6 @@
 //! [`RemoteOps`] implementation backed directly by `russh::client::Handle` and
-//! `russh_sftp::client::RawSftpSession` (zero dependency on `lyrel-core` or
-//! `lyrel-protocol`).
+//! `russh_sftp::client::RawSftpSession` (zero dependency on the desktop shell
+//! or daemon crates).
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -2,8 +2,8 @@
 //!
 //! This module is the `rio-vt`-free half of the daemon's program-status
 //! support. The pane daemon's state owner (`ProgramStatusStore`, including
-//! the released-parser report adaptation) lives in `lyrel-core` next to the
-//! `rio-vt` dependency; the pure wire values both sides agree on live here.
+//! the released-parser report adaptation) lives in `lyrel-runtime`; the pure
+//! wire values both sides agree on live here.
 //! Nothing here parses an OSC sequence again or re-implements the protocol's
 //! byte/id/text limits: the store applies the remaining state semantics to
 //! already-validated reports and projects [`ProgramRecord`] values whose serde
@@ -15,7 +15,7 @@
 //!
 //! Projection frames serialize for the wire but are not persisted. The
 //! store's own serialized form is the existing transient in-memory daemon
-//! handoff record (see `lyrel-core`), which must preserve the session
+//! handoff record (see `lyrel-runtime`), which must preserve the session
 //! identity, both counters, the recency high-water mark, the explicit `app`
 //! payload, and the records.
 //!
@@ -76,7 +76,7 @@ pub struct ProgramRecord {
 }
 
 impl ProgramRecord {
-    /// The daemon-side store's construction seam (`lyrel-core`): it resolves
+    /// The daemon-side store's construction seam (`lyrel-runtime`): it resolves
     /// the effective `app` and projects one stored record. Field order matches
     /// the wire layout; the serde form is unchanged.
     #[allow(clippy::too_many_arguments)]
@@ -165,7 +165,7 @@ pub struct ProgramSnapshot {
 }
 
 impl ProgramSnapshot {
-    /// The daemon-side store's construction seam (`lyrel-core`); the serde
+    /// The daemon-side store's construction seam (`lyrel-runtime`); the serde
     /// form is unchanged.
     pub fn new(
         session_id: String,
@@ -215,7 +215,7 @@ pub struct ProgramDelta {
 }
 
 impl ProgramDelta {
-    /// The daemon-side store's construction seam (`lyrel-core`); the serde
+    /// The daemon-side store's construction seam (`lyrel-runtime`); the serde
     /// form is unchanged.
     pub fn new(
         session_id: String,
