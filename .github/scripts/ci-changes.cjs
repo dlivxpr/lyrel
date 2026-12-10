@@ -478,7 +478,7 @@ function buildReverseDeps(cwd = REPO_ROOT) {
 }
 
 const HEADLESS_CRATES = new Set([
-  'lyrel-foundation', 'lyrel-host', 'lyrel-wire', 'lyrel-transport', 'lyrel-client',
+  'lyrel-foundation', 'lyrel-host', 'lyrel-sqlite', 'lyrel-wire', 'lyrel-transport', 'lyrel-client',
   'lyrel-runtime', 'lyrel-holder', 'lyrel-vt', 'lyrel-tsp', 'lyrel-luau', 'lyrel-sftp',
   'lyrel-cli', 'lyrel-document', 'lyrel-insights', 'lyrel-test-support', 'lyrel-conpty',
 ]);

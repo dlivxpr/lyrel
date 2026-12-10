@@ -5,7 +5,9 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
-use lyrel_wire::workspace::{Axis, Block, LayoutNode, WorkspaceMutation, WorkspaceOp};
+use lyrel_wire::workspace::{
+    Axis, Block, LayoutNode, ReceiptOutcome, WorkspaceMutation, WorkspaceOp,
+};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -171,6 +173,17 @@ pub(super) fn pane_split(
             first: false,
         },
     })?;
+    if receipt.outcome != ReceiptOutcome::Applied {
+        // Reclaim the freshly opened terminal so a conflicted or rejected split
+        // does not leak an orphan lyrel-holder process.
+        if client
+            .attach(terminal, Size { cols: 80, rows: 24 }, None)
+            .is_ok()
+        {
+            let _ = client.request(ClientRequest::Close);
+        }
+        bail!("workspace split failed: {:?}", receipt.outcome);
+    }
     // The new split node sits exactly where the anchor leaf was, so the
     // anchor's former path now addresses the split: honor --ratio with one
     // idempotent-keyed resize op.
@@ -283,7 +296,7 @@ fn pane_close(
     };
     let mut closed_ids = Vec::new();
     for raw in &targets {
-        let trimmed = raw.trim().trim_start_matches('%');
+        let trimmed = raw.trim();
         if let Ok(block_id) = Uuid::parse_str(trimmed) {
             for ws in client.list_workspaces()? {
                 let layout = client.workspace_snapshot(ws.workspace_id)?;
