@@ -288,8 +288,21 @@ fn multimodal_and_plugin_blocks_persist_flat_and_preserve_op_id_idempotency() {
     let ws_file = state
         .path()
         .join(format!("workspace-{}.json", fixture.workspace_id));
-    let raw_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&ws_file).unwrap()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let raw_json: serde_json::Value = loop {
+        if let Ok(bytes) = std::fs::read(&ws_file)
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && value.to_string().contains(r#""kind":"ext.future_v5""#)
+        {
+            break value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workspace {} did not persist its future block",
+            fixture.workspace_id
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
     let serialized = raw_json.to_string();
     for expected_type in ["diff", "code", "markdown", "document", "webview", "plugin"] {
         assert!(

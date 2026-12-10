@@ -34,3 +34,15 @@ slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
 filter = '(package(lyrel-runtime) | package(lyrel-cli) | package(lyrel-host)) & kind(test)'
 test-group = 'heavy-daemon'
 slow-timeout = { period = "90s", terminate-after = 2, grace-period = "10s" }
+
+# 两项测试都执行上千次真实 durable mutation；Linux 约 60s，macOS 文件
+# 系统负载下可能超过通用 180s 硬上限。只放宽这两项的硬超时，不重试、不断言降级。
+[[profile.ci.overrides]]
+filter = 'test(workspace_seen_and_used_ids_stay_bounded_with_durable_persistence)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "180s", terminate-after = 2, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+filter = 'test(used_block_id_replay_guard_covers_active_blocks_plus_recent_tombstones)'
+test-group = 'heavy-daemon'
+slow-timeout = { period = "180s", terminate-after = 2, grace-period = "10s" }

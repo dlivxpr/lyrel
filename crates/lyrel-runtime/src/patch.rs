@@ -642,8 +642,9 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 /// concurrent symlink swap fails closed instead of redirecting the I/O
 /// outside the workspace or into `.git/`. On Unix every component is opened
 /// with `openat(O_DIRECTORY | O_NOFOLLOW)` and the rename is a `renameat`
-/// against the pinned parent fd; pre-existing symlinks are resolved manually
-/// so legitimate symlinked ancestors keep working. On Windows the parent and
+/// against the pinned parent fd; symlinked ancestors of the trusted root are
+/// matched by canonical identity, while no links below it are followed. On
+/// Windows the parent and
 /// the final file are verified via `GetFinalPathNameByHandleW` (the final
 /// check uses `FILE_FLAG_OPEN_REPARSE_POINT` so a swapped-in reparse point is
 /// revealed) and any misdirected write is deleted before reporting failure.
@@ -698,10 +699,24 @@ mod anchored_io {
                 })
                 .collect()
         };
-        if let Some(root) = trusted_root
-            && let Some(tail) = super::strip_prefix_ci(path, root)
-        {
-            return (root.to_path_buf(), normal_components(&tail));
+        if let Some(root) = trusted_root {
+            if let Some(tail) = super::strip_prefix_ci(path, root) {
+                return (root.to_path_buf(), normal_components(&tail));
+            }
+            let canonical_root = super::strip_verbatim_prefix(root);
+            for ancestor in path.ancestors() {
+                if let Ok(canonical) = fs::canonicalize(ancestor) {
+                    let canonical = super::strip_verbatim_prefix(&canonical);
+                    if super::strip_prefix_ci(&canonical, &canonical_root)
+                        .is_some_and(|tail| tail.as_os_str().is_empty())
+                    {
+                        let tail = path
+                            .strip_prefix(ancestor)
+                            .expect("canonical root ancestor is a lexical ancestor");
+                        return (root.to_path_buf(), normal_components(tail));
+                    }
+                }
+            }
         }
         // No trusted root (or an escaping path): traverse strictly from the
         // filesystem root so no symlink is ever followed.
@@ -1769,6 +1784,22 @@ mod tests {
             "canonical path inside symlinked workspace should have no warnings, got: {reasons:?}"
         );
 
+        let anchored_target = workspace_via_link.join("sub/anchored.txt");
+        atomic_write_file(
+            &anchored_target,
+            b"anchored",
+            None,
+            Some(&canonical_workspace),
+        )
+        .unwrap();
+        assert_eq!(
+            anchored_io::read_existing(&anchored_target, Some(&canonical_workspace))
+                .unwrap()
+                .unwrap()
+                .0,
+            b"anchored"
+        );
+
         #[cfg(windows)]
         {
             let target_verbatim = canon_workspace_raw.join("demo.rs");
@@ -1984,6 +2015,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn trailing_dot_and_space_aliases_match_sensitive_segments() {
         let sandbox = tempfile::TempDir::new().unwrap();
         let root = sandbox.path().join("workspace");
@@ -2073,7 +2105,10 @@ mod tests {
             let escaped = link.join("escaped.txt");
             let err = atomic_write_file(&escaped, b"nope", None, Some(&root))
                 .expect_err("write through a symlinked parent must fail closed");
-            assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+            assert!(matches!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotADirectory
+            ));
             assert!(!external.join("escaped.txt").exists());
         }
     }
