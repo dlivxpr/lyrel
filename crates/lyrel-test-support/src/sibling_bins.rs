@@ -37,6 +37,39 @@ fn cargo_profile_dir() -> PathBuf {
         })
 }
 
+/// The profile directory Cargo itself reported for this package's binaries.
+/// `CARGO_BIN_EXE_<name>` is set both by `cargo test` and by cargo-nextest for
+/// the binaries of the package under test, and it always names the directory
+/// the build reported — which is also the directory the Windows Cargo wrapper
+/// stages the pinned ConPTY into. Cargo variants that run test executables
+/// from a private store (with the reported binaries elsewhere) make the
+/// `current_exe()` probe point at a directory that never receives the staging,
+/// so the reported path wins whenever it exists.
+fn reported_profile_dir() -> Option<PathBuf> {
+    for name in [
+        "lyrel",
+        "lyrel-runtime",
+        "lyrel-holder",
+        "lyrel-client",
+        "lyrel-graphics-fixture",
+    ] {
+        if let Some(path) = std::env::var_os(format!("CARGO_BIN_EXE_{name}")) {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .filter(|dir| dir.is_dir());
+            }
+        }
+    }
+    None
+}
+
+fn profile_dir() -> PathBuf {
+    reported_profile_dir().unwrap_or_else(cargo_profile_dir)
+}
+
 fn workspace_root() -> PathBuf {
     let compiled = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workspace = compiled
@@ -99,7 +132,7 @@ fn bin_package(bin_name: &str) -> &str {
 /// example) is copied next to the test executable so consumers can keep
 /// spawning `dir/<name>`.
 pub fn ensure_sibling_bins(bins: &[&str]) -> PathBuf {
-    let profile_dir = cargo_profile_dir();
+    let profile_dir = profile_dir();
     let exe_name = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let bin_path = |name: &str| profile_dir.join(exe_name(name));
     let all_present = || bins.iter().all(|name| bin_path(name).is_file());
