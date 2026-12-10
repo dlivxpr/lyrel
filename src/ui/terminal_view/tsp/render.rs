@@ -1,14 +1,16 @@
 //! GPUI node rendering and interaction wiring for TSP surfaces and Plugin Blocks.
 
+use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    text::{TextView, TextViewStyle},
 };
 use gpui_kit::{
     AnyElement, App, DefiniteLength, ElementId, FontWeight, Hsla, InteractiveElement as _,
     IntoElement as _, MouseButton, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div,
-    prelude::FluentBuilder as _, px, relative, rems,
+    prelude::FluentBuilder as _, px, rems,
 };
 use serde_json::{Value, json};
 
@@ -16,6 +18,7 @@ use super::patch::{PatchActionSink, render_ast_diff_card};
 use super::store::{
     NodeFoldSink, RenderedNode, SurfaceEventSink, TspSurfaceStore, parse_safe_plugin_nodes,
 };
+use super::widgets::{self, tone_color};
 
 /// Renders a `host.luau` `Plugin` Block's `SAFE_KINDS`-constrained TSP node tree
 /// directly on the workspace canvas using the existing GPUI TSP renderer.
@@ -99,71 +102,6 @@ fn gap_length(prop: Option<&str>, default: DefiniteLength) -> DefiniteLength {
     }
 }
 
-fn tone_color(tone: Option<&str>, theme: &gpui_kit::component::Theme) -> Option<Hsla> {
-    match tone {
-        Some("accent") | Some("primary") => Some(theme.primary),
-        Some("success") | Some("ok") | Some("done") => Some(theme.success),
-        Some("warn") | Some("warning") | Some("pending") | Some("running") => Some(theme.warning),
-        Some("danger") | Some("error") | Some("err") | Some("failed") | Some("bad") => {
-            Some(theme.danger)
-        }
-        Some("info") => Some(theme.info),
-        Some("muted") | Some("dim") | Some("subtle") => Some(theme.muted_foreground),
-        _ => None,
-    }
-}
-
-fn format_kbd_key(key: &str) -> String {
-    match key.to_ascii_lowercase().as_str() {
-        "enter" | "return" => "⏎".to_owned(),
-        "esc" | "escape" => "Esc".to_owned(),
-        "tab" => "⇥".to_owned(),
-        "shift" => "⇧".to_owned(),
-        "ctrl" | "control" => "Ctrl".to_owned(),
-        "alt" | "option" => "Alt".to_owned(),
-        "meta" | "cmd" | "command" => "⌘".to_owned(),
-        "space" => "Space".to_owned(),
-        "backspace" => "⌫".to_owned(),
-        "delete" | "del" => "⌦".to_owned(),
-        "up" | "arrowup" => "↑".to_owned(),
-        "down" | "arrowdown" => "↓".to_owned(),
-        "left" | "arrowleft" => "←".to_owned(),
-        "right" | "arrowright" => "→".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
-fn icon_glyph(name: &str) -> &'static str {
-    match name {
-        "lightbulb" | "tip" => "💡",
-        "chev" | "chevron-down" | "caret-down" => "▾",
-        "chevron-right" | "caret-right" => "▸",
-        "chevron-up" => "▴",
-        "chevron-left" => "◂",
-        "check" | "done" | "ok" => "✓",
-        "x" | "close" | "error" | "failed" => "✕",
-        "warning" | "warn" | "alert" => "▲",
-        "info" => "ℹ",
-        "search" => "⌕",
-        "branch" | "git-branch" => "⎇",
-        "file" | "doc" => "📄",
-        "folder" | "dir" => "📁",
-        "terminal" | "shell" => "❯_",
-        "gear" | "settings" => "⚙",
-        "play" | "run" => "▶",
-        "stop" => "■",
-        "plus" | "add" => "+",
-        "minus" => "−",
-        "copy" => "⧉",
-        "send" => "↵",
-        "clock" | "time" => "◷",
-        "sparkles" | "star" => "✦",
-        "lock" => "🔒",
-        "link" | "external" => "↗",
-        _ => "•",
-    }
-}
-
 fn split_action(raw: &str) -> (&str, Option<&str>) {
     match raw.split_once('=') {
         Some((act, val)) => (act, Some(val)),
@@ -221,41 +159,12 @@ where
     })
 }
 
-fn normalize_pua_icon_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let code = ch as u32;
-        let is_pua = (0xE000..=0xF8FF).contains(&code)
-            || (0xF0000..=0xFFFFD).contains(&code)
-            || (0x100000..=0x10FFFD).contains(&code);
-        if !is_pua {
-            out.push(ch);
-            continue;
-        }
-        // Map common Nerd Font PUA codepoints used by `omp` to crisp Unicode symbols
-        // so UI fonts without Nerd Font glyphs never draw tofu boxes.
-        let replacement = match code {
-            0xF0636 => "⇧", // nf-md-apple_keyboard_shift
-            0xF0312 => "⇥", // nf-md-keyboard_tab
-            0xF067A => "$", // nf-md-currency_usd / session cost
-            0xF0156 => "●",
-            0xF012C => "✓",
-            0xF0159 => "✕",
-            0xF0026 => "▲",
-            0xF02FC => "ℹ",
-            0xE0A0 => "⎇", // git branch
-            _ => "",
-        };
-        out.push_str(replacement);
-    }
-    out
-}
-
-fn render_spans_array(
+pub(super) fn render_spans_array(
     spans: &[Value],
     default_color: Hsla,
     large: bool,
     theme: &gpui_kit::component::Theme,
+    cx: &App,
 ) -> AnyElement {
     let mut row = div()
         .flex()
@@ -290,15 +199,14 @@ fn render_spans_array(
                 _ => {}
             }
         }
-        let text = if is_icon {
-            normalize_pua_icon_text(raw_text)
-        } else {
-            raw_text.to_owned()
-        };
-        if text.is_empty() {
+        if is_icon {
+            row = row.child(widgets::render_icon_span(raw_text, color, large, bold, cx));
             continue;
         }
-        let mut part = div()
+        if raw_text.is_empty() {
+            continue;
+        }
+        let part = div()
             .text_color(color)
             .when(large, |d| d.text_xl())
             .when(!large, |d| d.text_sm())
@@ -306,8 +214,8 @@ fn render_spans_array(
             .when(is_code, |d| {
                 d.px_1().rounded_sm().bg(theme.secondary).text_xs()
             })
-            .when(is_icon, |d| d.mr_0p5());
-        part = part.child(text);
+            .child(raw_text.to_owned())
+            .test_text(raw_text.to_owned());
         row = row.child(part);
     }
     row.into_any_element()
@@ -317,6 +225,7 @@ fn render_head_value(
     val: &Value,
     default_color: Hsla,
     theme: &gpui_kit::component::Theme,
+    cx: &App,
 ) -> Option<AnyElement> {
     if let Some(s) = val.as_str() {
         if s.is_empty() {
@@ -328,13 +237,14 @@ fn render_head_value(
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(default_color)
                 .child(s.to_owned())
+                .test_text(s.to_owned())
                 .into_any_element(),
         );
     }
     if let Some(arr) = val.as_array()
         && !arr.is_empty()
     {
-        return Some(render_spans_array(arr, default_color, false, theme));
+        return Some(render_spans_array(arr, default_color, false, theme, cx));
     }
     None
 }
@@ -375,201 +285,69 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-fn render_simple_markdown(text: &str, theme: &gpui_kit::component::Theme) -> AnyElement {
-    let mut col = div().w_full().flex().flex_col().gap_1();
-    let mut in_code = false;
-    let mut code_lang = String::new();
-    let mut code_lines: Vec<String> = Vec::new();
-
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if in_code {
-                let mut block = div()
-                    .w_full()
-                    .p_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.opacity(0.6))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5();
-                if !code_lang.is_empty() {
-                    block = block.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(std::mem::take(&mut code_lang)),
-                    );
-                }
-                block = block.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(code_lines.join("\n")),
-                );
-                code_lines.clear();
-                col = col.child(block);
-                in_code = false;
-            } else {
-                in_code = true;
-                code_lang = rest.trim().to_owned();
-                code_lines.clear();
-            }
-            continue;
-        }
-        if in_code {
-            code_lines.push(line.to_owned());
-            continue;
-        }
-        if trimmed.is_empty() {
-            col = col.child(div().h_1());
-            continue;
-        }
-        if let Some(h) = trimmed.strip_prefix("### ") {
-            col = col.child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(h.to_owned()),
-            );
-        } else if let Some(h) = trimmed.strip_prefix("## ") {
-            col = col.child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(h.to_owned()),
-            );
-        } else if let Some(h) = trimmed.strip_prefix("# ") {
-            col = col.child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .child(h.to_owned()),
-            );
-        } else if let Some(q) = trimmed.strip_prefix("> ") {
-            col = col.child(
-                div()
-                    .pl_2()
-                    .border_l_2()
-                    .border_color(theme.border)
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(q.to_owned()),
-            );
-        } else if let Some(item) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            col = col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1p5()
-                    .text_sm()
-                    .text_color(theme.foreground)
-                    .child(div().text_color(theme.muted_foreground).child("•"))
-                    .child(render_inline_md(item, theme)),
-            );
-        } else {
-            col = col.child(render_inline_md(line, theme));
-        }
+fn tsp_markdown_style(theme: &gpui_kit::component::Theme) -> TextViewStyle {
+    TextViewStyle {
+        paragraph_gap: rems(0.5),
+        heading_font_size: Some(std::sync::Arc::new(|level, base| match level {
+            1 => base * 1.35,
+            2 => base * 1.2,
+            3 => base * 1.1,
+            _ => base,
+        })),
+        highlight_theme: theme.highlight_theme.clone(),
+        ..TextViewStyle::default()
     }
-    if in_code && !code_lines.is_empty() {
-        col = col.child(
-            div()
-                .w_full()
-                .p_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary.opacity(0.6))
-                .text_xs()
-                .text_color(theme.foreground)
-                .child(code_lines.join("\n")),
-        );
-    }
-    col.into_any_element()
 }
 
-fn render_inline_md(line: &str, theme: &gpui_kit::component::Theme) -> AnyElement {
-    // Fast inline parser for `code` and **bold** segments.
-    if !line.contains('`') && !line.contains("**") {
-        return div()
-            .text_sm()
-            .text_color(theme.foreground)
-            .child(line.to_owned())
-            .into_any_element();
+fn render_tsp_markdown(
+    surface_id: &str,
+    node: &RenderedNode,
+    text: &str,
+    ctx: &RenderCtx<'_>,
+) -> AnyElement {
+    use crate::ui::markdown_safety::{
+        MarkdownImagePolicy, block_remote_images, is_safe_link_target, sanitize_markdown,
+        with_markdown_safety,
+    };
+    use lyrel_ui_base::external_link::{ExternalLinkSource, extract_scheme, open_external_link};
+
+    if text.trim().is_empty() {
+        return div().into_any_element();
     }
-    let mut row = div().flex().flex_row().flex_wrap().items_center();
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`'
-            && let Some(end_rel) = line[i + 1..].find('`')
-        {
-            if i > plain_start {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child(line[plain_start..i].to_owned()),
-                );
-            }
-            let code_text = &line[i + 1..i + 1 + end_rel];
-            row = row.child(
-                div()
-                    .px_1()
-                    .mx_px()
-                    .rounded_sm()
-                    .bg(theme.secondary)
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(code_text.to_owned()),
-            );
-            i = i + 1 + end_rel + 1;
-            plain_start = i;
-            continue;
+    let safe = sanitize_markdown(text, "image");
+    let streaming = node
+        .p
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let view = TextView::markdown(
+        ElementId::Name(SharedString::from(format!(
+            "tsp-md-{surface_id}-{}",
+            node.id
+        ))),
+        safe,
+    )
+    .style(tsp_markdown_style(ctx.theme))
+    .selectable(true)
+    .scrollable(false)
+    .stream_fade(streaming)
+    .image_source(block_remote_images)
+    .on_link_click(|url, _, window, cx| {
+        let raw = url.as_ref();
+        if !is_safe_link_target(raw) {
+            return;
         }
-        if line[i..].starts_with("**")
-            && let Some(end_rel) = line[i + 2..].find("**")
-        {
-            if i > plain_start {
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .child(line[plain_start..i].to_owned()),
-                );
-            }
-            let bold_text = &line[i + 2..i + 2 + end_rel];
-            row = row.child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child(bold_text.to_owned()),
-            );
-            i = i + 2 + end_rel + 2;
-            plain_start = i;
-            continue;
+        if matches!(
+            extract_scheme(raw).as_deref(),
+            Some("http" | "https" | "mailto")
+        ) {
+            open_external_link(raw, ExternalLinkSource::Terminal, window, cx);
         }
-        i += line[i..].chars().next().map_or(1, char::len_utf8);
-    }
-    if plain_start < line.len() {
-        row = row.child(
-            div()
-                .text_sm()
-                .text_color(theme.foreground)
-                .child(line[plain_start..].to_owned()),
-        );
-    }
-    row.into_any_element()
+    })
+    .link_tooltip(|url, window, cx| {
+        gpui_kit::component::tooltip::Tooltip::new(url.clone()).build(window, cx)
+    });
+    with_markdown_safety(view, MarkdownImagePolicy::BlockRemote).into_any_element()
 }
 
 fn format_elapsed_ms(ms: i64) -> String {
@@ -580,27 +358,6 @@ fn format_elapsed_ms(ms: i64) -> String {
     } else {
         format!("{}m{:02}s", secs / 60, secs % 60)
     }
-}
-
-fn render_status_pill(status: &str, theme: &gpui_kit::component::Theme) -> AnyElement {
-    let color = tone_color(Some(status), theme).unwrap_or(theme.muted_foreground);
-    let glyph = match status {
-        "running" => "●",
-        "queued" | "pending" => "○",
-        "done" | "ok" | "success" => "✓",
-        "failed" | "error" => "▲",
-        "stopped" => "■",
-        _ => "•",
-    };
-    div()
-        .px_1p5()
-        .py_px()
-        .rounded_sm()
-        .bg(color.opacity(0.14))
-        .text_xs()
-        .text_color(color)
-        .child(format!("{glyph} {status}"))
-        .into_any_element()
 }
 
 #[allow(clippy::only_used_in_recursion)]
@@ -651,7 +408,7 @@ pub(super) fn render_node(
                     .or_else(|| node.p.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                box_el = box_el.child(render_simple_markdown(text, theme));
+                box_el = box_el.child(render_tsp_markdown(surface_id, node, text, ctx));
             }
             box_el.into_any_element()
         }
@@ -702,74 +459,7 @@ pub(super) fn render_node(
             }
             row.into_any_element()
         }
-        "tabs" => {
-            let active_tab = node.p.get("active").and_then(Value::as_str);
-            let mut row = div()
-                .id(elem_id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .border_b_1()
-                .border_color(theme.border)
-                .pb_1();
-            if let Some(items) = node.p.get("items").and_then(Value::as_array) {
-                for item in items {
-                    let tab_id = item
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let label = item
-                        .get("label")
-                        .or_else(|| item.get("text"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(&tab_id)
-                        .to_owned();
-                    let is_active = active_tab == Some(tab_id.as_str());
-                    let sf = surface_id.to_owned();
-                    let nid = node.id.clone();
-                    let ev_sink = on_event.clone();
-                    let mut tab = div()
-                        .id(ElementId::Name(SharedString::from(format!(
-                            "tsp-tab-{surface_id}-{}-{tab_id}",
-                            node.id
-                        ))))
-                        .test_support()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_sm()
-                        .text_xs()
-                        .when(is_active, |d| {
-                            d.bg(theme.secondary)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                        })
-                        .when(!is_active, |d| d.text_color(theme.muted_foreground))
-                        .child(label);
-                    if controlling {
-                        tab = tab.on_mouse_down(MouseButton::Left, move |_, _, _| {
-                            ev_sink(
-                                sf.clone(),
-                                json!({
-                                    "ev": "select",
-                                    "sf": sf,
-                                    "id": nid,
-                                    "item": tab_id,
-                                }),
-                            );
-                        });
-                    }
-                    row = row.child(tab);
-                }
-            }
-            for child in &node.c {
-                if !is_node_hidden(child) {
-                    row = row.child(render_node(surface_id, child, ctx, cx));
-                }
-            }
-            row.into_any_element()
-        }
+        "tabs" => widgets::render_tabs(surface_id, elem_id, node, ctx, cx),
         "col" | "scroll" => {
             let gap = gap_length(node.p.get("gap").and_then(Value::as_str), rems(0.25).into());
             let is_composer = role == "omp.editor"
@@ -859,7 +549,7 @@ pub(super) fn render_node(
                 .get("head")
                 .or_else(|| node.p.get("title"))
                 .or_else(|| node.p.get("name"))
-                .and_then(|v| render_head_value(v, tone.unwrap_or(theme.foreground), theme));
+                .and_then(|v| render_head_value(v, tone.unwrap_or(theme.foreground), theme, cx));
             let status_str = node.p.get("status").and_then(Value::as_str);
 
             if head_el.is_some() || status_str.is_some() {
@@ -877,19 +567,17 @@ pub(super) fn render_node(
                     .gap_2();
                 let mut left = div().flex().flex_row().items_center().gap_1p5();
                 if collapsible {
-                    left = left.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(if collapsed { "▸" } else { "▾" }),
-                    );
+                    left = left.child(widgets::render_collapsible_chevron(
+                        collapsed,
+                        theme.muted_foreground,
+                    ));
                 }
                 if let Some(h) = head_el {
                     left = left.child(h);
                 }
                 hdr = hdr.child(left);
                 if let Some(st) = status_str {
-                    hdr = hdr.child(render_status_pill(st, theme));
+                    hdr = hdr.child(widgets::render_status_tag(st));
                 }
                 if collapsible && controlling {
                     let sf = surface_id.to_owned();
@@ -934,7 +622,7 @@ pub(super) fn render_node(
                 if let Some(foot) = node
                     .p
                     .get("foot")
-                    .and_then(|v| render_head_value(v, theme.muted_foreground, theme))
+                    .and_then(|v| render_head_value(v, theme.muted_foreground, theme, cx))
                 {
                     card = card.child(div().pt_1().child(foot));
                 }
@@ -945,12 +633,14 @@ pub(super) fn render_node(
             let large = role == "omp.welcome.wordmark";
             let color = tone_color(node.p.get("tone").and_then(Value::as_str), theme)
                 .unwrap_or(theme.foreground);
-            let mut el = div().id(elem_id).when(grow, |d| d.flex_1());
+            let mut el = div().id(elem_id).test_support().when(grow, |d| d.flex_1());
             el = wire_click_action(el, surface_id, node, ctx);
+            el = widgets::with_tooltip(el, node);
             if let Some(spans) = node.p.get("spans").and_then(Value::as_array)
                 && !spans.is_empty()
             {
-                el = el.child(render_spans_array(spans, color, large, theme));
+                el.child(render_spans_array(spans, color, large, theme, cx))
+                    .into_any_element()
             } else {
                 let text = node
                     .p
@@ -958,13 +648,13 @@ pub(super) fn render_node(
                     .or_else(|| node.p.get("label"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                el = el
-                    .when(large, |d| d.text_xl().font_weight(FontWeight::BOLD))
+                el.when(large, |d| d.text_xl().font_weight(FontWeight::BOLD))
                     .when(!large, |d| d.text_sm())
                     .text_color(color)
-                    .child(text.to_owned());
+                    .child(text.to_owned())
+                    .test_text(text.to_owned())
+                    .into_any_element()
             }
-            el.into_any_element()
         }
         "md" => {
             let text = node
@@ -976,80 +666,11 @@ pub(super) fn render_node(
             div()
                 .id(elem_id)
                 .w_full()
-                .child(render_simple_markdown(text, theme))
+                .child(render_tsp_markdown(surface_id, node, text, ctx))
                 .into_any_element()
         }
-        "code" => {
-            let lang = node
-                .p
-                .get("lang")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let text = node
-                .p
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut block = div()
-                .id(elem_id)
-                .w_full()
-                .p_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary.opacity(0.6))
-                .flex()
-                .flex_col()
-                .gap_1();
-            if !lang.is_empty() && lang != "text" {
-                block = block.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(lang.to_owned()),
-                );
-            }
-            block
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(text.to_owned()),
-                )
-                .into_any_element()
-        }
-        "diff" => {
-            let diff_text = node
-                .p
-                .get("text")
-                .or_else(|| node.p.get("diff"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut body = div()
-                .id(elem_id)
-                .w_full()
-                .p_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.secondary.opacity(0.4))
-                .flex()
-                .flex_col()
-                .text_xs();
-            for line in diff_text.lines().take(200) {
-                let color = if line.starts_with('+') && !line.starts_with("+++") {
-                    theme.success
-                } else if line.starts_with('-') && !line.starts_with("---") {
-                    theme.danger
-                } else if line.starts_with("@@") {
-                    theme.info
-                } else {
-                    theme.muted_foreground
-                };
-                body = body.child(div().text_color(color).child(line.to_owned()));
-            }
-            body.into_any_element()
-        }
+        "code" => super::code_view::render_code_block(elem_id, node, ctx, cx),
+        "diff" => super::code_view::render_diff_block(surface_id, elem_id, node, ctx, cx),
         "ansi" | "rows" => {
             let raw = if let Some(s) = node.p.get("text").and_then(Value::as_str) {
                 s.to_owned()
@@ -1136,77 +757,7 @@ pub(super) fn render_node(
             }
             box_el.into_any_element()
         }
-        "meter" | "progress" => {
-            let value = node
-                .p
-                .get("value")
-                .or_else(|| node.p.get("pct"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            let max = node.p.get("max").and_then(Value::as_f64).unwrap_or(1.0);
-            let frac = if max > 0.0 {
-                (value / max).clamp(0.0, 1.0) as f32
-            } else {
-                0.0
-            };
-            let warn_at = node
-                .p
-                .get("thresholds")
-                .and_then(|t| t.get("warn"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.75);
-            let bad_at = node
-                .p
-                .get("thresholds")
-                .and_then(|t| t.get("bad"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.9);
-            let bar_color = if f64::from(frac) >= bad_at {
-                theme.danger
-            } else if f64::from(frac) >= warn_at {
-                theme.warning
-            } else {
-                tone_color(node.p.get("tone").and_then(Value::as_str), theme)
-                    .unwrap_or(theme.primary)
-            };
-            let label = node
-                .p
-                .get("label")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let total = node
-                .p
-                .get("total")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-
-            let mut row = div()
-                .id(elem_id)
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .text_color(theme.muted_foreground);
-            row = wire_click_action(row, surface_id, node, ctx);
-            if !label.is_empty() {
-                row = row.child(div().child(label.to_owned()));
-            }
-            row = row.child(
-                div()
-                    .flex_1()
-                    .h_1()
-                    .rounded_sm()
-                    .bg(theme.border.opacity(0.6))
-                    .overflow_hidden()
-                    .child(div().h_full().w(relative(frac.max(0.01))).bg(bar_color)),
-            );
-            if !total.is_empty() {
-                row = row.child(div().child(total.to_owned()));
-            }
-            row.into_any_element()
-        }
+        "meter" | "progress" => widgets::render_progress_or_meter(surface_id, elem_id, node, ctx),
         "table" => {
             let cols = node
                 .p
@@ -1248,7 +799,7 @@ pub(super) fn render_node(
                         .get("head")
                         .or_else(|| col.get("label"))
                         .or_else(|| col.get("key"))
-                        .and_then(|v| render_head_value(v, theme.muted_foreground, theme))
+                        .and_then(|v| render_head_value(v, theme.muted_foreground, theme, cx))
                         .unwrap_or_else(|| div().into_any_element());
                     hdr = hdr.child(
                         div()
@@ -1280,7 +831,7 @@ pub(super) fn render_node(
                         let right = col.get("align").and_then(Value::as_str) == Some("right");
                         let cell_el = match cells_map.get(key) {
                             Some(Value::Array(spans)) => {
-                                render_spans_array(spans, theme.foreground, false, theme)
+                                render_spans_array(spans, theme.foreground, false, theme, cx)
                             }
                             Some(Value::String(s)) => div().child(s.clone()).into_any_element(),
                             Some(Value::Null) | None => div().into_any_element(),
@@ -1308,50 +859,7 @@ pub(super) fn render_node(
             }
             tbl.into_any_element()
         }
-        "kv" => {
-            let items = node
-                .p
-                .get("items")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let mut col = div()
-                .id(elem_id)
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .text_xs();
-            for item in items {
-                let k = item
-                    .get("k")
-                    .or_else(|| item.get("key"))
-                    .or_else(|| item.get("label"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let v = item
-                    .get("v")
-                    .or_else(|| item.get("val"))
-                    .or_else(|| item.get("value"))
-                    .map(|val| match val {
-                        Value::String(s) => s.clone(),
-                        Value::Null => String::new(),
-                        other => other.to_string(),
-                    })
-                    .unwrap_or_default();
-                col = col.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_color(theme.muted_foreground).child(k.to_owned()))
-                        .child(div().text_color(theme.foreground).child(v)),
-                );
-            }
-            col.into_any_element()
-        }
+        "kv" => widgets::render_kv(elem_id, node, ctx, cx),
         "stats" => {
             let items = node
                 .p
@@ -1407,21 +915,7 @@ pub(super) fn render_node(
             }
             row.into_any_element()
         }
-        "icon" => {
-            let name = node
-                .p
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let color = tone_color(node.p.get("tone").and_then(Value::as_str), theme)
-                .unwrap_or(theme.muted_foreground);
-            let el = div()
-                .id(elem_id)
-                .text_xs()
-                .text_color(color)
-                .child(icon_glyph(name));
-            wire_click_action(el, surface_id, node, ctx).into_any_element()
-        }
+        "icon" => widgets::render_named_icon(surface_id, elem_id, node, ctx),
         "image" => {
             if node.p.get("builtin").and_then(Value::as_str) == Some("omp") {
                 return div()
@@ -1457,42 +951,8 @@ pub(super) fn render_node(
                 .child(alt.to_owned())
                 .into_any_element()
         }
-        "effort" => {
-            let level = node.p.get("level").and_then(Value::as_str).unwrap_or("med");
-            let glyph = match level {
-                "off" | "none" => "○",
-                "low" => "◔",
-                "medium" | "med" => "◑",
-                "high" => "◕",
-                "max" | "xhigh" => "●",
-                _ => "◈",
-            };
-            let el = div()
-                .id(elem_id)
-                .text_xs()
-                .text_color(theme.primary)
-                .child(glyph);
-            wire_click_action(el, surface_id, node, ctx).into_any_element()
-        }
-        "spinner" | "shimmer" => {
-            let text = node
-                .p
-                .get("text")
-                .or_else(|| node.p.get("label"))
-                .and_then(Value::as_str)
-                .unwrap_or("Working…");
-            div()
-                .id(elem_id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(theme.primary)
-                .child("⠋")
-                .child(text.to_owned())
-                .into_any_element()
-        }
+        "effort" => widgets::render_effort(surface_id, elem_id, node, ctx),
+        "spinner" | "shimmer" => widgets::render_spinner_or_shimmer(elem_id, node, ctx),
         "elapsed" => {
             let age = node.p.get("age").and_then(Value::as_i64).unwrap_or(0);
             div()
@@ -1502,55 +962,8 @@ pub(super) fn render_node(
                 .child(format_elapsed_ms(age))
                 .into_any_element()
         }
-        "kbd" => {
-            let keys: Vec<String> = node
-                .p
-                .get("keys")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(format_kbd_key)
-                        .collect()
-                })
-                .filter(|v: &Vec<String>| !v.is_empty())
-                .unwrap_or_else(|| {
-                    let fallback = node
-                        .p
-                        .get("text")
-                        .or_else(|| node.p.get("label"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    if fallback.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![fallback.to_owned()]
-                    }
-                });
-            let mut row = div().id(elem_id).flex().flex_row().items_center().gap_1();
-            row = wire_click_action(row, surface_id, node, ctx);
-            for key in keys {
-                row = row.child(
-                    div()
-                        .px_1p5()
-                        .py_px()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(key),
-                );
-            }
-            row.into_any_element()
-        }
-        "rule" => div()
-            .id(elem_id)
-            .w_full()
-            .h_px()
-            .bg(theme.border)
-            .into_any_element(),
+        "kbd" => widgets::render_kbd(surface_id, elem_id, node, ctx, cx),
+        "rule" => widgets::render_rule(elem_id),
         "spacer" => {
             let h = gap_length(node.p.get("size").and_then(Value::as_str), rems(0.5).into());
             div().id(elem_id).h(h).into_any_element()
@@ -1632,68 +1045,8 @@ pub(super) fn render_node(
             }
             row.into_any_element()
         }
-        "toast" => {
-            let tone =
-                tone_color(node.p.get("tone").and_then(Value::as_str), theme).unwrap_or(theme.info);
-            let text = node
-                .p
-                .get("text")
-                .or_else(|| node.p.get("head"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut banner = div()
-                .id(elem_id)
-                .w_full()
-                .px_3()
-                .py_1p5()
-                .rounded_md()
-                .border_1()
-                .border_color(tone.opacity(0.6))
-                .bg(tone.opacity(0.1))
-                .text_xs()
-                .text_color(theme.foreground);
-            if !text.is_empty() {
-                banner = banner.child(text.to_owned());
-            }
-            for child in &node.c {
-                if !is_node_hidden(child) {
-                    banner = banner.child(render_node(surface_id, child, ctx, cx));
-                }
-            }
-            banner.into_any_element()
-        }
-        "badge" | "seg" => {
-            let text = node
-                .p
-                .get("text")
-                .or_else(|| node.p.get("label"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let icon = node.p.get("icon").and_then(Value::as_str);
-            let tone = tone_color(node.p.get("tone").and_then(Value::as_str), theme);
-            let mut el = div()
-                .id(elem_id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_1p5()
-                .py_px()
-                .rounded_sm()
-                .border_1()
-                .border_color(tone.map_or(theme.border, |c| c.opacity(0.5)))
-                .when_some(tone, |d, c| d.bg(c.opacity(0.12)))
-                .text_xs()
-                .text_color(tone.unwrap_or(theme.foreground));
-            el = wire_click_action(el, surface_id, node, ctx);
-            if let Some(ic) = icon {
-                el = el.child(icon_glyph(ic));
-            }
-            if !text.is_empty() {
-                el = el.child(text.to_owned());
-            }
-            el.into_any_element()
-        }
+        "toast" => widgets::render_toast(surface_id, elem_id, node, ctx, cx),
+        "badge" | "seg" => widgets::render_badge_or_seg(surface_id, elem_id, node, ctx, cx),
         "el" => {
             let tag = node.p.get("tag").and_then(Value::as_str).unwrap_or("div");
             match tag {
@@ -1715,76 +1068,7 @@ pub(super) fn render_node(
                     }
                     btn.into_any_element()
                 }
-                "input" => {
-                    let ty = node.p.get("type").and_then(Value::as_str).unwrap_or("text");
-                    let checked = node
-                        .p
-                        .get("checked")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let val = node
-                        .p
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned();
-                    let name = node
-                        .p
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let sf = surface_id.to_owned();
-                    let nid = node.id.clone();
-                    let glyph = match ty {
-                        "radio" => {
-                            if checked {
-                                "◉"
-                            } else {
-                                "○"
-                            }
-                        }
-                        "checkbox" => {
-                            if checked {
-                                "☑"
-                            } else {
-                                "☐"
-                            }
-                        }
-                        _ => "",
-                    };
-                    let mut el = div()
-                        .id(elem_id)
-                        .test_support()
-                        .text_sm()
-                        .text_color(if checked {
-                            theme.primary
-                        } else {
-                            theme.foreground
-                        })
-                        .child(if glyph.is_empty() {
-                            val.clone()
-                        } else {
-                            glyph.to_owned()
-                        });
-                    if controlling && matches!(ty, "radio" | "checkbox") {
-                        el = el.on_mouse_down(MouseButton::Left, move |_, _, _| {
-                            let mut payload = json!({
-                                "ev": "change",
-                                "sf": sf,
-                                "id": nid,
-                                "value": val,
-                                "checked": !checked,
-                            });
-                            if let Some(ref n) = name
-                                && let Some(obj) = payload.as_object_mut()
-                            {
-                                obj.insert("name".into(), Value::String(n.clone()));
-                            }
-                            on_event(sf.clone(), payload);
-                        });
-                    }
-                    el.into_any_element()
-                }
+                "input" => widgets::render_el_input(surface_id, elem_id, node, ctx),
                 "tr" => {
                     let mut row = div()
                         .id(elem_id)
@@ -1847,12 +1131,7 @@ pub(super) fn render_node(
                     }
                     row.into_any_element()
                 }
-                "hr" => div()
-                    .id(elem_id)
-                    .w_full()
-                    .h_px()
-                    .bg(theme.border)
-                    .into_any_element(),
+                "hr" => widgets::render_rule(elem_id),
                 _ => {
                     let text = node
                         .p

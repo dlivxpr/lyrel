@@ -6,11 +6,13 @@
 //! three modes (`inline`, `screen`, `flow`) and three regions (`main`, `dock`,
 //! `layer`).
 
+mod code_view;
 mod patch;
 mod render;
 mod store;
 #[cfg(test)]
 mod tests;
+mod widgets;
 
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,

@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Entity};
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult, PatchApplyStatus};
 use lyrel_wire::push::SurfaceFrame;
@@ -12,6 +13,7 @@ use lyrel_workbench_editor::code_editor::markdown::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::code_view::{CachedDiffView, diff_fingerprint, diff_mode, parse_diff_files};
 use super::patch::{
     AstDiffSummaryCache, DraftConflictChecker, PatchCardState, PatchDispatchDecision,
 };
@@ -89,6 +91,7 @@ pub(crate) struct TspSurfaceStore {
     local_folds: BTreeMap<(String, String), bool>,
     patch_states: BTreeMap<(String, String), PatchCardState>,
     markdown_views: BTreeMap<(String, String), (String, Entity<MarkdownEditorState>)>,
+    diff_views: BTreeMap<(String, String), CachedDiffView>,
     ast_diffs: AstDiffSummaryCache,
 }
 
@@ -107,24 +110,75 @@ impl TspSurfaceStore {
             .unwrap_or(&PatchCardState::Idle)
     }
 
-    /// Ensures every `lyrel.markdown` node has a cached read-only `lyrel-markdown-editor` view.
-    pub(crate) fn prepare_markdown_views(&mut self, cx: &mut App) {
+    /// Ensures every `lyrel.markdown` node has a cached read-only `lyrel-markdown-editor`
+    /// view and every parseable `diff` node has a cached read-only `DiffState` bound to
+    /// the active highlight theme.
+    pub(crate) fn prepare_node_views(&mut self, cx: &mut App) {
+        let theme = cx.theme().highlight_theme.clone();
+        let Self {
+            surfaces,
+            markdown_views,
+            diff_views,
+            ..
+        } = self;
         let mut live_keys = HashSet::new();
-        for surface in self.surfaces.values() {
+        let mut live_diff_keys = HashSet::new();
+        let mut diff_nodes = Vec::new();
+        for surface in surfaces.values() {
             if surface.tombstone || surface.suspended {
                 continue;
             }
             for region in [&surface.main, &surface.dock, &surface.layer] {
-                collect_markdown_views(
-                    &surface.id,
-                    region,
-                    &mut self.markdown_views,
-                    &mut live_keys,
+                collect_markdown_views(&surface.id, region, markdown_views, &mut live_keys, cx);
+                collect_diff_nodes(&surface.id, region, &mut diff_nodes, &mut live_diff_keys);
+            }
+        }
+        markdown_views.retain(|k, _| live_keys.contains(k));
+        diff_views.retain(|k, _| live_diff_keys.contains(k));
+
+        for (surface_id, node_id, node) in diff_nodes {
+            let key = (surface_id.to_owned(), node_id.to_owned());
+            let fingerprint = diff_fingerprint(node);
+            let mode = diff_mode(node);
+            if let Some(cached) = diff_views.get_mut(&key) {
+                if cached.matches(fingerprint, &theme) && cached.state().read(cx).mode() == mode {
+                    continue;
+                }
+                let parsed = if cached.matches(fingerprint, &theme) {
+                    None
+                } else {
+                    parse_diff_files(node)
+                };
+                if cached.fingerprint_changed(fingerprint) && parsed.is_none() {
+                    diff_views.remove(&key);
+                    continue;
+                }
+                let rows = parsed.as_ref().map_or(cached.rows(), |(_, r)| *r);
+                cached.sync(
+                    fingerprint,
+                    parsed.map(|(files, _)| files),
+                    rows,
+                    mode,
+                    theme.clone(),
                     cx,
+                );
+            } else if let Some((files, rows)) = parse_diff_files(node) {
+                diff_views.insert(
+                    key,
+                    CachedDiffView::new(fingerprint, files, rows, mode, theme.clone(), cx),
                 );
             }
         }
-        self.markdown_views.retain(|k, _| live_keys.contains(k));
+    }
+
+    pub(super) fn diff_view(&self, surface_id: &str, node_id: &str) -> Option<&CachedDiffView> {
+        self.diff_views
+            .get(&(surface_id.to_owned(), node_id.to_owned()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn code_highlight_misses(&self) -> usize {
+        super::code_view::code_highlight_misses()
     }
 
     pub(super) fn markdown_view(
@@ -898,6 +952,23 @@ pub(crate) fn parse_safe_plugin_nodes(raw_nodes: &[Value]) -> Vec<RenderedNode> 
         .filter_map(|val| serde_json::from_value::<RenderedNode>(val.clone()).ok())
         .filter_map(filter_safe_node)
         .collect()
+}
+
+fn collect_diff_nodes<'a>(
+    surface_id: &'a str,
+    nodes: &'a [RenderedNode],
+    out: &mut Vec<(&'a str, &'a str, &'a RenderedNode)>,
+    live_keys: &mut HashSet<(String, String)>,
+) {
+    for node in nodes {
+        if node.k == "diff" {
+            live_keys.insert((surface_id.to_owned(), node.id.clone()));
+            out.push((surface_id, node.id.as_str(), node));
+        }
+        if !node.c.is_empty() {
+            collect_diff_nodes(surface_id, &node.c, out, live_keys);
+        }
+    }
 }
 
 fn collect_markdown_views(

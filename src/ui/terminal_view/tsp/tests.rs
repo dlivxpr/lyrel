@@ -256,7 +256,7 @@ fn renders_lyrel_ast_diff_and_lyrel_markdown_natively_and_intercepts_unsaved_dra
     });
 
     // 1. Prepare native `lyrel-markdown-editor` read-only view for `lyrel.markdown`.
-    cx.update(|cx| store.prepare_markdown_views(cx));
+    cx.update(|cx| store.prepare_node_views(cx));
     assert!(
         store.markdown_view("m4-sf", "md-1").is_some(),
         "lyrel.markdown must materialize a native lyrel-markdown-editor view"
@@ -857,7 +857,7 @@ fn standard_interactive_controls_dispatch_events_in_controlling_mode_only(cx: &m
         vcx.run_until_parked();
         vcx.update(|window, cx| {
             window.render_frame(cx);
-            window.click("tsp-tab-sf-tabs-1-t2", cx);
+            window.within("tsp-sf-tabs-1").click(1, cx);
             window.click("tsp-hdr-sf-sec-1", cx);
             window.click("tsp-sf-chk-1", cx);
             window.click("tsp-sf-row-1", cx);
@@ -915,6 +915,567 @@ fn standard_interactive_controls_dispatch_events_in_controlling_mode_only(cx: &m
             )
         );
     }
+}
+
+#[gpui_kit::test]
+fn standard_md_renders_rich_markdown_and_enforces_safety_filter(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{AppContext as _, MouseButton, VisualTestContext, point};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        cx.set_global(lyrel_ui_base::config::Config(
+            lyrel_foundation::core::config::Config::default(),
+        ));
+    });
+
+    let markdown = concat!(
+        "# Title\n\n",
+        "- item one\n- item two\n\n",
+        "> quoted wisdom\n\n",
+        "| Col A | Col B |\n| --- | --- |\n| cell 1 | cell 2 |\n\n",
+        "Inline `let x = 1;`.\n\n",
+        "[safe link](https://example.com/docs)\n\n",
+        "[bad link](javascript:alert(1))\n\n",
+        "```rust\nfn main() { println!(\"hi\"); }\n```\n\n",
+        "<script>alert(\"xss\")</script>\n\n",
+        "![tracker](https://evil.example/track.png)\n",
+    );
+
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [{
+                    "id": "md-1",
+                    "k": "md",
+                    "p": { "text": markdown }
+                }]
+            }
+        }),
+    });
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let painted = Arc::new(Mutex::new(Vec::new()));
+    let window = cx.add_window(|window, cx| {
+        let harness = cx.new(|_| SurfaceHarness {
+            store,
+            controlling: true,
+            events,
+            painted,
+        });
+        gpui_kit::component::Root::new(harness, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let painted_texts = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        test_support::texts(window)
+            .into_iter()
+            .map(|snap| (snap.text().to_owned(), snap.is_alternative(), snap.bounds()))
+            .collect::<Vec<_>>()
+    });
+
+    let all_text = painted_texts
+        .iter()
+        .map(|(t, _, _)| t.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Title",
+        "item one",
+        "item two",
+        "quoted wisdom",
+        "Col A",
+        "cell 2",
+        "let x = 1;",
+        "safe link",
+        "bad link",
+        "fn main()",
+    ] {
+        assert!(
+            all_text.contains(expected),
+            "expected standard md to render {expected:?}, got:\n{all_text}"
+        );
+    }
+    assert!(
+        all_text.contains("<script>alert(\"xss\")</script>"),
+        "unsafe HTML must be shown literally, got:\n{all_text}"
+    );
+    assert!(
+        !painted_texts.iter().any(|(_, alt, _)| *alt),
+        "remote images must be blocked, not painted as images or broken-image alt text"
+    );
+
+    let safe_bounds = painted_texts
+        .iter()
+        .find(|(t, _, _)| t.starts_with("safe link"))
+        .map(|(_, _, b)| *b)
+        .expect("safe link text painted");
+    let bad_bounds = painted_texts
+        .iter()
+        .find(|(t, _, _)| t.starts_with("bad link"))
+        .map(|(_, _, b)| *b)
+        .expect("neutralized link text painted");
+
+    vcx.update(|window, cx| {
+        let center = point(
+            safe_bounds.origin.x + gpui_kit::px(4.),
+            safe_bounds.origin.y + safe_bounds.size.height / 2.,
+        );
+        window.pointer_move(center, None, cx);
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://example.com/docs"),
+        "safe https link should open in the system browser"
+    );
+
+    vcx.update(|_window, cx| {
+        cx.set_global(lyrel_ui_base::config::Config(
+            lyrel_foundation::core::config::Config {
+                external_link_policy: lyrel_foundation::core::config::ExternalLinkPolicy::Always,
+                ..Default::default()
+            },
+        ))
+    });
+    vcx.update(|window, cx| {
+        let center = point(
+            bad_bounds.origin.x + gpui_kit::px(4.),
+            bad_bounds.origin.y + bad_bounds.size.height / 2.,
+        );
+        window.pointer_move(center, None, cx);
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://example.com/docs"),
+        "unsafe javascript: link must be neutralized and never opened"
+    );
+}
+
+#[gpui_kit::test]
+fn standard_code_and_diff_render_highlighted_and_strictly_read_only(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, VisualTestContext, accesskit::Role};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {
+                        "id": "code-1",
+                        "k": "code",
+                        "p": {
+                            "lang": "rust",
+                            "path": "src/main.rs",
+                            "numbers": true,
+                            "text": "fn main() {\n    let answer = 42;\n    println!(\"{answer}\");\n}\n"
+                        }
+                    },
+                    {
+                        "id": "diff-1",
+                        "k": "diff",
+                        "p": {
+                            "path": "src/lib.rs",
+                            "lang": "rust",
+                            "text": "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"old\");\n+    println!(\"new\");\n }\n"
+                        }
+                    },
+                    {
+                        "id": "diff-2",
+                        "k": "diff",
+                        "p": {
+                            "text": "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old_line\n+new_line\n"
+                        }
+                    }
+                ]
+            }
+        }),
+    });
+
+    cx.update(|cx| store.prepare_node_views(cx));
+    assert!(
+        store.diff_view("sf", "diff-1").is_some(),
+        "bare hunk diff must materialize a native DiffState"
+    );
+    assert!(
+        store.diff_view("sf", "diff-2").is_some(),
+        "unified diff with file headers must materialize a native DiffState"
+    );
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let painted = Arc::new(Mutex::new(Vec::new()));
+    let window = cx.add_window(|window, cx| {
+        let harness = cx.new(|_| SurfaceHarness {
+            store: store.clone(),
+            controlling: true,
+            events: events.clone(),
+            painted,
+        });
+        gpui_kit::component::Root::new(harness, window, cx)
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    let misses_after_first_frame = vcx.update(|window, cx| {
+        window.render_frame(cx);
+        store.code_highlight_misses()
+    });
+    let all_text = vcx.update(|window, cx| {
+        for _ in 0..4 {
+            window.render_frame(cx);
+        }
+        let snapshots = test_support::snapshots(window);
+        for id in ["tsp-sf-code-1", "tsp-sf-diff-1", "tsp-sf-diff-2"] {
+            let snap = window.find(id);
+            assert!(snap.bounds().size.height > px(0.), "{id} must have height");
+            let scoped: Vec<_> = snapshots
+                .iter()
+                .filter(|s| s.path().iter().any(|p| p == &gpui_kit::ElementId::from(id)))
+                .collect();
+            if id.starts_with("tsp-sf-diff-") {
+                assert!(
+                    scoped
+                        .iter()
+                        .any(|s| s.path().last() == Some(&gpui_kit::ElementId::from("diff-body"))),
+                    "{id} must render the native virtualized Diff body"
+                );
+            }
+            for descendant in scoped
+                .into_iter()
+                .filter(|s| s.role() == Some(Role::Button))
+            {
+                let label = format!(
+                    "{} {}",
+                    descendant.label().unwrap_or_default(),
+                    descendant.description().unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                for write_word in ["apply", "approve", "write", "resolve", "save"] {
+                    assert!(
+                        !label.contains(write_word),
+                        "standard TSP diff/code must not expose write/apply action {label:?}"
+                    );
+                }
+            }
+        }
+        let diff1 = store.diff_view("sf", "diff-1").unwrap().state().read(cx);
+        assert_eq!(diff1.files().len(), 1);
+        assert_eq!(diff1.files()[0].path().as_ref(), "src/lib.rs");
+        assert_eq!(
+            (diff1.files()[0].additions(), diff1.files()[0].deletions()),
+            (1, 1)
+        );
+        let diff2 = store.diff_view("sf", "diff-2").unwrap().state().read(cx);
+        assert_eq!(diff2.files()[0].path().as_ref(), "src/a.rs");
+        test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+
+    for expected in [
+        "src/main.rs",
+        "fn main()",
+        "let answer = 42;",
+        "println!(\"{answer}\");",
+    ] {
+        assert!(
+            all_text.contains(expected),
+            "expected highlighted code/diff to paint {expected:?}, got:\n{all_text}"
+        );
+    }
+    for forbidden in ["Apply Patch", "Approve", "Resolve conflict"] {
+        assert!(
+            !all_text.contains(forbidden),
+            "standard TSP diff must stay strictly read-only (found {forbidden:?})"
+        );
+    }
+    assert_eq!(
+        store.code_highlight_misses(),
+        misses_after_first_frame,
+        "repeated GPUI render passes must reuse cached syntax highlights"
+    );
+
+    vcx.update(|window, cx| {
+        window.click("tsp-sf-code-1", cx);
+        window.click("tsp-sf-diff-1", cx);
+        window.click("tsp-sf-diff-2", cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        events.lock().unwrap().is_empty(),
+        "read-only code/diff nodes must never emit SURFACE events"
+    );
+    assert_eq!(store.patch_state("sf", "diff-1"), &PatchCardState::Idle);
+}
+
+#[test]
+fn parse_tsp_diff_files_handles_all_tsp_diff_shapes() {
+    use super::code_view::parse_diff_files;
+
+    let node = |props: Value| RenderedNode {
+        id: "d".into(),
+        k: "diff".into(),
+        p: serde_json::from_value(props).unwrap(),
+        c: Vec::new(),
+    };
+
+    let (files, _) = parse_diff_files(&node(json!({
+        "path": "src/lib.rs",
+        "text": "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\n"
+    })))
+    .expect("full unified diff");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path().as_ref(), "src/lib.rs");
+
+    let (files, _) = parse_diff_files(&node(json!({
+        "text": "diff --git a/src/x.rs b/src/x.rs\nindex 111..222 100644\n--- a/src/x.rs\n+++ b/src/x.rs\n@@ -1 +1 @@\n-a\n+b\n"
+    })))
+    .expect("git diff");
+    assert_eq!(files.len(), 1);
+
+    let (files, _) = parse_diff_files(&node(json!({
+        "path": "src/bare.rs",
+        "text": "@@ -1,2 +1,2 @@\n-old\n+new\n"
+    })))
+    .expect("bare hunk");
+    assert_eq!(files[0].path().as_ref(), "src/bare.rs");
+
+    let (files, _) = parse_diff_files(&node(json!({
+        "path": "src/structured.rs",
+        "lang": "rust",
+        "hunks": [{ "oldStart": 3, "newStart": 3, "lines": ["-old", "+new"] }]
+    })))
+    .expect("structured hunks");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].language().as_ref(), "rust");
+
+    assert!(parse_diff_files(&node(json!({ "text": "not a diff at all" }))).is_none());
+}
+
+#[gpui_kit::test]
+fn native_display_components_render_in_light_and_dark_themes(cx: &mut TestAppContext) {
+    use gpui_kit::base::test_support;
+    use gpui_kit::component::{Theme, ThemeMode};
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {"id": "kbd-1", "k": "kbd", "p": {"keys": ["ctrl", "shift", "K"]}},
+                    {"id": "badge-1", "k": "badge", "p": {"text": "Stable", "tone": "success", "icon": "check"}},
+                    {"id": "badge-2", "k": "badge", "p": {"count": 7, "tone": "danger"}},
+                    {"id": "seg-1", "k": "seg", "p": {"text": "main", "icon": "git-branch"}},
+                    {"id": "pua-1", "k": "text", "p": {"spans": [{"t": "\u{E0A0}\u{F012C}", "s": "icon"}]}},
+                    {"id": "spin-1", "k": "spinner", "p": {"label": "Loading…"}},
+                    {"id": "shim-1", "k": "shimmer", "p": {"text": "Thinking…"}},
+                    {"id": "prog-1", "k": "progress", "p": {"value": 0.5, "label": "Halfway"}},
+                    {"id": "meter-1", "k": "meter", "p": {"value": 0.95, "max": 1.0, "label": "CPU", "total": "95%", "thresholds": {"warn": 0.75, "bad": 0.9}}},
+                    {"id": "toast-1", "k": "toast", "p": {"text": "Saved", "tone": "success"}},
+                    {"id": "icon-1", "k": "icon", "p": {"name": "lightbulb", "tone": "warning", "title": "Tip"}},
+                    {"id": "kv-1", "k": "kv", "p": {"items": [{"k": "Model", "v": "kimi"}, {"k": "Tokens", "v": "120"}]}},
+                    {"id": "chk-1", "k": "el", "p": {"tag": "input", "type": "checkbox", "checked": false, "value": "a", "name": "opts"}},
+                    {"id": "rad-1", "k": "el", "p": {"tag": "input", "type": "radio", "checked": true, "value": "r1", "name": "grp"}},
+                    {"id": "rad-2", "k": "el", "p": {"tag": "input", "type": "radio", "checked": false, "value": "r2", "name": "grp"}},
+                    {"id": "rule-1", "k": "rule", "p": {}}
+                ]
+            }
+        }),
+    });
+    cx.update(|cx| store.prepare_node_views(cx));
+
+    for dark in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let painted = Arc::new(Mutex::new(Vec::new()));
+        let window = cx.add_window(|window, cx| {
+            Theme::change(
+                if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                },
+                Some(window),
+                cx,
+            );
+            let harness = cx.new(|_| SurfaceHarness {
+                store: store.clone(),
+                controlling: true,
+                events: events.clone(),
+                painted,
+            });
+            gpui_kit::component::Root::new(harness, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.hover("tsp-sf-icon-1", cx);
+        });
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let popover_bg: gpui_kit::Background = cx.theme().tokens.popover.into();
+            assert!(
+                window
+                    .painted_quads()
+                    .iter()
+                    .any(|quad| quad.background == popover_bg),
+                "hovering an icon with `title` must paint the native Tooltip popover in dark={dark}"
+            );
+        });
+
+        let joined = vcx.update(|window, cx| {
+            use gpui_kit::ScrollDelta;
+            use gpui_kit::{point, px};
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(cx.theme().mode.is_dark(), dark);
+            let mut texts = Vec::new();
+            for id in [
+                "kbd-1", "badge-1", "badge-2", "seg-1", "pua-1", "spin-1", "shim-1", "prog-1",
+                "meter-1", "toast-1", "icon-1",
+            ] {
+                let snap = window.find(format!("tsp-sf-{id}"));
+                assert!(
+                    snap.visible(),
+                    "{id} must be visible above the fold in dark={dark}"
+                );
+            }
+            texts.extend(
+                test_support::texts(window)
+                    .into_iter()
+                    .map(|t| t.text().to_owned()),
+            );
+            window.scroll(
+                "tsp-sf-chk-1",
+                ScrollDelta::Pixels(point(px(0.), px(-400.))),
+                cx,
+            );
+            window.render_frame(cx);
+            for id in ["kv-1", "chk-1", "rad-1", "rad-2", "rule-1"] {
+                let snap = window.find(format!("tsp-sf-{id}"));
+                assert!(snap.visible(), "{id} must scroll into view in dark={dark}");
+            }
+            texts.extend(
+                test_support::texts(window)
+                    .into_iter()
+                    .map(|t| t.text().to_owned()),
+            );
+            texts.join("\n")
+        });
+
+        for expected in [
+            "Stable",
+            "main",
+            "\u{E0A0}\u{F012C}",
+            "Loading…",
+            "Thinking…",
+            "Halfway",
+            "CPU",
+            "95%",
+            "Saved",
+            "Model",
+            "kimi",
+            "Tokens",
+            "120",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "expected native widget text {expected:?} in dark={dark}, got:\n{joined}"
+            );
+        }
+        for hardcoded_glyph in ["💡", "📄", "📁", "🔒", "◉", "○", "☑", "☐", "⠋"] {
+            assert!(
+                !joined.contains(hardcoded_glyph),
+                "hand-rolled glyph {hardcoded_glyph} must not appear in dark={dark}"
+            );
+        }
+
+        vcx.update(|window, cx| {
+            window.click("tsp-sf-chk-1", cx);
+            window.click("tsp-sf-rad-2", cx);
+        });
+        vcx.run_until_parked();
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(_, ev)| ev["id"] == "chk-1" && ev["checked"] == true),
+            "native Checkbox must emit change event in dark={dark}: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(_, ev)| ev["id"] == "rad-2" && ev["checked"] == true),
+            "native Radio must emit change event in dark={dark}: {recorded:?}"
+        );
+    }
+}
+
+#[test]
+fn pua_icon_spans_prefer_nerd_font_and_fall_back_to_readable_unicode() {
+    use super::widgets::resolve_pua_icon_text;
+
+    // When the terminal font stack covers the PUA codepoints, keep the original glyphs.
+    let nerd = "\u{E0A0} main \u{F012C}";
+    assert_eq!(resolve_pua_icon_text(nerd, |_| true), nerd);
+
+    // When unavailable, degrade to readable Unicode without tofu boxes.
+    assert_eq!(resolve_pua_icon_text(nerd, |_| false), "⎇ main ✓");
+    assert_eq!(
+        resolve_pua_icon_text("\u{F0636}\u{F0312}\u{F067A}", |_| false),
+        "⇧⇥$"
+    );
+    assert_eq!(resolve_pua_icon_text("a\u{E999}b", |_| false), "ab");
+    assert_eq!(resolve_pua_icon_text("plain", |_| false), "plain");
 }
 
 fn rust_diff_open_frame(seq: u64, new_expr: &str) -> SurfaceFrame {

@@ -13,6 +13,7 @@ pub(crate) mod host_metrics;
 pub(crate) mod ime;
 pub(crate) mod insights;
 pub mod keymap;
+pub(crate) mod markdown_safety;
 pub(crate) mod motion;
 pub(crate) mod notification_history;
 pub(crate) mod palette;

@@ -1357,11 +1357,11 @@ impl TerminalView {
             Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
-                self.tsp.prepare_markdown_views(cx);
+                self.tsp.prepare_node_views(cx);
             }
             Event::SurfaceSnapshot(bytes) => {
                 self.tsp.apply_snapshot_bytes(&bytes);
-                self.tsp.prepare_markdown_views(cx);
+                self.tsp.prepare_node_views(cx);
             }
             Event::PatchApplied(result) => {
                 self.tsp.record_patch_result(result);
@@ -1857,6 +1857,7 @@ impl Render for TerminalView {
             self.search_input = Some(input);
             self._search_sub = Some(sub);
         }
+        self.tsp.prepare_node_views(cx);
         let owner = cx.weak_entity();
         let theme = cx.theme();
         let screen = self.live.as_ref().map(|(screen, _)| screen);
