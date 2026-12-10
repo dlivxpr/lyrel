@@ -1,19 +1,11 @@
 //! Read-only SQLite browsing on the owning Host.
 //!
-//! `lyrel-protocol` owns the wire values, the bounded-lifetime constants, the
-//! operation-scoped [`SqliteCancel`] and the [`SqliteEngine`] seam the Host
-//! trait speaks through; this crate owns the engine itself — the bundled-C
-//! `rusqlite` read view pool, the identifier-quoting query builder and the
-//! read-view tests. A full local Host gets [`SqliteService`] injected at
-//! construction; the protocol base Host without an engine reports
-//! `Unsupported` instead of pretending to browse.
+//! The engine lives in the standalone GUI-free `lyrel-sqlite` crate (one
+//! implementation shared by `lyrel-host` and `lyrel-runtime`, ADR-0016 §4);
+//! this module re-exports it so `lyrel_host::sqlite` keeps its historical
+//! surface. `lyrel-foundation` still owns the wire values, the
+//! bounded-lifetime constants and the [`SqliteEngine`] seam. `lyrel-host`
+//! keeps its own optional `rusqlite` edge solely for the conformance suite's
+//! fixture database writers; browsing itself never writes.
 
-pub use lyrel_foundation::host::sqlite::*;
-
-mod browser;
-mod service;
-
-pub use service::{SqliteLimits, SqliteService};
-
-#[cfg(test)]
-mod tests;
+pub use lyrel_sqlite::*;

@@ -741,7 +741,7 @@ test('anti-rot: classifier hardcoded paths exist in repo and dynamic DAG covers 
   const memberIds = new Set(metadata.workspace_members);
   const memberNames = metadata.packages.filter(p => memberIds.has(p.id)).map(p => p.name).sort();
   const reverseDeps = buildReverseDeps(repoRoot);
-  assert.equal(memberNames.length, 23);
+  assert.equal(memberNames.length, 24);
   assert.deepEqual(Object.keys(reverseDeps).sort(), memberNames);
   assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel'));
   assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel-host'));

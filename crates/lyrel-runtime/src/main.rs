@@ -17,7 +17,6 @@ mod resources;
 mod resume;
 mod saves;
 mod splitter;
-mod sqlite;
 mod ssh;
 mod store;
 mod streamed_save;

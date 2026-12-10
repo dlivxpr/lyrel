@@ -391,6 +391,27 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
         }
     }
     let _app_event_guard = AppEventGuard { runtime, id };
+    // SQLite read views this connection opened and still owns (#653). Every
+    // request below that names a view checks membership, and the guard retires
+    // whatever remains when the connection ends — a disconnect releases views
+    // immediately instead of waiting for the process-wide idle sweeper, and a
+    // panic in the loop cannot leak them.
+    struct SqliteViewGuard<'a> {
+        runtime: &'a Arc<Runtime>,
+        views: HashSet<u64>,
+    }
+    impl Drop for SqliteViewGuard<'_> {
+        fn drop(&mut self) {
+            for view in self.views.drain() {
+                self.runtime.host_rpc.close_sqlite_view(view);
+            }
+        }
+    }
+    let mut sqlite_guard = SqliteViewGuard {
+        runtime,
+        views: HashSet::new(),
+    };
+    let sqlite_views = &mut sqlite_guard.views;
     #[cfg(any(target_os = "linux", windows))]
     let mut next_lease_check = Instant::now();
     loop {
@@ -946,15 +967,56 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     bulk_bytes: None,
                                 });
                             } else {
-                                let (result, bulk) =
-                                    runtime.host_rpc.dispatch(req, &allowed_scopes);
-                                let bulk_bytes = bulk.as_ref().map(Vec::len);
-                                if let Some(data) = bulk
-                                    && !data.is_empty()
+                                // SQLite read views are owned per connection
+                                // (#653): a connection may only use or close a
+                                // view it opened itself.
+                                let sqlite_view_op = match &req {
+                                    lyrel_wire::host::HostRequest::SqliteColumns { view, .. }
+                                    | lyrel_wire::host::HostRequest::SqliteCount { view, .. }
+                                    | lyrel_wire::host::HostRequest::SqlitePage { view, .. }
+                                    | lyrel_wire::host::HostRequest::SqliteValue { view, .. }
+                                    | lyrel_wire::host::HostRequest::SqliteClose { view } => {
+                                        Some(*view)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(view) = sqlite_view_op
+                                    && !sqlite_views.contains(&view)
                                 {
-                                    bytes_download = Some(BytesDownload::new(data));
+                                    let error = lyrel_foundation::host::sqlite::stale_view(view);
+                                    reply = Some(Control::Host {
+                                        result: Err(lyrel_wire::push::HostRpcError::from_io(
+                                            &error,
+                                        )),
+                                        bulk_bytes: None,
+                                    });
+                                } else {
+                                    let was_close = sqlite_view_op.is_some()
+                                        && matches!(
+                                            req,
+                                            lyrel_wire::host::HostRequest::SqliteClose { .. }
+                                        );
+                                    let (result, bulk) =
+                                        runtime.host_rpc.dispatch(req, &allowed_scopes);
+                                    if let Ok(lyrel_wire::host::HostResponse::SqliteOpened(
+                                        opened,
+                                    )) = &result
+                                    {
+                                        sqlite_views.insert(opened.view);
+                                    }
+                                    if was_close && result.is_ok()
+                                        && let Some(view) = sqlite_view_op
+                                    {
+                                        sqlite_views.remove(&view);
+                                    }
+                                    let bulk_bytes = bulk.as_ref().map(Vec::len);
+                                    if let Some(data) = bulk
+                                        && !data.is_empty()
+                                    {
+                                        bytes_download = Some(BytesDownload::new(data));
+                                    }
+                                    reply = Some(Control::Host { result, bulk_bytes });
                                 }
-                                reply = Some(Control::Host { result, bulk_bytes });
                             }
                         }
                         Command::Request(request)

@@ -1,9 +1,9 @@
 //! OSC 7577 program resume protocol, per-pane token/MAC authentication,
 //! declarative TOML trust rules, and diagnostic redaction.
 //!
-//! This module is GPUI-free and pure value/policy logic so `lyrel-protocol`,
-//! `lyrel-core`, `lyrel-runtime`, and `lyrel-cli` share one authoritative
-//! contract without pulling PTY or Tokio dependencies into the protocol crate.
+//! This module is GPUI-free and pure value/policy logic so `lyrel-runtime`,
+//! `lyrel-host`, `lyrel-cli`, and the desktop crates share one authoritative
+//! contract without pulling PTY or Tokio dependencies into this crate.
 //!
 //! Security model:
 //! - The daemon mints a per-pane random secret token (`LYREL_RESUME_TOKEN`) and

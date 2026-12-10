@@ -1,12 +1,12 @@
 //! Shared machine-tree interface for daemon transactions and client projections.
 //!
-//! Implementations stay private: domain operations do not own effects, and only
-//! `lyrel-core`'s `MachineStore` coordinates authoritative acceptance,
+//! Implementations stay private: domain operations do not own effects, and
+//! only the desktop-side store coordinates authoritative acceptance,
 //! persistence, and publication.
 //!
 //! The values, the pure reducer ([`operations`]) and the instance paths live
-//! here; `lyrel-core::core::machine` re-exports them alongside the
-//! persistence-owning store.
+//! here; the persistence-owning store in the desktop shell consumes them
+//! through this module.
 
 mod layout;
 mod model;

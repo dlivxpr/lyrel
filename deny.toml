@@ -7,25 +7,13 @@ no-default-features = false
 [advisories]
 unmaintained = "workspace"
 ignore = [
-    # Pre-existing transitive advisories in the locked dependency tree; tracked
-    # separately from CI pipeline refactoring so new advisories still fail closed.
-    "RUSTSEC-2023-0071", # rsa Marvin Attack (via russh -> ssh-key)
+    # Transitive advisories with no patched release available (or upstream
+    # unmaintained); new advisories still fail closed. Patchable entries are
+    # resolved through Cargo.lock updates instead of living here (#653).
+    "RUSTSEC-2023-0071", # rsa Marvin Attack (via russh -> ssh-key); fix waits on an upstream russh/ssh-key release against stable rsa 0.10.0
     "RUSTSEC-2026-0192", # ttf-parser unmaintained (via gpui-kit / fontdb)
-    "RUSTSEC-2026-0258", # h2 unbounded empty DATA frames
-    "RUSTSEC-2026-0383", # webpki-roots distrusted emSign intermediates
-    "RUSTSEC-2026-0385", # non-constant-time mask generation / u128 comparisons
-    "RUSTSEC-2026-0387", # constant-time timing variability
-    "RUSTSEC-2026-0391", # zstd abandoned stream context reuse
-    "RUSTSEC-2026-0398", # ruzstd Seekable::decompress capacity
-    "RUSTSEC-2026-0403", # ruzstd legacy frame streaming decompression
-    "RUSTSEC-2026-0410", # wasm allocator shim
     "RUSTSEC-2026-0543", # chrono unmaintained (tracked for jiff/time migration)
     "RUSTSEC-2026-0555", # chrono-tz unmaintained (tracked for jiff/time migration)
-    "RUSTSEC-2026-0594", # private cookie nonces across fork
-    "RUSTSEC-2026-0620", # scalar multiplication AVX-512 backend
-    "RUSTSEC-2026-0649", # serde_json RawValue from Map validation
-    "RUSTSEC-2026-0650", # serde_json Value stack overflow
-    "RUSTSEC-2026-0659", # serde_json bool map key error UTF-8
 ]
 
 [licenses]

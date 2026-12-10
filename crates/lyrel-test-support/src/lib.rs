@@ -4,8 +4,8 @@
 //! synchronized-capture fixtures, the native-SSH acceptance fixture, and the
 //! `lyrel-graphics-fixture` process binary that used to be pulled across
 //! package boundaries with `include!` and `#[path]`. Everything here is
-//! GPUI-free so `lyrel-core`, `lyrel-runtime`, `lyrel-cli` and the root GUI
-//! crate can consume it through ordinary `[dev-dependencies]` imports.
+//! GPUI-free so `lyrel-runtime`, `lyrel-cli`, `lyrel-host`, and the desktop
+//! crates can consume it through ordinary `[dev-dependencies]` imports.
 
 pub mod fixture_identity;
 // The graphics-fixture process plumbing is consumed by desktop GUI consumer
@@ -19,6 +19,7 @@ pub mod mouse_pty;
 pub mod native_ssh;
 pub mod plaintext_pty;
 pub mod pty;
+pub mod sibling_bins;
 pub mod synchronized_capture;
 pub mod theme_pty;
 

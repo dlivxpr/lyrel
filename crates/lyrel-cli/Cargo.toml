@@ -36,6 +36,7 @@ clap = { version = "4", features = ["derive"] }
 libc = "0.2.191"
 
 [dev-dependencies]
+lyrel-test-support = { path = "../lyrel-test-support" }
 tempfile = "3"
 
 # The e2e harness puts its throwaway runtime in a Job Object wired to

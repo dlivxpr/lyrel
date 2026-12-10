@@ -1,0 +1,20 @@
+[package]
+name = "lyrel-sqlite"
+version.workspace = true
+edition.workspace = true
+description = "Standalone GUI-free read-only SQLite browsing engine (read-view pool, identifier-quoting query builder, paging) shared by lyrel-host and lyrel-runtime"
+repository = "https://github.com/dlivxpr/lyrel"
+license = "Apache-2.0 AND MIT"
+publish = false
+
+[dependencies]
+lyrel-foundation = { path = "../lyrel-foundation" }
+log.workspace = true
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks"] }
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
+
+[lints]
+workspace = true

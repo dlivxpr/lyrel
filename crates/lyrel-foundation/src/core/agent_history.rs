@@ -232,9 +232,8 @@ impl Roots {
     /// This computer's agents, under the current user's home.
     ///
     /// The base, store-free answer: configured launch commands and the
-    /// environment only. The full daemon/GUI host adds the live pane agent
-    /// scopes on top — that needs the `MachineStore`, which lives in
-    /// `lyrel-core` — via `lyrel_core::core::agent_history::local_roots`.
+    /// environment only. The full GUI host layers the live pane agent scopes
+    /// on top.
     pub fn local() -> std::io::Result<Self> {
         let home = home().ok_or_else(|| {
             std::io::Error::new(

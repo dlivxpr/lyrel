@@ -1,6 +1,6 @@
 //! Whole-host sampling owned by the daemon's native Host, not a terminal/GUI.
 //!
-//! The wire values live in `lyrel-protocol`; this crate owns the sampler and
+//! The wire values live in `lyrel-foundation`; this crate owns the sampler and
 //! injects it into the full local Host at construction. Requests share one
 //! sampler per server process. CPU, RAM, GPU and network counters are read
 //! on demand without a polling thread.
