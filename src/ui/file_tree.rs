@@ -465,8 +465,8 @@ impl FileTreePanel {
 }
 
 impl Render for FileTreePanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let hover_bg = cx
             .try_global::<lyrel_ui_base::presets::Surfaces>()
             .map(|s| gpui_kit::Hsla::from(gpui_kit::rgb(s.sidebar.hover)))
@@ -583,16 +583,16 @@ impl Render for FileTreePanel {
                             cx.notify();
                         }),
                     )
-                    .child(
-                        Icon::empty()
-                            .path(if self.root_expanded {
-                                "icons/chevron-down.svg"
-                            } else {
-                                "icons/chevron-right.svg"
-                            })
-                            .size(px(12.))
-                            .text_color(muted_fg),
-                    )
+                    .child({
+                        let root_disc = crate::ui::tree_disclosure::sample(
+                            format!("file-tree-root:{}", self.root.display()),
+                            self.root_expanded,
+                            self.rows.len(),
+                            window,
+                            cx,
+                        );
+                        crate::ui::tree_disclosure::chevron(root_disc.progress, px(12.), muted_fg)
+                    })
                     .child(
                         Icon::empty()
                             .path("icons/folder.svg")
@@ -690,15 +690,19 @@ impl Render for FileTreePanel {
                             }),
                         )
                         .child(if is_dir {
-                            Icon::empty()
-                                .path(if row.expanded {
-                                    "icons/chevron-down.svg"
-                                } else {
-                                    "icons/chevron-right.svg"
-                                })
-                                .size(px(12.))
-                                .text_color(muted_fg)
-                                .into_any_element()
+                            let dir_disc = crate::ui::tree_disclosure::sample(
+                                format!("file-tree-dir:{}", row.path.display()),
+                                row.expanded,
+                                10,
+                                window,
+                                cx,
+                            );
+                            crate::ui::tree_disclosure::chevron(
+                                dir_disc.progress,
+                                px(12.),
+                                muted_fg,
+                            )
+                            .into_any_element()
                         } else {
                             div().w(px(12.)).flex_shrink_0().into_any_element()
                         })

@@ -1,7 +1,9 @@
 //! Empty-state Home screen (`lyrel▌` + 5 interactive shortcut rows) matching `main` 1:1.
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
-use gpui_kit::{App, MouseButton, TestSupportExt as _, div, prelude::*, px, rems};
+use gpui_kit::{
+    AnimationExt as _, App, MouseButton, TestSupportExt as _, div, prelude::*, px, rems,
+};
 
 use lyrel_ui_base::actions::{
     NewTab, OpenSettings, ReopenClosedTab, TogglePalette, ToggleSwitcher,
@@ -170,7 +172,7 @@ pub(crate) fn render_home_screen(
         );
     }
 
-    v_flex()
+    let root = v_flex()
         .id("home-empty-screen")
         .test_support()
         .size_full()
@@ -188,6 +190,17 @@ pub(crate) fn render_home_screen(
             }
         })
         .child(logo)
-        .child(list)
-        .into_any_element()
+        .child(list);
+
+    if crate::ui::motion::is_reduced(cx) {
+        root.into_any_element()
+    } else {
+        let fade = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+            crate::ui::motion::TRANSITION_MS,
+            cx,
+        ))
+        .with_easing(gpui_kit::ease_out_quint());
+        root.with_animation("home-fade-in", fade, |el, delta| el.opacity(delta))
+            .into_any_element()
+    }
 }

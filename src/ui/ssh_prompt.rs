@@ -4,6 +4,7 @@
 //! Backed by `lyrel_host::ssh_verify::{SshAuthPrompt, SshAuthAnswer, VerifiedSshResult}`
 //! and `crate::core::keychain::CredentialStore`.
 
+use gpui_kit::AnimationExt as _;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -181,6 +182,7 @@ impl SshPromptModal {
 
     pub(crate) fn render(
         &self,
+        window: &Window,
         cx: &App,
         on_submit: impl Fn(&mut Window, &mut App) + 'static,
         on_cancel: impl Fn(&mut Window, &mut App) + 'static,
@@ -464,8 +466,8 @@ impl SshPromptModal {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
-            .child(
-                v_flex()
+            .child({
+                let card = v_flex()
                     .id("ssh-prompt-modal")
                     .w(px(460.))
                     .max_w(px(520.))
@@ -549,8 +551,19 @@ impl SshPromptModal {
                                         cb_submit(window, cx);
                                     }),
                             ),
-                    ),
-            )
+                    );
+                if crate::ui::motion::is_reduced(cx) {
+                    card.into_any_element()
+                } else {
+                    let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                    card.with_animation(
+                        "ssh-prompt-enter",
+                        crate::ui::motion::entrance(cx),
+                        move |el, delta| el.opacity(delta).mt(offset * (1.0 - delta)),
+                    )
+                    .into_any_element()
+                }
+            })
             .into_any_element()
     }
 }

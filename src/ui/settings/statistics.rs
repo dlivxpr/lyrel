@@ -1285,17 +1285,32 @@ impl SettingsView {
             );
             if expanded {
                 let description = detail(totals);
-                summary = summary.child(
-                    div()
-                        .id("statistics-summary-values")
-                        .text_size(fs(12.))
-                        .text_color(tk.k5)
-                        .role(gpui_kit::Role::Group)
-                        .aria_label(description.clone())
-                        .whitespace_normal()
-                        .child(description)
-                        .test_support(),
-                );
+                let detail_box = div()
+                    .id("statistics-summary-values")
+                    .text_size(fs(12.))
+                    .text_color(tk.k5)
+                    .role(gpui_kit::Role::Group)
+                    .aria_label(description.clone())
+                    .whitespace_normal()
+                    .child(description)
+                    .test_support();
+                let detail_el: AnyElement = if crate::ui::motion::is_reduced(cx) {
+                    detail_box.into_any_element()
+                } else {
+                    let offset =
+                        crate::ui::motion::rem_px(crate::ui::motion::CONTEXT_NUDGE, window);
+                    let anim = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                        crate::ui::motion::CARD_EXPAND_MS,
+                        cx,
+                    ))
+                    .with_easing(gpui_kit::ease_out_quint());
+                    detail_box
+                        .with_animation("stats-details-expand", anim, move |el, delta| {
+                            el.opacity(delta).mt(-offset * (1.0 - delta))
+                        })
+                        .into_any_element()
+                };
+                summary = summary.child(detail_el);
             }
         }
         summary.into_any_element()

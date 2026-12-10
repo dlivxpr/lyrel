@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::{AnimationExt as _, TestSupportExt as _};
 use gpui_kit::{
     AnyElement, App, Entity, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px,
     rems,
@@ -174,7 +174,8 @@ pub(crate) fn render_tab_sidebar<F, R>(
     tabs: &[SidebarTabItem],
     folded_groups: &std::collections::BTreeSet<String>,
     renaming: Option<(TabId, Entity<gpui_kit::component::input::InputState>)>,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
     on_command: F,
     on_resize_start: R,
 ) -> AnyElement
@@ -182,7 +183,7 @@ where
     F: Fn(TabContextCommand, &mut Window, &mut App) + 'static,
     R: Fn(f32, &mut Window, &mut App) + 'static,
 {
-    let theme = cx.theme();
+    let theme = cx.theme().clone();
     let surface = crate::ui::theme::rail_surface_color(cx);
     let hover_bg: gpui_kit::Hsla = cx
         .try_global::<lyrel_ui_base::presets::Surfaces>()
@@ -297,8 +298,18 @@ where
         let mut block = v_flex().w_full().gap(px(2.));
 
         let mut lifted_branch: Option<(String, u32, u32, usize)> = None;
+        let mut group_disclosure: Option<(String, crate::ui::tree_disclosure::DisclosureState)> =
+            None;
         if let Some(ref repo) = group_name {
             let folded = folded_groups.contains(repo);
+            let disclosure = crate::ui::tree_disclosure::sample(
+                format!("sidebar-group-fold:{repo}"),
+                !folded,
+                group_tabs.len(),
+                window,
+                cx,
+            );
+            group_disclosure = Some((repo.clone(), disclosure));
             // If every tab in this repo group shares the same branch, lift
             // branch + diff counts onto the group header just like `main`.
             let first_branch = group_tabs.iter().find_map(|t| t.git_branch.as_deref());
@@ -334,7 +345,10 @@ where
                 .text_size(rems(11. / 16.))
                 .text_color(theme.muted_foreground)
                 .font_features(crate::ui::theme::tabular_figures())
-                .hover(move |s| s.text_color(theme.foreground))
+                .hover({
+                    let hover_fg = theme.foreground;
+                    move |s| s.text_color(hover_fg)
+                })
                 .on_click(move |_, window, cx| {
                     on_fold(
                         TabContextCommand::ToggleGroupFold(repo_key.clone()),
@@ -400,11 +414,16 @@ where
             }
 
             block = block.child(header);
-            if folded {
+            if let Some((_, disc)) = group_disclosure
+                && !disc.show_children
+            {
                 list = list.child(block);
                 continue;
             }
         }
+
+        let mut rows_col = v_flex().w_full().gap(px(2.));
+        let mut rows_natural_h: f32 = 0.0;
 
         for tab in group_tabs {
             let idx = tab.index;
@@ -478,14 +497,53 @@ where
                     TabStatusKind::Done => theme.success,
                     TabStatusKind::Error => theme.danger,
                 };
-                div()
+                let dot = div()
                     .flex_none()
                     .size(px(6.))
                     .rounded_full()
                     .when(st == TabStatusKind::Waiting, |d| {
                         d.border_1().border_color(color)
                     })
-                    .when(st != TabStatusKind::Waiting, |d| d.bg(color))
+                    .when(st != TabStatusKind::Waiting, |d| d.bg(color));
+                if st == TabStatusKind::Waiting && !crate::ui::motion::is_reduced(cx) {
+                    let wake_anim =
+                        gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                            crate::ui::motion::AGENT_WAKE_MS,
+                            cx,
+                        ))
+                        .with_easing(gpui_kit::ease_out_quint());
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "sidebar-agent-wake-{:?}",
+                                    tab.id
+                                )))
+                                .absolute()
+                                .size(px(6.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(color)
+                                .with_animation(
+                                    SharedString::from(format!("agent-wake-ripple-{:?}", tab.id)),
+                                    wake_anim,
+                                    |el, delta| {
+                                        let sz = 6.0 + 10.0 * delta;
+                                        el.size(px(sz)).opacity((1.0 - delta).max(0.0) * 0.75)
+                                    },
+                                ),
+                        )
+                        .child(dot)
+                        .into_any_element()
+                } else {
+                    dot.into_any_element()
+                }
             });
 
             let tip_title = tab.full_title.clone();
@@ -597,6 +655,16 @@ where
             } else {
                 ROW_HEIGHT
             };
+            rows_natural_h += row_height + 2.0;
+
+            let active_alpha = gpui_kit::base::transition(
+                format!("sidebar-tab-active:{:?}", tab.id),
+                if is_active { 1.0_f32 } else { 0.0_f32 },
+                crate::ui::motion::transition(crate::ui::motion::TRANSITION_MS, cx),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
 
             let row = h_flex()
                 .id(("sidebar-tab", idx))
@@ -611,7 +679,9 @@ where
                 .items_center()
                 .rounded(lyrel_ui_base::rounding::ROW_RADIUS)
                 .cursor_pointer()
-                .when(is_active, |d| d.bg(selected_bg))
+                .when(active_alpha > 0.005, |d| {
+                    d.bg(selected_bg.opacity(selected_bg.a * active_alpha))
+                })
                 .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
                 .when(!is_renaming, |d| {
                     let muted_c = theme.muted_foreground;
@@ -756,7 +826,18 @@ where
                 })
                 .occlude(true);
 
-            block = block.child(row);
+            rows_col = rows_col.child(row);
+        }
+
+        if let Some((repo, disc)) = group_disclosure {
+            block = block.child(crate::ui::tree_disclosure::wrap_children(
+                SharedString::from(format!("sidebar-group-rows-{repo}")),
+                disc,
+                rows_natural_h,
+                rows_col,
+            ));
+        } else {
+            block = block.child(rows_col);
         }
 
         list = list.child(block);

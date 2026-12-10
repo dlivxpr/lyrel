@@ -4,11 +4,11 @@ use std::rc::Rc;
 
 use chrono::Datelike as _;
 use gpui_kit::Focusable as _;
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{AnimationExt as _, TestSupportExt as _};
 use gpui_kit::{
     App, BorrowAppContext as _, ClipboardItem, Context, ElementId, Entity, FontWeight, MouseButton,
     Render, SharedString, StatefulInteractiveElement as _, Subscription, Window, div, prelude::*,
@@ -610,8 +610,17 @@ impl SettingsView {
             .px(fs(12.))
             .gap(fs(1.))
             .overflow_y_scroll();
+        let transparent = cx.theme().transparent;
         for sec in SettingsSection::ALL {
             let active = self.section.nav_section() == sec;
+            let active_alpha = gpui_kit::base::transition(
+                format!("settings-nav-pill:{}", sec as usize),
+                if active { 1.0_f32 } else { 0.0_f32 },
+                crate::ui::motion::transition(crate::ui::motion::TRANSITION_MS, cx),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
             nav_list = nav_list.child(
                 h_flex()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -628,8 +637,12 @@ impl SettingsView {
                     .items_center()
                     .rounded(fs(7.))
                     .cursor_pointer()
-                    .when(active, |r| r.bg(rail_selected))
-                    .when(!active, |r| r.hover(move |s| s.bg(rail_hover)))
+                    .bg(if active_alpha > 0.005 {
+                        rail_selected.opacity(rail_selected.a * active_alpha)
+                    } else {
+                        transparent
+                    })
+                    .hover(move |s| s.bg(if active { rail_selected } else { rail_hover }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| this.set_section(sec, cx)),
@@ -862,6 +875,30 @@ impl Render for SettingsView {
                 .child(msg)
         });
 
+        let animated_page_body: gpui_kit::AnyElement = {
+            let section_body = div()
+                .id(("settings-section-body", self.section as usize))
+                .when(data_page, |d| d.size_full())
+                .when(!data_page, |d| d.w_full())
+                .child(page_body);
+            if crate::ui::motion::is_reduced(cx) {
+                section_body.into_any_element()
+            } else {
+                let fade = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                    crate::ui::motion::TRANSITION_MS,
+                    cx,
+                ))
+                .with_easing(gpui_kit::ease_out_quint());
+                section_body
+                    .with_animation(
+                        ("settings-section-fade", self.section as usize),
+                        fade,
+                        |el, delta| el.opacity(delta),
+                    )
+                    .into_any_element()
+            }
+        };
+
         let scroll = self.content_scroll.clone();
         let body = if data_page {
             v_flex()
@@ -881,7 +918,7 @@ impl Render for SettingsView {
                         .min_h_0()
                         .min_w_0()
                         .relative()
-                        .child(page_body),
+                        .child(animated_page_body),
                 )
                 .into_any_element()
         } else {
@@ -899,7 +936,7 @@ impl Render for SettingsView {
                             .gap(fs(40.))
                             .child(header)
                             .children(notice)
-                            .child(page_body),
+                            .child(animated_page_body),
                     ),
                 )
                 .into_any_element()

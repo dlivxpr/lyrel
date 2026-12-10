@@ -7,6 +7,8 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::AnimationExt as _;
+
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -94,6 +96,7 @@ impl WorktreePickerModal {
 
     pub(crate) fn render(
         &self,
+        window: &Window,
         cx: &App,
         on_action: impl Fn(WorktreePickerAction, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -344,8 +347,8 @@ impl WorktreePickerModal {
                 cx.stop_propagation();
                 cb_backdrop(WorktreePickerAction::Close, window, cx);
             })
-            .child(
-                v_flex()
+            .child({
+                let card = v_flex()
                     .id("worktree-picker-modal")
                     .w(px(520.))
                     .max_w(px(580.))
@@ -410,8 +413,19 @@ impl WorktreePickerModal {
                                     }),
                             ),
                         )
-                    }),
-            )
+                    });
+                if crate::ui::motion::is_reduced(cx) {
+                    card.into_any_element()
+                } else {
+                    let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                    card.with_animation(
+                        "worktree-picker-enter",
+                        crate::ui::motion::entrance(cx),
+                        move |el, delta| el.opacity(delta).mt(offset * (1.0 - delta)),
+                    )
+                    .into_any_element()
+                }
+            })
             .into_any_element()
     }
 }
