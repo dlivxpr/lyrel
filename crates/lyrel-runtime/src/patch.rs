@@ -13,8 +13,10 @@
 //! - Normalizes trailing dots/spaces per component when matching sensitive segments and
 //!   re-verifies the resolved canonical final path, so NTFS aliases (`.git.`, `.gitmodules.`)
 //!   cannot slip past confirmation (#650).
-//! - Hard-rejects NTFS alternate data streams (`:`) and 8.3 short-name components (`~`) as
-//!   `PatchApplyStatus::Invalid`, never overridable via secondary confirmation (#650).
+//! - Hard-rejects NTFS alternate data streams (`:`) and 8.3 short-name components (`~`) in
+//!   patch-author-controlled path components as `PatchApplyStatus::Invalid`, never overridable
+//!   via secondary confirmation; environment-owned ancestors of the workspace root (e.g. the
+//!   GH Actions `RUNNER~1` temp prefix) never veto a legal target (#650).
 //! - Anchors baseline reads and atomic writes with `O_NOFOLLOW` / reparse-point handle
 //!   verification so a concurrent symlink swap cannot redirect writes outside the workspace
 //!   or into `.git/` (#650).
@@ -345,10 +347,15 @@ impl Runtime {
             };
             // NTFS path aliases (#650 user stories 16-17 scope this to
             // Windows): alternate data streams and 8.3 short-name components
-            // are Invalid there; on Unix the same spellings are legal file
-            // names and stay untouched.
+            // in patch-author-controlled components are Invalid there; on
+            // Unix the same spellings are legal file names and stay untouched.
+            // Ancestors of the workspace root (e.g. the GH Actions `RUNNER~1`
+            // temp prefix) are environment-owned and never veto a legal
+            // target.
             #[cfg(windows)]
-            if let Some(violation) = windows_alias_violation(&normalized) {
+            if let Some(violation) =
+                windows_alias_violation(raw_path, &normalized, workspace_root_norm.as_deref())
+            {
                 return Ok(res.simple(
                     PatchApplyStatus::Invalid,
                     format!("invalid target path {}: {violation}", file.path),
@@ -718,7 +725,7 @@ mod anchored_io {
     #[cfg(unix)]
     mod imp {
         use std::ffi::CString;
-        use std::fs::File;
+        use std::fs::{self, File};
         use std::io::{self, Write as _};
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -818,7 +825,9 @@ mod anchored_io {
                 file.sync_all()?;
                 if let Some(perms) = preserve_permissions {
                     let mode = std::os::unix::fs::PermissionsExt::mode(perms);
-                    if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+                    // `PermissionsExt::mode` is `u32` on every Unix, while
+                    // `mode_t` is `u16` on macOS/*BSD and `u32` on Linux.
+                    if unsafe { libc::fchmod(file.as_raw_fd(), mode as libc::mode_t) } != 0 {
                         return Err(io::Error::last_os_error());
                     }
                 }
@@ -1298,9 +1307,28 @@ fn collect_sensitive_segment_reasons(
 /// (`:`) and 8.3 short-name components (`~` followed by a digit). Enforced
 /// only on Windows, where those spellings alias canonical names; Unix keeps
 /// them as legal file names (user stories 16-17).
+///
+/// Only components the patch author controls are inspected: a relative
+/// declared path is checked verbatim, while an absolute target is checked
+/// below the workspace root when it lies inside it and below its volume
+/// prefix otherwise. Environment-owned ancestors of the workspace root —
+/// such as the `RUNNER~1` 8.3 short name in the GitHub Actions temp
+/// directory — must not veto an otherwise legal target.
 #[cfg(windows)]
-fn windows_alias_violation(path: &Path) -> Option<&'static str> {
-    for comp in path.components() {
+fn windows_alias_violation(
+    declared: &Path,
+    normalized: &Path,
+    workspace_root: Option<&Path>,
+) -> Option<&'static str> {
+    let checked = if declared.is_absolute() {
+        match workspace_root.and_then(|root| strip_prefix_ci(normalized, root)) {
+            Some(rest) => rest,
+            None => normalized.to_path_buf(),
+        }
+    } else {
+        declared.to_path_buf()
+    };
+    for comp in checked.components() {
         let Component::Normal(s) = comp else {
             continue;
         };
@@ -1899,22 +1927,59 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
-    fn windows_alias_violation_rejects_ads_and_83_short_names() {
+    fn windows_alias_violation_scans_only_patch_author_components() {
+        let runner_root = Path::new(r"C:\Users\RUNNER~1\AppData\Local\Temp\ws");
+        let normalized = runner_root.join("src/main.rs");
+
+        // Relative declared paths are checked verbatim.
         assert!(
-            windows_alias_violation(Path::new("ws/.git/config:stream")).is_some(),
+            windows_alias_violation(
+                Path::new("ws/.git/config:stream"),
+                &normalized,
+                Some(runner_root),
+            )
+            .is_some(),
             "ADS via colon must be rejected"
         );
         assert!(
-            windows_alias_violation(Path::new("ws/PROGRA~1/tools.txt")).is_some(),
+            windows_alias_violation(
+                Path::new("ws/PROGRA~1/tools.txt"),
+                &normalized,
+                Some(runner_root),
+            )
+            .is_some(),
             "8.3 short-name component must be rejected"
         );
         assert!(
-            windows_alias_violation(Path::new("ws/backup~.txt")).is_none(),
+            windows_alias_violation(Path::new("ws/backup~.txt"), &normalized, Some(runner_root))
+                .is_none(),
             "tilde not followed by a digit is a legitimate name"
         );
         assert!(
-            windows_alias_violation(Path::new("ws/src/main.rs")).is_none(),
+            windows_alias_violation(Path::new("ws/src/main.rs"), &normalized, Some(runner_root))
+                .is_none(),
             "ordinary paths pass"
+        );
+
+        // Environment-owned 8.3 ancestors of the workspace root (the GitHub
+        // Actions `RUNNER~1` temp directory) must not veto a legal target.
+        assert!(
+            windows_alias_violation(Path::new("src/main.rs"), &normalized, Some(runner_root))
+                .is_none(),
+            "legal target below an 8.3-named ancestor of the root must pass"
+        );
+        assert!(
+            windows_alias_violation(&normalized, &normalized, Some(runner_root)).is_none(),
+            "absolute target inside the root is checked only below the root"
+        );
+        assert!(
+            windows_alias_violation(
+                Path::new(r"D:\PROGRA~1\tools.txt"),
+                Path::new(r"D:\PROGRA~1\tools.txt"),
+                Some(runner_root),
+            )
+            .is_some(),
+            "absolute target outside the root keeps full-component rejection"
         );
     }
 

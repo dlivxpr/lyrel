@@ -1276,6 +1276,79 @@ fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_w
     runtime.shutdown(&state);
 }
 
+/// #650 user story 16 rejects ADS/8.3 aliases only in components the patch
+/// author controls. The GitHub Actions Windows runner places `%TEMP%` under
+/// the `RUNNER~1` 8.3 short name, so a legal workspace root has an
+/// environment-owned `~1` ancestor there: such a patch must apply (CI run
+/// 48481749151 regression), while a `~N` component in the declared target
+/// stays a hard `Invalid`.
+#[test]
+#[cfg(windows)]
+fn patch_approval_ignores_env_owned_83_ancestors_but_still_rejects_declared_aliases() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    // Simulate the runner layout: the workspace root lives below an 8.3
+    // short-name directory the patch author does not control.
+    let workspace = sandbox.path().join("RUNNER~1").join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "root-alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-root-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: false,
+            })
+            .unwrap()
+    };
+
+    // Legal target: applies despite the RUNNER~1 ancestor of the root.
+    let legal = apply(&mut client, "src/main.rs", "legal");
+    assert_eq!(
+        legal.status,
+        PatchApplyStatus::Applied,
+        "legal patch must apply below a workspace root with an 8.3 ancestor: {}",
+        legal.message
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("src/main.rs")).unwrap(),
+        "legal\n"
+    );
+
+    // Malicious 8.3 component inside the declared target: still Invalid,
+    // even under a root whose own ancestors carry a short name.
+    let evil = apply(&mut client, "evil~1/out.txt", "evil");
+    assert_eq!(
+        evil.status,
+        PatchApplyStatus::Invalid,
+        "declared 8.3 short-name components must stay Invalid"
+    );
+    assert!(!workspace.join("evil~1").exists());
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
 /// #650 user stories 16-17 scope ADS/8.3/trailing-dot handling to Windows:
 /// on Unix those spellings are legal file names and must apply cleanly, while
 /// the canonical sensitive-path and symlink protections stay fully enforced.
