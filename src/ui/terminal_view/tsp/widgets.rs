@@ -618,20 +618,20 @@ pub(super) fn render_toast(
         .and_then(Value::as_str)
         .is_some_and(|sub| !sub.is_empty());
     let mut col = track_scroll_children(
-        div()
-            .id(elem_id)
-            .test_support()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(alert),
+        div(),
         surface_id,
         1 + usize::from(has_sub),
         &node.c,
         scroll_owner,
         ctx,
-    );
+    )
+    .id(elem_id)
+    .test_support()
+    .w_full()
+    .flex()
+    .flex_col()
+    .gap_1()
+    .child(alert);
     if let Some(sub) = node.p.get("sub").and_then(Value::as_str)
         && !sub.is_empty()
     {

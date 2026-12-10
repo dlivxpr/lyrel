@@ -4,6 +4,7 @@ use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    scroll::Scrollbar,
     text::{TextView, TextViewStyle},
 };
 use gpui_kit::{

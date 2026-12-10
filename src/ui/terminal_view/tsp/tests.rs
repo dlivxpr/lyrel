@@ -1392,6 +1392,9 @@ fn native_display_components_render_in_light_and_dark_themes(cx: &mut TestAppCon
         let joined = vcx.update(|window, cx| {
             use gpui_kit::ScrollDelta;
             use gpui_kit::{point, px};
+            store
+                .flow_scroll_handle()
+                .set_offset(point(px(0.0), px(0.0)));
             window.render_frame(cx);
             window.render_frame(cx);
             assert_eq!(cx.theme().mode.is_dark(), dark);
@@ -1412,7 +1415,7 @@ fn native_display_components_render_in_light_and_dark_themes(cx: &mut TestAppCon
                     .map(|t| t.text().to_owned()),
             );
             window.scroll(
-                "tsp-sf-chk-1",
+                "tsp-surfaces-root",
                 ScrollDelta::Pixels(point(px(0.), px(-400.))),
                 cx,
             );
