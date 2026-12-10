@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 use lyrel_client::{Client, PushClient, PushNotice, TerminalClient};
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
-use lyrel_wire::push::{Change, EventCursor, SurfaceFrame};
+use lyrel_wire::push::{Change, EventCursor, SurfaceEnvironment, SurfaceFrame};
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, DrainingConnection, Launch, ManagedSsh, ResourceContent, Row,
     Screen, Size, SshHost, Terminal, WriteOutcome,
@@ -190,6 +190,10 @@ pub(super) enum Command {
         surface_id: String,
         event: serde_json::Value,
     },
+    SyncEnvironment {
+        visible: bool,
+        environment: SurfaceEnvironment,
+    },
     RespondPtyConfirm {
         confirm_id: uuid::Uuid,
         approved: bool,
@@ -264,6 +268,7 @@ fn serve(
     publish(&mut client, updates, &mut previous, &painted, None)?;
     let mut next_frame = Instant::now();
     let mut pending = Some(client);
+    let mut last_environment: Option<(bool, SurfaceEnvironment)> = None;
     #[cfg(feature = "test-support")]
     let mut save = None;
     loop {
@@ -337,6 +342,16 @@ fn serve(
                     Command::SurfaceEvent { surface_id, event } => {
                         if let TerminalClient::Push(client) = client {
                             let _ = client.send_surface_event(surface_id, event);
+                        }
+                        continue;
+                    }
+                    Command::SyncEnvironment {
+                        visible,
+                        environment,
+                    } => {
+                        last_environment = Some((visible, environment));
+                        if let TerminalClient::Push(client) = client {
+                            let _ = client.set_surface_environment(visible, environment);
                         }
                         continue;
                     }
@@ -441,6 +456,11 @@ fn serve(
                         attach(client, terminal, size, &mut resume)?;
                         client.request(ClientRequest::TakeControl)?;
                         client.request(ClientRequest::Resize(size))?;
+                        if let (TerminalClient::Push(push), Some((visible, environment))) =
+                            (&mut *client, last_environment)
+                        {
+                            let _ = push.set_surface_environment(visible, environment);
+                        }
                         let _ = updates.send_blocking(Event::Opened(terminal));
                         previous = None;
                         publish(client, updates, &mut previous, &painted, None)?;
@@ -527,6 +547,11 @@ fn serve(
             }
             if let Ok(mut client) = route.connect(false, Some(terminal)).and_then(|mut client| {
                 attach(&mut client, terminal, size, &mut resume)?;
+                if let (TerminalClient::Push(push), Some((visible, environment))) =
+                    (&mut client, last_environment)
+                {
+                    let _ = push.set_surface_environment(visible, environment);
+                }
                 Ok(client)
             }) {
                 updates.send_blocking(Event::Reconnected)?;

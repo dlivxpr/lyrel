@@ -1215,6 +1215,7 @@ pub(crate) struct RoamingWorkspace {
     pending_terminal_ops: BTreeMap<BlockId, PendingTerminalBlock>,
     local: ClientLocalViewState,
     untitled_seq: usize,
+    workspace_visible: bool,
     zoomed_block: Option<BlockId>,
     pip_block: Option<BlockId>,
     revealed_header_block: Option<BlockId>,
@@ -1260,6 +1261,7 @@ impl RoamingWorkspace {
             pending_terminal_ops: BTreeMap::new(),
             local: ClientLocalViewState::default(),
             untitled_seq: 0,
+            workspace_visible: true,
             zoomed_block: None,
             pip_block: None,
             revealed_header_block: None,
@@ -1584,6 +1586,25 @@ impl RoamingWorkspace {
             }
         }
         cx.notify();
+    }
+
+    /// Marks whether this workspace's tab is the foreground tab in its window.
+    pub(crate) fn set_workspace_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.workspace_visible != visible {
+            self.workspace_visible = visible;
+            self.sync_terminal_visibility(cx);
+        }
+    }
+
+    fn sync_terminal_visibility(&mut self, cx: &mut Context<Self>) {
+        for (block_id, view) in &self.views {
+            if let BlockView::Terminal { view } = view {
+                let visible = self.workspace_visible
+                    && self.layout.root.is_some()
+                    && self.zoomed_block.is_none_or(|zoomed| zoomed == *block_id);
+                view.update(cx, |term, cx| term.set_pane_visible(visible, cx));
+            }
+        }
     }
 
     #[cfg(test)]
@@ -4963,6 +4984,7 @@ fn remove_block_from_node(node: LayoutNode, target: BlockId) -> Option<LayoutNod
 impl Render for RoamingWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_plugin_event_loop(window, cx);
+        self.sync_terminal_visibility(cx);
         let content = if let Some(zoomed) = self.zoomed_block
             && self.views.contains_key(&zoomed)
         {

@@ -49,6 +49,33 @@ pub struct TspStateSnapshot {
     pub settled_seq: u64,
     pub program_features: Vec<String>,
     pub revision: u64,
+    #[serde(default)]
+    pub environment: TspEnvironment,
+}
+
+/// Live terminal environment reported by the controlling window.
+///
+/// Defaults preserve the historical hardcoded handshake values so older
+/// clients that omit environment metadata keep working unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TspEnvironment {
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub dark: bool,
+    pub hour12: bool,
+    pub visible: bool,
+}
+
+impl Default for TspEnvironment {
+    fn default() -> Self {
+        Self {
+            cell_width: 8,
+            cell_height: 17,
+            dark: true,
+            hour12: false,
+            visible: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,6 +125,8 @@ pub struct TspEngine {
     settled_seq: u64,
     chunks: HashMap<String, ChunkBuffer>,
     visible_windows: HashSet<Uuid>,
+    environment: TspEnvironment,
+    environment_owner: Option<Uuid>,
     program_features: Vec<String>,
     revision: u64,
 }
@@ -127,9 +156,15 @@ impl TspEngine {
             settled_seq: 0,
             chunks: HashMap::new(),
             visible_windows: HashSet::new(),
+            environment: TspEnvironment::default(),
+            environment_owner: None,
             program_features: Vec::new(),
             revision: 0,
         }
+    }
+
+    pub fn environment(&self) -> TspEnvironment {
+        self.environment
     }
 
     pub fn framing(&self) -> ReverseFraming {
@@ -211,6 +246,7 @@ impl TspEngine {
             settled_seq: self.settled_seq,
             program_features: self.program_features.clone(),
             revision: self.revision,
+            environment: self.environment,
         }
     }
 
@@ -218,6 +254,8 @@ impl TspEngine {
         self.release_global(self.global_reserved);
         self.surfaces = state.surfaces;
         self.live_surface_id = state.live_surface_id;
+        self.environment = state.environment;
+        self.environment_owner = None;
         self.blobs.clear();
         self.blob_order.clear();
         self.blob_bytes = 0;
@@ -407,37 +445,173 @@ impl TspEngine {
         outcome.updates
     }
 
-    /// Encodes a `resize` event for the currently active listening surface.
-    pub fn encode_resize_event(&self, cols: u32) -> Option<Vec<u8>> {
-        let surface = self
-            .live_surface_id
-            .as_deref()
-            .and_then(|id| self.surfaces.get(id))
-            .filter(|s| s.open && s.listen && !s.tombstone)?;
-        Some(encode_event(
-            self.framing,
-            &json!({
-                "ev": "resize",
-                "sf": surface.id,
-                "cols": cols,
-                "cell": { "w": 8, "h": 17 },
-                "visible": !self.visible_windows.is_empty(),
-            }),
-        ))
+    /// Encodes a `resize` event for every open listening surface using the
+    /// live controller environment.
+    pub fn encode_resize_events(&self, cols: u32) -> Vec<Vec<u8>> {
+        self.encode_environment_events(cols, true, false, false)
     }
 
-    /// Updates visibility for an attached window. When all windows are detached
-    /// or hidden, `record_paint` will not emit `ev: ack`.
-    pub fn set_window_visibility(&mut self, window: Uuid, visible: bool) {
+    /// Updates visibility for an attached window without environment metadata
+    /// (legacy clients and initial attach).
+    ///
+    /// When no controller currently owns the environment, aggregate window
+    /// visibility is reflected in `ev: "visible"`. When all windows are
+    /// detached or hidden, `record_paint` will not emit `ev: "ack"`.
+    pub fn set_window_visibility(&mut self, window: Uuid, visible: bool) -> Vec<Vec<u8>> {
+        self.set_window_environment(window, false, visible, None, None, None, 0)
+    }
+
+    /// Applies a window visibility and environment report.
+    ///
+    /// Every attached window updates its own paint visibility so `record_paint`
+    /// can fall back to a visible read-only observer while the controller is
+    /// hidden. Only the controlling window (`is_controller`) may update the
+    /// shared `cell`, `dark`, `hour12`, and `visible` environment or trigger
+    /// `resize`, `theme`, and `visible` events.
+    pub fn set_window_environment(
+        &mut self,
+        window: Uuid,
+        is_controller: bool,
+        visible: bool,
+        cell: Option<(u32, u32)>,
+        dark: Option<bool>,
+        hour12: Option<bool>,
+        cols: u32,
+    ) -> Vec<Vec<u8>> {
         if visible {
             self.visible_windows.insert(window);
         } else {
             self.visible_windows.remove(&window);
         }
+
+        let claiming_ownership = is_controller && self.environment_owner != Some(window);
+        let owns_environment = is_controller || self.environment_owner == Some(window);
+        if is_controller {
+            self.environment_owner = Some(window);
+        }
+
+        let mut next = self.environment;
+        let mut resize_changed = false;
+        let mut theme_changed = false;
+        if owns_environment {
+            if let Some((w, h)) = cell
+                && w > 0
+                && h > 0
+                && (next.cell_width != w || next.cell_height != h)
+            {
+                next.cell_width = w;
+                next.cell_height = h;
+                resize_changed = true;
+            }
+            if let Some(h12) = hour12
+                && next.hour12 != h12
+            {
+                next.hour12 = h12;
+                resize_changed = true;
+            }
+            if let Some(d) = dark
+                && next.dark != d
+            {
+                next.dark = d;
+                theme_changed = true;
+            }
+            next.visible = visible;
+        } else if self.environment_owner.is_none() {
+            next.visible = !self.visible_windows.is_empty();
+        }
+
+        // A controller's first report is authoritative even when its `visible`
+        // value matches the earlier aggregate attach heuristic.
+        let visible_changed = claiming_ownership || next.visible != self.environment.visible;
+        self.environment = next;
+        if !resize_changed && !theme_changed && !visible_changed {
+            return Vec::new();
+        }
+        // Deliver metric and theme updates before `visible` so programs that
+        // redraw on show already observe the current cell size and appearance.
+        self.encode_environment_events(cols, resize_changed, theme_changed, visible_changed)
     }
 
-    pub fn detach_window(&mut self, window: Uuid) {
+    pub fn detach_window(&mut self, window: Uuid) -> Vec<Vec<u8>> {
         self.visible_windows.remove(&window);
+        if self.environment_owner == Some(window) {
+            self.environment_owner = None;
+        }
+        self.sync_unowned_visibility()
+    }
+
+    /// Releases environment ownership when control moves to another client
+    /// (or to no client). Until the new controller reports its environment,
+    /// aggregate window visibility applies so legacy controllers keep working.
+    pub fn set_controller(&mut self, controller: Option<Uuid>) -> Vec<Vec<u8>> {
+        if self.environment_owner.is_some() && self.environment_owner != controller {
+            self.environment_owner = None;
+        }
+        self.sync_unowned_visibility()
+    }
+
+    fn sync_unowned_visibility(&mut self) -> Vec<Vec<u8>> {
+        if self.environment_owner.is_some() {
+            return Vec::new();
+        }
+        let visible = !self.visible_windows.is_empty();
+        if self.environment.visible == visible {
+            return Vec::new();
+        }
+        self.environment.visible = visible;
+        self.encode_environment_events(0, false, false, true)
+    }
+
+    fn encode_environment_events(
+        &self,
+        cols: u32,
+        include_resize: bool,
+        include_theme: bool,
+        include_visible: bool,
+    ) -> Vec<Vec<u8>> {
+        let env = self.environment;
+        let mut events = Vec::new();
+        for surface in self
+            .surfaces
+            .values()
+            .filter(|s| s.open && s.listen && !s.tombstone)
+        {
+            if include_resize {
+                events.push(encode_event(
+                    self.framing,
+                    &json!({
+                        "ev": "resize",
+                        "sf": surface.id,
+                        "cols": cols,
+                        "cell": { "w": env.cell_width, "h": env.cell_height },
+                        "visible": env.visible,
+                        "dark": env.dark,
+                        "hour12": env.hour12,
+                    }),
+                ));
+            }
+            if include_theme {
+                events.push(encode_event(
+                    self.framing,
+                    &json!({
+                        "ev": "theme",
+                        "sf": surface.id,
+                        "dark": env.dark,
+                    }),
+                ));
+            }
+            if include_visible {
+                events.push(encode_event(
+                    self.framing,
+                    &json!({
+                        "ev": "visible",
+                        "sf": surface.id,
+                        "visible": env.visible,
+                    }),
+                ));
+            }
+        }
+        events
     }
 
     pub fn visible_window_count(&self) -> usize {
@@ -649,6 +823,7 @@ impl TspEngine {
                             .collect()
                     })
                     .unwrap_or_default();
+                let env = self.environment;
                 let reply = json!({
                     "r": "hello",
                     "v": PROTOCOL_VERSION,
@@ -659,9 +834,10 @@ impl TspEngine {
                     "apc": DEFAULT_APC_LIMIT,
                     "credits": DEFAULT_CREDITS,
                     "cols": cols,
-                    "cell": { "w": 8, "h": 17 },
-                    "dark": true,
-                    "hour12": false,
+                    "cell": { "w": env.cell_width, "h": env.cell_height },
+                    "dark": env.dark,
+                    "hour12": env.hour12,
+                    "visible": env.visible,
                 });
                 outcome.sync_reply = Some(encode_reply(self.framing, &reply));
             }
@@ -1503,5 +1679,239 @@ mod tests {
         assert_eq!(event["sf"], "lost-sf");
         assert_eq!(event["s"], 4);
         assert_eq!(event["msg"], "unknown surface lost-sf");
+    }
+
+    fn decode_reverse_events(bytes: &[u8]) -> Vec<Value> {
+        let text = std::str::from_utf8(bytes).unwrap();
+        let body = text
+            .strip_prefix("\x1b_tsp;e;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .expect("APC event framing");
+        vec![serde_json::from_str(body).unwrap()]
+    }
+
+    fn hello_body(engine: &mut TspEngine) -> Value {
+        let outcome = engine.handle_apc(br#"q;{"q":"hello","v":[1]}"#, 5, 100, Instant::now());
+        let reply = outcome.sync_reply.expect("hello reply");
+        let text = std::str::from_utf8(&reply).unwrap();
+        let json_str = text
+            .strip_prefix("\x1b_tsp;r;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .unwrap();
+        serde_json::from_str(json_str).unwrap()
+    }
+
+    #[test]
+    fn hello_and_resize_reflect_live_controller_environment_and_emit_transitions() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(
+            br#"o;{"id":"s1","mode":"inline","listen":true}"#,
+            1,
+            100,
+            now,
+        );
+
+        // Safe defaults before any controller reports environment metadata.
+        let initial = hello_body(&mut engine);
+        assert_eq!(initial["cell"], json!({"w": 8, "h": 17}));
+        assert_eq!(initial["dark"], true);
+        assert_eq!(initial["hour12"], false);
+        assert_eq!(initial["visible"], false);
+
+        let controller = Uuid::from_u128(1);
+        let events = engine.set_window_environment(
+            controller,
+            true,
+            true,
+            Some((11, 23)),
+            Some(false),
+            Some(true),
+            100,
+        );
+        assert_eq!(events.len(), 3, "expected resize + theme + visible");
+        let resize = decode_reverse_events(&events[0]).pop().unwrap();
+        assert_eq!(resize["ev"], "resize");
+        assert_eq!(resize["sf"], "s1");
+        assert_eq!(resize["cols"], 100);
+        assert_eq!(resize["cell"], json!({"w": 11, "h": 23}));
+        assert_eq!(resize["visible"], true);
+        assert_eq!(resize["dark"], false);
+        assert_eq!(resize["hour12"], true);
+        let theme = decode_reverse_events(&events[1]).pop().unwrap();
+        assert_eq!(theme, json!({"ev": "theme", "sf": "s1", "dark": false}));
+        let visible = decode_reverse_events(&events[2]).pop().unwrap();
+        assert_eq!(
+            visible,
+            json!({"ev": "visible", "sf": "s1", "visible": true})
+        );
+
+        // Unchanged environment is deduplicated.
+        assert!(
+            engine
+                .set_window_environment(
+                    controller,
+                    true,
+                    true,
+                    Some((11, 23)),
+                    Some(false),
+                    Some(true),
+                    100,
+                )
+                .is_empty()
+        );
+
+        // Subsequent hello replies and PTY resizes report the live environment.
+        let updated = hello_body(&mut engine);
+        assert_eq!(updated["cell"], json!({"w": 11, "h": 23}));
+        assert_eq!(updated["dark"], false);
+        assert_eq!(updated["hour12"], true);
+        assert_eq!(updated["visible"], true);
+
+        let resize_events = engine.encode_resize_events(132);
+        assert_eq!(resize_events.len(), 1);
+        let resized = decode_reverse_events(&resize_events[0]).pop().unwrap();
+        assert_eq!(resized["cols"], 132);
+        assert_eq!(resized["cell"], json!({"w": 11, "h": 23}));
+        assert_eq!(resized["visible"], true);
+
+        // Theme-only transition emits only `ev: theme`.
+        let theme_only =
+            engine.set_window_environment(controller, true, true, None, Some(true), None, 132);
+        assert_eq!(theme_only.len(), 1);
+        assert_eq!(
+            decode_reverse_events(&theme_only[0]).pop().unwrap(),
+            json!({"ev": "theme", "sf": "s1", "dark": true})
+        );
+
+        // Hiding the controlling window emits `ev: visible` and pauses ack.
+        let hidden = engine.set_window_environment(controller, true, false, None, None, None, 132);
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(
+            decode_reverse_events(&hidden[0]).pop().unwrap(),
+            json!({"ev": "visible", "sf": "s1", "visible": false})
+        );
+        assert!(
+            engine
+                .record_paint(controller, Some(controller), "s1", 1)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn read_only_observer_environment_is_ignored_but_paint_fallback_still_works() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(
+            br#"o;{"id":"s1","mode":"inline","listen":true}"#,
+            1,
+            80,
+            now,
+        );
+        engine.handle_apc(br#"f;{"sf":"s1","s":1,"ops":[]}"#, 1, 80, now);
+
+        let controller = Uuid::from_u128(1);
+        let observer = Uuid::from_u128(2);
+        engine.set_window_environment(
+            controller,
+            true,
+            false,
+            Some((10, 20)),
+            Some(false),
+            Some(true),
+            80,
+        );
+
+        // Observer reports conflicting cell/theme/hour12 while visible: none may override
+        // the controlling window's environment, and no spurious visible event fires.
+        let observer_events = engine.set_window_environment(
+            observer,
+            false,
+            true,
+            Some((30, 40)),
+            Some(true),
+            Some(false),
+            80,
+        );
+        assert!(observer_events.is_empty());
+        let env = engine.environment();
+        assert_eq!((env.cell_width, env.cell_height), (10, 20));
+        assert!(!env.dark);
+        assert!(env.hour12);
+        assert!(!env.visible, "controller is hidden, so pane stays hidden");
+
+        // Paint fallback still accepts the visible observer's DisplayPainted.
+        let ack = engine
+            .record_paint(observer, Some(controller), "s1", 1)
+            .expect("visible observer fallback ack");
+        assert!(std::str::from_utf8(&ack).unwrap().contains(r#""ev":"ack""#));
+
+        // Hiding the observer pauses its paint fallback too.
+        engine.set_window_environment(observer, false, false, None, None, None, 80);
+        engine.handle_apc(br#"f;{"sf":"s1","s":2,"ops":[]}"#, 1, 80, now);
+        assert!(
+            engine
+                .record_paint(observer, Some(controller), "s1", 2)
+                .is_none()
+        );
+
+        // Zero-sized cell metrics from a transient layout pass are ignored.
+        let zero_cell =
+            engine.set_window_environment(controller, true, true, Some((0, 0)), None, None, 80);
+        assert_eq!(zero_cell.len(), 1, "only visible flips back to true");
+        assert_eq!(
+            (
+                engine.environment().cell_width,
+                engine.environment().cell_height
+            ),
+            (10, 20)
+        );
+
+        // Control handoff to a legacy client releases ownership so aggregate
+        // window visibility applies again without clobbering last known theme/cell.
+        let handoff = engine.set_controller(Some(observer));
+        assert!(
+            handoff.is_empty(),
+            "controller is still visible, visibility unchanged"
+        );
+        let hidden = engine.set_window_visibility(controller, false);
+        assert_eq!(hidden.len(), 1, "last visible window hid");
+        assert!(!engine.environment().visible);
+        let shown = engine.set_window_visibility(observer, true);
+        assert_eq!(shown.len(), 1, "legacy observer window shown");
+        assert!(engine.environment().visible);
+        assert_eq!(engine.environment().cell_width, 10);
+        assert!(!engine.environment().dark);
+    }
+
+    #[test]
+    fn legacy_visibility_without_environment_uses_aggregate_visibility_and_safe_defaults() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(
+            br#"o;{"id":"s1","mode":"inline","listen":true}"#,
+            1,
+            80,
+            now,
+        );
+        let window = Uuid::from_u128(9);
+        let shown = engine.set_window_visibility(window, true);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(
+            decode_reverse_events(&shown[0]).pop().unwrap(),
+            json!({"ev": "visible", "sf": "s1", "visible": true})
+        );
+        let resize = engine.encode_resize_events(80);
+        let body = decode_reverse_events(&resize[0]).pop().unwrap();
+        assert_eq!(body["cell"], json!({"w": 8, "h": 17}));
+        assert_eq!(body["visible"], true);
+
+        let hidden = engine.detach_window(window);
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(
+            decode_reverse_events(&hidden[0]).pop().unwrap(),
+            json!({"ev": "visible", "sf": "s1", "visible": false})
+        );
+        assert!(!engine.environment().visible);
     }
 }

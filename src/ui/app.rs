@@ -5479,6 +5479,11 @@ impl Render for LyrelApp {
             &mut frame_budget,
             cx,
         );
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let visible = index == self.active_tab;
+            tab.roaming
+                .update(cx, |ws, cx| ws.set_workspace_visible(visible, cx));
+        }
         let center_body: AnyElement = if let Some(tab) = self.active_tab_ref() {
             tab.roaming.clone().into_any_element()
         } else {

@@ -648,7 +648,9 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 initial = Some(frame);
                                 if let Ok(handle) = runtime.terminal(attached.terminal) {
                                     let mut local = handle.lock().unwrap();
-                                    local.tsp.set_window_visibility(id, true);
+                                    for ev in local.tsp.set_window_visibility(id, true) {
+                                        let _ = local.write_pty_bytes(&ev);
+                                    }
                                     surface_cursor = local.surface_seq;
                                     for snapshot in local.tsp.all_snapshots() {
                                         known_surfaces.insert(snapshot.id.clone());
@@ -1102,8 +1104,24 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     }
                                 }
                             }
-                            SurfaceFrame::Visibility { visible } => {
-                                local.tsp.set_window_visibility(id, visible);
+                            SurfaceFrame::Visibility {
+                                visible,
+                                environment,
+                            } => {
+                                let is_controller = local.controller == Some(id);
+                                let cols = u32::from(local.grid.size.cols);
+                                let events = local.tsp.set_window_environment(
+                                    id,
+                                    is_controller,
+                                    visible,
+                                    environment.cell.map(|cell| (cell.w, cell.h)),
+                                    environment.dark,
+                                    environment.hour12,
+                                    cols,
+                                );
+                                for ev in events {
+                                    let _ = local.write_pty_bytes(&ev);
+                                }
                             }
                             SurfaceFrame::Ops { .. } | SurfaceFrame::SnapshotAvailable { .. } => {}
                         }

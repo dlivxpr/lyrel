@@ -1128,10 +1128,10 @@ impl Local {
             Event::Resize { serial, size, .. } => {
                 self.grid.resize(*size);
                 self.position.last_resize = *serial;
-                if self.tsp_enabled
-                    && let Some(ev) = self.tsp.encode_resize_event(u32::from(size.cols))
-                {
-                    self.pending.push((self.position.next_needed, ev));
+                if self.tsp_enabled {
+                    for ev in self.tsp.encode_resize_events(u32::from(size.cols)) {
+                        self.pending.push((self.position.next_needed, ev));
+                    }
                 }
             }
         }
@@ -1361,6 +1361,9 @@ impl Local {
             self.rev += 1;
             self.journal
                 .push(lyrel_wire::push::Change::Controller(controller));
+            for ev in self.tsp.set_controller(controller) {
+                let _ = self.write_pty_bytes(&ev);
+            }
         }
     }
 

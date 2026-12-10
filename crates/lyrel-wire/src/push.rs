@@ -557,6 +557,27 @@ pub struct Event {
     pub change: Change,
 }
 
+/// Terminal cell dimensions in pixels, reported by the controlling window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellSize {
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Optional live environment metadata reported alongside window visibility.
+///
+/// Every field is omitted on the wire when `None` so older runtimes and older
+/// clients interoperate unchanged (ADR-0006 / ADR-0015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SurfaceEnvironment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cell: Option<CellSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dark: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hour12: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SurfaceFrame {
@@ -575,6 +596,8 @@ pub enum SurfaceFrame {
     },
     Visibility {
         visible: bool,
+        #[serde(flatten)]
+        environment: SurfaceEnvironment,
     },
     SnapshotAvailable {
         surface_id: String,
@@ -726,5 +749,48 @@ mod tests {
             serde_json::to_vec(&Command::History(request)).unwrap(),
             json
         );
+    }
+
+    #[test]
+    fn surface_visibility_environment_fields_are_additive_and_backwards_compatible() {
+        // Older clients omit environment metadata entirely.
+        let legacy = br#"{"kind":"visibility","visible":true}"#;
+        let decoded: SurfaceFrame = serde_json::from_slice(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            SurfaceFrame::Visibility {
+                visible: true,
+                environment: SurfaceEnvironment::default(),
+            }
+        );
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), legacy);
+
+        // Older runtimes ignore unknown environment fields sent by newer clients.
+        let extended = br#"{"kind":"visibility","visible":false,"cell":{"w":11,"h":23},"dark":false,"hour12":true}"#;
+        let decoded: SurfaceFrame = serde_json::from_slice(extended).unwrap();
+        assert_eq!(
+            decoded,
+            SurfaceFrame::Visibility {
+                visible: false,
+                environment: SurfaceEnvironment {
+                    cell: Some(CellSize { w: 11, h: 23 }),
+                    dark: Some(false),
+                    hour12: Some(true),
+                },
+            }
+        );
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), extended);
+
+        // A legacy peer deserializing the extended payload ignores the new keys.
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum LegacySurfaceFrame {
+            Visibility { visible: bool },
+        }
+        let legacy_peer: LegacySurfaceFrame = serde_json::from_slice(extended).unwrap();
+        assert!(matches!(
+            legacy_peer,
+            LegacySurfaceFrame::Visibility { visible: false }
+        ));
     }
 }

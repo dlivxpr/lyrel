@@ -36,6 +36,7 @@ use lyrel_ui_base::actions::{
     FindNext, FindPrevious, JumpToNextPrompt, JumpToPreviousPrompt, SendBackTab, SendTab,
 };
 use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_wire::push::{CellSize, SurfaceEnvironment};
 use lyrel_wire::terminal::{
     Color as WireColor, DrainingConnection, Launch, Process, Row, Screen, Size, Terminal,
     TerminalModes, TerminalNotification, TerminalProgress, TerminalProgressState,
@@ -125,6 +126,12 @@ pub struct TerminalView {
     progress_percent: Option<u8>,
     last_notification_seq: u64,
     path_picker: Option<PathPickerState>,
+    window_visible: bool,
+    pane_visible: bool,
+    hour12: bool,
+    last_sent_environment: Option<(bool, SurfaceEnvironment)>,
+    _theme_sub: Subscription,
+    _visibility_sub: Subscription,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -192,6 +199,15 @@ impl TerminalView {
         .detach();
         cx.on_release(|view, cx| view.graphics.retire(None, cx))
             .detach();
+        let window_visible = window.is_visible();
+        let theme_sub = cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
+            this.sync_environment(cx);
+        });
+        let visibility_sub =
+            cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+                this.window_visible = visibility.is_visible();
+                this.sync_environment(cx);
+            });
         if matches!(route, Route::Local) {
             let bg = cx
                 .background_executor()
@@ -267,6 +283,55 @@ impl TerminalView {
             progress_percent: None,
             last_notification_seq: 0,
             path_picker: None,
+            window_visible,
+            pane_visible: true,
+            hour12: regional_hour12(),
+            last_sent_environment: None,
+            _theme_sub: theme_sub,
+            _visibility_sub: visibility_sub,
+        }
+    }
+
+    /// Updates whether this terminal's tab/pane is currently shown in the
+    /// workbench (inactive tabs and zoom-hidden splits are not visible).
+    pub(crate) fn set_pane_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.pane_visible != visible {
+            self.pane_visible = visible;
+            self.sync_environment(cx);
+        }
+    }
+
+    /// Pushes the controlling window's live environment (`cell`, `dark`,
+    /// `hour12`, `visible`) to the runtime whenever any component changes.
+    ///
+    /// Read-only observers also report `visible` so the runtime can pause
+    /// paint acks when every attached window is hidden; the runtime ignores
+    /// their `cell`/`dark`/`hour12` fields (ADR-0008).
+    fn sync_environment(&mut self, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        let environment = SurfaceEnvironment {
+            cell: Some(CellSize {
+                w: self.cell_size.width.as_f32().round().max(1.0) as u32,
+                h: self.cell_size.height.as_f32().round().max(1.0) as u32,
+            }),
+            dark: Some(cx.theme().mode.is_dark()),
+            hour12: Some(self.hour12),
+        };
+        let visible = self.window_visible && self.pane_visible;
+        if self.last_sent_environment == Some((visible, environment)) {
+            return;
+        }
+        if self
+            .commands
+            .try_send(Command::SyncEnvironment {
+                visible,
+                environment,
+            })
+            .is_ok()
+        {
+            self.last_sent_environment = Some((visible, environment));
         }
     }
 
@@ -727,6 +792,7 @@ impl TerminalView {
             cx.notify();
         }
         self.resize(metrics.size);
+        self.sync_environment(cx);
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -1180,6 +1246,7 @@ impl TerminalView {
                 let changed = self.identity != Some(terminal);
                 self.identity = Some(terminal);
                 self.connected = true;
+                self.sync_environment(cx);
                 if changed && let Some(handler) = self.on_opened.clone() {
                     handler(terminal, window, cx);
                 }
@@ -1233,6 +1300,7 @@ impl TerminalView {
                     self.deliver_osc_notification(screen.terminal.id, note, window, cx);
                 }
                 self.live = Some((screen, rows));
+                self.sync_environment(cx);
             }
             Event::Reliable(lyrel_wire::push::Change::Process(process), _) => {
                 if let Some((screen, _)) = &mut self.live {
@@ -1246,6 +1314,7 @@ impl TerminalView {
                         self.pending_pty_confirms.clear();
                     }
                 }
+                self.sync_environment(cx);
             }
             Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
                 self.deliver_program_status_transition(&status, window, cx);
@@ -1336,7 +1405,11 @@ impl TerminalView {
                     svc.clone().purge_disconnected();
                 }
             }
-            Event::Reconnected => self.error = None,
+            Event::Reconnected => {
+                self.error = None;
+                self.last_sent_environment = None;
+                self.sync_environment(cx);
+            }
         }
         cx.notify();
     }
@@ -1679,6 +1752,75 @@ fn message(en: &str, zh: &str) -> String {
     } else {
         en.into()
     }
+}
+
+/// Reads the OS regional short-time preference (`h:mm tt` vs `HH:mm`).
+/// Defaults to 24-hour (`false`) when the platform does not expose one.
+fn regional_hour12() -> bool {
+    static HOUR12: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        #[cfg(windows)]
+        {
+            windows_short_time_uses_hour12().unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    });
+    *HOUR12
+}
+
+#[cfg(windows)]
+fn windows_short_time_uses_hour12() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let subkey = wide("Control Panel\\International");
+    let value = wide("sShortTime");
+    let mut bytes: u32 = 0;
+    // SAFETY: null data pointer performs a sizing query on NUL-terminated UTF-16 names.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if rc != 0 || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut size = bytes;
+    // SAFETY: `buf` holds `size` bytes as reported by the sizing call.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let format = String::from_utf16_lossy(&buf[..len]);
+    Some(short_time_format_uses_hour12(&format))
+}
+
+/// Windows `sShortTime` uses uppercase `H` for 24-hour and lowercase `h`
+/// (usually with `tt` AM/PM designators) for 12-hour clocks.
+fn short_time_format_uses_hour12(format: &str) -> bool {
+    !format.contains('H') && (format.contains('h') || format.contains("tt"))
 }
 
 impl Render for TerminalView {
@@ -3337,7 +3479,7 @@ mod tests {
             block_id: Some(Uuid::new_v4()),
         };
 
-        let (view, cx_window) = cx.add_window_view(|_window, cx| TerminalView {
+        let (view, cx_window) = cx.add_window_view(|window, cx| TerminalView {
             focus: cx.focus_handle(),
             commands: commands_tx,
             identity: None,
@@ -3390,6 +3532,12 @@ mod tests {
             progress_percent: None,
             last_notification_seq: 0,
             path_picker: None,
+            window_visible: true,
+            pane_visible: true,
+            hour12: false,
+            last_sent_environment: None,
+            _theme_sub: cx.observe_global::<gpui_kit::component::Theme>(|_, _| {}),
+            _visibility_sub: cx.observe_window_visibility(window, |_, _, _, _| {}),
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.
@@ -3568,5 +3716,120 @@ mod tests {
                 assert!(!this.is_unread());
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_view_syncs_live_cell_theme_hour12_and_pane_window_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use lyrel_wire::push::CellSize;
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(32);
+        let (view, cx_window) = cx.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                Route::Local,
+                Err(anyhow::anyhow!("unit fixture")),
+                None,
+                14.0,
+                window,
+                cx,
+            );
+            view.commands = commands_tx;
+            view.connected = true;
+            view.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+            view
+        });
+        let window_handle = cx_window.update(|_, cx| cx.windows().first().copied().unwrap());
+        cx_window.run_until_parked();
+
+        // Drain initial layout/resize commands from the first frame, then take
+        // the latest environment sync from each subsequent transition.
+        let take_sync = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::SyncEnvironment {
+                        visible,
+                        environment,
+                    } => Some((visible, environment)),
+                    _ => None,
+                })
+                .last()
+                .expect("expected SyncEnvironment command")
+        };
+        let _ = take_sync(&commands_rx);
+
+        cx_window.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+                this.sync_environment(cx);
+            });
+        });
+        let (visible, initial) = take_sync(&commands_rx);
+        assert!(visible);
+        assert_eq!(initial.cell, Some(CellSize { w: 9, h: 19 }));
+        assert_eq!(
+            initial.dark,
+            Some(cx_window.update(|_, cx| cx.theme().mode.is_dark()))
+        );
+        assert_eq!(
+            initial.hour12,
+            Some(view.read_with(&*cx_window, |v, _| v.hour12))
+        );
+
+        // Identical environment reports are deduplicated.
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.sync_environment(cx)));
+        assert!(commands_rx.try_recv().is_err());
+
+        // Light/dark theme switches emit the updated `dark` flag.
+        let initial_dark = initial.dark.unwrap();
+        cx_window.update(|window, cx| {
+            Theme::change(
+                if initial_dark {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                },
+                Some(window),
+                cx,
+            );
+        });
+        let (_, themed) = take_sync(&commands_rx);
+        assert_eq!(themed.dark, Some(!initial_dark));
+        // Theme change re-rendered the grid, which re-measured the real font cell.
+        let measured_cell = themed.cell.expect("measured cell metrics");
+
+        // Pane hide/show transitions emit `visible` without losing metrics.
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.set_pane_visible(false, cx)));
+        let (visible, hidden_pane) = take_sync(&commands_rx);
+        assert!(!visible);
+        assert_eq!(hidden_pane.cell, Some(measured_cell));
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.set_pane_visible(true, cx)));
+        assert!(take_sync(&commands_rx).0);
+
+        // OS window minimize/occlusion hides the surface; restoring shows it again.
+        cx_window
+            .simulate_window_visibility_change(window_handle, gpui_kit::WindowVisibility::Hidden);
+        cx_window.run_until_parked();
+        assert!(!take_sync(&commands_rx).0);
+        cx_window
+            .simulate_window_visibility_change(window_handle, gpui_kit::WindowVisibility::Visible);
+        cx_window.run_until_parked();
+        assert!(take_sync(&commands_rx).0);
+
+        // Font/DPI cell changes propagate even when grid cols/rows stay unchanged.
+        cx_window.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.cell_size = gpui_kit::size(gpui_kit::px(12.0), gpui_kit::px(25.0));
+                this.sync_environment(cx);
+            });
+        });
+        let (_, resized) = take_sync(&commands_rx);
+        assert_eq!(resized.cell, Some(CellSize { w: 12, h: 25 }));
     }
 }

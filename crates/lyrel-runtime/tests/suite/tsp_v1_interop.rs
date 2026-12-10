@@ -8,7 +8,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lyrel_client::{PushClient, PushNotice};
-use lyrel_wire::push::SurfaceFrame;
+use lyrel_wire::push::{CellSize, SurfaceEnvironment, SurfaceFrame};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Size};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -423,6 +423,7 @@ fn settled_flow_eviction_leaves_tombstone_at_anchor_without_corrupting_terminal_
             break;
         }
     }
+
     let text = client.text();
     assert!(text.contains("BEFORE_FLOW_1"), "history corrupted: {text}");
     assert!(text.contains("BETWEEN_FLOWS"), "history corrupted: {text}");
@@ -645,4 +646,405 @@ fn ev_ack_pauses_when_detached_or_hidden_and_resumes_on_reattach_with_observer_f
 
     let _ = controller.request(ClientRequest::Close);
     runtime.shutdown(&state);
+}
+
+fn read_jsonl(path: &Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+#[derive(Default)]
+struct SurfaceWatch {
+    max_seq: u64,
+}
+
+fn pump_until(
+    label: &str,
+    client: &mut PushClient,
+    events_path: &Path,
+    watch: &mut SurfaceWatch,
+    timeout: Duration,
+    mut predicate: impl FnMut(&[Value], u64) -> bool,
+) -> Vec<Value> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let entries = read_jsonl(events_path);
+        if predicate(&entries, watch.max_seq) {
+            return entries;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out at {label} waiting for TSP environment events (max_seq={}); got: {entries:#?}",
+            watch.max_seq
+        );
+        match client.next(Duration::from_millis(30)) {
+            Ok(Some(PushNotice::Display { .. })) => {
+                let _ = client.acknowledge_display();
+            }
+            Ok(Some(PushNotice::Surface(
+                SurfaceFrame::Ops {
+                    surface_id, seq, ..
+                }
+                | SurfaceFrame::SnapshotAvailable {
+                    surface_id, seq, ..
+                },
+            ))) if surface_id == "env-sf" => {
+                watch.max_seq = watch.max_seq.max(seq);
+            }
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+}
+
+fn spawn_env_demo(
+    client: &mut PushClient,
+    out: &Path,
+    start: &Path,
+) -> lyrel_wire::terminal::Terminal {
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "env-events".into(),
+                out.to_string_lossy().into_owned(),
+                start.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+            size: Size { cols: 80, rows: 24 },
+        }))
+        .expect("open env-events terminal")
+    else {
+        panic!("expected Opened");
+    };
+    terminal
+}
+
+#[test]
+fn controller_environment_syncs_hello_resize_theme_and_visible_end_to_end() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state-env");
+    let out = sandbox.path().join("env.json");
+    let events_path = out.with_extension("events.jsonl");
+    let start = sandbox.path().join("env.start");
+    let runtime = TestRuntime::start(&state, &[]);
+
+    let mut controller = PushClient::connect(&state).unwrap();
+    let terminal = spawn_env_demo(&mut controller, &out, &start);
+    controller
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+    controller.request(ClientRequest::TakeControl).unwrap();
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // 1. Trigger `hello` before any controller environment metadata arrives:
+        //    the runtime must answer with backwards-compatible safe defaults.
+        std::fs::write(&start, b"go").unwrap();
+        let initial = wait_for_json(&out, Duration::from_secs(8));
+        assert_eq!(initial["connected"], true, "got: {initial}");
+        assert_eq!(initial["initial_cell_w"], json!(8.0), "default cell width");
+        assert_eq!(
+            initial["initial_cell_h"],
+            json!(17.0),
+            "default cell height"
+        );
+        assert_eq!(initial["initial_dark"], true, "default dark theme");
+        assert_eq!(initial["initial_hour12"], false, "default 24-hour clock");
+
+        // Frames 1 and 2 consume both credits; frame 3 waits for `ev: ack`.
+        let mut ctrl_watch = SurfaceWatch::default();
+        let mut obs_watch = SurfaceWatch::default();
+        pump_until(
+            "initial-frames",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |_, seq| seq >= 2,
+        );
+        assert_eq!(ctrl_watch.max_seq, 2, "frame 3 must wait for paint ack");
+
+        // 2. Controller reports its live cell metrics, light theme, and 12-hour clock.
+        controller
+            .set_surface_environment(
+                true,
+                SurfaceEnvironment {
+                    cell: Some(CellSize { w: 11, h: 23 }),
+                    dark: Some(false),
+                    hour12: Some(true),
+                },
+            )
+            .unwrap();
+        let entries = pump_until(
+            "controller-light-env",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter()
+                    .any(|e| e["event"]["ev"] == "resize" && e["event"]["cell"]["w"] == json!(11))
+                    && evs
+                        .iter()
+                        .any(|e| e["event"]["ev"] == "theme" && e["event"]["dark"] == false)
+                    && evs
+                        .iter()
+                        .any(|e| e["event"]["ev"] == "visible" && e["event"]["visible"] == true)
+            },
+        );
+        let resize = entries
+            .iter()
+            .find(|e| e["event"]["ev"] == "resize")
+            .expect("resize event");
+        assert_eq!(resize["event"]["sf"], "env-sf");
+        assert_eq!(resize["event"]["cell"], json!({"w": 11, "h": 23}));
+        assert_eq!(resize["event"]["visible"], true);
+        assert_eq!(resize["event"]["dark"], false);
+        assert_eq!(resize["event"]["hour12"], true);
+        assert_eq!(resize["caps_cell_w"], json!(11.0));
+        assert_eq!(resize["caps_cell_h"], json!(23.0));
+        let theme = entries
+            .iter()
+            .find(|e| e["event"]["ev"] == "theme")
+            .expect("theme event");
+        assert_eq!(
+            theme["caps_dark"], false,
+            "tern-sdk caps.dark updated by ev:theme"
+        );
+
+        // 3. A read-only observer tries to override cell, theme, and hour12: ignored.
+        let mut observer = PushClient::connect(&state).unwrap();
+        observer
+            .attach(terminal, Size { cols: 80, rows: 24 }, None)
+            .unwrap();
+        observer
+            .set_surface_environment(
+                true,
+                SurfaceEnvironment {
+                    cell: Some(CellSize { w: 44, h: 55 }),
+                    dark: Some(true),
+                    hour12: Some(false),
+                },
+            )
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let after_observer = read_jsonl(&events_path);
+        assert!(
+            !after_observer
+                .iter()
+                .any(|e| e["event"]["cell"]["w"] == json!(44)
+                    || (e["event"]["ev"] == "theme" && e["event"]["dark"] == true)),
+            "observer must not override controller environment: {after_observer:#?}"
+        );
+
+        // 4. Hidden controller cannot ack, even while an observer stays visible.
+        controller
+            .set_surface_environment(
+                false,
+                SurfaceEnvironment {
+                    cell: Some(CellSize { w: 11, h: 23 }),
+                    dark: Some(false),
+                    hour12: Some(true),
+                },
+            )
+            .unwrap();
+        pump_until(
+            "controller-hidden",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter()
+                    .any(|e| e["event"]["ev"] == "visible" && e["event"]["visible"] == false)
+            },
+        );
+        controller
+            .send_surface_paint_ack("env-sf".into(), 1)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            ctrl_watch.max_seq, 2,
+            "hidden controller must not release frame 3"
+        );
+
+        // Visible observer fallback still releases the paint ack and flushes frame 3.
+        observer.send_surface_paint_ack("env-sf".into(), 1).unwrap();
+        pump_until(
+            "observer-fallback-frame3",
+            &mut observer,
+            &events_path,
+            &mut obs_watch,
+            Duration::from_secs(5),
+            |_, seq| seq >= 3,
+        );
+
+        // Controller shows again with dark theme and new cell metrics.
+        controller
+            .set_surface_environment(
+                true,
+                SurfaceEnvironment {
+                    cell: Some(CellSize { w: 12, h: 24 }),
+                    dark: Some(true),
+                    hour12: Some(true),
+                },
+            )
+            .unwrap();
+        let entries = pump_until(
+            "controller-dark-env",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter().any(|e| {
+                    e["event"]["ev"] == "theme"
+                        && e["event"]["dark"] == true
+                        && e["caps_dark"] == true
+                }) && evs.iter().any(|e| {
+                    e["event"]["ev"] == "resize" && e["event"]["cell"] == json!({"w": 12, "h": 24})
+                })
+            },
+        );
+        assert_eq!(
+            entries.last().unwrap()["caps_dark"],
+            true,
+            "observer visibility toggles must not clobber controller dark theme"
+        );
+
+        // All windows hidden: frame 4 is queued by the demo but ack stays paused.
+        controller.set_surface_visibility(false).unwrap();
+        observer.set_surface_visibility(false).unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        std::fs::write(out.with_extension("more"), b"more").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        controller
+            .send_surface_paint_ack("env-sf".into(), 2)
+            .unwrap();
+        observer.send_surface_paint_ack("env-sf".into(), 2).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        while let Ok(Some(notice)) = controller.next(Duration::from_millis(10)) {
+            if let PushNotice::Surface(
+                SurfaceFrame::Ops {
+                    surface_id, seq, ..
+                }
+                | SurfaceFrame::SnapshotAvailable {
+                    surface_id, seq, ..
+                },
+            ) = notice
+                && surface_id == "env-sf"
+            {
+                ctrl_watch.max_seq = ctrl_watch.max_seq.max(seq);
+            }
+        }
+        assert_eq!(
+            ctrl_watch.max_seq, 3,
+            "ack must stay paused when every window is hidden (frame 4 blocked)"
+        );
+
+        // Showing the controller again emits visible:true and resumes ack (frame 4).
+        controller.set_surface_visibility(true).unwrap();
+        pump_until(
+            "controller-reshown",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter()
+                    .filter(|e| e["event"]["ev"] == "visible" && e["event"]["visible"] == true)
+                    .count()
+                    >= 3
+            },
+        );
+        controller
+            .send_surface_paint_ack("env-sf".into(), 2)
+            .unwrap();
+        pump_until(
+            "controller-frame4",
+            &mut controller,
+            &events_path,
+            &mut ctrl_watch,
+            Duration::from_secs(5),
+            |_, seq| seq >= 4,
+        );
+    }));
+
+    let _ = std::fs::write(out.with_extension("stop"), b"stop");
+    let _ = controller.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+fn legacy_visibility_without_environment_keeps_safe_defaults_end_to_end() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state-env-legacy");
+    let out = sandbox.path().join("env-legacy.json");
+    let events_path = out.with_extension("events.jsonl");
+    let start = sandbox.path().join("env-legacy.start");
+    let runtime = TestRuntime::start(&state, &[]);
+
+    let mut controller = PushClient::connect(&state).unwrap();
+    let terminal = spawn_env_demo(&mut controller, &out, &start);
+    controller
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+    controller.request(ClientRequest::TakeControl).unwrap();
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Older clients only send `visible` with no environment metadata.
+        controller.set_surface_visibility(true).unwrap();
+
+        std::fs::write(&start, b"go").unwrap();
+        let initial = wait_for_json(&out, Duration::from_secs(8));
+        assert_eq!(initial["initial_cell_w"], json!(8.0));
+        assert_eq!(initial["initial_cell_h"], json!(17.0));
+        assert_eq!(initial["initial_dark"], true);
+        assert_eq!(initial["initial_hour12"], false);
+
+        let mut watch = SurfaceWatch::default();
+        controller.set_surface_visibility(false).unwrap();
+        pump_until(
+            "legacy-hidden",
+            &mut controller,
+            &events_path,
+            &mut watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter()
+                    .any(|e| e["event"]["ev"] == "visible" && e["event"]["visible"] == false)
+            },
+        );
+        controller.set_surface_visibility(true).unwrap();
+        let entries = pump_until(
+            "legacy-shown",
+            &mut controller,
+            &events_path,
+            &mut watch,
+            Duration::from_secs(5),
+            |evs, _| {
+                evs.iter()
+                    .any(|e| e["event"]["ev"] == "visible" && e["event"]["visible"] == true)
+            },
+        );
+        assert!(
+            entries.iter().all(|e| e["event"]["ev"] != "theme"),
+            "legacy visibility frames must not emit spurious theme events"
+        );
+    }));
+
+    let _ = std::fs::write(out.with_extension("stop"), b"stop");
+    let _ = controller.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
 }

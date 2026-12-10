@@ -45,6 +45,7 @@ fn main() {
         "ack-pause" => run_ack_pause(&out_path),
         "patch-events" => run_patch_events(&out_path),
         "unknown-surface-recovery" => run_unknown_surface_recovery(&out_path),
+        "env-events" => run_env_events(&out_path, args.get(3)),
         "burst-resync" => run_burst_resync(&out_path, args.get(3), args.get(4)),
         "burst-close-first" => {
             run_burst_close_first(&out_path, args.get(3), args.get(4), args.get(5))
@@ -494,6 +495,87 @@ fn run_unknown_surface_recovery(out_path: &PathBuf) {
         }),
     );
     std::thread::sleep(Duration::from_millis(500));
+}
+
+/// Controller environment fixture (#662): connects after `start` appears so the
+/// test controls whether `hello` runs before or after controller environment
+/// sync, then streams every `resize` / `theme` / `visible` / `ack` event as a
+/// JSON line alongside the SDK's live `Capabilities`.
+fn run_env_events(out_path: &PathBuf, start: Option<&String>) {
+    wait_for_trigger(start);
+    let opts = Options::new()
+        .app("tern-env")
+        .timeout(Duration::from_secs(3));
+    let Some(mut session) = Session::<Msg>::connect(opts).expect("connect") else {
+        write_result(out_path, &json!({ "connected": false }));
+        return;
+    };
+    let caps = session.caps();
+    let initial_cell = caps.cell.map(|c| (c.w, c.h));
+    write_result(
+        out_path,
+        &json!({
+            "connected": true,
+            "initial_cell_w": initial_cell.map(|c| c.0),
+            "initial_cell_h": initial_cell.map(|c| c.1),
+            "initial_dark": caps.dark,
+            "initial_hour12": caps.hour12,
+        }),
+    );
+
+    let sf = session
+        .open(
+            SurfaceOptions::new(Mode::Inline)
+                .id("env-sf")
+                .title("Env")
+                .listen(true),
+        )
+        .expect("open env-sf");
+    // Credits = 2: frames 1 and 2 flush immediately; frame 3 waits for `ev: ack`.
+    session
+        .render(sf, ui::text("env-frame-1"))
+        .expect("render frame 1");
+    session
+        .render(sf, ui::text("env-frame-2"))
+        .expect("render frame 2");
+    session
+        .render(sf, ui::text("env-frame-3"))
+        .expect("render frame 3");
+
+    let events_path = out_path.with_extension("events.jsonl");
+    let mut log = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&events_path)
+        .expect("open events log");
+    let mut sent_frame4 = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !out_path.with_extension("stop").exists() {
+        if !sent_frame4 && out_path.with_extension("more").exists() {
+            session
+                .render(sf, ui::text("env-frame-4"))
+                .expect("render frame 4");
+            sent_frame4 = true;
+        }
+        match session.next(Some(Duration::from_millis(50))) {
+            Ok(Some(Input::Event(ev))) => {
+                let caps = session.caps();
+                let cell = caps.cell.map(|c| (c.w, c.h));
+                let line = json!({
+                    "event": ev.raw(),
+                    "caps_cell_w": cell.map(|c| c.0),
+                    "caps_cell_h": cell.map(|c| c.1),
+                    "caps_dark": caps.dark,
+                    "caps_hour12": caps.hour12,
+                });
+                writeln!(log, "{line}").expect("write event line");
+                log.flush().expect("flush event line");
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = session.close();
 }
 
 fn run_patch_events(out_path: &PathBuf) {
