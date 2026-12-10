@@ -6,9 +6,9 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::{AnimationExt as _, TestSupportExt as _};
 use gpui_kit::{
     App, Context, ElementId, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, Render,
     SharedString, Subscription, Window, div, prelude::*, px,
@@ -842,8 +842,8 @@ impl Focusable for CommandPalette {
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let is_zh = current_language_code() == "zh-CN";
         let nav_hint = if is_zh { "导航" } else { "Navigate" };
         let hover_bg: gpui_kit::Hsla = cx
@@ -943,6 +943,14 @@ impl Render for CommandPalette {
                 );
             }
             let active = pos == self.selected;
+            let active_alpha = gpui_kit::base::transition(
+                format!("palette-row-active:{pos}"),
+                if active { 1.0_f32 } else { 0.0_f32 },
+                crate::ui::motion::transition(crate::ui::motion::GLIDE_MS, cx),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
             let tokens = entry
                 .action_name
                 .and_then(|act| crate::ui::home::key_tokens(act, cx));
@@ -961,8 +969,8 @@ impl Render for CommandPalette {
                     .justify_between()
                     .gap_2()
                     .cursor_pointer()
-                    .bg(if active {
-                        selected_bg
+                    .bg(if active_alpha > 0.005 {
+                        selected_bg.opacity(selected_bg.a * active_alpha)
                     } else {
                         theme.transparent
                     })
@@ -1105,8 +1113,8 @@ impl Render for CommandPalette {
                     _ => {}
                 }
             }))
-            .child(
-                div()
+            .child({
+                let card = div()
                     .id("command-palette")
                     .occlude()
                     .w(px(620.))
@@ -1179,8 +1187,19 @@ impl Render for CommandPalette {
                                             .child(t(L10nKey::SwitcherHintOpen)),
                                     ),
                             ),
-                    ),
-            )
+                    );
+                if crate::ui::motion::is_reduced(cx) {
+                    card.into_any_element()
+                } else {
+                    let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                    card.with_animation(
+                        "command-palette-enter",
+                        crate::ui::motion::entrance(cx),
+                        move |el, delta| el.opacity(delta).mt(-offset * (1.0 - delta)),
+                    )
+                    .into_any_element()
+                }
+            })
     }
 }
 

@@ -54,6 +54,7 @@ use crate::ui::host_metrics::HostMetricsSampler;
 use crate::ui::insights::InsightsPanel;
 use crate::ui::keymap::ToggleComposer;
 use crate::ui::palette::{CommandPalette, PaletteCommand, SearchScope};
+use crate::ui::panel_slide::{PanelBoundary, PanelSlides};
 use crate::ui::right_panel::{
     DEFAULT_RIGHT_PANEL_WIDTH, ForwardKindUi, InfoAction, InfoTabData, MIN_RIGHT_PANEL_WIDTH,
     MonitorAction, MonitorRange, MonitorUiState, ParkedDeckAction, ParkedPaneItem,
@@ -264,6 +265,7 @@ pub struct LyrelApp {
     sidebar_width: f32,
     right_panel_open: bool,
     right_panel_width: f32,
+    pub(crate) panel_slides: PanelSlides,
     right_open_tabs: Vec<RightPanelTab>,
     right_active_tab: RightPanelTab,
     files_search_mode: bool,
@@ -307,6 +309,10 @@ pub struct LyrelApp {
     worktree_prompt: Option<WorktreePromptModal>,
     worktree_picker: Option<WorktreePickerModal>,
     active_notice: Option<String>,
+    notice_exiting: bool,
+    notice_gen: u64,
+    document_ratio_anim_gen: u64,
+    document_ratio_animating: bool,
     home_cursor_on: bool,
     pending_open_paths: Vec<PathBuf>,
     pending_open_urls: Vec<(String, Option<String>)>,
@@ -1159,6 +1165,7 @@ impl LyrelApp {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 WorkspaceStore::focus(cx, this.workspace);
+                crate::ui::motion::refresh_system(cx);
             }
             crate::ui::theme::replay_window_backdrop(window, cx);
         });
@@ -1280,6 +1287,7 @@ impl LyrelApp {
             } else {
                 right_panel_width
             },
+            panel_slides: PanelSlides::default(),
             right_open_tabs,
             right_active_tab,
             files_search_mode: false,
@@ -1323,6 +1331,10 @@ impl LyrelApp {
             worktree_prompt: None,
             worktree_picker: None,
             active_notice: None,
+            notice_exiting: false,
+            notice_gen: 0,
+            document_ratio_anim_gen: 0,
+            document_ratio_animating: false,
             home_cursor_on: true,
             pending_open_paths,
             pending_open_urls: Vec::new(),
@@ -3006,6 +3018,7 @@ impl LyrelApp {
     }
 
     fn open_right_tool(&mut self, tab: RightPanelTab, cx: &mut Context<Self>) {
+        let was_open = self.right_panel_open;
         let tab = shown_tab(tab);
         if !self.right_open_tabs.contains(&tab) {
             self.right_open_tabs.push(tab);
@@ -3014,6 +3027,9 @@ impl LyrelApp {
         self.right_panel_open = true;
         self.show_sftp_drawer = false;
         self.show_ssh_drawer = false;
+        if !was_open {
+            self.start_panel_slide(PanelBoundary::Right, true, cx);
+        }
         self.persist_tool_layout(cx);
         cx.notify();
     }
@@ -3034,9 +3050,13 @@ impl LyrelApp {
                 let tab = shown_tab(tab);
                 self.right_open_tabs.retain(|t| *t != tab);
                 if self.right_open_tabs.is_empty() {
+                    let was_open = self.right_panel_open;
                     self.right_panel_open = false;
                     self.right_open_tabs.push(RightPanelTab::Info);
                     self.right_active_tab = RightPanelTab::Info;
+                    if was_open {
+                        self.start_panel_slide(PanelBoundary::Right, false, cx);
+                    }
                 } else if self.right_active_tab == tab {
                     self.right_active_tab = *self.right_open_tabs.last().unwrap();
                 }
@@ -3068,13 +3088,15 @@ impl LyrelApp {
 
     fn toggle_left_panel(&mut self, cx: &mut Context<Self>) {
         self.left_panel_open = !self.left_panel_open;
-        let collapsed = !self.left_panel_open;
+        let opening = self.left_panel_open;
+        let collapsed = !opening;
         if cx.has_global::<Config>() {
             cx.update_global::<Config, _>(|cfg, _| {
                 cfg.sidebar_collapsed = collapsed;
                 cfg.save();
             });
         }
+        self.start_panel_slide(PanelBoundary::Left, opening, cx);
         cx.notify();
     }
 
@@ -3091,6 +3113,7 @@ impl LyrelApp {
                 cfg.save();
             });
         }
+        self.start_panel_slide(PanelBoundary::Right, open, cx);
         self.persist_tool_layout(cx);
         cx.notify();
     }
@@ -3466,13 +3489,42 @@ impl LyrelApp {
 
     fn show_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
         let msg = msg.into();
-        self.active_notice = Some(msg.clone());
+        self.notice_gen = self.notice_gen.wrapping_add(1);
+        let generation = self.notice_gen;
+        self.active_notice = Some(msg);
+        self.notice_exiting = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |this, cx| {
-                if this.active_notice.as_deref() == Some(msg.as_str()) {
+                if this.notice_gen == generation && !this.notice_exiting {
+                    this.dismiss_notice(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        if self.active_notice.is_none() {
+            return;
+        }
+        let exit_dur = crate::ui::motion::duration_ms(crate::ui::motion::NOTICE_EXIT_MS, cx);
+        if exit_dur.is_zero() {
+            self.active_notice = None;
+            self.notice_exiting = false;
+            cx.notify();
+            return;
+        }
+        self.notice_exiting = true;
+        let generation = self.notice_gen;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(exit_dur).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice_gen == generation && this.notice_exiting {
                     this.active_notice = None;
+                    this.notice_exiting = false;
                     cx.notify();
                 }
             });
@@ -3713,14 +3765,22 @@ impl LyrelApp {
             PaletteCommand::ToggleMonitor => self.open_right_tool(RightPanelTab::Monitor, cx),
             PaletteCommand::ToggleInsights => self.open_right_tool(RightPanelTab::GitHub, cx),
             PaletteCommand::ToggleSftp => {
+                let was_open = self.right_panel_open;
                 self.right_panel_open = true;
                 self.show_sftp_drawer = true;
                 self.show_ssh_drawer = false;
+                if !was_open {
+                    self.start_panel_slide(PanelBoundary::Right, true, cx);
+                }
             }
             PaletteCommand::OpenSshConnect => {
+                let was_open = self.right_panel_open;
                 self.right_panel_open = true;
                 self.show_ssh_drawer = true;
                 self.show_sftp_drawer = false;
+                if !was_open {
+                    self.start_panel_slide(PanelBoundary::Right, true, cx);
+                }
             }
             PaletteCommand::OpenSettings => {
                 crate::ui::settings_window::open_or_focus(SettingsSection::General, cx);
@@ -3886,6 +3946,22 @@ impl LyrelApp {
                 cfg.document_ratio = clamped;
                 cfg.save();
             });
+        }
+        let anim_dur = crate::ui::motion::duration_ms(crate::ui::motion::RATIO_CYCLE_MS, cx);
+        if !anim_dur.is_zero() {
+            self.document_ratio_anim_gen = self.document_ratio_anim_gen.wrapping_add(1);
+            let generation = self.document_ratio_anim_gen;
+            self.document_ratio_animating = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(anim_dur).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.document_ratio_anim_gen == generation {
+                        this.document_ratio_animating = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
@@ -4153,7 +4229,7 @@ impl LyrelApp {
         elements
     }
 
-    fn render_right_panel_body(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_panel_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.show_sftp_drawer {
             return self.sftp.clone().into_any_element();
         }
@@ -4377,7 +4453,7 @@ impl LyrelApp {
                     disk_dir_label,
                 };
                 let weak_mon = cx.entity().downgrade();
-                render_monitor_tab(&snapshot, &ui, cx, move |action, window, cx| {
+                render_monitor_tab(&snapshot, &ui, window, cx, move |action, window, cx| {
                     let _ = weak_mon.update(cx, |this, cx| {
                         match action {
                             MonitorAction::SetRange(r) => this.monitor_range = r,
@@ -5276,6 +5352,27 @@ impl Render for LyrelApp {
         let new_tab_btn = self.new_tab_button(cx);
         let left_shown = self.left_panel_open && has_tabs;
         let right_shown = self.right_panel_open && has_tabs;
+        let left_visible = left_shown && layout.region(ShellRegionId::Sidebar).visible;
+        let right_visible = right_shown && layout.region(ShellRegionId::RightPanel).visible;
+        self.reconcile_panel_slides(left_visible, right_visible, cx);
+        let left_slide = self.panel_slide(PanelBoundary::Left);
+        let right_slide = self.panel_slide(PanelBoundary::Right);
+        let left_seam_px = self.sample_panel_boundary_width(
+            PanelBoundary::Left,
+            left_slide,
+            left_visible,
+            self.sidebar_width,
+            window,
+            cx,
+        );
+        let right_seam_px = self.sample_panel_boundary_width(
+            PanelBoundary::Right,
+            right_slide,
+            right_visible,
+            self.right_panel_width,
+            window,
+            cx,
+        );
 
         // Demand-gate heavy host process / disk / LyrelUsage sampling strictly to when
         // Activity Monitor is open (eliminating idle CPU background polling).
@@ -5292,7 +5389,8 @@ impl Render for LyrelApp {
             || self.show_palette
             || self.show_switcher
             || self.show_parked_deck
-            || self.show_notifications;
+            || self.show_notifications
+            || self.panel_slides.any_active();
         let host_lbl = self.route_label.clone();
         self.sidebar_browser.update(cx, |b, cx| {
             b.set_host_label(host_lbl);
@@ -5418,7 +5516,10 @@ impl Render for LyrelApp {
             &mut frame_budget,
             cx,
         );
-        let sidebar = if left_shown && layout.region(ShellRegionId::Sidebar).visible {
+        let has_sidebar_plugins = !sidebar_plugins.is_empty();
+        let sidebar = if (left_visible || left_slide.is_some())
+            && layout.region(ShellRegionId::Sidebar).visible
+        {
             let weak_cmd = cx.entity().downgrade();
             let weak_drag = cx.entity().downgrade();
             let el = render_tab_sidebar(
@@ -5427,6 +5528,7 @@ impl Render for LyrelApp {
                 &sidebar_items,
                 &self.folded_groups,
                 renaming,
+                window,
                 cx,
                 move |cmd, window, cx| {
                     let _ = weak_cmd.update(cx, |this, cx| {
@@ -5460,12 +5562,12 @@ impl Render for LyrelApp {
 
         // 3. Center Canvas (Active Tab's RoamingWorkspace OR Empty Home Screen)
         let viewport_w = window.viewport_size().width.as_f32();
-        let used_left = if sidebar.is_some() {
+        let used_left = if left_visible || (has_sidebar_plugins && sidebar.is_some()) {
             self.sidebar_width
         } else {
             0.0
         };
-        let used_right = if right_shown && layout.region(ShellRegionId::RightPanel).visible {
+        let used_right = if right_visible {
             self.right_panel_width
         } else {
             0.0
@@ -5506,7 +5608,20 @@ impl Render for LyrelApp {
             let cfg = cx.global::<Config>();
             (cfg.document_layout, cfg.document_ratio.clamp(0.25, 0.75))
         };
-        let dock_width_px = (canvas_avail_w * doc_ratio).clamp(
+        let doc_ratio_policy = if self.document_ratio_animating && self.panel_drag.is_none() {
+            crate::ui::motion::transition(crate::ui::motion::RATIO_CYCLE_MS, cx)
+        } else {
+            gpui_kit::base::Transition::new(Duration::ZERO)
+        };
+        let effective_doc_ratio = gpui_kit::base::transition(
+            "document-dock-ratio",
+            doc_ratio,
+            doc_ratio_policy,
+            window,
+            cx,
+        )
+        .clamp(0.25, 0.75);
+        let dock_width_px = (canvas_avail_w * effective_doc_ratio).clamp(
             DOC_COLUMN_MIN_W,
             (canvas_avail_w - TERMINAL_MIN_W).max(DOC_COLUMN_MIN_W),
         );
@@ -5628,8 +5743,11 @@ impl Render for LyrelApp {
             &mut frame_budget,
             cx,
         );
-        let right_panel = if right_shown && layout.region(ShellRegionId::RightPanel).visible {
-            let body = self.render_right_panel_body(cx);
+        let has_right_plugins = !right_plugins.is_empty();
+        let right_panel = if (right_visible || right_slide.is_some())
+            && layout.region(ShellRegionId::RightPanel).visible
+        {
+            let body = self.render_right_panel_body(window, cx);
             let scm_changes = self.scm.read(cx).total_changes();
             let weak_rp = cx.entity().downgrade();
             let weak_rdrag = cx.entity().downgrade();
@@ -5639,6 +5757,7 @@ impl Render for LyrelApp {
                 self.right_active_tab,
                 scm_changes,
                 body,
+                window,
                 cx,
                 move |cmd, window, cx| {
                     let _ = weak_rp.update(cx, |this, cx| {
@@ -5831,6 +5950,7 @@ impl Render for LyrelApp {
             let weak_c = cx.entity().downgrade();
             render_notifications_popover(
                 self.notification_filter,
+                window,
                 cx,
                 move |filter, _, cx| {
                     let _ = weak_f.update(cx, |this, cx| {
@@ -5874,7 +5994,7 @@ impl Render for LyrelApp {
                 })
                 .collect();
             let weak_pd = cx.entity().downgrade();
-            render_parked_deck_overlay(&items, cx, move |action, window, cx| {
+            render_parked_deck_overlay(&items, window, cx, move |action, window, cx| {
                 let _ = weak_pd.update(cx, |this, cx| {
                     this.handle_parked_deck_action(action, window, cx);
                 });
@@ -5883,7 +6003,7 @@ impl Render for LyrelApp {
 
         let worktree_prompt_overlay = self.worktree_prompt.as_ref().map(|modal| {
             let weak_wt = cx.entity().downgrade();
-            modal.render(cx, move |action, window, cx| {
+            modal.render(window, cx, move |action, window, cx| {
                 let _ = weak_wt.update(cx, |this, cx| match action {
                     WorktreePromptAction::SelectBase(base) => {
                         if let Some(m) = this.worktree_prompt.as_mut() {
@@ -5911,7 +6031,7 @@ impl Render for LyrelApp {
 
         let worktree_picker_overlay = self.worktree_picker.as_ref().map(|modal| {
             let weak_wp = cx.entity().downgrade();
-            modal.render(cx, move |action, window, cx| {
+            modal.render(window, cx, move |action, window, cx| {
                 let _ = weak_wp.update(cx, |this, cx| {
                     this.handle_worktree_picker_action(action, window, cx);
                 });
@@ -5923,6 +6043,7 @@ impl Render for LyrelApp {
             let w_can = cx.entity().downgrade();
             let w_rem = cx.entity().downgrade();
             modal.render(
+                window,
                 cx,
                 move |_window, cx| {
                     let _ = w_sub.update(cx, |this, cx| {
@@ -5958,12 +6079,18 @@ impl Render for LyrelApp {
 
         let notice_overlay = self.active_notice.as_deref().map(|msg| {
             let weak_n = cx.entity().downgrade();
-            render_in_app_notice(msg, cx, move |_, cx| {
-                let _ = weak_n.update(cx, |this, cx| {
-                    this.active_notice = None;
-                    cx.notify();
-                });
-            })
+            render_in_app_notice(
+                msg,
+                self.notice_gen,
+                self.notice_exiting,
+                window,
+                cx,
+                move |_, cx| {
+                    let _ = weak_n.update(cx, |this, cx| {
+                        this.dismiss_notice(cx);
+                    });
+                },
+            )
         });
 
         let root = div()
@@ -6155,15 +6282,61 @@ impl Render for LyrelApp {
                 )
             })
             .when_some(top_chrome, |el, bar| el.child(bar))
-            .child(
+            .child(if left_slide.is_some() || right_slide.is_some() {
+                let settled_left = if left_visible || (has_sidebar_plugins && sidebar.is_some()) {
+                    self.sidebar_width
+                } else {
+                    0.0
+                };
+                let settled_right = if right_visible || (has_right_plugins && right_panel.is_some()) {
+                    self.right_panel_width
+                } else {
+                    0.0
+                };
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(settled_left))
+                            .right(px(settled_right))
+                            .flex()
+                            .flex_col()
+                            .child(canvas),
+                    )
+                    .when_some(sidebar, |row, sb| {
+                        row.child(Self::render_left_boundary(
+                            left_slide,
+                            left_seam_px,
+                            settled_left,
+                            sb,
+                        ))
+                    })
+                    .when_some(right_panel, |row, rp| {
+                        row.child(Self::render_right_boundary(
+                            right_slide,
+                            right_seam_px,
+                            settled_right,
+                            rp,
+                        ))
+                    })
+                    .into_any_element()
+            } else {
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .when_some(sidebar, |row, sb| row.child(sb))
                     .child(canvas)
-                    .when_some(right_panel, |row, rp| row.child(rp)),
-            )
+                    .when_some(right_panel, |row, rp| row.child(rp))
+                    .into_any_element()
+            })
             .when_some(notice_overlay, |el, toast| el.child(toast))
             .when_some(parked_overlay, |el, deck| el.child(deck))
             .when_some(notifications_overlay, |el, pop| el.child(pop))
@@ -6225,6 +6398,85 @@ mod tests {
                 this.execute_palette_command(PaletteCommand::SplitTerminalHorizontal, window, cx);
                 assert_eq!(this.active_roaming().unwrap().read(cx).views().len(), 2);
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn panel_slides_and_notice_exit_respect_motion_preference(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use lyrel_foundation::core::config::MotionPreference;
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut cfg = Config::default();
+            cfg.0.motion_preference = MotionPreference::Allow;
+            cfg.0.sidebar_collapsed = false;
+            cfg.0.right_panel_visible = false;
+            cx.set_global(cfg);
+            crate::ui::motion::apply(cx);
+            lyrel_ui_base::notification_history::ensure(cx);
+            ShellLayoutRuntime::install(cx, false);
+            WindowPluginRuntime::install(cx);
+            CaffeineState::init(cx);
+            TrayState::init(cx, true);
+        });
+
+        let (app, cx_win) = cx.add_window_view(|window, cx| {
+            LyrelApp::for_workspace_at(WorkspaceId::new(), None, Route::Local, None, window, cx)
+        });
+        let mut vcx = cx_win.clone();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+
+        // Allow mode: toggling left and right panels starts reversible slides.
+        app.update(&mut vcx, |this, cx| {
+            this.toggle_left_panel(cx);
+            assert!(!this.left_panel_open);
+            assert!(this.panel_slide(PanelBoundary::Left).is_some());
+            assert!(!this.panel_slide(PanelBoundary::Left).unwrap().opening);
+
+            // Reverse mid-flight.
+            this.toggle_left_panel(cx);
+            assert!(this.left_panel_open);
+            assert!(this.panel_slide(PanelBoundary::Left).unwrap().opening);
+
+            // Direct tool open from closed starts right-panel opening slide.
+            this.open_right_tool(RightPanelTab::Files, cx);
+            assert!(this.right_panel_open);
+            assert!(this.panel_slide(PanelBoundary::Right).unwrap().opening);
+
+            // Notice dismissal enters exiting state before removal.
+            this.show_notice("Saved", cx);
+            this.dismiss_notice(cx);
+            assert!(this.notice_exiting);
+            assert!(this.active_notice.is_some());
+        });
+
+        // Advance past slide + notice exit durations: both settle cleanly.
+        vcx.executor().advance_clock(Duration::from_millis(400));
+        vcx.run_until_parked();
+        app.read_with(&vcx, |this, _| {
+            assert!(!this.panel_slides.any_active());
+            assert!(this.active_notice.is_none());
+            assert!(!this.notice_exiting);
+        });
+
+        // Reduce mode: toggling panels and dismissing notices settle in 0 frames.
+        vcx.update(|_, cx| {
+            cx.global_mut::<Config>().motion_preference = MotionPreference::Reduce;
+            crate::ui::motion::apply(cx);
+        });
+        app.update(&mut vcx, |this, cx| {
+            this.toggle_left_panel(cx);
+            assert!(!this.panel_slides.any_active());
+            this.toggle_right_panel(cx);
+            assert!(!this.panel_slides.any_active());
+            this.show_notice("Instant", cx);
+            this.dismiss_notice(cx);
+            assert!(this.active_notice.is_none());
+            assert!(!this.notice_exiting);
         });
     }
 }
