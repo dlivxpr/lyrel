@@ -687,11 +687,16 @@ mod tests {
         assert_eq!(receipt.outcome, ReceiptOutcome::Applied);
 
         // The actor reconnects, reconciles, and converges strictly to the
-        // authoritative snapshot without replaying anything.
+        // authoritative snapshot without replaying anything. Its resubscribe
+        // races the other device's mutation: the first Resynced may carry the
+        // pre-mutation snapshot (block_a only), with the authoritative rev2
+        // delivered afterwards as a streamed LayoutUpdated. Wait for both
+        // milestones event-driven instead of assuming one snapshot carries
+        // both blocks.
         let resynced = recv_until(&events, Duration::from_secs(30), |event| {
             matches!(event, Event::Resynced { .. })
         });
-        match resynced {
+        let converged = match resynced {
             Event::Resynced {
                 layout,
                 dropped_offline,
@@ -700,12 +705,17 @@ mod tests {
                     dropped_offline, 0,
                     "the confirmed split was settled via workspace_receipt, not dropped"
                 );
-                assert!(
-                    layout.blocks.contains_key(&block_a) && layout.blocks.contains_key(&block_b),
-                    "authoritative snapshot must include both blocks: {layout:?}"
-                );
+                layout
             }
             _ => unreachable!(),
+        };
+        if !(converged.blocks.contains_key(&block_a) && converged.blocks.contains_key(&block_b)) {
+            recv_until(&events, Duration::from_secs(30), |event| match event {
+                Event::Resynced { layout, .. } | Event::Updated(layout) => {
+                    layout.blocks.contains_key(&block_a) && layout.blocks.contains_key(&block_b)
+                }
+                _ => false,
+            });
         }
 
         drop(handle);
