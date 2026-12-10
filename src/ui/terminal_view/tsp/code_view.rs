@@ -156,6 +156,7 @@ fn highlighted_line(line: &str, spans: Option<&[(Range<usize>, HighlightStyle)]>
 }
 
 pub(super) fn render_code_block(
+    surface_id: &str,
     elem_id: ElementId,
     node: &RenderedNode,
     ctx: &RenderCtx<'_>,
@@ -243,7 +244,7 @@ pub(super) fn render_code_block(
                 .test_text(header),
         );
     }
-    block.child(body).into_any_element()
+    super::menu::with_node_context_menu(block.child(body), surface_id, node, ctx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,7 +473,7 @@ pub(super) fn render_diff_block(
     if let Some(cached) = ctx.store.diff_view(surface_id, &node.id) {
         let rows = cached.rows().clamp(2, MAX_INLINE_DIFF_ROWS) as f32;
         let height = px(rows * DIFF_ROW_HEIGHT + DIFF_HEADER_HEIGHT);
-        return div()
+        let el = div()
             .id(elem_id)
             .test_support()
             .w_full()
@@ -488,8 +489,8 @@ pub(super) fn render_diff_block(
                     .header_visible(true)
                     .sticky_header(false)
                     .soft_wrap(wrap),
-            )
-            .into_any_element();
+            );
+        return super::menu::with_node_context_menu(el, surface_id, node, ctx);
     }
 
     let raw = node
@@ -516,5 +517,5 @@ pub(super) fn render_diff_block(
     for (ix, line) in raw.lines().take(200).enumerate() {
         body = body.child(highlighted_line(line, lines.get(ix).map(Vec::as_slice)));
     }
-    body.into_any_element()
+    super::menu::with_node_context_menu(body, surface_id, node, ctx)
 }

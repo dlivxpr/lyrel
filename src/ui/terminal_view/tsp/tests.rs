@@ -36,6 +36,7 @@ impl Render for SurfaceHarness {
             sink,
             None,
             None,
+            &TspHostEnv::default(),
             window,
             cx,
         )
@@ -787,6 +788,8 @@ fn wire_click_action_uses_default_arrow_cursor() {
         on_event: Arc::new(move |sf, ev| events_sink.lock().unwrap().push((sf, ev))),
         on_fold: None,
         on_patch_action: None,
+        env: &TspHostEnv::default(),
+        window_focused: None,
         theme: &theme,
         line_height: px(20.0),
         fonts: SurfaceFonts {
@@ -1502,6 +1505,8 @@ struct ScrollHarness {
     store: TspSurfaceStore,
     controlling: bool,
     height: Pixels,
+    width: Pixels,
+    env: TspHostEnv,
     events: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
@@ -1520,7 +1525,7 @@ impl Render for ScrollHarness {
             });
         });
         gpui_kit::div()
-            .w(px(480.0))
+            .w(self.width)
             .h(self.height)
             .flex()
             .flex_col()
@@ -1533,6 +1538,7 @@ impl Render for ScrollHarness {
                 None,
                 None,
                 Some(flow_sink),
+                &self.env,
                 window,
                 cx,
             ))
@@ -1560,6 +1566,8 @@ fn open_scroll_harness_with(
         store,
         controlling,
         height,
+        width: px(480.0),
+        env: TspHostEnv::default(),
         events,
     });
     let window =
@@ -1893,8 +1901,10 @@ fn font_sans_uses_ui_sans_for_prose_and_keeps_code_nodes_monospace(cx: &mut Test
         let surface = &view.read(cx).store.surfaces()["sf-sans"];
         for node in &surface.main {
             let mut el = apply_node_font(div(), node, &sans);
+            let tag = node.p.get("tag").and_then(Value::as_str);
             let expected = match node.k.as_str() {
-                "text" => &sans.base,
+                "text" | "md" => &sans.base,
+                "el" if tag != Some("code") => &sans.base,
                 _ => &sans.mono,
             };
             assert_eq!(
@@ -2254,7 +2264,15 @@ impl Render for MeasureHarness {
             .flex()
             .flex_col()
             .child(render_tsp_surfaces(
-                &store, true, false, sink, None, None, window, cx,
+                &store,
+                true,
+                false,
+                sink,
+                None,
+                None,
+                &TspHostEnv::default(),
+                window,
+                cx,
             ))
             .on_children_prepainted(move |bounds, _, _| {
                 *measured.lock().unwrap() = bounds;
@@ -2836,4 +2854,1049 @@ fn image_nodes_render_native_img_and_keep_omp_alt_loading_and_error_fallbacks(
         assert_eq!(f32::from(omp_el.bounds().size.width), 36.0);
         assert_eq!(f32::from(omp_el.bounds().size.height), 36.0);
     });
+}
+
+fn open_interaction_window(
+    cx: &mut gpui_kit::TestAppContext,
+    store: TspSurfaceStore,
+    controlling: bool,
+) -> (gpui_kit::Entity<ScrollHarness>, gpui_kit::VisualTestContext) {
+    open_interaction_window_with_env(cx, store, controlling, TspHostEnv::default())
+}
+
+fn open_interaction_window_with_env(
+    cx: &mut gpui_kit::TestAppContext,
+    store: TspSurfaceStore,
+    controlling: bool,
+    env: TspHostEnv,
+) -> (gpui_kit::Entity<ScrollHarness>, gpui_kit::VisualTestContext) {
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let view = cx.new(|_| ScrollHarness {
+        store,
+        controlling,
+        height: px(640.0),
+        width: px(720.0),
+        env,
+        events,
+    });
+    let window =
+        cx.add_window(|window, cx| gpui_kit::component::Root::new(view.clone(), window, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.render_frame(cx));
+    (view, vcx)
+}
+
+fn tool_surface() -> TspSurfaceStore {
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {
+                        "id": "tool-1",
+                        "k": "tool",
+                        "p": {
+                            "name": "bash",
+                            "title": "Run cargo test",
+                            "status": "ask",
+                            "confirm": "scopes",
+                            "ask": {
+                                "text": "Allow `cargo test`?",
+                                "allow": "Allow",
+                                "deny": "Deny",
+                                "always": "Always allow",
+                                "scopes": [
+                                    {"id": "once", "label": "Once"},
+                                    {"id": "session", "label": "This session"}
+                                ],
+                                "scope": "session"
+                            }
+                        }
+                    },
+                    {
+                        "id": "tool-2",
+                        "k": "tool",
+                        "p": {
+                            "name": "fs",
+                            "title": "Delete build artifacts",
+                            "status": "ask",
+                            "confirm": "card",
+                            "ask": {
+                                "text": "Delete target/?",
+                                "always": false
+                            }
+                        }
+                    }
+                ]
+            }
+        }),
+    });
+    store
+}
+
+#[gpui_kit::test]
+fn tool_confirmation_buttons_emit_scoped_actions_only_when_controlling(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let (view, mut vcx) = open_interaction_window(cx, tool_surface(), true);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("tsp-sf-tool-1").role(),
+            Some(gpui_kit::Role::Group),
+            "tool confirmation card must expose an accessible group"
+        );
+        window.click("tsp-tool-allow-sf-tool-1", cx);
+        window.click("tsp-tool-scope-sf-tool-1-once", cx);
+        window.click("tsp-tool-always-sf-tool-1", cx);
+        window.click("tsp-tool-deny-sf-tool-1", cx);
+
+        assert!(
+            window.try_find("tsp-tool-always-sf-tool-2").is_none(),
+            "ask.always=false must hide the Always button"
+        );
+        window.click("tsp-tool-allow-sf-tool-2", cx);
+        window.click("tsp-tool-deny-sf-tool-2", cx);
+    });
+    vcx.run_until_parked();
+
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert_eq!(
+        recorded.as_slice(),
+        &[
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "tool-1", "act": "allow", "value": "session"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "tool-1", "act": "always", "value": "once"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "tool-1", "act": "deny", "value": "once"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "tool-2", "act": "allow"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "tool-2", "act": "deny"})
+            ),
+        ],
+        "tool confirmation buttons must emit action events with the selected scope as value"
+    );
+
+    // ADR-0008 / ADR-0010: read-only observers never emit interactive TSP events.
+    let (ro_view, mut ro_vcx) = open_interaction_window(cx, tool_surface(), false);
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("tsp-tool-allow-sf-tool-1", cx);
+        window.click("tsp-tool-scope-sf-tool-1-once", cx);
+        window.click("tsp-tool-always-sf-tool-1", cx);
+        window.click("tsp-tool-deny-sf-tool-1", cx);
+        window.click("tsp-tool-allow-sf-tool-2", cx);
+        window.click("tsp-tool-deny-sf-tool-2", cx);
+    });
+    ro_vcx.run_until_parked();
+    let ro_recorded = ro_vcx.update(|_, cx| ro_view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        ro_recorded.is_empty(),
+        "read-only observers must not emit tool confirmation actions"
+    );
+}
+
+fn picker_list_surface() -> TspSurfaceStore {
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {
+                        "id": "picker-1",
+                        "k": "picker",
+                        "p": {
+                            "title": "Switch model",
+                            "selected": "beta",
+                            "current": ["gamma"],
+                            "items": [
+                                {"id": "alpha", "label": "Alpha"},
+                                {"id": "beta", "label": "Beta", "detail": "2 files"},
+                                {"id": "gamma", "label": "Gamma", "disabled": true}
+                            ]
+                        }
+                    },
+                    {
+                        "id": "list-1",
+                        "k": "list",
+                        "c": [
+                            {"id": "li-1", "k": "item", "p": {"text": "One", "selected": true}},
+                            {"id": "li-2", "k": "item", "p": {
+                                "text": "Two",
+                                "actions": {"click": "inspect", "dblclick": "open"}
+                            }}
+                        ]
+                    },
+                    {
+                        "id": "row-dbl",
+                        "k": "row",
+                        "p": {"actions": {"click": "ping", "dblclick": "zoom"}},
+                        "c": [{"id": "row-dbl-label", "k": "text", "p": {"text": "Double me"}}]
+                    }
+                ]
+            }
+        }),
+    });
+    store
+}
+
+fn drive_picker_list_pointer_sequence(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    window.render_frame(cx);
+    assert_eq!(
+        window
+            .within("tsp-sf-picker-1")
+            .find("tsp-picker-item-sf-picker-1-beta")
+            .selected(),
+        Some(true),
+        "picker selected item must expose aria_selected=true"
+    );
+    assert_eq!(
+        window.find("tsp-sf-li-1").selected(),
+        Some(true),
+        "selected list item must expose aria_selected=true"
+    );
+
+    window.click("tsp-picker-item-sf-picker-1-alpha", cx);
+    window.double_click("tsp-picker-item-sf-picker-1-beta", cx);
+    window.click("tsp-picker-item-sf-picker-1-gamma", cx);
+
+    window.click("tsp-sf-li-2", cx);
+    window.double_click("tsp-sf-li-2", cx);
+    window.double_click("tsp-sf-row-dbl", cx);
+}
+
+#[gpui_kit::test]
+fn picker_and_list_items_emit_select_and_activate_with_native_highlighting(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (view, mut vcx) = open_interaction_window(cx, picker_list_surface(), true);
+    vcx.update(drive_picker_list_pointer_sequence);
+    vcx.run_until_parked();
+
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert_eq!(
+        recorded.as_slice(),
+        &[
+            (
+                "sf".into(),
+                json!({"ev": "select", "sf": "sf", "id": "picker-1", "item": "alpha"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "select", "sf": "sf", "id": "picker-1", "item": "beta"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "activate", "sf": "sf", "id": "picker-1", "item": "beta"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "li-2", "act": "inspect"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "select", "sf": "sf", "id": "list-1", "item": "li-2"})
+            ),
+            // Double-click's first press re-selects / fires click, then the
+            // second press fires the item's dblclick action and `activate`.
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "li-2", "act": "inspect"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "select", "sf": "sf", "id": "list-1", "item": "li-2"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "li-2", "act": "open"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "activate", "sf": "sf", "id": "list-1", "item": "li-2"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-dbl", "act": "ping"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-dbl", "act": "zoom"})
+            ),
+        ],
+        "picker/list items must emit select on single click and activate on double-click"
+    );
+
+    let (ro_view, mut ro_vcx) = open_interaction_window(cx, picker_list_surface(), false);
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("tsp-picker-item-sf-picker-1-alpha", cx);
+        window.double_click("tsp-picker-item-sf-picker-1-beta", cx);
+        window.click("tsp-sf-li-2", cx);
+        window.double_click("tsp-sf-li-2", cx);
+        window.double_click("tsp-sf-row-dbl", cx);
+    });
+    ro_vcx.run_until_parked();
+    let ro_recorded = ro_vcx.update(|_, cx| ro_view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        ro_recorded.is_empty(),
+        "read-only observers must not emit picker/list select, activate, or dblclick events"
+    );
+}
+
+fn context_menu_surface() -> TspSurfaceStore {
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {
+                        "id": "row-menu",
+                        "k": "row",
+                        "p": {
+                            "actions": {
+                                "menu": [
+                                    {"header": "Row actions"},
+                                    {"id": "open=one=two", "label": "Open", "icon": "external", "keys": ["ctrl", "o"]},
+                                    {"id": "follow", "label": "Follow", "checked": false},
+                                    {"id": "sort-name", "label": "By name", "radio": "sort", "checked": true},
+                                    {"id": "sort-date", "label": "By date", "radio": "sort", "checked": false},
+                                    "-",
+                                    "copy",
+                                    {"id": "disabled-act", "label": "Disabled", "disabled": "Not available"},
+                                    {"id": "delete", "label": "Delete", "danger": true},
+                                    {"id": "more", "label": "More", "items": [{"id": "sub-act", "label": "Sub action"}]}
+                                ]
+                            }
+                        },
+                        "c": [{"id": "row-menu-label", "k": "text", "p": {"text": "Right click row"}}]
+                    },
+                    {
+                        "id": "code-copy",
+                        "k": "code",
+                        "p": {
+                            "lang": "rust",
+                            "text": "fn main() { println!(\"copied\"); }",
+                            "actions": {"copy": "copy"}
+                        }
+                    }
+                ]
+            }
+        }),
+    });
+    store
+}
+
+#[gpui_kit::test]
+fn context_menu_dispatches_actions_with_checked_state_and_default_copy(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+    use lyrel_ui_base::i18n::{L10nKey, t};
+
+    let (view, mut vcx) = open_interaction_window(cx, context_menu_surface(), true);
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-row-menu", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        assert_eq!(
+            window.within("popup-menu").find(3).checked(),
+            Some(true),
+            "checked radio item must render checked"
+        );
+        // Disabled item neither fires nor dismisses the menu.
+        window.within("popup-menu").click(7, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.within("popup-menu").click(1, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-row-menu", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(2, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-row-menu", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.within("popup-menu").click(4, cx);
+    });
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-row-menu", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("popup-menu").find(2).checked(),
+            Some(true),
+            "toggled check item must stay checked on reopen"
+        );
+        assert_eq!(window.within("popup-menu").find(4).checked(), Some(true));
+        assert_ne!(window.within("popup-menu").find(3).checked(), Some(true));
+        window.within("popup-menu").click(9, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("submenu").is_some());
+        window.within("submenu").click(0, cx);
+    });
+    vcx.run_until_parked();
+
+    // Default Copy item on a node with `actions.copy` and no explicit `menu`.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-code-copy", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.within("popup-menu").click(0, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some("fn main() { println!(\"copied\"); }"),
+            "default Copy must write the raw code source to the clipboard"
+        );
+        assert!(
+            lyrel_ui_base::notification_history::history(cx)
+                .read(cx)
+                .records()
+                .any(|r| r.message() == t(L10nKey::SettingsCopied)),
+            "Copy must show a visible confirmation notification"
+        );
+    });
+
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert_eq!(
+        recorded.as_slice(),
+        &[
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-menu", "act": "open", "value": "one=two"})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-menu", "act": "follow", "checked": true})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-menu", "act": "sort-date", "checked": true})
+            ),
+            (
+                "sf".into(),
+                json!({"ev": "action", "sf": "sf", "id": "row-menu", "act": "sub-act"})
+            ),
+        ],
+        "PopupMenu must dispatch actions with values, checked state, and submenu selections"
+    );
+
+    // Read-only observers never open interactive TSP context menus.
+    let (ro_view, mut ro_vcx) = open_interaction_window(cx, context_menu_surface(), false);
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.right_click("tsp-sf-row-menu", cx);
+    });
+    ro_vcx.run_until_parked();
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        window.right_click("tsp-sf-code-copy", cx);
+    });
+    ro_vcx.run_until_parked();
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+    });
+    let ro_recorded = ro_vcx.update(|_, cx| ro_view.read(cx).events.lock().unwrap().clone());
+    assert!(ro_recorded.is_empty());
+}
+
+fn link_surface(file_uri: &str) -> TspSurfaceStore {
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [
+                    {"id": "btn-web", "k": "button", "p": {"label": "Docs", "actions": {"open": "https://example.com/docs?q=1"}}},
+                    {"id": "btn-file", "k": "button", "p": {"label": "Main", "actions": {"open": "src/main.rs"}}},
+                    {"id": "btn-file-uri", "k": "button", "p": {"label": "File URI", "actions": {"open": file_uri}}},
+                    {"id": "btn-js", "k": "button", "p": {"label": "JS", "actions": {"open": "javascript:alert(1)"}}},
+                    {"id": "btn-data", "k": "button", "p": {"label": "Data", "actions": {"open": "data:text/html,<script>alert(1)</script>"}}},
+                    {"id": "btn-mail", "k": "button", "p": {"label": "Mail", "actions": {"open": "mailto:evil@example.com"}}},
+                    {"id": "btn-unc", "k": "button", "p": {"label": "UNC", "actions": {"open": "file://attacker.example/share/payload.exe"}}},
+                    {"id": "md-links", "k": "md", "p": {"text": "[web](https://example.com/md)\n\n[local](src/lib.rs)\n\n[bad](javascript:alert(1))\n\n[mail](mailto:a@b.c)"}},
+                    {"id": "code-copy", "k": "code", "p": {"lang": "rust", "text": "fn copied() {}", "actions": {"copy": "copy"}}},
+                    {"id": "ansi-copy", "k": "ansi", "p": {"text": "\u{1b}[31mred\u{1b}[0m", "actions": {"copy": "copy"}}}
+                ]
+            }
+        }),
+    });
+    store
+}
+
+fn click_painted_text(window: &mut gpui_kit::Window, needle: &str, cx: &mut gpui_kit::App) {
+    use gpui_kit::base::test_support;
+    use gpui_kit::test::TestEventExt as _;
+    use gpui_kit::{MouseButton, point};
+
+    window.render_frame(cx);
+    let bounds = test_support::texts(window)
+        .into_iter()
+        .find(|snap| snap.text().contains(needle))
+        .unwrap_or_else(|| panic!("painted text containing {needle:?} not found"))
+        .bounds();
+    let target = point(
+        bounds.origin.x + px(4.0),
+        bounds.origin.y + bounds.size.height / 2.,
+    );
+    window.pointer_move(target, None, cx);
+    window.pointer_down(target, MouseButton::Left, cx);
+    window.pointer_up(target, MouseButton::Left, cx);
+}
+
+#[gpui_kit::test]
+fn safe_open_and_copy_route_web_paths_and_reject_unsafe_schemes(cx: &mut gpui_kit::TestAppContext) {
+    use std::time::Duration;
+
+    use gpui_kit::base::test_support;
+    use gpui_kit::point;
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_path_buf();
+    let file_target = cwd.join("hello world.rs");
+    std::fs::write(&file_target, b"fn hello() {}\n").unwrap();
+    let file_uri = url::Url::from_file_path(&file_target).unwrap().to_string();
+
+    let opened_paths = Arc::new(Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let make_env = |opened: &Arc<Mutex<Vec<std::path::PathBuf>>>| {
+        let opened = opened.clone();
+        TspHostEnv {
+            cwd: Some(cwd.clone()),
+            on_open_path: Some(Arc::new(move |path, _, _| {
+                opened.lock().unwrap().push(path);
+            })),
+        }
+    };
+
+    let (view, mut vcx) = open_interaction_window_with_env(
+        cx,
+        link_surface(&file_uri),
+        true,
+        make_env(&opened_paths),
+    );
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.hover("tsp-sf-btn-web", cx);
+    });
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let popover_bg: gpui_kit::Background = cx.theme().tokens.popover.into();
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background == popover_bg),
+            "hovering an external link button must paint its native tooltip popover"
+        );
+        // Move away to dismiss the button tooltip, then hover a stateful link
+        // (Markdown link) and verify its accessible full-target tooltip.
+        window.pointer_move(gpui_kit::point(px(1.), px(1.)), None, cx);
+        window.render_frame(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let web_bounds = test_support::texts(window)
+            .into_iter()
+            .find(|snap| snap.text().contains("web"))
+            .expect("Markdown web link painted")
+            .bounds();
+        window.pointer_move(web_bounds.center(), None, cx);
+        window.render_frame(cx);
+    });
+    vcx.executor().advance_clock(Duration::from_secs(1));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let popover_bg: gpui_kit::Background = cx.theme().tokens.popover.into();
+        assert!(
+            window
+                .painted_quads()
+                .iter()
+                .any(|quad| quad.background == popover_bg),
+            "hovering a Markdown link must paint its native tooltip popover"
+        );
+    });
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("tsp-sf-btn-web", cx);
+        window.click("tsp-sf-btn-js", cx);
+        window.click("tsp-sf-btn-data", cx);
+        window.click("tsp-sf-btn-mail", cx);
+        window.click("tsp-sf-btn-unc", cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://example.com/docs?q=1"),
+        "only the explicit https click may reach the System Browser"
+    );
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("tsp-sf-btn-file", cx);
+        window.click("tsp-sf-btn-file-uri", cx);
+        click_painted_text(window, "web", cx);
+        click_painted_text(window, "local", cx);
+        click_painted_text(window, "bad", cx);
+        click_painted_text(window, "mail", cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.opened_url().as_deref(),
+        Some("https://example.com/md"),
+        "Markdown https link opens in the System Browser; javascript:/mailto: stay blocked"
+    );
+    assert_eq!(
+        opened_paths.lock().unwrap().as_slice(),
+        &[
+            cwd.join("src/main.rs"),
+            file_target.clone(),
+            cwd.join("src/lib.rs")
+        ],
+        "local paths and file:// URIs must route to the workbench Block opener, never the OS opener"
+    );
+
+    // `actions.copy` renders a native copy button with visible confirmation and copies raw source.
+    vcx.update(|window, cx| {
+        use gpui_kit::ScrollDelta;
+        window.render_frame(cx);
+        window.scroll(
+            "tsp-surfaces-root",
+            ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        window.click("tsp-copy-sf-code-copy", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("fn copied() {}")
+        );
+        let painted = test_support::texts(window)
+            .into_iter()
+            .map(|t| t.text().to_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            painted.contains("Copied") || painted.contains("已复制"),
+            "copy must show visible confirmation, got:\n{painted}"
+        );
+        window.click("tsp-copy-sf-ansi-copy", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|_window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("\u{1b}[31mred\u{1b}[0m"),
+            "ansi copy must preserve the raw node source including escape sequences"
+        );
+    });
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        recorded.is_empty(),
+        "safe open/copy actions are handled natively and emit no TSP action events"
+    );
+}
+
+#[gpui_kit::test]
+fn read_only_observers_cannot_open_tsp_links_or_copy(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_path_buf();
+    let file_uri = url::Url::from_file_path(cwd.join("hello world.rs"))
+        .unwrap()
+        .to_string();
+    let ro_opened = Arc::new(Mutex::new(Vec::<std::path::PathBuf>::new()));
+    let opened = ro_opened.clone();
+    let env = TspHostEnv {
+        cwd: Some(cwd),
+        on_open_path: Some(Arc::new(move |path, _, _| {
+            opened.lock().unwrap().push(path);
+        })),
+    };
+    let (_ro_view, mut ro_vcx) =
+        open_interaction_window_with_env(cx, link_surface(&file_uri), false, env);
+    ro_vcx.update(|window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("unchanged".into()));
+        window.render_frame(cx);
+        window.click("tsp-sf-btn-web", cx);
+        window.click("tsp-sf-btn-file", cx);
+        click_painted_text(window, "web", cx);
+        window.scroll(
+            "tsp-surfaces-root",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-600.0))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-copy-sf-code-copy").is_none());
+    });
+    ro_vcx.run_until_parked();
+    assert_eq!(ro_vcx.opened_url(), None);
+    assert!(ro_opened.lock().unwrap().is_empty());
+    ro_vcx.update(|_, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+            Some("unchanged")
+        );
+    });
+}
+
+#[test]
+fn tsp_link_classifier_routes_schemes_and_preserves_full_tooltip_target() {
+    use super::links::{TspLinkTarget, classify_tsp_link, open_tooltip};
+
+    let cwd = std::path::Path::new("/workspace");
+    assert_eq!(
+        classify_tsp_link("https://example.com/a?b=1", Some(cwd)),
+        TspLinkTarget::Web("https://example.com/a?b=1".into())
+    );
+    assert_eq!(
+        classify_tsp_link("src/lib.rs", Some(cwd)),
+        TspLinkTarget::WorkspacePath(cwd.join("src/lib.rs"))
+    );
+    assert_eq!(
+        classify_tsp_link("file:///tmp/hello%20world.rs", Some(cwd)),
+        TspLinkTarget::WorkspacePath(std::path::PathBuf::from("/tmp/hello world.rs"))
+    );
+    for bad in [
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "mailto:a@b.c",
+        "vbscript:msgbox(1)",
+        "blob:https://example.com/id",
+        "file://evil.example/share/x.exe",
+        r"\\evil\share\x.exe",
+        "http://",
+        "",
+    ] {
+        assert_eq!(
+            classify_tsp_link(bad, Some(cwd)),
+            TspLinkTarget::Rejected,
+            "{bad} must be rejected"
+        );
+    }
+    let (raw, target) = super::links::resolve_node_open(
+        &RenderedNode {
+            id: "n".into(),
+            k: "text".into(),
+            p: serde_json::from_value(
+                json!({"actions": {"open": "https://example.com/full/path?q=42"}}),
+            )
+            .unwrap(),
+            c: Vec::new(),
+        },
+        Some(cwd),
+    )
+    .unwrap();
+    assert_eq!(raw, "https://example.com/full/path?q=42");
+    assert!(
+        open_tooltip(&raw, &target)
+            .unwrap()
+            .contains("https://example.com/full/path?q=42"),
+        "tooltip must contain the full untruncated target URL"
+    );
+}
+
+struct OverlayHarness {
+    store: TspSurfaceStore,
+    controlling: bool,
+    prior_focus: gpui_kit::FocusHandle,
+    env: TspHostEnv,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Render for OverlayHarness {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let events = self.events.clone();
+        let sink: SurfaceEventSink = Arc::new(move |sf, ev| {
+            events.lock().unwrap().push((sf, ev));
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("prior-target")
+                    .test_support()
+                    .h(px(32.0))
+                    .track_focus(&self.prior_focus)
+                    .child("Terminal grid"),
+            )
+            .child(render_tsp_surfaces(
+                &self.store,
+                self.controlling,
+                false,
+                sink,
+                None,
+                None,
+                &self.env,
+                window,
+                cx,
+            ))
+    }
+}
+
+fn modal_overlay_store() -> TspSurfaceStore {
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "s-modal".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "s-modal",
+                "mode": "inline",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [{"id": "ed-1", "k": "editor", "p": {"text": "prompt", "cursor": 6}}],
+                "layer": [
+                    {
+                        "id": "ov-top",
+                        "k": "overlay",
+                        "p": {"anchor": "top", "actions": {"outside": "dismiss=outside"}},
+                        "c": [{"id": "top-txt", "k": "text", "p": {"text": "Completion"}}]
+                    },
+                    {
+                        "id": "ov-1",
+                        "k": "overlay",
+                        "p": {
+                            "anchor": "center",
+                            "modal": true,
+                            "head": "Approve?",
+                            "actions": {"outside": "dismiss=escape"}
+                        },
+                        "c": [{"id": "ov-ok", "k": "button", "p": {"label": "OK", "act": "ok"}}]
+                    }
+                ]
+            }
+        }),
+    });
+    store
+}
+
+fn open_overlay_window(
+    cx: &mut gpui_kit::TestAppContext,
+    controlling: bool,
+) -> (
+    gpui_kit::Entity<OverlayHarness>,
+    gpui_kit::VisualTestContext,
+) {
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let view = cx.new(|cx| OverlayHarness {
+        store: modal_overlay_store(),
+        controlling,
+        prior_focus: cx.focus_handle(),
+        env: TspHostEnv::default(),
+        events,
+    });
+    let window =
+        cx.add_window(|window, cx| gpui_kit::component::Root::new(view.clone(), window, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let prior = view.read(cx).prior_focus.clone();
+        prior.focus(window, cx);
+        window.render_frame(cx);
+    });
+    (view, vcx)
+}
+
+#[gpui_kit::test]
+fn modal_overlay_traps_focus_anchors_and_restores_focus_on_escape_and_outside_click(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let (view, mut vcx) = open_overlay_window(cx, true);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("tsp-s-modal-ov-1").role(),
+            Some(gpui_kit::Role::Dialog),
+            "modal overlay must expose Role::Dialog"
+        );
+        assert_eq!(
+            window.find("tsp-s-modal-ov-1").focused(),
+            Some(true),
+            "opening a modal overlay must move focus into its FocusTrapElement"
+        );
+        let owner = window.find("tsp-pane-owner-s-modal").bounds();
+        let modal = window.find("tsp-s-modal-ov-1").bounds();
+        let top = window.find("tsp-s-modal-ov-top").bounds();
+        assert!(
+            (modal.center().x - owner.center().x).abs() <= px(2.0)
+                && (modal.center().y - owner.center().y).abs() <= px(2.0),
+            "anchor=center must center the modal within the surface: {modal:?} vs {owner:?}"
+        );
+        assert!(
+            top.top() >= owner.top() && top.top() < owner.top() + px(48.0),
+            "anchor=top must place the overlay at the top of the surface: {top:?} vs {owner:?}"
+        );
+
+        // Escape dismisses the modal overlay, restores prior focus, and emits actions.outside.
+        window.press("escape", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("tsp-s-modal-ov-1").is_none(),
+            "Escape must dismiss the modal overlay"
+        );
+        let prior = view.read(cx).prior_focus.clone();
+        assert_eq!(
+            window.focused(cx).as_ref(),
+            Some(&prior),
+            "Escape dismissal must restore focus to the previously focused target"
+        );
+    });
+
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        recorded.contains(&(
+            "s-modal".into(),
+            json!({"ev": "action", "sf": "s-modal", "id": "ov-1", "act": "dismiss", "value": "escape"})
+        )),
+        "Escape dismissal must emit actions.outside: {recorded:?}"
+    );
+
+    // Outside pointer press on the remaining top-anchored overlay emits actions.outside.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("prior-target", cx);
+    });
+    vcx.run_until_parked();
+    let recorded = vcx.update(|_, cx| view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        recorded.contains(&(
+            "s-modal".into(),
+            json!({"ev": "action", "sf": "s-modal", "id": "ov-top", "act": "dismiss", "value": "outside"})
+        )),
+        "outside pointer press must emit actions.outside: {recorded:?}"
+    );
+
+    // Read-only observers never emit actions.outside on Escape or outside press.
+    let (ro_view, mut ro_vcx) = open_overlay_window(cx, false);
+    ro_vcx.run_until_parked();
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.click("prior-target", cx);
+    });
+    ro_vcx.run_until_parked();
+    let ro_recorded = ro_vcx.update(|_, cx| ro_view.read(cx).events.lock().unwrap().clone());
+    assert!(
+        ro_recorded.is_empty(),
+        "read-only observers must not emit overlay actions.outside events"
+    );
 }

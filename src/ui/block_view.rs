@@ -60,7 +60,7 @@ use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_
 use crate::ui::browser::{BrowserView, RouteGuard};
 use crate::ui::roaming::{self, ActorHandle, Event as RoamingEvent, SplitRequest};
 use crate::ui::terminal_view::tsp::{
-    DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
+    DraftConflictChecker, SurfaceEventSink, TspHostEnv, render_plugin_tsp_nodes,
 };
 use crate::ui::terminal_view::{self, Route, TerminalView};
 use crate::ui::window_plugins::WindowPluginRuntime;
@@ -1412,12 +1412,11 @@ impl RoamingWorkspace {
         let anchor = self.choose_split_anchor();
         let checker = self.local.draft_conflict_checker();
         terminal.update(cx, |t, _| t.set_draft_conflict_checker(checker));
-        self.views.insert(
-            block_id,
-            BlockView::Terminal {
-                view: terminal.clone(),
-            },
-        );
+        let view = BlockView::Terminal {
+            view: terminal.clone(),
+        };
+        self.wire_terminal_path_opener(&view, cx);
+        self.views.insert(block_id, view);
         self.layout.root = Some(match self.layout.root.take() {
             None => LayoutNode::Leaf { block_id },
             Some(existing) => split_leaf_in_node(existing, anchor, axis, 5000, block_id),
@@ -1450,12 +1449,11 @@ impl RoamingWorkspace {
     ) {
         let checker = self.local.draft_conflict_checker();
         terminal.update(cx, |term, _| term.set_draft_conflict_checker(checker));
-        self.views.insert(
-            block_id,
-            BlockView::Terminal {
-                view: terminal.clone(),
-            },
-        );
+        let view = BlockView::Terminal {
+            view: terminal.clone(),
+        };
+        self.wire_terminal_path_opener(&view, cx);
+        self.views.insert(block_id, view);
         if self.layout.root.is_none() {
             self.layout.root = Some(LayoutNode::Leaf { block_id });
         }
@@ -1497,6 +1495,36 @@ impl RoamingWorkspace {
                 });
             }));
         });
+    }
+
+    /// Routes local/workspace paths opened from TSP `actions.open` or Markdown
+    /// links into this workspace's native Blocks (never `open_external_path`).
+    fn wire_terminal_path_opener(&self, view: &BlockView, cx: &mut Context<Self>) {
+        let BlockView::Terminal { view: terminal } = view else {
+            return;
+        };
+        let weak_ws = cx.entity().downgrade();
+        terminal.update(cx, |term, _| {
+            term.set_on_open_path(Arc::new(move |path, window, cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    let host_id = Some(ws.layout.owner_host.clone());
+                    ws.open_or_focus_path_on_host(host_id, path, None, window, cx);
+                });
+            }));
+        });
+    }
+
+    fn tsp_host_env(&self, cx: &Context<Self>) -> TspHostEnv {
+        let weak_ws = cx.entity().downgrade();
+        TspHostEnv {
+            cwd: Some(self.repo_root.clone()),
+            on_open_path: Some(Arc::new(move |path, window, cx| {
+                let _ = weak_ws.update(cx, |ws, cx| {
+                    let host_id = Some(ws.layout.owner_host.clone());
+                    ws.open_or_focus_path_on_host(host_id, path, None, window, cx);
+                });
+            })),
+        }
     }
 
     fn commit_opened_terminal(
@@ -2137,12 +2165,11 @@ impl RoamingWorkspace {
             t
         });
         let fh = fresh.read(cx).terminal_focus_handle();
-        self.views.insert(
-            target,
-            BlockView::Terminal {
-                view: fresh.clone(),
-            },
-        );
+        let view = BlockView::Terminal {
+            view: fresh.clone(),
+        };
+        self.wire_terminal_path_opener(&view, cx);
+        self.views.insert(target, view);
         if let Some(old) = old_term {
             old.update(cx, |t, cx| t.close_terminal(cx));
         }
@@ -2234,12 +2261,11 @@ impl RoamingWorkspace {
         });
         let fh = terminal.read(cx).terminal_focus_handle();
         window.focus(&fh, cx);
-        self.views.insert(
-            block_id,
-            BlockView::Terminal {
-                view: terminal.clone(),
-            },
-        );
+        let view = BlockView::Terminal {
+            view: terminal.clone(),
+        };
+        self.wire_terminal_path_opener(&view, cx);
+        self.views.insert(block_id, view);
         self.pip_block = Some(block_id);
         self.record_focus_visit(block_id);
         self.local.focused_block = Some(block_id);
@@ -2462,12 +2488,11 @@ impl RoamingWorkspace {
         });
         let fh = terminal.read(cx).terminal_focus_handle();
         window.focus(&fh, cx);
-        self.views.insert(
-            block_id,
-            BlockView::Terminal {
-                view: terminal.clone(),
-            },
-        );
+        let view = BlockView::Terminal {
+            view: terminal.clone(),
+        };
+        self.wire_terminal_path_opener(&view, cx);
+        self.views.insert(block_id, view);
         let local_anchor = self.local.focused_block;
         self.layout.root = Some(match self.layout.root.take() {
             None => LayoutNode::Leaf { block_id },
@@ -2567,6 +2592,7 @@ impl RoamingWorkspace {
             cx,
         );
         self.wire_code_draft_subscription(block_id, &mut view, window, cx);
+        self.wire_terminal_path_opener(&view, cx);
         self.views.insert(block_id, view);
         let anchor = self.choose_split_anchor();
         let local_anchor = self.local.focused_block;
@@ -3236,6 +3262,7 @@ impl RoamingWorkspace {
                     cx,
                 );
                 self.wire_code_draft_subscription(*block_id, &mut view, window, cx);
+                self.wire_terminal_path_opener(&view, cx);
                 self.views.insert(*block_id, view);
             }
         }
@@ -4297,6 +4324,7 @@ impl RoamingWorkspace {
                         &block.tsp_nodes,
                         true,
                         on_event,
+                        &self.tsp_host_env(cx),
                         cx,
                     ))
                     .into_any_element()
@@ -5350,6 +5378,102 @@ mod tests {
             }
             _ => panic!("expected updated Plugin block view"),
         });
+    }
+
+    #[gpui_kit::test]
+    fn terminal_tsp_local_path_opens_workbench_code_block_without_os_opener(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::VisualTestContext;
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+            lyrel_ui_base::notification_history::ensure(cx);
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let file_path = src_dir.join("main.rs");
+        std::fs::write(&file_path, b"fn main() { println!(\"safe\"); }\n").unwrap();
+
+        let workspace_id = Uuid::new_v4();
+        let term_id = Uuid::new_v4();
+        let repo_root = tmp.path().to_path_buf();
+        let ws_holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let ws_slot = ws_holder.clone();
+        let window = cx.add_window(|window, cx| {
+            let ws = cx.new(|cx| {
+                let mut ws = RoamingWorkspace::new(
+                    workspace_id,
+                    "local-host".into(),
+                    None,
+                    Route::Local,
+                    14.0,
+                );
+                ws.set_repo_root(repo_root.clone());
+                let terminal = cx.new(|cx| {
+                    TerminalView::new(
+                        Route::Local,
+                        Ok(lyrel_wire::terminal::Launch {
+                            argv: Vec::new(),
+                            cwd: Some(repo_root.to_string_lossy().into_owned()),
+                            size: terminal_view::INITIAL_SIZE,
+                        }),
+                        None,
+                        14.0,
+                        window,
+                        cx,
+                    )
+                });
+                ws.mount_initial_terminal(term_id, terminal, cx);
+                ws
+            });
+            *ws_slot.borrow_mut() = Some(ws.clone());
+            gpui_kit::component::Root::new(ws, window, cx)
+        });
+        let ws = ws_holder.borrow().clone().expect("workspace entity");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+
+        let opened_path = file_path.clone();
+        let terminal =
+            vcx.update(|_, cx| ws.read(cx).focused_terminal().expect("mounted terminal"));
+        vcx.update(|window, cx| {
+            terminal.update(cx, |term, cx| {
+                term.open_tsp_path_for_test(opened_path.clone(), window, cx);
+            });
+        });
+        vcx.run_until_parked();
+
+        let opened_block = vcx.update(|_, cx| {
+            ws.read(cx)
+                .views()
+                .iter()
+                .find_map(|(id, view)| match view {
+                    BlockView::Code { block, .. } if *id != term_id => Some(block.clone()),
+                    _ => None,
+                })
+        });
+        let block = opened_block.expect("TSP local path must open a native workbench Code Block");
+        assert_eq!(block.path.as_deref(), file_path.to_str());
+        assert_eq!(block.host_id.as_deref(), Some("local-host"));
+        assert_eq!(
+            block.language.as_deref(),
+            Some("rust"),
+            "workbench Code Block must detect language from the opened path"
+        );
+        assert_eq!(
+            vcx.opened_url(),
+            None,
+            "opening a local TSP path must never hand a URL to the OS browser"
+        );
+        assert_eq!(
+            vcx.opened_path(),
+            None,
+            "opening a local TSP path must never call open_with_system / open_external_path"
+        );
     }
 
     #[gpui_kit::test]

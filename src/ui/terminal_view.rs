@@ -78,6 +78,7 @@ pub struct TerminalView {
     commands: Sender<Command>,
     identity: Option<Terminal>,
     on_opened: Option<TerminalOpenedHandler>,
+    on_open_path: Option<tsp::OpenPathSink>,
     route: Route,
     live: Option<(Screen, Arc<[Row]>)>,
     painted: Option<Arc<connection::Painted>>,
@@ -235,6 +236,7 @@ impl TerminalView {
             commands,
             identity,
             on_opened: None,
+            on_open_path: None,
             route,
             live: None,
             painted: None,
@@ -346,6 +348,31 @@ impl TerminalView {
 
     pub(crate) fn set_on_opened(&mut self, handler: TerminalOpenedHandler) {
         self.on_opened = Some(handler);
+    }
+
+    /// Installs the workbench Block opener used by TSP `actions.open` and
+    /// Markdown links for local/workspace paths. Never invokes the OS opener.
+    pub(crate) fn set_on_open_path(&mut self, handler: tsp::OpenPathSink) {
+        self.on_open_path = Some(handler);
+    }
+
+    fn tsp_host_env(&self) -> tsp::TspHostEnv {
+        tsp::TspHostEnv {
+            cwd: self.cwd.clone(),
+            on_open_path: self.on_open_path.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_tsp_path_for_test(
+        &self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        if let Some(sink) = &self.on_open_path {
+            sink(path, window, cx);
+        }
     }
 
     /// Explicitly asks `lyrel-runtime` to close this terminal (`ClientRequest::Close`),
@@ -2818,6 +2845,7 @@ impl Render for TerminalView {
                     });
                 });
                 let bare_ssh = self.route.is_bare_ssh();
+                let tsp_env = self.tsp_host_env();
                 view.child(tsp::render_tsp_surfaces_with_fold(
                     &self.tsp,
                     controlling,
@@ -2827,6 +2855,7 @@ impl Render for TerminalView {
                     Some(fold_sink),
                     Some(patch_sink),
                     Some(flow_sink),
+                    &tsp_env,
                     window,
                     cx,
                 ))
@@ -3320,6 +3349,7 @@ impl Render for TerminalView {
                         });
                     });
                     let bare_ssh = self.route.is_bare_ssh();
+                    let tsp_env = self.tsp_host_env();
                     view.child(tsp::render_tsp_surfaces_with_fold(
                         &self.tsp,
                         controlling,
@@ -3329,6 +3359,7 @@ impl Render for TerminalView {
                         Some(fold_sink),
                         Some(patch_sink),
                         Some(flow_sink),
+                        &tsp_env,
                         window,
                         cx,
                     ))
@@ -3575,6 +3606,7 @@ mod tests {
             commands: commands_tx,
             identity: None,
             on_opened: None,
+            on_open_path: None,
             route: Route::Local,
             live: Some((test_screen(false), Arc::from([]))),
             painted: None,

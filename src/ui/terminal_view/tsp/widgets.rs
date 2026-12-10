@@ -256,7 +256,7 @@ pub(super) fn render_kbd(
         };
         row = row.child(kbd);
     }
-    row.into_any_element()
+    super::menu::with_node_context_menu(row, surface_id, node, ctx)
 }
 
 pub(super) fn render_badge_or_seg(
@@ -309,7 +309,8 @@ pub(super) fn render_badge_or_seg(
             .child(badge)
             .test_text(observed);
         let el = wire_click_action(el, surface_id, node, ctx);
-        return with_tooltip(el, node).into_any_element();
+        let el = with_tooltip(el, node);
+        return super::menu::with_node_context_menu(el, surface_id, node, ctx);
     }
 
     let mut tag = tag_for_tone(tone).xsmall();
@@ -343,7 +344,8 @@ pub(super) fn render_badge_or_seg(
         .child(tag)
         .test_text(text.to_owned());
     let el = wire_click_action(el, surface_id, node, ctx);
-    with_tooltip(el, node).into_any_element()
+    let el = with_tooltip(el, node);
+    super::menu::with_node_context_menu(el, surface_id, node, ctx)
 }
 
 pub(super) fn render_spinner_or_shimmer(
@@ -483,7 +485,7 @@ pub(super) fn render_progress_or_meter(
     if !total.is_empty() {
         row = row.child(div().child(total.to_owned()).test_text(total.to_owned()));
     }
-    row.into_any_element()
+    super::menu::with_node_context_menu(row, surface_id, node, ctx)
 }
 
 fn elem_id_string(id: &ElementId) -> String {
@@ -649,7 +651,8 @@ pub(super) fn render_toast(
             col = col.child(render_node_in(surface_id, child, scroll_owner, ctx, cx));
         }
     }
-    col.test_text(text.to_owned()).into_any_element()
+    let col = col.test_text(text.to_owned());
+    super::menu::with_node_context_menu(col, surface_id, node, ctx)
 }
 
 pub(super) fn render_named_icon(
@@ -682,10 +685,12 @@ pub(super) fn render_named_icon(
         .items_center()
         .child(icon);
     let el = wire_click_action(el, surface_id, node, ctx);
-    with_tooltip(el, node).into_any_element()
+    let el = with_tooltip(el, node);
+    super::menu::with_node_context_menu(el, surface_id, node, ctx)
 }
 
 pub(super) fn render_kv(
+    surface_id: &str,
     elem_id: ElementId,
     node: &RenderedNode,
     ctx: &RenderCtx<'_>,
@@ -752,12 +757,8 @@ pub(super) fn render_kv(
         };
         list = list.item(label_el, value_el, 1);
     }
-    div()
-        .id(elem_id)
-        .test_support()
-        .w_full()
-        .child(list)
-        .into_any_element()
+    let el = div().id(elem_id).test_support().w_full().child(list);
+    super::menu::with_node_context_menu(el, surface_id, node, ctx)
 }
 
 fn display_text(val: &Value) -> String {
@@ -1017,7 +1018,8 @@ pub(super) fn render_effort(
         .text_color(ctx.theme.primary)
         .child(Icon::new(icon).xsmall().text_color(ctx.theme.primary));
     let el = wire_click_action(el, surface_id, node, ctx);
-    with_tooltip(el, node).into_any_element()
+    let el = with_tooltip(el, node);
+    super::menu::with_node_context_menu(el, surface_id, node, ctx)
 }
 
 pub(super) fn render_collapsible_chevron(collapsed: bool, color: Hsla) -> AnyElement {

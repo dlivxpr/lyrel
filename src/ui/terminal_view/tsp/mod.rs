@@ -8,6 +8,10 @@
 
 mod code_view;
 mod images;
+mod interactions;
+mod links;
+mod menu;
+mod overlay;
 mod patch;
 mod render;
 mod store;
@@ -38,7 +42,8 @@ use render::{
 #[cfg(test)]
 pub(crate) use store::parse_safe_plugin_nodes;
 pub(crate) use store::{
-    FlowActionSink, LensToggleSink, NodeFoldSink, SurfaceEventSink, TspSurfaceStore,
+    FlowActionSink, LensToggleSink, NodeFoldSink, OpenPathSink, SurfaceEventSink, TspHostEnv,
+    TspSurfaceStore,
 };
 use store::{FlowPanelAction, RenderedNode, RenderedSurface, ScrollContainer, SurfaceFont};
 
@@ -60,6 +65,7 @@ pub(crate) fn render_tsp_surfaces(
     on_event: SurfaceEventSink,
     on_toggle_raw: Option<LensToggleSink>,
     on_patch_action: Option<PatchActionSink>,
+    env: &TspHostEnv,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
@@ -72,11 +78,13 @@ pub(crate) fn render_tsp_surfaces(
         None,
         on_patch_action,
         None,
+        env,
         window,
         cx,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_tsp_surfaces_with_fold(
     store: &TspSurfaceStore,
     controlling: bool,
@@ -86,6 +94,7 @@ pub(crate) fn render_tsp_surfaces_with_fold(
     on_fold: Option<NodeFoldSink>,
     on_patch_action: Option<PatchActionSink>,
     on_flow_action: Option<FlowActionSink>,
+    env: &TspHostEnv,
     window: &mut Window,
     cx: &App,
 ) -> AnyElement {
@@ -106,8 +115,10 @@ pub(crate) fn render_tsp_surfaces_with_fold(
             on_event,
             on_fold,
             on_patch_action,
+            env,
             theme,
             line_height,
+            window,
             cx,
         );
     }
@@ -127,6 +138,8 @@ pub(crate) fn render_tsp_surfaces_with_fold(
         on_event: on_event.clone(),
         on_fold: on_fold.clone(),
         on_patch_action: on_patch_action.clone(),
+        env,
+        window_focused: window.focused(cx),
         theme,
         line_height,
         fonts: SurfaceFonts::for_surface(SurfaceFont::Sans, cx),
@@ -166,8 +179,10 @@ pub(crate) fn render_tsp_surfaces_with_fold(
             on_fold.clone(),
             on_patch_action.clone(),
             on_flow_action.clone(),
+            env,
             theme,
             line_height,
+            window,
             cx,
         ));
     }
@@ -288,6 +303,7 @@ fn is_welcome_only_main(nodes: &[RenderedNode]) -> bool {
     saw_welcome
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pane_owner_surface(
     store: &TspSurfaceStore,
     surface: &RenderedSurface,
@@ -296,8 +312,10 @@ fn render_pane_owner_surface(
     on_event: SurfaceEventSink,
     on_fold: Option<NodeFoldSink>,
     on_patch_action: Option<PatchActionSink>,
+    env: &TspHostEnv,
     theme: &gpui_kit::component::Theme,
     line_height: Pixels,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let ctx = RenderCtx {
@@ -309,6 +327,8 @@ fn render_pane_owner_surface(
         on_event,
         on_fold,
         on_patch_action,
+        env,
+        window_focused: window.focused(cx),
         theme,
         line_height,
         fonts: SurfaceFonts::for_surface(surface.font, cx),
@@ -409,28 +429,19 @@ fn render_pane_owner_surface(
         .filter(|n| !is_node_hidden(n))
         .collect();
     if !visible_layer.is_empty() {
-        let mut layer_el = div()
-            .id(ElementId::Name(SharedString::from(format!(
-                "tsp-region-layer-{}",
-                surface.id
-            ))))
-            .absolute()
-            .inset_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .bg(gpui_kit::black().opacity(0.35));
-        for node in visible_layer {
-            layer_el = layer_el.child(render_node(&surface.id, node, &ctx, cx));
-        }
-        root = root.child(layer_el);
+        root = root.child(overlay::render_layer_region(
+            &surface.id,
+            &visible_layer,
+            &ctx,
+            window,
+            cx,
+        ));
     }
 
     root.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_flow_surface(
     store: &TspSurfaceStore,
     surface: &RenderedSurface,
@@ -443,8 +454,10 @@ fn render_flow_surface(
     on_fold: Option<NodeFoldSink>,
     on_patch_action: Option<PatchActionSink>,
     on_flow_action: Option<FlowActionSink>,
+    env: &TspHostEnv,
     theme: &gpui_kit::component::Theme,
     line_height: Pixels,
+    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let base_fonts = SurfaceFonts::for_surface(surface.font, cx);
@@ -600,6 +613,8 @@ fn render_flow_surface(
         on_event,
         on_fold,
         on_patch_action,
+        env,
+        window_focused: window.focused(cx),
         theme,
         line_height,
         fonts: base_fonts,
@@ -676,37 +691,19 @@ fn render_flow_surface(
         .filter(|n| !is_node_hidden(n))
         .collect();
     if !visible_layer.is_empty() {
-        let mut layer_el = track_scroll_children(
-            div(),
-            &surface.id,
-            0,
-            &surface.layer,
-            Some(&flow_container),
-            &ctx,
-        )
-        .id(ElementId::Name(SharedString::from(format!(
-            "tsp-region-layer-{}",
-            surface.id
-        ))))
-        .w_full()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.accent)
-        .bg(theme.popover)
-        .flex()
-        .flex_col()
-        .gap_1();
-        for node in visible_layer {
-            layer_el = layer_el.child(render_node_in(
-                &surface.id,
-                node,
-                Some(&flow_container),
-                &ctx,
-                cx,
-            ));
-        }
-        card = card.child(layer_el);
+        let layer_wrap =
+            div()
+                .relative()
+                .w_full()
+                .min_h(rems(16.0))
+                .child(overlay::render_layer_region(
+                    &surface.id,
+                    &visible_layer,
+                    &ctx,
+                    window,
+                    cx,
+                ));
+        card = card.child(layer_wrap);
     }
 
     card.into_any_element()

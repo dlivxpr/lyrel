@@ -2,11 +2,12 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, Bounds, Entity, Pixels, ScrollHandle, point, px};
+use gpui_kit::{App, Bounds, Entity, Pixels, ScrollHandle, Window, point, px};
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult, PatchApplyStatus};
 use lyrel_wire::push::SurfaceFrame;
 use lyrel_workbench_editor::code_editor::markdown::{
@@ -17,6 +18,7 @@ use serde_json::{Map, Value};
 
 use super::code_view::{CachedDiffView, diff_fingerprint, diff_mode, parse_diff_files};
 use super::images::{BlobImageRequest, TspImageCache, TspImageState};
+use super::interactions::TspUiState;
 use super::patch::{
     AstDiffSummaryCache, DraftConflictChecker, PatchCardState, PatchDispatchDecision,
 };
@@ -249,6 +251,13 @@ impl TspScrollState {
         }
     }
 
+    /// Returns the last recorded unscrolled bounds for a TSP node.
+    pub(crate) fn node_bounds(&self, surface_id: &str, node_id: &str) -> Option<Bounds<Pixels>> {
+        self.node_bounds
+            .get(&(surface_id.to_owned(), node_id.to_owned()))
+            .map(|r| r.bounds)
+    }
+
     /// Applies queued `scroll` / `reveal` intents for containers mounted in the
     /// current render pass, deferring any that still need this frame's layout.
     pub(crate) fn apply_pending_scrolls(
@@ -422,6 +431,7 @@ pub(crate) struct TspSurfaceStore {
     collapsed_flow_cards: HashSet<String>,
     dismissed_flow_cards: HashSet<String>,
     pub(crate) scroll: Rc<RefCell<TspScrollState>>,
+    pub(crate) ui: Rc<RefCell<TspUiState>>,
 }
 
 impl TspSurfaceStore {
@@ -447,7 +457,11 @@ impl TspSurfaceStore {
             ))
     }
 
-    fn scroll_container_for(&self, surface_id: &str, node_id: &str) -> Option<ScrollContainer> {
+    pub(crate) fn scroll_container_for(
+        &self,
+        surface_id: &str,
+        node_id: &str,
+    ) -> Option<ScrollContainer> {
         if node_id == "flow" {
             return Some(ScrollContainer::Flow);
         }
@@ -1059,6 +1073,7 @@ impl TspSurfaceStore {
                     self.patch_states.retain(|(sf, _), _| sf != &surface_id);
                     self.collapsed_flow_cards.remove(&surface_id);
                     self.dismissed_flow_cards.remove(&surface_id);
+                    self.ui.borrow_mut().remove_surface(&surface_id);
                 } else if let Some(s) = self.surfaces.get_mut(&surface_id) {
                     s.open = false;
                     s.settled = true;
@@ -1080,6 +1095,7 @@ impl TspSurfaceStore {
                     s.settled = true;
                     self.ast_diffs.remove_surface(&surface_id);
                     self.images.remove_surface(&surface_id);
+                    self.ui.borrow_mut().remove_surface(&surface_id);
                     let mut scroll = self.scroll.borrow_mut();
                     scroll.main_scrolls.remove(&surface_id);
                     scroll.layout_rev += 1;
@@ -1111,7 +1127,13 @@ impl TspSurfaceStore {
                 }
                 if let Some(ops) = payload.get("ops").and_then(Value::as_array) {
                     for op in ops {
-                        apply_client_op(surface, op, &mut self.ast_diffs, &mut scroll_ops);
+                        apply_client_op(
+                            surface,
+                            op,
+                            &mut self.ast_diffs,
+                            &self.ui,
+                            &mut scroll_ops,
+                        );
                     }
                 }
                 self.images.sync_surface(surface);
@@ -1172,6 +1194,7 @@ fn apply_client_op(
     surface: &mut RenderedSurface,
     op: &Value,
     ast_diffs: &mut AstDiffSummaryCache,
+    ui: &Rc<RefCell<TspUiState>>,
     scroll_ops: &mut Vec<PendingScroll>,
 ) {
     let Some(arr) = op.as_array() else {
@@ -1262,6 +1285,10 @@ fn apply_client_op(
             };
             let mut apply = |n: &mut RenderedNode| {
                 merge_props(&mut n.p, props);
+                super::menu::clear_menu_checks_for_props(ui, surface_id, id, props);
+                ui.borrow_mut()
+                    .overlays
+                    .remove(&(surface_id.to_owned(), id.to_owned()));
                 ast_diffs.sync_node(surface_id, n);
             };
             let _ = update_node(&mut surface.main, id, &mut apply)
@@ -1375,9 +1402,9 @@ fn apply_client_op(
                     surface.layer.clear();
                 }
                 other => {
-                    remove_node(&mut surface.main, other, surface_id, ast_diffs);
-                    remove_node(&mut surface.dock, other, surface_id, ast_diffs);
-                    remove_node(&mut surface.layer, other, surface_id, ast_diffs);
+                    remove_node(&mut surface.main, other, surface_id, ast_diffs, ui);
+                    remove_node(&mut surface.dock, other, surface_id, ast_diffs, ui);
+                    remove_node(&mut surface.layer, other, surface_id, ast_diffs, ui);
                 }
             }
         }
@@ -1494,14 +1521,16 @@ fn remove_node(
     id: &str,
     surface_id: &str,
     ast_diffs: &mut AstDiffSummaryCache,
+    ui: &Rc<RefCell<TspUiState>>,
 ) {
     let mut idx = 0;
     while idx < list.len() {
         if list[idx].id == id {
             let removed = list.remove(idx);
             ast_diffs.remove_node(surface_id, &removed);
+            ui.borrow_mut().remove_subtree(surface_id, &removed);
         } else {
-            remove_node(&mut list[idx].c, id, surface_id, ast_diffs);
+            remove_node(&mut list[idx].c, id, surface_id, ast_diffs, ui);
             idx += 1;
         }
     }
@@ -1522,6 +1551,16 @@ fn take_node(list: &mut Vec<RenderedNode>, id: &str) -> Option<RenderedNode> {
 pub(crate) type SurfaceEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 pub(crate) type NodeFoldSink = Arc<dyn Fn(String, String, bool, &mut App)>;
+/// Opens a resolved local/workspace path inside Lyrel's workbench as a Block.
+/// Never routes to the OS shell or `open_external_path`.
+pub(crate) type OpenPathSink = Arc<dyn Fn(PathBuf, &mut Window, &mut App) + Send + Sync>;
+
+/// Host-provided context for safe TSP link/path routing.
+#[derive(Clone, Default)]
+pub(crate) struct TspHostEnv {
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) on_open_path: Option<OpenPathSink>,
+}
 
 /// Client-side mirror of `lyrel-tsp::protocol::SAFE_KINDS` (ADR-0010/0012/0017).
 /// Advertises only natively crafted core kinds plus `lyrel.ast_diff` and

@@ -9,17 +9,21 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, DefiniteLength, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, div,
+    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, Role, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, TestSupportExt as _, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use serde_json::{Value, json};
 
 use super::TspImageState;
+use super::interactions;
+use super::links::{self, TspLinkTarget, with_safe_open};
+use super::menu::with_node_context_menu;
+use super::overlay::wire_overlay_card;
 use super::patch::{PatchActionSink, render_ast_diff_card};
 use super::store::{
-    NodeFoldSink, RenderedNode, ScrollContainer, SurfaceEventSink, SurfaceFont, TspSurfaceStore,
-    parse_safe_plugin_nodes,
+    NodeFoldSink, RenderedNode, ScrollContainer, SurfaceEventSink, SurfaceFont, TspHostEnv,
+    TspSurfaceStore, parse_safe_plugin_nodes,
 };
 use super::widgets::{self, tone_color};
 
@@ -67,6 +71,7 @@ pub(crate) fn render_plugin_tsp_nodes(
     raw_nodes: &[Value],
     interactive: bool,
     on_event: SurfaceEventSink,
+    env: &TspHostEnv,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -82,6 +87,8 @@ pub(crate) fn render_plugin_tsp_nodes(
         on_event,
         on_fold: None,
         on_patch_action: None,
+        env,
+        window_focused: None,
         theme,
         line_height: cx.theme().font_size * 1.5,
         fonts: SurfaceFonts::for_surface(SurfaceFont::Mono, cx),
@@ -110,6 +117,8 @@ pub(super) struct RenderCtx<'a> {
     pub(super) on_event: SurfaceEventSink,
     pub(super) on_fold: Option<NodeFoldSink>,
     pub(super) on_patch_action: Option<PatchActionSink>,
+    pub(super) env: &'a TspHostEnv,
+    pub(super) window_focused: Option<gpui_kit::FocusHandle>,
     pub(super) theme: &'a gpui_kit::component::Theme,
     pub(super) line_height: Pixels,
     pub(super) fonts: SurfaceFonts,
@@ -223,15 +232,24 @@ fn extract_click_action(node: &RenderedNode) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn build_action_event(surface_id: &str, node_id: &str, raw_act: &str) -> Value {
+pub(super) fn build_action_event(surface_id: &str, node_id: &str, raw_act: &str) -> Value {
     let (act, val) = split_action(raw_act);
+    build_action_event_with_value(surface_id, node_id, act, val)
+}
+
+pub(super) fn build_action_event_with_value(
+    surface_id: &str,
+    node_id: &str,
+    act: &str,
+    value: Option<&str>,
+) -> Value {
     let mut ev = json!({
         "ev": "action",
         "sf": surface_id,
         "id": node_id,
         "act": act,
     });
-    if let Some(v) = val
+    if let Some(v) = value
         && let Some(obj) = ev.as_object_mut()
     {
         obj.insert("value".into(), Value::String(v.to_owned()));
@@ -239,8 +257,9 @@ fn build_action_event(surface_id: &str, node_id: &str, raw_act: &str) -> Value {
     ev
 }
 
-/// Wires a TSP `actions.click` handler while keeping the native desktop default
-/// arrow cursor (pointing-hand cursors are reserved for external links).
+/// Wires TSP `actions.click` / `actions.dblclick` handlers while keeping the
+/// native desktop default arrow cursor (pointing-hand cursors are reserved
+/// for external links) and leaving component hover styles intact.
 pub(super) fn wire_click_action<E>(
     el: E,
     surface_id: &str,
@@ -248,20 +267,10 @@ pub(super) fn wire_click_action<E>(
     ctx: &RenderCtx<'_>,
 ) -> E
 where
-    E: gpui_kit::InteractiveElement + gpui_kit::Styled + gpui_kit::prelude::FluentBuilder,
+    E: StatefulInteractiveElement + Styled,
 {
-    let Some(click_act) = extract_click_action(node) else {
-        return el;
-    };
-    let sf = surface_id.to_owned();
-    let nid = node.id.clone();
-    let on_event = ctx.on_event.clone();
-    let controlling = ctx.controlling;
-    el.hover(|d| d.opacity(0.85)).when(controlling, |d| {
-        d.on_mouse_down(MouseButton::Left, move |_, _, _| {
-            on_event(sf.clone(), build_action_event(&sf, &nid, &click_act));
-        })
-    })
+    let el = interactions::wire_node_actions(el, surface_id, node, None, ctx);
+    with_safe_open(el, node, ctx)
 }
 
 pub(super) fn render_spans_array(
@@ -425,10 +434,9 @@ fn render_tsp_markdown(
     ctx: &RenderCtx<'_>,
 ) -> AnyElement {
     use crate::ui::markdown_safety::{
-        MarkdownImagePolicy, block_remote_images, is_safe_link_target, sanitize_markdown,
-        with_markdown_safety,
+        MarkdownImagePolicy, block_remote_images, sanitize_markdown, with_markdown_safety,
     };
-    use lyrel_ui_base::external_link::{ExternalLinkSource, extract_scheme, open_external_link};
+    use lyrel_ui_base::i18n::{L10nKey, t};
 
     if text.trim().is_empty() {
         return div().into_any_element();
@@ -439,6 +447,9 @@ fn render_tsp_markdown(
         .get("stream")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let controlling = ctx.controlling;
+    let cwd = ctx.env.cwd.clone();
+    let on_open_path = ctx.env.on_open_path.clone();
     let view = TextView::markdown(
         ElementId::Name(SharedString::from(format!(
             "tsp-md-{surface_id}-{}",
@@ -453,20 +464,23 @@ fn render_tsp_markdown(
     .scrollable(false)
     .stream_fade(streaming)
     .image_source(block_remote_images)
-    .on_link_click(|url, _, window, cx| {
-        let raw = url.as_ref();
-        if !is_safe_link_target(raw) {
+    .on_link_click(move |url, _, window, cx| {
+        if !controlling {
             return;
         }
-        if matches!(
-            extract_scheme(raw).as_deref(),
-            Some("http" | "https" | "mailto")
-        ) {
-            open_external_link(raw, ExternalLinkSource::Terminal, window, cx);
+        let raw = url.as_ref();
+        if raw == "#" || raw.is_empty() {
+            return;
         }
+        links::handle_markdown_link(raw, cwd.as_deref(), on_open_path.as_ref(), window, cx);
     })
     .link_tooltip(|url, window, cx| {
-        gpui_kit::component::tooltip::Tooltip::new(url.clone()).build(window, cx)
+        let raw = url.as_ref();
+        let text = match links::classify_tsp_link(raw, None) {
+            TspLinkTarget::Web(_) => format!("{}\n{raw}", t(L10nKey::BrowserOpenExternal)),
+            TspLinkTarget::WorkspacePath(_) | TspLinkTarget::Rejected => raw.to_owned(),
+        };
+        links::build_link_tooltip(&text, window, cx)
     });
     with_markdown_safety(view, MarkdownImagePolicy::BlockRemote).into_any_element()
 }
@@ -666,7 +680,7 @@ pub(super) fn render_node_in(
                     .unwrap_or_default();
                 box_el = box_el.child(render_tsp_markdown(surface_id, node, text, ctx));
             }
-            box_el.into_any_element()
+            with_node_context_menu(box_el, surface_id, node, ctx)
         }
         "lyrel.ast_diff" => render_ast_diff_card(surface_id, node, ctx),
         "row" | "buttons" | "status" => {
@@ -713,7 +727,7 @@ pub(super) fn render_node_in(
                     row = row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
-            row.into_any_element()
+            with_node_context_menu(row, surface_id, node, ctx)
         }
         "tabs" => widgets::render_tabs(surface_id, elem_id, node, child_owner, ctx, cx),
         "col" => {
@@ -742,7 +756,7 @@ pub(super) fn render_node_in(
                     col = col.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
-            col.into_any_element()
+            with_node_context_menu(col, surface_id, node, ctx)
         }
         "scroll" => {
             let gap = gap_length(node.p.get("gap").and_then(Value::as_str), rems(0.25).into());
@@ -781,13 +795,10 @@ pub(super) fn render_node_in(
                     col = col.child(render_node_in(surface_id, child, Some(&container), ctx, cx));
                 }
             }
-            col.child(
-                Scrollbar::vertical(&handle).id(ElementId::Name(SharedString::from(format!(
-                    "tsp-scrollbar-{surface_id}-{}",
-                    node.id
-                )))),
-            )
-            .into_any_element()
+            let col = col.child(Scrollbar::vertical(&handle).id(ElementId::Name(
+                SharedString::from(format!("tsp-scrollbar-{surface_id}-{}", node.id)),
+            )));
+            with_node_context_menu(col, surface_id, node, ctx)
         }
         "card" | "section" | "overlay" | "tool" | "agent" | "checklist" | "message" | "block" => {
             let is_welcome = role == "omp.welcome"
@@ -830,7 +841,10 @@ pub(super) fn render_node_in(
             } else {
                 None
             };
-            let prefix_count = usize::from(has_header) + usize::from(body_text.is_some());
+            let tool_confirm = interactions::render_tool_confirm(surface_id, node, ctx);
+            let prefix_count = usize::from(has_header)
+                + usize::from(body_text.is_some())
+                + usize::from(tool_confirm.is_some());
             let rendered_children: &[RenderedNode] = if collapsed { &[] } else { &node.c };
 
             let overlay_container =
@@ -860,6 +874,8 @@ pub(super) fn render_node_in(
 
             let mut card = card_div
                 .id(elem_id)
+                .test_support()
+                .role(Role::Group)
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -943,6 +959,10 @@ pub(super) fn render_node_in(
                 card = card.child(hdr);
             }
 
+            if let Some(confirm) = tool_confirm {
+                card = card.child(confirm);
+            }
+
             if !collapsed {
                 if let Some(text) = body_text {
                     card = card.child(
@@ -968,7 +988,10 @@ pub(super) fn render_node_in(
                     SharedString::from(format!("tsp-scrollbar-{surface_id}-{}", node.id)),
                 )));
             }
-            card.into_any_element()
+            if is_overlay {
+                return wire_overlay_card(card, surface_id, node, ctx, cx);
+            }
+            with_node_context_menu(card, surface_id, node, ctx)
         }
         "text" => {
             let large = role == "omp.welcome.wordmark";
@@ -980,10 +1003,10 @@ pub(super) fn render_node_in(
             if let Some(spans) = node.p.get("spans").and_then(Value::as_array)
                 && !spans.is_empty()
             {
-                el.child(render_spans_array(
+                let el = el.child(render_spans_array(
                     spans, color, large, theme, &ctx.fonts, cx,
-                ))
-                .into_any_element()
+                ));
+                with_node_context_menu(el, surface_id, node, ctx)
             } else {
                 let text = node
                     .p
@@ -991,12 +1014,13 @@ pub(super) fn render_node_in(
                     .or_else(|| node.p.get("label"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                el.when(large, |d| d.text_xl().font_weight(FontWeight::BOLD))
+                let el = el
+                    .when(large, |d| d.text_xl().font_weight(FontWeight::BOLD))
                     .when(!large, |d| d.text_sm())
                     .text_color(color)
                     .child(text.to_owned())
-                    .test_text(text.to_owned())
-                    .into_any_element()
+                    .test_text(text.to_owned());
+                with_node_context_menu(el, surface_id, node, ctx)
             }
         }
         "md" => {
@@ -1006,14 +1030,14 @@ pub(super) fn render_node_in(
                 .or_else(|| node.p.get("markdown"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            div()
+            let el = div()
                 .id(elem_id)
                 .test_support()
                 .w_full()
-                .child(render_tsp_markdown(surface_id, node, text, ctx))
-                .into_any_element()
+                .child(render_tsp_markdown(surface_id, node, text, ctx));
+            with_node_context_menu(el, surface_id, node, ctx)
         }
-        "code" => super::code_view::render_code_block(elem_id, node, ctx, cx),
+        "code" => super::code_view::render_code_block(surface_id, elem_id, node, ctx, cx),
         "diff" => super::code_view::render_diff_block(surface_id, elem_id, node, ctx, cx),
         "ansi" | "rows" => {
             let raw = if let Some(s) = node.p.get("text").and_then(Value::as_str) {
@@ -1027,7 +1051,7 @@ pub(super) fn render_node_in(
                 String::new()
             };
             let clean = strip_ansi_escapes(&raw);
-            apply_node_font(
+            let el = apply_node_font(
                 div()
                     .id(elem_id)
                     .test_support()
@@ -1040,8 +1064,8 @@ pub(super) fn render_node_in(
                 node,
                 &ctx.fonts,
             )
-            .child(clean)
-            .into_any_element()
+            .child(clean);
+            with_node_context_menu(el, surface_id, node, ctx)
         }
         "editor" | "input" => {
             let text = node
@@ -1109,7 +1133,7 @@ pub(super) fn render_node_in(
             } else {
                 box_el = box_el.child(div().text_color(theme.foreground).child(text.to_owned()));
             }
-            box_el.into_any_element()
+            with_node_context_menu(box_el, surface_id, node, ctx)
         }
         "meter" | "progress" => widgets::render_progress_or_meter(surface_id, elem_id, node, ctx),
         "table" => {
@@ -1218,9 +1242,9 @@ pub(super) fn render_node_in(
                 }
                 tbl = tbl.child(r_el);
             }
-            tbl.into_any_element()
+            with_node_context_menu(tbl, surface_id, node, ctx)
         }
-        "kv" => widgets::render_kv(elem_id, node, ctx, cx),
+        "kv" => widgets::render_kv(surface_id, elem_id, node, ctx, cx),
         "stats" => {
             let items = node
                 .p
@@ -1274,7 +1298,7 @@ pub(super) fn render_node_in(
                         ),
                 );
             }
-            row.into_any_element()
+            with_node_context_menu(row, surface_id, node, ctx)
         }
         "icon" => widgets::render_named_icon(surface_id, elem_id, node, ctx),
         "image" => render_image_node(surface_id, node, ctx, elem_id),
@@ -1282,18 +1306,18 @@ pub(super) fn render_node_in(
         "spinner" | "shimmer" => widgets::render_spinner_or_shimmer(elem_id, node, ctx),
         "elapsed" => {
             let age = node.p.get("age").and_then(Value::as_i64).unwrap_or(0);
-            div()
+            let el = div()
                 .id(elem_id)
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(format_elapsed_ms(age))
-                .into_any_element()
+                .child(format_elapsed_ms(age));
+            with_node_context_menu(el, surface_id, node, ctx)
         }
         "kbd" => widgets::render_kbd(surface_id, elem_id, node, ctx, cx),
         "rule" => widgets::render_rule(elem_id),
         "spacer" => {
             let h = gap_length(node.p.get("size").and_then(Value::as_str), rems(0.5).into());
-            div().id(elem_id).h(h).into_any_element()
+            with_node_context_menu(div().id(elem_id).h(h), surface_id, node, ctx)
         }
         "button" => {
             let label = node
@@ -1322,63 +1346,41 @@ pub(super) fn render_node_in(
                 Some("ghost") => btn.ghost(),
                 _ => btn.outline(),
             };
+            let open_target = links::resolve_node_open(node, ctx.env.cwd.as_deref());
             if controlling {
-                btn = btn.on_click(move |_, _, _| {
-                    on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
-                });
+                if let Some((_, target)) = open_target {
+                    let on_open_path = ctx.env.on_open_path.clone();
+                    btn = btn.on_click(move |_, window, cx| {
+                        links::execute_tsp_open(&target, on_open_path.as_ref(), window, cx);
+                    });
+                } else if raw_act == "copy" {
+                    let source = super::menu::raw_node_source(node);
+                    let ui = ctx.store.ui.clone();
+                    btn = btn.on_click(move |_, window, cx| {
+                        if !source.is_empty() {
+                            super::menu::copy_raw_source(&source, &sf, &nid, &ui, window, cx);
+                        }
+                    });
+                } else {
+                    btn = btn.on_click(move |_, _, _| {
+                        on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
+                    });
+                }
             }
-            btn.into_any_element()
+            if let Some((tip, is_web)) = links::button_open_affordances(node, ctx) {
+                if let Some(tip) = tip {
+                    btn = btn.tooltip(tip);
+                }
+                if is_web {
+                    btn = btn.cursor(gpui_kit::CursorStyle::PointingHand);
+                }
+            }
+            with_node_context_menu(btn, surface_id, node, ctx)
         }
         "list" | "picker" => {
-            let mut col = track_scroll_children(div(), surface_id, 0, &node.c, child_owner, ctx)
-                .id(elem_id)
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_0p5();
-            for child in &node.c {
-                if !is_node_hidden(child) {
-                    col = col.child(render_node_in(surface_id, child, child_owner, ctx, cx));
-                }
-            }
-            col.into_any_element()
+            interactions::render_list_or_picker(surface_id, elem_id, node, child_owner, ctx, cx)
         }
-        "item" => {
-            let selected = node.p.get("selected").and_then(Value::as_bool) == Some(true);
-            let text = node
-                .p
-                .get("text")
-                .or_else(|| node.p.get("label"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let prefix_count = usize::from(!text.is_empty());
-            let mut row =
-                track_scroll_children(div(), surface_id, prefix_count, &node.c, child_owner, ctx)
-                    .id(elem_id)
-                    .test_support()
-                    .w_full()
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.foreground)
-                    .when(selected, |d| d.bg(theme.list_active))
-                    .hover(|d| d.bg(theme.list_hover));
-            row = wire_click_action(row, surface_id, node, ctx);
-            if !text.is_empty() {
-                row = row.child(text.to_owned());
-            }
-            for child in &node.c {
-                if !is_node_hidden(child) {
-                    row = row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
-                }
-            }
-            row.into_any_element()
-        }
+        "item" => interactions::render_item_node(surface_id, node, child_owner, None, ctx, cx),
         "toast" => widgets::render_toast(surface_id, elem_id, node, child_owner, ctx, cx),
         "badge" | "seg" => widgets::render_badge_or_seg(surface_id, elem_id, node, ctx, cx),
         "el" => {
@@ -1395,12 +1397,38 @@ pub(super) fn render_node_in(
                     let sf = surface_id.to_owned();
                     let nid = node.id.clone();
                     let mut btn = Button::new(elem_id).xsmall().outline().label(label);
+                    let open_target = links::resolve_node_open(node, ctx.env.cwd.as_deref());
                     if controlling {
-                        btn = btn.on_click(move |_, _, _| {
-                            on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
-                        });
+                        if let Some((_, target)) = open_target {
+                            let on_open_path = ctx.env.on_open_path.clone();
+                            btn = btn.on_click(move |_, window, cx| {
+                                links::execute_tsp_open(&target, on_open_path.as_ref(), window, cx);
+                            });
+                        } else if raw_act == "copy" {
+                            let source = super::menu::raw_node_source(node);
+                            let ui = ctx.store.ui.clone();
+                            btn = btn.on_click(move |_, window, cx| {
+                                if !source.is_empty() {
+                                    super::menu::copy_raw_source(
+                                        &source, &sf, &nid, &ui, window, cx,
+                                    );
+                                }
+                            });
+                        } else {
+                            btn = btn.on_click(move |_, _, _| {
+                                on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
+                            });
+                        }
                     }
-                    btn.into_any_element()
+                    if let Some((tip, is_web)) = links::button_open_affordances(node, ctx) {
+                        if let Some(tip) = tip {
+                            btn = btn.tooltip(tip);
+                        }
+                        if is_web {
+                            btn = btn.cursor(gpui_kit::CursorStyle::PointingHand);
+                        }
+                    }
+                    with_node_context_menu(btn, surface_id, node, ctx)
                 }
                 "input" => widgets::render_el_input(surface_id, elem_id, node, ctx),
                 "tr" => {
@@ -1419,7 +1447,7 @@ pub(super) fn render_node_in(
                                 row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
-                    row.into_any_element()
+                    with_node_context_menu(row, surface_id, node, ctx)
                 }
                 "td" | "th" => {
                     let text = node
@@ -1453,7 +1481,7 @@ pub(super) fn render_node_in(
                                 cell.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
-                    cell.into_any_element()
+                    with_node_context_menu(cell, surface_id, node, ctx)
                 }
                 "label" => {
                     let has_text = node
@@ -1487,7 +1515,7 @@ pub(super) fn render_node_in(
                                 row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
-                    row.into_any_element()
+                    with_node_context_menu(row, surface_id, node, ctx)
                 }
                 "hr" => widgets::render_rule(elem_id),
                 _ => {
@@ -1530,7 +1558,7 @@ pub(super) fn render_node_in(
                             el = el.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
-                    el.into_any_element()
+                    with_node_context_menu(el, surface_id, node, ctx)
                 }
             }
         }
@@ -1557,7 +1585,7 @@ pub(super) fn render_node_in(
                     el = el.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
-            el.into_any_element()
+            with_node_context_menu(el, surface_id, node, ctx)
         }
     }
 }

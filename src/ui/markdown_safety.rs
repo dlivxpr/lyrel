@@ -26,10 +26,6 @@ pub(crate) fn sanitize_markdown(source: &str, image_label: &str) -> String {
     markdown::sanitize(source, image_label)
 }
 
-pub(crate) fn is_safe_link_target(url: &str) -> bool {
-    markdown::is_safe_target(url)
-}
-
 pub(crate) fn markdown_ast_is_safe(node: &markdown_ast::Node, images: MarkdownImagePolicy) -> bool {
     use markdown_ast::Node;
     let safe_here = match node {
