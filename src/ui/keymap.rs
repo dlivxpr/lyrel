@@ -590,6 +590,13 @@ fn is_default_insert_newline_binding(action: &str, key: &str) -> bool {
     action == "InsertNewline" && key == INSERT_NEWLINE_DEFAULT
 }
 
+pub(crate) fn extra_bindings(cx: &App) -> Vec<(String, String)> {
+    extra_keystrokes(&effective_bindings(cx))
+        .into_iter()
+        .map(|(a, k)| (a.to_string(), k.to_string()))
+        .collect()
+}
+
 /// Installs `key` for `action`, and alongside it the chord the platform will
 /// actually deliver when the two are spelled differently — `secondary-shift-]`
 /// is pressed as `secondary-}`, and only the second ever reaches the
@@ -2192,6 +2199,230 @@ pub(crate) fn action_context(action: &str) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+pub(crate) fn action_context_label(action: &str) -> String {
+    action_context(action)
+        .map(str::to_string)
+        .unwrap_or_else(|| t(L10nKey::ShortcutContextGlobal).to_string())
+}
+
+fn is_function_key(key: &str) -> bool {
+    let Some(num) = key.strip_prefix('f') else {
+        return false;
+    };
+    !num.is_empty() && num.chars().all(|c| c.is_ascii_digit())
+}
+
+fn normalize_chord_token(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut expanded = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '⌘' => expanded.push_str("cmd-"),
+            '⌃' => expanded.push_str("ctrl-"),
+            '⌥' => expanded.push_str("alt-"),
+            '⇧' => expanded.push_str("shift-"),
+            other => expanded.push(other),
+        }
+    }
+    // Split on `+` or `-` separators while preserving a trailing `+` or `-` key
+    // (e.g. `cmd++` or `ctrl--` or `secondary-+`).
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = expanded.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if (ch == '+' || ch == '-') && !current.is_empty() {
+            parts.push(std::mem::take(&mut current));
+            // If the very next char is the end of the string, or another separator
+            // immediately followed by end of string, that trailing char is the key.
+            if i + 1 == chars.len() - 1 && (chars[i + 1] == '+' || chars[i + 1] == '-') {
+                parts.push(chars[i + 1].to_string());
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        current.push(ch);
+        i += 1;
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let key_raw = parts.pop()?;
+    let mut out: Vec<String> = Vec::with_capacity(parts.len() + 1);
+    for part in parts {
+        let m = match part.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" => "cmd",
+            "ctrl" | "control" => "ctrl",
+            "alt" | "opt" | "option" => "alt",
+            "shift" => "shift",
+            "secondary" => "secondary",
+            "fn" | "function" => "fn",
+            _ => return None,
+        };
+        out.push(m.to_string());
+    }
+    let key = match key_raw.to_ascii_lowercase().as_str() {
+        "return" | "↵" => "enter".to_string(),
+        "esc" | "⎋" => "escape".to_string(),
+        "del" => "delete".to_string(),
+        "bs" | "⌫" => "backspace".to_string(),
+        "⇥" => "tab".to_string(),
+        "pgup" => "pageup".to_string(),
+        "pgdn" | "pgdown" => "pagedown".to_string(),
+        "↑" => "up".to_string(),
+        "↓" => "down".to_string(),
+        "←" => "left".to_string(),
+        "→" => "right".to_string(),
+        other => other.to_string(),
+    };
+    out.push(key);
+    Some(out.join("-"))
+}
+
+/// Parses a Shortcuts search query as a key combination (e.g. `cmd+k`,
+/// `ctrl+shift+t`, `secondary-enter`, `⌘K`, `ctrl+b x`, `f11`).
+///
+/// Plain words without modifiers (such as `"tab"` or `"split"`) return `None`
+/// so action-name search keeps working as expected.
+pub(crate) fn parse_key_search_query(query: &str, os: gpui_kit::OperatingSystem) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized = Vec::new();
+    let mut has_combo_signal = false;
+    for token in trimmed.split_whitespace() {
+        let norm = normalize_chord_token(token)?;
+        let ks = Keystroke::parse_with_os(&norm, os).ok()?;
+        if ks.modifiers.modified() || is_function_key(&ks.key) {
+            has_combo_signal = true;
+        }
+        normalized.push(norm);
+    }
+    if !has_combo_signal || normalized.is_empty() {
+        return None;
+    }
+    Some(normalized.join(" "))
+}
+
+fn parse_chord_sequence(spec: &str, os: gpui_kit::OperatingSystem) -> Option<Vec<Keystroke>> {
+    let mut seq = Vec::new();
+    for tok in spec.split_whitespace() {
+        seq.push(Keystroke::parse_with_os(tok, os).ok()?);
+    }
+    (!seq.is_empty()).then_some(seq)
+}
+
+fn sequences_equal(a: &[Keystroke], b: &[Keystroke]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.key == y.key && x.modifiers == y.modifiers)
+}
+
+pub(crate) fn keystrokes_match(a: &str, b: &str, os: gpui_kit::OperatingSystem) -> bool {
+    if same_chord(a, b) {
+        return true;
+    }
+    let variants_a = [Some(a.to_string()), folded_spec(a)];
+    let variants_b = [Some(b.to_string()), folded_spec(b)];
+    for va in variants_a.into_iter().flatten() {
+        let Some(sa) = parse_chord_sequence(&va, os) else {
+            continue;
+        };
+        for vb in variants_b.iter().flatten() {
+            let Some(sb) = parse_chord_sequence(vb, os) else {
+                continue;
+            };
+            if sequences_equal(&sa, &sb) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct KeyLookupMatch {
+    pub(crate) action: String,
+    pub(crate) spec: String,
+    pub(crate) context: Option<&'static str>,
+    pub(crate) winning: bool,
+}
+
+fn context_specificity(context: Option<&str>) -> u8 {
+    match context {
+        None => 0,
+        Some(c) if c.contains("&&") => 3,
+        Some(c) if c.contains("||") => 1,
+        Some(_) => 2,
+    }
+}
+
+/// If `query` parses as a key combination, returns the normalized key spec and
+/// every bound command matching it, ordered by effective precedence (highest
+/// first) with the winning binding marked `winning = true`.
+pub(crate) fn lookup_bindings_by_key(
+    query: &str,
+    cx: &App,
+) -> Option<(String, Vec<KeyLookupMatch>)> {
+    let os = cx.platform_info().os;
+    let normalized = parse_key_search_query(query, os)?;
+
+    // Mirror `action_bindings` installation order: extra defaults first, then
+    // `effective_bindings` (shipped defaults, then user-configured overrides).
+    // Later entries have higher precedence within the same context.
+    let installed: Vec<(String, String)> = extra_bindings(cx)
+        .into_iter()
+        .chain(effective_bindings(cx))
+        .collect();
+
+    let mut best_per_action: std::collections::HashMap<String, (usize, String)> =
+        std::collections::HashMap::new();
+    for (order, (action, spec)) in installed.into_iter().enumerate() {
+        if spec.is_empty() || !keystrokes_match(&spec, &normalized, os) {
+            continue;
+        }
+        best_per_action.insert(action, (order, spec));
+    }
+
+    let mut ranked: Vec<(u8, usize, KeyLookupMatch)> = best_per_action
+        .into_iter()
+        .map(|(action, (order, spec))| {
+            let context = action_context(&action);
+            let spec_rank = context_specificity(context);
+            (
+                spec_rank,
+                order,
+                KeyLookupMatch {
+                    action,
+                    spec,
+                    context,
+                    winning: false,
+                },
+            )
+        })
+        .collect();
+
+    // Higher context specificity wins; within the same specificity, later
+    // installation order (e.g. user override over shipped default) wins.
+    ranked.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+
+    let mut matches: Vec<KeyLookupMatch> = ranked.into_iter().map(|(_, _, m)| m).collect();
+    if let Some(first) = matches.first_mut() {
+        first.winning = true;
+    }
+    Some((normalized, matches))
 }
 
 fn make_binding(action: &str, keystroke: &str, cx: &App) -> Option<KeyBinding> {
