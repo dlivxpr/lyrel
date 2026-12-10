@@ -1635,8 +1635,14 @@ mod tests {
             now,
         );
         let reply = std::str::from_utf8(ok.sync_reply.as_ref().unwrap()).unwrap();
-        assert!(reply.contains(r#""apc":65536"#));
-        assert!(reply.contains(r#""cell":{"h":17,"w":8}"#));
+        let body = reply
+            .strip_prefix("\x1b]877;tsp;r;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .expect("OSC 877 reply framing");
+        let payload: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(payload["apc"], json!(65536));
+        assert_eq!(payload["cell"]["w"], json!(8));
+        assert_eq!(payload["cell"]["h"], json!(17));
 
         // Frame with one invalid op followed by a valid op must still apply the valid op.
         engine.handle_apc(
