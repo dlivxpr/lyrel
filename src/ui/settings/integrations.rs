@@ -331,6 +331,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let tk = Tk::of(cx);
+        #[cfg(windows)]
         let is_zh = current_language_code() == "zh-CN";
         let entity_weak = cx.entity().downgrade();
         let show_row = |title: &str, desc: &str, modified: bool| -> bool {
