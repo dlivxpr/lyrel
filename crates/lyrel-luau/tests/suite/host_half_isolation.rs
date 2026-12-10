@@ -397,16 +397,8 @@ return M
     assert_eq!(pool.status("abs-exec"), Some(HostPluginStatus::Active));
     assert_eq!(pool.status("bare-exec"), Some(HostPluginStatus::Active));
 
-    // Absolute allowlist entry runs its exact canonical path.
-    let echo = pool
-        .call_sync_json("abs-exec", "run_echo", serde_json::Value::Null)
-        .expect("allowlisted absolute path must execute");
-    assert!(
-        echo.as_str().is_some_and(|s| s.contains("hello-lyrel")),
-        "unexpected echo output: {echo}"
-    );
-
-    // A different binary at a non-allowlisted path is denied.
+    // A different binary at a non-allowlisted path is denied (before spawn, so
+    // the assertion is insensitive to the 50 ms sync quota under CI load).
     let decoy_err = pool
         .call_sync_json("abs-exec", "run_decoy", serde_json::Value::Null)
         .expect_err("non-allowlisted binary must be denied");
@@ -423,6 +415,21 @@ return M
     assert!(
         bypass_err.to_string().contains("denied"),
         "unexpected bypass error: {bypass_err}"
+    );
+
+    // Absolute allowlist entry runs its exact canonical path. A real child
+    // process can exceed the 50 ms sync quota under parallel CI load, so this
+    // leg uses the 2 s async seam (the sync quota itself is pinned by the
+    // dedicated hang/quota tests below).
+    let echo = pool
+        .spawn_async_json("abs-exec", "run_echo", serde_json::Value::Null)
+        .expect("spawn allowlisted echo exec")
+        .join()
+        .expect("echo exec thread should finish")
+        .expect("allowlisted absolute path must execute");
+    assert!(
+        echo.as_str().is_some_and(|s| s.contains("hello-lyrel")),
+        "unexpected echo output: {echo}"
     );
 }
 
