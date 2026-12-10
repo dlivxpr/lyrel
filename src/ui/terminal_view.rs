@@ -130,7 +130,7 @@ pub struct TerminalView {
     window_visible: bool,
     pane_visible: bool,
     hour12: bool,
-    last_sent_environment: Option<(bool, SurfaceEnvironment)>,
+    last_sent_environment: Option<(bool, bool, SurfaceEnvironment)>,
     _theme_sub: Subscription,
     _visibility_sub: Subscription,
 }
@@ -303,12 +303,22 @@ impl TerminalView {
         }
     }
 
+    /// Whether this terminal's tab/pane is currently shown in the workbench.
+    /// Lets render passes skip redundant entity updates when nothing changed.
+    pub(crate) fn is_pane_visible(&self) -> bool {
+        self.pane_visible
+    }
+
     /// Pushes the controlling window's live environment (`cell`, `dark`,
     /// `hour12`, `visible`) to the runtime whenever any component changes.
     ///
     /// Read-only observers also report `visible` so the runtime can pause
     /// paint acks when every attached window is hidden; the runtime ignores
-    /// their `cell`/`dark`/`hour12` fields (ADR-0008).
+    /// their `cell`/`dark`/`hour12` fields (ADR-0008). The controller flag is
+    /// part of the dedup key: when a read-only observer is promoted to
+    /// controller, the runtime re-keys the authoritative environment to this
+    /// window, so the same values MUST be re-sent even though nothing in the
+    /// tuple itself changed.
     fn sync_environment(&mut self, cx: &mut Context<Self>) {
         if !self.connected {
             return;
@@ -322,7 +332,8 @@ impl TerminalView {
             hour12: Some(self.hour12),
         };
         let visible = self.window_visible && self.pane_visible;
-        if self.last_sent_environment == Some((visible, environment)) {
+        let controlling = self.controller();
+        if self.last_sent_environment == Some((controlling, visible, environment)) {
             return;
         }
         if self
@@ -333,7 +344,7 @@ impl TerminalView {
             })
             .is_ok()
         {
-            self.last_sent_environment = Some((visible, environment));
+            self.last_sent_environment = Some((controlling, visible, environment));
         }
     }
 
@@ -1911,7 +1922,12 @@ fn short_time_format_uses_hour12(format: &str) -> bool {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.request_tsp_blobs();
+        // Render passes must not scan or allocate for blob fetches unless a
+        // frame actually left uncached image nodes behind; surface frames and
+        // reconnects already trigger their own dispatches.
+        if self.tsp.has_pending_blob_requests() {
+            self.request_tsp_blobs();
+        }
         if self.search_open && self.search_input.is_none() {
             let input = cx.new(|cx| {
                 let st = InputState::new(window, cx).placeholder(t(L10nKey::PaneFindScrollback));
@@ -3839,6 +3855,93 @@ mod tests {
                 assert!(!this.is_unread());
             });
         });
+    }
+
+    #[gpui_kit::test]
+    fn controller_handoff_resends_environment_to_runtime(cx: &mut TestAppContext) {
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(32);
+        let (view, cx_window) = cx.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                Route::Local,
+                Err(anyhow::anyhow!("unit fixture")),
+                None,
+                14.0,
+                window,
+                cx,
+            );
+            view.commands = commands_tx;
+            view.connected = true;
+            view.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+            // Start attached as a read-only observer.
+            view.live = Some((test_screen(false), Arc::from([])));
+            view
+        });
+        cx_window.run_until_parked();
+
+        let take_sync = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::SyncEnvironment {
+                        visible,
+                        environment,
+                    } => Some((visible, environment)),
+                    _ => None,
+                })
+                .last()
+        };
+        // Drain the initial observer report, then confirm repeat observer
+        // syncs are deduplicated.
+        assert!(take_sync(&commands_rx).is_some());
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.sync_environment(cx)));
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "unchanged observer environment must stay deduplicated"
+        );
+
+        // Promote the window to controller. Even though neither the environment
+        // nor visibility changed, the runtime must be re-keyed with the new
+        // controller's authoritative values.
+        let client_id = Uuid::new_v4();
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(Change::Controller(Some(client_id)), Some(client_id)),
+                    window,
+                    cx,
+                );
+                assert!(this.controller());
+                this.sync_environment(cx);
+            });
+        });
+        let (visible, environment) =
+            take_sync(&commands_rx).expect("controller handoff must resend SyncEnvironment");
+        assert!(visible);
+        assert!(
+            environment.cell.is_some(),
+            "the resent report must carry the controller's cell metrics"
+        );
+
+        // Losing controllership likewise re-keys the runtime.
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(Change::Controller(Some(client_id)), None),
+                    window,
+                    cx,
+                );
+                assert!(!this.controller());
+                this.sync_environment(cx);
+            });
+        });
+        assert!(
+            take_sync(&commands_rx).is_some(),
+            "stepping down to observer must resend SyncEnvironment"
+        );
     }
 
     #[gpui_kit::test]

@@ -216,7 +216,7 @@ fn gap_length(prop: Option<&str>, default: DefiniteLength) -> DefiniteLength {
     }
 }
 
-fn split_action(raw: &str) -> (&str, Option<&str>) {
+pub(super) fn split_action(raw: &str) -> (&str, Option<&str>) {
     match raw.split_once('=') {
         Some((act, val)) => (act, Some(val)),
         None => (raw, None),
@@ -271,6 +271,54 @@ where
 {
     let el = interactions::wire_node_actions(el, surface_id, node, None, ctx);
     with_safe_open(el, node, ctx)
+}
+
+/// Wires a TSP button's activation shared by `button` nodes and
+/// `el[tag=button]`: safe open routing when the node resolves to a link
+/// target, clipboard copy for `act=copy`, action events otherwise — plus the
+/// external-link tooltip and pointing-hand affordances.
+fn wire_button_activation(
+    btn: Button,
+    surface_id: &str,
+    node: &RenderedNode,
+    raw_act: &str,
+    ctx: &RenderCtx<'_>,
+) -> Button {
+    let sf = surface_id.to_owned();
+    let nid = node.id.clone();
+    let open_target = links::resolve_node_open(node, ctx.env.cwd.as_deref());
+    let mut btn = btn;
+    if ctx.controlling {
+        if let Some((_, target)) = open_target {
+            let on_open_path = ctx.env.on_open_path.clone();
+            btn = btn.on_click(move |_, window, cx| {
+                links::execute_tsp_open(&target, on_open_path.as_ref(), window, cx);
+            });
+        } else if raw_act == "copy" {
+            let source = super::menu::raw_node_source(node);
+            let ui = ctx.store.ui.clone();
+            btn = btn.on_click(move |_, window, cx| {
+                if !source.is_empty() {
+                    super::menu::copy_raw_source(&source, &sf, &nid, &ui, window, cx);
+                }
+            });
+        } else {
+            let on_event = ctx.on_event.clone();
+            let raw_act = raw_act.to_owned();
+            btn = btn.on_click(move |_, _, _| {
+                on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
+            });
+        }
+    }
+    if let Some((tip, is_web)) = links::button_open_affordances(node, ctx) {
+        if let Some(tip) = tip {
+            btn = btn.tooltip(tip);
+        }
+        if is_web {
+            btn = btn.cursor(gpui_kit::CursorStyle::PointingHand);
+        }
+    }
+    btn
 }
 
 pub(super) fn render_spans_array(
@@ -573,7 +621,7 @@ fn render_image_node(
                 .h(px(h))
                 .flex_shrink_0()
                 .child(
-                    gpui_kit::img(image.clone())
+                    gpui_kit::img(image)
                         .object_fit(ObjectFit::Contain)
                         .size_full(),
                 )
@@ -1303,7 +1351,7 @@ pub(super) fn render_node_in(
         "icon" => widgets::render_named_icon(surface_id, elem_id, node, ctx),
         "image" => render_image_node(surface_id, node, ctx, elem_id),
         "effort" => widgets::render_effort(surface_id, elem_id, node, ctx),
-        "spinner" | "shimmer" => widgets::render_spinner_or_shimmer(elem_id, node, ctx),
+        "spinner" | "shimmer" => widgets::render_spinner_or_shimmer(surface_id, elem_id, node, ctx),
         "elapsed" => {
             let age = node.p.get("age").and_then(Value::as_i64).unwrap_or(0);
             let el = div()
@@ -1337,8 +1385,6 @@ pub(super) fn render_node_in(
                 })
                 .unwrap_or_else(|| "click".to_owned());
             let variant = node.p.get("variant").and_then(Value::as_str);
-            let sf = surface_id.to_owned();
-            let nid = node.id.clone();
             let mut btn = Button::new(elem_id).xsmall().label(label);
             btn = match variant {
                 Some("primary") => btn.primary(),
@@ -1346,35 +1392,7 @@ pub(super) fn render_node_in(
                 Some("ghost") => btn.ghost(),
                 _ => btn.outline(),
             };
-            let open_target = links::resolve_node_open(node, ctx.env.cwd.as_deref());
-            if controlling {
-                if let Some((_, target)) = open_target {
-                    let on_open_path = ctx.env.on_open_path.clone();
-                    btn = btn.on_click(move |_, window, cx| {
-                        links::execute_tsp_open(&target, on_open_path.as_ref(), window, cx);
-                    });
-                } else if raw_act == "copy" {
-                    let source = super::menu::raw_node_source(node);
-                    let ui = ctx.store.ui.clone();
-                    btn = btn.on_click(move |_, window, cx| {
-                        if !source.is_empty() {
-                            super::menu::copy_raw_source(&source, &sf, &nid, &ui, window, cx);
-                        }
-                    });
-                } else {
-                    btn = btn.on_click(move |_, _, _| {
-                        on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
-                    });
-                }
-            }
-            if let Some((tip, is_web)) = links::button_open_affordances(node, ctx) {
-                if let Some(tip) = tip {
-                    btn = btn.tooltip(tip);
-                }
-                if is_web {
-                    btn = btn.cursor(gpui_kit::CursorStyle::PointingHand);
-                }
-            }
+            let btn = wire_button_activation(btn, surface_id, node, &raw_act, ctx);
             with_node_context_menu(btn, surface_id, node, ctx)
         }
         "list" | "picker" => {
@@ -1394,40 +1412,8 @@ pub(super) fn render_node_in(
                         .unwrap_or("Button")
                         .to_owned();
                     let raw_act = extract_click_action(node).unwrap_or_else(|| "click".to_owned());
-                    let sf = surface_id.to_owned();
-                    let nid = node.id.clone();
-                    let mut btn = Button::new(elem_id).xsmall().outline().label(label);
-                    let open_target = links::resolve_node_open(node, ctx.env.cwd.as_deref());
-                    if controlling {
-                        if let Some((_, target)) = open_target {
-                            let on_open_path = ctx.env.on_open_path.clone();
-                            btn = btn.on_click(move |_, window, cx| {
-                                links::execute_tsp_open(&target, on_open_path.as_ref(), window, cx);
-                            });
-                        } else if raw_act == "copy" {
-                            let source = super::menu::raw_node_source(node);
-                            let ui = ctx.store.ui.clone();
-                            btn = btn.on_click(move |_, window, cx| {
-                                if !source.is_empty() {
-                                    super::menu::copy_raw_source(
-                                        &source, &sf, &nid, &ui, window, cx,
-                                    );
-                                }
-                            });
-                        } else {
-                            btn = btn.on_click(move |_, _, _| {
-                                on_event(sf.clone(), build_action_event(&sf, &nid, &raw_act));
-                            });
-                        }
-                    }
-                    if let Some((tip, is_web)) = links::button_open_affordances(node, ctx) {
-                        if let Some(tip) = tip {
-                            btn = btn.tooltip(tip);
-                        }
-                        if is_web {
-                            btn = btn.cursor(gpui_kit::CursorStyle::PointingHand);
-                        }
-                    }
+                    let btn = Button::new(elem_id).xsmall().outline().label(label);
+                    let btn = wire_button_activation(btn, surface_id, node, &raw_act, ctx);
                     with_node_context_menu(btn, surface_id, node, ctx)
                 }
                 "input" => widgets::render_el_input(surface_id, elem_id, node, ctx),

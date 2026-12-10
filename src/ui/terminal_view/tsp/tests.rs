@@ -1418,7 +1418,7 @@ fn native_display_components_render_in_light_and_dark_themes(cx: &mut TestAppCon
                     .map(|t| t.text().to_owned()),
             );
             window.scroll(
-                "tsp-surfaces-root",
+                format!("tsp-surfaces-root-{}", store.scope_id),
                 ScrollDelta::Pixels(point(px(0.), px(-400.))),
                 cx,
             );
@@ -1627,6 +1627,7 @@ fn scroll_and_reveal_ops_drive_store_owned_main_and_flow_scroll_handles(cx: &mut
         }),
     });
 
+    let scope = store.scope_id;
     let (view, mut vcx) = open_scroll_harness(cx, store);
     let main_handle = vcx.update(|_, cx| view.read(cx).store.main_scroll_handle("s-scroll"));
     assert_eq!(main_handle.offset().y, px(0.0));
@@ -1782,7 +1783,7 @@ fn scroll_and_reveal_ops_drive_store_owned_main_and_flow_scroll_handles(cx: &mut
         "reveal inside a flow card must scroll the flow panel's ScrollHandle"
     );
     vcx.update(|window, _cx| {
-        let viewport = window.find("tsp-surfaces-root").bounds();
+        let viewport = window.find(format!("tsp-surfaces-root-{scope}")).bounds();
         let target = window.find("tsp-s-scroll-row-15").bounds();
         assert!(
             target.top() >= viewport.top() - px(1.0) && target.top() < viewport.bottom(),
@@ -1946,6 +1947,7 @@ fn flow_surfaces_order_by_anchor_then_id_and_support_collapse_close_and_clear_cl
         );
     }
 
+    let scope = store.scope_id;
     let (view, mut vcx) = open_scroll_harness_with(cx, store, true, px(500.0));
     vcx.update(|window, cx| {
         window.render_frame(cx);
@@ -1968,7 +1970,7 @@ fn flow_surfaces_order_by_anchor_then_id_and_support_collapse_close_and_clear_cl
         assert!(window.try_find("tsp-a-second-body").is_none());
         assert!(window.try_find("tsp-z-first-body").is_some());
 
-        window.click("tsp-flow-collapse-all", cx);
+        window.click(format!("tsp-flow-collapse-all-{scope}"), cx);
         window.render_frame(cx);
         for id in ["z-first", "a-second", "b-third", "m-live"] {
             assert!(
@@ -1976,7 +1978,7 @@ fn flow_surfaces_order_by_anchor_then_id_and_support_collapse_close_and_clear_cl
                 "Collapse all must collapse every card body ({id})"
             );
         }
-        window.click("tsp-flow-collapse-all", cx);
+        window.click(format!("tsp-flow-collapse-all-{scope}"), cx);
         window.render_frame(cx);
         for id in ["z-first", "a-second", "b-third", "m-live"] {
             assert!(window.try_find(format!("tsp-{id}-body")).is_some());
@@ -1993,7 +1995,7 @@ fn flow_surfaces_order_by_anchor_then_id_and_support_collapse_close_and_clear_cl
             )]
         );
 
-        window.click("tsp-flow-clear-closed", cx);
+        window.click(format!("tsp-flow-clear-closed-{scope}"), cx);
         window.render_frame(cx);
         assert!(window.try_find("tsp-surface-z-first").is_none());
         assert!(window.try_find("tsp-surface-a-second").is_none());
@@ -2055,11 +2057,12 @@ fn flow_panel_auto_hides_during_clean_pane_and_restores_cards_and_folds_on_exit(
         "sans",
         json!([{"id": "body", "k": "text", "p": {"text": "Other card"}}]),
     );
+    let scope = store.scope_id;
     let (view, mut vcx) = open_scroll_harness_with(cx, store, true, px(400.0));
 
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("tsp-flow-panel").is_some());
+        assert!(window.try_find(format!("tsp-flow-panel-{scope}")).is_some());
         window.click("tsp-flow-collapse-f-bg", cx);
         window.render_frame(cx);
         assert!(window.try_find("tsp-f-bg-body").is_none());
@@ -2086,8 +2089,12 @@ fn flow_panel_auto_hides_during_clean_pane_and_restores_cards_and_folds_on_exit(
     );
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("tsp-flow-panel").is_none());
-        assert!(window.try_find("tsp-surfaces-root").is_none());
+        assert!(window.try_find(format!("tsp-flow-panel-{scope}")).is_none());
+        assert!(
+            window
+                .try_find(format!("tsp-surfaces-root-{scope}"))
+                .is_none()
+        );
         assert!(window.try_find("tsp-pane-owner-s-clean").is_some());
         assert!(!view.read(cx).store.has_visible_flow_surfaces());
     });
@@ -2104,7 +2111,7 @@ fn flow_panel_auto_hides_during_clean_pane_and_restores_cards_and_folds_on_exit(
     );
     vcx.update(|window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("tsp-flow-panel").is_some());
+        assert!(window.try_find(format!("tsp-flow-panel-{scope}")).is_some());
         assert!(window.try_find("tsp-surface-f-bg").is_some());
         assert!(window.try_find("tsp-surface-f-other").is_some());
         assert!(window.try_find("tsp-f-bg-body").is_none());
@@ -2681,13 +2688,23 @@ fn image_cache_enforces_bounded_lru_and_caches_failures_without_refetch_loops(
         2,
         "LRU cache must stay within max_blobs=2"
     );
-    // Every live node keeps rendering its decoded image even after shared LRU eviction.
-    for idx in 0..3 {
+    // LRU eviction of a still-referenced blob drops the shared decoded image:
+    // the node degrades to the stable failure fallback instead of retaining a
+    // strong clone or re-entering the fetch loop.
+    assert!(matches!(
+        cache.state("sf", "n0"),
+        Some(TspImageState::Failed)
+    ));
+    for idx in 1..3 {
         assert!(matches!(
             cache.state("sf", &format!("n{idx}")),
             Some(TspImageState::Ready(_))
         ));
     }
+    assert!(
+        cache.take_requests().is_empty(),
+        "evicted referenced blobs must not re-enter the fetch loop"
+    );
 
     // Corrupt and missing blobs transition to Failed and never re-request in a loop.
     let corrupt_id = test_blob_id("corrupt");
@@ -2733,6 +2750,189 @@ fn image_cache_enforces_bounded_lru_and_caches_failures_without_refetch_loops(
         2,
         "re-added nodes may retry once after eviction"
     );
+}
+
+#[gpui_kit::test]
+fn image_cache_eviction_drops_strong_render_image_references(cx: &mut TestAppContext) {
+    use super::images::{TspImageCache, TspImageState};
+
+    cx.update(gpui_kit::component::init);
+    let mut cache = TspImageCache::with_limits(1, 1024 * 1024);
+    let png = decode_blob_image(PNG_2X2, Some("image/png")).unwrap();
+    let webp = decode_blob_image(WEBP_2X2, Some("image/webp")).unwrap();
+    let baseline = Arc::strong_count(&png);
+
+    let png_id = test_blob_id("strong-png");
+    let webp_id = test_blob_id("strong-webp");
+    let surface = serde_json::from_value::<super::store::RenderedSurface>(json!({
+        "id": "sf-strong",
+        "open": true,
+        "main": [
+            { "id": "n0", "k": "image", "p": { "blob": png_id } },
+            { "id": "n1", "k": "image", "p": { "blob": webp_id } }
+        ]
+    }))
+    .unwrap();
+    cache.sync_surface(&surface);
+    assert_eq!(cache.take_requests().len(), 2);
+
+    cx.update(|cx| cache.complete(&png_id, Ok(png.clone()), cx));
+    assert!(
+        Arc::strong_count(&png) > baseline,
+        "the bounded cache must hold strong references while the blob is cached"
+    );
+
+    // Completing a second blob with max_blobs=1 evicts png even though the
+    // live node n0 still references it.
+    cx.update(|cx| cache.complete(&webp_id, Ok(webp.clone()), cx));
+    assert_eq!(cache.cached_count(), 1, "max_blobs=1 must evict png");
+    assert!(
+        matches!(cache.state("sf-strong", "n0"), Some(TspImageState::Failed)),
+        "evicted-but-referenced nodes degrade to the failure fallback"
+    );
+    assert!(
+        matches!(
+            cache.state("sf-strong", "n1"),
+            Some(TspImageState::Ready(_))
+        ),
+        "the surviving blob stays renderable"
+    );
+    assert!(
+        cache.take_requests().is_empty(),
+        "evicted referenced blobs must not re-enter the fetch loop"
+    );
+
+    cx.run_until_parked();
+    assert_eq!(
+        Arc::strong_count(&png),
+        baseline,
+        "eviction must drop every strong RenderImage reference even though n0 is live"
+    );
+}
+
+#[test]
+fn caret_anchor_string_resolves_focused_or_first_visible_editor_or_input() {
+    let open_with = |main: Value| {
+        let mut store = TspSurfaceStore::default();
+        store.apply_frame(SurfaceFrame::Ops {
+            surface_id: "sf".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": { "id": "sf", "mode": "flow", "open": true, "seq": 1, "main": main }
+            }),
+        });
+        store
+    };
+
+    // First visible editor/input in document order wins when nothing is focused.
+    let store = open_with(json!([
+        { "id": "txt", "k": "text", "p": { "text": "hi" } },
+        { "id": "ed-1", "k": "editor", "p": {} },
+        { "id": "in-1", "k": "input", "p": {} }
+    ]));
+    assert_eq!(store.caret_anchor_target("sf").as_deref(), Some("ed-1"));
+
+    // Nested caret nodes are discovered depth-first.
+    let store = open_with(json!([
+        { "id": "row", "k": "el", "p": {}, "c": [{ "id": "nested-ed", "k": "editor", "p": {} }] }
+    ]));
+    assert_eq!(
+        store.caret_anchor_target("sf").as_deref(),
+        Some("nested-ed")
+    );
+
+    // Hidden nodes cannot present a caret and are skipped.
+    let store = open_with(json!([
+        { "id": "ed-hidden", "k": "editor", "p": { "hidden": true } },
+        { "id": "in-1", "k": "input", "p": {} }
+    ]));
+    assert_eq!(store.caret_anchor_target("sf").as_deref(), Some("in-1"));
+
+    // Surfaces without any editor or input resolve to no caret target.
+    let store = open_with(json!([{ "id": "txt", "k": "text", "p": { "text": "hi" } }]));
+    assert_eq!(store.caret_anchor_target("sf"), None);
+
+    // A focused editor/input wins regardless of document order.
+    let mut store = open_with(json!([
+        { "id": "ed-1", "k": "editor", "p": {} },
+        { "id": "in-1", "k": "input", "p": {} }
+    ]));
+    store.apply_frame(frame_ops(2, json!([["focus", "in-1"]])));
+    assert_eq!(store.caret_anchor_target("sf").as_deref(), Some("in-1"));
+
+    // Focus on a node that cannot present a caret (e.g. a button) is ignored.
+    let mut store = open_with(json!([
+        { "id": "btn", "k": "el", "p": { "tag": "button", "text": "Go" } },
+        { "id": "ed-1", "k": "editor", "p": {} }
+    ]));
+    store.apply_frame(frame_ops(2, json!([["focus", "btn"]])));
+    assert_eq!(store.caret_anchor_target("sf").as_deref(), Some("ed-1"));
+}
+
+#[gpui_kit::test]
+fn caret_string_anchor_positions_overlay_against_input_node(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AppContext as _, VisualTestContext};
+
+    lyrel_ui_base::config::pin_test_config_dir();
+    cx.update(gpui_kit::init);
+    cx.update(|cx| cx.set_reduce_motion(true));
+
+    let mut store = TspSurfaceStore::default();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "inline",
+                "listen": true,
+                "open": true,
+                "seq": 1,
+                "main": [{ "id": "inp", "k": "input", "p": { "text": "" } }],
+                "layer": [
+                    { "id": "ov", "k": "overlay", "p": { "anchor": "caret" }, "c": [
+                        { "id": "ov-text", "k": "text", "p": { "text": "Caret menu" } }
+                    ] }
+                ]
+            }
+        }),
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let view = cx.new(|cx| OverlayHarness {
+        store,
+        controlling: true,
+        prior_focus: cx.focus_handle(),
+        env: TspHostEnv::default(),
+        events,
+    });
+    let window =
+        cx.add_window(|window, cx| gpui_kit::component::Root::new(view.clone(), window, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        // Frame one records node bounds during prepaint; later frames resolve
+        // the caret anchor against them.
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let card = window.find("tsp-sf-ov").bounds();
+        let input = window.find("tsp-sf-inp").bounds();
+        assert!(
+            card.origin.x <= input.origin.x + gpui_kit::px(24.0),
+            "caret overlay must align horizontally with the input: {card:?} vs {input:?}"
+        );
+        assert!(
+            card.origin.y >= input.origin.y,
+            "caret overlay must sit at or below the input row: {card:?} vs {input:?}"
+        );
+        assert!(
+            card.origin.y < input.origin.y + gpui_kit::px(200.0),
+            "caret overlay must stay near the input instead of bottom-center fallback: {card:?} vs {input:?}"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -3461,12 +3661,10 @@ fn safe_open_and_copy_route_web_paths_and_reject_unsafe_schemes(cx: &mut gpui_ki
         }
     };
 
-    let (view, mut vcx) = open_interaction_window_with_env(
-        cx,
-        link_surface(&file_uri),
-        true,
-        make_env(&opened_paths),
-    );
+    let store = link_surface(&file_uri);
+    let scope = store.scope_id;
+    let (view, mut vcx) =
+        open_interaction_window_with_env(cx, store, true, make_env(&opened_paths));
     vcx.update(|window, cx| {
         window.render_frame(cx);
         window.hover("tsp-sf-btn-web", cx);
@@ -3558,7 +3756,7 @@ fn safe_open_and_copy_route_web_paths_and_reject_unsafe_schemes(cx: &mut gpui_ki
         use gpui_kit::ScrollDelta;
         window.render_frame(cx);
         window.scroll(
-            "tsp-surfaces-root",
+            format!("tsp-surfaces-root-{scope}"),
             ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
             cx,
         );
@@ -3615,8 +3813,9 @@ fn read_only_observers_cannot_open_tsp_links_or_copy(cx: &mut gpui_kit::TestAppC
             opened.lock().unwrap().push(path);
         })),
     };
-    let (_ro_view, mut ro_vcx) =
-        open_interaction_window_with_env(cx, link_surface(&file_uri), false, env);
+    let ro_store = link_surface(&file_uri);
+    let ro_scope = ro_store.scope_id;
+    let (_ro_view, mut ro_vcx) = open_interaction_window_with_env(cx, ro_store, false, env);
     ro_vcx.update(|window, cx| {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("unchanged".into()));
         window.render_frame(cx);
@@ -3624,7 +3823,7 @@ fn read_only_observers_cannot_open_tsp_links_or_copy(cx: &mut gpui_kit::TestAppC
         window.click("tsp-sf-btn-file", cx);
         click_painted_text(window, "web", cx);
         window.scroll(
-            "tsp-surfaces-root",
+            format!("tsp-surfaces-root-{ro_scope}"),
             gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-600.0))),
             cx,
         );

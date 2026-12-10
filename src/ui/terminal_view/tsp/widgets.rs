@@ -349,6 +349,7 @@ pub(super) fn render_badge_or_seg(
 }
 
 pub(super) fn render_spinner_or_shimmer(
+    surface_id: &str,
     elem_id: ElementId,
     node: &RenderedNode,
     ctx: &RenderCtx<'_>,
@@ -376,7 +377,7 @@ pub(super) fn render_spinner_or_shimmer(
         row = row.child(
             ShimmerText::new(text)
                 .id(ElementId::Name(SharedString::from(format!(
-                    "tsp-shimmer-{}",
+                    "tsp-shimmer-{surface_id}-{}",
                     node.id
                 ))))
                 .reverse(reverse),
@@ -607,7 +608,10 @@ pub(super) fn render_toast(
         Some("info") | Some("accent") | Some("primary") => AlertVariant::Info,
         _ => AlertVariant::Default,
     };
-    let inner_id = ElementId::Name(SharedString::from(format!("tsp-toast-body-{}", node.id)));
+    let inner_id = ElementId::Name(SharedString::from(format!(
+        "tsp-toast-body-{surface_id}-{}",
+        node.id
+    )));
     let mut alert = Alert::new(inner_id, text.to_owned())
         .with_variant(variant)
         .small();

@@ -5,7 +5,14 @@
 //! decoders (same byte/pixel budgets and offline SVG resource policy). Decoded
 //! images are shared per `blob_id` in a bounded LRU cache and dropped as soon
 //! as no live node references them.
+//!
+//! Node entries never retain strong `Arc<RenderImage>` references: the decoded
+//! bitmap lives only in the bounded `shared` cache and is resolved transiently
+//! at render time. Budget eviction therefore genuinely frees the pixels even
+//! while live nodes still reference the blob; such nodes degrade to `Failed`
+//! so the fetcher cannot thrash the cache in a refetch loop.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
@@ -32,11 +39,25 @@ pub(crate) struct BlobImageRequest {
     pub blob_id: String,
 }
 
-/// Rendering state of an `image` node's referenced blob payload.
+/// Transient rendering state of an `image` node's referenced blob payload.
+///
+/// `Ready` carries a short-lived `Arc` clone resolved from the bounded shared
+/// cache for the current render pass only — the cache itself stores decoded
+/// images exclusively in `shared`, never inside per-node entries.
 #[derive(Clone, Debug)]
 pub(crate) enum TspImageState {
     Loading,
     Ready(Arc<RenderImage>),
+    Failed,
+}
+
+/// Payload-less per-node binding state. Invariant: a `Ready` entry's blob is
+/// always present in `shared` — eviction and failure reset the node state in
+/// the same critical section that drops the shared entry.
+#[derive(Clone, Copy, Debug)]
+enum NodeImageState {
+    Loading,
+    Ready,
     Failed,
 }
 
@@ -60,7 +81,6 @@ pub(super) fn node_blob_id(node: &RenderedNode) -> Option<&str> {
         .and_then(|src| src.strip_prefix("blob:"))
         .filter(|id| !id.is_empty())
 }
-
 fn is_svg(bytes: &[u8], mime: Option<&str>) -> bool {
     if mime.is_some_and(|m| m.trim().eq_ignore_ascii_case("image/svg+xml")) {
         return true;
@@ -114,14 +134,14 @@ fn rgba_to_render_image(mut rgba: image::RgbaImage) -> Arc<RenderImage> {
 #[derive(Clone)]
 struct NodeImageEntry {
     blob_id: String,
-    state: TspImageState,
+    state: NodeImageState,
 }
 
 #[derive(Clone)]
 struct SharedBlobEntry {
     bitmap: Bitmap,
     bytes: usize,
-    last_used: u64,
+    last_used: Cell<u64>,
 }
 
 /// Per-store bounded cache of decoded TSP blob images, keyed by referencing
@@ -133,7 +153,7 @@ pub(super) struct TspImageCache {
     inflight: HashSet<String>,
     failed: HashSet<String>,
     total_bytes: usize,
-    clock: u64,
+    clock: Cell<u64>,
     max_blobs: usize,
     max_bytes: usize,
 }
@@ -164,16 +184,31 @@ impl TspImageCache {
             inflight: HashSet::new(),
             failed: HashSet::new(),
             total_bytes: 0,
-            clock: 0,
+            clock: Cell::new(0),
             max_blobs: max_blobs.max(1),
             max_bytes: max_bytes.max(1),
         }
     }
 
-    pub(super) fn state(&self, surface_id: &str, node_id: &str) -> Option<&TspImageState> {
-        self.nodes
-            .get(&(surface_id.to_owned(), node_id.to_owned()))
-            .map(|entry| &entry.state)
+    /// Resolves one node's rendering state, refreshing the shared blob's LRU
+    /// recency when its image is actually painted.
+    pub(super) fn state(&self, surface_id: &str, node_id: &str) -> Option<TspImageState> {
+        let entry = self
+            .nodes
+            .get(&(surface_id.to_owned(), node_id.to_owned()))?;
+        Some(match entry.state {
+            NodeImageState::Loading => TspImageState::Loading,
+            NodeImageState::Failed => TspImageState::Failed,
+            NodeImageState::Ready => {
+                let shared = self
+                    .shared
+                    .get(&entry.blob_id)
+                    .expect("Ready node without its shared blob");
+                self.clock.set(self.clock.get() + 1);
+                shared.last_used.set(self.clock.get());
+                TspImageState::Ready(shared.bitmap.image())
+            }
+        })
     }
 
     /// Reconciles one surface's `image` nodes against the cache after any
@@ -198,10 +233,10 @@ impl TspImageCache {
 
         for (node_id, blob_id) in live {
             let key = (surface_id.to_owned(), node_id.to_owned());
-            self.clock += 1;
-            let now = self.clock;
-            if let Some(shared) = self.shared.get_mut(blob_id) {
-                shared.last_used = now;
+            self.clock.set(self.clock.get() + 1);
+            let now = self.clock.get();
+            if let Some(shared) = self.shared.get(blob_id) {
+                shared.last_used.set(now);
             }
             if self
                 .nodes
@@ -210,12 +245,12 @@ impl TspImageCache {
             {
                 continue;
             }
-            let state = if let Some(shared) = self.shared.get(blob_id) {
-                TspImageState::Ready(shared.bitmap.image())
+            let state = if self.shared.contains_key(blob_id) {
+                NodeImageState::Ready
             } else if self.failed.contains(blob_id) {
-                TspImageState::Failed
+                NodeImageState::Failed
             } else {
-                TspImageState::Loading
+                NodeImageState::Loading
             };
             self.nodes.insert(
                 key,
@@ -239,7 +274,7 @@ impl TspImageCache {
     pub(super) fn take_requests(&mut self) -> Vec<BlobImageRequest> {
         let mut requests = Vec::new();
         for ((surface_id, node_id), entry) in &self.nodes {
-            if !matches!(entry.state, TspImageState::Loading) {
+            if !matches!(entry.state, NodeImageState::Loading) {
                 continue;
             }
             let blob_id = &entry.blob_id;
@@ -255,6 +290,18 @@ impl TspImageCache {
             }
         }
         requests
+    }
+
+    /// Whether any live `Loading` node's blob is neither cached, failed, nor
+    /// already in-flight — i.e. `take_requests` would emit work. Lets render
+    /// passes skip the scan when no fetch is pending.
+    pub(super) fn has_pending_requests(&self) -> bool {
+        self.nodes.values().any(|entry| {
+            matches!(entry.state, NodeImageState::Loading)
+                && !self.shared.contains_key(&entry.blob_id)
+                && !self.failed.contains(&entry.blob_id)
+                && !self.inflight.contains(&entry.blob_id)
+        })
     }
 
     /// Releases an in-flight marker when the transport could not accept the
@@ -279,15 +326,15 @@ impl TspImageCache {
         match result {
             Ok(image) => {
                 let bytes = image.as_bytes(0).map_or(0, <[u8]>::len);
-                self.clock += 1;
-                let last_used = self.clock;
-                let bitmap = Bitmap::new(image.clone(), cx);
+                self.clock.set(self.clock.get() + 1);
+                let last_used = self.clock.get();
+                let bitmap = Bitmap::new(image, cx);
                 if let Some(previous) = self.shared.insert(
                     blob_id.to_owned(),
                     SharedBlobEntry {
                         bitmap,
                         bytes,
-                        last_used,
+                        last_used: Cell::new(last_used),
                     },
                 ) {
                     self.total_bytes = self.total_bytes.saturating_sub(previous.bytes);
@@ -295,7 +342,7 @@ impl TspImageCache {
                 self.total_bytes = self.total_bytes.saturating_add(bytes);
                 self.enforce_bounds(blob_id);
                 for entry in self.nodes.values_mut().filter(|e| e.blob_id == blob_id) {
-                    entry.state = TspImageState::Ready(image.clone());
+                    entry.state = NodeImageState::Ready;
                 }
             }
             Err(_) => {
@@ -304,7 +351,7 @@ impl TspImageCache {
                 }
                 self.failed.insert(blob_id.to_owned());
                 for entry in self.nodes.values_mut().filter(|e| e.blob_id == blob_id) {
-                    entry.state = TspImageState::Failed;
+                    entry.state = NodeImageState::Failed;
                 }
             }
         }
@@ -315,8 +362,8 @@ impl TspImageCache {
     pub(super) fn retry_failed(&mut self) {
         self.failed.clear();
         for entry in self.nodes.values_mut() {
-            if matches!(entry.state, TspImageState::Failed) {
-                entry.state = TspImageState::Loading;
+            if matches!(entry.state, NodeImageState::Failed) {
+                entry.state = NodeImageState::Loading;
             }
         }
     }
@@ -348,13 +395,25 @@ impl TspImageCache {
                 .shared
                 .iter()
                 .filter(|(id, _)| id.as_str() != keep)
-                .min_by_key(|(_, entry)| entry.last_used)
+                .min_by_key(|(_, entry)| entry.last_used.get())
                 .map(|(id, _)| id.clone())
             else {
                 break;
             };
             if let Some(removed) = self.shared.remove(&oldest) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+                // Live nodes still referencing the evicted blob must not
+                // re-request it on the very next frame — that would refetch
+                // and re-evict in an endless thrash loop. Marking the blob
+                // failed (same as a decode error) renders the fallback and
+                // suppresses further requests until the node is removed or a
+                // reconnect retries failures.
+                if self.nodes.values().any(|entry| entry.blob_id == oldest) {
+                    self.failed.insert(oldest.clone());
+                    for entry in self.nodes.values_mut().filter(|e| e.blob_id == oldest) {
+                        entry.state = NodeImageState::Failed;
+                    }
+                }
             }
         }
     }

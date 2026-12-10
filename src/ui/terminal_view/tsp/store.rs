@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{App, Bounds, Entity, Pixels, ScrollHandle, Window, point, px};
@@ -418,8 +419,11 @@ pub(crate) enum FlowPanelAction {
 
 pub(crate) type FlowActionSink = Arc<dyn Fn(FlowPanelAction, &mut App)>;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct TspSurfaceStore {
+    /// Unique per-instance element-id scope so two live `TerminalView`s in
+    /// split panes never collide on shared flow-panel or widget `ElementId`s.
+    pub(super) scope_id: u64,
     surfaces: BTreeMap<String, RenderedSurface>,
     unfolded_lenses: HashSet<String>,
     local_folds: BTreeMap<(String, String), bool>,
@@ -432,6 +436,28 @@ pub(crate) struct TspSurfaceStore {
     dismissed_flow_cards: HashSet<String>,
     pub(crate) scroll: Rc<RefCell<TspScrollState>>,
     pub(crate) ui: Rc<RefCell<TspUiState>>,
+}
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for TspSurfaceStore {
+    fn default() -> Self {
+        Self {
+            scope_id: NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed),
+            surfaces: BTreeMap::new(),
+            unfolded_lenses: HashSet::new(),
+            local_folds: BTreeMap::new(),
+            patch_states: BTreeMap::new(),
+            markdown_views: BTreeMap::new(),
+            diff_views: BTreeMap::new(),
+            ast_diffs: AstDiffSummaryCache::default(),
+            images: TspImageCache::default(),
+            collapsed_flow_cards: HashSet::new(),
+            dismissed_flow_cards: HashSet::new(),
+            scroll: Rc::new(RefCell::new(TspScrollState::default())),
+            ui: Rc::new(RefCell::new(TspUiState::default())),
+        }
+    }
 }
 
 impl TspSurfaceStore {
@@ -626,8 +652,35 @@ impl TspSurfaceStore {
     }
 
     /// Returns the async blob state for an `image` node, if it references a blob.
-    pub(crate) fn image_state(&self, surface_id: &str, node_id: &str) -> Option<&TspImageState> {
+    pub(crate) fn image_state(&self, surface_id: &str, node_id: &str) -> Option<TspImageState> {
         self.images.state(surface_id, node_id)
+    }
+
+    /// Whether any live `image` node still needs a blob fetch dispatched.
+    pub(crate) fn has_pending_blob_requests(&self) -> bool {
+        self.images.has_pending_requests()
+    }
+
+    /// Resolves the node a string `"anchor": "caret"` overlay attaches to: the
+    /// runtime-reported focused node when it is an `editor` or `input`, else
+    /// the first visible `editor`/`input` in region order (`main`, `dock`,
+    /// `layer`), or `None` when the surface has no caret-bearing node.
+    pub(super) fn caret_anchor_target(&self, surface_id: &str) -> Option<String> {
+        let surface = self.surfaces.get(surface_id)?;
+        if let Some(focused) = surface.focused.as_deref() {
+            let focused_node = [&surface.main, &surface.dock, &surface.layer]
+                .into_iter()
+                .find_map(|region| find_node(region, focused));
+            if let Some(node) = focused_node
+                && matches!(node.k.as_str(), "editor" | "input")
+                && node.p.get("hidden").and_then(Value::as_bool) != Some(true)
+            {
+                return Some(focused.to_owned());
+            }
+        }
+        [&surface.main, &surface.dock, &surface.layer]
+            .into_iter()
+            .find_map(|region| find_caret_kind_node(region).map(str::to_owned))
     }
 
     /// Drains one asynchronous fetch request per distinct uncached blob.
@@ -1152,6 +1205,23 @@ fn find_node<'a>(nodes: &'a [RenderedNode], id: &str) -> Option<&'a RenderedNode
             return Some(node);
         }
         if let Some(found) = find_node(&node.c, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Depth-first search for the first visible `editor`/`input` node — the nodes
+/// that can present a text caret for `"anchor": "caret"` overlays.
+fn find_caret_kind_node(nodes: &[RenderedNode]) -> Option<&str> {
+    for node in nodes {
+        if node.p.get("hidden").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if matches!(node.k.as_str(), "editor" | "input") {
+            return Some(node.id.as_str());
+        }
+        if let Some(found) = find_caret_kind_node(&node.c) {
             return Some(found);
         }
     }

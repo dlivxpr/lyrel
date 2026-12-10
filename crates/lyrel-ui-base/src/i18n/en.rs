@@ -13,6 +13,11 @@ pub fn translate_en(key: L10nKey) -> &'static str {
             "Saved history was not restored: this endpoint (build {build}, protocol v{protocol}) predates scrollback restore; update lyrel-runtime"
         }
         L10nKey::TerminalReturnLive => "↓ {rows} lines · Return to live",
+        L10nKey::TspFlowExpand => "Expand",
+        L10nKey::TspFlowCollapse => "Collapse",
+        L10nKey::TspFlowExpandAll => "Expand all",
+        L10nKey::TspFlowCollapseAll => "Collapse all",
+        L10nKey::TspFlowClearClosed => "Clear closed",
         L10nKey::NotificationInbox => "Notifications",
         L10nKey::NotificationClearHistory => "Clear notification history",
         L10nKey::NotificationScope => {

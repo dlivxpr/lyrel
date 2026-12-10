@@ -17,7 +17,7 @@ use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::{Sizable as _, clipboard::Clipboard, tooltip::Tooltip};
 use gpui_kit::{
     App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, rems,
 };
 use lyrel_foundation::core::web::{WebRoute, classify};
 use lyrel_ui_base::external_link::{ExternalLinkSource, extract_scheme, open_external_link};
@@ -312,7 +312,7 @@ where
             div()
                 .absolute()
                 .top_1()
-                .right(px(76.0))
+                .right(rems(4.75))
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()

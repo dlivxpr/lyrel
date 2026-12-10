@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gpui_kit::base::{FocusTrapElement as _, actions::Cancel};
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement as _, IntoElement as _, ParentElement, Role,
-    SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, Window, black, div,
-    point, px, relative,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt as _, Window, div, relative,
+    rems,
 };
 use serde_json::Value;
 
@@ -189,7 +189,7 @@ pub(super) fn render_layer_region(
                     .items_center()
                     .justify_center()
                     .p_6()
-                    .bg(black().opacity(0.35))
+                    .bg(ctx.theme.overlay)
                     .child(render_node(surface_id, node, ctx, cx)),
             );
             continue;
@@ -218,13 +218,8 @@ pub(super) fn render_layer_region(
         }
         let mut slot_inner = div().absolute().inset_0().flex().p_4();
         if is_modal {
-            slot_inner = slot_inner.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .bg(black().opacity(0.45))
-                    .occlude(),
-            );
+            slot_inner =
+                slot_inner.child(div().absolute().inset_0().bg(ctx.theme.overlay).occlude());
             let fh = ctx
                 .store
                 .ui
@@ -246,7 +241,7 @@ pub(super) fn render_layer_region(
             node.id
         ))));
         let card = render_node(surface_id, node, ctx, cx);
-        let slot = apply_anchor(slot, surface_id, node, card, ctx);
+        let slot = apply_anchor(slot, surface_id, node, card, ctx, window.rem_size());
         layer = layer.child(slot);
     }
     layer.into_any_element()
@@ -258,6 +253,7 @@ fn apply_anchor(
     node: &RenderedNode,
     card: AnyElement,
     ctx: &RenderCtx<'_>,
+    rem_size: gpui_kit::Pixels,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     if let Some(side) = node.p.get("side").and_then(Value::as_str) {
         let frac = node
@@ -292,35 +288,68 @@ fn apply_anchor(
         Some(Value::String(s)) if s == "bottom" => {
             slot.items_end().justify_center().pb_3().child(card)
         }
+        // Bare `"anchor": "caret"` resolves against the surface's focused (or
+        // first) `editor`/`input` node and falls back to bottom-centered when
+        // the surface has no caret-bearing node at all.
+        Some(Value::String(s)) if s == "caret" => {
+            if let Some(target_id) = ctx.store.caret_anchor_target(surface_id) {
+                return position_at_node(slot, surface_id, &target_id, false, card, ctx, rem_size);
+            }
+            slot.items_end().justify_center().pb_4().child(card)
+        }
         Some(Value::Object(obj)) => {
             let target = obj
                 .get("caret")
                 .or_else(|| obj.get("node"))
                 .and_then(Value::as_str);
             let above = obj.get("side").and_then(Value::as_str) == Some("above");
-            if let Some(target_id) = target
-                && let Some(bounds) = ctx.store.scroll.borrow().node_bounds(surface_id, target_id)
-            {
-                let offset = ctx
-                    .store
-                    .scroll_container_for(surface_id, target_id)
-                    .map(|c| ctx.store.scroll.borrow_mut().scroll_handle_for(&c).offset())
-                    .unwrap_or_else(|| point(px(0.0), px(0.0)));
-                let origin = bounds.origin + offset;
-                let top = if above {
-                    (origin.y - px(140.0)).max(px(8.0))
-                } else {
-                    origin.y + bounds.size.height + px(4.0)
-                };
-                let left = origin.x.max(px(8.0));
-                return slot
-                    .p_0()
-                    .items_start()
-                    .justify_start()
-                    .child(div().absolute().top(top).left(left).child(card));
+            if let Some(target_id) = target {
+                return position_at_node(slot, surface_id, target_id, above, card, ctx, rem_size);
             }
             slot.items_end().justify_center().pb_4().child(card)
         }
         _ => slot.items_center().justify_center().child(card),
     }
+}
+
+/// Positions the overlay card next to a target node's last painted bounds
+/// (`above` or below), using rem-scaled gaps so font scaling keeps the card
+/// attached instead of drifting. Falls back to bottom-centered when the node
+/// has no recorded bounds yet.
+fn position_at_node(
+    slot: gpui_kit::Stateful<gpui_kit::Div>,
+    surface_id: &str,
+    target_id: &str,
+    above: bool,
+    card: AnyElement,
+    ctx: &RenderCtx<'_>,
+    rem_size: gpui_kit::Pixels,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    // Resolve bounds before entering the if-let body: keeping the
+    // scrutinee's immutable borrow alive across it would panic when the
+    // scroll-handle lookup below takes a mutable borrow.
+    let node_bounds = ctx.store.scroll.borrow().node_bounds(surface_id, target_id);
+    if let Some(bounds) = node_bounds {
+        let offset = ctx
+            .store
+            .scroll_container_for(surface_id, target_id)
+            .map(|c| ctx.store.scroll.borrow_mut().scroll_handle_for(&c).offset())
+            .unwrap_or_default();
+        let margin = rems(0.5).to_pixels(rem_size);
+        let gap = rems(0.25).to_pixels(rem_size);
+        let estimated_card_height = rems(8.75).to_pixels(rem_size);
+        let origin = bounds.origin + offset;
+        let top = if above {
+            (origin.y - estimated_card_height).max(margin)
+        } else {
+            origin.y + bounds.size.height + gap
+        };
+        let left = origin.x.max(margin);
+        return slot
+            .p_0()
+            .items_start()
+            .justify_start()
+            .child(div().absolute().top(top).left(left).child(card));
+    }
+    slot.items_end().justify_center().pb_4().child(card)
 }

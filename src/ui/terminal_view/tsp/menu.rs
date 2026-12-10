@@ -11,14 +11,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, Window,
-    div, px,
+    div, rems,
 };
 use lyrel_ui_base::i18n::{L10nKey, t};
 use serde_json::{Map, Value};
 
 use super::interactions::{TspUiState, extract_node_action};
 use super::links::{TspLinkTarget, execute_tsp_open, resolve_node_open, with_copy_affordance};
-use super::render::{RenderCtx, build_action_event_with_value};
+use super::render::{RenderCtx, build_action_event_with_value, split_action};
 use super::store::{RenderedNode, SurfaceEventSink};
 use super::widgets::lucide_icon;
 
@@ -108,13 +108,6 @@ fn humanize_act(act: &str) -> String {
     chars.into_iter().collect()
 }
 
-fn split_act_value(raw: &str) -> (&str, Option<&str>) {
-    match raw.split_once('=') {
-        Some((act, val)) => (act, Some(val)),
-        None => (raw, None),
-    }
-}
-
 fn menu_disabled(value: Option<&Value>) -> bool {
     match value {
         Some(Value::Bool(b)) => *b,
@@ -188,7 +181,7 @@ fn build_tsp_popup_menu(
                 ));
             }
             Value::String(raw) => {
-                let (act, val) = split_act_value(raw);
+                let (act, val) = split_action(raw);
                 let sf = surface_id.to_owned();
                 let nid = node_id.to_owned();
                 let ev = on_event.clone();
@@ -350,7 +343,7 @@ fn build_tsp_popup_menu(
                 let nid = node_id.to_owned();
                 let ev = on_event.clone();
                 let ui_ref = ui.clone();
-                let (act, val) = split_act_value(&id);
+                let (act, val) = split_action(&id);
                 let act_owned = act.to_owned();
                 let val_owned = val.map(str::to_owned);
                 let radio_peers: Vec<String> = radio_group
@@ -414,7 +407,7 @@ fn build_tsp_popup_menu(
             ui,
         ));
     }
-    menu.min_w(px(180.))
+    menu.min_w(rems(11.25).to_pixels(window.rem_size()))
 }
 
 /// Attaches a native `gpui-kit` `ContextMenu` (`PopupMenu`) when `controlling`

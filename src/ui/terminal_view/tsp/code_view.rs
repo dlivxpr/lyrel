@@ -17,7 +17,7 @@ use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, HighlightStyle, InteractiveElement as _,
     IntoElement as _, ParentElement as _, SharedString, Styled as _, StyledText,
-    TestSupportExt as _, div, prelude::FluentBuilder as _, px,
+    TestSupportExt as _, div, prelude::FluentBuilder as _, rems,
 };
 use lyrel_workbench_editor::highlighter::{
     canonical_language_name, has_highlighter, highlight_code_lines, highlight_code_spans,
@@ -29,8 +29,11 @@ use super::render::RenderCtx;
 use super::store::RenderedNode;
 
 const MAX_CACHED_CODE_BLOCKS: usize = 128;
-const DIFF_ROW_HEIGHT: f32 = 20.0;
-const DIFF_HEADER_HEIGHT: f32 = 32.0;
+/// Diff row/header heights in rem units (20px and 32px at the default 16px
+/// rem) so the inline diff card scales with the user's font size instead of
+/// clipping rows at fixed pixels.
+const DIFF_ROW_HEIGHT_REMS: f32 = 1.25;
+const DIFF_HEADER_HEIGHT_REMS: f32 = 2.0;
 const MAX_INLINE_DIFF_ROWS: usize = 18;
 
 struct CachedCodeLines {
@@ -472,7 +475,7 @@ pub(super) fn render_diff_block(
     let wrap = node.p.get("wrap").and_then(Value::as_bool).unwrap_or(true);
     if let Some(cached) = ctx.store.diff_view(surface_id, &node.id) {
         let rows = cached.rows().clamp(2, MAX_INLINE_DIFF_ROWS) as f32;
-        let height = px(rows * DIFF_ROW_HEIGHT + DIFF_HEADER_HEIGHT);
+        let height = rems(rows * DIFF_ROW_HEIGHT_REMS + DIFF_HEADER_HEIGHT_REMS);
         let el = div()
             .id(elem_id)
             .test_support()

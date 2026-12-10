@@ -1630,9 +1630,19 @@ impl RoamingWorkspace {
                 let visible = self.workspace_visible
                     && self.layout.root.is_some()
                     && self.zoomed_block.is_none_or(|zoomed| zoomed == *block_id);
-                view.update(cx, |term, cx| term.set_pane_visible(visible, cx));
+                // Skip the nested entity update when nothing changed; this
+                // runs inside `render`, where redundant mutations re-render
+                // the whole tree every frame.
+                if view.read(cx).is_pane_visible() != visible {
+                    view.update(cx, |term, cx| term.set_pane_visible(visible, cx));
+                }
             }
         }
+    }
+
+    /// Whether this workspace's tab is currently the foreground tab.
+    pub(crate) fn is_workspace_visible(&self) -> bool {
+        self.workspace_visible
     }
 
     #[cfg(test)]

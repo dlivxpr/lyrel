@@ -30,6 +30,7 @@ use gpui_kit::{
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, rems,
 };
+use lyrel_ui_base::i18n::{L10nKey, t};
 use serde_json::Value;
 
 pub(crate) use images::{TspImageState, decode_blob_image};
@@ -149,9 +150,15 @@ pub(crate) fn render_tsp_surfaces_with_fold(
         .map(|s| (s.id.clone(), s.id.clone()))
         .collect();
 
+    // Element ids for the shared flow-panel chrome carry the store's
+    // per-instance scope so two `TerminalView`s in split panes never share
+    // interactive element state (scroll, buttons) through colliding ids.
+    let scope = store.scope_id;
     let mut scroll_area =
         track_scroll_container(div(), &flow_container, &direct_children, &flow_ctx)
-            .id("tsp-surfaces-root")
+            .id(ElementId::Name(SharedString::from(format!(
+                "tsp-surfaces-root-{scope}"
+            ))))
             .flex_1()
             .min_h_0()
             .w_full()
@@ -186,19 +193,22 @@ pub(crate) fn render_tsp_surfaces_with_fold(
             cx,
         ));
     }
-    scroll_area = scroll_area.child(Scrollbar::vertical(&flow_handle).id("tsp-flow-scrollbar"));
+    scroll_area = scroll_area.child(Scrollbar::vertical(&flow_handle).id(ElementId::Name(
+        SharedString::from(format!("tsp-flow-scrollbar-{scope}")),
+    )));
 
     let all_collapsed = store.all_flow_cards_collapsed();
     let visible_ids: Vec<String> = flow_surfaces.iter().map(|s| s.id.clone()).collect();
-    let mut collapse_all_btn =
-        Button::new("tsp-flow-collapse-all")
-            .ghost()
-            .xsmall()
-            .label(if all_collapsed {
-                "Expand all"
-            } else {
-                "Collapse all"
-            });
+    let mut collapse_all_btn = Button::new(ElementId::Name(SharedString::from(format!(
+        "tsp-flow-collapse-all-{scope}"
+    ))))
+    .ghost()
+    .xsmall()
+    .label(if all_collapsed {
+        t(L10nKey::TspFlowExpandAll)
+    } else {
+        t(L10nKey::TspFlowCollapseAll)
+    });
     if let Some(sink) = on_flow_action.as_ref() {
         let sink = sink.clone();
         collapse_all_btn = collapse_all_btn.on_click(move |_, _, cx| {
@@ -213,11 +223,13 @@ pub(crate) fn render_tsp_surfaces_with_fold(
     }
 
     let closed_ids = store.closed_flow_surface_ids();
-    let mut clear_closed_btn = Button::new("tsp-flow-clear-closed")
-        .ghost()
-        .xsmall()
-        .label("Clear closed")
-        .disabled(closed_ids.is_empty());
+    let mut clear_closed_btn = Button::new(ElementId::Name(SharedString::from(format!(
+        "tsp-flow-clear-closed-{scope}"
+    ))))
+    .ghost()
+    .xsmall()
+    .label(t(L10nKey::TspFlowClearClosed))
+    .disabled(closed_ids.is_empty());
     if let Some(sink) = on_flow_action.as_ref()
         && !closed_ids.is_empty()
     {
@@ -228,7 +240,9 @@ pub(crate) fn render_tsp_surfaces_with_fold(
     }
 
     let header = h_flex()
-        .id("tsp-flow-header")
+        .id(ElementId::Name(SharedString::from(format!(
+            "tsp-flow-header-{scope}"
+        ))))
         .test_support()
         .flex_none()
         .w_full()
@@ -253,7 +267,9 @@ pub(crate) fn render_tsp_surfaces_with_fold(
         );
 
     div()
-        .id("tsp-flow-panel")
+        .id(ElementId::Name(SharedString::from(format!(
+            "tsp-flow-panel-{scope}"
+        ))))
         .test_support()
         .relative()
         .w_full()
@@ -476,7 +492,7 @@ fn render_flow_surface(
         ))))
         .ghost()
         .xsmall()
-        .label("Close");
+        .label(t(L10nKey::Close));
         if controlling && let Some(sink) = on_flow_action.as_ref() {
             let sink = sink.clone();
             let id = surface.id.clone();
@@ -548,14 +564,18 @@ fn render_flow_surface(
     ))))
     .ghost()
     .xsmall()
-    .label(if collapsed { "Expand" } else { "Collapse" });
+    .label(if collapsed {
+        t(L10nKey::TspFlowExpand)
+    } else {
+        t(L10nKey::TspFlowCollapse)
+    });
     let mut close_btn = Button::new(ElementId::Name(SharedString::from(format!(
         "tsp-flow-close-{}",
         surface.id
     ))))
     .ghost()
     .xsmall()
-    .label("Close");
+    .label(t(L10nKey::Close));
     if controlling && let Some(sink) = on_flow_action.as_ref() {
         let collapse_sink = sink.clone();
         let close_sink = sink.clone();
