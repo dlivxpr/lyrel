@@ -8,11 +8,13 @@ pub const DEFAULT_APC_LIMIT: usize = 65_536;
 pub const DEFAULT_CREDITS: u32 = 2;
 pub const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
-/// Zero-trust `hello.kinds` whitelist.
+/// Zero-trust `hello.kinds` whitelist (ADR-0010/0012/0017).
 ///
-/// Explicitly EXCLUDES `web` (arbitrary URL WebView / SSRF risk) and `media`
-/// (local file path read risk). Includes M4 native `lyrel.ast_diff` and
-/// `lyrel.markdown` kinds (rendered on the client per ADR-0012).
+/// Advertises only the natively crafted core kinds plus Lyrel's client-rendered
+/// `lyrel.ast_diff` and `lyrel.markdown`. Permanently EXCLUDES `web` (arbitrary
+/// URL WebView / SSRF risk) and `media` (local file path read risk), as well as
+/// uncrafted long-tail kinds so programs degrade to `rows` or basic primitives
+/// instead of rendering placeholder chrome.
 pub const SAFE_KINDS: &[&str] = &[
     "col",
     "row",
@@ -29,8 +31,6 @@ pub const SAFE_KINDS: &[&str] = &[
     "kv",
     "stats",
     "table",
-    "tree",
-    "json",
     "badge",
     "kbd",
     "icon",
@@ -42,10 +42,8 @@ pub const SAFE_KINDS: &[&str] = &[
     "spinner",
     "shimmer",
     "elapsed",
-    "rate",
     "progress",
     "meter",
-    "chart",
     "effort",
     "editor",
     "input",
@@ -58,30 +56,9 @@ pub const SAFE_KINDS: &[&str] = &[
     "agent",
     "checklist",
     "block",
-    "select",
-    "switch",
-    "slider",
-    "field",
-    "otp",
     "buttons",
-    "avatar",
-    "avatars",
-    "breadcrumb",
-    "pager",
-    "empty",
-    "skeleton",
-    "menu",
-    "menubar",
-    "nav",
-    "split",
     "scroll",
-    "carousel",
     "message",
-    "attachment",
-    "trace",
-    "stacktrace",
-    "suggestions",
-    "questions",
     "el",
     "lyrel.ast_diff",
     "lyrel.markdown",

@@ -764,8 +764,10 @@ pub(crate) type SurfaceEventSink = Arc<dyn Fn(String, Value) + Send + Sync>;
 pub(crate) type LensToggleSink = Arc<dyn Fn(String, &mut App)>;
 pub(crate) type NodeFoldSink = Arc<dyn Fn(String, String, bool, &mut App)>;
 
-/// Client-side mirror of `lyrel-tsp::protocol::SAFE_KINDS` (ADR-0010/0012/0013).
-/// Excludes `web` and `media`; `lyrel-app` never links L1 `lyrel-tsp`.
+/// Client-side mirror of `lyrel-tsp::protocol::SAFE_KINDS` (ADR-0010/0012/0017).
+/// Advertises only natively crafted core kinds plus `lyrel.ast_diff` and
+/// `lyrel.markdown`; permanently excludes `web`, `media`, and uncrafted
+/// long-tail kinds. `lyrel-app` never links L1 `lyrel-tsp`.
 pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
     "col",
     "row",
@@ -782,8 +784,6 @@ pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
     "kv",
     "stats",
     "table",
-    "tree",
-    "json",
     "badge",
     "kbd",
     "icon",
@@ -795,10 +795,8 @@ pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
     "spinner",
     "shimmer",
     "elapsed",
-    "rate",
     "progress",
     "meter",
-    "chart",
     "effort",
     "editor",
     "input",
@@ -811,30 +809,9 @@ pub(crate) const SAFE_TSP_KINDS: &[&str] = &[
     "agent",
     "checklist",
     "block",
-    "select",
-    "switch",
-    "slider",
-    "field",
-    "otp",
     "buttons",
-    "avatar",
-    "avatars",
-    "breadcrumb",
-    "pager",
-    "empty",
-    "skeleton",
-    "menu",
-    "menubar",
-    "nav",
-    "split",
     "scroll",
-    "carousel",
     "message",
-    "attachment",
-    "trace",
-    "stacktrace",
-    "suggestions",
-    "questions",
     "el",
     "lyrel.ast_diff",
     "lyrel.markdown",
@@ -4017,5 +3994,207 @@ mod gpui_tests {
             painted,
         });
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn safe_tsp_kinds_mirror_narrowed_protocol_whitelist_and_filter_plugin_nodes() {
+        let expected: &[&str] = &[
+            "col",
+            "row",
+            "card",
+            "section",
+            "rule",
+            "spacer",
+            "text",
+            "md",
+            "code",
+            "diff",
+            "ansi",
+            "rows",
+            "kv",
+            "stats",
+            "table",
+            "badge",
+            "kbd",
+            "icon",
+            "image",
+            "list",
+            "item",
+            "tabs",
+            "picker",
+            "spinner",
+            "shimmer",
+            "elapsed",
+            "progress",
+            "meter",
+            "effort",
+            "editor",
+            "input",
+            "button",
+            "status",
+            "seg",
+            "toast",
+            "overlay",
+            "tool",
+            "agent",
+            "checklist",
+            "block",
+            "buttons",
+            "scroll",
+            "message",
+            "el",
+            "lyrel.ast_diff",
+            "lyrel.markdown",
+        ];
+        assert_eq!(
+            SAFE_TSP_KINDS, expected,
+            "client SAFE_TSP_KINDS must mirror lyrel-tsp::protocol::SAFE_KINDS"
+        );
+
+        let raw_nodes = vec![
+            json!({
+                "id": "root",
+                "k": "card",
+                "p": { "title": "Core card" },
+                "c": [
+                    { "id": "ok-md", "k": "md", "p": { "text": "Hello" } },
+                    { "id": "ok-diff", "k": "lyrel.ast_diff", "p": { "path": "src/lib.rs" } },
+                    { "id": "no-web", "k": "web", "p": { "url": "https://evil.example" } },
+                    { "id": "no-avatar", "k": "avatar", "p": { "label": "A" } },
+                    { "id": "no-menu", "k": "menu", "p": { "label": "Menu" } }
+                ]
+            }),
+            json!({ "id": "no-media", "k": "media", "p": {} }),
+            json!({ "id": "no-chart", "k": "chart", "p": { "label": "Chart" } }),
+            json!({ "id": "no-tree", "k": "tree", "p": { "label": "Tree" } }),
+            json!({ "id": "no-questions", "k": "questions", "p": { "label": "Q" } }),
+        ];
+        let safe = parse_safe_plugin_nodes(&raw_nodes);
+        assert_eq!(safe.len(), 1, "uncrafted top-level kinds must be filtered");
+        let child_ids: Vec<&str> = safe[0].c.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            child_ids,
+            vec!["ok-md", "ok-diff"],
+            "uncrafted nested kinds must be filtered without dropping crafted siblings"
+        );
+    }
+
+    struct MeasureHarness {
+        store: Arc<Mutex<TspSurfaceStore>>,
+        events: Arc<Mutex<Vec<(String, Value)>>>,
+        measured: Arc<Mutex<Vec<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    }
+
+    impl Render for MeasureHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let measured = self.measured.clone();
+            let events = self.events.clone();
+            let sink: SurfaceEventSink = Arc::new(move |sf, ev| {
+                events.lock().unwrap().push((sf, ev));
+            });
+            let store = self.store.lock().unwrap().clone();
+            div()
+                .w(px(800.0))
+                .flex()
+                .flex_col()
+                .child(render_tsp_surfaces(
+                    &store, true, false, sink, None, None, cx,
+                ))
+                .on_children_prepainted(move |bounds, _, _| {
+                    *measured.lock().unwrap() = bounds;
+                })
+        }
+    }
+
+    #[gpui_kit::test]
+    fn unknown_runtime_kinds_render_text_fallback_without_dropping_sibling_nodes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{VisualTestContext, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::component::init);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let measured = Arc::new(Mutex::new(Vec::new()));
+        let mut store = TspSurfaceStore::default();
+        store.apply_frame(SurfaceFrame::Ops {
+            surface_id: "s-unknown".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": {
+                    "id": "s-unknown",
+                    "mode": "flow",
+                    "title": "Unknown kinds",
+                    "listen": true,
+                    "open": true,
+                    "seq": 1,
+                    "main": [
+                        { "id": "before", "k": "text", "p": { "text": "Before" } },
+                        { "id": "after", "k": "text", "p": { "text": "After" } }
+                    ]
+                }
+            }),
+        });
+        let shared_store = Arc::new(Mutex::new(store));
+
+        let window = cx.add_window(|_, _| MeasureHarness {
+            store: shared_store.clone(),
+            events: events.clone(),
+            measured: measured.clone(),
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        let baseline = measured.lock().unwrap()[0];
+
+        // A program that ignores `hello.kinds` sends uncrafted kinds at runtime,
+        // both between existing siblings and appended in a later frame.
+        shared_store.lock().unwrap().apply_frame(SurfaceFrame::Ops {
+            surface_id: "s-unknown".into(),
+            seq: 2,
+            payload: json!({
+                "op": "frame",
+                "s": 2,
+                "ops": [
+                    ["add", "future", "main", "after", {
+                        "id": "future",
+                        "k": "future.widget",
+                        "p": { "label": "Fallback label" },
+                        "c": [
+                            { "id": "inner", "k": "text", "p": { "text": "Inner child" } }
+                        ]
+                    }],
+                    ["add", "late-unknown", "main", null, {
+                        "id": "late-unknown",
+                        "k": "chart",
+                        "p": { "value": "42%" },
+                        "c": [
+                            { "id": "late-child", "k": "badge", "p": { "text": "Live" } }
+                        ]
+                    }]
+                ]
+            }),
+        });
+
+        let store = shared_store.lock().unwrap();
+        let surface = &store.surfaces()["s-unknown"];
+        let ids: Vec<&str> = surface.main.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["before", "future", "after", "late-unknown"],
+            "runtime surface tree must preserve unknown kinds and their siblings in order"
+        );
+        drop(store);
+
+        vcx.update(|window, cx| window.render_frame(cx));
+        let with_fallback = measured.lock().unwrap()[0];
+        assert!(
+            with_fallback.size.height > baseline.size.height + px(40.0),
+            "unknown kinds and their children must lay out and paint gently alongside siblings \
+             (baseline: {baseline:?}, with fallback: {with_fallback:?})"
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "passive fallback rendering must not emit interaction events"
+        );
     }
 }

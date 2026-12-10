@@ -181,6 +181,96 @@ fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_b
         result["has_markdown"], true,
         "lyrel.markdown must be advertised in M4"
     );
+    let advertised: Vec<&str> = result["kinds"]
+        .as_array()
+        .expect("tern-sdk hello kinds array")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let expected_core: &[&str] = &[
+        "col",
+        "row",
+        "card",
+        "section",
+        "rule",
+        "spacer",
+        "text",
+        "md",
+        "code",
+        "diff",
+        "ansi",
+        "rows",
+        "kv",
+        "stats",
+        "table",
+        "badge",
+        "kbd",
+        "icon",
+        "image",
+        "list",
+        "item",
+        "tabs",
+        "picker",
+        "spinner",
+        "shimmer",
+        "elapsed",
+        "progress",
+        "meter",
+        "effort",
+        "editor",
+        "input",
+        "button",
+        "status",
+        "seg",
+        "toast",
+        "overlay",
+        "tool",
+        "agent",
+        "checklist",
+        "block",
+        "buttons",
+        "scroll",
+        "message",
+        "el",
+        "lyrel.ast_diff",
+        "lyrel.markdown",
+    ];
+    assert_eq!(
+        advertised, expected_core,
+        "unmodified tern-sdk must see only the narrowed natively crafted whitelist"
+    );
+    for uncrafted in [
+        "tree",
+        "json",
+        "rate",
+        "chart",
+        "select",
+        "switch",
+        "slider",
+        "field",
+        "otp",
+        "avatar",
+        "avatars",
+        "breadcrumb",
+        "pager",
+        "empty",
+        "skeleton",
+        "menu",
+        "menubar",
+        "nav",
+        "split",
+        "carousel",
+        "attachment",
+        "trace",
+        "stacktrace",
+        "suggestions",
+        "questions",
+    ] {
+        assert!(
+            !advertised.contains(&uncrafted),
+            "uncrafted long-tail kind {uncrafted} must not be advertised"
+        );
+    }
     let blob_id = result["blob_id"].as_str().unwrap();
     assert_eq!(result["blobs_have"], json!([blob_id]));
     // Close terminals before shutdown so holders exit cleanly.
@@ -201,6 +291,41 @@ fn unmodified_tern_sdk_handshake_enforces_zero_trust_kinds_and_blobs_and_falls_b
     assert_eq!(fallback["connected"], false);
     assert_eq!(fallback["fallback"], "ansi");
     runtime_off.shutdown(&state_off);
+}
+
+#[test]
+fn unknown_surface_frame_emits_surface_specific_error_and_reopens_cleanly() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state-unknown-surface");
+    let out = sandbox.path().join("unknown-surface.json");
+    let runtime = TestRuntime::start(&state, &[]);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = spawn_demo_terminal(&mut client, "unknown-surface-recovery", &out);
+    client
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+
+    let result = wait_for_json(&out, Duration::from_secs(8));
+    assert_eq!(
+        result["error_msg"], "unknown surface lost-sf",
+        "unknown-surface error event must include the surface id so programs can recover: {result}"
+    );
+    assert_eq!(result["reopened"], true, "program must reopen lost surface");
+
+    let (_, snap_bytes) = client
+        .read_surface_snapshot("lost-sf".into())
+        .expect("read reopened surface snapshot");
+    let snap: Value = serde_json::from_slice(&snap_bytes).unwrap();
+    assert_eq!(snap["id"], "lost-sf");
+    assert_eq!(snap["open"], true);
+    assert_eq!(snap["seq"], 1);
+    assert_eq!(
+        snap["main"][0]["p"]["text"], "recovered-after-unknown-surface",
+        "reopened surface must accept frames cleanly: {snap}"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
 }
 
 #[test]

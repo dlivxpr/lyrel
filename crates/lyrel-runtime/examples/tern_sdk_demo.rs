@@ -44,6 +44,7 @@ fn main() {
         "ack-and-events" => run_ack_and_events(&out_path),
         "ack-pause" => run_ack_pause(&out_path),
         "patch-events" => run_patch_events(&out_path),
+        "unknown-surface-recovery" => run_unknown_surface_recovery(&out_path),
         "burst-resync" => run_burst_resync(&out_path, args.get(3), args.get(4)),
         "burst-close-first" => {
             run_burst_close_first(&out_path, args.get(3), args.get(4), args.get(5))
@@ -441,6 +442,58 @@ fn run_ack_pause(out_path: &PathBuf) {
         }),
     );
     let _ = session.close();
+}
+
+/// #661 unknown-surface recovery fixture: sends a frame to a surface the
+/// terminal does not know, expects `error` with `msg == "unknown surface <sf>"`,
+/// then reopens the surface and renders a recovery frame.
+fn run_unknown_surface_recovery(out_path: &PathBuf) {
+    use tern_sdk::term::{Terminal as _, Tty};
+    let mut tty = Tty::open().expect("open raw tty");
+    let payload = concat!(
+        "\x1b_tsp;q;{\"q\":\"hello\",\"v\":[1]}\x1b\\",
+        "\x1b_tsp;f;{\"sf\":\"lost-sf\",\"s\":1,\"ops\":[[\"add\",\"n1\",\"main\",null,{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"orphan\"}}]]}\x1b\\"
+    );
+    tty.write(payload.as_bytes()).unwrap();
+
+    let mut parser = Parser::new();
+    let mut buf = [0u8; 4096];
+    let mut error_msg = None::<String>;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && error_msg.is_none() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let n = match tty.read(&mut buf, Some(left.min(Duration::from_millis(100)))) {
+            Ok(Some(n)) if n > 0 => n,
+            Ok(_) => continue,
+            Err(_) => break,
+        };
+        for item in parser.feed(&buf[..n]) {
+            if let Item::Event(tern_sdk::wire::Event::Error(err)) = item
+                && err.sf.as_deref() == Some("lost-sf")
+            {
+                error_msg = Some(err.msg);
+            }
+        }
+    }
+
+    let mut reopened = false;
+    if error_msg.as_deref() == Some("unknown surface lost-sf") {
+        let reopen = concat!(
+            "\x1b_tsp;o;{\"id\":\"lost-sf\",\"mode\":\"inline\",\"title\":\"Recovered\"}\x1b\\",
+            "\x1b_tsp;f;{\"sf\":\"lost-sf\",\"s\":1,\"ops\":[[\"add\",\"n1\",\"main\",null,{\"id\":\"n1\",\"k\":\"text\",\"p\":{\"text\":\"recovered-after-unknown-surface\"}}]]}\x1b\\"
+        );
+        tty.write(reopen.as_bytes()).unwrap();
+        reopened = true;
+    }
+
+    write_result(
+        out_path,
+        &json!({
+            "error_msg": error_msg,
+            "reopened": reopened,
+        }),
+    );
+    std::thread::sleep(Duration::from_millis(500));
 }
 
 fn run_patch_events(out_path: &PathBuf) {

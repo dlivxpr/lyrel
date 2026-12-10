@@ -820,7 +820,7 @@ impl TspEngine {
                     "ev": "error",
                     "sf": frame.sf,
                     "s": frame.s,
-                    "msg": "unknown surface",
+                    "msg": format!("unknown surface {}", frame.sf),
                 }),
             ));
             return;
@@ -1062,7 +1062,8 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn hello_whitelist_includes_multimodal_kinds_and_excludes_web_media() {
+    fn hello_whitelist_advertises_natively_crafted_core_kinds_and_excludes_web_media_and_long_tail()
+    {
         let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
         let outcome = engine.handle_apc(
             br#"q;{"q":"hello","v":[1],"app":"test","features":["send"]}"#,
@@ -1085,25 +1086,93 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(kinds.contains(&"col"));
-        assert!(kinds.contains(&"card"));
-        assert!(kinds.contains(&"button"));
-        assert!(
-            !kinds.contains(&"web"),
-            "web must be excluded by zero-trust"
+        let expected: &[&str] = &[
+            "col",
+            "row",
+            "card",
+            "section",
+            "rule",
+            "spacer",
+            "text",
+            "md",
+            "code",
+            "diff",
+            "ansi",
+            "rows",
+            "kv",
+            "stats",
+            "table",
+            "badge",
+            "kbd",
+            "icon",
+            "image",
+            "list",
+            "item",
+            "tabs",
+            "picker",
+            "spinner",
+            "shimmer",
+            "elapsed",
+            "progress",
+            "meter",
+            "effort",
+            "editor",
+            "input",
+            "button",
+            "status",
+            "seg",
+            "toast",
+            "overlay",
+            "tool",
+            "agent",
+            "checklist",
+            "block",
+            "buttons",
+            "scroll",
+            "message",
+            "el",
+            "lyrel.ast_diff",
+            "lyrel.markdown",
+        ];
+        assert_eq!(
+            kinds, expected,
+            "hello.kinds must advertise exactly the natively crafted core kinds + Lyrel kinds"
         );
-        assert!(
-            !kinds.contains(&"media"),
-            "media must be excluded by zero-trust"
-        );
-        assert!(
-            kinds.contains(&"lyrel.ast_diff"),
-            "lyrel.ast_diff must be advertised in M4"
-        );
-        assert!(
-            kinds.contains(&"lyrel.markdown"),
-            "lyrel.markdown must be advertised in M4"
-        );
+        let forbidden = [
+            "web",
+            "media",
+            "tree",
+            "json",
+            "rate",
+            "chart",
+            "select",
+            "switch",
+            "slider",
+            "field",
+            "otp",
+            "avatar",
+            "avatars",
+            "breadcrumb",
+            "pager",
+            "empty",
+            "skeleton",
+            "menu",
+            "menubar",
+            "nav",
+            "split",
+            "carousel",
+            "attachment",
+            "trace",
+            "stacktrace",
+            "suggestions",
+            "questions",
+        ];
+        for kind in forbidden {
+            assert!(
+                !kinds.contains(&kind),
+                "{kind} must not be advertised until natively crafted"
+            );
+        }
         assert!(engine.program_supports_send());
     }
 
@@ -1411,5 +1480,28 @@ mod tests {
         let send_wire = engine.encode_send_draft("s1", "hello", true).unwrap();
         let send_str = std::str::from_utf8(&send_wire).unwrap();
         assert!(send_str.contains(r#""id":"ed""#));
+    }
+
+    #[test]
+    fn frame_to_unknown_surface_emits_error_with_surface_id() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let outcome = engine.handle_apc(
+            br#"f;{"sf":"lost-sf","s":4,"ops":[["add","n1","main",null,{"id":"n1","k":"text","p":{"text":"orphan"}}]]}"#,
+            0,
+            80,
+            Instant::now(),
+        );
+        assert!(outcome.updates.is_empty());
+        assert_eq!(outcome.events.len(), 1);
+        let wire = std::str::from_utf8(&outcome.events[0]).unwrap();
+        let body = wire
+            .strip_prefix("\x1b_tsp;e;")
+            .and_then(|s| s.strip_suffix("\x1b\\"))
+            .expect("APC error event envelope");
+        let event: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(event["ev"], "error");
+        assert_eq!(event["sf"], "lost-sf");
+        assert_eq!(event["s"], 4);
+        assert_eq!(event["msg"], "unknown surface lost-sf");
     }
 }
