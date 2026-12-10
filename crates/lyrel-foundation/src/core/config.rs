@@ -357,6 +357,11 @@ pub struct Config {
     /// OSC 11 program background color so TUIs blend cleanly into pane edges.
     #[serde(default)]
     pub fill_padding_with_program_colors: bool,
+    /// Enable Tern Surface Protocol (TSP v1) native program surfaces in terminals.
+    /// When disabled, Lyrel never replies to TSP `hello` handshakes and ignores
+    /// incoming TSP APCs so programs (such as `omp`) fall back to ANSI rendering.
+    #[serde(default = "default_true")]
+    pub tsp_enabled: bool,
     /// Opt-in: draw a configurable border around the focused pane. Off by
     /// default so default pane framing is unchanged.
     #[serde(default)]
@@ -1345,6 +1350,7 @@ impl Default for Config {
             pane_density: PaneDensity::default(),
             pane_header_visibility: PaneHeaderVisibility::default(),
             fill_padding_with_program_colors: false,
+            tsp_enabled: true,
             active_pane_edge_highlight: false,
             active_pane_edge_color: None,
             active_pane_edge_opacity: ACTIVE_PANE_EDGE_OPACITY_DEFAULT,
@@ -3039,6 +3045,20 @@ mod tests {
         let json = serde_json::to_string(&on).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
         assert!(back.fill_padding_with_program_colors);
+    }
+
+    #[test]
+    fn tsp_enabled_defaults_true_and_round_trips() {
+        assert!(Config::default().tsp_enabled);
+
+        let old: Config = serde_json::from_str(r#"{"font_size": 15.0}"#).unwrap();
+        assert!(old.tsp_enabled);
+
+        let off: Config = serde_json::from_str(r#"{"tsp_enabled": false}"#).unwrap();
+        assert!(!off.tsp_enabled);
+        let json = serde_json::to_string(&off).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.tsp_enabled);
     }
 
     #[test]

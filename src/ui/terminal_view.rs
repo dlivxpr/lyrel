@@ -1846,6 +1846,10 @@ impl Render for TerminalView {
         if self.reverse_search.is_some() {
             key_ctx.push_str(" reverse_search");
         }
+        let tsp_enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .is_none_or(|c| c.tsp_enabled);
+        let tsp_pane_owner = tsp_enabled && self.tsp.has_pane_owner();
         let fill_program_bg = alt_screen
             && cx
                 .try_global::<lyrel_ui_base::config::Config>()
@@ -2570,7 +2574,7 @@ impl Render for TerminalView {
                     view.child(stack)
                 },
             )
-            .when(!self.tsp.is_empty(), |view| {
+            .when(tsp_pane_owner, |view| {
                 let commands = self.commands.clone();
                 let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
                     let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
@@ -2582,6 +2586,15 @@ impl Render for TerminalView {
                         cx.notify();
                     });
                 });
+                let entity_fold = cx.entity().downgrade();
+                let fold_sink: tsp::NodeFoldSink =
+                    Arc::new(move |surface_id, node_id, default_collapsed, cx| {
+                        let _ = entity_fold.update(cx, |this, cx| {
+                            this.tsp
+                                .toggle_node_fold(&surface_id, &node_id, default_collapsed);
+                            cx.notify();
+                        });
+                    });
                 let entity_patch = cx.entity().downgrade();
                 let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
                     let _ = entity_patch.update(cx, |this, cx| {
@@ -2589,12 +2602,13 @@ impl Render for TerminalView {
                     });
                 });
                 let bare_ssh = self.route.is_bare_ssh();
-                view.child(tsp::render_tsp_surfaces(
+                view.child(tsp::render_tsp_surfaces_with_fold(
                     &self.tsp,
                     controlling,
                     bare_ssh,
                     sink,
                     Some(toggle_raw),
+                    Some(fold_sink),
                     Some(patch_sink),
                     cx,
                 ))
@@ -2991,8 +3005,8 @@ impl Render for TerminalView {
                         .child(rows_box),
                 )
             })
-            .child(if self.tsp.has_active_screen() {
-                // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.
+            .child(if tsp_pane_owner {
+                // Keep a 0px paint trigger for DisplayPainted acks when an `inline` or `screen` surface owns the pane.
                 div()
                     .h(gpui_kit::px(0.0))
                     .overflow_hidden()
@@ -3045,6 +3059,48 @@ impl Render for TerminalView {
                     .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
+            .when(
+                tsp_enabled && !tsp_pane_owner && !self.tsp.is_empty(),
+                |view| {
+                    let commands = self.commands.clone();
+                    let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
+                        let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
+                    });
+                    let entity = cx.entity().downgrade();
+                    let toggle_raw: tsp::LensToggleSink = Arc::new(move |surface_id, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.tsp.toggle_lens_raw(&surface_id);
+                            cx.notify();
+                        });
+                    });
+                    let entity_fold = cx.entity().downgrade();
+                    let fold_sink: tsp::NodeFoldSink =
+                        Arc::new(move |surface_id, node_id, default_collapsed, cx| {
+                            let _ = entity_fold.update(cx, |this, cx| {
+                                this.tsp
+                                    .toggle_node_fold(&surface_id, &node_id, default_collapsed);
+                                cx.notify();
+                            });
+                        });
+                    let entity_patch = cx.entity().downgrade();
+                    let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
+                        let _ = entity_patch.update(cx, |this, cx| {
+                            this.handle_patch_action(action, cx);
+                        });
+                    });
+                    let bare_ssh = self.route.is_bare_ssh();
+                    view.child(tsp::render_tsp_surfaces_with_fold(
+                        &self.tsp,
+                        controlling,
+                        bare_ssh,
+                        sink,
+                        Some(toggle_raw),
+                        Some(fold_sink),
+                        Some(patch_sink),
+                        cx,
+                    ))
+                },
+            )
     }
 }
 

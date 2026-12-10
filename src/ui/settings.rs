@@ -3084,6 +3084,20 @@ impl SettingsView {
                     ))
                     .child(pref_row(
                         if is_zh_tm {
+                            "原生程序表面 (TSP)"
+                        } else {
+                            "Native Program Surfaces (TSP)"
+                        },
+                        if is_zh_tm {
+                            "允许支持 TSP 协议的程序（如 omp）使用原生界面渲染；关闭后程序将回退为普通终端 ANSI 输出。"
+                        } else {
+                            "Render TSP-capable programs (such as omp) with native surfaces. When off, programs fall back to plain ANSI output."
+                        },
+                        toggle_cfg("term-tsp-enabled", cfg.tsp_enabled, |c, v| c.tsp_enabled = v, cx),
+                        cx,
+                    ))
+                    .child(pref_row(
+                        if is_zh_tm {
                             "转发远程端口"
                         } else {
                             "Forward Remote Localhost Links"

@@ -30,6 +30,8 @@ pub struct SurfaceSnapshot {
     pub listen: bool,
     #[serde(default)]
     pub sendable: bool,
+    #[serde(default)]
+    pub chat: bool,
     pub font: Font,
     pub anchor: u64,
     pub open: bool,
@@ -62,6 +64,8 @@ pub struct Surface {
     pub listen: bool,
     #[serde(default)]
     pub sendable: bool,
+    #[serde(default)]
+    pub chat: bool,
     pub closable: bool,
     pub font: Font,
     pub anchor: u64,
@@ -106,6 +110,7 @@ impl Surface {
             id: msg.id,
             mode: msg.mode.unwrap_or_default(),
             title: msg.title,
+            chat: msg.chat.unwrap_or(false) || msg.role.as_deref() == Some("omp.session"),
             role: msg.role,
             listen: msg.listen.unwrap_or(true),
             sendable: msg.sendable.unwrap_or(false),
@@ -150,6 +155,7 @@ impl Surface {
                 closable: Some(false),
                 adopt: None,
                 font: Some(Font::Sans),
+                chat: Some(false),
                 sendable: Some(false),
             },
             fold_start,
@@ -166,6 +172,45 @@ impl Surface {
         }
         surface.recompute_size();
         surface
+    }
+
+    /// Clears live-only regions (`dock`, `layer`, `focused`) when a surface is
+    /// closed with `keep: true` per TSP v1 spec.
+    pub fn clear_live_regions(&mut self) {
+        self.focused = None;
+        for region in [Region::Dock.as_str(), Region::Layer.as_str()] {
+            let children = self
+                .nodes
+                .get_mut(region)
+                .map(|n| std::mem::take(&mut n.children))
+                .unwrap_or_default();
+            for child in children {
+                self.remove_subtree(&child);
+            }
+        }
+        self.recompute_size();
+    }
+
+    /// Returns the id of an active, editable `editor` or `input` node reporting
+    /// `sendable: true` (preferring the focused node).
+    pub fn sendable_editor_id(&self) -> Option<&str> {
+        let is_sendable = |node: &SurfaceNode| {
+            matches!(node.kind.as_str(), "editor" | "input")
+                && node.props.get("sendable").and_then(Value::as_bool) == Some(true)
+                && node.props.get("hidden").and_then(Value::as_bool) != Some(true)
+                && node.props.get("readonly").and_then(Value::as_bool) != Some(true)
+                && node.props.get("disabled").and_then(Value::as_bool) != Some(true)
+        };
+        if let Some(focused) = self.focused.as_deref()
+            && let Some(node) = self.nodes.get(focused)
+            && is_sendable(node)
+        {
+            return Some(node.id.as_str());
+        }
+        self.nodes
+            .values()
+            .find(|n| is_sendable(n))
+            .map(|n| n.id.as_str())
     }
 
     pub fn nodes(&self) -> &HashMap<String, SurfaceNode> {
@@ -532,7 +577,8 @@ impl Surface {
             title: self.title.clone(),
             role: self.role.clone(),
             listen: self.listen,
-            sendable: self.sendable,
+            sendable: self.sendable || self.sendable_editor_id().is_some(),
+            chat: self.chat,
             font: self.font,
             anchor: self.anchor,
             open: self.open,

@@ -30,6 +30,14 @@ use crate::{grid::Grid, resume::Resume};
 /// from authoritative snapshots instead of streaming evicted deltas (#650).
 pub(crate) const SURFACE_JOURNAL_CAP: usize = 256;
 
+fn resolve_tsp_enabled() -> bool {
+    match std::env::var("LYREL_TSP_DISABLED").as_deref() {
+        Ok("1") => false,
+        Ok("0") => true,
+        _ => lyrel_foundation::core::config::Config::load().tsp_enabled,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Entry {
     pub(crate) terminal: Terminal,
@@ -321,7 +329,7 @@ impl Local {
                 Ok(_) => true,
                 Err(_) => cfg!(feature = "logical-handover"),
             };
-        let tsp_enabled = std::env::var("LYREL_TSP_DISABLED").as_deref() != Ok("1");
+        let tsp_enabled = resolve_tsp_enabled();
         let mut limits = lyrel_tsp::Limits::default();
         if let Ok(val) = std::env::var("LYREL_TSP_SETTLED_BYTES")
             && let Ok(parsed) = val.parse::<usize>()
@@ -614,10 +622,6 @@ impl Local {
     }
 
     fn feed_output(&mut self, start: u64, bytes: &[u8], reply: bool) {
-        if !self.tsp_enabled {
-            self.feed_vt_chunk(start, bytes, reply);
-            return;
-        }
         let segments = self.splitter.feed(start, bytes);
         for segment in segments {
             match segment {
@@ -662,6 +666,13 @@ impl Local {
                         if !self.grid.modes().contains(TerminalModes::ALT_SCREEN) {
                             let anchor = self.grid.cursor_row_anchor();
                             self.grid.record_prompt_anchor(anchor);
+                        }
+                        for update in self.tsp.on_prompt_start() {
+                            self.surface_seq += 1;
+                            self.surface_journal.push_back((self.surface_seq, update));
+                            while self.surface_journal.len() > crate::local::SURFACE_JOURNAL_CAP {
+                                self.surface_journal.pop_front();
+                            }
                         }
                     }
                     crate::splitter::Osc133Event::CommandStart { cmdline } => {
@@ -783,6 +794,14 @@ impl Local {
                     end,
                     content,
                 } => {
+                    // Refresh `tsp_enabled` on handshake queries so toggling TSP in Settings
+                    // takes effect immediately for newly launched programs in existing panes.
+                    if content.starts_with(b"q;") {
+                        self.tsp_enabled = resolve_tsp_enabled();
+                    }
+                    if !self.tsp_enabled {
+                        continue;
+                    }
                     let was_open_chunk = self.tsp.has_open_chunk();
                     let anchor = self.grid.cursor_anchor();
                     let cols = u32::from(self.grid.size.cols);
@@ -1109,6 +1128,11 @@ impl Local {
             Event::Resize { serial, size, .. } => {
                 self.grid.resize(*size);
                 self.position.last_resize = *serial;
+                if self.tsp_enabled
+                    && let Some(ev) = self.tsp.encode_resize_event(u32::from(size.cols))
+                {
+                    self.pending.push((self.position.next_needed, ev));
+                }
             }
         }
         self.advance_recovery_history();

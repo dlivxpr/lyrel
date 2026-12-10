@@ -325,22 +325,24 @@ impl TspEngine {
     }
 
     /// Returns the active sendable surface ID when the program negotiated
-    /// `features: ["send"]` and opened a live surface with `sendable: true`.
+    /// `features: ["send"]` and opened a live surface with `sendable: true`
+    /// (either on the surface or on an editable `editor`/`input` node).
     pub fn sendable_surface_id(&self) -> Option<&str> {
         if !self.program_supports_send() {
             return None;
         }
+        let is_sendable = |s: &Surface| {
+            s.open && !s.tombstone && (s.sendable || s.sendable_editor_id().is_some())
+        };
         if let Some(live_id) = self.live_surface_id.as_deref()
             && let Some(surface) = self.surfaces.get(live_id)
-            && surface.open
-            && surface.sendable
-            && !surface.tombstone
+            && is_sendable(surface)
         {
             return Some(surface.id.as_str());
         }
         self.surfaces
             .values()
-            .find(|s| s.open && s.sendable && !s.tombstone)
+            .find(|s| is_sendable(s))
             .map(|s| s.id.as_str())
     }
 
@@ -356,16 +358,70 @@ impl TspEngine {
             return Err("TSP program did not negotiate features: [\"send\"]");
         }
         let surface = self.surfaces.get(surface_id).ok_or("unknown surface")?;
-        if !surface.open || !surface.sendable || surface.tombstone {
+        let editor_id = surface.sendable_editor_id();
+        if !surface.open || surface.tombstone || (!surface.sendable && editor_id.is_none()) {
             return Err("TSP surface is not sendable");
         }
-        Ok(encode_event(
+        let mut payload = json!({
+            "ev": "send",
+            "sf": surface_id,
+            "text": text,
+            "submit": submit,
+        });
+        if let Some(id) = editor_id
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("id".into(), Value::String(id.to_owned()));
+        }
+        Ok(encode_event(self.framing, &payload))
+    }
+
+    /// Handles a shell prompt (`OSC 133;A`): per TSP v1 spec, the program is gone.
+    /// Discards all `inline` and `screen` surfaces (including closed ones), closes
+    /// any still-open `flow` surfaces with `keep: true`, and clears program features
+    /// and open chunk buffers.
+    pub fn on_prompt_start(&mut self) -> Vec<SurfaceUpdate> {
+        self.program_features.clear();
+        self.chunks.clear();
+        let mut outcome = ApcOutcome::default();
+        let to_discard: Vec<String> = self
+            .surfaces
+            .values()
+            .filter(|s| matches!(s.mode, Mode::Inline | Mode::Screen))
+            .map(|s| s.id.clone())
+            .collect();
+        for id in to_discard {
+            if let Some(update) = self.remove_surface(&id) {
+                outcome.updates.push(update);
+            }
+        }
+        let open_flows: Vec<String> = self
+            .surfaces
+            .values()
+            .filter(|s| s.mode == Mode::Flow && s.open && !s.tombstone)
+            .map(|s| s.id.clone())
+            .collect();
+        for id in open_flows {
+            self.close_surface_internal(&id, true, &mut outcome);
+        }
+        outcome.updates
+    }
+
+    /// Encodes a `resize` event for the currently active listening surface.
+    pub fn encode_resize_event(&self, cols: u32) -> Option<Vec<u8>> {
+        let surface = self
+            .live_surface_id
+            .as_deref()
+            .and_then(|id| self.surfaces.get(id))
+            .filter(|s| s.open && s.listen && !s.tombstone)?;
+        Some(encode_event(
             self.framing,
             &json!({
-                "ev": "send",
-                "sf": surface_id,
-                "text": text,
-                "submit": submit,
+                "ev": "resize",
+                "sf": surface.id,
+                "cols": cols,
+                "cell": { "w": 8, "h": 17 },
+                "visible": !self.visible_windows.is_empty(),
             }),
         ))
     }
@@ -574,17 +630,25 @@ impl TspEngine {
         };
         match map.get("q").and_then(Value::as_str) {
             Some("hello") => {
-                if let Some(features) = map.get("features").and_then(Value::as_array) {
-                    self.program_features = features
+                // Per TSP v1 spec: a hello whose `v` list lacks `1` gets no reply.
+                if let Some(versions) = map.get("v").and_then(Value::as_array)
+                    && !versions
                         .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect();
+                        .any(|v| v.as_u64() == Some(u64::from(PROTOCOL_VERSION)))
+                {
+                    return;
                 }
-                let apc_limit = match self.framing {
-                    ReverseFraming::Osc877 => 8192,
-                    ReverseFraming::Apc => DEFAULT_APC_LIMIT,
-                };
+                self.program_features = map
+                    .get("features")
+                    .and_then(Value::as_array)
+                    .map(|features| {
+                        features
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let reply = json!({
                     "r": "hello",
                     "v": PROTOCOL_VERSION,
@@ -592,10 +656,12 @@ impl TspEngine {
                     "ver": self.term_version,
                     "kinds": SAFE_KINDS,
                     "features": TERMINAL_FEATURES,
-                    "apc": apc_limit,
+                    "apc": DEFAULT_APC_LIMIT,
                     "credits": DEFAULT_CREDITS,
                     "cols": cols,
+                    "cell": { "w": 8, "h": 17 },
                     "dark": true,
+                    "hour12": false,
                 });
                 outcome.sync_reply = Some(encode_reply(self.framing, &reply));
             }
@@ -625,33 +691,105 @@ impl TspEngine {
         let Ok(msg) = serde_json::from_slice::<OpenMsg>(body) else {
             return;
         };
-        let id = msg.id.clone();
-        if msg.adopt == Some(true)
-            && let Some(existing) = self.surfaces.get_mut(&id)
-            && !existing.tombstone
-        {
-            existing.open = true;
-            existing.settled = false;
-            if let Some(title) = msg.title {
-                existing.title = Some(title);
-            }
-            if let Some(listen) = msg.listen {
-                existing.listen = listen;
-            }
-            if let Some(font) = msg.font {
-                existing.font = font;
-            }
-            if let Some(sendable) = msg.sendable {
-                existing.sendable = sendable;
-            }
-            self.live_surface_id = Some(id.clone());
-            self.revision += 1;
-            outcome.updates.push(SurfaceUpdate {
-                surface_id: id.clone(),
-                seq: existing.seq,
-                payload: json!({ "op": "adopt", "snapshot": existing.snapshot() }),
-            });
+        if msg.id.is_empty() {
+            outcome.events.push(encode_event(
+                self.framing,
+                &json!({ "ev": "error", "msg": "open missing id" }),
+            ));
             return;
+        }
+        let id = msg.id.clone();
+        if msg.adopt == Some(true) {
+            if let Some(existing) = self.surfaces.get(&id)
+                && existing.open
+                && !existing.tombstone
+            {
+                // Adopting an already-live surface does nothing.
+                return;
+            }
+            if self
+                .surfaces
+                .get(&id)
+                .is_some_and(|s| !s.tombstone && s.mode == Mode::Inline)
+            {
+                // Close any other live inline surface and discard any live screen surface.
+                let other_inline: Vec<String> = self
+                    .surfaces
+                    .values()
+                    .filter(|s| s.id != id && s.open && s.mode == Mode::Inline)
+                    .map(|s| s.id.clone())
+                    .collect();
+                for oid in other_inline {
+                    self.close_surface_internal(&oid, true, outcome);
+                }
+                let screens: Vec<String> = self
+                    .surfaces
+                    .values()
+                    .filter(|s| s.id != id && s.open && s.mode == Mode::Screen)
+                    .map(|s| s.id.clone())
+                    .collect();
+                for sid in screens {
+                    self.close_surface_internal(&sid, false, outcome);
+                }
+                let existing = self.surfaces.get_mut(&id).unwrap();
+                if existing.settled {
+                    self.settled_bytes =
+                        self.settled_bytes.saturating_sub(existing.estimated_bytes);
+                }
+                existing.open = true;
+                existing.settled = false;
+                if let Some(title) = msg.title {
+                    existing.title = Some(title);
+                }
+                if let Some(role) = msg.role {
+                    existing.chat = msg.chat.unwrap_or(existing.chat) || role == "omp.session";
+                    existing.role = Some(role);
+                } else if let Some(chat) = msg.chat {
+                    existing.chat = chat;
+                }
+                if let Some(listen) = msg.listen {
+                    existing.listen = listen;
+                }
+                if let Some(font) = msg.font {
+                    existing.font = font;
+                }
+                if let Some(sendable) = msg.sendable {
+                    existing.sendable = sendable;
+                }
+                self.live_surface_id = Some(id.clone());
+                self.revision += 1;
+                outcome.updates.push(SurfaceUpdate {
+                    surface_id: id.clone(),
+                    seq: existing.seq,
+                    payload: json!({ "op": "adopt", "snapshot": existing.snapshot() }),
+                });
+                return;
+            }
+            if msg.listen != Some(false) {
+                outcome.events.push(encode_event(
+                    self.framing,
+                    &json!({ "ev": "gone", "ids": [id] }),
+                ));
+            }
+            return;
+        }
+        // Replacement rules per TSP v1 spec (protocol/surfaces.md):
+        // - A new `o` replaces the live surface of the same mode (inline/flow closed with keep:true, screen discarded).
+        // - A new inline `o` also discards any live screen surface.
+        let new_mode = msg.mode.unwrap_or_default();
+        let to_replace: Vec<(String, bool)> = self
+            .surfaces
+            .values()
+            .filter(|s| {
+                s.open
+                    && (s.mode == new_mode || (new_mode == Mode::Inline && s.mode == Mode::Screen))
+            })
+            .map(|s| (s.id.clone(), s.mode != Mode::Screen))
+            .collect();
+        for (old_id, keep) in to_replace {
+            if old_id != id {
+                self.close_surface_internal(&old_id, keep, outcome);
+            }
         }
         let surface = Surface::open(msg, cursor_anchor);
         let initial_bytes = surface.estimated_bytes();
@@ -689,7 +827,9 @@ impl TspEngine {
         };
         let old_bytes = surface.estimated_bytes();
         for (idx, op) in frame.ops.iter().enumerate() {
-            if let Err(msg) = surface.apply_op(op, &mut remaining_nodes) {
+            if let Err(msg) = surface.apply_op(op, &mut remaining_nodes)
+                && surface.listen
+            {
                 outcome.events.push(encode_event(
                     self.framing,
                     &json!({
@@ -700,7 +840,6 @@ impl TspEngine {
                         "msg": msg,
                     }),
                 ));
-                break;
             }
         }
         surface.seq = surface.seq.max(frame.s);
@@ -800,37 +939,56 @@ impl TspEngine {
         let Ok(msg) = serde_json::from_slice::<CloseMsg>(body) else {
             return;
         };
-        if self.live_surface_id.as_deref() == Some(msg.id.as_str()) {
+        self.close_surface_internal(&msg.id, msg.keep, outcome);
+    }
+
+    fn close_surface_internal(&mut self, id: &str, keep: bool, outcome: &mut ApcOutcome) {
+        if self.live_surface_id.as_deref() == Some(id) {
             self.live_surface_id = None;
         }
-        if !msg.keep {
-            if let Some(removed) = self.surfaces.remove(&msg.id) {
+        // Per TSP v1 spec: `screen` surfaces are always discarded on close, whatever `keep` says.
+        let effective_keep = keep
+            && self
+                .surfaces
+                .get(id)
+                .is_some_and(|s| s.mode != Mode::Screen);
+        if !effective_keep {
+            if let Some(removed) = self.surfaces.remove(id) {
                 if removed.settled {
                     self.settled_bytes = self.settled_bytes.saturating_sub(removed.estimated_bytes);
                 }
                 self.release_global(removed.estimated_bytes);
                 self.revision += 1;
                 outcome.updates.push(SurfaceUpdate {
-                    surface_id: msg.id,
+                    surface_id: id.to_owned(),
                     seq: removed.seq,
                     payload: json!({ "op": "close", "keep": false }),
                 });
             }
             return;
         }
-        if let Some(surface) = self.surfaces.get_mut(&msg.id) {
+        if let Some(surface) = self.surfaces.get_mut(id) {
+            let old_bytes = surface.estimated_bytes();
             surface.open = false;
             surface.keep = true;
+            surface.clear_live_regions();
+            let new_bytes = surface.estimated_bytes();
             if !surface.settled {
                 surface.settled = true;
                 self.settled_seq += 1;
                 surface.settled_order = self.settled_seq;
-                self.settled_bytes = self.settled_bytes.saturating_add(surface.estimated_bytes);
+                self.settled_bytes = self.settled_bytes.saturating_add(new_bytes);
+            } else {
+                self.settled_bytes = self
+                    .settled_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
             }
             let seq = surface.seq;
+            self.adjust_global(old_bytes, new_bytes);
             self.revision += 1;
             outcome.updates.push(SurfaceUpdate {
-                surface_id: msg.id.clone(),
+                surface_id: id.to_owned(),
                 seq,
                 payload: json!({ "op": "close", "keep": true }),
             });
@@ -1159,5 +1317,99 @@ mod tests {
         let wire = std::str::from_utf8(&trusted).unwrap();
         assert!(wire.contains(r#""ev":"lyrel.patch_result""#));
         assert!(wire.contains(r#""sf":"s1""#));
+    }
+
+    #[test]
+    fn close_defaults_to_keep_true_clears_live_regions_and_screen_always_discards() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(br#"o;{"id":"f1","mode":"flow","title":"Flow"}"#, 1, 80, now);
+        engine.handle_apc(
+            br#"f;{"sf":"f1","s":1,"ops":[["add","m1","main",null,{"id":"m1","k":"text","p":{"text":"kept"}}],["add","d1","dock",null,{"id":"d1","k":"text","p":{"text":"docked"}}]]}"#,
+            1,
+            80,
+            now,
+        );
+        // Omit `keep`: TSP v1 defaults `keep` to `true`.
+        engine.handle_apc(br#"x;{"id":"f1"}"#, 1, 80, now);
+        let kept = engine.surface("f1").expect("flow surface kept by default");
+        assert!(!kept.open);
+        assert!(kept.settled);
+        let snap = kept.snapshot();
+        assert_eq!(snap.main.len(), 1);
+        assert!(snap.dock.is_empty(), "dock must be cleared on close");
+
+        // Screen surface is always discarded even when `keep: true`.
+        engine.handle_apc(br#"o;{"id":"sc1","mode":"screen"}"#, 2, 80, now);
+        engine.handle_apc(br#"x;{"id":"sc1","keep":true}"#, 2, 80, now);
+        assert!(engine.surface("sc1").is_none());
+    }
+
+    #[test]
+    fn prompt_start_discards_inline_and_screen_but_keeps_flow() {
+        let mut engine = TspEngine::new(ReverseFraming::Apc, GlobalBudget::default_shared());
+        let now = Instant::now();
+        engine.handle_apc(br#"o;{"id":"f1","mode":"flow"}"#, 1, 80, now);
+        engine.handle_apc(
+            br#"o;{"id":"i1","mode":"inline","role":"omp.session"}"#,
+            2,
+            80,
+            now,
+        );
+        engine.handle_apc(br#"o;{"id":"s1","mode":"screen"}"#, 2, 80, now);
+
+        let updates = engine.on_prompt_start();
+        assert!(!updates.is_empty());
+        assert!(
+            engine.surface("i1").is_none(),
+            "inline must be discarded at prompt"
+        );
+        assert!(
+            engine.surface("s1").is_none(),
+            "screen must be discarded at prompt"
+        );
+        let flow = engine
+            .surface("f1")
+            .expect("flow must remain in scrollback");
+        assert!(!flow.open, "open flow must be closed at prompt");
+    }
+
+    #[test]
+    fn hello_rejects_unsupported_version_and_frame_continues_after_bad_op() {
+        let mut engine = TspEngine::new(ReverseFraming::Osc877, GlobalBudget::default_shared());
+        let now = Instant::now();
+        // Unsupported version list -> no reply.
+        let no_reply = engine.handle_apc(br#"q;{"q":"hello","v":[2]}"#, 0, 100, now);
+        assert!(no_reply.sync_reply.is_none());
+
+        // Supported v1 on Windows ConPTY still advertises 65536 APC limit & cell metrics.
+        let ok = engine.handle_apc(
+            br#"q;{"q":"hello","v":[1],"app":"omp","features":["edit","undo","send"]}"#,
+            0,
+            120,
+            now,
+        );
+        let reply = std::str::from_utf8(ok.sync_reply.as_ref().unwrap()).unwrap();
+        assert!(reply.contains(r#""apc":65536"#));
+        assert!(reply.contains(r#""cell":{"h":17,"w":8}"#));
+
+        // Frame with one invalid op followed by a valid op must still apply the valid op.
+        engine.handle_apc(
+            br#"o;{"id":"s1","mode":"inline","role":"omp.session"}"#,
+            1,
+            120,
+            now,
+        );
+        let f = engine.handle_apc(
+            br#"f;{"sf":"s1","s":1,"ops":[["set","missing",{"text":"bad"}],["add","ed","dock",null,{"id":"ed","k":"editor","p":{"text":"","sendable":true}}],["focus","ed"]]}"#,
+            1,
+            120,
+            now,
+        );
+        assert_eq!(f.events.len(), 1, "one error event for bad op");
+        assert_eq!(engine.sendable_surface_id(), Some("s1"));
+        let send_wire = engine.encode_send_draft("s1", "hello", true).unwrap();
+        let send_str = std::str::from_utf8(&send_wire).unwrap();
+        assert!(send_str.contains(r#""id":"ed""#));
     }
 }
