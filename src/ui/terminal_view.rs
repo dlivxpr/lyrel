@@ -1916,6 +1916,7 @@ fn windows_short_time_uses_hour12() -> Option<bool> {
 
 /// Windows `sShortTime` uses uppercase `H` for 24-hour and lowercase `h`
 /// (usually with `tt` AM/PM designators) for 12-hour clocks.
+#[cfg(any(windows, test))]
 fn short_time_format_uses_hour12(format: &str) -> bool {
     !format.contains('H') && (format.contains('h') || format.contains("tt"))
 }
