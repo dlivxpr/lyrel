@@ -1717,3 +1717,490 @@ fn unknown_runtime_kinds_render_text_fallback_without_dropping_sibling_nodes(
         "passive fallback rendering must not emit interaction events"
     );
 }
+
+const PNG_2X2: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00, 0x00, 0x72, 0xb6, 0x0d,
+    0x24, 0x00, 0x00, 0x00, 0x1d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x01, 0x01, 0x12, 0x00, 0xed, 0xff,
+    0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0x49, 0xc8, 0x09, 0xf7, 0xad, 0xab, 0x56, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+const JPEG_2X2: &[u8] = &[
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x02, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x02, 0x00, 0x02, 0x03, 0x01, 0x11,
+    0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x08, 0x06, 0x06, 0x07,
+    0x06, 0x05, 0x08, 0x07, 0x07, 0x07, 0x09, 0x09, 0x08, 0x0a, 0x0c, 0x14, 0x0d, 0x0c, 0x0b, 0x0b,
+    0x0c, 0x19, 0x12, 0x13, 0x0f, 0x14, 0x1d, 0x1a, 0x1f, 0x1e, 0x1d, 0x1a, 0x1c, 0x1c, 0x20, 0x24,
+    0x2e, 0x27, 0x20, 0x22, 0x2c, 0x23, 0x1c, 0x1c, 0x28, 0x37, 0x29, 0x2c, 0x30, 0x31, 0x34, 0x34,
+    0x34, 0x1f, 0x27, 0x39, 0x3d, 0x38, 0x32, 0x3c, 0x2e, 0x33, 0x34, 0x32, 0xff, 0xdb, 0x00, 0x43,
+    0x01, 0x09, 0x09, 0x09, 0x0c, 0x0b, 0x0c, 0x18, 0x0d, 0x0d, 0x18, 0x32, 0x21, 0x1c, 0x21, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32, 0x32,
+    0x32, 0xff, 0xc4, 0x00, 0x1f, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+    0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+    0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21,
+    0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23,
+    0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a,
+    0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a,
+    0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+    0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+    0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5,
+    0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1,
+    0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00,
+    0x02, 0x01, 0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+    0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71, 0x13,
+    0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0, 0x15,
+    0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26, 0x27,
+    0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88,
+    0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+    0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4,
+    0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+    0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf5,
+    0x8f, 0x07, 0xe9, 0x7a, 0x7c, 0xde, 0x09, 0xd0, 0x65, 0x96, 0xc6, 0xd5, 0xe4, 0x7d, 0x3a, 0xdd,
+    0x99, 0xda, 0x15, 0x25, 0x89, 0x8d, 0x72, 0x49, 0xc7, 0x26, 0xb4, 0xcc, 0xb0, 0x18, 0x58, 0xe3,
+    0x6b, 0x25, 0x4a, 0x29, 0x29, 0x4b, 0xa2, 0xee, 0xfc, 0x8e, 0x49, 0x60, 0xf0, 0xf5, 0x9b, 0xa9,
+    0x52, 0x9c, 0x65, 0x29, 0x6a, 0xdb, 0x49, 0xb6, 0xde, 0xed, 0xbe, 0xad, 0xf5, 0x67, 0xff, 0xd9,
+];
+const WEBP_2X2: &[u8] = &[
+    0x52, 0x49, 0x46, 0x46, 0x98, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+    0x8c, 0x00, 0x00, 0x00, 0x2f, 0x01, 0x40, 0x00, 0x10, 0xcd, 0x55, 0x20, 0x22, 0x02, 0x1e, 0x48,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x0f, 0x44, 0x02, 0x00, 0x00, 0x00, 0x00,
+    0xe0, 0xfc, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0xe4, 0x81, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x9c, 0xff, 0x03, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x22, 0xe9, 0x0b, 0x00,
+];
+const SVG_ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16"><rect width="24" height="16" rx="3" fill="#3366ff"/></svg>"##;
+
+fn test_blob_id(tag: &str) -> String {
+    format!("{tag:0>64}")
+}
+
+#[test]
+fn decode_blob_image_decodes_png_jpeg_webp_svg_and_rejects_corrupt_or_external_svg() {
+    use super::images::decode_blob_image;
+    use gpui_kit::size;
+
+    let png = decode_blob_image(PNG_2X2, Some("image/png")).expect("decode png");
+    assert_eq!(png.size(0), size(2.into(), 2.into()));
+    // GPUI RenderImage stores straight BGRA; source pixel (0,0) is red RGBA(255,0,0,255).
+    assert_eq!(
+        &png.as_bytes(0).unwrap()[..4],
+        &[0, 0, 255, 255],
+        "png pixels must be converted to BGRA"
+    );
+
+    let jpeg = decode_blob_image(JPEG_2X2, Some("image/jpeg")).expect("decode jpeg");
+    assert_eq!(jpeg.size(0), size(2.into(), 2.into()));
+    let jpeg_px = &jpeg.as_bytes(0).unwrap()[..4];
+    assert!(
+        jpeg_px[2] > 200 && jpeg_px[1] < 70,
+        "jpeg red-ish BGRA: {jpeg_px:?}"
+    );
+
+    let webp = decode_blob_image(WEBP_2X2, Some("image/webp")).expect("decode webp");
+    assert_eq!(webp.size(0), size(2.into(), 2.into()));
+    assert_eq!(&webp.as_bytes(0).unwrap()[..4], &[0, 0, 255, 255]);
+
+    // SVG decodes both with explicit MIME and via source sniffing when MIME is absent.
+    for mime in [Some("image/svg+xml"), None] {
+        let svg = decode_blob_image(SVG_ICON, mime).expect("decode offline svg");
+        assert_eq!(svg.size(0), size(24.into(), 16.into()));
+        let px = svg.as_bytes(0).unwrap();
+        let offset = (16 * 4 + 4) as usize; // pixel (x=1, y=16) is inside rounded rect
+        assert_eq!(
+            &px[offset..offset + 4],
+            &[0xff, 0x66, 0x33, 0xff],
+            "#3366ff fill must decode to BGRA [ff, 66, 33, ff]"
+        );
+    }
+
+    assert!(decode_blob_image(b"\x89PNG\r\n\x1a\ntruncated", Some("image/png")).is_err());
+    assert!(
+        decode_blob_image(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"",
+            Some("image/svg+xml")
+        )
+        .is_err()
+    );
+    let external_svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="file:///etc/passwd" width="10" height="10"/></svg>"#;
+    assert!(
+        decode_blob_image(external_svg, Some("image/svg+xml")).is_err(),
+        "SVG external/local-file references must be refused by the offline decoder"
+    );
+}
+
+#[gpui_kit::test]
+fn image_blob_requests_deduplicate_and_cache_evicts_on_delete_replace_close_and_tombstone(
+    cx: &mut TestAppContext,
+) {
+    use super::images::TspImageState;
+
+    cx.update(gpui_kit::component::init);
+    let mut store = TspSurfaceStore::default();
+    let png_id = test_blob_id("png");
+    let jpeg_id = test_blob_id("jpeg");
+    let webp_id = test_blob_id("webp");
+    let svg_id = test_blob_id("svg");
+
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "sf",
+                "mode": "flow",
+                "open": true,
+                "seq": 1,
+                "main": [{ "id": "img1", "k": "image", "p": { "src": format!("blob:{png_id}"), "alt": "PNG" } }],
+                "dock": [{ "id": "dimg", "k": "image", "p": { "blob": webp_id } }],
+                "layer": [{ "id": "limg", "k": "image", "p": { "src": format!("blob:{svg_id}") } }]
+            }
+        }),
+    });
+
+    let requests = store.take_blob_requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "each distinct uncached blob is requested once"
+    );
+    assert!(
+        store.take_blob_requests().is_empty(),
+        "in-flight blobs must not be requested again on subsequent frames"
+    );
+
+    // Complete PNG; both `src: "blob:..."` and shared references resolve to Ready.
+    let png_image = decode_blob_image(PNG_2X2, Some("image/png")).unwrap();
+    cx.update(|cx| store.complete_blob(&png_id, Ok(png_image.clone()), cx));
+    assert!(matches!(
+        store.image_state("sf", "img1"),
+        Some(TspImageState::Ready(_))
+    ));
+    assert_eq!(store.cached_blob_count(), 1);
+
+    store.apply_frame(frame_ops(
+        2,
+        json!([["add", "img1-copy", "main", null, { "id": "img1-copy", "k": "image", "p": { "blob": png_id } }]]),
+    ));
+    assert!(
+        store.take_blob_requests().is_empty(),
+        "a second node referencing an already-cached blob must not refetch"
+    );
+    assert_eq!(store.cached_blob_count(), 1, "shared blob is decoded once");
+
+    // Updating unrelated props preserves the cached image.
+    store.apply_frame(frame_ops(
+        3,
+        json!([["set", "img1", { "alt": "Updated alt" }]]),
+    ));
+    assert!(matches!(
+        store.image_state("sf", "img1"),
+        Some(TspImageState::Ready(_))
+    ));
+    assert!(store.take_blob_requests().is_empty());
+
+    // Replacing `src` with a new blob invalidates only that node's binding.
+    store.apply_frame(frame_ops(
+        4,
+        json!([["set", "img1", { "src": format!("blob:{jpeg_id}") }]]),
+    ));
+    assert!(matches!(
+        store.image_state("sf", "img1"),
+        Some(TspImageState::Loading)
+    ));
+    let next = store.take_blob_requests();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].blob_id, jpeg_id);
+    assert_eq!(
+        store.cached_blob_count(),
+        1,
+        "img1-copy still references png"
+    );
+
+    // Deleting the last referencing node evicts the decoded blob from the cache.
+    store.apply_frame(frame_ops(5, json!([["del", "img1-copy"]])));
+    assert_eq!(
+        store.cached_blob_count(),
+        0,
+        "unreferenced png must be evicted"
+    );
+
+    // Late completion for a deleted node must not resurrect a cache entry.
+    let late_id = test_blob_id("late-payload");
+    store.apply_frame(frame_ops(
+        6,
+        json!([["add", "late", "main", null, { "id": "late", "k": "image", "p": { "blob": late_id } }]]),
+    ));
+    assert_eq!(store.take_blob_requests().len(), 1);
+    store.apply_frame(frame_ops(7, json!([["del", "late"]])));
+    cx.update(|cx| store.complete_blob(&late_id, Ok(png_image.clone()), cx));
+    assert_eq!(
+        store.cached_blob_count(),
+        0,
+        "late blob for removed node is dropped"
+    );
+
+    // `close(keep: true)` clears dock/layer images while keeping main images.
+    let jpeg_image = decode_blob_image(JPEG_2X2, Some("image/jpeg")).unwrap();
+    let webp_image = decode_blob_image(WEBP_2X2, Some("image/webp")).unwrap();
+    let svg_image = decode_blob_image(SVG_ICON, Some("image/svg+xml")).unwrap();
+    cx.update(|cx| {
+        store.complete_blob(&jpeg_id, Ok(jpeg_image), cx);
+        store.complete_blob(&webp_id, Ok(webp_image), cx);
+        store.complete_blob(&svg_id, Ok(svg_image), cx);
+    });
+    assert_eq!(store.cached_blob_count(), 3);
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 8,
+        payload: json!({"op": "close", "keep": true}),
+    });
+    assert!(matches!(
+        store.image_state("sf", "img1"),
+        Some(TspImageState::Ready(_))
+    ));
+    assert!(store.image_state("sf", "dimg").is_none());
+    assert!(store.image_state("sf", "limg").is_none());
+    assert_eq!(store.cached_blob_count(), 1);
+
+    // Tombstoning evicts the remaining main image.
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "sf".into(),
+        seq: 9,
+        payload: json!({"op": "tombstone"}),
+    });
+    assert!(store.image_state("sf", "img1").is_none());
+    assert_eq!(store.cached_blob_count(), 0);
+}
+
+#[gpui_kit::test]
+fn image_cache_enforces_bounded_lru_and_caches_failures_without_refetch_loops(
+    cx: &mut TestAppContext,
+) {
+    use super::images::{TspImageCache, TspImageState};
+
+    cx.update(gpui_kit::component::init);
+    let mut cache = TspImageCache::with_limits(2, 1024 * 1024);
+    let png = decode_blob_image(PNG_2X2, Some("image/png")).unwrap();
+    let webp = decode_blob_image(WEBP_2X2, Some("image/webp")).unwrap();
+    let svg = decode_blob_image(SVG_ICON, Some("image/svg+xml")).unwrap();
+
+    let all_nodes = [
+        ("n0", test_blob_id("png"), png),
+        ("n1", test_blob_id("webp"), webp.clone()),
+        ("n2", test_blob_id("svg"), svg),
+    ];
+    for (idx, (_, id, img)) in all_nodes.iter().enumerate() {
+        let main: Vec<Value> = all_nodes[..=idx]
+            .iter()
+            .map(|(node_id, blob_id, _)| {
+                json!({ "id": node_id, "k": "image", "p": { "blob": blob_id } })
+            })
+            .collect();
+        let surface = serde_json::from_value::<super::store::RenderedSurface>(json!({
+            "id": "sf",
+            "open": true,
+            "main": main
+        }))
+        .unwrap();
+        cache.sync_surface(&surface);
+        assert_eq!(cache.take_requests().len(), 1);
+        cx.update(|cx| cache.complete(id, Ok(img.clone()), cx));
+    }
+    assert_eq!(
+        cache.cached_count(),
+        2,
+        "LRU cache must stay within max_blobs=2"
+    );
+    // Every live node keeps rendering its decoded image even after shared LRU eviction.
+    for idx in 0..3 {
+        assert!(matches!(
+            cache.state("sf", &format!("n{idx}")),
+            Some(TspImageState::Ready(_))
+        ));
+    }
+
+    // Corrupt and missing blobs transition to Failed and never re-request in a loop.
+    let corrupt_id = test_blob_id("corrupt");
+    let missing_id = test_blob_id("missing");
+    let surface = serde_json::from_value::<super::store::RenderedSurface>(json!({
+        "id": "sf-err",
+        "open": true,
+        "main": [
+            { "id": "corrupt", "k": "image", "p": { "blob": corrupt_id } },
+            { "id": "missing", "k": "image", "p": { "blob": missing_id } }
+        ]
+    }))
+    .unwrap();
+    cache.sync_surface(&surface);
+    assert_eq!(cache.take_requests().len(), 2);
+    assert!(cache.take_requests().is_empty());
+    cx.update(|cx| {
+        cache.complete(
+            &corrupt_id,
+            decode_blob_image(b"not an image", Some("image/png")),
+            cx,
+        );
+        cache.complete(&missing_id, Err("unknown blob".into()), cx);
+    });
+    assert!(matches!(
+        cache.state("sf-err", "corrupt"),
+        Some(TspImageState::Failed)
+    ));
+    assert!(matches!(
+        cache.state("sf-err", "missing"),
+        Some(TspImageState::Failed)
+    ));
+    assert!(
+        cache.take_requests().is_empty(),
+        "failed blobs must not retry every frame"
+    );
+
+    // Removing the failed nodes releases their negative cache entries too.
+    cache.remove_surface("sf-err");
+    cache.sync_surface(&surface);
+    assert_eq!(
+        cache.take_requests().len(),
+        2,
+        "re-added nodes may retry once after eviction"
+    );
+}
+
+#[gpui_kit::test]
+fn image_nodes_render_native_img_and_keep_omp_alt_loading_and_error_fallbacks(
+    cx: &mut TestAppContext,
+) {
+    use super::images::TspImageState;
+    use gpui_kit::{Role, VisualTestContext, test::TestWindowExt as _};
+
+    cx.update(gpui_kit::component::init);
+    let mut store = TspSurfaceStore::default();
+    let png_id = test_blob_id("png");
+    let jpeg_id = test_blob_id("jpeg");
+    let webp_id = test_blob_id("webp");
+    let svg_id = test_blob_id("svg");
+    let missing_id = test_blob_id("missing");
+    let corrupt_id = test_blob_id("corrupt");
+
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "img-sf".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "img-sf",
+                "mode": "flow",
+                "open": true,
+                "seq": 1,
+                "main": [
+                    { "id": "omp-logo", "k": "image", "p": { "builtin": "omp", "alt": "omp mark" } },
+                    { "id": "png-img", "k": "image", "p": { "src": format!("blob:{png_id}"), "alt": "Red pixel", "w": 32, "h": 32 } },
+                    { "id": "jpeg-img", "k": "image", "p": { "blob": jpeg_id, "alt": "JPEG photo", "w": 40 } },
+                    { "id": "webp-img", "k": "image", "p": { "blob": webp_id, "alt": "WebP art", "h": 28 } },
+                    { "id": "svg-img", "k": "image", "p": { "src": format!("blob:{svg_id}"), "alt": "Vector badge" } },
+                    { "id": "missing-img", "k": "image", "p": { "src": format!("blob:{missing_id}"), "alt": "Missing chart" } },
+                    { "id": "corrupt-img", "k": "image", "p": { "blob": corrupt_id, "alt": "Corrupt scan" } }
+                ]
+            }
+        }),
+    });
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let measured = Arc::new(Mutex::new(Vec::new()));
+    let shared_store = Arc::new(Mutex::new(store));
+    let window = cx.add_window(|_, _| MeasureHarness {
+        store: shared_store.clone(),
+        events,
+        measured,
+    });
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+
+    // Loading state renders an accessible placeholder before bytes arrive.
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let loading = window.find("tsp-img-sf-png-img");
+        assert_eq!(loading.role(), Some(Role::Image));
+        assert_eq!(loading.label(), Some("Red pixel"));
+        assert!(
+            !matches!(
+                shared_store
+                    .lock()
+                    .unwrap()
+                    .image_state("img-sf", "png-img"),
+                Some(TspImageState::Ready(_))
+            ),
+            "image must still be loading before blob completion"
+        );
+    });
+
+    let png = decode_blob_image(PNG_2X2, Some("image/png")).unwrap();
+    let jpeg = decode_blob_image(JPEG_2X2, Some("image/jpeg")).unwrap();
+    let webp = decode_blob_image(WEBP_2X2, Some("image/webp")).unwrap();
+    let svg = decode_blob_image(SVG_ICON, Some("image/svg+xml")).unwrap();
+    vcx.update(|_, cx| {
+        let mut guard = shared_store.lock().unwrap();
+        guard.complete_blob(&png_id, Ok(png), cx);
+        guard.complete_blob(&jpeg_id, Ok(jpeg), cx);
+        guard.complete_blob(&webp_id, Ok(webp), cx);
+        guard.complete_blob(&svg_id, Ok(svg), cx);
+        guard.complete_blob(&missing_id, Err("unknown blob".into()), cx);
+        guard.complete_blob(&corrupt_id, Err("corrupt image".into()), cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let png_el = window.find("tsp-img-sf-png-img");
+        assert_eq!(png_el.role(), Some(Role::Image));
+        assert_eq!(png_el.label(), Some("Red pixel"));
+        assert_eq!(f32::from(png_el.bounds().size.width), 32.0);
+        assert_eq!(f32::from(png_el.bounds().size.height), 32.0);
+
+        let jpeg_el = window.find("tsp-img-sf-jpeg-img");
+        assert_eq!(jpeg_el.role(), Some(Role::Image));
+        assert_eq!(f32::from(jpeg_el.bounds().size.width), 40.0);
+        assert_eq!(
+            f32::from(jpeg_el.bounds().size.height),
+            40.0,
+            "aspect ratio derives height from width"
+        );
+
+        let webp_el = window.find("tsp-img-sf-webp-img");
+        assert_eq!(f32::from(webp_el.bounds().size.height), 28.0);
+        assert_eq!(f32::from(webp_el.bounds().size.width), 28.0);
+
+        let svg_el = window.find("tsp-img-sf-svg-img");
+        assert_eq!(f32::from(svg_el.bounds().size.width), 24.0);
+        assert_eq!(f32::from(svg_el.bounds().size.height), 16.0);
+
+        // Missing and corrupt blobs fall back to accessible alt placeholders.
+        let missing_el = window.find("tsp-img-sf-missing-img");
+        assert_eq!(missing_el.role(), Some(Role::Image));
+        assert_eq!(missing_el.label(), Some("Missing chart"));
+        let corrupt_el = window.find("tsp-img-sf-corrupt-img");
+        assert_eq!(corrupt_el.role(), Some(Role::Image));
+        assert_eq!(corrupt_el.label(), Some("Corrupt scan"));
+
+        // builtin: "omp" keeps its π mark without fetching a blob.
+        let omp_el = window.find("tsp-img-sf-omp-logo");
+        assert_eq!(omp_el.role(), Some(Role::Image));
+        assert_eq!(omp_el.label(), Some("omp mark"));
+        assert_eq!(f32::from(omp_el.bounds().size.width), 36.0);
+        assert_eq!(f32::from(omp_el.bounds().size.height), 36.0);
+    });
+}

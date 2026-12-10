@@ -7,6 +7,7 @@
 //! `layer`).
 
 mod code_view;
+mod images;
 mod patch;
 mod render;
 mod store;
@@ -25,6 +26,7 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
+pub(crate) use images::{TspImageState, decode_blob_image};
 pub(crate) use patch::{DraftConflictChecker, PatchAction, PatchActionSink, PatchDispatchDecision};
 pub(crate) use render::render_plugin_tsp_nodes;
 use render::{RenderCtx, is_node_hidden, render_node};

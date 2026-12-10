@@ -8,12 +8,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, DefiniteLength, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement as _, MouseButton, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div,
+    IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use serde_json::{Value, json};
 
+use super::TspImageState;
 use super::patch::{PatchActionSink, render_ast_diff_card};
 use super::store::{
     NodeFoldSink, RenderedNode, SurfaceEventSink, TspSurfaceStore, parse_safe_plugin_nodes,
@@ -357,6 +358,129 @@ fn format_elapsed_ms(ms: i64) -> String {
         format!("{secs}s")
     } else {
         format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn image_prop_px(node: &RenderedNode, primary: &str, alias: &str, max: f32) -> Option<Pixels> {
+    node.p
+        .get(primary)
+        .or_else(|| node.p.get(alias))
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .map(|value| px((value as f32).min(max)))
+}
+
+/// Renders an `image` node natively via `gpui_kit::img(...)` once its blob has
+/// been fetched and decoded off the render path, preserving `builtin: "omp"`
+/// and accessible `alt` loading/error fallbacks. Never reads local paths.
+fn render_image_node(
+    surface_id: &str,
+    node: &RenderedNode,
+    ctx: &RenderCtx<'_>,
+    elem_id: ElementId,
+) -> AnyElement {
+    let theme = ctx.theme;
+    let builtin = node.p.get("builtin").and_then(Value::as_str);
+    let alt = node
+        .p
+        .get("alt")
+        .and_then(Value::as_str)
+        .unwrap_or(if builtin == Some("omp") {
+            "omp"
+        } else {
+            "[image]"
+        });
+    if builtin == Some("omp") {
+        return div()
+            .id(elem_id)
+            .test_support()
+            .role(gpui_kit::Role::Image)
+            .aria_label(alt.to_owned())
+            .size_9()
+            .rounded_md()
+            .bg(theme.secondary)
+            .border_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_lg()
+            .font_weight(FontWeight::BOLD)
+            .text_color(theme.foreground)
+            .child("π")
+            .into_any_element();
+    }
+    let state = ctx.store.image_state(surface_id, &node.id);
+    match state {
+        Some(TspImageState::Ready(image)) => {
+            // `Img` in gpui-fast does not forward AccessKit role/label itself,
+            // so a sized wrapper carries the accessible image semantics while
+            // `gpui_kit::img` paints the decoded `RenderImage` with Contain fit.
+            let size = image.size(0);
+            let natural_w = (size.width.0 as f32).max(1.0);
+            let natural_h = (size.height.0 as f32).max(1.0);
+            let explicit_w = image_prop_px(node, "w", "width", 480.).map(f32::from);
+            let explicit_h = image_prop_px(node, "h", "height", 320.).map(f32::from);
+            let (mut w, mut h) = match (explicit_w, explicit_h) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, w * natural_h / natural_w),
+                (None, Some(h)) => (h * natural_w / natural_h, h),
+                (None, None) => (natural_w, natural_h),
+            };
+            let scale = (480.0 / w).min(320.0 / h).min(1.0);
+            w *= scale;
+            h *= scale;
+            div()
+                .id(elem_id)
+                .test_support()
+                .role(gpui_kit::Role::Image)
+                .aria_label(alt.to_owned())
+                .w(px(w))
+                .h(px(h))
+                .flex_shrink_0()
+                .child(
+                    gpui_kit::img(image.clone())
+                        .object_fit(ObjectFit::Contain)
+                        .size_full(),
+                )
+                .into_any_element()
+        }
+        Some(TspImageState::Loading) => div()
+            .id(elem_id)
+            .test_support()
+            .role(gpui_kit::Role::Image)
+            .aria_label(alt.to_owned())
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted.opacity(0.25))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("{alt} …"))
+            .into_any_element(),
+        state => {
+            let failed = matches!(state, Some(TspImageState::Failed));
+            div()
+                .id(elem_id)
+                .test_support()
+                .role(gpui_kit::Role::Image)
+                .aria_label(alt.to_owned())
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(if failed {
+                    theme.danger.opacity(0.5)
+                } else {
+                    theme.border
+                })
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(alt.to_owned())
+                .into_any_element()
+        }
     }
 }
 
@@ -916,41 +1040,7 @@ pub(super) fn render_node(
             row.into_any_element()
         }
         "icon" => widgets::render_named_icon(surface_id, elem_id, node, ctx),
-        "image" => {
-            if node.p.get("builtin").and_then(Value::as_str) == Some("omp") {
-                return div()
-                    .id(elem_id)
-                    .size_9()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(theme.foreground)
-                    .child("π")
-                    .into_any_element();
-            }
-            let alt = node
-                .p
-                .get("alt")
-                .and_then(Value::as_str)
-                .unwrap_or("[image]");
-            div()
-                .id(elem_id)
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(alt.to_owned())
-                .into_any_element()
-        }
+        "image" => render_image_node(surface_id, node, ctx, elem_id),
         "effort" => widgets::render_effort(surface_id, elem_id, node, ctx),
         "spinner" | "shimmer" => widgets::render_spinner_or_shimmer(elem_id, node, ctx),
         "elapsed" => {
