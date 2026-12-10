@@ -1138,6 +1138,9 @@ fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
         vec!["wait", "--changed"],
         vec!["wait", "--interval", "500"],
         vec!["capture", "--plain"],
+        vec!["exec", "--raw", "--", "echo", "hi"],
+        vec!["run", "--ws", &ws_id, "--", "echo", "hi"],
+        vec!["split", "--horizontal", "--focus"],
         vec!["ws", "rename", "a", "b"],
     ] {
         let out = run_cli(&rt.state, &ghost);
@@ -1151,7 +1154,7 @@ fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
     // 6. An echo shell, filed into the workspace, gives observable keystroke
     //    and paste effects.
     let shell_cmd = interactive_shell_cmd();
-    let mut run_args = vec!["run", "--wait=false", "--keep", "--ws", &ws_id, "--"];
+    let mut run_args = vec!["run", "--wait=false", "--keep", "--"];
     let shell_refs: Vec<&str> = shell_cmd.iter().map(String::as_str).collect();
     run_args.extend_from_slice(&shell_refs);
     let spawned = run_cli_json(&rt.state, &run_args);

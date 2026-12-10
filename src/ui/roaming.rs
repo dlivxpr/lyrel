@@ -360,12 +360,13 @@ fn submit_with_rebase(
     events: &SyncSender<Event>,
 ) -> std::result::Result<(), String> {
     let initial = build(&session.latest);
-    let op_id = initial.op_id;
+    let mut op_id = initial.op_id;
     session.in_flight.push((op_id, initial));
 
     let mut attempt = 0;
     loop {
         let mut mutation = build(&session.latest);
+        mutation.op_id = op_id;
         mutation.expected_layout_rev = session.latest.layout_rev;
         match session.client.mutate_workspace(mutation) {
             Ok(receipt) => match receipt.outcome {
@@ -387,6 +388,16 @@ fn submit_with_rebase(
                     if latest.layout_rev > session.latest.layout_rev {
                         session.latest = latest;
                     }
+                    // The server recorded the conflicted op_id against the old
+                    // expected_layout_rev binding, so rebasing onto the newer
+                    // snapshot requires a fresh op_id to avoid OpIdReused.
+                    let prev_op_id = op_id;
+                    op_id = Uuid::new_v4();
+                    let mut rebased = build(&session.latest);
+                    rebased.op_id = op_id;
+                    rebased.expected_layout_rev = session.latest.layout_rev;
+                    session.in_flight.retain(|(id, _)| *id != prev_op_id);
+                    session.in_flight.push((op_id, rebased));
                 }
             },
             Err(error) => return Err(format!("{error:#}")),
@@ -833,6 +844,76 @@ mod tests {
 
         drop(handle);
         drop(events);
+        runtime.kill();
+    }
+
+    #[test]
+    fn conflict_rebase_uses_fresh_op_id_and_applies_mutation() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let state = sandbox.path().join("state");
+        let runtime = LiveRuntime::start(&state);
+
+        let workspace_id = Uuid::new_v4();
+        let mut client = PushClient::connect(&state).unwrap();
+        let mut other = PushClient::connect(&state).unwrap();
+
+        // Seed rev=1 with block_a so both clients see a non-empty layout.
+        let block_a = Uuid::new_v4();
+        let r1 = other
+            .mutate_workspace(split_mutation(workspace_id, block_a, None, 0))
+            .unwrap();
+        assert_eq!(r1.outcome, ReceiptOutcome::Applied);
+        let stale_snapshot = client.workspace_snapshot(workspace_id).unwrap();
+        assert_eq!(stale_snapshot.layout_rev, 1);
+
+        // Advance the server to rev=2 behind `session`'s back so the first
+        // attempt inside `submit_with_rebase` deterministically hits Conflict.
+        let block_b = Uuid::new_v4();
+        let r2 = other
+            .mutate_workspace(split_mutation(workspace_id, block_b, Some(block_a), 1))
+            .unwrap();
+        assert_eq!(r2.outcome, ReceiptOutcome::Applied);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut session = Session {
+            client,
+            latest: stale_snapshot,
+            in_flight: Vec::new(),
+        };
+        let block_c = Uuid::new_v4();
+        let original_op_id = Uuid::new_v4();
+        submit_with_rebase(
+            &mut session,
+            |latest| WorkspaceMutation {
+                workspace_id,
+                op_id: original_op_id,
+                expected_layout_rev: latest.layout_rev,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: Some(block_a),
+                    new_block_id: block_c,
+                    block: unknown_block(),
+                    axis: Axis::Vertical,
+                    first: false,
+                },
+            },
+            &tx,
+        )
+        .expect("rebased submit must succeed");
+
+        assert!(session.in_flight.is_empty());
+        assert!(
+            session.latest.blocks.contains_key(&block_b)
+                && session.latest.blocks.contains_key(&block_c),
+            "rebased mutation must apply on top of the concurrent change instead of hitting OpIdReused"
+        );
+        assert_eq!(session.latest.layout_rev, 3);
+        let event = recv_event(&rx, Duration::from_secs(5));
+        assert!(matches!(event, Event::Updated(layout) if layout.blocks.contains_key(&block_c)));
+
+        let server = other.workspace_snapshot(workspace_id).unwrap();
+        assert!(server.blocks.contains_key(&block_c));
+        assert_eq!(server.layout_rev, 3);
+
         runtime.kill();
     }
 }

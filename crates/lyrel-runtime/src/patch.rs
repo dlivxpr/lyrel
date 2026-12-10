@@ -591,7 +591,7 @@ fn apply_prepared_writes(
                         );
                     }
                     None => {
-                        let _ = fs::remove_file(&prev.disk_path);
+                        let _ = anchored_io::remove_file(&prev.disk_path, trusted_root);
                     }
                 }
             }
@@ -614,11 +614,6 @@ fn atomic_write_file(
     preserve_permissions: Option<&fs::Permissions>,
     trusted_root: Option<&TrustedRoot>,
 ) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
     anchored_io::atomic_write(path, bytes, preserve_permissions, trusted_root)
 }
 
@@ -700,6 +695,12 @@ mod anchored_io {
         trusted_root: Option<&TrustedRoot>,
     ) -> io::Result<()> {
         imp::atomic_write(path, bytes, preserve_permissions, trusted_root)
+    }
+
+    /// Removes `path` only after anchoring its parent directory chain and
+    /// verifying that the target itself is not a symlink/reparse point.
+    pub(super) fn remove_file(path: &Path, trusted_root: Option<&TrustedRoot>) -> io::Result<()> {
+        imp::remove_file(path, trusted_root)
     }
 
     /// Splits `path` into the trusted base directory (opened plainly) and the
@@ -787,6 +788,7 @@ mod anchored_io {
             base: &Path,
             comps: &[std::ffi::OsString],
             as_directory: bool,
+            create_dirs: bool,
         ) -> io::Result<RawFd> {
             let c_base = c_name(base.as_os_str())?;
             let mut fd = unsafe { libc::open(c_base.as_ptr(), DIR_FLAGS) };
@@ -808,7 +810,21 @@ mod anchored_io {
                 } else {
                     DIR_FLAGS
                 };
-                let next = unsafe { libc::openat(fd, cname.as_ptr(), flags) };
+                let mut next = unsafe { libc::openat(fd, cname.as_ptr(), flags) };
+                if next < 0 && create_dirs && as_directory {
+                    let err = io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOENT) {
+                        let mk = unsafe { libc::mkdirat(fd, cname.as_ptr(), 0o755) };
+                        if mk != 0 {
+                            let mk_err = io::Error::last_os_error();
+                            if mk_err.raw_os_error() != Some(libc::EEXIST) {
+                                unsafe { libc::close(fd) };
+                                return Err(mk_err);
+                            }
+                        }
+                        next = unsafe { libc::openat(fd, cname.as_ptr(), flags) };
+                    }
+                }
                 if next < 0 {
                     let err = io::Error::last_os_error();
                     unsafe { libc::close(fd) };
@@ -825,13 +841,51 @@ mod anchored_io {
             trusted_root: Option<&TrustedRoot>,
         ) -> io::Result<File> {
             let (base, comps) = super::split_at_root(path, trusted_root);
-            let fd = open_tail(&base, &comps, false)?;
+            let fd = open_tail(&base, &comps, false, false)?;
             Ok(unsafe { File::from_raw_fd(fd) })
         }
 
         fn open_dir(path: &Path, trusted_root: Option<&TrustedRoot>) -> io::Result<RawFd> {
             let (base, comps) = super::split_at_root(path, trusted_root);
-            open_tail(&base, &comps, true)
+            open_tail(&base, &comps, true, false)
+        }
+
+        fn ensure_dir(path: &Path, trusted_root: Option<&TrustedRoot>) -> io::Result<RawFd> {
+            let (base, comps) = super::split_at_root(path, trusted_root);
+            open_tail(&base, &comps, true, true)
+        }
+
+        pub(super) fn remove_file(
+            path: &Path,
+            trusted_root: Option<&TrustedRoot>,
+        ) -> io::Result<()> {
+            let dir_path = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("/"));
+            let dir_fd = open_dir(dir_path, trusted_root)?;
+            let file_name = path.file_name().ok_or_else(|| {
+                unsafe { libc::close(dir_fd) };
+                io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
+            })?;
+            let c_final = match c_name(file_name) {
+                Ok(name) => name,
+                Err(err) => {
+                    unsafe { libc::close(dir_fd) };
+                    return Err(err);
+                }
+            };
+            let res = unsafe { libc::unlinkat(dir_fd, c_final.as_ptr(), 0) };
+            let err = if res != 0 {
+                Some(io::Error::last_os_error())
+            } else {
+                None
+            };
+            unsafe { libc::close(dir_fd) };
+            match err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         pub(super) fn atomic_write(
@@ -844,7 +898,7 @@ mod anchored_io {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("/"));
-            let dir_fd = open_dir(dir_path, trusted_root)?;
+            let dir_fd = ensure_dir(dir_path, trusted_root)?;
             let file_name = path.file_name().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "target path has no file name")
             })?;
@@ -984,12 +1038,12 @@ mod anchored_io {
             Ok(normalize_final(&raw))
         }
 
-        fn open_reparse_checked(path: &Path) -> io::Result<Handle> {
+        fn open_reparse_checked_with_share(path: &Path, share_mode: u32) -> io::Result<Handle> {
             let raw = unsafe {
                 CreateFileW(
                     wide(path).as_ptr(),
                     FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    share_mode,
                     ptr::null(),
                     OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
@@ -997,6 +1051,20 @@ mod anchored_io {
                 )
             };
             Handle::new(raw)
+        }
+
+        fn open_reparse_checked(path: &Path) -> io::Result<Handle> {
+            open_reparse_checked_with_share(
+                path,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            )
+        }
+
+        /// Opens a directory handle without `FILE_SHARE_DELETE`, pinning the
+        /// directory entry against concurrent rename/delete/junction swap until
+        /// the returned handle is dropped.
+        fn open_reparse_checked_pinned(path: &Path) -> io::Result<Handle> {
+            open_reparse_checked_with_share(path, FILE_SHARE_READ | FILE_SHARE_WRITE)
         }
 
         /// `true` when the opened object is a symlink/junction or any other
@@ -1048,20 +1116,57 @@ mod anchored_io {
         /// symlink/junction: each component is opened with
         /// `FILE_FLAG_OPEN_REPARSE_POINT` and its handle identity must equal
         /// the lexical accumulated path.
-        fn verify_strict_tail(base: &Path, tail: &[std::ffi::OsString]) -> io::Result<()> {
+        fn walk_strict_tail(
+            base: &Path,
+            tail: &[std::ffi::OsString],
+            create_dirs: bool,
+            pin: bool,
+        ) -> io::Result<Vec<Handle>> {
             let mut acc: PathBuf = base.to_path_buf();
+            let mut pinned = Vec::with_capacity(if pin { tail.len() } else { 0 });
             for comp in tail {
                 let name = comp.as_os_str();
                 if name.is_empty() {
                     continue;
                 }
                 acc.push(name);
-                let handle = open_reparse_checked(&acc).map_err(|err| {
-                    io::Error::new(
-                        err.kind(),
-                        format!("anchored traversal failed at {}: {err}", acc.display()),
-                    )
-                })?;
+                let open_one = |p: &Path| {
+                    if pin {
+                        open_reparse_checked_pinned(p)
+                    } else {
+                        open_reparse_checked(p)
+                    }
+                };
+                let handle = match open_one(&acc) {
+                    Ok(h) => h,
+                    Err(err) if create_dirs && err.kind() == io::ErrorKind::NotFound => {
+                        match fs::create_dir(&acc) {
+                            Ok(()) => {}
+                            Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => {}
+                            Err(mk_err) => {
+                                return Err(io::Error::new(
+                                    mk_err.kind(),
+                                    format!("anchored mkdir failed at {}: {mk_err}", acc.display()),
+                                ));
+                            }
+                        }
+                        open_one(&acc).map_err(|open_err| {
+                            io::Error::new(
+                                open_err.kind(),
+                                format!(
+                                    "anchored traversal failed at {}: {open_err}",
+                                    acc.display()
+                                ),
+                            )
+                        })?
+                    }
+                    Err(err) => {
+                        return Err(io::Error::new(
+                            err.kind(),
+                            format!("anchored traversal failed at {}: {err}", acc.display()),
+                        ));
+                    }
+                };
                 if is_reparse_point(&handle)? {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
@@ -1080,8 +1185,53 @@ mod anchored_io {
                         ),
                     )
                 })?;
+                if pin {
+                    pinned.push(handle);
+                }
             }
+            Ok(pinned)
+        }
+
+        fn verify_strict_tail(base: &Path, tail: &[std::ffi::OsString]) -> io::Result<()> {
+            let _ = walk_strict_tail(base, tail, false, false)?;
             Ok(())
+        }
+
+        fn ensure_strict_tail_pinned(
+            base: &Path,
+            tail: &[std::ffi::OsString],
+        ) -> io::Result<Vec<Handle>> {
+            walk_strict_tail(base, tail, true, true)
+        }
+
+        fn verify_existing_target_not_reparse(path: &Path) -> io::Result<()> {
+            match open_reparse_checked(path) {
+                Ok(handle) => {
+                    if is_reparse_point(&handle)? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("refusing symlinked or reparse-point target {path:?}"),
+                        ));
+                    }
+                    verify_final_identity(&handle, path)
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => Err(err),
+            }
+        }
+
+        pub(super) fn remove_file(
+            path: &Path,
+            trusted_root: Option<&TrustedRoot>,
+        ) -> io::Result<()> {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new(std::path::MAIN_SEPARATOR_STR));
+            let (base, comps) = super::split_at_root(dir, trusted_root);
+            let _pinned_dirs = walk_strict_tail(&base, &comps, false, true)?;
+            verify_existing_target_not_reparse(path)?;
+            fs::remove_file(path)
         }
 
         /// Opens the file for reading with reparse-point detection.
@@ -1131,9 +1281,14 @@ mod anchored_io {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new(std::path::MAIN_SEPARATOR_STR));
             let (base, comps) = super::split_at_root(dir, trusted_root);
-            verify_strict_tail(&base, &comps).map_err(|err| {
+            // Pin every strict directory component without FILE_SHARE_DELETE so
+            // no parent directory can be swapped for a junction before rename.
+            let _pinned_dirs = ensure_strict_tail_pinned(&base, &comps).map_err(|err| {
                 io::Error::new(err.kind(), format!("anchored parent check failed: {err}"))
             })?;
+            // Reject an existing reparse-point target BEFORE MoveFileExW so we
+            // never overwrite an out-of-workspace victim file.
+            verify_existing_target_not_reparse(path)?;
 
             let tmp_name = format!(".lyrel-patch-{}.tmp", uuid::Uuid::new_v4());
             let tmp_path = dir.join(&tmp_name);
@@ -1181,24 +1336,18 @@ mod anchored_io {
                 ));
             }
 
-            // Final re-verification: the renamed file must live at exactly the
-            // canonical target and must not be a reparse point; a swap that
-            // misdirected the write is deleted and reported instead of
-            // silently succeeding.
-            let verify = (|| -> io::Result<()> {
-                let handle = open_reparse_checked(path)?;
-                if is_reparse_point(&handle)? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "renamed target is a reparse point",
-                    ));
-                }
-                verify_final_identity(&handle, path)
-            })();
-            if let Err(err) = verify {
-                let _ = fs::remove_file(path);
-                return Err(err);
+            // Defense-in-depth post-check: verify the renamed target lives at
+            // the canonical path and is not a reparse point. Never unlink
+            // `path` on mismatch, as an unanchored delete could destroy an
+            // unrelated file.
+            let handle = open_reparse_checked(path)?;
+            if is_reparse_point(&handle)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "renamed target is a reparse point",
+                ));
             }
+            verify_final_identity(&handle, path)?;
             Ok(())
         }
     }

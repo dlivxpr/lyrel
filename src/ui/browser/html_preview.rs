@@ -499,25 +499,15 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, inner: Weak<Mutex<S
         // Reap finished request workers so the handle list stays bounded.
         workers.retain(|handle| !handle.is_finished());
         if !slots.try_acquire() {
-            // All request workers busy: reject fast without spawning a thread.
-            // Drain the request head first (bounded) so the client receives
-            // the 503 instead of a RST from unread receive data.
+            // All request workers busy: reject fast without spawning a thread
+            // or blocking the accept loop on slow/stalled clients.
             let mut stream = stream;
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-            let mut drained = Vec::new();
-            let mut byte = [0u8; 1];
-            while drained.len() < MAX_REQUEST_HEADER_BYTES {
-                match stream.read(&mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        drained.push(byte[0]);
-                        if drained.ends_with(b"\r\n\r\n") {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
+            if stream.set_nonblocking(true).is_ok() {
+                let mut drain = [0u8; 4096];
+                let _ = stream.read(&mut drain);
+                let _ = stream.set_nonblocking(false);
             }
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
             let _ = write_simple_response(
                 &mut stream,
                 503,
@@ -720,10 +710,13 @@ fn read_request_line(stream: &TcpStream) -> Result<ParsedRequestLine, ()> {
             break;
         }
         total += read;
-        if host.is_none()
-            && let Some((name, value)) = header_line.split_once(':')
+        if let Some((name, value)) = header_line.split_once(':')
             && name.trim().eq_ignore_ascii_case("host")
         {
+            // RFC 9112 §3.2: reject requests containing multiple Host headers.
+            if host.is_some() {
+                return Err(());
+            }
             host = Some(value.trim().to_string());
         }
     }
@@ -1503,6 +1496,19 @@ mod tests {
         assert_eq!(evil.status, 403);
         let missing = http_request_with_host(addr, "GET", entry_path, None);
         assert_eq!(missing.status, 400);
+        // RFC 9112 §3.2: duplicate Host headers must be rejected with 400.
+        let mut dup_stream = TcpStream::connect(addr).unwrap();
+        let dup_req = format!(
+            "GET {entry_path} HTTP/1.1\r\nHost: {addr}\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+        );
+        dup_stream.write_all(dup_req.as_bytes()).unwrap();
+        let mut dup_raw = Vec::new();
+        dup_stream.read_to_end(&mut dup_raw).unwrap();
+        let dup_head = String::from_utf8_lossy(&dup_raw);
+        assert!(
+            dup_head.starts_with("HTTP/1.1 400 "),
+            "expected 400 for duplicate Host headers, got: {dup_head}"
+        );
         // The bound loopback authority itself still works.
         let custom = http_request_with_host(addr, "GET", entry_path, Some(&addr.to_string()));
         assert_eq!(custom.status, 200);

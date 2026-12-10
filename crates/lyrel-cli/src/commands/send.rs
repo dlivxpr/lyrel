@@ -94,13 +94,14 @@ pub(super) fn send(
         (
             String::from_utf8_lossy(&bytes).into_owned(),
             SendMode::InjectPty {
-                // Keys and paste carry their own framing; nothing here submits.
-                submit: false,
+                // `--enter` already appends `\r` in sequence before `--key`;
+                // honor explicit `--submit` without double-sending CR.
+                submit: args.submit && !args.enter,
                 token: args.pty_token.clone(),
                 confirm_id,
-                draft_wait_ms: None,
+                draft_wait_ms: args.draft_wait_ms,
                 draft_wait_timeout_ms: None,
-                allow_alt_screen: false,
+                allow_alt_screen: args.allow_alt_screen,
             },
         )
     } else if args.inject_pty
