@@ -1240,12 +1240,64 @@ impl TerminalView {
         true
     }
 
+    /// Dispatches non-blocking `BULK` blob reads for uncached TSP `image`
+    /// nodes. `take_blob_requests` marks blobs in-flight so repeated render
+    /// passes never duplicate requests or emit `cx.notify()` loops.
+    fn request_tsp_blobs(&mut self) {
+        if !self.connected {
+            return;
+        }
+        for request in self.tsp.take_blob_requests() {
+            let blob_id = request.blob_id;
+            if self
+                .commands
+                .try_send(Command::ReadBlob {
+                    blob_id: blob_id.clone(),
+                })
+                .is_err()
+            {
+                self.tsp.cancel_blob_request(&blob_id);
+            }
+        }
+    }
+
+    /// Decodes fetched TSP blob bytes off the UI thread and installs the
+    /// resulting `RenderImage` (or failure) into the surface store's cache.
+    fn handle_tsp_blob(
+        &mut self,
+        blob_id: String,
+        result: Result<(Option<String>, Vec<u8>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((mime, bytes)) => {
+                cx.spawn(async move |this, cx| {
+                    let decoded = cx
+                        .background_spawn(
+                            async move { tsp::decode_blob_image(&bytes, mime.as_deref()) },
+                        )
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.tsp.complete_blob(&blob_id, decoded, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(error) => {
+                log::debug!("TSP blob {blob_id} unavailable: {error}");
+                self.tsp.complete_blob(&blob_id, Err(error), cx);
+            }
+        }
+    }
+
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Opened(terminal) => {
                 let changed = self.identity != Some(terminal);
                 self.identity = Some(terminal);
                 self.connected = true;
+                self.request_tsp_blobs();
                 self.sync_environment(cx);
                 if changed && let Some(handler) = self.on_opened.clone() {
                     handler(terminal, window, cx);
@@ -1358,10 +1410,15 @@ impl TerminalView {
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
                 self.tsp.prepare_markdown_views(cx);
+                self.request_tsp_blobs();
             }
             Event::SurfaceSnapshot(bytes) => {
                 self.tsp.apply_snapshot_bytes(&bytes);
                 self.tsp.prepare_markdown_views(cx);
+                self.request_tsp_blobs();
+            }
+            Event::Blob { blob_id, result } => {
+                self.handle_tsp_blob(blob_id, result, cx);
             }
             Event::PatchApplied(result) => {
                 self.tsp.record_patch_result(result);
@@ -1408,6 +1465,8 @@ impl TerminalView {
             Event::Reconnected => {
                 self.error = None;
                 self.last_sent_environment = None;
+                self.tsp.retry_failed_blobs();
+                self.request_tsp_blobs();
                 self.sync_environment(cx);
             }
         }
@@ -1825,6 +1884,7 @@ fn short_time_format_uses_hour12(format: &str) -> bool {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.request_tsp_blobs();
         if self.search_open && self.search_input.is_none() {
             let input = cx.new(|cx| {
                 let st = InputState::new(window, cx).placeholder(t(L10nKey::PaneFindScrollback));
@@ -3831,5 +3891,201 @@ mod tests {
         });
         let (_, resized) = take_sync(&commands_rx);
         assert_eq!(resized.cell, Some(CellSize { w: 12, h: 25 }));
+    }
+
+    #[gpui_kit::test]
+    fn terminal_view_fetches_tsp_blob_images_async_and_renders_without_notify_loops(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Role, VisualTestContext, test::TestWindowExt as _};
+        use lyrel_wire::push::SurfaceFrame;
+        use serde_json::json;
+
+        const PNG_2X2: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x1d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x01, 0x01, 0x12, 0x00, 0xed, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00,
+            0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x49, 0xc8, 0x09, 0xf7,
+            0xad, 0xab, 0x56, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+            0x60, 0x82,
+        ];
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(64);
+        let mut view_handle = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = TerminalView::new(
+                    Route::Local,
+                    Err(anyhow::anyhow!("unit fixture")),
+                    None,
+                    14.0,
+                    window,
+                    cx,
+                );
+                view.commands = commands_tx;
+                view.connected = true;
+                view.live = Some((test_screen(true), Arc::from([])));
+                view
+            });
+            view_handle = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = view_handle.expect("terminal view entity");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        while commands_rx.try_recv().is_ok() {}
+
+        let png_id = "a".repeat(64);
+        let corrupt_id = "b".repeat(64);
+        let missing_id = "c".repeat(64);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Surface(SurfaceFrame::Ops {
+                        surface_id: "sf".into(),
+                        seq: 1,
+                        payload: json!({
+                            "op": "open",
+                            "snapshot": {
+                                "id": "sf",
+                                "mode": "flow",
+                                "open": true,
+                                "seq": 1,
+                                "main": [
+                                    { "id": "img-ok", "k": "image", "p": { "src": format!("blob:{png_id}"), "alt": "Diagram", "w": 48, "h": 48 } },
+                                    { "id": "img-bad", "k": "image", "p": { "src": format!("blob:{corrupt_id}"), "alt": "Broken" } },
+                                    { "id": "img-missing", "k": "image", "p": { "blob": missing_id, "alt": "Gone" } }
+                                ]
+                            }
+                        }),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+
+        let take_blob_commands = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::ReadBlob { blob_id } => Some(blob_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut requested = take_blob_commands(&commands_rx);
+        requested.sort();
+        assert_eq!(
+            requested,
+            vec![png_id.clone(), corrupt_id.clone(), missing_id.clone()],
+            "TerminalView must dispatch async ReadBlob commands for uncached image blobs"
+        );
+
+        // Repeated frames must neither re-request in-flight blobs nor spin cx.notify().
+        vcx.update(|window, cx| {
+            for _ in 0..5 {
+                window.render_frame(cx);
+            }
+        });
+        assert!(take_blob_commands(&commands_rx).is_empty());
+
+        // Valid PNG blob decodes off-thread and renders via gpui_kit::img.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Blob {
+                        blob_id: png_id.clone(),
+                        result: Ok((Some("image/png".into()), PNG_2X2.to_vec())),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let el = window.find("tsp-sf-img-ok");
+            assert_eq!(el.role(), Some(Role::Image));
+            assert_eq!(el.label(), Some("Diagram"));
+            assert_eq!(f32::from(el.bounds().size.width), 48.0);
+            assert_eq!(f32::from(el.bounds().size.height), 48.0);
+            let this = view.read(cx);
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-ok"),
+                Some(tsp::TspImageState::Ready(_))
+            ));
+            assert_eq!(this.tsp.cached_blob_count(), 1);
+        });
+
+        // Corrupt and missing blobs fall back cleanly and never retry in a loop.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Blob {
+                        blob_id: corrupt_id.clone(),
+                        result: Ok((Some("image/png".into()), b"not a png".to_vec())),
+                    },
+                    window,
+                    cx,
+                );
+                this.accept(
+                    Event::Blob {
+                        blob_id: missing_id.clone(),
+                        result: Err("unknown blob".into()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            for _ in 0..5 {
+                window.render_frame(cx);
+            }
+            let this = view.read(cx);
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-bad"),
+                Some(tsp::TspImageState::Failed)
+            ));
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-missing"),
+                Some(tsp::TspImageState::Failed)
+            ));
+            assert_eq!(window.find("tsp-sf-img-bad").label(), Some("Broken"));
+            assert_eq!(window.find("tsp-sf-img-missing").label(), Some("Gone"));
+        });
+        assert!(
+            take_blob_commands(&commands_rx).is_empty(),
+            "failed blobs must not re-dispatch ReadBlob on render"
+        );
+
+        // Closing the surface evicts its cached RenderImage entries.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Surface(SurfaceFrame::Ops {
+                        surface_id: "sf".into(),
+                        seq: 2,
+                        payload: json!({ "op": "close", "keep": false }),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let this = view.read(cx);
+            assert_eq!(this.tsp.cached_blob_count(), 0);
+            assert!(this.tsp.image_state("sf", "img-ok").is_none());
+            assert!(window.try_find("tsp-sf-img-ok").is_none());
+        });
     }
 }

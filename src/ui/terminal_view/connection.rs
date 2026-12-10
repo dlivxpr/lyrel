@@ -190,6 +190,9 @@ pub(super) enum Command {
         surface_id: String,
         event: serde_json::Value,
     },
+    ReadBlob {
+        blob_id: String,
+    },
     SyncEnvironment {
         visible: bool,
         environment: SurfaceEnvironment,
@@ -207,6 +210,10 @@ pub(super) enum Event {
     Reliable(Change, Option<uuid::Uuid>),
     Surface(SurfaceFrame),
     SurfaceSnapshot(Vec<u8>),
+    Blob {
+        blob_id: String,
+        result: Result<(Option<String>, Vec<u8>), String>,
+    },
     PatchApplied(PatchApplyResult),
     History(Vec<Row>),
     UpdateBlocked(Vec<Terminal>, Vec<DrainingConnection>),
@@ -343,6 +350,17 @@ fn serve(
                         if let TerminalClient::Push(client) = client {
                             let _ = client.send_surface_event(surface_id, event);
                         }
+                        continue;
+                    }
+                    Command::ReadBlob { blob_id } => {
+                        let result = if let TerminalClient::Push(client) = client {
+                            client
+                                .read_blob(blob_id.clone())
+                                .map_err(|error| format!("{error:#}"))
+                        } else {
+                            Err("TSP blob images require a Next Push v4 runtime".into())
+                        };
+                        updates.send_blocking(Event::Blob { blob_id, result })?;
                         continue;
                     }
                     Command::SyncEnvironment {
@@ -542,6 +560,12 @@ fn serve(
                 #[cfg(feature = "test-support")]
                 Some(Command::Save(request)) => {
                     request.reject("Reconnect the managed terminal before saving")
+                }
+                Some(Command::ReadBlob { blob_id }) => {
+                    updates.send_blocking(Event::Blob {
+                        blob_id,
+                        result: Err("Terminal is reconnecting".into()),
+                    })?;
                 }
                 _ => {}
             }

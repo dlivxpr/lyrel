@@ -984,6 +984,115 @@ fn controller_environment_syncs_hello_resize_theme_and_visible_end_to_end() {
 }
 
 #[test]
+fn tsp_image_blob_references_stream_png_jpeg_webp_svg_over_bulk_and_fail_cleanly_when_missing() {
+    use sha2::{Digest as _, Sha256};
+
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state-blob-images");
+    let out = sandbox.path().join("blob-images.json");
+    let close_trigger = out.with_extension("close");
+    let runtime = TestRuntime::start(&state, &[]);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = spawn_demo_terminal(&mut client, "blob-images", &out);
+    client
+        .attach(terminal, Size { cols: 80, rows: 24 }, None)
+        .unwrap();
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = wait_for_json(&out, Duration::from_secs(10));
+        assert_eq!(result["connected"], true, "got: {result}");
+
+        // Surface snapshot carries both `blob: <sha256>` and `src: "blob:<sha256>"` image props.
+        let (_, snap_bytes) = client
+            .read_surface_snapshot("blob-gallery".into())
+            .expect("read blob-gallery snapshot");
+        let snap: Value = serde_json::from_slice(&snap_bytes).unwrap();
+        let main = snap["main"].as_array().expect("blob-gallery main region");
+        let items = if main.len() == 1 && main[0]["k"] == "col" {
+            main[0]["c"].as_array().expect("blob-gallery col children")
+        } else {
+            main
+        };
+        let png_id = result["png_id"].as_str().unwrap();
+        let jpeg_id = result["jpeg_id"].as_str().unwrap();
+        let webp_id = result["webp_id"].as_str().unwrap();
+        let svg_id = result["svg_id"].as_str().unwrap();
+        let large_png_id = result["large_png_id"].as_str().unwrap();
+        let corrupt_id = result["corrupt_id"].as_str().unwrap();
+        assert_eq!(items[0]["p"]["blob"], json!(png_id));
+        assert_eq!(items[1]["p"]["src"], json!(format!("blob:{jpeg_id}")));
+        assert_eq!(items[2]["p"]["blob"], json!(webp_id));
+        assert_eq!(items[3]["p"]["src"], json!(format!("blob:{svg_id}")));
+        assert_eq!(items[7]["p"]["builtin"], json!("omp"));
+
+        for (key, id, mime) in [
+            ("png", png_id, "image/png"),
+            ("jpeg", jpeg_id, "image/jpeg"),
+            ("webp", webp_id, "image/webp"),
+            ("svg", svg_id, "image/svg+xml"),
+            ("large_png", large_png_id, "image/png"),
+            ("corrupt", corrupt_id, "image/png"),
+        ] {
+            let (got_mime, bytes) = client
+                .read_blob(id.to_owned())
+                .unwrap_or_else(|error| panic!("read_blob {key} failed: {error:#}"));
+            assert_eq!(got_mime.as_deref(), Some(mime), "{key} MIME mismatch");
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(digest, id, "{key} payload must match its sha256 blob id");
+            if key == "large_png" {
+                assert!(
+                    bytes.len() > 64 * 1024,
+                    "large_png must exceed 64 KiB to exercise multi-fragment BULK credit, got {}",
+                    bytes.len()
+                );
+            }
+        }
+
+        // Missing blobs return an explicit error promptly instead of hanging the BULK channel.
+        let missing_id = "f".repeat(64);
+        let error = client
+            .read_blob(missing_id)
+            .expect_err("missing blob must fail cleanly");
+        assert!(
+            format!("{error:#}").contains("unknown blob"),
+            "unexpected missing-blob error: {error:#}"
+        );
+
+        // Closing the referencing surface delivers an explicit close op over SURFACE.
+        std::fs::write(&close_trigger, b"close").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_close = false;
+        while Instant::now() < deadline && !saw_close {
+            match client.next(Duration::from_millis(50)).unwrap() {
+                Some(PushNotice::Display { .. }) => {
+                    let _ = client.acknowledge_display();
+                }
+                Some(PushNotice::Surface(SurfaceFrame::Ops {
+                    surface_id,
+                    payload,
+                    ..
+                })) if surface_id == "blob-gallery" && payload["op"] == "close" => {
+                    assert_eq!(payload["keep"], false);
+                    saw_close = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_close, "expected blob-gallery close op after trigger");
+    }));
+
+    let _ = std::fs::write(&close_trigger, b"close");
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
 fn legacy_visibility_without_environment_keeps_safe_defaults_end_to_end() {
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state-env-legacy");

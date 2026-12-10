@@ -12,6 +12,7 @@ use lyrel_workbench_editor::code_editor::markdown::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::images::{BlobImageRequest, TspImageCache, TspImageState};
 use super::patch::{
     AstDiffSummaryCache, DraftConflictChecker, PatchCardState, PatchDispatchDecision,
 };
@@ -90,6 +91,7 @@ pub(crate) struct TspSurfaceStore {
     patch_states: BTreeMap<(String, String), PatchCardState>,
     markdown_views: BTreeMap<(String, String), (String, Entity<MarkdownEditorState>)>,
     ast_diffs: AstDiffSummaryCache,
+    images: TspImageCache,
 }
 
 impl TspSurfaceStore {
@@ -155,6 +157,41 @@ impl TspSurfaceStore {
     #[cfg(test)]
     pub(super) fn ast_diff_computation_count(&self) -> usize {
         self.ast_diffs.computation_count()
+    }
+
+    /// Returns the async blob state for an `image` node, if it references a blob.
+    pub(crate) fn image_state(&self, surface_id: &str, node_id: &str) -> Option<&TspImageState> {
+        self.images.state(surface_id, node_id)
+    }
+
+    /// Drains one asynchronous fetch request per distinct uncached blob.
+    pub(crate) fn take_blob_requests(&mut self) -> Vec<BlobImageRequest> {
+        self.images.take_requests()
+    }
+
+    /// Releases an in-flight marker when the connection channel rejected the command.
+    pub(crate) fn cancel_blob_request(&mut self, blob_id: &str) {
+        self.images.cancel_request(blob_id);
+    }
+
+    /// Installs a decoded blob (or failure) into the bounded cache and wakes live nodes.
+    pub(crate) fn complete_blob(
+        &mut self,
+        blob_id: &str,
+        result: Result<std::sync::Arc<gpui_kit::RenderImage>, String>,
+        cx: &mut App,
+    ) {
+        self.images.complete(blob_id, result, cx);
+    }
+
+    /// Re-arms failed blob entries after a transport reconnect.
+    pub(crate) fn retry_failed_blobs(&mut self) {
+        self.images.retry_failed();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_blob_count(&self) -> usize {
+        self.images.cached_count()
     }
 
     /// Pre-flight check for Patch Approval Card execution:
@@ -403,6 +440,7 @@ impl TspSurfaceStore {
     pub(crate) fn apply_snapshot_bytes(&mut self, bytes: &[u8]) {
         if let Ok(surface) = serde_json::from_slice::<RenderedSurface>(bytes) {
             self.ast_diffs.sync_surface(&surface);
+            self.images.sync_surface(&surface);
             self.surfaces.insert(surface.id.clone(), surface);
         }
     }
@@ -425,6 +463,7 @@ impl TspSurfaceStore {
                     && let Ok(surface) = serde_json::from_value::<RenderedSurface>(snap.clone())
                 {
                     self.ast_diffs.sync_surface(&surface);
+                    self.images.sync_surface(&surface);
                     self.surfaces.insert(surface.id.clone(), surface);
                 }
             }
@@ -436,6 +475,7 @@ impl TspSurfaceStore {
                 if !keep {
                     self.surfaces.remove(&surface_id);
                     self.ast_diffs.remove_surface(&surface_id);
+                    self.images.remove_surface(&surface_id);
                 } else if let Some(s) = self.surfaces.get_mut(&surface_id) {
                     s.open = false;
                     s.settled = true;
@@ -444,6 +484,7 @@ impl TspSurfaceStore {
                     s.dock.clear();
                     s.layer.clear();
                     s.focused = None;
+                    self.images.sync_surface(s);
                 }
             }
             "tombstone" => {
@@ -455,12 +496,14 @@ impl TspSurfaceStore {
                     s.open = false;
                     s.settled = true;
                     self.ast_diffs.remove_surface(&surface_id);
+                    self.images.remove_surface(&surface_id);
                 }
             }
             "frame" => {
                 let Self {
                     surfaces,
                     ast_diffs,
+                    images,
                     ..
                 } = self;
                 let surface =
@@ -487,6 +530,7 @@ impl TspSurfaceStore {
                         apply_client_op(surface, op, ast_diffs);
                     }
                 }
+                images.sync_surface(surface);
             }
             _ => {}
         }
