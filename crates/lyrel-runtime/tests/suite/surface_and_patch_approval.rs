@@ -554,6 +554,66 @@ fn patch_approval_validates_baselines_applies_zero_fuzz_and_enforces_atomic_batc
     runtime.shutdown(&state);
 }
 
+#[cfg(unix)]
+#[test]
+fn patch_approval_supports_confirmed_write_beside_symlinked_workspace() {
+    let sandbox = TempDir::new().unwrap();
+    let real_parent = sandbox.path().join("actual");
+    let workspace = real_parent.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let alias_parent = sandbox.path().join("alias");
+    std::os::unix::fs::symlink(&real_parent, &alias_parent).unwrap();
+    let aliased_workspace = alias_parent.join("workspace");
+    let state = sandbox.path().join("state");
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "normal.txt");
+    let files = vec![PatchFileEdit {
+        path: "../outside.txt".into(),
+        baseline: PatchBaseline::Absent,
+        edit: PatchEdit::CreateFile {
+            content: "outside\n".into(),
+        },
+    }];
+    let request = PatchApplyRequest {
+        op_id: Uuid::new_v4(),
+        surface_id: "sf-symlinked-root".into(),
+        node_id: "outside".into(),
+        origin: diff_origin,
+        terminal: Some(terminal),
+        target_host_id: None,
+        workspace_root: Some(aliased_workspace.to_string_lossy().into_owned()),
+        patch_sha256: compute_patch_sha256(&files),
+        files,
+        confirmed_sensitive: false,
+    };
+    let unconfirmed = client.apply_patch(request.clone()).unwrap();
+    assert_eq!(unconfirmed.status, PatchApplyStatus::ConfirmationRequired);
+
+    let confirmed = client
+        .apply_patch(PatchApplyRequest {
+            op_id: Uuid::new_v4(),
+            confirmed_sensitive: true,
+            ..request
+        })
+        .unwrap();
+    assert_eq!(
+        confirmed.status,
+        PatchApplyStatus::Applied,
+        "confirmed write beside symlinked workspace failed: {}",
+        confirmed.message
+    );
+    assert_eq!(
+        fs::read_to_string(real_parent.join("outside.txt")).unwrap(),
+        "outside\n"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
 #[test]
 fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_paths() {
     let sandbox = TempDir::new().unwrap();
@@ -631,7 +691,12 @@ fn patch_approval_enforces_secondary_confirmation_for_sensitive_and_cross_host_p
                 confirmed_sensitive: true,
             })
             .unwrap();
-        assert_eq!(confirmed.status, PatchApplyStatus::Applied);
+        assert_eq!(
+            confirmed.status,
+            PatchApplyStatus::Applied,
+            "confirmed case {idx} ({rel_path}, host={target_host:?}) failed: {}",
+            confirmed.message
+        );
     }
 
     // Symlink traversal check (when OS permits creating symlinks in temp dir).

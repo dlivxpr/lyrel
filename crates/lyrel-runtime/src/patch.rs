@@ -40,6 +40,8 @@ use uuid::Uuid;
 
 use crate::{Runtime, store};
 
+use anchored_io::TrustedRoot;
+
 const PATCH_STORE: &str = "patch-approvals-v1.json";
 const MAX_RECORDED_PATCHES: usize = 4096;
 
@@ -306,12 +308,12 @@ impl Runtime {
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| normalize_lexical(Path::new(s)));
-        // Canonical root used to anchor reads/writes: everything at or below
-        // it is traversed without following links, so a concurrent symlink
-        // swap cannot redirect the I/O (#650).
+        // Canonicalize the declared workspace root to anchor reads/writes:
+        // everything at or below it is traversed without following links,
+        // so a concurrent symlink swap cannot redirect the I/O (#650).
         let trusted_root = workspace_root_norm
             .as_deref()
-            .and_then(|root| fs::canonicalize(root).ok());
+            .and_then(anchored_io::TrustedRoot::new);
 
         let mut seen_paths = HashSet::with_capacity(req.files.len());
         for file in &req.files {
@@ -412,7 +414,7 @@ impl Runtime {
 
         for (file, disk_path) in req.files.iter().zip(resolved_paths.iter()) {
             let (existing_bytes, existing_permissions) =
-                match anchored_io::read_existing(disk_path, trusted_root.as_deref()) {
+                match anchored_io::read_existing(disk_path, trusted_root.as_ref()) {
                     Ok(Some((bytes, meta))) => (Some(bytes), Some(meta.permissions())),
                     Ok(None) => (None, None),
                     Err(err) => {
@@ -482,7 +484,7 @@ impl Runtime {
 
         // 8. Atomically replace all validated files on disk, rolling back any
         //    previously written files in reverse order on mid-batch failure.
-        let file_results = match apply_prepared_writes(&prepared, trusted_root.as_deref()) {
+        let file_results = match apply_prepared_writes(&prepared, trusted_root.as_ref()) {
             Ok(results) => results,
             Err((display_path, err)) => {
                 return Ok(res.build(
@@ -565,7 +567,7 @@ struct PreparedWrite {
 
 fn apply_prepared_writes(
     prepared: &[PreparedWrite],
-    trusted_root: Option<&Path>,
+    trusted_root: Option<&TrustedRoot>,
 ) -> std::result::Result<Vec<PatchFileResult>, (String, std::io::Error)> {
     let mut file_results = Vec::with_capacity(prepared.len());
     let mut applied_indices: Vec<usize> = Vec::with_capacity(prepared.len());
@@ -610,7 +612,7 @@ fn atomic_write_file(
     path: &Path,
     bytes: &[u8],
     preserve_permissions: Option<&fs::Permissions>,
-    trusted_root: Option<&Path>,
+    trusted_root: Option<&TrustedRoot>,
 ) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -653,15 +655,30 @@ mod anchored_io {
     use std::io;
     use std::path::{Path, PathBuf};
 
+    pub(super) struct TrustedRoot {
+        declared: PathBuf,
+        canonical: PathBuf,
+    }
+
+    impl TrustedRoot {
+        pub(super) fn new(declared: &Path) -> Option<Self> {
+            Some(Self {
+                declared: declared.to_path_buf(),
+                canonical: fs::canonicalize(declared).ok()?,
+            })
+        }
+    }
+
     /// Reads an existing file with fresh metadata, anchored against symlink
     /// swaps. Returns `Ok(None)` when the file does not exist.
     ///
-    /// `trusted_root` is the canonicalized workspace root: everything at or
-    /// below it is opened `O_NOFOLLOW` / reparse-checked, so a swap of any
-    /// validated component fails closed instead of redirecting the read.
+    /// `trusted_root` retains the declared and canonical workspace roots. Paths
+    /// at or below the root are opened `O_NOFOLLOW` / reparse-checked; confirmed
+    /// paths beside an aliased workspace start strict traversal at the nearest
+    /// shared canonical ancestor instead of rejecting the environment's link.
     pub(super) fn read_existing(
         path: &Path,
-        trusted_root: Option<&Path>,
+        trusted_root: Option<&TrustedRoot>,
     ) -> io::Result<Option<(Vec<u8>, fs::Metadata)>> {
         let mut file = match imp::open_file(path, trusted_root) {
             Ok(file) => file,
@@ -680,7 +697,7 @@ mod anchored_io {
         path: &Path,
         bytes: &[u8],
         preserve_permissions: Option<&fs::Permissions>,
-        trusted_root: Option<&Path>,
+        trusted_root: Option<&TrustedRoot>,
     ) -> io::Result<()> {
         imp::atomic_write(path, bytes, preserve_permissions, trusted_root)
     }
@@ -689,7 +706,7 @@ mod anchored_io {
     /// strict tail that must be traversed without following any further link.
     fn split_at_root(
         path: &Path,
-        trusted_root: Option<&Path>,
+        trusted_root: Option<&TrustedRoot>,
     ) -> (PathBuf, Vec<std::ffi::OsString>) {
         let normal_components = |p: &Path| -> Vec<std::ffi::OsString> {
             p.components()
@@ -700,20 +717,27 @@ mod anchored_io {
                 .collect()
         };
         if let Some(root) = trusted_root {
-            if let Some(tail) = super::strip_prefix_ci(path, root) {
-                return (root.to_path_buf(), normal_components(&tail));
+            if let Some(tail) = super::strip_prefix_ci(path, &root.declared)
+                .or_else(|| super::strip_prefix_ci(path, &root.canonical))
+            {
+                return (root.canonical.clone(), normal_components(&tail));
             }
-            let canonical_root = super::strip_verbatim_prefix(root);
+            let canonical_root = super::strip_verbatim_prefix(&root.canonical);
             for ancestor in path.ancestors() {
+                // Never resolve a root-internal link into a trusted base: even
+                // a link back to the root must leave its tail strictly checked.
+                if super::path_starts_with_ci(ancestor, &root.declared) {
+                    continue;
+                }
                 if let Ok(canonical) = fs::canonicalize(ancestor) {
                     let canonical = super::strip_verbatim_prefix(&canonical);
-                    if super::strip_prefix_ci(&canonical, &canonical_root)
-                        .is_some_and(|tail| tail.as_os_str().is_empty())
+                    if super::strip_prefix_ci(&canonical_root, &canonical)
+                        .is_some_and(|tail| !tail.as_os_str().is_empty())
                     {
                         let tail = path
                             .strip_prefix(ancestor)
-                            .expect("canonical root ancestor is a lexical ancestor");
-                        return (root.to_path_buf(), normal_components(tail));
+                            .expect("common root ancestor is a lexical ancestor");
+                        return (canonical, normal_components(tail));
                     }
                 }
             }
@@ -745,6 +769,8 @@ mod anchored_io {
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
         use std::path::Path;
+
+        use super::TrustedRoot;
 
         const DIR_FLAGS: libc::c_int =
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -794,13 +820,16 @@ mod anchored_io {
             Ok(fd)
         }
 
-        pub(super) fn open_file(path: &Path, trusted_root: Option<&Path>) -> io::Result<File> {
+        pub(super) fn open_file(
+            path: &Path,
+            trusted_root: Option<&TrustedRoot>,
+        ) -> io::Result<File> {
             let (base, comps) = super::split_at_root(path, trusted_root);
             let fd = open_tail(&base, &comps, false)?;
             Ok(unsafe { File::from_raw_fd(fd) })
         }
 
-        fn open_dir(path: &Path, trusted_root: Option<&Path>) -> io::Result<RawFd> {
+        fn open_dir(path: &Path, trusted_root: Option<&TrustedRoot>) -> io::Result<RawFd> {
             let (base, comps) = super::split_at_root(path, trusted_root);
             open_tail(&base, &comps, true)
         }
@@ -809,7 +838,7 @@ mod anchored_io {
             path: &Path,
             bytes: &[u8],
             preserve_permissions: Option<&fs::Permissions>,
-            trusted_root: Option<&Path>,
+            trusted_root: Option<&TrustedRoot>,
         ) -> io::Result<()> {
             let dir_path = path
                 .parent()
@@ -878,6 +907,8 @@ mod anchored_io {
         use windows_sys::Win32::Foundation::{
             CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
         };
+
+        use super::TrustedRoot;
         use windows_sys::Win32::Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -1054,7 +1085,10 @@ mod anchored_io {
         }
 
         /// Opens the file for reading with reparse-point detection.
-        pub(super) fn open_file(path: &Path, trusted_root: Option<&Path>) -> io::Result<File> {
+        pub(super) fn open_file(
+            path: &Path,
+            trusted_root: Option<&TrustedRoot>,
+        ) -> io::Result<File> {
             let (base, comps) = super::split_at_root(path, trusted_root);
             verify_strict_tail(&base, &comps)?;
             let raw = unsafe {
@@ -1090,7 +1124,7 @@ mod anchored_io {
             path: &Path,
             bytes: &[u8],
             preserve_permissions: Option<&fs::Permissions>,
-            trusted_root: Option<&Path>,
+            trusted_root: Option<&TrustedRoot>,
         ) -> io::Result<()> {
             let dir = path
                 .parent()
@@ -1785,15 +1819,10 @@ mod tests {
         );
 
         let anchored_target = workspace_via_link.join("sub/anchored.txt");
-        atomic_write_file(
-            &anchored_target,
-            b"anchored",
-            None,
-            Some(&canonical_workspace),
-        )
-        .unwrap();
+        let root = anchored_io::TrustedRoot::new(&workspace_via_link).unwrap();
+        atomic_write_file(&anchored_target, b"anchored", None, Some(&root)).unwrap();
         assert_eq!(
-            anchored_io::read_existing(&anchored_target, Some(&canonical_workspace))
+            anchored_io::read_existing(&anchored_target, Some(&root))
                 .unwrap()
                 .unwrap()
                 .0,
@@ -1891,9 +1920,11 @@ mod tests {
             },
         ];
 
-        let err =
-            apply_prepared_writes(&prepared, Some(&fs::canonicalize(sandbox.path()).unwrap()))
-                .unwrap_err();
+        let err = apply_prepared_writes(
+            &prepared,
+            Some(&anchored_io::TrustedRoot::new(sandbox.path()).unwrap()),
+        )
+        .unwrap_err();
         assert_eq!(err.0, "blocker/nested.txt");
         assert_eq!(
             fs::read_to_string(&existing_path).unwrap(),
@@ -1917,7 +1948,7 @@ mod tests {
             fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let perms = fs::metadata(&script_path).unwrap().permissions();
-        let root = fs::canonicalize(sandbox.path()).unwrap();
+        let root = anchored_io::TrustedRoot::new(sandbox.path()).unwrap();
         atomic_write_file(
             &script_path,
             b"#!/bin/sh\necho new\n",
@@ -1945,7 +1976,7 @@ mod tests {
         let sandbox = tempfile::TempDir::new().unwrap();
         let ws = sandbox.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
-        let root = fs::canonicalize(&ws).unwrap();
+        let root = anchored_io::TrustedRoot::new(&ws).unwrap();
         let target = ws.join(".git/hooks/pre-commit");
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         atomic_write_file(&target, b"x", None, Some(&root)).unwrap();
@@ -2086,7 +2117,7 @@ mod tests {
     #[test]
     fn anchored_write_refuses_symlinked_parent_and_roundtrips_normal_paths() {
         let sandbox = tempfile::TempDir::new().unwrap();
-        let root = fs::canonicalize(sandbox.path()).unwrap();
+        let root = anchored_io::TrustedRoot::new(sandbox.path()).unwrap();
         let normal = sandbox.path().join("ws/nested/dir/file.txt");
         fs::create_dir_all(normal.parent().unwrap()).unwrap();
         atomic_write_file(&normal, b"hello", None, Some(&root)).unwrap();
