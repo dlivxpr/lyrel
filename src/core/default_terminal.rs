@@ -7,6 +7,11 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+pub(crate) const BUNDLE_ID: &str = "io.github.dlivxpr.lyrel";
+#[cfg(target_os = "macos")]
+const URL_SCHEMES: &[&str] = &["ssh", "x-man-page"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalOpen {
     Folder(PathBuf),
@@ -106,6 +111,63 @@ fn decode(raw: &str, what: &str) -> Result<String, String> {
         .decode_utf8()
         .map(|decoded| decoded.into_owned())
         .map_err(|_| format!("the URL has a {what} that is not UTF-8"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_as_default_terminal() -> Result<(), String> {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::CFString;
+
+    // LaunchServices is a subframework of CoreServices. Linking the parent is
+    // portable across both the full Xcode SDK and Command Line Tools SDK; the
+    // latter has no standalone `LaunchServices.framework` linker path.
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSSetDefaultRoleHandlerForContentType(
+            content_type: core_foundation::string::CFStringRef,
+            role: u32,
+            handler: core_foundation::string::CFStringRef,
+        ) -> i32;
+        fn LSSetDefaultHandlerForURLScheme(
+            scheme: core_foundation::string::CFStringRef,
+            handler: core_foundation::string::CFStringRef,
+        ) -> i32;
+    }
+
+    // This is the conventional macOS definition of "default terminal":
+    // iTerm2 makes the same `public.unix-executable` / `Shell` association. A
+    // folder is a Viewer/Editor item rather than something a terminal executes,
+    // so asking LaunchServices to assign its Shell role is invalid (-50).
+    const ROLE_SHELL: u32 = 0x0000_0008;
+    let handler = CFString::new(BUNDLE_ID);
+    let executable = CFString::new("public.unix-executable");
+    let status = unsafe {
+        LSSetDefaultRoleHandlerForContentType(
+            executable.as_concrete_TypeRef(),
+            ROLE_SHELL,
+            handler.as_concrete_TypeRef(),
+        )
+    };
+    if status != 0 {
+        return Err(format!(
+            "could not set the Unix executable handler (LaunchServices status {status})"
+        ));
+    }
+    for scheme in URL_SCHEMES {
+        let scheme = CFString::new(scheme);
+        let status = unsafe {
+            LSSetDefaultHandlerForURLScheme(
+                scheme.as_concrete_TypeRef(),
+                handler.as_concrete_TypeRef(),
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "could not set the {scheme} URL handler (LaunchServices status {status})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

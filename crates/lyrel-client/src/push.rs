@@ -623,6 +623,19 @@ impl PushClient {
         }
     }
 
+    /// Gracefully shut down the connected `lyrel-runtime` process.
+    ///
+    /// Reuses the existing `ClientRequest::Shutdown` control operation so the
+    /// runtime closes active terminals, flushes `ClientResponse::Done`, sets
+    /// its `stopping` flag, removes `push-endpoint`, drains workspace
+    /// persistence, and exits cleanly.
+    pub fn shutdown_runtime(&mut self) -> Result<()> {
+        match self.request(ClientRequest::Shutdown)? {
+            ClientResponse::Done => Ok(()),
+            other => bail!("expected Done reply for runtime shutdown, got {other:?}"),
+        }
+    }
+
     pub fn agent_request(&mut self, request: AgentRequest) -> Result<AgentResponse> {
         self.request_send(&Command::Agent(request))?;
         match self.control()? {

@@ -12,4 +12,5 @@ pub mod default_terminal;
 pub mod explorer_context_menu;
 pub mod keychain;
 pub mod logfile;
+pub mod runtime_client;
 pub mod update;
