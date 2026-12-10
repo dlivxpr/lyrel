@@ -331,7 +331,7 @@ pub(crate) fn plan(theme: presets::Theme, material_active: bool, cx: &mut App) -
     if !cx.has_global::<ThemeTransition>() {
         cx.set_global(ThemeTransition::default());
     }
-    if cx.reduce_motion() {
+    if crate::ui::motion::is_reduced(cx) {
         // Reduced motion reaches the same final state in one step; a fade in
         // flight is dropped where it stands.
         let state = cx.global_mut::<ThemeTransition>();
@@ -436,7 +436,7 @@ fn start_driver(cx: &mut App) {
 /// Advances the fade one tick. Answers whether the driver owes another frame.
 fn tick(cx: &mut App) -> bool {
     let now = now();
-    if cx.reduce_motion() {
+    if crate::ui::motion::is_reduced(cx) {
         // Motion was reduced mid-fade: land the target in one step and rest.
         let target = {
             let state = cx.global_mut::<ThemeTransition>();
@@ -498,6 +498,137 @@ fn tick(cx: &mut App) -> bool {
     }
 }
 
+#[cfg(not(test))]
 fn now() -> Instant {
     Instant::now()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn now() -> Instant {
+    TEST_NOW.with(|cell| cell.get().unwrap_or_else(Instant::now))
+}
+
+#[cfg(test)]
+pub(crate) struct TestClockGuard {
+    _private: (),
+}
+
+#[cfg(test)]
+impl TestClockGuard {
+    pub(crate) fn advance(&self, by: Duration) {
+        TEST_NOW.with(|cell| {
+            let current = cell.get().expect("the test clock is installed");
+            cell.set(Some(current + by));
+        });
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestClockGuard {
+    fn drop(&mut self) {
+        TEST_NOW.with(|cell| cell.set(None));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_clock() -> TestClockGuard {
+    TEST_NOW.with(|cell| cell.set(Some(Instant::now())));
+    TestClockGuard { _private: () }
+}
+
+#[cfg(test)]
+pub(crate) fn fade_active(cx: &App) -> bool {
+    cx.try_global::<ThemeTransition>()
+        .is_some_and(|state| state.fade.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use lyrel_foundation::core::config::MotionPreference;
+    use lyrel_ui_base::config::Config;
+
+    fn sample_theme(id: &str, dark: bool, bg: u32, fg: u32, accent: u32) -> presets::Theme {
+        presets::Theme {
+            id: id.to_string(),
+            name: id.to_string(),
+            dark,
+            background: Fill::Solid(bg),
+            foreground: fg,
+            accent,
+            caret: Some(accent),
+            selection: None,
+            opacity: None,
+            blur: false,
+            image: None,
+            ansi16: [(0, 0, 0); 16],
+            syntax: None,
+            path: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn theme_crossfade_runs_and_settles_with_speed_scale(cx: &mut TestAppContext) {
+        let clock = install_test_clock();
+        let light = sample_theme("light", false, 0xF5F5F7, 0x1A1A1E, 0x2563EB);
+        let dark = sample_theme("dark", true, 0x111115, 0xEAEAEF, 0x60A5FA);
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut cfg = Config::default();
+            cfg.0.motion_preference = MotionPreference::Allow;
+            cx.set_global(cfg);
+            crate::ui::motion::apply(cx);
+
+            // Startup install lands immediately without fading.
+            assert!(matches!(
+                plan(light.clone(), false, cx),
+                ThemePlan::InstallNow
+            ));
+            assert!(!fade_active(cx));
+
+            // Switching to a distinct theme starts a fade.
+            assert!(matches!(plan(dark.clone(), false, cx), ThemePlan::Fading));
+            assert!(fade_active(cx));
+        });
+
+        // Mid-flight: fade is still active.
+        clock.advance(Duration::from_millis(80));
+        cx.update(|cx| {
+            assert!(tick(cx));
+            assert!(fade_active(cx));
+        });
+
+        // Past flip duration (240ms): fade lands cleanly and stops driving.
+        clock.advance(Duration::from_millis(200));
+        cx.update(|cx| {
+            assert!(!tick(cx));
+            assert!(!fade_active(cx));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn reduced_motion_skips_theme_crossfade(cx: &mut TestAppContext) {
+        let _clock = install_test_clock();
+        let a = sample_theme("a", false, 0xF5F5F7, 0x1A1A1E, 0x2563EB);
+        let b = sample_theme("b", true, 0x111115, 0xEAEAEF, 0x60A5FA);
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let mut cfg = Config::default();
+            cfg.0.motion_preference = MotionPreference::Reduce;
+            cx.set_global(cfg);
+            crate::ui::motion::apply(cx);
+
+            assert!(matches!(plan(a.clone(), false, cx), ThemePlan::InstallNow));
+            assert!(matches!(plan(b.clone(), false, cx), ThemePlan::InstallNow));
+            assert!(!fade_active(cx));
+        });
+    }
 }

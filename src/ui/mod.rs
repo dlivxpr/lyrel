@@ -16,6 +16,7 @@ pub mod keymap;
 pub(crate) mod motion;
 pub(crate) mod notification_history;
 pub(crate) mod palette;
+pub(crate) mod panel_slide;
 #[cfg(target_os = "macos")]
 pub mod platform;
 pub(crate) mod right_panel;
@@ -37,6 +38,7 @@ pub(crate) mod terminal_view;
 pub mod theme;
 pub(crate) mod theme_transition;
 pub(crate) mod tray;
+pub(crate) mod tree_disclosure;
 mod window_chrome;
 pub(crate) mod window_plugins;
 pub mod windows;

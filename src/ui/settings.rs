@@ -1,10 +1,10 @@
 //! 设置中心视图（13 个导航分组、搜索设置框、仅显示已修改开关、标准双列偏好行与实时主题切换），与 main 1:1 对齐。
 
 use chrono::Datelike as _;
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::{AnimationExt as _, TestSupportExt as _};
 use gpui_kit::{
     App, BorrowAppContext as _, ClipboardItem, Context, ElementId, Entity, FontWeight, MouseButton,
     Render, SharedString, StatefulInteractiveElement as _, Subscription, Window, div, prelude::*,
@@ -701,6 +701,14 @@ impl Render for SettingsView {
             .overflow_y_scroll();
         for sec in SettingsSection::ALL {
             let active = self.section == sec;
+            let active_alpha = gpui_kit::base::transition(
+                format!("settings-nav-pill:{}", sec as usize),
+                if active { 1.0_f32 } else { 0.0_f32 },
+                crate::ui::motion::transition(crate::ui::motion::TRANSITION_MS, cx),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0);
             nav_list = nav_list.child(
                 h_flex()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -714,8 +722,8 @@ impl Render for SettingsView {
                     .items_center()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(if active {
-                        selected_bg
+                    .bg(if active_alpha > 0.005 {
+                        selected_bg.opacity(selected_bg.a * active_alpha)
                     } else {
                         theme.transparent
                     })
@@ -902,7 +910,28 @@ impl Render for SettingsView {
                         .child(msg.clone()),
                 )
             })
-            .child(page_body);
+            .child({
+                let section_body = div()
+                    .id(("settings-section-body", self.section as usize))
+                    .w_full()
+                    .child(page_body);
+                if crate::ui::motion::is_reduced(cx) {
+                    section_body.into_any_element()
+                } else {
+                    let fade = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                        crate::ui::motion::TRANSITION_MS,
+                        cx,
+                    ))
+                    .with_easing(gpui_kit::ease_out_quint());
+                    section_body
+                        .with_animation(
+                            ("settings-section-fade", self.section as usize),
+                            fade,
+                            |el, delta| el.opacity(delta),
+                        )
+                        .into_any_element()
+                }
+            });
 
         let mut root_view = h_flex()
             .id("settings-view")
@@ -5151,7 +5180,7 @@ impl SettingsView {
         _defaults: &lyrel_foundation::core::config::Config,
         _query_lower: &String,
         _only_modified: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme().clone();
@@ -5900,7 +5929,24 @@ impl SettingsView {
                         );
                     }
                 }
-                col = col.child(detail_box);
+                let detail_box = detail_box.id("stats-details-card");
+                let detail_el: gpui_kit::AnyElement = if crate::ui::motion::is_reduced(cx) {
+                    detail_box.into_any_element()
+                } else {
+                    let offset =
+                        crate::ui::motion::rem_px(crate::ui::motion::CONTEXT_NUDGE, window);
+                    let anim = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+                        crate::ui::motion::CARD_EXPAND_MS,
+                        cx,
+                    ))
+                    .with_easing(gpui_kit::ease_out_quint());
+                    detail_box
+                        .with_animation("stats-details-expand", anim, move |el, delta| {
+                            el.opacity(delta).mt(-offset * (1.0 - delta))
+                        })
+                        .into_any_element()
+                };
+                col = col.child(detail_el);
             }
             col.into_any_element()
         }

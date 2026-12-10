@@ -1,6 +1,7 @@
 //! 全局底部状态栏（设置入口、上下文胶囊、咖啡因、等宽时钟、通知中心浮层），与 main 1:1 对齐。
 
 use chrono::Timelike as _;
+use gpui_kit::AnimationExt as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -697,6 +698,7 @@ where
 
 pub(crate) fn render_notifications_popover<F1, F2, F3>(
     filter: NotificationFilter,
+    window: &Window,
     cx: &App,
     on_filter: F1,
     on_mark_all_read: F2,
@@ -900,6 +902,19 @@ where
                 .child(t(L10nKey::NotificationScope)),
         )
         .child(body)
+        .map(|el| {
+            if crate::ui::motion::is_reduced(cx) {
+                el.into_any_element()
+            } else {
+                let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                el.with_animation(
+                    "notifications-popover-enter",
+                    crate::ui::motion::entrance(cx),
+                    move |el, delta| el.opacity(delta).mt(offset * (1.0 - delta)),
+                )
+                .into_any_element()
+            }
+        })
         .into_any_element()
 }
 
@@ -907,6 +922,9 @@ where
 /// honoring `Config::notification_position`.
 pub(crate) fn render_in_app_notice(
     message: &str,
+    generation: u64,
+    exiting: bool,
+    window: &Window,
     cx: &App,
     on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -934,6 +952,43 @@ pub(crate) fn render_in_app_notice(
         })
         .child(SharedString::from(message.to_owned()));
 
+    let animated_card: AnyElement = if crate::ui::motion::is_reduced(cx) {
+        card.into_any_element()
+    } else if exiting {
+        let exit_anim = gpui_kit::Animation::new(crate::ui::motion::animation_duration_ms(
+            crate::ui::motion::NOTICE_EXIT_MS,
+            cx,
+        ))
+        .with_easing(gpui_kit::ease_out_quint());
+        card.with_animation(
+            ("in-app-notice-exit", generation),
+            exit_anim,
+            |el, delta| el.opacity((1.0 - delta).max(0.0)),
+        )
+        .into_any_element()
+    } else {
+        let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+        let from_top = matches!(
+            pos,
+            NotificationPosition::TopLeft
+                | NotificationPosition::TopCenter
+                | NotificationPosition::TopRight
+        );
+        card.with_animation(
+            ("in-app-notice-enter", generation),
+            crate::ui::motion::entrance(cx),
+            move |el, delta| {
+                let shift = offset * (1.0 - delta);
+                if from_top {
+                    el.opacity(delta).mt(-shift)
+                } else {
+                    el.opacity(delta).mb(-shift)
+                }
+            },
+        )
+        .into_any_element()
+    };
+
     let wrapper = div()
         .id("in-app-notice-layer")
         .absolute()
@@ -948,5 +1003,5 @@ pub(crate) fn render_in_app_notice(
         NotificationPosition::BottomCenter => wrapper.items_end().justify_center(),
         NotificationPosition::BottomRight => wrapper.items_end().justify_end(),
     };
-    positioned.child(card).into_any_element()
+    positioned.child(animated_card).into_any_element()
 }

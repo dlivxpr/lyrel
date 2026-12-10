@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui_kit::AnimationExt as _;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -287,8 +288,8 @@ impl Focusable for WorkspaceSwitcher {
 }
 
 impl Render for WorkspaceSwitcher {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
         let is_zh = current_language_code() == "zh-CN";
         let nav_hint = if is_zh { "导航" } else { "Navigate" };
         let hover_bg: gpui_kit::Hsla = cx
@@ -321,6 +322,14 @@ impl Render for WorkspaceSwitcher {
                 let ws_name_for_menu = entry.name.clone();
                 let is_current = entry.is_current_window;
                 let active = pos == self.selected;
+                let active_alpha = gpui_kit::base::transition(
+                    format!("switcher-ws-active:{pos}"),
+                    if active { 1.0_f32 } else { 0.0_f32 },
+                    crate::ui::motion::transition(crate::ui::motion::GLIDE_MS, cx),
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
                 let is_renaming = self.renaming_ws == Some(ws_id);
                 let initial = entry
                     .name
@@ -347,8 +356,8 @@ impl Render for WorkspaceSwitcher {
                         .gap_2p5()
                         .items_center()
                         .cursor_pointer()
-                        .bg(if active {
-                            selected_bg
+                        .bg(if active_alpha > 0.005 {
+                            selected_bg.opacity(selected_bg.a * active_alpha)
                         } else {
                             theme.transparent
                         })
@@ -765,7 +774,10 @@ impl Render for WorkspaceSwitcher {
                         .rounded_md()
                         .items_center()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hover_bg).text_color(theme.foreground))
+                        .hover({
+                            let hover_fg = theme.foreground;
+                            move |s| s.bg(hover_bg).text_color(hover_fg)
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, ev: &gpui_kit::MouseDownEvent, window, cx| {
@@ -970,8 +982,8 @@ impl Render for WorkspaceSwitcher {
                     _ => {}
                 }
             }))
-            .child(
-                div()
+            .child({
+                let card = div()
                     .id("workspace-switcher-modal")
                     .occlude()
                     .w(px(760.))
@@ -1025,7 +1037,18 @@ impl Render for WorkspaceSwitcher {
                             )
                             .child(right_pane),
                     )
-                    .child(footer),
-            )
+                    .child(footer);
+                if crate::ui::motion::is_reduced(cx) {
+                    card.into_any_element()
+                } else {
+                    let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                    card.with_animation(
+                        "workspace-switcher-enter",
+                        crate::ui::motion::entrance(cx),
+                        move |el, delta| el.opacity(delta).mt(-offset * (1.0 - delta)),
+                    )
+                    .into_any_element()
+                }
+            })
     }
 }
