@@ -1,13 +1,16 @@
 use std::sync::{Arc, Mutex};
 
-use gpui_kit::{Context, IntoElement, Render, TestAppContext, Window, px};
+use gpui_kit::{
+    AppContext as _, Context, IntoElement, Pixels, Render, Styled as _, TestAppContext, Window,
+    div, px, test::TestWindowExt as _,
+};
 use lyrel_wire::patch::{PatchApplyResult, PatchApplyStatus, PatchBaseline, SensitivePathWarning};
 use lyrel_wire::push::SurfaceFrame;
 use serde_json::json;
 
 use super::patch::{PatchCardState, compute_ast_diff_summary, parse_ast_diff_request};
-use super::render::wire_click_action;
-use super::store::SAFE_TSP_KINDS;
+use super::render::{SurfaceFonts, apply_node_font, wire_click_action};
+use super::store::{FlowActionSink, SAFE_TSP_KINDS, SurfaceFont};
 use super::*;
 
 struct SurfaceHarness {
@@ -18,7 +21,7 @@ struct SurfaceHarness {
 }
 
 impl Render for SurfaceHarness {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let events = self.events.clone();
         let sink: SurfaceEventSink = Arc::new(move |sf, ev| {
             events.lock().unwrap().push((sf, ev));
@@ -26,7 +29,16 @@ impl Render for SurfaceHarness {
         let paintable = self.store.paintable_seqs();
         let painted = self.painted.clone();
         painted.lock().unwrap().extend(paintable);
-        render_tsp_surfaces(&self.store, self.controlling, false, sink, None, None, cx)
+        render_tsp_surfaces(
+            &self.store,
+            self.controlling,
+            false,
+            sink,
+            None,
+            None,
+            window,
+            cx,
+        )
     }
 }
 
@@ -776,6 +788,11 @@ fn wire_click_action_uses_default_arrow_cursor() {
         on_fold: None,
         on_patch_action: None,
         theme: &theme,
+        line_height: px(20.0),
+        fonts: SurfaceFonts {
+            base: "Test Sans".into(),
+            mono: "Test Mono".into(),
+        },
     };
     let node = RenderedNode {
         id: "row-1".into(),
@@ -917,6 +934,622 @@ fn standard_interactive_controls_dispatch_events_in_controlling_mode_only(cx: &m
     }
 }
 
+struct ScrollHarness {
+    store: TspSurfaceStore,
+    controlling: bool,
+    height: Pixels,
+    events: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Render for ScrollHarness {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let events = self.events.clone();
+        let sink: SurfaceEventSink = Arc::new(move |sf, ev| {
+            events.lock().unwrap().push((sf, ev));
+        });
+        let entity = cx.entity().downgrade();
+        let flow_sink: FlowActionSink = Arc::new(move |action, cx| {
+            let _ = entity.update(cx, |this, cx| {
+                let emitted = this.store.apply_flow_action(action, this.controlling);
+                this.events.lock().unwrap().extend(emitted);
+                cx.notify();
+            });
+        });
+        gpui_kit::div()
+            .w(px(480.0))
+            .h(self.height)
+            .flex()
+            .flex_col()
+            .child(render_tsp_surfaces_with_fold(
+                &self.store,
+                self.controlling,
+                false,
+                sink,
+                None,
+                None,
+                None,
+                Some(flow_sink),
+                window,
+                cx,
+            ))
+    }
+}
+
+fn open_scroll_harness(
+    cx: &mut TestAppContext,
+    store: TspSurfaceStore,
+) -> (gpui_kit::Entity<ScrollHarness>, gpui_kit::VisualTestContext) {
+    open_scroll_harness_with(cx, store, true, px(240.0))
+}
+
+fn open_scroll_harness_with(
+    cx: &mut TestAppContext,
+    store: TspSurfaceStore,
+    controlling: bool,
+    height: Pixels,
+) -> (gpui_kit::Entity<ScrollHarness>, gpui_kit::VisualTestContext) {
+    use gpui_kit::VisualTestContext;
+
+    cx.update(gpui_kit::init);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let view = cx.new(|_| ScrollHarness {
+        store,
+        controlling,
+        height,
+        events,
+    });
+    let window =
+        cx.add_window(|window, cx| gpui_kit::component::Root::new(view.clone(), window, cx));
+    let mut vcx = VisualTestContext::from_window(window.into(), cx);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.render_frame(cx));
+    (view, vcx)
+}
+
+fn apply_harness_frame(
+    view: &gpui_kit::Entity<ScrollHarness>,
+    vcx: &mut gpui_kit::VisualTestContext,
+    frame: SurfaceFrame,
+) {
+    view.update(&mut vcx.cx, |harness, cx| {
+        harness.store.apply_frame(frame);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn scroll_and_reveal_ops_drive_store_owned_main_and_flow_scroll_handles(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut store = TspSurfaceStore::default();
+    let rows: Vec<Value> = (0..20)
+        .map(|i| {
+            json!({
+                "id": format!("row-{i}"),
+                "k": "row",
+                "c": [
+                    {"id": format!("label-{i}"), "k": "text", "p": {"text": format!("Row {i}")}},
+                    {"id": format!("gap-{i}"), "k": "spacer", "p": {"size": "xl"}}
+                ]
+            })
+        })
+        .collect();
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: "s-scroll".into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": "s-scroll",
+                "mode": "inline",
+                "title": "Scrollable",
+                "open": true,
+                "seq": 1,
+                "main": rows,
+            }
+        }),
+    });
+
+    let (view, mut vcx) = open_scroll_harness(cx, store);
+    let main_handle = vcx.update(|_, cx| view.read(cx).store.main_scroll_handle("s-scroll"));
+    assert_eq!(main_handle.offset().y, px(0.0));
+    assert!(
+        main_handle.max_offset().y > px(200.0),
+        "20 tall rows must overflow the 240px harness viewport: {:?}",
+        main_handle.max_offset()
+    );
+
+    // `scroll` to the end pins the container to its maximum offset and reveals the last row.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 2, json!([["scroll", "main", "end"]])),
+    );
+    assert_eq!(main_handle.offset().y, -main_handle.max_offset().y);
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-region-main-s-scroll").bounds();
+        let last = window.find("tsp-s-scroll-row-19").bounds();
+        assert!(
+            last.bottom() <= viewport.bottom() + px(1.0) && last.top() >= viewport.top(),
+            "row-19 must be visible at the end of main: {last:?} vs {viewport:?}"
+        );
+    });
+
+    // `scroll` back to the start resets the offset to zero.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 3, json!([["scroll", "main", "start"]])),
+    );
+    assert_eq!(main_handle.offset().y, px(0.0));
+
+    // `page-down` and `line-up` move by viewport/line increments.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 4, json!([["scroll", "main", "page-down"]])),
+    );
+    let after_page = main_handle.offset().y;
+    assert!(after_page < px(0.0) && after_page > -main_handle.max_offset().y);
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 5, json!([["scroll", "main", "line-up"]])),
+    );
+    assert!(main_handle.offset().y > after_page);
+
+    // `reveal` with `start` aligns the target node's top with the scroller's top
+    // (row-8 has enough content below it to reach the top without clamping).
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 6, json!([["reveal", "row-8", "start"]])),
+    );
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-region-main-s-scroll").bounds();
+        let target = window.find("tsp-s-scroll-row-8").bounds();
+        assert!(
+            (target.top() - viewport.top()).abs() <= px(1.0),
+            "reveal start must align row-8 to viewport top: {target:?} vs {viewport:?}"
+        );
+    });
+
+    // `reveal` with `nearest` scrolls an off-screen node above into view.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 7, json!([["reveal", "row-2", "nearest"]])),
+    );
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-region-main-s-scroll").bounds();
+        let target = window.find("tsp-s-scroll-row-2").bounds();
+        assert!(
+            target.top() >= viewport.top() - px(1.0)
+                && target.bottom() <= viewport.bottom() + px(1.0),
+            "reveal nearest must bring row-2 fully into view: {target:?} vs {viewport:?}"
+        );
+    });
+
+    // `reveal` with `end` aligns the target node's bottom with the scroller's bottom.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 8, json!([["reveal", "row-18", "end"]])),
+    );
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-region-main-s-scroll").bounds();
+        let target = window.find("tsp-s-scroll-row-18").bounds();
+        assert!(
+            (target.bottom() - viewport.bottom()).abs() <= px(1.0),
+            "reveal end must align row-18 to viewport bottom: {target:?} vs {viewport:?}"
+        );
+    });
+
+    // A nested `scroll` node owns its own persistent ScrollHandle and handles scroll/reveal ops.
+    let nested_items: Vec<Value> = (0..16)
+        .map(|i| json!({"id": format!("n-{i}"), "k": "text", "p": {"text": format!("Nested {i}")}}))
+        .collect();
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for(
+            "s-scroll",
+            9,
+            json!([
+                ["add", "nested", "main", "row-0", {
+                    "id": "nested",
+                    "k": "scroll",
+                    "p": {"h": 120},
+                    "c": nested_items,
+                }],
+                ["scroll", "nested", "end"],
+            ]),
+        ),
+    );
+    let nested_handle =
+        vcx.update(|_, cx| view.read(cx).store.node_scroll_handle("s-scroll", "nested"));
+    assert!(nested_handle.max_offset().y > px(0.0));
+    assert_eq!(nested_handle.offset().y, -nested_handle.max_offset().y);
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 10, json!([["reveal", "n-2", "start"]])),
+    );
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-s-scroll-nested").bounds();
+        let target = window.find("tsp-s-scroll-n-2").bounds();
+        assert!(
+            (target.top() - viewport.top()).abs() <= px(1.0),
+            "reveal inside a nested scroll node must align n-2 to the nested viewport: {target:?} vs {viewport:?}"
+        );
+    });
+
+    // Closing the inline surface moves its content into the `flow` panel, which owns its own ScrollHandle.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        SurfaceFrame::Ops {
+            surface_id: "s-scroll".into(),
+            seq: 11,
+            payload: json!({"op": "close", "keep": true}),
+        },
+    );
+    let flow_handle = vcx.update(|_, cx| view.read(cx).store.flow_scroll_handle());
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        frame_ops_for("s-scroll", 12, json!([["reveal", "row-15", "start"]])),
+    );
+    assert!(
+        flow_handle.offset().y < px(0.0),
+        "reveal inside a flow card must scroll the flow panel's ScrollHandle"
+    );
+    vcx.update(|window, _cx| {
+        let viewport = window.find("tsp-surfaces-root").bounds();
+        let target = window.find("tsp-s-scroll-row-15").bounds();
+        assert!(
+            target.top() >= viewport.top() - px(1.0) && target.top() < viewport.bottom(),
+            "row-15 must be revealed inside the flow panel viewport: {target:?} vs {viewport:?}"
+        );
+    });
+}
+
+fn open_flow_surface(
+    store: &mut TspSurfaceStore,
+    id: &str,
+    anchor: u64,
+    open: bool,
+    listen: bool,
+    tombstone: bool,
+    font: &str,
+    main: Value,
+) {
+    store.apply_frame(SurfaceFrame::Ops {
+        surface_id: id.into(),
+        seq: 1,
+        payload: json!({
+            "op": "open",
+            "snapshot": {
+                "id": id,
+                "mode": "flow",
+                "title": format!("Title {id}"),
+                "anchor": anchor,
+                "open": open,
+                "settled": !open,
+                "listen": listen,
+                "tombstone": tombstone,
+                "font": font,
+                "seq": 1,
+                "main": main,
+            }
+        }),
+    });
+}
+
+#[gpui_kit::test]
+fn font_sans_uses_ui_sans_for_prose_and_keeps_code_nodes_monospace(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    cx.update(gpui_kit::init);
+    let mut store = TspSurfaceStore::default();
+    open_flow_surface(
+        &mut store,
+        "sf-sans",
+        1,
+        false,
+        false,
+        false,
+        "sans",
+        json!([
+            {"id": "prose", "k": "text", "p": {"text": "Prose in UI sans"}},
+            {"id": "code-1", "k": "code", "p": {"lang": "rust", "text": "fn main() {}"}},
+            {"id": "diff-1", "k": "diff", "p": {"text": "@@ -1 +1 @@\n-a\n+b"}},
+            {"id": "ansi-1", "k": "ansi", "p": {"text": "\u{1b}[31mred\u{1b}[0m"}},
+            {"id": "rows-1", "k": "rows", "p": {"lines": ["row-a", "row-b"]}},
+            {"id": "ed-1", "k": "editor", "p": {"text": "edit", "cursor": 4}},
+            {"id": "in-1", "k": "input", "p": {"text": "in", "cursor": 2}},
+            {"id": "md-1", "k": "md", "p": {"text": "Prose with `inline` and\n\n```rust\nfn fenced() {}\n```"}},
+            {"id": "el-code", "k": "el", "p": {"tag": "code", "text": "el_code()"}}
+        ]),
+    );
+    open_flow_surface(
+        &mut store,
+        "sf-mono",
+        2,
+        false,
+        false,
+        false,
+        "mono",
+        json!([{"id": "prose-mono", "k": "text", "p": {"text": "Terminal mono"}}]),
+    );
+
+    let (view, mut vcx) = open_scroll_harness_with(cx, store, true, px(600.0));
+    vcx.update(|_, cx| {
+        assert_eq!(
+            view.read(cx).store.surfaces()["sf-sans"].font,
+            SurfaceFont::Sans
+        );
+        assert_eq!(
+            view.read(cx).store.surfaces()["sf-mono"].font,
+            SurfaceFont::Mono
+        );
+    });
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        for id in [
+            "tsp-sf-sans-prose",
+            "tsp-sf-sans-code-1",
+            "tsp-sf-sans-diff-1",
+            "tsp-sf-sans-ansi-1",
+            "tsp-sf-sans-rows-1",
+            "tsp-sf-sans-ed-1",
+            "tsp-sf-sans-in-1",
+            "tsp-sf-sans-md-1",
+            "tsp-sf-mono-prose-mono",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!(bounds.size.height > px(0.0), "{id} must lay out visibly");
+        }
+
+        let sans = SurfaceFonts::for_surface(SurfaceFont::Sans, cx);
+        let mono = SurfaceFonts::for_surface(SurfaceFont::Mono, cx);
+        assert_eq!(sans.base, cx.theme().font_family);
+        assert_eq!(
+            sans.mono,
+            lyrel_ui_base::presentation::editor_font_family(cx)
+        );
+        assert_eq!(mono.base, sans.mono);
+
+        let surface = &view.read(cx).store.surfaces()["sf-sans"];
+        for node in &surface.main {
+            let mut el = apply_node_font(div(), node, &sans);
+            let expected = match node.k.as_str() {
+                "text" => &sans.base,
+                _ => &sans.mono,
+            };
+            assert_eq!(
+                el.style().text.font_family.as_ref(),
+                Some(expected),
+                "node kind `{}` must resolve to the expected face in a sans surface",
+                node.k
+            );
+        }
+        let mono_prose = &view.read(cx).store.surfaces()["sf-mono"].main[0];
+        let mut el = apply_node_font(div(), mono_prose, &mono);
+        assert_eq!(el.style().text.font_family.as_ref(), Some(&mono.mono));
+    });
+}
+
+#[gpui_kit::test]
+fn flow_surfaces_order_by_anchor_then_id_and_support_collapse_close_and_clear_closed(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut store = TspSurfaceStore::default();
+    for (id, anchor, open, listen, tombstone) in [
+        ("z-first", 1, false, false, false),
+        ("a-second", 5, false, false, false),
+        ("b-third", 5, false, true, false),
+        ("m-live", 9, true, true, false),
+        ("evicted", 12, false, false, true),
+    ] {
+        open_flow_surface(
+            &mut store,
+            id,
+            anchor,
+            open,
+            listen,
+            tombstone,
+            "sans",
+            json!([{"id": "body", "k": "text", "p": {"text": format!("Body {id}")}}]),
+        );
+    }
+
+    let (view, mut vcx) = open_scroll_harness_with(cx, store, true, px(500.0));
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let y = |id: String| window.find(id).bounds().origin.y;
+        let ordered = [
+            y("tsp-surface-z-first".into()),
+            y("tsp-surface-a-second".into()),
+            y("tsp-surface-b-third".into()),
+            y("tsp-surface-m-live".into()),
+            y("tsp-tombstone-evicted".into()),
+        ];
+        assert!(
+            ordered.windows(2).all(|w| w[0] < w[1]),
+            "flow cards must render in (anchor, surface_id) ascending order: {ordered:?}"
+        );
+
+        window.click("tsp-flow-collapse-a-second", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-surface-a-second").is_some());
+        assert!(window.try_find("tsp-a-second-body").is_none());
+        assert!(window.try_find("tsp-z-first-body").is_some());
+
+        window.click("tsp-flow-collapse-all", cx);
+        window.render_frame(cx);
+        for id in ["z-first", "a-second", "b-third", "m-live"] {
+            assert!(
+                window.try_find(format!("tsp-{id}-body")).is_none(),
+                "Collapse all must collapse every card body ({id})"
+            );
+        }
+        window.click("tsp-flow-collapse-all", cx);
+        window.render_frame(cx);
+        for id in ["z-first", "a-second", "b-third", "m-live"] {
+            assert!(window.try_find(format!("tsp-{id}-body")).is_some());
+        }
+
+        window.click("tsp-flow-close-b-third", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-surface-b-third").is_none());
+        assert_eq!(
+            view.read(cx).events.lock().unwrap().as_slice(),
+            &[(
+                "b-third".into(),
+                json!({"ev": "gone", "sf": "b-third", "ids": ["b-third"]})
+            )]
+        );
+
+        window.click("tsp-flow-clear-closed", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-surface-z-first").is_none());
+        assert!(window.try_find("tsp-surface-a-second").is_none());
+        assert!(window.try_find("tsp-tombstone-evicted").is_none());
+        assert!(
+            window.try_find("tsp-surface-m-live").is_some(),
+            "Clear closed must keep still-open flow surfaces"
+        );
+    });
+
+    // Read-only observers cannot dismiss cards or emit `gone` events.
+    let mut ro_store = TspSurfaceStore::default();
+    open_flow_surface(
+        &mut ro_store,
+        "ro-live",
+        1,
+        true,
+        true,
+        false,
+        "sans",
+        json!([{"id": "ro-body", "k": "text", "p": {"text": "RO"}}]),
+    );
+    let (_ro_view, mut ro_vcx) = open_scroll_harness_with(cx, ro_store, false, px(400.0));
+    ro_vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("tsp-flow-close-ro-live", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-surface-ro-live").is_some());
+    });
+    ro_vcx.update(|_, cx| {
+        assert!(_ro_view.read(cx).events.lock().unwrap().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn flow_panel_auto_hides_during_clean_pane_and_restores_cards_and_folds_on_exit(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let mut store = TspSurfaceStore::default();
+    open_flow_surface(
+        &mut store,
+        "f-bg",
+        2,
+        false,
+        false,
+        false,
+        "sans",
+        json!([{"id": "body", "k": "text", "p": {"text": "Background card"}}]),
+    );
+    open_flow_surface(
+        &mut store,
+        "f-other",
+        4,
+        false,
+        false,
+        false,
+        "sans",
+        json!([{"id": "body", "k": "text", "p": {"text": "Other card"}}]),
+    );
+    let (view, mut vcx) = open_scroll_harness_with(cx, store, true, px(400.0));
+
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-flow-panel").is_some());
+        window.click("tsp-flow-collapse-f-bg", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-f-bg-body").is_none());
+    });
+
+    // Enter clean-pane mode: the flow panel hides completely.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        SurfaceFrame::Ops {
+            surface_id: "s-clean".into(),
+            seq: 1,
+            payload: json!({
+                "op": "open",
+                "snapshot": {
+                    "id": "s-clean",
+                    "mode": "inline",
+                    "open": true,
+                    "seq": 1,
+                    "main": [{"id": "clean-main", "k": "text", "p": {"text": "Clean pane"}}]
+                }
+            }),
+        },
+    );
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-flow-panel").is_none());
+        assert!(window.try_find("tsp-surfaces-root").is_none());
+        assert!(window.try_find("tsp-pane-owner-s-clean").is_some());
+        assert!(!view.read(cx).store.has_visible_flow_surfaces());
+    });
+
+    // Exit clean-pane mode: the flow panel restores with prior fold state intact.
+    apply_harness_frame(
+        &view,
+        &mut vcx,
+        SurfaceFrame::Ops {
+            surface_id: "s-clean".into(),
+            seq: 2,
+            payload: json!({"op": "close", "keep": false}),
+        },
+    );
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("tsp-flow-panel").is_some());
+        assert!(window.try_find("tsp-surface-f-bg").is_some());
+        assert!(window.try_find("tsp-surface-f-other").is_some());
+        assert!(window.try_find("tsp-f-bg-body").is_none());
+        assert!(window.try_find("tsp-f-other-body").is_some());
+    });
+}
+
+fn frame_ops_for(surface_id: &str, seq: u64, ops: Value) -> SurfaceFrame {
+    SurfaceFrame::Ops {
+        surface_id: surface_id.into(),
+        seq,
+        payload: json!({
+            "op": "frame",
+            "s": seq,
+            "ops": ops,
+        }),
+    }
+}
+
 fn rust_diff_open_frame(seq: u64, new_expr: &str) -> SurfaceFrame {
     SurfaceFrame::Ops {
         surface_id: "sf".into(),
@@ -1039,25 +1672,25 @@ fn safe_tsp_kinds_mirror_narrowed_protocol_whitelist_and_filter_plugin_nodes() {
 }
 
 struct MeasureHarness {
-    store: Arc<Mutex<TspSurfaceStore>>,
+    store: std::rc::Rc<std::cell::RefCell<TspSurfaceStore>>,
     events: Arc<Mutex<Vec<(String, Value)>>>,
     measured: Arc<Mutex<Vec<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
 }
 
 impl Render for MeasureHarness {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let measured = self.measured.clone();
         let events = self.events.clone();
         let sink: SurfaceEventSink = Arc::new(move |sf, ev| {
             events.lock().unwrap().push((sf, ev));
         });
-        let store = self.store.lock().unwrap().clone();
+        let store = self.store.borrow().clone();
         div()
             .w(px(800.0))
             .flex()
             .flex_col()
             .child(render_tsp_surfaces(
-                &store, true, false, sink, None, None, cx,
+                &store, true, false, sink, None, None, window, cx,
             ))
             .on_children_prepainted(move |bounds, _, _| {
                 *measured.lock().unwrap() = bounds;
@@ -1094,7 +1727,7 @@ fn unknown_runtime_kinds_render_text_fallback_without_dropping_sibling_nodes(
             }
         }),
     });
-    let shared_store = Arc::new(Mutex::new(store));
+    let shared_store = std::rc::Rc::new(std::cell::RefCell::new(store));
 
     let window = cx.add_window(|_, _| MeasureHarness {
         store: shared_store.clone(),
@@ -1107,7 +1740,7 @@ fn unknown_runtime_kinds_render_text_fallback_without_dropping_sibling_nodes(
 
     // A program that ignores `hello.kinds` sends uncrafted kinds at runtime,
     // both between existing siblings and appended in a later frame.
-    shared_store.lock().unwrap().apply_frame(SurfaceFrame::Ops {
+    shared_store.borrow_mut().apply_frame(SurfaceFrame::Ops {
         surface_id: "s-unknown".into(),
         seq: 2,
         payload: json!({
@@ -1134,7 +1767,7 @@ fn unknown_runtime_kinds_render_text_fallback_without_dropping_sibling_nodes(
         }),
     });
 
-    let store = shared_store.lock().unwrap();
+    let store = shared_store.borrow();
     let surface = &store.surfaces()["s-unknown"];
     let ids: Vec<&str> = surface.main.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(
@@ -1561,7 +2194,7 @@ fn image_nodes_render_native_img_and_keep_omp_alt_loading_and_error_fallbacks(
 
     let events = Arc::new(Mutex::new(Vec::new()));
     let measured = Arc::new(Mutex::new(Vec::new()));
-    let shared_store = Arc::new(Mutex::new(store));
+    let shared_store = std::rc::Rc::new(std::cell::RefCell::new(store));
     let window = cx.add_window(|_, _| MeasureHarness {
         store: shared_store.clone(),
         events,
@@ -1578,10 +2211,7 @@ fn image_nodes_render_native_img_and_keep_omp_alt_loading_and_error_fallbacks(
         assert_eq!(loading.label(), Some("Red pixel"));
         assert!(
             !matches!(
-                shared_store
-                    .lock()
-                    .unwrap()
-                    .image_state("img-sf", "png-img"),
+                shared_store.borrow().image_state("img-sf", "png-img"),
                 Some(TspImageState::Ready(_))
             ),
             "image must still be loading before blob completion"
@@ -1593,7 +2223,7 @@ fn image_nodes_render_native_img_and_keep_omp_alt_loading_and_error_fallbacks(
     let webp = decode_blob_image(WEBP_2X2, Some("image/webp")).unwrap();
     let svg = decode_blob_image(SVG_ICON, Some("image/svg+xml")).unwrap();
     vcx.update(|_, cx| {
-        let mut guard = shared_store.lock().unwrap();
+        let mut guard = shared_store.borrow_mut();
         guard.complete_blob(&png_id, Ok(png), cx);
         guard.complete_blob(&jpeg_id, Ok(jpeg), cx);
         guard.complete_blob(&webp_id, Ok(webp), cx);
