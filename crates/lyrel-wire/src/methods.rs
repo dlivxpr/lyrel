@@ -973,14 +973,24 @@ mod tests {
 
     #[test]
     fn mcp_exposure_is_explicit_and_only_patch_apply_is_withheld() {
-        assert_eq!(METHODS.len(), 25, "METHODS table grew; update this contract");
+        assert_eq!(
+            METHODS.len(),
+            25,
+            "METHODS table grew; update this contract"
+        );
         let exposed: Vec<&str> = METHODS
             .iter()
             .filter(|entry| entry.mcp_exposed)
             .map(|entry| entry.name)
             .collect();
         assert_eq!(exposed.len(), 24);
-        assert!(!METHODS.iter().find(|e| e.name == "patch.apply").unwrap().mcp_exposed);
+        assert!(
+            !METHODS
+                .iter()
+                .find(|e| e.name == "patch.apply")
+                .unwrap()
+                .mcp_exposed
+        );
         for entry in METHODS {
             if entry.name == "patch.apply" {
                 continue;
@@ -1003,10 +1013,7 @@ mod tests {
         // object — never a bare UUID string.
         let terminal = &params["properties"]["terminal"];
         assert_eq!(terminal["type"], json!(["object", "null"]));
-        assert_eq!(
-            terminal["required"],
-            json!(["id", "generation"])
-        );
+        assert_eq!(terminal["required"], json!(["id", "generation"]));
         assert!(params["properties"].get("origin").is_some());
         for required in ["op_id", "surface_id", "node_id", "patch_sha256", "files"] {
             assert!(
@@ -1024,8 +1031,14 @@ mod tests {
     fn terminal_open_params_schema_declares_disk_history() {
         let desc = describe("terminal.open").expect("terminal.open");
         let params = &desc.params_schema;
-        assert_eq!(params["properties"]["disk_history"]["type"], json!(["boolean", "null"]));
-        assert_eq!(params["properties"]["cwd"]["type"], json!(["string", "null"]));
+        assert_eq!(
+            params["properties"]["disk_history"]["type"],
+            json!(["boolean", "null"])
+        );
+        assert_eq!(
+            params["properties"]["cwd"]["type"],
+            json!(["string", "null"])
+        );
     }
 
     #[test]

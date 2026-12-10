@@ -339,7 +339,9 @@ fn process_exec_rejects_path_qualified_bypass_and_accepts_canonical_absolute_pat
     // Plugin allowlisting the fixture by absolute path must run it, and must
     // not run a different binary living at a non-allowlisted path.
     let decoy_dir = tempfile::tempdir().unwrap();
-    let decoy = decoy_dir.path().join(format!("decoy{}", std::env::consts::EXE_SUFFIX));
+    let decoy = decoy_dir
+        .path()
+        .join(format!("decoy{}", std::env::consts::EXE_SUFFIX));
     fs::copy(&fixture, &decoy).unwrap();
     let decoy_lit = lua_str(&decoy.to_string_lossy());
 
@@ -464,7 +466,10 @@ return M
         "unexpected exec error: {err}"
     );
     assert!(
-        matches!(pool.status("hang-plug"), Some(HostPluginStatus::Quarantined { .. })),
+        matches!(
+            pool.status("hang-plug"),
+            Some(HostPluginStatus::Quarantined { .. })
+        ),
         "quota-exceeding exec must quarantine the plugin"
     );
 
@@ -485,7 +490,6 @@ return M
     let res = handle.join().expect("async exec thread should finish");
     assert!(res.is_err(), "killed async exec must report an error");
 }
-
 
 #[test]
 fn process_exec_caps_combined_output_at_one_mib() {

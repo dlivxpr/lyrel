@@ -32,7 +32,11 @@ pub(super) fn doctor(
         vec![address::ENV_WS.to_string(), mark(&ctx.ws)],
         vec![
             address::ENV_BLOCK_ID.to_string(),
-            mark(&std::env::var(address::ENV_BLOCK_ID).ok().filter(|v| !v.is_empty())),
+            mark(
+                &std::env::var(address::ENV_BLOCK_ID)
+                    .ok()
+                    .filter(|v| !v.is_empty()),
+            ),
         ],
     ];
 

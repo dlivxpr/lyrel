@@ -362,7 +362,10 @@ fn cli_core_commands_operate_end_to_end_against_runtime() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    assert!(saw_exec_echo, "expected ECHO:exec_probe_42 in `lyrel capture`");
+    assert!(
+        saw_exec_echo,
+        "expected ECHO:exec_probe_42 in `lyrel capture`"
+    );
 
     // 9. `lyrel wait` returns atomic snapshot + cursor & `lyrel agents` lists the block
     let wait_res = run_cli_json(&rt.state, &["wait", block_id, "--timeout", "0"]);
@@ -757,7 +760,10 @@ fn mcp_methods_contract_is_exhaustive_over_the_canonical_table() {
         .filter(|entry| entry.mcp_exposed)
         .map(|entry| entry.name)
         .collect();
-    assert_eq!(names, expected, "tools/list must mirror mcp_exposed exactly");
+    assert_eq!(
+        names, expected,
+        "tools/list must mirror mcp_exposed exactly"
+    );
 
     // 2. Every mcp_exposed method has a real dispatch branch: invoking it may
     //    fail with domain errors, but never with UnknownMethod / NotMcpExposed.
@@ -806,9 +812,11 @@ fn mcp_methods_contract_is_exhaustive_over_the_canonical_table() {
     let ws_id = "44444444-4444-4444-8444-444444444444";
     let block_id = "55555555-5555-4555-8555-555555555555";
     let second_block = "66666666-6666-4666-8666-666666666666";
-    let unknown_block = |kind: &str| json!({
-        "type": "unknown", "kind": kind, "raw_payload": "{}"
-    });
+    let unknown_block = |kind: &str| {
+        json!({
+            "type": "unknown", "kind": kind, "raw_payload": "{}"
+        })
+    };
     let split_root = mcp.call(
         100,
         "tools/call",
@@ -863,8 +871,7 @@ fn mcp_methods_contract_is_exhaustive_over_the_canonical_table() {
     );
     assert_eq!(updated["result"]["isError"], false, "{updated}");
     assert_eq!(
-        updated["result"]["structuredContent"]["layout_rev"],
-        3,
+        updated["result"]["structuredContent"]["layout_rev"], 3,
         "update_block must commit a new layout rev: {updated}"
     );
 
@@ -894,14 +901,15 @@ fn mcp_methods_contract_is_exhaustive_over_the_canonical_table() {
     );
     let root = &snapshot["result"]["structuredContent"]["root"];
     assert_eq!(root["node"], "split", "{snapshot}");
-    assert_eq!(root["ratio_bps"], 3000, "resize_split must stick: {snapshot}");
     assert_eq!(
-        snapshot["result"]["structuredContent"]["blocks"][block_id]["kind"],
-        "mcp.contract.updated",
+        root["ratio_bps"], 3000,
+        "resize_split must stick: {snapshot}"
+    );
+    assert_eq!(
+        snapshot["result"]["structuredContent"]["blocks"][block_id]["kind"], "mcp.contract.updated",
         "update_block must replace the payload: {snapshot}"
     );
 }
-
 
 #[test]
 fn mcp_reconnects_and_reapplies_scopes_after_runtime_restart() {
@@ -1038,12 +1046,10 @@ fn mcp_long_wait_crosses_the_transport_timeout_without_frame_misalignment() {
         "late frames must not misalign the next call: {after}"
     );
     assert_eq!(
-        after["result"]["structuredContent"]["message_id"],
-        1,
+        after["result"]["structuredContent"]["message_id"], 1,
         "{after}"
     );
 }
-
 
 #[test]
 fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
@@ -1072,8 +1078,7 @@ fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
     );
     let layout = run_cli_json(&rt.state, &["layout", "show", &ws_id]);
     assert_eq!(
-        layout["root"]["ratio_bps"],
-        3000,
+        layout["root"]["ratio_bps"], 3000,
         "--ratio must reach the layout: {layout}"
     );
 
@@ -1136,7 +1141,11 @@ fn cli_v4_wait_exec_send_pane_split_and_doctor_contracts() {
         vec!["ws", "rename", "a", "b"],
     ] {
         let out = run_cli(&rt.state, &ghost);
-        assert_eq!(out.status.code(), Some(2), "{ghost:?} must be a usage error");
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{ghost:?} must be a usage error"
+        );
     }
 
     // 6. An echo shell, filed into the workspace, gives observable keystroke

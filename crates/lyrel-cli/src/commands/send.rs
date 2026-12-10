@@ -120,10 +120,7 @@ pub(super) fn send(
             },
         )
     } else if args.draft {
-        (
-            text,
-            SendMode::Draft { submit },
-        )
+        (text, SendMode::Draft { submit })
     } else {
         (
             text,

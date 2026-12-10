@@ -37,16 +37,20 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 const MAX_REBASE_ATTEMPTS: usize = 3;
 
+/// An idempotent terminal-block split submission: the fields shared by
+/// [`ActorHandle::submit_split`] and [`Command::SubmitSplit`].
+pub(crate) struct SplitRequest {
+    pub(crate) op_id: Uuid,
+    pub(crate) anchor: Option<BlockId>,
+    pub(crate) new_block_id: BlockId,
+    pub(crate) block: Block,
+    pub(crate) axis: Axis,
+    pub(crate) first: bool,
+}
+
 pub(crate) enum Command {
     Submit(WorkspaceMutation),
-    SubmitSplit {
-        op_id: Uuid,
-        anchor: Option<BlockId>,
-        new_block_id: BlockId,
-        block: Block,
-        axis: Axis,
-        first: bool,
-    },
+    SubmitSplit(SplitRequest),
 }
 
 /// Actor → UI notifications. `Hydrated`/`Updated`/`Resynced` carry the full
@@ -80,25 +84,9 @@ impl ActorHandle {
     }
 
     /// Enqueues an idempotent terminal-block split with rebase semantics.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit_split(
-        &self,
-        op_id: Uuid,
-        anchor: Option<BlockId>,
-        new_block_id: BlockId,
-        block: Block,
-        axis: Axis,
-        first: bool,
-    ) -> Result<()> {
+    pub(crate) fn submit_split(&self, request: SplitRequest) -> Result<()> {
         self.commands
-            .send(Command::SubmitSplit {
-                op_id,
-                anchor,
-                new_block_id,
-                block,
-                axis,
-                first,
-            })
+            .send(Command::SubmitSplit(request))
             .map_err(|_| anyhow::anyhow!("roaming workspace actor is not accepting commands"))
     }
 }
@@ -163,6 +151,25 @@ fn send_event(events: &SyncSender<Event>, mut event: Event) -> Result<()> {
     }
 }
 
+/// Awaits the next actor event, parking the GPUI background executor on a
+/// short timer while the channel is empty (the actor thread cannot wake the
+/// executor across threads). Returns `None` once the actor is gone, which
+/// ends the caller's pump loop.
+pub(crate) async fn next_event(
+    events: &Receiver<Event>,
+    cx: &mut gpui_kit::AsyncWindowContext,
+) -> Option<Event> {
+    loop {
+        match events.try_recv() {
+            Ok(event) => return Some(event),
+            Err(TryRecvError::Disconnected) => return None,
+            Err(TryRecvError::Empty) => {
+                cx.background_executor().timer(EVENT_PUMP_TIMEOUT).await;
+            }
+        }
+    }
+}
+
 /// Control flow between the connected loop and the reconnect path.
 enum Flow {
     /// The command channel closed (tab gone); stop the actor.
@@ -196,26 +203,26 @@ fn serve(
                     Err(error) => {
                         drop(client);
                         send_event(events, Event::Disconnected(format!("{error:#}")))?;
-                        if sleep_or_closed(&closed, backoff) {
+                        let Some(next) = backoff_or_stop(&closed, backoff) else {
                             return Ok(());
-                        }
-                        backoff = (backoff + backoff).min(MAX_BACKOFF);
+                        };
+                        backoff = next;
                     }
                 }
             }
             Ok(None) => {
                 // Managed route without a push endpoint (e.g. draining).
-                if sleep_or_closed(&closed, backoff) {
+                let Some(next) = backoff_or_stop(&closed, backoff) else {
                     return Ok(());
-                }
-                backoff = (backoff + backoff).min(MAX_BACKOFF);
+                };
+                backoff = next;
             }
             Err(error) => {
                 send_event(events, Event::Disconnected(format!("{error:#}")))?;
-                if sleep_or_closed(&closed, backoff) {
+                let Some(next) = backoff_or_stop(&closed, backoff) else {
                     return Ok(());
-                }
-                backoff = (backoff + backoff).min(MAX_BACKOFF);
+                };
+                backoff = next;
             }
         }
     };
@@ -257,7 +264,7 @@ fn serve(
             }
             // Commands queued while offline are stale by definition.
             while let Ok(command) = commands.try_recv() {
-                if matches!(command, Command::Submit(_) | Command::SubmitSplit { .. }) {
+                if matches!(command, Command::Submit(_) | Command::SubmitSplit(_)) {
                     dropped_offline += 1;
                 }
             }
@@ -303,29 +310,22 @@ fn connected(
             let build = |latest: &WorkspaceLayout| -> WorkspaceMutation {
                 match command {
                     Command::Submit(ref mutation) => mutation.clone(),
-                    Command::SubmitSplit {
-                        op_id,
-                        anchor,
-                        new_block_id,
-                        ref block,
-                        axis,
-                        first,
-                    } => WorkspaceMutation {
+                    Command::SubmitSplit(ref req) => WorkspaceMutation {
                         workspace_id,
-                        op_id,
+                        op_id: req.op_id,
                         expected_layout_rev: latest.layout_rev,
                         operation: WorkspaceOp::SplitBlock {
                             anchor: if latest.root.is_none() {
                                 None
                             } else {
-                                anchor
+                                req.anchor
                                     .filter(|a| latest.blocks.contains_key(a))
                                     .or_else(|| latest.blocks.keys().next().copied())
                             },
-                            new_block_id,
-                            block: block.clone(),
-                            axis,
-                            first,
+                            new_block_id: req.new_block_id,
+                            block: req.block.clone(),
+                            axis: req.axis,
+                            first: req.first,
                         },
                     },
                 }
@@ -432,6 +432,16 @@ fn sleep_or_closed(closed: &AtomicBool, duration: Duration) -> bool {
     }
 }
 
+/// Sleeps one backoff slice, then returns the doubled (capped) backoff for
+/// the next attempt, or `None` when the tab closed and the actor must stop.
+fn backoff_or_stop(closed: &AtomicBool, backoff: Duration) -> Option<Duration> {
+    if sleep_or_closed(closed, backoff) {
+        None
+    } else {
+        Some((backoff + backoff).min(MAX_BACKOFF))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -497,31 +507,8 @@ mod tests {
     }
 
     fn runtime_binary() -> PathBuf {
-        let name = if cfg!(windows) {
-            "lyrel-runtime.exe"
-        } else {
-            "lyrel-runtime"
-        };
-        let manifest_target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("debug")
-            .join(name);
-        if manifest_target.is_file() {
-            return manifest_target;
-        }
-        let exe = std::env::current_exe().expect("current_exe");
-        for dir in exe.ancestors().skip(1).take(6) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-        let status = Command::new("cargo")
-            .args(["build", "-p", "lyrel-runtime"])
-            .status()
-            .expect("cargo build lyrel-runtime");
-        assert!(status.success(), "cargo build lyrel-runtime failed");
-        manifest_target
+        let dir = lyrel_test_support::sibling_bins::ensure_sibling_bins(&["lyrel-runtime"]);
+        dir.join(format!("lyrel-runtime{}", std::env::consts::EXE_SUFFIX))
     }
 
     fn recv_event(rx: &Receiver<Event>, timeout: Duration) -> Event {

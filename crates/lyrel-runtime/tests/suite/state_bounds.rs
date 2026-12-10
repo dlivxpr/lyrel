@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use lyrel_client::PushClient;
+use lyrel_client::{AgentListing, PushClient};
 use lyrel_wire::agent::{BlockActivityState, WaitFilter};
 use lyrel_wire::terminal::{ClientRequest, Terminal};
 use lyrel_wire::workspace::{
@@ -227,12 +227,12 @@ fn agent_wait_unknown_block_creates_no_phantom_entry() {
     assert_eq!(result.snapshot.state, BlockActivityState::Idle);
 
     // Neither the default nor the `--all` agents listing may contain a phantom.
-    let active = client.list_agents(false).unwrap();
+    let active = client.list_agents(AgentListing::Active).unwrap();
     assert!(
         !active.iter().any(|snap| snap.block_id == unknown),
         "unknown block_id must not leak into agent.list"
     );
-    let all = client.list_agents(true).unwrap();
+    let all = client.list_agents(AgentListing::IncludeClosed).unwrap();
     assert!(!all.iter().any(|snap| snap.block_id == unknown));
 
     // A zero-timeout probe behaves the same way.
@@ -270,7 +270,7 @@ fn agents_list_defaults_to_active_and_all_includes_closed_tombstones() {
     assert_eq!(r1.outcome, ReceiptOutcome::Applied);
 
     // Binding a terminal block registers an active lifecycle entry.
-    let active = client.list_agents(false).unwrap();
+    let active = client.list_agents(AgentListing::Active).unwrap();
     assert!(
         active
             .iter()
@@ -282,7 +282,12 @@ fn agents_list_defaults_to_active_and_all_includes_closed_tombstones() {
     let mut waiter = PushClient::connect(state.path()).unwrap();
     let observed = std::thread::spawn(move || {
         let result = waiter
-            .agent_wait(block, Some(0), Some(3_000), vec![WaitFilter::BlockClosed])
+            .agent_wait(
+                block,
+                Some(0),
+                Some(Duration::from_millis(3_000)),
+                vec![WaitFilter::BlockClosed],
+            )
             .unwrap();
         assert!(
             !result.timed_out,
@@ -304,12 +309,12 @@ fn agents_list_defaults_to_active_and_all_includes_closed_tombstones() {
     observed.join().expect("wait observer thread");
 
     // Default listing hides the closed tombstone; `--all` retains it briefly.
-    let active = client.list_agents(false).unwrap();
+    let active = client.list_agents(AgentListing::Active).unwrap();
     assert!(
         !active.iter().any(|snap| snap.block_id == block),
         "closed block must be hidden from the default agents listing"
     );
-    let all = client.list_agents(true).unwrap();
+    let all = client.list_agents(AgentListing::IncludeClosed).unwrap();
     assert!(
         all.iter()
             .any(|snap| snap.block_id == block && snap.state == BlockActivityState::Closed),
@@ -367,7 +372,7 @@ fn closed_block_tombstones_stay_bounded() {
         closed.push(block);
     }
 
-    let tombstones = client.list_agents(true).unwrap();
+    let tombstones = client.list_agents(AgentListing::IncludeClosed).unwrap();
     let closed_count = tombstones
         .iter()
         .filter(|snap| snap.state == BlockActivityState::Closed)

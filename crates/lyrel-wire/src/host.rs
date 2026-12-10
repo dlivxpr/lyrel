@@ -538,6 +538,19 @@ pub enum HostResponse {
 }
 
 impl HostRequest {
+    /// The connection-owned SQLite read view this request operates on, if any
+    /// (#653: a push connection may only use or close a view it opened itself).
+    pub fn sqlite_view(&self) -> Option<u64> {
+        match self {
+            Self::SqliteColumns { view, .. }
+            | Self::SqliteCount { view, .. }
+            | Self::SqlitePage { view, .. }
+            | Self::SqliteValue { view, .. }
+            | Self::SqliteClose { view } => Some(*view),
+            _ => None,
+        }
+    }
+
     /// Compile-time exhaustive permission mapping (zero wildcard fallback).
     pub fn required_scope(&self) -> PermissionScope {
         match self {

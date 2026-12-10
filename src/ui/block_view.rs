@@ -20,7 +20,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Editor, EditorState, InputEvent};
@@ -59,7 +58,7 @@ use uuid::Uuid;
 
 use crate::ui::block_diff::{DiffBlockCallbacks, DiffBlockViewState, render_diff_block_view};
 use crate::ui::browser::{BrowserView, RouteGuard};
-use crate::ui::roaming::{self, ActorHandle, Event as RoamingEvent};
+use crate::ui::roaming::{self, ActorHandle, Event as RoamingEvent, SplitRequest};
 use crate::ui::terminal_view::tsp::{
     DraftConflictChecker, SurfaceEventSink, render_plugin_tsp_nodes,
 };
@@ -3266,7 +3265,6 @@ impl RoamingWorkspace {
 
     /// Enqueues an idempotent terminal-block split; the actor serializes it
     /// against the freshest authoritative layout and rebases on conflicts.
-    #[allow(clippy::too_many_arguments)]
     fn submit_split_with_rebase(
         &mut self,
         op_id: Uuid,
@@ -3277,7 +3275,14 @@ impl RoamingWorkspace {
         first: bool,
     ) -> anyhow::Result<()> {
         if let Some(actor) = &self.actor {
-            return actor.submit_split(op_id, anchor, new_block_id, block, axis, first);
+            return actor.submit_split(SplitRequest {
+                op_id,
+                anchor,
+                new_block_id,
+                block,
+                axis,
+                first,
+            });
         }
         anyhow::bail!("roaming workspace actor is not running");
     }
@@ -3414,24 +3419,14 @@ impl RoamingWorkspace {
         // on a short timer instead of an async channel recv.
         window
             .spawn(cx, async move |cx| {
-                loop {
-                    match events.try_recv() {
-                        Ok(event) => {
-                            if weak
-                                .update_in(cx, |this, window, cx| {
-                                    this.handle_roaming_event(event, window, cx)
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(10))
-                                .await;
-                        }
+                while let Some(event) = roaming::next_event(&events, cx).await {
+                    if weak
+                        .update_in(cx, |this, window, cx| {
+                            this.handle_roaming_event(event, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
                 }
             })

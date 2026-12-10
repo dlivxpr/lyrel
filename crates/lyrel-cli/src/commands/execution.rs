@@ -129,7 +129,7 @@ pub(super) fn exec(
         })
         .transpose()?;
 
-    let before = client.agent_wait(block_id, None, Some(0), Vec::new())?;
+    let before = client.agent_wait(block_id, None, Some(Duration::ZERO), Vec::new())?;
     let before_text =
         runtime_client::capture_terminal_text(&mut client, terminal, false).unwrap_or_default();
 
@@ -149,11 +149,13 @@ pub(super) fn exec(
     // The wait runs across atomic 5-second slices for the *full* requested
     // timeout, so a 30-second command is never truncated at ~500 ms and never
     // trips the 12-second transport reply timeout.
-    let timeout_ms = args.timeout.map_or(5_000, |s| s.saturating_mul(1000));
+    let timeout = args
+        .timeout
+        .map_or(Duration::from_millis(5_000), Duration::from_secs);
     let wait_res = client.agent_wait(
         block_id,
         Some(before.cursor),
-        Some(timeout_ms),
+        Some(timeout),
         vec![lyrel_wire::agent::WaitFilter::TurnCompleted],
     )?;
 

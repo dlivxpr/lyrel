@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use lyrel_wire::agent::WaitFilter;
@@ -20,12 +21,12 @@ pub(super) fn wait(
     // No --timeout means wait indefinitely: the client loops across atomic
     // 5-second slices, so even a multi-hour wait never blocks the FIFO
     // CONTROL reply path past the transport timeout.
-    let timeout_ms = args.timeout.map(|s| s.saturating_mul(1000));
+    let timeout = args.timeout.map(Duration::from_secs);
     let mut filters = Vec::new();
     for raw in &args.filter {
         filters.push(parse_wait_filter(raw)?);
     }
-    let result = client.agent_wait(block_id, args.since_cursor, timeout_ms, filters)?;
+    let result = client.agent_wait(block_id, args.since_cursor, timeout, filters)?;
     let human = format!(
         "{}  state={:?}  task_gen={}  source={:?}  freshness={:?}  cursor={}  events={}\n",
         result.snapshot.block_id,

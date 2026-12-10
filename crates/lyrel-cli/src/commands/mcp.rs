@@ -4,9 +4,10 @@
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use lyrel_client::PushClient;
+use lyrel_client::{AgentListing, PushClient};
 use lyrel_wire::agent::{BlockActivityState, PtyTokenScope, SendMode, WaitFilter};
 use lyrel_wire::methods::{METHODS, PermissionScope};
 use lyrel_wire::terminal::{ClientRequest, ClientResponse, Launch, Terminal};
@@ -645,13 +646,18 @@ fn dispatch_method(client: &mut PushClient, name: &str, args: Value) -> Result<V
             Ok(serde_json::to_value(client.agent_wait(
                 block_id,
                 since_cursor,
-                Some(timeout_ms),
+                Some(Duration::from_millis(timeout_ms)),
                 filter,
             )?)?)
         }
         "agent.list" => {
             let include_closed = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-            Ok(serde_json::to_value(client.list_agents(include_closed)?)?)
+            let listing = if include_closed {
+                AgentListing::IncludeClosed
+            } else {
+                AgentListing::Active
+            };
+            Ok(serde_json::to_value(client.list_agents(listing)?)?)
         }
         "agent.resume_status" => {
             let terminal: Terminal = serde_json::from_value(

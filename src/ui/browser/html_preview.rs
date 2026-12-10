@@ -478,7 +478,10 @@ impl RequestSlots {
 
 fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, inner: Weak<Mutex<ServiceInner>>) {
     let slots = Arc::new(RequestSlots::new());
-    let bound_host = listener.local_addr().map(|addr| addr.to_string()).unwrap_or_default();
+    let bound_host = listener
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_default();
     let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
     for stream in listener.incoming() {
         if stop.load(Ordering::SeqCst) {
@@ -545,11 +548,7 @@ fn accept_loop(listener: TcpListener, stop: Arc<AtomicBool>, inner: Weak<Mutex<S
     }
 }
 
-fn handle_connection(
-    mut stream: TcpStream,
-    service: &Arc<Mutex<ServiceInner>>,
-    bound_host: &str,
-) {
+fn handle_connection(mut stream: TcpStream, service: &Arc<Mutex<ServiceInner>>, bound_host: &str) {
     let _ = stream.set_read_timeout(Some(SOCKET_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SOCKET_TIMEOUT));
 
@@ -1133,9 +1132,7 @@ mod tests {
         host: Option<&str>,
     ) -> HttpResponse {
         let mut stream = TcpStream::connect(addr).expect("connect to loopback preview server");
-        let host_line = host
-            .map(|h| format!("Host: {h}\r\n"))
-            .unwrap_or_default();
+        let host_line = host.map(|h| format!("Host: {h}\r\n")).unwrap_or_default();
         let req = format!("{method} {path} HTTP/1.1\r\n{host_line}Connection: close\r\n\r\n");
         stream.write_all(req.as_bytes()).unwrap();
         stream.flush().unwrap();
@@ -1397,7 +1394,8 @@ mod tests {
     }
 
     #[test]
-    fn external_mounts_deduplicate_evict_lru_and_purge_host() {        let dir = tempfile::tempdir().unwrap();
+    fn external_mounts_deduplicate_evict_lru_and_purge_host() {
+        let dir = tempfile::tempdir().unwrap();
         let local = LocalHost::new();
         let remote_dir = tempfile::tempdir().unwrap();
         let remote =
