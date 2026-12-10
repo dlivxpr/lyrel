@@ -933,8 +933,7 @@ fn surface_journal_wraparound_resyncs_slow_client_and_removes_ghost_surfaces() {
     while Instant::now() < deadline {
         match client.next(Duration::from_millis(200)) {
             Ok(Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable {
-                surface_id,
-                ..
+                surface_id, ..
             }))) => {
                 quiet = 0;
                 if surface_id == "burst-a" {
@@ -1002,6 +1001,157 @@ fn surface_journal_wraparound_resyncs_slow_client_and_removes_ghost_surfaces() {
 }
 
 #[test]
+fn surface_journal_wraparound_does_not_reclose_surface_closed_before_the_gap() {
+    use lyrel_client::PushNotice;
+    use lyrel_wire::push::SurfaceFrame;
+    use std::collections::HashSet;
+
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let out = sandbox.path().join("burst-close-first.json");
+    let start_trigger = sandbox.path().join("start.trigger");
+    let close_trigger = sandbox.path().join("close.trigger");
+    let burst_trigger = sandbox.path().join("burst.trigger");
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+
+    let demo = demo_binary_path();
+    let ClientResponse::Opened(terminal) = client
+        .request(ClientRequest::Open(Launch {
+            argv: vec![
+                demo.to_string_lossy().into_owned(),
+                "burst-close-first".into(),
+                out.to_string_lossy().into_owned(),
+                start_trigger.to_string_lossy().into_owned(),
+                close_trigger.to_string_lossy().into_owned(),
+                burst_trigger.to_string_lossy().into_owned(),
+            ],
+            cwd: None,
+            size: Size {
+                cols: 120,
+                rows: 30,
+            },
+        }))
+        .expect("open burst-close-first demo")
+    else {
+        panic!("expected Opened");
+    };
+    client
+        .attach(
+            terminal,
+            Size {
+                cols: 120,
+                rows: 30,
+            },
+            None,
+        )
+        .expect("attach");
+
+    // Phase 1: both surfaces open; drain until this connection learned both
+    // (which also means the push connection queued them -> known surfaces).
+    std::fs::write(&start_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut learned: HashSet<String> = HashSet::new();
+    while learned.len() < 2 && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && payload.get("op").and_then(Value::as_str) == Some("open")
+        {
+            learned.insert(surface_id);
+        }
+    }
+    assert!(
+        learned.contains("burst-a") && learned.contains("burst-b"),
+        "client must learn both surfaces before the close: {learned:?}"
+    );
+
+    // Phase 2: a NORMAL close of burst-b, received by this connection long
+    // before the evicted window. The push connection must prune it from its
+    // known surfaces now, not rediscover it as a ghost during a later gap.
+    std::fs::write(&close_trigger, b"go").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut normal_close_seen = false;
+    while !normal_close_seen && Instant::now() < deadline {
+        if let Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+            surface_id,
+            payload,
+            ..
+        }))) = client.next(Duration::from_millis(200))
+            && surface_id == "burst-b"
+            && payload.get("op").and_then(Value::as_str) == Some("close")
+        {
+            normal_close_seen = true;
+        }
+    }
+    assert!(
+        normal_close_seen,
+        "the normal close of burst-b must be delivered before the burst"
+    );
+
+    // Phase 3: a 1200-frame burst (far beyond the 256-entry surface journal)
+    // forces a wrap-around resync. The resync must refresh the surviving
+    // surface without re-closing burst-b: its close was already delivered
+    // normally, long before the evicted range.
+    std::fs::write(&burst_trigger, b"go").unwrap();
+    let result = wait_for_json(&out, Duration::from_secs(20));
+    assert_eq!(result["emitted"], true);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut quiet = 0u32;
+    let mut saw_snapshot_a = false;
+    let mut stale_close_b = false;
+    while Instant::now() < deadline {
+        match client.next(Duration::from_millis(200)) {
+            Ok(Some(PushNotice::Surface(SurfaceFrame::SnapshotAvailable {
+                surface_id, ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-a" {
+                    saw_snapshot_a = true;
+                }
+            }
+            Ok(Some(PushNotice::Surface(SurfaceFrame::Ops {
+                surface_id,
+                payload,
+                ..
+            }))) => {
+                quiet = 0;
+                if surface_id == "burst-b"
+                    && payload.get("op").and_then(Value::as_str) == Some("close")
+                {
+                    stale_close_b = true;
+                }
+            }
+            Ok(Some(_)) => {
+                quiet = 0;
+            }
+            Ok(None) | Err(_) => {
+                quiet += 1;
+                if saw_snapshot_a && quiet >= 2 {
+                    break;
+                }
+            }
+        }
+    }
+
+    assert!(
+        saw_snapshot_a,
+        "journal wrap-around must trigger a SnapshotAvailable resync for the active surface"
+    );
+    assert!(
+        !stale_close_b,
+        "burst-b closed normally before the gap must not be re-closed by the resync"
+    );
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+#[test]
 fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_writes() {
     let sandbox = TempDir::new().unwrap();
     let state = sandbox.path().join("state");
@@ -1038,7 +1188,10 @@ fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_w
             .unwrap()
     };
 
-    // 1. NTFS alternate data streams are a hard error, never confirmable.
+    // 1. NTFS alternate data streams are a hard error, never confirmable
+    //    (#650 user story 16 scopes ADS/8.3 rejection to Windows; the same
+    //    spellings are legal Unix names, covered by the counterpart test).
+    #[cfg(windows)]
     for (idx, (rel_path, tag)) in [
         ("src/main.rs:secret", "ads"),
         ("SRC/PROGRA~1.TXT", "short-name"),
@@ -1061,7 +1214,9 @@ fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_w
     }
 
     // 2. Trailing dots/spaces alias the canonical sensitive names and trigger
-    //    the same mandatory secondary confirmation (ADR-0012, #650).
+    //    the same mandatory secondary confirmation (ADR-0012, #650 user story
+    //    17 scopes this NTFS behavior to Windows).
+    #[cfg(windows)]
     for (idx, (rel_path, expected)) in [
         (".git./config", SensitiveReason::GitInternal),
         (".git /hooks/pre-commit", SensitiveReason::GitInternal),
@@ -1087,10 +1242,7 @@ fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_w
         );
         let confirmed = apply(&mut client, rel_path, &format!("trailing-{idx}-b"), true);
         if confirmed.status != PatchApplyStatus::Applied {
-            panic!(
-                "{rel_path} confirmed apply failed: {}",
-                confirmed.message
-            );
+            panic!("{rel_path} confirmed apply failed: {}", confirmed.message);
         }
     }
 
@@ -1118,6 +1270,109 @@ fn patch_approval_rejects_windows_aliases_normalizes_trailing_dots_and_anchors_w
             !external_dir.join("escaped.txt").exists(),
             "no file may land in the external directory"
         );
+    }
+
+    let _ = client.request(ClientRequest::Close);
+    runtime.shutdown(&state);
+}
+
+/// #650 user stories 16-17 scope ADS/8.3/trailing-dot handling to Windows:
+/// on Unix those spellings are legal file names and must apply cleanly, while
+/// the canonical sensitive-path and symlink protections stay fully enforced.
+#[test]
+#[cfg(not(windows))]
+fn patch_approval_accepts_legal_unix_alias_names_and_keeps_sensitive_guards() {
+    let sandbox = TempDir::new().unwrap();
+    let state = sandbox.path().join("state");
+    let workspace = sandbox.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+
+    let runtime = TestRuntime::start(&state);
+    let mut client = PushClient::connect(&state).unwrap();
+    let terminal = open_controlled_terminal(&mut client, &workspace, true);
+    let diff_origin = register_diff_block(&mut client, "alias.txt");
+
+    let apply = |client: &mut PushClient, rel_path: &str, node: &str, confirmed: bool| {
+        let files = vec![PatchFileEdit {
+            path: rel_path.to_owned(),
+            baseline: PatchBaseline::Absent,
+            edit: PatchEdit::CreateFile {
+                content: format!("{node}\n"),
+            },
+        }];
+        let patch_sha256 = compute_patch_sha256(&files);
+        client
+            .apply_patch(PatchApplyRequest {
+                op_id: Uuid::new_v4(),
+                surface_id: "sf-alias".into(),
+                node_id: node.to_owned(),
+                origin: diff_origin,
+                terminal: Some(terminal),
+                target_host_id: None,
+                workspace_root: Some(workspace.to_string_lossy().into_owned()),
+                patch_sha256,
+                files,
+                confirmed_sensitive: confirmed,
+            })
+            .unwrap()
+    };
+
+    // Names that would be Windows aliases are ordinary files here.
+    for (idx, rel_path) in [
+        "src/data~1.txt",
+        "SRC/PROGRA~1.TXT",
+        "src/main.rs:secret",
+        ".git./config",
+        ".gitmodules.",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let applied = apply(&mut client, rel_path, &format!("unix-alias-{idx}"), false);
+        assert_eq!(
+            applied.status,
+            PatchApplyStatus::Applied,
+            "{rel_path} is a legal Unix name and must apply cleanly"
+        );
+    }
+
+    // Canonical sensitive names stay confirmation-gated on every platform.
+    for (idx, (rel_path, expected)) in [
+        (".git/config", SensitiveReason::GitInternal),
+        (".gitmodules", SensitiveReason::SubmoduleConfig),
+        (".vscode/tasks.json", SensitiveReason::VscodeTasks),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let unconfirmed = apply(
+            &mut client,
+            rel_path,
+            &format!("unix-sensitive-{idx}-a"),
+            false,
+        );
+        assert_eq!(
+            unconfirmed.status,
+            PatchApplyStatus::ConfirmationRequired,
+            "{rel_path} must require secondary confirmation"
+        );
+        assert!(
+            unconfirmed
+                .sensitive_reasons
+                .iter()
+                .any(|w| w.reason == *expected),
+            "{rel_path}: expected {expected:?} in {:?}",
+            unconfirmed.sensitive_reasons
+        );
+        let confirmed = apply(
+            &mut client,
+            rel_path,
+            &format!("unix-sensitive-{idx}-b"),
+            true,
+        );
+        if confirmed.status != PatchApplyStatus::Applied {
+            panic!("{rel_path} confirmed apply failed: {}", confirmed.message);
+        }
     }
 
     let _ = client.request(ClientRequest::Close);

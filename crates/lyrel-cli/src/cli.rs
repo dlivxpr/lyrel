@@ -1417,7 +1417,10 @@ mod tests {
             panic!("split did not parse");
         };
         assert!(args.vertical && !args.horizontal);
-        assert!(args.target.is_none(), "the block comes from $LYREL_BLOCK_ID");
+        assert!(
+            args.target.is_none(),
+            "the block comes from $LYREL_BLOCK_ID"
+        );
         assert_eq!(args.ratio, 5000, "even split is the default");
 
         let cli = parse(&[
@@ -1727,10 +1730,20 @@ mod tests {
         };
         assert!(!args.scrollback);
         assert_eq!(args.tail, None);
-        assert!(args.target.is_none(), "the block comes from $LYREL_BLOCK_ID");
+        assert!(
+            args.target.is_none(),
+            "the block comes from $LYREL_BLOCK_ID"
+        );
 
-        let Some(Command::Capture(args)) =
-            parse(&["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "--scrollback", "--tail", "5"]).command
+        let Some(Command::Capture(args)) = parse(&[
+            "lyrel",
+            "capture",
+            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+            "--scrollback",
+            "--tail",
+            "5",
+        ])
+        .command
         else {
             panic!("capture did not parse");
         };
@@ -1790,12 +1803,8 @@ mod tests {
         };
         assert_eq!(args.tail, Some(5));
 
-        let Some(Command::Capture(args)) = parse(&[
-            "lyrel",
-            "capture",
-            "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
-        ])
-        .command
+        let Some(Command::Capture(args)) =
+            parse(&["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001"]).command
         else {
             panic!("capture did not parse");
         };
@@ -1805,9 +1814,27 @@ mod tests {
         // and it would read as a blank pane, which is the very ambiguity #841
         // is about.
         for bad in [
-            vec!["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "--tail", "0"],
-            vec!["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "--tail", "-1"],
-            vec!["lyrel", "capture", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "--tail", "lots"],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "0",
+            ],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "-1",
+            ],
+            vec![
+                "lyrel",
+                "capture",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--tail",
+                "lots",
+            ],
         ] {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");
@@ -1853,7 +1880,10 @@ mod tests {
         let Some(Command::Exec(args)) = parse(&["lyrel", "exec", "--", "ls"]).command else {
             panic!("exec without an address did not parse");
         };
-        assert_eq!(args.target, None, "the block then comes from $LYREL_BLOCK_ID");
+        assert_eq!(
+            args.target, None,
+            "the block then comes from $LYREL_BLOCK_ID"
+        );
 
         let err = Cli::try_parse_from(["lyrel", "exec", "%3"]).unwrap_err();
         assert_eq!(err.exit_code(), 2, "a command is required");
@@ -1890,9 +1920,29 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
 
         for bad in [
-            vec!["lyrel", "send", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "text", "--stdin"],
-            vec!["lyrel", "send", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "text", "--from-file", "f"],
-            vec!["lyrel", "send", "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001", "--stdin", "--from-file", "f"],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "text",
+                "--stdin",
+            ],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "text",
+                "--from-file",
+                "f",
+            ],
+            vec![
+                "lyrel",
+                "send",
+                "9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001",
+                "--stdin",
+                "--from-file",
+                "f",
+            ],
         ] {
             let err = Cli::try_parse_from(&bad).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad:?} should be a usage error");

@@ -343,6 +343,11 @@ impl Runtime {
                 }
                 out
             };
+            // NTFS path aliases (#650 user stories 16-17 scope this to
+            // Windows): alternate data streams and 8.3 short-name components
+            // are Invalid there; on Unix the same spellings are legal file
+            // names and stay untouched.
+            #[cfg(windows)]
             if let Some(violation) = windows_alias_violation(&normalized) {
                 return Ok(res.simple(
                     PatchApplyStatus::Invalid,
@@ -730,7 +735,11 @@ mod anchored_io {
         /// Opens the strict tail below `base` with `O_NOFOLLOW` per component.
         /// `trusted_root` decides where the strict region begins (see
         /// [`super::split_at_root`]).
-        fn open_tail(base: &Path, comps: &[std::ffi::OsString], as_directory: bool) -> io::Result<RawFd> {
+        fn open_tail(
+            base: &Path,
+            comps: &[std::ffi::OsString],
+            as_directory: bool,
+        ) -> io::Result<RawFd> {
             let c_base = c_name(base.as_os_str())?;
             let mut fd = unsafe { libc::open(c_base.as_ptr(), DIR_FLAGS) };
             if fd < 0 {
@@ -846,11 +855,11 @@ mod anchored_io {
             CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
         };
         use windows_sys::Win32::Storage::FileSystem::{
-            CreateFileW, FlushFileBuffers, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-            MoveFileExW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
             FILE_GENERIC_READ, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, OPEN_EXISTING,
+            FILE_SHARE_WRITE, FlushFileBuffers, GetFileInformationByHandleEx,
+            GetFinalPathNameByHandleW, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING,
         };
 
         struct Handle(HANDLE);
@@ -858,7 +867,9 @@ mod anchored_io {
         impl Handle {
             fn new(raw: HANDLE) -> io::Result<Self> {
                 if raw == INVALID_HANDLE_VALUE {
-                    Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32))
+                    Err(io::Error::from_raw_os_error(
+                        unsafe { GetLastError() } as i32
+                    ))
                 } else {
                     Ok(Self(raw))
                 }
@@ -893,7 +904,9 @@ mod anchored_io {
                 GetFinalPathNameByHandleW(handle.0, buf.as_mut_ptr(), buf.len() as u32, 0)
             };
             if n == 0 {
-                return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+                return Err(io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32
+                ));
             }
             if n as usize >= buf.len() {
                 buf.resize(n as usize + 1, 0);
@@ -901,7 +914,9 @@ mod anchored_io {
                     GetFinalPathNameByHandleW(handle.0, buf.as_mut_ptr(), buf.len() as u32, 0)
                 };
                 if n == 0 {
-                    return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+                    return Err(io::Error::from_raw_os_error(
+                        unsafe { GetLastError() } as i32
+                    ));
                 }
             }
             buf.truncate(n as usize);
@@ -946,9 +961,32 @@ mod anchored_io {
                 )
             };
             if ok == 0 {
-                return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
+                return Err(io::Error::from_raw_os_error(
+                    unsafe { GetLastError() } as i32
+                ));
             }
             Ok(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+        }
+
+        /// Identity check shared by every anchored open/write: the opened
+        /// object must live at exactly the canonical spelling of `path`
+        /// (canonical comparison, so NTFS name normalization of trailing
+        /// dots/spaces does not false-positive). A directory swapped between
+        /// the canonicalization and this open reports its relocated final
+        /// name and fails.
+        fn verify_final_identity(handle: &Handle, path: &Path) -> io::Result<()> {
+            let expected = canonical_name(path)?;
+            let actual = final_path_name(handle)?;
+            if actual.eq_ignore_ascii_case(&expected) {
+                Ok(())
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "final object identity differs from canonical path: expected {expected}, landed at {actual}"
+                    ),
+                ))
+            }
         }
 
         /// Verifies that no component at or below the trusted root is a
@@ -978,27 +1016,15 @@ mod anchored_io {
                         ),
                     ));
                 }
-                // Identity check: the opened directory must be exactly what
-                // `acc` resolves to (canonical comparison, so NTFS name
-                // normalization of trailing dots/spaces does not false-
-                // positive). A directory swapped between the canonicalization
-                // and this open reports its relocated final name and fails.
-                let expected = canonical_name(&acc).map_err(|err| {
+                verify_final_identity(&handle, &acc).map_err(|err| {
                     io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("cannot verify directory identity {}: {err}", acc.display()),
-                    )
-                })?;
-                let actual = final_path_name(&handle)?;
-                if !actual.eq_ignore_ascii_case(&expected) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
+                        err.kind(),
                         format!(
-                            "directory identity changed between check and use at {}",
+                            "directory identity changed between check and use at {}: {err}",
                             acc.display()
                         ),
-                    ));
-                }
+                    )
+                })?;
             }
             Ok(())
         }
@@ -1025,14 +1051,12 @@ mod anchored_io {
                     format!("refusing symlinked or reparse-point target {path:?}"),
                 ));
             }
-            let expected = canonical_name(path)?;
-            let actual = final_path_name(&handle)?;
-            if !actual.eq_ignore_ascii_case(&expected) {
-                return Err(io::Error::new(
+            verify_final_identity(&handle, path).map_err(|_| {
+                io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     format!("refusing symlinked or reparse-point target {path:?}"),
-                ));
-            }
+                )
+            })?;
             let raw = handle.0;
             std::mem::forget(handle);
             Ok(unsafe { File::from_raw_handle(raw as RawHandle) })
@@ -1056,7 +1080,10 @@ mod anchored_io {
             let tmp_name = format!(".lyrel-patch-{}.tmp", uuid::Uuid::new_v4());
             let tmp_path = dir.join(&tmp_name);
             let write_res = (|| -> io::Result<()> {
-                let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp_path)?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?;
                 file.write_all(bytes)?;
                 unsafe {
                     if FlushFileBuffers(file.as_raw_handle() as HANDLE) == 0 {
@@ -1076,14 +1103,23 @@ mod anchored_io {
                 ));
             }
 
-            if unsafe { MoveFileExW(wide(&tmp_path).as_ptr(), wide(path).as_ptr(), MOVEFILE_REPLACE_EXISTING) }
-                == 0
+            if unsafe {
+                MoveFileExW(
+                    wide(&tmp_path).as_ptr(),
+                    wide(path).as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING,
+                )
+            } == 0
             {
                 let err = io::Error::from_raw_os_error(unsafe { GetLastError() } as i32);
                 let _ = fs::remove_file(&tmp_path);
                 return Err(io::Error::new(
                     err.kind(),
-                    format!("rename {} -> {} failed: {err}", tmp_path.display(), path.display()),
+                    format!(
+                        "rename {} -> {} failed: {err}",
+                        tmp_path.display(),
+                        path.display()
+                    ),
                 ));
             }
 
@@ -1099,16 +1135,7 @@ mod anchored_io {
                         "renamed target is a reparse point",
                     ));
                 }
-                let expected = canonical_name(path)?;
-                let actual = final_path_name(&handle)?;
-                if actual.eq_ignore_ascii_case(&expected) {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("write was redirected: expected {expected}, landed at {actual}"),
-                    ))
-                }
+                verify_final_identity(&handle, path)
             })();
             if let Err(err) = verify {
                 let _ = fs::remove_file(path);
@@ -1214,18 +1241,22 @@ fn collect_sensitive_reasons(
     }
 
     // 3. Sensitive path pattern checks: `.git/`, submodule configs, `.vscode/tasks.json`.
-    //    Trailing dots and spaces are stripped per component first: NTFS
-    //    ignores them, so `.git.` / `.gitmodules.` / `.vscode./tasks.json.`
-    //    alias the canonical sensitive names (#650).
+    //    On Windows trailing dots and spaces are stripped per component first:
+    //    NTFS ignores them, so `.git.` / `.gitmodules.` / `.vscode./tasks.json.`
+    //    alias the canonical sensitive names (#650). Unix keeps the literal
+    //    spelling, where those names are legal and distinct.
     collect_sensitive_segment_reasons(display_path, normalized, &mut push_unique);
 }
 
-/// Lowercases a path component and strips the trailing dots/spaces NTFS
-/// ignores, so obfuscated aliases match the same sensitive rules.
+/// Lowercases a path component; on Windows it also strips the trailing
+/// dots/spaces NTFS ignores, so obfuscated aliases match the same sensitive
+/// rules (#650 user story 17). Unix keeps the literal spelling: `.git.` is
+/// a different, legal name there.
 fn normalize_sensitive_segment(seg: &str) -> String {
-    seg.to_ascii_lowercase()
-        .trim_end_matches(['.', ' '])
-        .to_owned()
+    let lowered = seg.to_ascii_lowercase();
+    #[cfg(windows)]
+    let lowered = lowered.trim_end_matches(['.', ' ']);
+    lowered.to_owned()
 }
 
 /// Applies the sensitive-segment rules (`.git/`, submodule configs,
@@ -1264,8 +1295,10 @@ fn collect_sensitive_segment_reasons(
 }
 
 /// Hard-rejects NTFS path-alias obfuscations (#650): alternate data streams
-/// (`:`) and 8.3 short-name components (`~` followed by a digit). Enforced on
-/// every platform so patch cards fail closed identically across hosts.
+/// (`:`) and 8.3 short-name components (`~` followed by a digit). Enforced
+/// only on Windows, where those spellings alias canonical names; Unix keeps
+/// them as legal file names (user stories 16-17).
+#[cfg(windows)]
 fn windows_alias_violation(path: &Path) -> Option<&'static str> {
     for comp in path.components() {
         let Component::Normal(s) = comp else {
@@ -1275,8 +1308,7 @@ fn windows_alias_violation(path: &Path) -> Option<&'static str> {
         if s.contains(':') {
             return Some("alternate data streams (':') are not permitted in patch targets");
         }
-        if s
-            .as_bytes()
+        if s.as_bytes()
             .windows(2)
             .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
         {
@@ -1800,8 +1832,9 @@ mod tests {
             },
         ];
 
-        let err = apply_prepared_writes(&prepared, Some(&fs::canonicalize(sandbox.path()).unwrap()))
-            .unwrap_err();
+        let err =
+            apply_prepared_writes(&prepared, Some(&fs::canonicalize(sandbox.path()).unwrap()))
+                .unwrap_err();
         assert_eq!(err.0, "blocker/nested.txt");
         assert_eq!(
             fs::read_to_string(&existing_path).unwrap(),
@@ -1826,8 +1859,13 @@ mod tests {
         }
         let perms = fs::metadata(&script_path).unwrap().permissions();
         let root = fs::canonicalize(sandbox.path()).unwrap();
-        atomic_write_file(&script_path, b"#!/bin/sh\necho new\n", Some(&perms), Some(&root))
-            .unwrap();
+        atomic_write_file(
+            &script_path,
+            b"#!/bin/sh\necho new\n",
+            Some(&perms),
+            Some(&root),
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&script_path).unwrap(),
             "#!/bin/sh\necho new\n"
@@ -1860,6 +1898,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn windows_alias_violation_rejects_ads_and_83_short_names() {
         assert!(
             windows_alias_violation(Path::new("ws/.git/config:stream")).is_some(),
@@ -1903,7 +1942,10 @@ mod tests {
         let mut reasons = Vec::new();
         let normal = normalize_lexical(&root.join("src/main.rs"));
         collect_sensitive_reasons("src/main.rs", &normal, Some(&root), &mut reasons);
-        assert!(reasons.is_empty(), "ordinary path got warnings: {reasons:?}");
+        assert!(
+            reasons.is_empty(),
+            "ordinary path got warnings: {reasons:?}"
+        );
     }
 
     #[test]
@@ -1937,7 +1979,9 @@ mod tests {
         };
         collect_sensitive_segment_reasons("alias/hooks/pre-commit", &canon, &mut push_unique);
         assert!(
-            reasons.iter().any(|w| w.reason == SensitiveReason::GitInternal),
+            reasons
+                .iter()
+                .any(|w| w.reason == SensitiveReason::GitInternal),
             "canonical path under .git must trigger GitInternal: {reasons:?}"
         );
     }

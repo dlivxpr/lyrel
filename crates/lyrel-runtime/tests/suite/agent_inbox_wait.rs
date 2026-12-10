@@ -382,7 +382,7 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
 
     // 5. Closing the Block automatically clears its Inbox and emits BlockClosed.
     let pre_wait = client2
-        .agent_wait(target_block, None, Some(0), vec![])
+        .agent_wait(target_block, None, Some(Duration::ZERO), vec![])
         .expect("pre-close cursor");
     let close_receipt = client2
         .mutate_workspace(WorkspaceMutation {
@@ -407,7 +407,7 @@ fn inbox_authenticated_sender_bounds_ack_consume_handover_and_block_closed() {
         .agent_wait(
             target_block,
             Some(pre_wait.cursor),
-            Some(500),
+            Some(Duration::from_millis(500)),
             vec![WaitFilter::BlockClosed],
         )
         .expect("wait block_closed");
@@ -965,7 +965,12 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     // Even if the process already exited before we call wait, atomic wait returns
     // the Exited snapshot / ProcessExited event without racing!
     let wait_short = client
-        .agent_wait(short_block, Some(0), Some(5000), vec![WaitFilter::ProcessExited])
+        .agent_wait(
+            short_block,
+            Some(0),
+            Some(Duration::from_millis(5000)),
+            vec![WaitFilter::ProcessExited],
+        )
         .expect("wait short exit");
     assert!(
         wait_short.snapshot.state == BlockActivityState::Exited
@@ -1003,10 +1008,20 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     wait_for_text(&mut client, "FIXTURE_READY", Duration::from_secs(5));
 
     // OSC 133 running -> Working (source = Osc133)
-    let c0 = client.agent_wait(lc_block, None, Some(0), vec![]).unwrap().cursor;
+    let c0 = client
+        .agent_wait(lc_block, None, Some(Duration::ZERO), vec![])
+        .unwrap()
+        .cursor;
     client.send_input(b"OSC133_RUN\r".to_vec()).unwrap();
     wait_for_text(&mut client, "OSC133_RUNNING", Duration::from_secs(3));
-    let w1 = client.agent_wait(lc_block, Some(c0), Some(2000), vec![]).unwrap();
+    let w1 = client
+        .agent_wait(
+            lc_block,
+            Some(c0),
+            Some(Duration::from_millis(2000)),
+            vec![],
+        )
+        .unwrap();
     assert_eq!(w1.snapshot.state, BlockActivityState::Working);
     assert_eq!(w1.snapshot.source, SignalSource::Osc133);
     assert_eq!(w1.snapshot.freshness, Freshness::Fresh);
@@ -1028,7 +1043,9 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     // Lower-precedence OSC 133 done must NOT override Hook!
     client.send_input(b"OSC133_DONE\r".to_vec()).unwrap();
     wait_for_text(&mut client, "OSC133_FINISHED", Duration::from_secs(3));
-    let after_133 = client.agent_wait(lc_block, None, Some(0), vec![]).unwrap();
+    let after_133 = client
+        .agent_wait(lc_block, None, Some(Duration::ZERO), vec![])
+        .unwrap();
     assert_eq!(after_133.snapshot.source, SignalSource::Hook);
     assert_eq!(after_133.snapshot.state, BlockActivityState::Blocked);
 
@@ -1037,7 +1054,12 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     client.send_input(b"OSC7501_WORK\r".to_vec()).unwrap();
     wait_for_text(&mut client, "OSC7501_WORKING", Duration::from_secs(3));
     let w_7501_work = client
-        .agent_wait(lc_block, Some(c_before_7501), Some(2000), vec![])
+        .agent_wait(
+            lc_block,
+            Some(c_before_7501),
+            Some(Duration::from_millis(2000)),
+            vec![],
+        )
         .unwrap();
     assert_eq!(w_7501_work.snapshot.source, SignalSource::Osc7501);
     assert_eq!(w_7501_work.snapshot.state, BlockActivityState::Working);
@@ -1057,7 +1079,7 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
         .agent_wait(
             lc_block,
             Some(c_before_done),
-            Some(2000),
+            Some(Duration::from_millis(2000)),
             vec![WaitFilter::TurnCompleted],
         )
         .unwrap();
@@ -1080,7 +1102,9 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
     client
         .request(ClientRequest::Close)
         .expect("close holder -> HolderLost");
-    let after_lost = client.agent_wait(lc_block, None, Some(0), vec![]).unwrap();
+    let after_lost = client
+        .agent_wait(lc_block, None, Some(Duration::ZERO), vec![])
+        .unwrap();
     assert_eq!(
         after_lost.snapshot.freshness,
         Freshness::Unknown,
@@ -1106,7 +1130,7 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
         .expect("take control hib");
     wait_for_text(&mut hib_client, "FIXTURE_READY", Duration::from_secs(5));
     let c_before_hib = hib_client
-        .agent_wait(hib_block, None, Some(0), vec![])
+        .agent_wait(hib_block, None, Some(Duration::ZERO), vec![])
         .unwrap()
         .cursor;
     let exe = fixture_binary_path();
@@ -1121,7 +1145,12 @@ fn atomic_wait_lifecycle_precedence_disconnect_freshness_and_distinct_events() {
         }))
         .expect("hibernate");
     let w_hib = hib_client
-        .agent_wait(hib_block, Some(c_before_hib), Some(2000), vec![])
+        .agent_wait(
+            hib_block,
+            Some(c_before_hib),
+            Some(Duration::from_millis(2000)),
+            vec![],
+        )
         .unwrap();
     assert_eq!(w_hib.snapshot.state, BlockActivityState::Hibernated);
     assert!(
@@ -1189,7 +1218,12 @@ fn extreme_wait_deadline_is_overflow_safe_and_capped_to_server_slice() {
     let block2 = Uuid::new_v4();
     bind_block(&mut client, Uuid::new_v4(), 0, None, block2, term);
     let seen = client
-        .agent_wait(block2, Some(0), Some(5000), vec![WaitFilter::ProcessExited])
+        .agent_wait(
+            block2,
+            Some(0),
+            Some(Duration::from_millis(5000)),
+            vec![WaitFilter::ProcessExited],
+        )
         .expect("post-overflow wait still healthy");
     assert!(
         seen.events.iter().any(|e| matches!(
@@ -1250,7 +1284,11 @@ fn extreme_draft_wait_timeout_never_panics_connection() {
         )
         .expect("extreme draft wait must produce a clean reply");
     assert_eq!(outcome, SendOutcome::PtyInjected { submitted: true });
-    wait_for_text(&mut controller, "LINE:EXTREME_DRAFT", Duration::from_secs(5));
+    wait_for_text(
+        &mut controller,
+        "LINE:EXTREME_DRAFT",
+        Duration::from_secs(5),
+    );
 
     // The agent RPC path stays healthy afterwards.
     let snap = agent

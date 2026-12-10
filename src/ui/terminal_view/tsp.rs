@@ -1959,7 +1959,10 @@ mod gpui_tests {
         store.apply_frame(add_node("c", 1));
 
         let surface = store.surfaces.get("s").expect("surface");
-        assert_eq!(surface.seq, 2, "surface seq must advance to the latest frame");
+        assert_eq!(
+            surface.seq, 2,
+            "surface seq must advance to the latest frame"
+        );
         let ids: Vec<&str> = surface.main.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(
             ids,

@@ -98,8 +98,7 @@ fn workspace_root() -> PathBuf {
 
 fn host_triple() -> Option<&'static str> {
     static HOST: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
-        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-        let output = Command::new(cargo).arg("-vV").output().ok()?;
+        let output = cargo_command().arg("-vV").output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -109,6 +108,12 @@ fn host_triple() -> Option<&'static str> {
             .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
     });
     HOST.as_deref()
+}
+
+/// A `Command` for the cargo driving this test session: honors the `CARGO`
+/// environment variable (set by cargo itself for build scripts and tests).
+fn cargo_command() -> Command {
+    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
 }
 
 fn bin_package(bin_name: &str) -> &str {
@@ -170,7 +175,7 @@ pub fn ensure_sibling_bins(bins: &[&str]) -> PathBuf {
         (Some(name) == host_triple()).then(|| name.to_owned())
     });
 
-    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let mut command = cargo_command();
     command
         .current_dir(workspace_root())
         .arg("build")
@@ -191,10 +196,7 @@ pub fn ensure_sibling_bins(bins: &[&str]) -> PathBuf {
             .and_then(|dir| dir.parent())
             .unwrap_or(&profile_dir)
             .to_path_buf(),
-        None => profile_dir
-            .parent()
-            .unwrap_or(&profile_dir)
-            .to_path_buf(),
+        None => profile_dir.parent().unwrap_or(&profile_dir).to_path_buf(),
     };
     command.arg("--target-dir").arg(&target_root);
     if let Some(triple) = &triple {
@@ -224,11 +226,8 @@ pub fn ensure_sibling_bins(bins: &[&str]) -> PathBuf {
             if message["reason"] != "compiler-artifact" {
                 return None;
             }
-            (message["target"]["name"] == *name).then(|| {
-                message["executable"]
-                    .as_str()
-                    .map(std::path::PathBuf::from)
-            })?
+            (message["target"]["name"] == *name)
+                .then(|| message["executable"].as_str().map(std::path::PathBuf::from))?
         });
         let mut candidates: Vec<PathBuf> = reported.collect();
         let mut push_candidate = |path: PathBuf| {

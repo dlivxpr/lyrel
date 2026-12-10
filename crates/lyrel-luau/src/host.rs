@@ -942,24 +942,15 @@ fn run_process_exec(
         .spawn()
         .map_err(|err| LuaError::RuntimeError(format!("process.exec failed to spawn: {err}")))?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .expect("piped stdout");
-    let stderr = child
-        .stderr
-        .take()
-        .expect("piped stderr");
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
 
     // Reader threads drain both pipes concurrently so the child never stalls
     // on a full pipe; together they keep at most HOST_PROCESS_EXEC_OUTPUT_BYTES.
     let stdout_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let shared_total = Arc::new(AtomicUsize::new(0));
-    let stdout_reader = spawn_pipe_limited_reader(
-        stdout,
-        Arc::clone(&stdout_buf),
-        Arc::clone(&shared_total),
-    );
+    let stdout_reader =
+        spawn_pipe_limited_reader(stdout, Arc::clone(&stdout_buf), Arc::clone(&shared_total));
     let stderr_reader = spawn_pipe_limited_reader(
         stderr,
         Arc::new(Mutex::new(Vec::<u8>::new())),

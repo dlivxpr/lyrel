@@ -45,6 +45,9 @@ fn main() {
         "ack-pause" => run_ack_pause(&out_path),
         "patch-events" => run_patch_events(&out_path),
         "burst-resync" => run_burst_resync(&out_path, args.get(3), args.get(4)),
+        "burst-close-first" => {
+            run_burst_close_first(&out_path, args.get(3), args.get(4), args.get(5))
+        }
         other => panic!("unknown demo mode: {other}"),
     }
 }
@@ -74,7 +77,9 @@ fn run_burst_resync(out_path: &PathBuf, start: Option<&String>, burst: Option<&S
 
     wait_for_trigger(start);
     let mut phase1 = String::new();
-    phase1.push_str("\x1b_tsp;o;{\"id\":\"burst-b\",\"mode\":\"flow\",\"title\":\"Transient\"}\x1b\\");
+    phase1.push_str(
+        "\x1b_tsp;o;{\"id\":\"burst-b\",\"mode\":\"flow\",\"title\":\"Transient\"}\x1b\\",
+    );
     phase1.push_str("\x1b_tsp;o;{\"id\":\"burst-a\",\"mode\":\"flow\",\"title\":\"Burst\"}\x1b\\");
     phase1.push_str(&frame(1, "burst-a", "a-1", "phase1-a"));
     phase1.push_str(&frame(1, "burst-b", "b-1", "phase1-b"));
@@ -90,13 +95,73 @@ fn run_burst_resync(out_path: &PathBuf, start: Option<&String>, burst: Option<&S
         if i == close_at {
             phase2.push_str("\x1b_tsp;x;{\"id\":\"burst-b\",\"keep\":false}\x1b\\");
         }
-        phase2.push_str(&frame(i, "burst-a", &format!("a-{i}"), &format!("frame-{i:05}")));
+        phase2.push_str(&frame(
+            i,
+            "burst-a",
+            &format!("a-{i}"),
+            &format!("frame-{i:05}"),
+        ));
     }
     stdout.write_all(phase2.as_bytes()).unwrap();
     stdout.flush().unwrap();
     write_result(
         out_path,
         &json!({ "emitted": true, "frames": frames, "closed": "burst-b" }),
+    );
+    std::thread::sleep(Duration::from_secs(3));
+}
+
+/// Review regression fixture: a surface closed by a *normal* close frame long
+/// before the journal wrap-around must not be re-closed by the gap resync.
+/// Phase 1 opens two flow surfaces; phase 2 closes one normally; phase 3
+/// bursts the survivor far beyond the runtime's 256-entry `surface_journal`.
+fn run_burst_close_first(
+    out_path: &PathBuf,
+    start: Option<&String>,
+    close: Option<&String>,
+    burst: Option<&String>,
+) {
+    let frame = |i: usize, surface: &str, node: &str, text: &str| {
+        format!(
+            "\x1b_tsp;f;{{\"sf\":\"{surface}\",\"s\":{i},\"ops\":[[\"add\",\"{node}\",\"main\",null,{{\"id\":\"{node}\",\"k\":\"text\",\"p\":{{\"text\":\"{text}\"}}}}]]}}\x1b\\"
+        )
+    };
+
+    wait_for_trigger(start);
+    let mut phase1 = String::new();
+    phase1.push_str(
+        "\x1b_tsp;o;{\"id\":\"burst-b\",\"mode\":\"flow\",\"title\":\"Transient\"}\x1b\\",
+    );
+    phase1.push_str("\x1b_tsp;o;{\"id\":\"burst-a\",\"mode\":\"flow\",\"title\":\"Burst\"}\x1b\\");
+    phase1.push_str(&frame(1, "burst-a", "a-1", "phase1-a"));
+    phase1.push_str(&frame(1, "burst-b", "b-1", "phase1-b"));
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(phase1.as_bytes()).unwrap();
+    stdout.flush().unwrap();
+
+    // Normal close, observed by the client well before the burst window.
+    wait_for_trigger(close);
+    stdout
+        .write_all(b"\x1b_tsp;x;{\"id\":\"burst-b\",\"keep\":false}\x1b\\")
+        .unwrap();
+    stdout.flush().unwrap();
+
+    wait_for_trigger(burst);
+    let frames = 1200usize;
+    let mut phase3 = String::new();
+    for i in 2..=frames {
+        phase3.push_str(&frame(
+            i,
+            "burst-a",
+            &format!("a-{i}"),
+            &format!("frame-{i:05}"),
+        ));
+    }
+    stdout.write_all(phase3.as_bytes()).unwrap();
+    stdout.flush().unwrap();
+    write_result(
+        out_path,
+        &json!({ "emitted": true, "frames": frames, "closed_before_burst": "burst-b" }),
     );
     std::thread::sleep(Duration::from_secs(3));
 }

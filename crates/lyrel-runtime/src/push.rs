@@ -970,16 +970,7 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                 // SQLite read views are owned per connection
                                 // (#653): a connection may only use or close a
                                 // view it opened itself.
-                                let sqlite_view_op = match &req {
-                                    lyrel_wire::host::HostRequest::SqliteColumns { view, .. }
-                                    | lyrel_wire::host::HostRequest::SqliteCount { view, .. }
-                                    | lyrel_wire::host::HostRequest::SqlitePage { view, .. }
-                                    | lyrel_wire::host::HostRequest::SqliteValue { view, .. }
-                                    | lyrel_wire::host::HostRequest::SqliteClose { view } => {
-                                        Some(*view)
-                                    }
-                                    _ => None,
-                                };
+                                let sqlite_view_op = req.sqlite_view();
                                 if let Some(view) = sqlite_view_op
                                     && !sqlite_views.contains(&view)
                                 {
@@ -991,11 +982,10 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                         bulk_bytes: None,
                                     });
                                 } else {
-                                    let was_close = sqlite_view_op.is_some()
-                                        && matches!(
-                                            req,
-                                            lyrel_wire::host::HostRequest::SqliteClose { .. }
-                                        );
+                                    let was_close = matches!(
+                                        req,
+                                        lyrel_wire::host::HostRequest::SqliteClose { .. }
+                                    );
                                     let (result, bulk) =
                                         runtime.host_rpc.dispatch(req, &allowed_scopes);
                                     if let Ok(lyrel_wire::host::HostResponse::SqliteOpened(
@@ -1004,7 +994,8 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     {
                                         sqlite_views.insert(opened.view);
                                     }
-                                    if was_close && result.is_ok()
+                                    if was_close
+                                        && result.is_ok()
                                         && let Some(view) = sqlite_view_op
                                     {
                                         sqlite_views.remove(&view);
@@ -1271,7 +1262,17 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                                     continue;
                                 }
                                 surface_cursor = *seq_id;
-                                known_surfaces.insert(update.surface_id.clone());
+                                // A close delivered here is final for this
+                                // connection: prune it so a later wrap-around
+                                // only re-closes surfaces that disappeared
+                                // inside the evicted window (#652 review).
+                                if update.payload.get("op").and_then(serde_json::Value::as_str)
+                                    == Some("close")
+                                {
+                                    known_surfaces.remove(&update.surface_id);
+                                } else {
+                                    known_surfaces.insert(update.surface_id.clone());
+                                }
                                 let frame = SurfaceFrame::Ops {
                                     surface_id: update.surface_id.clone(),
                                     seq: update.seq,

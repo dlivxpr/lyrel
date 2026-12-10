@@ -41,6 +41,24 @@ const INPUT_QUANTUM: usize = 4 * FRAGMENT_BYTES;
 const POISONED: &str =
     "lyrel client connection poisoned: a previous control reply timed out; reconnect required";
 
+/// Which Block lifecycle snapshots [`PushClient::list_agents`] returns (#652).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentListing {
+    /// Active Blocks only.
+    Active,
+    /// Active Blocks plus the bounded retained closed tombstones.
+    IncludeClosed,
+}
+
+impl AgentListing {
+    pub(crate) fn include_closed(self) -> bool {
+        match self {
+            Self::Active => false,
+            Self::IncludeClosed => true,
+        }
+    }
+}
+
 pub enum PushNotice {
     Display {
         base_revision: Option<u64>,
@@ -787,40 +805,42 @@ impl PushClient {
     /// Wait for a Block lifecycle event, looping across atomic `since_cursor`
     /// slices of at most [`lyrel_wire::agent::MAX_AGENT_WAIT_SLICE_MS`] so a
     /// long wait never blocks the FIFO `CONTROL` reply path past the transport
-    /// timeout (ADR-0016). `timeout` is the *total* budget in milliseconds;
-    /// `None` waits indefinitely. Every timed-out slice chains its returned
-    /// cursor into the next request, so no event is observed twice or missed.
+    /// timeout (ADR-0016). `timeout` is the *total* budget; `None` waits
+    /// indefinitely. Every timed-out slice chains its returned cursor into the
+    /// next request, so no event is observed twice or missed.
     pub fn agent_wait(
         &mut self,
         block_id: BlockId,
         since_cursor: Option<u64>,
-        timeout: Option<u64>,
+        timeout: Option<Duration>,
         filter: Vec<WaitFilter>,
     ) -> Result<WaitResult> {
         let started = Instant::now();
+        let total_ms = timeout.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let elapsed_ms = |total_ms: u64| {
+            u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .min(total_ms)
+        };
         let mut cursor = since_cursor;
         loop {
-            let remaining = match timeout {
+            let remaining = match total_ms {
                 None => MAX_AGENT_WAIT_SLICE_MS,
-                Some(total_ms) => {
-                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                        .unwrap_or(u64::MAX)
-                        .min(total_ms);
-                    total_ms - elapsed_ms
-                }
+                Some(total_ms) => total_ms - elapsed_ms(total_ms),
             };
-            let result =
-                self.agent_wait_slice(block_id, cursor, remaining.min(MAX_AGENT_WAIT_SLICE_MS), filter.clone())?;
+            let result = self.agent_wait_slice(
+                block_id,
+                cursor,
+                remaining.min(MAX_AGENT_WAIT_SLICE_MS),
+                filter.clone(),
+            )?;
             if !result.timed_out {
                 return Ok(result);
             }
-            match timeout {
+            match total_ms {
                 None => cursor = Some(result.cursor),
                 Some(total_ms) => {
-                    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
-                        .unwrap_or(u64::MAX)
-                        .min(total_ms);
-                    if elapsed_ms >= total_ms {
+                    if elapsed_ms(total_ms) >= total_ms {
                         return Ok(result);
                     }
                     cursor = Some(result.cursor);
@@ -868,11 +888,13 @@ impl PushClient {
         }
     }
 
-    /// Lifecycle snapshots for tracked Blocks. Defaults to active Blocks only;
-    /// pass `include_closed` to also list the bounded retained closed
-    /// tombstones (#652).
-    pub fn list_agents(&mut self, include_closed: bool) -> Result<Vec<BlockLifecycleSnapshot>> {
-        match self.agent_request(AgentRequest::ListAgents { include_closed })? {
+    /// Lifecycle snapshots for tracked Blocks: [`AgentListing::Active`] lists
+    /// active Blocks only, [`AgentListing::IncludeClosed`] adds the bounded
+    /// retained closed tombstones (#652).
+    pub fn list_agents(&mut self, listing: AgentListing) -> Result<Vec<BlockLifecycleSnapshot>> {
+        match self.agent_request(AgentRequest::ListAgents {
+            include_closed: listing.include_closed(),
+        })? {
             AgentResponse::Agents { agents } => Ok(agents),
             _ => bail!("expected Agents response"),
         }
@@ -1601,20 +1623,19 @@ fn check_response(response: ClientResponse) -> Result<ClientResponse> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, TcpListener};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
+    use lyrel_transport::Endpoint;
     use lyrel_wire::agent::{
         AgentRequest, AgentResponse, BlockActivityState, BlockLifecycleSnapshot, Freshness,
         SignalSource, WaitResult,
     };
     use lyrel_wire::frame;
     use lyrel_wire::push::Control;
-    use lyrel_transport::Endpoint;
 
     use super::*;
 
@@ -1627,7 +1648,9 @@ mod tests {
         let server_endpoint = endpoint.clone();
         let accept = std::thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept test connection");
-            server_endpoint.accept_push(stream).expect("server handshake")
+            server_endpoint
+                .accept_push(stream)
+                .expect("server handshake")
         });
         let client_wire = endpoint.connect_push().expect("client handshake");
         let server_wire = accept.join().expect("server thread");
@@ -1722,10 +1745,7 @@ mod tests {
                         since_cursor,
                         ..
                     }) => {
-                        seen_server
-                            .lock()
-                            .unwrap()
-                            .push((timeout_ms, since_cursor));
+                        seen_server.lock().unwrap().push((timeout_ms, since_cursor));
                         server
                             .send(
                                 CONTROL,
@@ -1745,7 +1765,7 @@ mod tests {
         });
 
         let result = client
-            .agent_wait(block, None, Some(30), Vec::new())
+            .agent_wait(block, None, Some(Duration::from_millis(30)), Vec::new())
             .expect("chunked wait");
         assert!(result.timed_out);
         let requests = seen.lock().unwrap().clone();
