@@ -34,8 +34,11 @@ use gpui_kit::{
 };
 use serde_json::Value;
 
-use super::render::{RenderCtx, render_spans_array, wire_click_action};
-use super::store::RenderedNode;
+use super::render::{
+    RenderCtx, is_node_hidden, render_node_in, render_spans_array, track_scroll_children,
+    wire_click_action,
+};
+use super::store::{RenderedNode, ScrollContainer};
 
 pub(super) fn lucide_icon(name: &str) -> Option<LucideIcon> {
     let icon = match name.trim() {
@@ -328,6 +331,7 @@ pub(super) fn render_badge_or_seg(
             color.unwrap_or(theme.foreground),
             false,
             theme,
+            &ctx.fonts,
             cx,
         ));
     } else if !text.is_empty() {
@@ -490,6 +494,7 @@ pub(super) fn render_tabs(
     surface_id: &str,
     elem_id: ElementId,
     node: &RenderedNode,
+    scroll_owner: Option<&ScrollContainer>,
     ctx: &RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -562,10 +567,17 @@ pub(super) fn render_tabs(
         bar = bar.child(tab);
     }
 
-    let mut col = div().w_full().flex().flex_col().gap_1().child(bar);
+    let mut col = track_scroll_children(
+        div().w_full().flex().flex_col().gap_1().child(bar),
+        surface_id,
+        1,
+        &node.c,
+        scroll_owner,
+        ctx,
+    );
     for child in &node.c {
-        if !super::render::is_node_hidden(child) {
-            col = col.child(super::render::render_node(surface_id, child, ctx, cx));
+        if !is_node_hidden(child) {
+            col = col.child(render_node_in(surface_id, child, scroll_owner, ctx, cx));
         }
     }
     col.into_any_element()
@@ -575,6 +587,7 @@ pub(super) fn render_toast(
     surface_id: &str,
     elem_id: ElementId,
     node: &RenderedNode,
+    scroll_owner: Option<&ScrollContainer>,
     ctx: &RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
@@ -599,14 +612,26 @@ pub(super) fn render_toast(
     if let Some(head) = node.p.get("title").and_then(Value::as_str) {
         alert = alert.title(head.to_owned());
     }
-    let mut col = div()
-        .id(elem_id)
-        .test_support()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(alert);
+    let has_sub = node
+        .p
+        .get("sub")
+        .and_then(Value::as_str)
+        .is_some_and(|sub| !sub.is_empty());
+    let mut col = track_scroll_children(
+        div()
+            .id(elem_id)
+            .test_support()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(alert),
+        surface_id,
+        1 + usize::from(has_sub),
+        &node.c,
+        scroll_owner,
+        ctx,
+    );
     if let Some(sub) = node.p.get("sub").and_then(Value::as_str)
         && !sub.is_empty()
     {
@@ -620,8 +645,8 @@ pub(super) fn render_toast(
         );
     }
     for child in &node.c {
-        if !super::render::is_node_hidden(child) {
-            col = col.child(super::render::render_node(surface_id, child, ctx, cx));
+        if !is_node_hidden(child) {
+            col = col.child(render_node_in(surface_id, child, scroll_owner, ctx, cx));
         }
     }
     col.test_text(text.to_owned()).into_any_element()
@@ -709,7 +734,15 @@ pub(super) fn render_kv(
             .and_then(|v| v.get("spans"))
             .and_then(Value::as_array)
         {
-            render_spans_array(spans, ctx.theme.foreground, false, ctx.theme, cx).into_any_element()
+            render_spans_array(
+                spans,
+                ctx.theme.foreground,
+                false,
+                ctx.theme,
+                &ctx.fonts,
+                cx,
+            )
+            .into_any_element()
         } else {
             div()
                 .text_color(ctx.theme.foreground)

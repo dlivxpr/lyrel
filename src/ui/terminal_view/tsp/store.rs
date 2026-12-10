@@ -1,10 +1,12 @@
 //! Client-side TSP v1 surface state, caches, and incremental tree operations.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::{App, Entity};
+use gpui_kit::{App, Bounds, Entity, Pixels, ScrollHandle, point, px};
 use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult, PatchApplyStatus};
 use lyrel_wire::push::SurfaceFrame;
 use lyrel_workbench_editor::code_editor::markdown::{
@@ -38,6 +40,16 @@ pub(crate) struct RenderedNode {
     pub(crate) c: Vec<Self>,
 }
 
+/// A surface's base typeface (`mono` when absent; `sans` uses the UI sans face
+/// for prose and chrome while machine strings stay monospace).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SurfaceFont {
+    #[default]
+    Mono,
+    Sans,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RenderedSurface {
     pub(crate) id: String,
@@ -47,6 +59,8 @@ pub(crate) struct RenderedSurface {
     pub(crate) title: Option<String>,
     #[serde(default)]
     pub(crate) role: Option<String>,
+    #[serde(default)]
+    pub(crate) font: SurfaceFont,
     #[serde(default = "default_true")]
     pub(crate) listen: bool,
     #[serde(default)]
@@ -85,6 +99,316 @@ fn default_true() -> bool {
     true
 }
 
+/// Where a TSP `reveal` op places the target node within its scroll container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevealAt {
+    Start,
+    End,
+    Nearest,
+}
+
+impl RevealAt {
+    fn parse(value: Option<&Value>) -> Self {
+        match value.and_then(Value::as_str) {
+            Some("start") => Self::Start,
+            Some("end") => Self::End,
+            _ => Self::Nearest,
+        }
+    }
+}
+
+/// How far a TSP `scroll` op moves its enclosing scroll container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScrollBy {
+    LineUp,
+    LineDown,
+    PageUp,
+    PageDown,
+    Start,
+    End,
+}
+
+impl ScrollBy {
+    fn parse(value: Option<&Value>) -> Option<Self> {
+        match value.and_then(Value::as_str) {
+            Some("line-up") => Some(Self::LineUp),
+            Some("line-down") => Some(Self::LineDown),
+            Some("page-up") => Some(Self::PageUp),
+            Some("page-down") => Some(Self::PageDown),
+            Some("start") => Some(Self::Start),
+            Some("end") => Some(Self::End),
+            _ => None,
+        }
+    }
+}
+
+/// Identifies a scrollable region whose persistent `ScrollHandle` is owned by
+/// [`TspSurfaceStore`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ScrollContainer {
+    /// The bottom `flow` panel.
+    Flow,
+    /// A surface's `main` region while it owns the pane in clean-pane mode.
+    Main(String),
+    /// A nested `scroll` or `overlay` node inside a surface.
+    Node(String, String),
+}
+
+#[derive(Clone, Debug)]
+enum PendingScroll {
+    Reveal {
+        surface_id: String,
+        node_id: String,
+        at: RevealAt,
+    },
+    Scroll {
+        node_id: String,
+        by: ScrollBy,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecordedNodeBounds {
+    rev: u64,
+    /// Node bounds shifted into the owning scroll container's unscrolled
+    /// coordinate space (comparable to `ScrollHandle::bounds`).
+    bounds: Bounds<Pixels>,
+}
+
+/// Shared, `Rc`-backed scroll ownership and layout-bound state for TSP surfaces.
+///
+/// Cloning [`TspSurfaceStore`] shares this state so prepaint listeners (`'static`
+/// closures) can record bounds and resolve deferred scroll intents without
+/// borrowing the store itself.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TspScrollState {
+    main_scrolls: BTreeMap<String, ScrollHandle>,
+    node_scrolls: BTreeMap<(String, String), ScrollHandle>,
+    flow_scroll: ScrollHandle,
+    layout_rev: u64,
+    prepaint_revs: BTreeMap<ScrollContainer, u64>,
+    node_bounds: BTreeMap<(String, String), RecordedNodeBounds>,
+    pending_scrolls: BTreeMap<ScrollContainer, PendingScroll>,
+}
+
+impl TspScrollState {
+    pub(crate) fn scroll_handle_for(&mut self, container: &ScrollContainer) -> ScrollHandle {
+        match container {
+            ScrollContainer::Flow => self.flow_scroll.clone(),
+            ScrollContainer::Main(surface_id) => self
+                .main_scrolls
+                .entry(surface_id.clone())
+                .or_default()
+                .clone(),
+            ScrollContainer::Node(surface_id, node_id) => self
+                .node_scrolls
+                .entry((surface_id.clone(), node_id.clone()))
+                .or_default()
+                .clone(),
+        }
+    }
+
+    /// Records bounds of a scroll container's direct children from its `ScrollHandle`.
+    pub(crate) fn record_direct_child_bounds(
+        &mut self,
+        container: &ScrollContainer,
+        direct_children: &[(String, String)],
+        handle: &ScrollHandle,
+    ) {
+        let rev = self.layout_rev;
+        for (ix, (sf, nid)) in direct_children.iter().enumerate() {
+            if let Some(bounds) = handle.bounds_for_item(ix) {
+                self.node_bounds.insert(
+                    (sf.clone(), nid.clone()),
+                    RecordedNodeBounds { rev, bounds },
+                );
+            }
+        }
+        self.prepaint_revs.insert(container.clone(), rev);
+    }
+
+    /// Records bounds of a non-scroll container's TSP children, shifted back by
+    /// the owning scroll container's current offset into unscrolled space.
+    pub(crate) fn record_child_bounds(
+        &mut self,
+        surface_id: &str,
+        child_ids: &[String],
+        child_bounds: &[Bounds<Pixels>],
+        scroll_handle: &ScrollHandle,
+    ) {
+        let rev = self.layout_rev;
+        let shift = scroll_handle.offset();
+        for (nid, bounds) in child_ids.iter().zip(child_bounds.iter()) {
+            self.node_bounds.insert(
+                (surface_id.to_owned(), nid.clone()),
+                RecordedNodeBounds {
+                    rev,
+                    bounds: Bounds::new(bounds.origin - shift, bounds.size),
+                },
+            );
+        }
+    }
+
+    /// Applies queued `scroll` / `reveal` intents for containers mounted in the
+    /// current render pass, deferring any that still need this frame's layout.
+    pub(crate) fn apply_pending_scrolls(
+        &mut self,
+        mounted: &[ScrollContainer],
+        line_height: Pixels,
+    ) {
+        let pending: Vec<(ScrollContainer, PendingScroll)> = self
+            .pending_scrolls
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (container, op) in pending {
+            if !mounted.contains(&container) || self.apply_scroll_op(&container, &op, line_height) {
+                self.pending_scrolls.remove(&container);
+            }
+        }
+    }
+
+    /// Resolves any deferred scroll intent for `container` right after its
+    /// children have been prepainted for the current layout revision.
+    pub(crate) fn apply_pending_scrolls_for(
+        &mut self,
+        container: &ScrollContainer,
+        line_height: Pixels,
+    ) -> bool {
+        let op = self.pending_scrolls.get(container).cloned();
+        let Some(op) = op else { return false };
+        if self.apply_scroll_op(container, &op, line_height) {
+            self.pending_scrolls.remove(container);
+            return true;
+        }
+        false
+    }
+
+    /// Returns `true` when the op has been applied (or can be dropped), or
+    /// `false` when it must wait for the container's upcoming prepaint pass.
+    fn apply_scroll_op(
+        &mut self,
+        container: &ScrollContainer,
+        op: &PendingScroll,
+        line_height: Pixels,
+    ) -> bool {
+        let handle = self.scroll_handle_for(container);
+        match op {
+            PendingScroll::Scroll { by, .. } => self.apply_scroll_by(&handle, *by, line_height),
+            PendingScroll::Reveal {
+                surface_id,
+                node_id,
+                at,
+            } => {
+                if is_container_root(container, surface_id, node_id) {
+                    match at {
+                        RevealAt::Start => handle.set_offset(point(px(0.0), px(0.0))),
+                        RevealAt::End => handle.scroll_to_bottom(),
+                        RevealAt::Nearest => {}
+                    }
+                    return true;
+                }
+                let lookup_id = if matches!(container, ScrollContainer::Flow)
+                    && matches!(node_id.as_str(), "main" | "dock" | "layer")
+                {
+                    surface_id
+                } else {
+                    node_id
+                };
+                let recorded = self
+                    .node_bounds
+                    .get(&(surface_id.clone(), lookup_id.clone()))
+                    .copied()
+                    .filter(|r| r.rev == self.layout_rev);
+                let Some(recorded) = recorded else {
+                    return self.prepaint_revs.get(container).copied() == Some(self.layout_rev);
+                };
+                if handle.bounds().size.height <= px(0.0) {
+                    return false;
+                }
+                let viewport = handle.bounds();
+                let node = recorded.bounds;
+                let node_top = node.top() - viewport.top();
+                let node_bottom = node.bottom() - viewport.top();
+                let viewport_height = viewport.size.height;
+                let cur_y = handle.offset().y;
+                let next_y = match at {
+                    RevealAt::Start => -node_top,
+                    RevealAt::End => viewport_height - node_bottom,
+                    RevealAt::Nearest => {
+                        if node.size.height > viewport_height || node_top + cur_y < px(0.0) {
+                            -node_top
+                        } else if node_bottom + cur_y > viewport_height {
+                            viewport_height - node_bottom
+                        } else {
+                            cur_y
+                        }
+                    }
+                };
+                let clamped = next_y.clamp(-handle.max_offset().y, px(0.0));
+                if clamped != cur_y {
+                    handle.set_offset(point(handle.offset().x, clamped));
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_scroll_by(&self, handle: &ScrollHandle, by: ScrollBy, line_height: Pixels) -> bool {
+        match by {
+            ScrollBy::Start => {
+                handle.set_offset(point(px(0.0), px(0.0)));
+                true
+            }
+            ScrollBy::End => {
+                handle.scroll_to_bottom();
+                true
+            }
+            ScrollBy::LineUp | ScrollBy::LineDown | ScrollBy::PageUp | ScrollBy::PageDown => {
+                if handle.bounds().size.height <= px(0.0) {
+                    return false;
+                }
+                let line = line_height.max(px(1.0));
+                let page = (handle.bounds().size.height - line).max(line);
+                let delta = match by {
+                    ScrollBy::LineUp => line,
+                    ScrollBy::LineDown => -line,
+                    ScrollBy::PageUp => page,
+                    ScrollBy::PageDown => -page,
+                    ScrollBy::Start | ScrollBy::End => px(0.0),
+                };
+                let cur = handle.offset();
+                let next_y = (cur.y + delta).clamp(-handle.max_offset().y, px(0.0));
+                if next_y != cur.y {
+                    handle.set_offset(point(cur.x, next_y));
+                }
+                true
+            }
+        }
+    }
+}
+
+fn is_container_root(container: &ScrollContainer, surface_id: &str, node_id: &str) -> bool {
+    match container {
+        ScrollContainer::Flow => node_id == "flow",
+        ScrollContainer::Main(sf) => sf == surface_id && node_id == "main",
+        ScrollContainer::Node(_, id) => id == node_id,
+    }
+}
+
+/// User-initiated management action on the bottom `flow` panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FlowPanelAction {
+    ToggleCard(String),
+    CloseCards(Vec<String>),
+    SetAllCollapsed {
+        surface_ids: Vec<String>,
+        collapsed: bool,
+    },
+}
+
+pub(crate) type FlowActionSink = Arc<dyn Fn(FlowPanelAction, &mut App)>;
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TspSurfaceStore {
     surfaces: BTreeMap<String, RenderedSurface>,
@@ -95,13 +419,87 @@ pub(crate) struct TspSurfaceStore {
     diff_views: BTreeMap<(String, String), CachedDiffView>,
     ast_diffs: AstDiffSummaryCache,
     images: TspImageCache,
+    collapsed_flow_cards: HashSet<String>,
+    dismissed_flow_cards: HashSet<String>,
+    pub(crate) scroll: Rc<RefCell<TspScrollState>>,
 }
 
 impl TspSurfaceStore {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.surfaces.is_empty()
+    /// Persistent `ScrollHandle` for a surface's `main` region in clean-pane mode.
+    pub(crate) fn main_scroll_handle(&self, surface_id: &str) -> ScrollHandle {
+        self.scroll
+            .borrow_mut()
+            .scroll_handle_for(&ScrollContainer::Main(surface_id.to_owned()))
     }
 
+    /// Persistent `ScrollHandle` for the bottom `flow` panel.
+    pub(crate) fn flow_scroll_handle(&self) -> ScrollHandle {
+        self.scroll.borrow().flow_scroll.clone()
+    }
+
+    /// Persistent `ScrollHandle` for a nested `scroll` or `overlay` node.
+    pub(crate) fn node_scroll_handle(&self, surface_id: &str, node_id: &str) -> ScrollHandle {
+        self.scroll
+            .borrow_mut()
+            .scroll_handle_for(&ScrollContainer::Node(
+                surface_id.to_owned(),
+                node_id.to_owned(),
+            ))
+    }
+
+    fn scroll_container_for(&self, surface_id: &str, node_id: &str) -> Option<ScrollContainer> {
+        if node_id == "flow" {
+            return Some(ScrollContainer::Flow);
+        }
+        let surface = self.surfaces.get(surface_id)?;
+        let in_main = find_node(&surface.main, node_id);
+        let in_dock = find_node(&surface.dock, node_id);
+        let in_layer = find_node(&surface.layer, node_id);
+        if let Some(node) = in_main.or(in_dock).or(in_layer) {
+            if node.p.get("hidden").and_then(Value::as_bool) == Some(true) {
+                return None;
+            }
+            if matches!(node.k.as_str(), "scroll" | "overlay") {
+                return Some(ScrollContainer::Node(
+                    surface_id.to_owned(),
+                    node_id.to_owned(),
+                ));
+            }
+        } else if !matches!(node_id, "main" | "dock" | "layer") {
+            return None;
+        }
+        let nested = find_enclosing_scroll_node(&surface.main, node_id)
+            .or_else(|| find_enclosing_scroll_node(&surface.dock, node_id))
+            .or_else(|| find_enclosing_scroll_node(&surface.layer, node_id));
+        if let Some(Some(nested_id)) = nested {
+            return Some(ScrollContainer::Node(surface_id.to_owned(), nested_id));
+        }
+        if self.active_pane_owner().is_some_and(|s| s.id == surface_id) {
+            if in_dock.is_some() || in_layer.is_some() {
+                return None;
+            }
+            return Some(ScrollContainer::Main(surface_id.to_owned()));
+        }
+        Some(ScrollContainer::Flow)
+    }
+
+    fn queue_scroll(&mut self, surface_id: &str, op: PendingScroll) {
+        if let Some(container) = self.scroll_container_for(
+            surface_id,
+            match &op {
+                PendingScroll::Reveal { node_id, .. } | PendingScroll::Scroll { node_id, .. } => {
+                    node_id
+                }
+            },
+        ) {
+            self.scroll
+                .borrow_mut()
+                .pending_scrolls
+                .insert(container, op);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn surfaces(&self) -> &BTreeMap<String, RenderedSurface> {
         &self.surfaces
     }
@@ -483,6 +881,117 @@ impl TspSurfaceStore {
         self.active_pane_owner().is_some()
     }
 
+    /// Returns visible surfaces for the bottom `flow` panel in chronological
+    /// `(anchor, surface_id)` ascending order (newest at the bottom).
+    pub(crate) fn ordered_flow_surfaces(&self) -> Vec<&RenderedSurface> {
+        if self.active_pane_owner().is_some() {
+            return Vec::new();
+        }
+        let mut surfaces: Vec<&RenderedSurface> = self
+            .surfaces
+            .values()
+            .filter(|s| !s.suspended && !self.dismissed_flow_cards.contains(&s.id))
+            .collect();
+        surfaces.sort_by(|a, b| (a.anchor, a.id.as_str()).cmp(&(b.anchor, b.id.as_str())));
+        surfaces
+    }
+
+    pub(crate) fn has_visible_flow_surfaces(&self) -> bool {
+        !self.ordered_flow_surfaces().is_empty()
+    }
+
+    pub(super) fn is_flow_card_collapsed(&self, surface_id: &str) -> bool {
+        self.collapsed_flow_cards.contains(surface_id)
+    }
+
+    pub(super) fn all_flow_cards_collapsed(&self) -> bool {
+        let surfaces = self.ordered_flow_surfaces();
+        !surfaces.is_empty()
+            && surfaces
+                .iter()
+                .all(|s| self.collapsed_flow_cards.contains(&s.id))
+    }
+
+    pub(super) fn closed_flow_surface_ids(&self) -> Vec<String> {
+        self.ordered_flow_surfaces()
+            .into_iter()
+            .filter(|s| s.tombstone || !s.open)
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    /// Applies a local `flow` panel action and returns any TSP `gone` events
+    /// that should be sent to the runtime for dismissed listening surfaces.
+    pub(crate) fn apply_flow_action(
+        &mut self,
+        action: FlowPanelAction,
+        controlling: bool,
+    ) -> Vec<(String, Value)> {
+        match action {
+            FlowPanelAction::ToggleCard(surface_id) => {
+                if !self.collapsed_flow_cards.remove(&surface_id) {
+                    self.collapsed_flow_cards.insert(surface_id);
+                }
+                self.scroll.borrow_mut().layout_rev += 1;
+                Vec::new()
+            }
+            FlowPanelAction::SetAllCollapsed {
+                surface_ids,
+                collapsed,
+            } => {
+                for id in surface_ids {
+                    if collapsed {
+                        self.collapsed_flow_cards.insert(id);
+                    } else {
+                        self.collapsed_flow_cards.remove(&id);
+                    }
+                }
+                self.scroll.borrow_mut().layout_rev += 1;
+                Vec::new()
+            }
+            FlowPanelAction::CloseCards(surface_ids) => {
+                let mut events = Vec::new();
+                for id in surface_ids {
+                    if let Some(surface) = self.surfaces.get(&id)
+                        && controlling
+                        && surface.listen
+                        && !surface.tombstone
+                    {
+                        events.push((
+                            id.clone(),
+                            serde_json::json!({
+                                "ev": "gone",
+                                "sf": id,
+                                "ids": [id],
+                            }),
+                        ));
+                    }
+                    self.dismissed_flow_cards.insert(id);
+                }
+                self.scroll.borrow_mut().layout_rev += 1;
+                events
+            }
+        }
+    }
+
+    /// Lists the scroll containers that will be mounted by the current render pass.
+    pub(crate) fn mounted_scroll_containers(&self) -> Vec<ScrollContainer> {
+        if let Some(owner) = self.active_pane_owner() {
+            let mut out = vec![ScrollContainer::Main(owner.id.clone())];
+            for region in [&owner.main, &owner.dock, &owner.layer] {
+                collect_scroll_nodes(&owner.id, region, &mut out);
+            }
+            return out;
+        }
+        let mut out = vec![ScrollContainer::Flow];
+        for surface in self.ordered_flow_surfaces() {
+            for region in [&surface.main, &surface.dock, &surface.layer] {
+                collect_scroll_nodes(&surface.id, region, &mut out);
+            }
+        }
+        out
+    }
+
     pub(crate) fn paintable_seqs(&self) -> Vec<(String, u64)> {
         self.surfaces
             .values()
@@ -495,6 +1004,10 @@ impl TspSurfaceStore {
         if let Ok(surface) = serde_json::from_slice::<RenderedSurface>(bytes) {
             self.ast_diffs.sync_surface(&surface);
             self.images.sync_surface(&surface);
+            let mut scroll = self.scroll.borrow_mut();
+            scroll.main_scrolls.entry(surface.id.clone()).or_default();
+            scroll.layout_rev += 1;
+            drop(scroll);
             self.surfaces.insert(surface.id.clone(), surface);
         }
     }
@@ -511,6 +1024,7 @@ impl TspSurfaceStore {
         let Some(op) = payload.get("op").and_then(Value::as_str) else {
             return;
         };
+        let mut scroll_ops: Vec<PendingScroll> = Vec::new();
         match op {
             "open" | "adopt" => {
                 if let Some(snap) = payload.get("snapshot")
@@ -518,6 +1032,10 @@ impl TspSurfaceStore {
                 {
                     self.ast_diffs.sync_surface(&surface);
                     self.images.sync_surface(&surface);
+                    let mut scroll = self.scroll.borrow_mut();
+                    scroll.main_scrolls.entry(surface.id.clone()).or_default();
+                    scroll.layout_rev += 1;
+                    drop(scroll);
                     self.surfaces.insert(surface.id.clone(), surface);
                 }
             }
@@ -526,10 +1044,21 @@ impl TspSurfaceStore {
                     .get("keep")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.layout_rev += 1;
                 if !keep {
                     self.surfaces.remove(&surface_id);
                     self.ast_diffs.remove_surface(&surface_id);
                     self.images.remove_surface(&surface_id);
+                    scroll.main_scrolls.remove(&surface_id);
+                    scroll.node_scrolls.retain(|(sf, _), _| sf != &surface_id);
+                    scroll.pending_scrolls.retain(
+                        |c, _| !matches!(c, ScrollContainer::Main(sf) | ScrollContainer::Node(sf, _) if sf == &surface_id),
+                    );
+                    self.local_folds.retain(|(sf, _), _| sf != &surface_id);
+                    self.patch_states.retain(|(sf, _), _| sf != &surface_id);
+                    self.collapsed_flow_cards.remove(&surface_id);
+                    self.dismissed_flow_cards.remove(&surface_id);
                 } else if let Some(s) = self.surfaces.get_mut(&surface_id) {
                     s.open = false;
                     s.settled = true;
@@ -551,17 +1080,14 @@ impl TspSurfaceStore {
                     s.settled = true;
                     self.ast_diffs.remove_surface(&surface_id);
                     self.images.remove_surface(&surface_id);
+                    let mut scroll = self.scroll.borrow_mut();
+                    scroll.main_scrolls.remove(&surface_id);
+                    scroll.layout_rev += 1;
                 }
             }
             "frame" => {
-                let Self {
-                    surfaces,
-                    ast_diffs,
-                    images,
-                    ..
-                } = self;
                 let surface =
-                    surfaces
+                    self.surfaces
                         .entry(surface_id.clone())
                         .or_insert_with(|| RenderedSurface {
                             id: surface_id.clone(),
@@ -576,22 +1102,78 @@ impl TspSurfaceStore {
                     return;
                 }
                 surface.seq = surface.seq.max(seq);
+                let mut scroll = self.scroll.borrow_mut();
+                scroll.main_scrolls.entry(surface_id.clone()).or_default();
+                scroll.layout_rev += 1;
+                drop(scroll);
                 if let Some(listen) = payload.get("listen").and_then(Value::as_bool) {
                     surface.listen = listen;
                 }
                 if let Some(ops) = payload.get("ops").and_then(Value::as_array) {
                     for op in ops {
-                        apply_client_op(surface, op, ast_diffs);
+                        apply_client_op(surface, op, &mut self.ast_diffs, &mut scroll_ops);
                     }
                 }
-                images.sync_surface(surface);
+                self.images.sync_surface(surface);
             }
             _ => {}
+        }
+        for scroll_op in scroll_ops {
+            self.queue_scroll(&surface_id, scroll_op);
         }
     }
 }
 
-fn apply_client_op(surface: &mut RenderedSurface, op: &Value, ast_diffs: &mut AstDiffSummaryCache) {
+fn find_node<'a>(nodes: &'a [RenderedNode], id: &str) -> Option<&'a RenderedNode> {
+    for node in nodes {
+        if node.id == id {
+            return Some(node);
+        }
+        if let Some(found) = find_node(&node.c, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_scroll_nodes(surface_id: &str, nodes: &[RenderedNode], out: &mut Vec<ScrollContainer>) {
+    for node in nodes {
+        if matches!(node.k.as_str(), "scroll" | "overlay") {
+            out.push(ScrollContainer::Node(
+                surface_id.to_owned(),
+                node.id.clone(),
+            ));
+        }
+        collect_scroll_nodes(surface_id, &node.c, out);
+    }
+}
+
+/// Returns `Some(Some(scroll_node_id))` when `id` sits inside a nested `scroll`
+/// or `overlay` node, `Some(None)` when `id` is in a region root, and `None`
+/// when `id` is absent from `nodes`.
+fn find_enclosing_scroll_node(nodes: &[RenderedNode], id: &str) -> Option<Option<String>> {
+    for node in nodes {
+        let enclosing = if matches!(node.k.as_str(), "scroll" | "overlay") {
+            Some(node.id.clone())
+        } else {
+            None
+        };
+        if node.id == id {
+            return Some(enclosing);
+        }
+        if let Some(found) = find_enclosing_scroll_node(&node.c, id) {
+            return Some(found.or(enclosing));
+        }
+    }
+    None
+}
+
+fn apply_client_op(
+    surface: &mut RenderedSurface,
+    op: &Value,
+    ast_diffs: &mut AstDiffSummaryCache,
+    scroll_ops: &mut Vec<PendingScroll>,
+) {
     let Some(arr) = op.as_array() else {
         return;
     };
@@ -802,7 +1384,24 @@ fn apply_client_op(surface: &mut RenderedSurface, op: &Value, ast_diffs: &mut As
         "focus" if arr.len() >= 2 => {
             surface.focused = arr[1].as_str().map(str::to_owned);
         }
-        "settle" | "reveal" | "scroll" => {}
+        "settle" => {}
+        "reveal" if arr.len() >= 2 => {
+            if let Some(node_id) = arr[1].as_str() {
+                scroll_ops.push(PendingScroll::Reveal {
+                    surface_id: surface.id.clone(),
+                    node_id: node_id.to_owned(),
+                    at: RevealAt::parse(arr.get(2)),
+                });
+            }
+        }
+        "scroll" if arr.len() >= 3 => {
+            if let (Some(node_id), Some(by)) = (arr[1].as_str(), ScrollBy::parse(arr.get(2))) {
+                scroll_ops.push(PendingScroll::Scroll {
+                    node_id: node_id.to_owned(),
+                    by,
+                });
+            }
+        }
         "suspend" => surface.suspended = true,
         "resume" => surface.suspended = false,
         _ => {}

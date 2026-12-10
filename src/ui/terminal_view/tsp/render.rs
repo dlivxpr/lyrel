@@ -7,7 +7,7 @@ use gpui_kit::component::{
     text::{TextView, TextViewStyle},
 };
 use gpui_kit::{
-    AnyElement, App, DefiniteLength, ElementId, FontWeight, Hsla, InteractiveElement as _,
+    AnyElement, App, DefiniteLength, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
     IntoElement as _, MouseButton, ObjectFit, ParentElement as _, Pixels, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, div,
     prelude::FluentBuilder as _, px, rems,
@@ -17,9 +17,47 @@ use serde_json::{Value, json};
 use super::TspImageState;
 use super::patch::{PatchActionSink, render_ast_diff_card};
 use super::store::{
-    NodeFoldSink, RenderedNode, SurfaceEventSink, TspSurfaceStore, parse_safe_plugin_nodes,
+    NodeFoldSink, RenderedNode, ScrollContainer, SurfaceEventSink, SurfaceFont, TspSurfaceStore,
+    parse_safe_plugin_nodes,
 };
 use super::widgets::{self, tone_color};
+
+/// Resolved typefaces for a TSP surface: `base` follows the surface's `font`
+/// (`sans` uses Lyrel's UI sans-serif face; `mono` uses the terminal/editor
+/// monospace face), while `mono` is always used for code-oriented content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SurfaceFonts {
+    pub(super) base: SharedString,
+    pub(super) mono: SharedString,
+}
+
+impl SurfaceFonts {
+    pub(super) fn for_surface(font: SurfaceFont, cx: &App) -> Self {
+        let mono = lyrel_ui_base::presentation::editor_font_family(cx);
+        let base = match font {
+            SurfaceFont::Sans => cx.theme().font_family.clone(),
+            SurfaceFont::Mono => mono.clone(),
+        };
+        Self { base, mono }
+    }
+
+    pub(super) fn for_kind(&self, kind: &str, tag: Option<&str>) -> &SharedString {
+        match kind {
+            "code" | "diff" | "ansi" | "rows" | "editor" | "input" => &self.mono,
+            "el" if tag == Some("code") => &self.mono,
+            _ => &self.base,
+        }
+    }
+}
+
+pub(super) fn apply_node_font<E: gpui_kit::Styled>(
+    el: E,
+    node: &RenderedNode,
+    fonts: &SurfaceFonts,
+) -> E {
+    let tag = node.p.get("tag").and_then(Value::as_str);
+    el.font_family(fonts.for_kind(node.k.as_str(), tag).clone())
+}
 
 /// Renders a `host.luau` `Plugin` Block's `SAFE_KINDS`-constrained TSP node tree
 /// directly on the workspace canvas using the existing GPUI TSP renderer.
@@ -44,6 +82,8 @@ pub(crate) fn render_plugin_tsp_nodes(
         on_fold: None,
         on_patch_action: None,
         theme,
+        line_height: cx.theme().font_size * 1.5,
+        fonts: SurfaceFonts::for_surface(SurfaceFont::Mono, cx),
     };
     let mut container = div()
         .id(ElementId::Name(SharedString::from(format!(
@@ -70,10 +110,73 @@ pub(super) struct RenderCtx<'a> {
     pub(super) on_fold: Option<NodeFoldSink>,
     pub(super) on_patch_action: Option<PatchActionSink>,
     pub(super) theme: &'a gpui_kit::component::Theme,
+    pub(super) line_height: Pixels,
+    pub(super) fonts: SurfaceFonts,
 }
 
 pub(super) fn is_node_hidden(node: &RenderedNode) -> bool {
     node.p.get("hidden").and_then(Value::as_bool) == Some(true)
+}
+
+/// Attaches a prepaint listener to a scrollable container `Div` so its direct
+/// children's bounds are captured and any deferred `scroll` / `reveal` intent
+/// for this container is resolved immediately after layout.
+pub(super) fn track_scroll_container(
+    el: Div,
+    container: &ScrollContainer,
+    direct_children: &[(String, String)],
+    ctx: &RenderCtx<'_>,
+) -> Div {
+    let scroll = ctx.store.scroll.clone();
+    let handle = scroll.borrow_mut().scroll_handle_for(container);
+    let container = container.clone();
+    let direct_children = direct_children.to_vec();
+    let line_height = ctx.line_height;
+    el.on_children_prepainted(move |_, window, cx| {
+        let applied = {
+            let mut state = scroll.borrow_mut();
+            state.record_direct_child_bounds(&container, &direct_children, &handle);
+            state.apply_pending_scrolls_for(&container, line_height)
+        };
+        if applied {
+            cx.notify(window.current_view());
+        }
+    })
+}
+
+/// Attaches a prepaint listener to a non-scroll container `Div` so its TSP
+/// children's bounds are recorded in the owning scroll container's unscrolled
+/// coordinate space. `prefix_count` skips leading non-TSP children (such as a
+/// card header or item label) that precede `children` in the flex layout.
+pub(super) fn track_scroll_children(
+    el: Div,
+    surface_id: &str,
+    prefix_count: usize,
+    children: &[RenderedNode],
+    owner: Option<&ScrollContainer>,
+    ctx: &RenderCtx<'_>,
+) -> Div {
+    let Some(owner) = owner else {
+        return el;
+    };
+    let visible_ids: Vec<String> = children
+        .iter()
+        .filter(|n| !is_node_hidden(n))
+        .map(|n| n.id.clone())
+        .collect();
+    if visible_ids.is_empty() {
+        return el;
+    }
+    let scroll = ctx.store.scroll.clone();
+    let sf = surface_id.to_owned();
+    let handle = scroll.borrow_mut().scroll_handle_for(owner);
+    el.on_children_prepainted(move |bounds, _, _| {
+        if let Some(slice) = bounds.get(prefix_count..prefix_count + visible_ids.len()) {
+            scroll
+                .borrow_mut()
+                .record_child_bounds(&sf, &visible_ids, slice, &handle);
+        }
+    })
 }
 
 /// Derives a stable GPUI `ElementId` for a TSP `table` row from its domain `row.id`,
@@ -165,6 +268,7 @@ pub(super) fn render_spans_array(
     default_color: Hsla,
     large: bool,
     theme: &gpui_kit::component::Theme,
+    fonts: &SurfaceFonts,
     cx: &App,
 ) -> AnyElement {
     let mut row = div()
@@ -213,7 +317,11 @@ pub(super) fn render_spans_array(
             .when(!large, |d| d.text_sm())
             .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
             .when(is_code, |d| {
-                d.px_1().rounded_sm().bg(theme.secondary).text_xs()
+                d.px_1()
+                    .rounded_sm()
+                    .bg(theme.secondary)
+                    .text_xs()
+                    .font_family(fonts.mono.clone())
             })
             .child(raw_text.to_owned())
             .test_text(raw_text.to_owned());
@@ -226,6 +334,7 @@ fn render_head_value(
     val: &Value,
     default_color: Hsla,
     theme: &gpui_kit::component::Theme,
+    fonts: &SurfaceFonts,
     cx: &App,
 ) -> Option<AnyElement> {
     if let Some(s) = val.as_str() {
@@ -245,7 +354,14 @@ fn render_head_value(
     if let Some(arr) = val.as_array()
         && !arr.is_empty()
     {
-        return Some(render_spans_array(arr, default_color, false, theme, cx));
+        return Some(render_spans_array(
+            arr,
+            default_color,
+            false,
+            theme,
+            fonts,
+            cx,
+        ));
     }
     None
 }
@@ -286,7 +402,7 @@ fn strip_ansi_escapes(input: &str) -> String {
     out
 }
 
-fn tsp_markdown_style(theme: &gpui_kit::component::Theme) -> TextViewStyle {
+fn tsp_markdown_style(theme: &gpui_kit::component::Theme, fonts: &SurfaceFonts) -> TextViewStyle {
     TextViewStyle {
         paragraph_gap: rems(0.5),
         heading_font_size: Some(std::sync::Arc::new(|level, base| match level {
@@ -296,6 +412,7 @@ fn tsp_markdown_style(theme: &gpui_kit::component::Theme) -> TextViewStyle {
             _ => base,
         })),
         highlight_theme: theme.highlight_theme.clone(),
+        code_block: gpui_kit::StyleRefinement::default().font_family(fonts.mono.clone()),
         ..TextViewStyle::default()
     }
 }
@@ -328,7 +445,9 @@ fn render_tsp_markdown(
         ))),
         safe,
     )
-    .style(tsp_markdown_style(ctx.theme))
+    .style(tsp_markdown_style(ctx.theme, &ctx.fonts))
+    .font_family(ctx.fonts.base.clone())
+    .inline_code_style(gpui_kit::StyleRefinement::default().font_family(ctx.fonts.mono.clone()))
     .selectable(true)
     .scrollable(false)
     .stream_fade(streaming)
@@ -491,6 +610,17 @@ pub(super) fn render_node(
     ctx: &RenderCtx<'_>,
     cx: &App,
 ) -> AnyElement {
+    render_node_in(surface_id, node, None, ctx, cx)
+}
+
+#[allow(clippy::only_used_in_recursion)]
+pub(super) fn render_node_in(
+    surface_id: &str,
+    node: &RenderedNode,
+    scroll_owner: Option<&ScrollContainer>,
+    ctx: &RenderCtx<'_>,
+    cx: &App,
+) -> AnyElement {
     if is_node_hidden(node) {
         return div().into_any_element();
     }
@@ -511,6 +641,7 @@ pub(super) fn render_node(
                 .or_else(|| v.as_bool().map(|b| if b { 1.0 } else { 0.0 }))
         })
         .is_some_and(|g| g > 0.0);
+    let child_owner = scroll_owner;
 
     match node.k.as_str() {
         "lyrel.markdown" => {
@@ -542,7 +673,7 @@ pub(super) fn render_node(
                 node.p.get("gap").and_then(Value::as_str),
                 rems(0.375).into(),
             );
-            let mut row = div()
+            let mut row = track_scroll_children(div(), surface_id, 0, &node.c, child_owner, ctx)
                 .id(elem_id)
                 .test_support()
                 .flex()
@@ -578,17 +709,17 @@ pub(super) fn render_node(
             row = wire_click_action(row, surface_id, node, ctx);
             for child in &node.c {
                 if !is_node_hidden(child) {
-                    row = row.child(render_node(surface_id, child, ctx, cx));
+                    row = row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
             row.into_any_element()
         }
-        "tabs" => widgets::render_tabs(surface_id, elem_id, node, ctx, cx),
-        "col" | "scroll" => {
+        "tabs" => widgets::render_tabs(surface_id, elem_id, node, child_owner, ctx, cx),
+        "col" => {
             let gap = gap_length(node.p.get("gap").and_then(Value::as_str), rems(0.25).into());
             let is_composer = role == "omp.editor"
                 || node.p.get("composerPart").and_then(Value::as_str) == Some("composer");
-            let mut col = div()
+            let mut col = track_scroll_children(div(), surface_id, 0, &node.c, child_owner, ctx)
                 .id(elem_id)
                 .w_full()
                 .flex()
@@ -607,10 +738,55 @@ pub(super) fn render_node(
             col = wire_click_action(col, surface_id, node, ctx);
             for child in &node.c {
                 if !is_node_hidden(child) {
-                    col = col.child(render_node(surface_id, child, ctx, cx));
+                    col = col.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
             col.into_any_element()
+        }
+        "scroll" => {
+            let gap = gap_length(node.p.get("gap").and_then(Value::as_str), rems(0.25).into());
+            let container = ScrollContainer::Node(surface_id.to_owned(), node.id.clone());
+            let handle = ctx.store.node_scroll_handle(surface_id, &node.id);
+            let pinned = node
+                .p
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || node.p.get("stick").and_then(Value::as_str) == Some("end");
+            if pinned && handle.offset().y >= -handle.max_offset().y {
+                handle.scroll_to_bottom();
+            }
+            let direct_children: Vec<(String, String)> = node
+                .c
+                .iter()
+                .filter(|n| !is_node_hidden(n))
+                .map(|n| (surface_id.to_owned(), n.id.clone()))
+                .collect();
+            let mut col = track_scroll_container(div(), &container, &direct_children, ctx)
+                .id(elem_id)
+                .w_full()
+                .max_h(rems(20.0))
+                .overflow_y_scroll()
+                .track_scroll(&handle)
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gap)
+                .when(grow, |d| d.flex_1().min_h_0())
+                .when(!grow, |d| d.flex_none());
+            col = wire_click_action(col, surface_id, node, ctx);
+            for child in &node.c {
+                if !is_node_hidden(child) {
+                    col = col.child(render_node_in(surface_id, child, Some(&container), ctx, cx));
+                }
+            }
+            col.child(
+                Scrollbar::vertical(&handle).id(ElementId::Name(SharedString::from(format!(
+                    "tsp-scrollbar-{surface_id}-{}",
+                    node.id
+                )))),
+            )
+            .into_any_element()
         }
         "card" | "section" | "overlay" | "tool" | "agent" | "checklist" | "message" | "block" => {
             let is_welcome = role == "omp.welcome"
@@ -635,7 +811,53 @@ pub(super) fn render_node(
                 false
             };
 
-            let mut card = div()
+            let head_el = node
+                .p
+                .get("head")
+                .or_else(|| node.p.get("title"))
+                .or_else(|| node.p.get("name"))
+                .and_then(|v| {
+                    render_head_value(v, tone.unwrap_or(theme.foreground), theme, &ctx.fonts, cx)
+                });
+            let status_str = node.p.get("status").and_then(Value::as_str);
+            let has_header = head_el.is_some() || status_str.is_some();
+            let body_text = if !collapsed {
+                node.p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.is_empty())
+            } else {
+                None
+            };
+            let prefix_count = usize::from(has_header) + usize::from(body_text.is_some());
+            let rendered_children: &[RenderedNode] = if collapsed { &[] } else { &node.c };
+
+            let overlay_container =
+                is_overlay.then(|| ScrollContainer::Node(surface_id.to_owned(), node.id.clone()));
+            let card_owner = overlay_container.as_ref().or(scroll_owner);
+            let overlay_handle = overlay_container
+                .as_ref()
+                .map(|_| ctx.store.node_scroll_handle(surface_id, &node.id));
+
+            let card_div = if let Some(container) = &overlay_container {
+                let direct_children: Vec<(String, String)> = rendered_children
+                    .iter()
+                    .filter(|n| !is_node_hidden(n))
+                    .map(|n| (surface_id.to_owned(), n.id.clone()))
+                    .collect();
+                track_scroll_container(div(), container, &direct_children, ctx)
+            } else {
+                track_scroll_children(
+                    div(),
+                    surface_id,
+                    prefix_count,
+                    rendered_children,
+                    scroll_owner,
+                    ctx,
+                )
+            };
+
+            let mut card = card_div
                 .id(elem_id)
                 .flex()
                 .flex_col()
@@ -644,11 +866,12 @@ pub(super) fn render_node(
                 .when(is_welcome, |d| {
                     d.items_center().gap_3().py_4().max_w(rems(32.5))
                 })
-                .when(is_overlay, |d| {
+                .when_some(overlay_handle.clone(), |d, handle| {
                     d.min_w(rems(20.0))
                         .max_w(rems(40.0))
                         .max_h(rems(32.5))
                         .overflow_y_scroll()
+                        .track_scroll(&handle)
                         .p_4()
                         .rounded_lg()
                         .border_1()
@@ -668,15 +891,7 @@ pub(super) fn render_node(
                         .border_color(tone.unwrap_or(theme.border))
                 });
 
-            let head_el = node
-                .p
-                .get("head")
-                .or_else(|| node.p.get("title"))
-                .or_else(|| node.p.get("name"))
-                .and_then(|v| render_head_value(v, tone.unwrap_or(theme.foreground), theme, cx));
-            let status_str = node.p.get("status").and_then(Value::as_str);
-
-            if head_el.is_some() || status_str.is_some() {
+            if has_header {
                 let mut hdr = div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "tsp-hdr-{surface_id}-{}",
@@ -728,9 +943,7 @@ pub(super) fn render_node(
             }
 
             if !collapsed {
-                if let Some(text) = node.p.get("text").and_then(Value::as_str)
-                    && !text.is_empty()
-                {
+                if let Some(text) = body_text {
                     card = card.child(
                         div()
                             .text_sm()
@@ -740,16 +953,19 @@ pub(super) fn render_node(
                 }
                 for child in &node.c {
                     if !is_node_hidden(child) {
-                        card = card.child(render_node(surface_id, child, ctx, cx));
+                        card = card.child(render_node_in(surface_id, child, card_owner, ctx, cx));
                     }
                 }
-                if let Some(foot) = node
-                    .p
-                    .get("foot")
-                    .and_then(|v| render_head_value(v, theme.muted_foreground, theme, cx))
-                {
+                if let Some(foot) = node.p.get("foot").and_then(|v| {
+                    render_head_value(v, theme.muted_foreground, theme, &ctx.fonts, cx)
+                }) {
                     card = card.child(div().pt_1().child(foot));
                 }
+            }
+            if let Some(handle) = overlay_handle {
+                card = card.child(Scrollbar::vertical(&handle).id(ElementId::Name(
+                    SharedString::from(format!("tsp-scrollbar-{surface_id}-{}", node.id)),
+                )));
             }
             card.into_any_element()
         }
@@ -763,8 +979,10 @@ pub(super) fn render_node(
             if let Some(spans) = node.p.get("spans").and_then(Value::as_array)
                 && !spans.is_empty()
             {
-                el.child(render_spans_array(spans, color, large, theme, cx))
-                    .into_any_element()
+                el.child(render_spans_array(
+                    spans, color, large, theme, &ctx.fonts, cx,
+                ))
+                .into_any_element()
             } else {
                 let text = node
                     .p
@@ -789,6 +1007,7 @@ pub(super) fn render_node(
                 .unwrap_or_default();
             div()
                 .id(elem_id)
+                .test_support()
                 .w_full()
                 .child(render_tsp_markdown(surface_id, node, text, ctx))
                 .into_any_element()
@@ -807,16 +1026,21 @@ pub(super) fn render_node(
                 String::new()
             };
             let clean = strip_ansi_escapes(&raw);
-            div()
-                .id(elem_id)
-                .w_full()
-                .p_2()
-                .rounded_sm()
-                .bg(theme.secondary.opacity(0.35))
-                .text_xs()
-                .text_color(theme.foreground)
-                .child(clean)
-                .into_any_element()
+            apply_node_font(
+                div()
+                    .id(elem_id)
+                    .test_support()
+                    .w_full()
+                    .p_2()
+                    .rounded_sm()
+                    .bg(theme.secondary.opacity(0.35))
+                    .text_xs()
+                    .text_color(theme.foreground),
+                node,
+                &ctx.fonts,
+            )
+            .child(clean)
+            .into_any_element()
         }
         "editor" | "input" => {
             let text = node
@@ -834,29 +1058,34 @@ pub(super) fn render_node(
             let sf = surface_id.to_owned();
             let nid = node.id.clone();
 
-            let mut box_el = div()
-                .id(elem_id)
-                .w_full()
-                .min_h_7()
-                .px_1()
-                .py_1()
-                .flex()
-                .flex_row()
-                .items_center()
-                .text_sm()
-                .cursor_text()
-                .when(controlling, |d| {
-                    d.on_mouse_down(MouseButton::Left, move |_, _, _| {
-                        on_event(
-                            sf.clone(),
-                            json!({
-                                "ev": "focus",
-                                "sf": sf,
-                                "id": nid,
-                            }),
-                        );
-                    })
-                });
+            let mut box_el = apply_node_font(
+                div()
+                    .id(elem_id)
+                    .test_support()
+                    .w_full()
+                    .min_h_7()
+                    .px_1()
+                    .py_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .text_sm()
+                    .cursor_text()
+                    .when(controlling, |d| {
+                        d.on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            on_event(
+                                sf.clone(),
+                                json!({
+                                    "ev": "focus",
+                                    "sf": sf,
+                                    "id": nid,
+                                }),
+                            );
+                        })
+                    }),
+                node,
+                &ctx.fonts,
+            );
 
             if text.is_empty() {
                 if is_focused {
@@ -923,7 +1152,9 @@ pub(super) fn render_node(
                         .get("head")
                         .or_else(|| col.get("label"))
                         .or_else(|| col.get("key"))
-                        .and_then(|v| render_head_value(v, theme.muted_foreground, theme, cx))
+                        .and_then(|v| {
+                            render_head_value(v, theme.muted_foreground, theme, &ctx.fonts, cx)
+                        })
                         .unwrap_or_else(|| div().into_any_element());
                     hdr = hdr.child(
                         div()
@@ -954,9 +1185,14 @@ pub(super) fn render_node(
                         let key = col.get("key").and_then(Value::as_str).unwrap_or_default();
                         let right = col.get("align").and_then(Value::as_str) == Some("right");
                         let cell_el = match cells_map.get(key) {
-                            Some(Value::Array(spans)) => {
-                                render_spans_array(spans, theme.foreground, false, theme, cx)
-                            }
+                            Some(Value::Array(spans)) => render_spans_array(
+                                spans,
+                                theme.foreground,
+                                false,
+                                theme,
+                                &ctx.fonts,
+                                cx,
+                            ),
                             Some(Value::String(s)) => div().child(s.clone()).into_any_element(),
                             Some(Value::Null) | None => div().into_any_element(),
                             Some(other) => div().child(other.to_string()).into_any_element(),
@@ -1093,10 +1329,15 @@ pub(super) fn render_node(
             btn.into_any_element()
         }
         "list" | "picker" => {
-            let mut col = div().id(elem_id).w_full().flex().flex_col().gap_0p5();
+            let mut col = track_scroll_children(div(), surface_id, 0, &node.c, child_owner, ctx)
+                .id(elem_id)
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_0p5();
             for child in &node.c {
                 if !is_node_hidden(child) {
-                    col = col.child(render_node(surface_id, child, ctx, cx));
+                    col = col.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
             col.into_any_element()
@@ -1109,33 +1350,35 @@ pub(super) fn render_node(
                 .or_else(|| node.p.get("label"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let mut row = div()
-                .id(elem_id)
-                .test_support()
-                .w_full()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .text_sm()
-                .text_color(theme.foreground)
-                .when(selected, |d| d.bg(theme.list_active))
-                .hover(|d| d.bg(theme.list_hover));
+            let prefix_count = usize::from(!text.is_empty());
+            let mut row =
+                track_scroll_children(div(), surface_id, prefix_count, &node.c, child_owner, ctx)
+                    .id(elem_id)
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .when(selected, |d| d.bg(theme.list_active))
+                    .hover(|d| d.bg(theme.list_hover));
             row = wire_click_action(row, surface_id, node, ctx);
             if !text.is_empty() {
                 row = row.child(text.to_owned());
             }
             for child in &node.c {
                 if !is_node_hidden(child) {
-                    row = row.child(render_node(surface_id, child, ctx, cx));
+                    row = row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
             row.into_any_element()
         }
-        "toast" => widgets::render_toast(surface_id, elem_id, node, ctx, cx),
+        "toast" => widgets::render_toast(surface_id, elem_id, node, child_owner, ctx, cx),
         "badge" | "seg" => widgets::render_badge_or_seg(surface_id, elem_id, node, ctx, cx),
         "el" => {
             let tag = node.p.get("tag").and_then(Value::as_str).unwrap_or("div");
@@ -1160,17 +1403,19 @@ pub(super) fn render_node(
                 }
                 "input" => widgets::render_el_input(surface_id, elem_id, node, ctx),
                 "tr" => {
-                    let mut row = div()
-                        .id(elem_id)
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .py_0p5();
+                    let mut row =
+                        track_scroll_children(div(), surface_id, 0, &node.c, child_owner, ctx)
+                            .id(elem_id)
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .py_0p5();
                     for child in &node.c {
                         if !is_node_hidden(child) {
-                            row = row.child(render_node(surface_id, child, ctx, cx));
+                            row =
+                                row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
                     row.into_any_element()
@@ -1181,34 +1426,55 @@ pub(super) fn render_node(
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let mut cell = div()
-                        .id(elem_id)
-                        .flex_1()
-                        .text_xs()
-                        .when(tag == "th", |d| {
-                            d.font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted_foreground)
-                        })
-                        .when(tag == "td", |d| d.text_color(theme.foreground));
+                    let prefix_count = usize::from(!text.is_empty());
+                    let mut cell = track_scroll_children(
+                        div(),
+                        surface_id,
+                        prefix_count,
+                        &node.c,
+                        child_owner,
+                        ctx,
+                    )
+                    .id(elem_id)
+                    .flex_1()
+                    .text_xs()
+                    .when(tag == "th", |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.muted_foreground)
+                    })
+                    .when(tag == "td", |d| d.text_color(theme.foreground));
                     if !text.is_empty() {
                         cell = cell.child(text.to_owned());
                     }
                     for child in &node.c {
                         if !is_node_hidden(child) {
-                            cell = cell.child(render_node(surface_id, child, ctx, cx));
+                            cell =
+                                cell.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
                     cell.into_any_element()
                 }
                 "label" => {
-                    let mut row = div()
-                        .id(elem_id)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .text_sm()
-                        .text_color(theme.foreground);
+                    let has_text = node
+                        .p
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty());
+                    let mut row = track_scroll_children(
+                        div(),
+                        surface_id,
+                        usize::from(has_text),
+                        &node.c,
+                        child_owner,
+                        ctx,
+                    )
+                    .id(elem_id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .text_sm()
+                    .text_color(theme.foreground);
                     if let Some(text) = node.p.get("text").and_then(Value::as_str)
                         && !text.is_empty()
                     {
@@ -1216,7 +1482,8 @@ pub(super) fn render_node(
                     }
                     for child in &node.c {
                         if !is_node_hidden(child) {
-                            row = row.child(render_node(surface_id, child, ctx, cx));
+                            row =
+                                row.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
                     row.into_any_element()
@@ -1228,26 +1495,38 @@ pub(super) fn render_node(
                         .get("text")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let mut el = div()
-                        .id(elem_id)
-                        .flex()
-                        .when(
-                            matches!(tag, "span" | "a" | "code" | "strong" | "em"),
-                            |d| d.flex_row().items_center(),
+                    let prefix_count = usize::from(!text.is_empty());
+                    let mut el = apply_node_font(
+                        track_scroll_children(
+                            div(),
+                            surface_id,
+                            prefix_count,
+                            &node.c,
+                            child_owner,
+                            ctx,
                         )
-                        .when(
-                            !matches!(tag, "span" | "a" | "code" | "strong" | "em"),
-                            |d| d.flex_col().gap_1(),
-                        )
-                        .text_sm()
-                        .text_color(theme.foreground);
+                        .id(elem_id),
+                        node,
+                        &ctx.fonts,
+                    )
+                    .flex()
+                    .when(
+                        matches!(tag, "span" | "a" | "code" | "strong" | "em"),
+                        |d| d.flex_row().items_center(),
+                    )
+                    .when(
+                        !matches!(tag, "span" | "a" | "code" | "strong" | "em"),
+                        |d| d.flex_col().gap_1(),
+                    )
+                    .text_sm()
+                    .text_color(theme.foreground);
                     el = wire_click_action(el, surface_id, node, ctx);
                     if !text.is_empty() {
                         el = el.child(text.to_owned());
                     }
                     for child in &node.c {
                         if !is_node_hidden(child) {
-                            el = el.child(render_node(surface_id, child, ctx, cx));
+                            el = el.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                         }
                     }
                     el.into_any_element()
@@ -1262,14 +1541,19 @@ pub(super) fn render_node(
                 .or_else(|| node.p.get("value"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let mut el = div().id(elem_id).text_sm().text_color(theme.foreground);
+            let prefix_count = usize::from(!text.is_empty());
+            let mut el =
+                track_scroll_children(div(), surface_id, prefix_count, &node.c, child_owner, ctx)
+                    .id(elem_id)
+                    .text_sm()
+                    .text_color(theme.foreground);
             el = wire_click_action(el, surface_id, node, ctx);
             if !text.is_empty() {
                 el = el.child(text.to_owned());
             }
             for child in &node.c {
                 if !is_node_hidden(child) {
-                    el = el.child(render_node(surface_id, child, ctx, cx));
+                    el = el.child(render_node_in(surface_id, child, child_owner, ctx, cx));
                 }
             }
             el.into_any_element()

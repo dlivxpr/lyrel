@@ -2804,6 +2804,19 @@ impl Render for TerminalView {
                         this.handle_patch_action(action, cx);
                     });
                 });
+                let entity_flow = cx.entity().downgrade();
+                let flow_sink: tsp::FlowActionSink = Arc::new(move |action, cx| {
+                    let _ = entity_flow.update(cx, |this, cx| {
+                        for (surface_id, event) in
+                            this.tsp.apply_flow_action(action, this.controller())
+                        {
+                            let _ = this
+                                .commands
+                                .try_send(Command::SurfaceEvent { surface_id, event });
+                        }
+                        cx.notify();
+                    });
+                });
                 let bare_ssh = self.route.is_bare_ssh();
                 view.child(tsp::render_tsp_surfaces_with_fold(
                     &self.tsp,
@@ -2813,6 +2826,8 @@ impl Render for TerminalView {
                     Some(toggle_raw),
                     Some(fold_sink),
                     Some(patch_sink),
+                    Some(flow_sink),
+                    window,
                     cx,
                 ))
             })
@@ -3263,7 +3278,7 @@ impl Render for TerminalView {
                     .into_any_element()
             })
             .when(
-                tsp_enabled && !tsp_pane_owner && !self.tsp.is_empty(),
+                tsp_enabled && !tsp_pane_owner && self.tsp.has_visible_flow_surfaces(),
                 |view| {
                     let commands = self.commands.clone();
                     let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
@@ -3291,6 +3306,19 @@ impl Render for TerminalView {
                             this.handle_patch_action(action, cx);
                         });
                     });
+                    let entity_flow = cx.entity().downgrade();
+                    let flow_sink: tsp::FlowActionSink = Arc::new(move |action, cx| {
+                        let _ = entity_flow.update(cx, |this, cx| {
+                            for (surface_id, event) in
+                                this.tsp.apply_flow_action(action, this.controller())
+                            {
+                                let _ = this
+                                    .commands
+                                    .try_send(Command::SurfaceEvent { surface_id, event });
+                            }
+                            cx.notify();
+                        });
+                    });
                     let bare_ssh = self.route.is_bare_ssh();
                     view.child(tsp::render_tsp_surfaces_with_fold(
                         &self.tsp,
@@ -3300,6 +3328,8 @@ impl Render for TerminalView {
                         Some(toggle_raw),
                         Some(fold_sink),
                         Some(patch_sink),
+                        Some(flow_sink),
+                        window,
                         cx,
                     ))
                 },
