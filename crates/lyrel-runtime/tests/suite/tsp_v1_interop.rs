@@ -1003,31 +1003,28 @@ fn tsp_image_blob_references_stream_png_jpeg_webp_svg_over_bulk_and_fail_cleanly
         assert_eq!(result["connected"], true, "got: {result}");
 
         // Wait until the runtime has processed the `blob-gallery` open + frame ops from the PTY
-        // before requesting the snapshot (the demo writes `out` immediately after flushing stdout).
+        // (whether they arrived before or after `attach`).
         let ready_deadline = Instant::now() + Duration::from_secs(10);
-        let mut saw_frame = false;
-        while Instant::now() < ready_deadline && !saw_frame {
-            match client.next(Duration::from_millis(50)).unwrap() {
-                Some(PushNotice::Display { .. }) => {
-                    let _ = client.acknowledge_display();
+        let snap: Value = loop {
+            if let Ok((_, snap_bytes)) = client.read_surface_snapshot("blob-gallery".into()) {
+                let candidate: Value = serde_json::from_slice(&snap_bytes).unwrap();
+                let has_main = candidate["main"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_main {
+                    break candidate;
                 }
-                Some(PushNotice::Surface(SurfaceFrame::Ops {
-                    surface_id,
-                    payload,
-                    ..
-                })) if surface_id == "blob-gallery" && payload["op"] == "frame" => {
-                    saw_frame = true;
-                }
-                _ => {}
             }
-        }
-        assert!(saw_frame, "expected blob-gallery frame op before snapshot");
-
-        // Surface snapshot carries both `blob: <sha256>` and `src: "blob:<sha256>"` image props.
-        let (_, snap_bytes) = client
-            .read_surface_snapshot("blob-gallery".into())
-            .expect("read blob-gallery snapshot");
-        let snap: Value = serde_json::from_slice(&snap_bytes).unwrap();
+            assert!(
+                Instant::now() < ready_deadline,
+                "timed out waiting for populated blob-gallery snapshot"
+            );
+            if let Some(PushNotice::Display { .. }) =
+                client.next(Duration::from_millis(50)).unwrap()
+            {
+                let _ = client.acknowledge_display();
+            }
+        };
         let main = snap["main"].as_array().expect("blob-gallery main region");
         let items = if main.len() == 1 && main[0]["k"] == "col" {
             main[0]["c"].as_array().expect("blob-gallery col children")
