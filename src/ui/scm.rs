@@ -2206,6 +2206,7 @@ impl ScmPanel {
         &self,
         group: ChangeGroupKind,
         items: &[(usize, &ScmEntry)],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match self.view_mode {
@@ -2219,7 +2220,7 @@ impl ScmPanel {
             ScmChangesViewMode::Tree => {
                 let nodes = build_compacted_scm_tree(items);
                 let list = v_flex().flex_none().w_full().gap(px(1.));
-                self.append_tree_nodes(list, &nodes, group, 0, cx)
+                self.append_tree_nodes(list, &nodes, group, 0, window, cx)
                     .into_any_element()
             }
         }
@@ -2231,6 +2232,7 @@ impl ScmPanel {
         nodes: &[ScmTreeNode<'_>],
         group: ChangeGroupKind,
         depth: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
         let theme = cx.theme().clone();
@@ -2253,6 +2255,13 @@ impl ScmPanel {
                 } => {
                     let dir_key = format!("{group_tag}:{key}");
                     let is_collapsed = self.collapsed_dirs.contains(&dir_key);
+                    let disc = crate::ui::tree_disclosure::sample(
+                        format!("scm-dir:{dir_key}"),
+                        !is_collapsed,
+                        children.len(),
+                        window,
+                        cx,
+                    );
                     let toggle_key = dir_key.clone();
                     let indent = 6.0 + depth as f32 * 12.0;
 
@@ -2280,15 +2289,11 @@ impl ScmPanel {
                                     cx.notify();
                                 }),
                             )
-                            .child(
-                                Icon::new(if is_collapsed {
-                                    IconName::ChevronRight
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .size(px(10.))
-                                .text_color(muted),
-                            )
+                            .child(crate::ui::tree_disclosure::chevron(
+                                disc.progress,
+                                px(10.),
+                                muted,
+                            ))
                             .child(
                                 Icon::empty()
                                     .path(if is_collapsed {
@@ -2309,8 +2314,16 @@ impl ScmPanel {
                                     .child(display_name.clone()),
                             ),
                     );
-                    if !is_collapsed {
-                        out = self.append_tree_nodes(out, children, group, depth + 1, cx);
+                    if disc.show_children {
+                        let sub = v_flex().flex_none().w_full().gap(px(1.));
+                        let sub =
+                            self.append_tree_nodes(sub, children, group, depth + 1, window, cx);
+                        out = out.child(crate::ui::tree_disclosure::wrap_children(
+                            SharedString::from(format!("scm-dir-children-{dir_key}")),
+                            disc,
+                            (children.len() as f32) * 24.0,
+                            sub,
+                        ));
                     }
                 }
                 ScmTreeNode::File { idx, entry } => {
@@ -2973,6 +2986,13 @@ impl Render for ScmPanel {
             if !merge_entries.is_empty() {
                 let collapsed = self.merge_collapsed;
                 let count = merge_entries.len();
+                let disc = crate::ui::tree_disclosure::sample(
+                    "scm-group:merge",
+                    !collapsed,
+                    count,
+                    window,
+                    cx,
+                );
                 let merge_paths: Vec<RepoPath> = merge_entries
                     .iter()
                     .map(|(_, e)| RepoPath::from_bytes(e.path.as_bytes()))
@@ -3000,15 +3020,11 @@ impl Render for ScmPanel {
                             h_flex()
                                 .gap(px(4.))
                                 .items_center()
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(px(10.))
-                                    .text_color(theme.danger),
-                                )
+                                .child(crate::ui::tree_disclosure::chevron(
+                                    disc.progress,
+                                    px(10.),
+                                    theme.danger,
+                                ))
                                 .child(t(L10nKey::ScmGroupMerge)),
                         )
                         .child(
@@ -3039,11 +3055,18 @@ impl Render for ScmPanel {
                                 .child(div().child(count.to_string())),
                         ),
                 );
-                if !collapsed {
-                    body = body.child(self.render_group_entries(
+                if disc.show_children {
+                    let entries_el = self.render_group_entries(
                         ChangeGroupKind::Merge,
                         &merge_entries,
+                        window,
                         cx,
+                    );
+                    body = body.child(crate::ui::tree_disclosure::wrap_children(
+                        "scm-group-merge-children",
+                        disc,
+                        (count as f32) * 24.0,
+                        entries_el,
                     ));
                 }
             }
@@ -3052,6 +3075,13 @@ impl Render for ScmPanel {
             if !staged_entries.is_empty() {
                 let collapsed = self.staged_collapsed;
                 let count = staged_entries.len();
+                let disc = crate::ui::tree_disclosure::sample(
+                    "scm-group:staged",
+                    !collapsed,
+                    count,
+                    window,
+                    cx,
+                );
                 body = body.child(
                     h_flex()
                         .id("scm-sec-staged")
@@ -3075,15 +3105,11 @@ impl Render for ScmPanel {
                             h_flex()
                                 .gap(px(4.))
                                 .items_center()
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(px(10.))
-                                    .text_color(muted),
-                                )
+                                .child(crate::ui::tree_disclosure::chevron(
+                                    disc.progress,
+                                    px(10.),
+                                    muted,
+                                ))
                                 .child(t(L10nKey::ScmGroupStaged)),
                         )
                         .child(
@@ -3108,11 +3134,18 @@ impl Render for ScmPanel {
                                 .child(div().child(count.to_string())),
                         ),
                 );
-                if !collapsed {
-                    body = body.child(self.render_group_entries(
+                if disc.show_children {
+                    let entries_el = self.render_group_entries(
                         ChangeGroupKind::Staged,
                         &staged_entries,
+                        window,
                         cx,
+                    );
+                    body = body.child(crate::ui::tree_disclosure::wrap_children(
+                        "scm-group-staged-children",
+                        disc,
+                        (count as f32) * 24.0,
+                        entries_el,
                     ));
                 }
             }
@@ -3121,6 +3154,13 @@ impl Render for ScmPanel {
             if !tracked_changes.is_empty() {
                 let collapsed = self.changes_collapsed;
                 let count = tracked_changes.len();
+                let disc = crate::ui::tree_disclosure::sample(
+                    "scm-group:changes",
+                    !collapsed,
+                    count,
+                    window,
+                    cx,
+                );
                 let tracked_paths: Vec<RepoPath> = tracked_changes
                     .iter()
                     .map(|(_, e)| RepoPath::from_bytes(e.path.as_bytes()))
@@ -3149,15 +3189,11 @@ impl Render for ScmPanel {
                             h_flex()
                                 .gap(px(4.))
                                 .items_center()
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(px(10.))
-                                    .text_color(muted),
-                                )
+                                .child(crate::ui::tree_disclosure::chevron(
+                                    disc.progress,
+                                    px(10.),
+                                    muted,
+                                ))
                                 .child(t(L10nKey::ScmGroupChanges)),
                         )
                         .child(
@@ -3209,11 +3245,18 @@ impl Render for ScmPanel {
                                 .child(div().child(count.to_string())),
                         ),
                 );
-                if !collapsed {
-                    body = body.child(self.render_group_entries(
+                if disc.show_children {
+                    let entries_el = self.render_group_entries(
                         ChangeGroupKind::Changes,
                         &tracked_changes,
+                        window,
                         cx,
+                    );
+                    body = body.child(crate::ui::tree_disclosure::wrap_children(
+                        "scm-group-changes-children",
+                        disc,
+                        (count as f32) * 24.0,
+                        entries_el,
                     ));
                 }
             }
@@ -3222,6 +3265,13 @@ impl Render for ScmPanel {
             if !untracked_entries.is_empty() {
                 let collapsed = self.untracked_collapsed;
                 let count = untracked_entries.len();
+                let disc = crate::ui::tree_disclosure::sample(
+                    "scm-group:untracked",
+                    !collapsed,
+                    count,
+                    window,
+                    cx,
+                );
                 let untracked_paths: Vec<RepoPath> = untracked_entries
                     .iter()
                     .map(|(_, e)| RepoPath::from_bytes(e.path.as_bytes()))
@@ -3250,15 +3300,11 @@ impl Render for ScmPanel {
                             h_flex()
                                 .gap(px(4.))
                                 .items_center()
-                                .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(px(10.))
-                                    .text_color(muted),
-                                )
+                                .child(crate::ui::tree_disclosure::chevron(
+                                    disc.progress,
+                                    px(10.),
+                                    muted,
+                                ))
                                 .child(t(L10nKey::ScmGroupUntracked)),
                         )
                         .child(
@@ -3310,11 +3356,18 @@ impl Render for ScmPanel {
                                 .child(div().child(count.to_string())),
                         ),
                 );
-                if !collapsed {
-                    body = body.child(self.render_group_entries(
+                if disc.show_children {
+                    let entries_el = self.render_group_entries(
                         ChangeGroupKind::Untracked,
                         &untracked_entries,
+                        window,
                         cx,
+                    );
+                    body = body.child(crate::ui::tree_disclosure::wrap_children(
+                        "scm-group-untracked-children",
+                        disc,
+                        (count as f32) * 24.0,
+                        entries_el,
                     ));
                 }
             }

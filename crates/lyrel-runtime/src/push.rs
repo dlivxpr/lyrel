@@ -814,44 +814,64 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             reply = Some(Control::HostBlocks(runtime.host_blocks()));
                         }
                         Command::Workspace(request) => {
-                            reply = Some(
-                                match runtime
-                                    .workspaces
-                                    .lock()
-                                    .unwrap()
-                                    .handle(request, &runtime.agent)
-                                {
-                                    Ok(response) => {
-                                        if matches!(
-                                            &response,
-                                            WorkspaceResponse::Receipt { receipt }
-                                                if receipt.outcome == ReceiptOutcome::Applied
-                                        ) {
-                                            runtime.workspace_seq.fetch_add(1, Ordering::Release);
+                            if runtime.stopping.load(Ordering::Acquire)
+                                || runtime.transferred.load(Ordering::Acquire)
+                            {
+                                reply = Some(Control::Reply(Runtime::error(
+                                    "DrainingRuntime",
+                                    "Only its original bare SSH terminals are available on this Runtime",
+                                )));
+                            } else {
+                                reply = Some(
+                                    match runtime
+                                        .workspaces
+                                        .lock()
+                                        .unwrap()
+                                        .handle(request, &runtime.agent)
+                                    {
+                                        Ok(response) => {
+                                            if matches!(
+                                                &response,
+                                                WorkspaceResponse::Receipt { receipt }
+                                                    if receipt.outcome == ReceiptOutcome::Applied
+                                            ) {
+                                                runtime
+                                                    .workspace_seq
+                                                    .fetch_add(1, Ordering::Release);
+                                            }
+                                            Control::Workspace(response)
                                         }
-                                        Control::Workspace(response)
-                                    }
-                                    Err(error) => Control::Reply(Runtime::error(
-                                        "WorkspaceOperationFailed",
-                                        format!("{error:#}"),
-                                    )),
-                                },
-                            );
+                                        Err(error) => Control::Reply(Runtime::error(
+                                            "WorkspaceOperationFailed",
+                                            format!("{error:#}"),
+                                        )),
+                                    },
+                                );
+                            }
                         }
                         Command::Agent(request) => {
-                            reply = Some(
-                                match crate::agent::handle_agent_request(
-                                    runtime,
-                                    id,
-                                    view.as_ref(),
-                                    request,
-                                ) {
-                                    Ok(response) => Control::Agent(response),
-                                    Err((code, message)) => {
-                                        Control::Reply(Runtime::error(code, message))
-                                    }
-                                },
-                            );
+                            if runtime.stopping.load(Ordering::Acquire)
+                                || runtime.transferred.load(Ordering::Acquire)
+                            {
+                                reply = Some(Control::Reply(Runtime::error(
+                                    "DrainingRuntime",
+                                    "Only its original bare SSH terminals are available on this Runtime",
+                                )));
+                            } else {
+                                reply = Some(
+                                    match crate::agent::handle_agent_request(
+                                        runtime,
+                                        id,
+                                        view.as_ref(),
+                                        request,
+                                    ) {
+                                        Ok(response) => Control::Agent(response),
+                                        Err((code, message)) => {
+                                            Control::Reply(Runtime::error(code, message))
+                                        }
+                                    },
+                                );
+                            }
                         }
                         Command::ReadSurfaceSnapshot { surface_id } => {
                             let requested = (|| {
@@ -910,14 +930,23 @@ fn serve(runtime: &Arc<Runtime>, id: Uuid, view: &mut Option<View>, wire: &mut M
                             });
                         }
                         Command::ApplyPatch(request) => {
-                            let attached = view.as_ref().map(|v| v.terminal);
-                            reply = Some(match runtime.apply_patch(id, attached, request) {
-                                Ok(result) => Control::PatchApplied(result),
-                                Err(error) => Control::Reply(Runtime::error(
-                                    "PatchApplyFailed",
-                                    format!("{error:#}"),
-                                )),
-                            });
+                            if runtime.stopping.load(Ordering::Acquire)
+                                || runtime.transferred.load(Ordering::Acquire)
+                            {
+                                reply = Some(Control::Reply(Runtime::error(
+                                    "DrainingRuntime",
+                                    "Only its original bare SSH terminals are available on this Runtime",
+                                )));
+                            } else {
+                                let attached = view.as_ref().map(|v| v.terminal);
+                                reply = Some(match runtime.apply_patch(id, attached, request) {
+                                    Ok(result) => Control::PatchApplied(result),
+                                    Err(error) => Control::Reply(Runtime::error(
+                                        "PatchApplyFailed",
+                                        format!("{error:#}"),
+                                    )),
+                                });
+                            }
                         }
                         Command::BulkCredit { received } => {
                             if bytes_download

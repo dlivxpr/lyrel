@@ -4,8 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gpui_kit::TestSupportExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Icon, Root, Sizable as _, TitleBar, h_flex};
+use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, Global,
     KeyDownEvent, Render, TitlebarOptions, Window, WindowBounds, WindowDecorations, WindowOptions,
@@ -51,28 +50,6 @@ impl Focusable for SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_rem_size(px(cx.global::<Config>().ui_font_size));
-        let theme = cx.theme();
-        let close_btn = Button::new("settings-window-close")
-            .ghost()
-            .xsmall()
-            .icon(
-                Icon::empty()
-                    .path("icons/settings/close.svg")
-                    .size(px(14.))
-                    .text_color(theme.muted_foreground),
-            )
-            .accessibility_label(t(L10nKey::TabContextCloseTab))
-            .on_click(|_, window, _| {
-                window.remove_window();
-            });
-
-        let drag_bar = crate::ui::window_chrome::window_move_gesture(
-            h_flex().id("settings-window-drag-bar").flex_1().h(px(36.)),
-            "settings-window-drag-bar",
-            window,
-            cx,
-        );
-
         div()
             .id("settings-window-root")
             .test_support()
@@ -86,7 +63,9 @@ impl Render for SettingsWindow {
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    window.remove_window();
+                    if !this.view.update(cx, |v, cx| v.handle_escape(window, cx)) {
+                        window.remove_window();
+                    }
                     cx.stop_propagation();
                 } else if (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
                     && event.keystroke.key.eq_ignore_ascii_case("f")
@@ -96,19 +75,6 @@ impl Render for SettingsWindow {
                 }
             }))
             .child(self.view.clone())
-            .child(
-                h_flex()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(36.))
-                    .pr_2()
-                    .items_center()
-                    .justify_between()
-                    .child(drag_bar)
-                    .child(div().occlude().child(close_btn)),
-            )
     }
 }
 

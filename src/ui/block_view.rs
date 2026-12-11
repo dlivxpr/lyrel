@@ -3512,11 +3512,15 @@ impl RoamingWorkspace {
     ) {
         match event {
             RoamingEvent::Hydrated(layout) => {
+                self.roaming_notice = None;
                 self.apply_remote_layout(layout, window, cx);
             }
             RoamingEvent::Updated(layout) => {
+                self.roaming_notice = None;
                 if layout.layout_rev >= self.layout.layout_rev {
                     self.apply_remote_layout(layout, window, cx);
+                } else {
+                    cx.notify();
                 }
             }
             RoamingEvent::Resynced {
@@ -5173,6 +5177,9 @@ impl Render for RoamingWorkspace {
                     .top_3()
                     .left_1_2()
                     .mx_auto()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .px_3()
                     .py_1()
                     .rounded_full()
@@ -5180,6 +5187,19 @@ impl Render for RoamingWorkspace {
                     .text_xs()
                     .text_color(theme.secondary_foreground)
                     .child(notice.clone())
+                    .child(
+                        div()
+                            .id("roaming-notice-dismiss")
+                            .cursor_pointer()
+                            .px_1()
+                            .rounded_sm()
+                            .hover(|s| s.bg(theme.muted.opacity(0.4)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.roaming_notice = None;
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
             }))
             .into_any_element()
     }
@@ -5939,7 +5959,24 @@ mod tests {
             assert_eq!(this.layout().layout_rev, 7, "authoritative layout applies");
         });
 
-        // A clean resync clears the notice again.
+        // A subsequent healthy layout update clears the transient notice.
+        let mut next_layout = layout.clone();
+        next_layout.layout_rev = 8;
+        ws.update_in(cx, |this, window, cx| {
+            this.handle_roaming_event(RoamingEvent::Updated(next_layout), window, cx);
+        });
+        ws.read_with(cx, |this, _| {
+            assert_eq!(this.roaming_notice(), None);
+            assert_eq!(this.layout().layout_rev, 8);
+        });
+
+        // Re-set via Error and verify a clean resync clears it too.
+        ws.update_in(cx, |this, window, cx| {
+            this.handle_roaming_event(RoamingEvent::Error("boom".into()), window, cx);
+        });
+        ws.read_with(cx, |this, _| {
+            assert_eq!(this.roaming_notice(), Some("boom"));
+        });
         ws.update_in(cx, |this, window, cx| {
             this.handle_roaming_event(
                 RoamingEvent::Resynced {

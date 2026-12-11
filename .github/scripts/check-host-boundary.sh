@@ -74,6 +74,15 @@ crates/lyrel-ui-base/src/notification_history.rs|std::fs::create_dir_all
 # sees the file, only the resulting auth.
 src/ui/ssh_prompt.rs|std::fs::read
 src/ui/ssh_connect.rs|std::fs::read
+src/ui/settings/ssh.rs|std::fs::metadata(p)
+src/ui/settings/ssh.rs|std::fs::read(&path)
+src/ui/settings/ssh.rs|std::fs::read(expand_tilde(key_path))
+
+# Opening the app-owned local themes folder (`presets::themes_dir()`) and
+# persisting app-owned statistics settings (`config_dir_path()/statistics-settings.json`)
+# strictly target this machine's local config dir, never a workspace path.
+src/ui/settings/appearance.rs|std::fs::create_dir_all(&dir)
+src/ui/settings/statistics.rs|std::fs::read(&path)
 
 # Desktop SSH client config starts at the local ~/.ssh/config; Include paths
 # resolve relative to those client files, never to a workspace or remote home.

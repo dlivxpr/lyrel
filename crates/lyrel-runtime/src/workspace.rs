@@ -336,6 +336,9 @@ impl Workspaces {
     }
 
     fn mutate(&mut self, mutation: WorkspaceMutation) -> Result<OpReceipt> {
+        if self.pending.stop.load(Ordering::Acquire) {
+            anyhow::bail!("workspace persistence writer is shut down");
+        }
         let workspace_id = mutation.workspace_id;
         let op_id = mutation.op_id;
         let coalesce = matches!(mutation.operation, WorkspaceOp::ResizeSplit { .. });
@@ -685,4 +688,39 @@ fn spawn_persistence_writer(
             }
         })
         .expect("spawn workspace persistence writer")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lyrel_wire::workspace::{Axis, Block, UnknownBlock};
+
+    #[test]
+    fn mutate_after_shutdown_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = Workspaces::load(dir.path()).unwrap();
+        workspaces.shutdown();
+
+        let err = workspaces
+            .mutate(WorkspaceMutation {
+                workspace_id: Uuid::new_v4(),
+                op_id: Uuid::new_v4(),
+                expected_layout_rev: 0,
+                operation: WorkspaceOp::SplitBlock {
+                    anchor: None,
+                    new_block_id: Uuid::new_v4(),
+                    block: Block::Unknown(UnknownBlock {
+                        kind: "core.unknown".into(),
+                        raw_payload: "{}".into(),
+                    }),
+                    axis: Axis::Horizontal,
+                    first: false,
+                },
+            })
+            .expect_err("mutating after shutdown must fail");
+        assert!(
+            format!("{err:#}").contains("shut down"),
+            "unexpected error: {err:#}"
+        );
+    }
 }

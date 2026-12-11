@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
@@ -13,6 +12,7 @@ use gpui_kit::{
     Anchor, AnyElement, App, Entity, FontWeight, MouseButton, SharedString, Window, div,
     prelude::*, px, rems,
 };
+use gpui_kit::{AnimationExt as _, TestSupportExt as _};
 use lyrel_foundation::core::config::{RightPanelTab, ToolbarVisibility};
 use lyrel_foundation::host::lyrel_usage::LyrelUsageState;
 use lyrel_foundation::host::procs::PortEntry;
@@ -251,7 +251,8 @@ pub(crate) fn render_right_panel<F, R>(
     active_tab: RightPanelTab,
     scm_change_count: usize,
     body: AnyElement,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
     on_command: F,
     on_resize_start: R,
 ) -> AnyElement
@@ -259,7 +260,7 @@ where
     F: Fn(RightPanelCommand, &mut Window, &mut App) + 'static,
     R: Fn(f32, &mut Window, &mut App) + 'static,
 {
-    let theme = cx.theme();
+    let theme = cx.theme().clone();
     let toolbar = cx
         .try_global::<Config>()
         .map(|c| c.toolbar)
@@ -299,6 +300,15 @@ where
         let can_left = slot_ix > 0;
         let can_right = slot_ix + 1 < visible_open.len();
 
+        let active_alpha = gpui_kit::base::transition(
+            format!("right-panel-tool-pill:{}", tab as usize),
+            if is_active { 1.0_f32 } else { 0.0_f32 },
+            crate::ui::motion::transition(crate::ui::motion::TRANSITION_MS, cx),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
         let pill = h_flex()
             .id(tool_tab_id(tab))
             .group(grp_name.clone())
@@ -311,8 +321,8 @@ where
             .items_center()
             .rounded(px(5.))
             .cursor_pointer()
-            .bg(if is_active {
-                selected_bg
+            .bg(if active_alpha > 0.005 {
+                selected_bg.opacity(selected_bg.a * active_alpha)
             } else {
                 theme.transparent
             })
@@ -361,7 +371,11 @@ where
                     .justify_center()
                     .opacity(if is_active { 0.85 } else { 0.0 })
                     .group_hover(grp_name, |s| s.opacity(1.0))
-                    .hover(move |s| s.bg(theme.muted).text_color(theme.foreground))
+                    .hover({
+                        let close_bg = theme.muted;
+                        let close_fg = theme.foreground;
+                        move |s| s.bg(close_bg).text_color(close_fg)
+                    })
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cmd_close(RightPanelCommand::CloseTab(tab), window, cx);
                         cx.stop_propagation();
@@ -450,6 +464,28 @@ where
             cx.stop_propagation();
         });
 
+    let body_slot: AnyElement = {
+        let base = div()
+            .id(("right-panel-body", shown_active as usize))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(body);
+        if crate::ui::motion::is_reduced(cx) || shown_active == RightPanelTab::Browser {
+            base.into_any_element()
+        } else {
+            let offset = crate::ui::motion::rem_px(crate::ui::motion::CONTEXT_NUDGE, window);
+            base.with_animation(
+                ("right-panel-tool-switch", shown_active as usize),
+                crate::ui::motion::entrance(cx),
+                move |el, delta| el.opacity(delta).mt(offset * (1.0 - delta)),
+            )
+            .into_any_element()
+        }
+    };
+
     div()
         .id("shell-region-right-panel")
         .test_support()
@@ -463,15 +499,7 @@ where
         .flex()
         .flex_col()
         .child(header)
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(body),
-        )
+        .child(body_slot)
         .child(resize_handle)
         .into_any_element()
 }
@@ -1046,10 +1074,11 @@ pub(crate) fn render_info_tab(
 pub(crate) fn render_monitor_tab(
     snapshot: &MetricsSnapshot,
     ui: &MonitorUiState,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
     on_action: impl Fn(MonitorAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let theme = cx.theme();
+    let theme = cx.theme().clone();
     let on_action = Rc::new(on_action);
     let cpu_pct = snapshot.cpu_percent.unwrap_or(0.0);
     let ram_used = snapshot.ram_used_bytes.unwrap_or(0);
@@ -1486,7 +1515,14 @@ pub(crate) fn render_monitor_tab(
                 ))
                 .child(disk_card),
         )
-        .child(
+        .child({
+            let lyrel_disc = crate::ui::tree_disclosure::sample(
+                "monitor-lyrel-tree",
+                ui.lyrel_expanded,
+                lyrel_proc_rows.len(),
+                window,
+                cx,
+            );
             v_flex()
                 .flex_none()
                 .w_full()
@@ -1508,16 +1544,11 @@ pub(crate) fn render_monitor_tab(
                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                             cb_lyrel(MonitorAction::ToggleLyrelExpanded, w, cx);
                         })
-                        .child(
-                            Icon::empty()
-                                .path(if ui.lyrel_expanded {
-                                    "icons/chevron-down.svg"
-                                } else {
-                                    "icons/chevron-right.svg"
-                                })
-                                .size(px(11.))
-                                .text_color(theme.muted_foreground),
-                        )
+                        .child(crate::ui::tree_disclosure::chevron(
+                            lyrel_disc.progress,
+                            px(11.),
+                            theme.muted_foreground,
+                        ))
                         .child(
                             div()
                                 .font_weight(FontWeight::MEDIUM)
@@ -1548,7 +1579,7 @@ pub(crate) fn render_monitor_tab(
                                 }),
                         ),
                 )
-                .when(ui.lyrel_expanded, |card| {
+                .when(lyrel_disc.show_children, |card| {
                     let mut breakdown = v_flex()
                         .px_3()
                         .py_1p5()
@@ -1567,9 +1598,15 @@ pub(crate) fn render_monitor_tab(
                                 .child(format!("{c:.1}% · {} MB", r / (1024 * 1024))),
                         );
                     }
-                    card.child(breakdown)
-                }),
-        )
+                    let natural_h = (lyrel_proc_rows.len() as f32) * 20.0 + 14.0;
+                    card.child(crate::ui::tree_disclosure::wrap_children(
+                        "monitor-lyrel-children",
+                        lyrel_disc,
+                        natural_h,
+                        breakdown,
+                    ))
+                })
+        })
         .child(
             v_flex()
                 .flex_none()
@@ -2037,6 +2074,7 @@ pub(crate) enum ParkedDeckAction {
 /// button (matching `main`'s `parked_deck.rs` placement and interaction).
 pub(crate) fn render_parked_deck_overlay(
     items: &[ParkedPaneItem],
+    window: &Window,
     cx: &App,
     on_action: impl Fn(ParkedDeckAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -2157,6 +2195,18 @@ pub(crate) fn render_parked_deck_overlay(
         )
         .child(cards);
 
+    let animated_deck: AnyElement = if crate::ui::motion::is_reduced(cx) {
+        deck.into_any_element()
+    } else {
+        let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+        deck.with_animation(
+            "parked-deck-enter",
+            crate::ui::motion::entrance(cx),
+            move |el, delta| el.opacity(delta).mt(-offset * (1.0 - delta)),
+        )
+        .into_any_element()
+    };
+
     div()
         .id("parked-deck-backdrop")
         .absolute()
@@ -2168,6 +2218,6 @@ pub(crate) fn render_parked_deck_overlay(
         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
             on_backdrop(ParkedDeckAction::Dismiss, w, cx);
         })
-        .child(deck)
+        .child(animated_deck)
         .into_any_element()
 }

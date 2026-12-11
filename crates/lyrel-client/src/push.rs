@@ -228,12 +228,9 @@ impl PushClient {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire.send(
-            CONTROL,
-            &Command::ReadSurfaceSnapshot {
-                surface_id: surface_id.clone(),
-            },
-        )?;
+        self.request_send(&Command::ReadSurfaceSnapshot {
+            surface_id: surface_id.clone(),
+        })?;
         let header = match self.control()? {
             Control::SurfaceSnapshot {
                 surface_id: got,
@@ -264,6 +261,7 @@ impl PushClient {
             }
         }
         self.bytes_download = None;
+        self.poison();
         bail!("surface snapshot bulk transfer timed out")
     }
 
@@ -272,12 +270,9 @@ impl PushClient {
         if self.download.is_some() || self.bytes_download.is_some() {
             bail!("another bulk download is already active");
         }
-        self.wire.send(
-            CONTROL,
-            &Command::ReadBlob {
-                blob_id: blob_id.clone(),
-            },
-        )?;
+        self.request_send(&Command::ReadBlob {
+            blob_id: blob_id.clone(),
+        })?;
         let header = match self.control()? {
             Control::Blob {
                 blob_id: got,
@@ -308,6 +303,7 @@ impl PushClient {
             }
         }
         self.bytes_download = None;
+        self.poison();
         bail!("blob bulk transfer timed out")
     }
 
@@ -361,6 +357,7 @@ impl PushClient {
             }
         }
         self.bytes_download = None;
+        self.poison();
         bail!("host RPC bulk transfer timed out")
     }
 
@@ -425,12 +422,9 @@ impl PushClient {
     }
 
     pub fn api_describe(&mut self, method: impl Into<String>) -> Result<Option<MethodDescriptor>> {
-        self.wire.send(
-            CONTROL,
-            &Command::ApiDescribe {
-                method: method.into(),
-            },
-        )?;
+        self.request_send(&Command::ApiDescribe {
+            method: method.into(),
+        })?;
         match self.control()? {
             Control::ApiDescribe(descriptor) => Ok(descriptor),
             Control::Reply(response) => {
@@ -490,8 +484,7 @@ impl PushClient {
 
     /// Subscribe to live workspace-level layout events (v4+, decoupled from per-terminal journals).
     pub fn subscribe_workspace(&mut self, workspace_id: WorkspaceId) -> Result<WorkspaceLayout> {
-        self.wire
-            .send(CONTROL, &Command::SubscribeWorkspace { workspace_id })?;
+        self.request_send(&Command::SubscribeWorkspace { workspace_id })?;
         match self.control()? {
             Control::WorkspaceSubscribed {
                 workspace_id: got,
@@ -507,8 +500,7 @@ impl PushClient {
 
     /// Unsubscribe from live workspace-level layout events (v4+).
     pub fn unsubscribe_workspace(&mut self, workspace_id: WorkspaceId) -> Result<()> {
-        self.wire
-            .send(CONTROL, &Command::UnsubscribeWorkspace { workspace_id })?;
+        self.request_send(&Command::UnsubscribeWorkspace { workspace_id })?;
         match self.control()? {
             Control::WorkspaceUnsubscribed { workspace_id: got } if got == workspace_id => Ok(()),
             Control::Reply(response) => {
@@ -568,14 +560,11 @@ impl PushClient {
         workspace: Option<WorkspaceId>,
         machine: Option<String>,
     ) -> Result<bool> {
-        self.wire.send(
-            CONTROL,
-            &Command::GuiOpen {
-                path,
-                workspace,
-                machine,
-            },
-        )?;
+        self.request_send(&Command::GuiOpen {
+            path,
+            workspace,
+            machine,
+        })?;
         match self.control()? {
             Control::AppEventDelivered { delivered } => Ok(delivered),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -594,14 +583,11 @@ impl PushClient {
         block: Option<BlockId>,
         url: impl Into<String>,
     ) -> Result<bool> {
-        self.wire.send(
-            CONTROL,
-            &Command::BrowserOpen {
-                workspace,
-                block,
-                url: url.into(),
-            },
-        )?;
+        self.request_send(&Command::BrowserOpen {
+            workspace,
+            block,
+            url: url.into(),
+        })?;
         match self.control()? {
             Control::AppEventDelivered { delivered } => Ok(delivered),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -621,15 +607,12 @@ impl PushClient {
         url: impl Into<String>,
         file: Option<String>,
     ) -> Result<bool> {
-        self.wire.send(
-            CONTROL,
-            &Command::Preview {
-                workspace,
-                block,
-                url: url.into(),
-                file,
-            },
-        )?;
+        self.request_send(&Command::Preview {
+            workspace,
+            block,
+            url: url.into(),
+            file,
+        })?;
         match self.control()? {
             Control::AppEventDelivered { delivered } => Ok(delivered),
             Control::Error { code, message } => bail!("{code}: {message}"),
@@ -652,6 +635,19 @@ impl PushClient {
                 bail!("expected RuntimeStatus reply")
             }
             _ => bail!("expected RuntimeStatus reply"),
+        }
+    }
+
+    /// Gracefully shut down the connected `lyrel-runtime` process.
+    ///
+    /// Reuses the existing `ClientRequest::Shutdown` control operation so the
+    /// runtime closes active terminals, flushes `ClientResponse::Done`, sets
+    /// its `stopping` flag, removes `push-endpoint`, drains workspace
+    /// persistence, and exits cleanly.
+    pub fn shutdown_runtime(&mut self) -> Result<()> {
+        match self.request(ClientRequest::Shutdown)? {
+            ClientResponse::Done => Ok(()),
+            other => bail!("expected Done reply for runtime shutdown, got {other:?}"),
         }
     }
 
@@ -887,12 +883,9 @@ impl PushClient {
     }
 
     pub fn restrict_scopes(&mut self, scopes: &[PermissionScope]) -> Result<Vec<PermissionScope>> {
-        self.wire.send(
-            CONTROL,
-            &Command::RestrictScopes {
-                scopes: scopes.to_vec(),
-            },
-        )?;
+        self.request_send(&Command::RestrictScopes {
+            scopes: scopes.to_vec(),
+        })?;
         match self.control()? {
             Control::ScopesRestricted { scopes } => Ok(scopes),
             Control::Reply(response) => {
@@ -1021,14 +1014,11 @@ impl PushClient {
         viewport: Size,
         resume: Option<EventCursor>,
     ) -> Result<Attachment> {
-        self.wire.send(
-            CONTROL,
-            &Command::Attach {
-                terminal,
-                viewport,
-                resume,
-            },
-        )?;
+        self.request_send(&Command::Attach {
+            terminal,
+            viewport,
+            resume,
+        })?;
         match self.control()? {
             Control::Attached(info) => {
                 self.confirmed_event = Some(info.cursor);
@@ -1106,8 +1096,7 @@ impl PushClient {
             let bytes = self.pending_input.pop_front().unwrap();
             deficit -= cost;
             self.pending_input_bytes -= bytes.len();
-            self.wire
-                .send(CONTROL, &Command::Request(ClientRequest::Input(bytes)))?;
+            self.request_send(&Command::Request(ClientRequest::Input(bytes)))?;
             self.input_requests += 1;
         }
         Ok(if self.pending_input.is_empty() {
@@ -1128,15 +1117,12 @@ impl PushClient {
         if candidate.len > MAX_STREAMED_FILE as u64 || self.upload.is_some() {
             bail!("Streamed save exceeds the limit or another save is active");
         }
-        self.wire.send(
-            CONTROL,
-            &Command::StartSave {
-                id,
-                target,
-                baseline,
-                candidate,
-            },
-        )?;
+        self.request_send(&Command::StartSave {
+            id,
+            target,
+            baseline,
+            candidate,
+        })?;
         self.upload = Some(Upload {
             id,
             source: Box::new(source),
@@ -1164,8 +1150,11 @@ impl PushClient {
             return Ok(false);
         }
         if upload.sent == upload.length {
-            self.wire.send(CONTROL, &Command::FinishSave(upload.id))?;
-            upload.finished = true;
+            let id = upload.id;
+            self.request_send(&Command::FinishSave(id))?;
+            if let Some(upload) = self.upload.as_mut() {
+                upload.finished = true;
+            }
             return Ok(true);
         }
         let size = (upload.length - upload.sent).min(FRAGMENT_BYTES as u64) as usize;
@@ -1366,7 +1355,7 @@ impl PushClient {
         if self.download.is_some() {
             return Ok(false);
         }
-        self.wire.send(CONTROL, &Command::ReadImage(image))?;
+        self.request_send(&Command::ReadImage(image))?;
         self.download = Some(Download {
             image,
             header: None,
@@ -1411,8 +1400,7 @@ impl PushClient {
             return Ok(None);
         }
         let (_challenge, proof) = crate::image_mapping::proof()?;
-        self.wire
-            .send(CONTROL, &Command::OfferMapping { image, proof })?;
+        self.request_send(&Command::OfferMapping { image, proof })?;
         match self.control()? {
             Control::Mapping(offer) => Ok(offer),
             _ => bail!("expected a terminal image mapping offer"),
@@ -1424,7 +1412,7 @@ impl PushClient {
         &mut self,
         offer: lyrel_wire::push::MapOffer,
     ) -> Result<Option<crate::ImageMapping>> {
-        self.wire.send(CONTROL, &Command::AcceptMapping(offer.id))?;
+        self.request_send(&Command::AcceptMapping(offer.id))?;
         match self.control()? {
             Control::MappingAccepted { id, file } if id == offer.id => {
                 let Some(file) = file else {
@@ -1433,7 +1421,7 @@ impl PushClient {
                 match crate::ImageMapping::open(offer, file) {
                     Ok(mapping) => Ok(Some(mapping)),
                     Err(error) => {
-                        self.wire.send(CONTROL, &Command::Unmap(id))?;
+                        self.request_send(&Command::Unmap(id))?;
                         Err(error)
                     }
                 }
@@ -1446,7 +1434,7 @@ impl PushClient {
     pub fn release_mapping(&mut self, mapping: crate::ImageMapping) -> Result<()> {
         let id = mapping.lease;
         drop(mapping);
-        Ok(self.wire.send(CONTROL, &Command::Unmap(id))?)
+        self.request_send(&Command::Unmap(id))
     }
 
     pub fn resource(
@@ -1574,6 +1562,11 @@ impl PushClient {
         }))
     }
 
+    fn poison(&mut self) {
+        self.poisoned = true;
+        let _ = self.wire.close();
+    }
+
     /// Send a CONTROL request frame, refusing to write anything on a poisoned
     /// connection so reuse fails with the poisoned error rather than a bare
     /// broken-pipe write failure.
@@ -1619,8 +1612,7 @@ impl PushClient {
         // CONTROL frames carry no request IDs: after a timed-out reply the
         // stream is permanently misaligned, so poison this client and drop the
         // socket instead of letting the next call read a stale late frame.
-        self.poisoned = true;
-        let _ = self.wire.close();
+        self.poison();
         bail!("terminal control reply timed out")
     }
 }
@@ -1740,6 +1732,15 @@ mod tests {
             "poisoned refusal must fail fast, took {:?}",
             started.elapsed()
         );
+        // Every CONTROL helper must honor the poisoned circuit breaker too.
+        let desc_err = client
+            .api_describe("workspace.snapshot")
+            .expect_err("api_describe must refuse poisoned client");
+        assert!(format!("{desc_err:#}").contains("poisoned"));
+        let sub_err = client
+            .subscribe_workspace(uuid::Uuid::new_v4())
+            .expect_err("subscribe_workspace must refuse poisoned client");
+        assert!(format!("{sub_err:#}").contains("poisoned"));
     }
 
     /// Drive `agent_wait` against a scripted server: every slice must respect

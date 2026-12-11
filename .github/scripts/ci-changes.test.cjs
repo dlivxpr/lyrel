@@ -745,4 +745,14 @@ test('anti-rot: classifier hardcoded paths exist in repo and dynamic DAG covers 
   assert.deepEqual(Object.keys(reverseDeps).sort(), memberNames);
   assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel'));
   assert.ok(reverseDeps['lyrel-runtime'].includes('lyrel-host'));
+
+  const { selectPackages } = require(script);
+  const sqliteSelection = selectPackages(['crates/lyrel-sqlite/src/lib.rs'], {
+    allowNarrow: true,
+    reverseDeps,
+  });
+  assert.ok(
+    sqliteSelection.linux_packages.includes('-p lyrel-sqlite'),
+    `expected lyrel-sqlite in linux_packages, got: ${sqliteSelection.linux_packages}`,
+  );
 });

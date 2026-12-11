@@ -5,6 +5,7 @@
 //! - Customize worktree folder name & new branch name (with live path preview)
 //! - Select optional auto-launch CLI Agent (`CLIAgent`) or plain shell
 
+use gpui_kit::AnimationExt as _;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -158,6 +159,7 @@ impl WorktreePromptModal {
 
     pub(crate) fn render(
         &self,
+        window: &Window,
         cx: &App,
         on_action: impl Fn(WorktreePromptAction, &mut Window, &mut App) + 'static,
     ) -> AnyElement {
@@ -291,8 +293,8 @@ impl WorktreePromptModal {
                 cx.stop_propagation();
                 cb_backdrop(WorktreePromptAction::Cancel, window, cx);
             })
-            .child(
-                v_flex()
+            .child({
+                let card = v_flex()
                     .id("worktree-prompt-modal")
                     .w(px(480.))
                     .max_w(px(540.))
@@ -418,8 +420,19 @@ impl WorktreePromptModal {
                                         cb_submit(WorktreePromptAction::Submit, window, cx);
                                     }),
                             ),
-                    ),
-            )
+                    );
+                if crate::ui::motion::is_reduced(cx) {
+                    card.into_any_element()
+                } else {
+                    let offset = crate::ui::motion::rem_px(crate::ui::motion::FLOAT_OFFSET, window);
+                    card.with_animation(
+                        "worktree-prompt-enter",
+                        crate::ui::motion::entrance(cx),
+                        move |el, delta| el.opacity(delta).mt(offset * (1.0 - delta)),
+                    )
+                    .into_any_element()
+                }
+            })
             .into_any_element()
     }
 }

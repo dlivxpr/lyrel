@@ -368,7 +368,7 @@ pub enum Command {
     // makes a new place for a command, `exec` uses one that already exists.
     // Not a flag on `run` — that verb execs an argv in a fresh pty, while this
     // types a line into a shell that is already sitting at its prompt, and
-    // none of `run`'s flags (`--keep`, `--cwd`, `--ws`) mean anything here.
+    // none of `run`'s flags (`--keep`, `--cwd`) mean anything here.
     #[command(
         about = "Run a command line in an existing Block's shell, wait for its prompt to \
                  come back, print what the command printed, and exit with its exit code",
@@ -381,7 +381,7 @@ pub enum Command {
                       marks yet) is refused rather than waited on, and so is a pane that is not \
                       at a prompt. The output is what the pane printed between the command \
                       starting and the prompt coming back, replayed through a terminal to \
-                      plain grid text — or as raw bytes with `--raw`.\n\n\
+                      plain grid text.\n\n\
                       A line the shell never runs — an unclosed quote waiting on a continuation \
                       prompt — has no end to wait for; pass --timeout in anything unattended. \
                       On timeout the wait stops with exit code 124 and the command is left \
@@ -534,14 +534,6 @@ pub struct RunArgs {
 
     #[arg(
         long,
-        value_name = "WORKSPACE",
-        help = "Sets the pane's LYREL_WS and, with --keep, the workspace the kept pane is \
-                filed into; defaults to $LYREL_WS inside a lyrel shell"
-    )]
-    pub ws: Option<String>,
-
-    #[arg(
-        long,
         num_args = 0..=1,
         default_missing_value = "true",
         default_value_t = false,
@@ -585,19 +577,6 @@ pub struct ExecArgs {
                 running in the pane"
     )]
     pub timeout: Option<u64>,
-
-    // Text is the default here, unlike `capture`: what a caller of this verb
-    // wants is the answer, and the raw bytes between the marks are not only
-    // the command's — zsh draws its PROMPT_SP (the `%` that marks a missing
-    // newline, then a row of spaces and a CR) *before* its precmd hooks run,
-    // so before the `D` mark. Replayed through a grid that erases itself, as
-    // it does on screen; left raw it is a line of noise after every command.
-    #[arg(
-        long,
-        help = "Print the output as the pane received it, escapes intact, instead of \
-                replaying it through a terminal to text (the `capture` default)"
-    )]
-    pub raw: bool,
 
     #[arg(
         long,
@@ -661,16 +640,6 @@ pub struct SplitArgs {
                 5000 = an even 50/50 split)"
     )]
     pub ratio: u64,
-
-    #[arg(
-        long,
-        num_args = 0..=1,
-        default_missing_value = "true",
-        default_value_t = false,
-        action = clap::ArgAction::Set,
-        help = "Move keyboard focus to the new pane in an attached GUI (default: false)"
-    )]
-    pub focus: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1874,7 +1843,6 @@ mod tests {
             Some("9b7b2412-4d1c-4f98-b1a6-3ad6a6a0b001")
         );
         assert_eq!(args.timeout, Some(5));
-        assert!(!args.raw, "after `--` a flag belongs to the command");
         assert_eq!(args.cmd, ["make", "--raw"]);
 
         let Some(Command::Exec(args)) = parse(&["lyrel", "exec", "--", "ls"]).command else {
