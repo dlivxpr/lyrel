@@ -13,6 +13,11 @@ pub fn translate_zh(key: L10nKey) -> Option<&'static str> {
             "未恢复已保存的历史画面：此服务端（版本 {build}，协议 v{protocol}）不支持历史恢复；请更新 lyrel-runtime"
         }
         L10nKey::TerminalReturnLive => "↓ {rows} 行 · 回到实时输出",
+        L10nKey::TspFlowExpand => "展开",
+        L10nKey::TspFlowCollapse => "折叠",
+        L10nKey::TspFlowExpandAll => "全部展开",
+        L10nKey::TspFlowCollapseAll => "全部折叠",
+        L10nKey::TspFlowClearClosed => "清除已关闭",
         L10nKey::NotificationInbox => "通知",
         L10nKey::NotificationClearHistory => "清空通知历史",
         L10nKey::NotificationScope => {

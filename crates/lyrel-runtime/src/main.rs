@@ -494,7 +494,9 @@ impl Runtime {
             && let Ok(handle) = self.terminal(view.terminal)
         {
             let mut terminal = handle.lock().unwrap();
-            terminal.tsp.detach_window(client);
+            for ev in terminal.tsp.detach_window(client) {
+                let _ = terminal.write_pty_bytes(&ev);
+            }
             if terminal.controller == Some(client) {
                 terminal.set_controller(None);
             }

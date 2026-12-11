@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::text::{MarkdownNode, TextView, TextViewStyle, markdown_ast};
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
@@ -64,7 +64,6 @@ const FILES_FOLD_AT: usize = 10;
 const COMMENTS_FOLD_AT: usize = 8;
 const COMMENTS_KEPT_LATEST: usize = 4;
 const PREFETCH_PR_LIMIT: usize = 8;
-const UNSAFE_MARKDOWN_BLOCK: &str = "lyrel-github-unsafe-block";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum GitHubUiStateFilter {
@@ -3301,23 +3300,11 @@ fn panel_markdown_style() -> TextViewStyle {
     }
 }
 
-fn markdown_ast_is_safe(node: &markdown_ast::Node) -> bool {
-    use markdown_ast::Node;
-    let safe_here = match node {
-        Node::Image(img) => markdown::is_github_hosted(&img.url),
-        Node::ImageReference(_) => false,
-        Node::Link(link) => markdown::is_safe_target(&link.url),
-        Node::Definition(def) => markdown::is_safe_target(&def.url),
-        Node::Html(html) => markdown::html_is_safe(&html.value),
-        _ => true,
-    };
-    safe_here
-        && node
-            .children()
-            .is_none_or(|children| children.iter().all(markdown_ast_is_safe))
-}
-
 fn render_markdown_block(id: String, source: &str, empty: &str, cx: &App) -> AnyElement {
+    use crate::ui::markdown_safety::{
+        MarkdownImagePolicy, sanitize_markdown, with_markdown_safety,
+    };
+
     let muted = cx.theme().muted_foreground;
     if source.trim().is_empty() {
         if empty.is_empty() {
@@ -3331,28 +3318,17 @@ fn render_markdown_block(id: String, source: &str, empty: &str, cx: &App) -> Any
             .child(empty.to_string())
             .into_any_element();
     }
-    let safe = markdown::sanitize(source, t(L10nKey::GitHubImage));
+    let safe = sanitize_markdown(source, t(L10nKey::GitHubImage));
     div()
         .px(px(12.))
         .min_w_0()
         .text_size(rems(PANEL_TEXT_REM))
-        .child(
+        .child(with_markdown_safety(
             TextView::markdown(SharedString::from(id), safe)
                 .style(panel_markdown_style())
-                .selectable(true)
-                .markdown_block_parser(|node, parse| {
-                    (!markdown_ast_is_safe(node)).then(|| {
-                        let text = parse.node_source(node).unwrap_or_default().to_string();
-                        MarkdownNode::new(UNSAFE_MARKDOWN_BLOCK, text.clone()).text(text)
-                    })
-                })
-                .markdown_block_renderer(UNSAFE_MARKDOWN_BLOCK, |node, _window, cx| {
-                    div()
-                        .text_color(cx.theme().muted_foreground)
-                        .whitespace_normal()
-                        .child(node.data::<String>().cloned().unwrap_or_default())
-                }),
-        )
+                .selectable(true),
+            MarkdownImagePolicy::GitHubHostedOnly,
+        ))
         .into_any_element()
 }
 

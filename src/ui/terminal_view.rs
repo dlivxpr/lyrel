@@ -36,6 +36,7 @@ use lyrel_ui_base::actions::{
     FindNext, FindPrevious, JumpToNextPrompt, JumpToPreviousPrompt, SendBackTab, SendTab,
 };
 use lyrel_ui_base::i18n::{L10nKey, t};
+use lyrel_wire::push::{CellSize, SurfaceEnvironment};
 use lyrel_wire::terminal::{
     Color as WireColor, DrainingConnection, Launch, Process, Row, Screen, Size, Terminal,
     TerminalModes, TerminalNotification, TerminalProgress, TerminalProgressState,
@@ -77,6 +78,7 @@ pub struct TerminalView {
     commands: Sender<Command>,
     identity: Option<Terminal>,
     on_opened: Option<TerminalOpenedHandler>,
+    on_open_path: Option<tsp::OpenPathSink>,
     route: Route,
     live: Option<(Screen, Arc<[Row]>)>,
     painted: Option<Arc<connection::Painted>>,
@@ -125,6 +127,12 @@ pub struct TerminalView {
     progress_percent: Option<u8>,
     last_notification_seq: u64,
     path_picker: Option<PathPickerState>,
+    window_visible: bool,
+    pane_visible: bool,
+    hour12: bool,
+    last_sent_environment: Option<(bool, bool, SurfaceEnvironment)>,
+    _theme_sub: Subscription,
+    _visibility_sub: Subscription,
 }
 
 pub(crate) const INITIAL_SIZE: Size = Size { cols: 80, rows: 24 };
@@ -192,6 +200,15 @@ impl TerminalView {
         .detach();
         cx.on_release(|view, cx| view.graphics.retire(None, cx))
             .detach();
+        let window_visible = window.is_visible();
+        let theme_sub = cx.observe_global::<gpui_kit::component::Theme>(|this, cx| {
+            this.sync_environment(cx);
+        });
+        let visibility_sub =
+            cx.observe_window_visibility(window, |this, visibility, _window, cx| {
+                this.window_visible = visibility.is_visible();
+                this.sync_environment(cx);
+            });
         if matches!(route, Route::Local) {
             let bg = cx
                 .background_executor()
@@ -219,6 +236,7 @@ impl TerminalView {
             commands,
             identity,
             on_opened: None,
+            on_open_path: None,
             route,
             live: None,
             painted: None,
@@ -267,6 +285,66 @@ impl TerminalView {
             progress_percent: None,
             last_notification_seq: 0,
             path_picker: None,
+            window_visible,
+            pane_visible: true,
+            hour12: regional_hour12(),
+            last_sent_environment: None,
+            _theme_sub: theme_sub,
+            _visibility_sub: visibility_sub,
+        }
+    }
+
+    /// Updates whether this terminal's tab/pane is currently shown in the
+    /// workbench (inactive tabs and zoom-hidden splits are not visible).
+    pub(crate) fn set_pane_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.pane_visible != visible {
+            self.pane_visible = visible;
+            self.sync_environment(cx);
+        }
+    }
+
+    /// Whether this terminal's tab/pane is currently shown in the workbench.
+    /// Lets render passes skip redundant entity updates when nothing changed.
+    pub(crate) fn is_pane_visible(&self) -> bool {
+        self.pane_visible
+    }
+
+    /// Pushes the controlling window's live environment (`cell`, `dark`,
+    /// `hour12`, `visible`) to the runtime whenever any component changes.
+    ///
+    /// Read-only observers also report `visible` so the runtime can pause
+    /// paint acks when every attached window is hidden; the runtime ignores
+    /// their `cell`/`dark`/`hour12` fields (ADR-0008). The controller flag is
+    /// part of the dedup key: when a read-only observer is promoted to
+    /// controller, the runtime re-keys the authoritative environment to this
+    /// window, so the same values MUST be re-sent even though nothing in the
+    /// tuple itself changed.
+    fn sync_environment(&mut self, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        let environment = SurfaceEnvironment {
+            cell: Some(CellSize {
+                w: self.cell_size.width.as_f32().round().max(1.0) as u32,
+                h: self.cell_size.height.as_f32().round().max(1.0) as u32,
+            }),
+            dark: Some(cx.theme().mode.is_dark()),
+            hour12: Some(self.hour12),
+        };
+        let visible = self.window_visible && self.pane_visible;
+        let controlling = self.controller();
+        if self.last_sent_environment == Some((controlling, visible, environment)) {
+            return;
+        }
+        if self
+            .commands
+            .try_send(Command::SyncEnvironment {
+                visible,
+                environment,
+            })
+            .is_ok()
+        {
+            self.last_sent_environment = Some((controlling, visible, environment));
         }
     }
 
@@ -281,6 +359,31 @@ impl TerminalView {
 
     pub(crate) fn set_on_opened(&mut self, handler: TerminalOpenedHandler) {
         self.on_opened = Some(handler);
+    }
+
+    /// Installs the workbench Block opener used by TSP `actions.open` and
+    /// Markdown links for local/workspace paths. Never invokes the OS opener.
+    pub(crate) fn set_on_open_path(&mut self, handler: tsp::OpenPathSink) {
+        self.on_open_path = Some(handler);
+    }
+
+    fn tsp_host_env(&self) -> tsp::TspHostEnv {
+        tsp::TspHostEnv {
+            cwd: self.cwd.clone(),
+            on_open_path: self.on_open_path.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_tsp_path_for_test(
+        &self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) {
+        if let Some(sink) = &self.on_open_path {
+            sink(path, window, cx);
+        }
     }
 
     /// Explicitly asks `lyrel-runtime` to close this terminal (`ClientRequest::Close`),
@@ -727,6 +830,7 @@ impl TerminalView {
             cx.notify();
         }
         self.resize(metrics.size);
+        self.sync_environment(cx);
     }
 
     pub(crate) fn title(&self) -> &str {
@@ -1174,12 +1278,65 @@ impl TerminalView {
         true
     }
 
+    /// Dispatches non-blocking `BULK` blob reads for uncached TSP `image`
+    /// nodes. `take_blob_requests` marks blobs in-flight so repeated render
+    /// passes never duplicate requests or emit `cx.notify()` loops.
+    fn request_tsp_blobs(&mut self) {
+        if !self.connected {
+            return;
+        }
+        for request in self.tsp.take_blob_requests() {
+            let blob_id = request.blob_id;
+            if self
+                .commands
+                .try_send(Command::ReadBlob {
+                    blob_id: blob_id.clone(),
+                })
+                .is_err()
+            {
+                self.tsp.cancel_blob_request(&blob_id);
+            }
+        }
+    }
+
+    /// Decodes fetched TSP blob bytes off the UI thread and installs the
+    /// resulting `RenderImage` (or failure) into the surface store's cache.
+    fn handle_tsp_blob(
+        &mut self,
+        blob_id: String,
+        result: Result<(Option<String>, Vec<u8>), String>,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            Ok((mime, bytes)) => {
+                cx.spawn(async move |this, cx| {
+                    let decoded = cx
+                        .background_spawn(
+                            async move { tsp::decode_blob_image(&bytes, mime.as_deref()) },
+                        )
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.tsp.complete_blob(&blob_id, decoded, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(error) => {
+                log::debug!("TSP blob {blob_id} unavailable: {error}");
+                self.tsp.complete_blob(&blob_id, Err(error), cx);
+            }
+        }
+    }
+
     fn accept(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             Event::Opened(terminal) => {
                 let changed = self.identity != Some(terminal);
                 self.identity = Some(terminal);
                 self.connected = true;
+                self.request_tsp_blobs();
+                self.sync_environment(cx);
                 if changed && let Some(handler) = self.on_opened.clone() {
                     handler(terminal, window, cx);
                 }
@@ -1233,6 +1390,7 @@ impl TerminalView {
                     self.deliver_osc_notification(screen.terminal.id, note, window, cx);
                 }
                 self.live = Some((screen, rows));
+                self.sync_environment(cx);
             }
             Event::Reliable(lyrel_wire::push::Change::Process(process), _) => {
                 if let Some((screen, _)) = &mut self.live {
@@ -1246,6 +1404,7 @@ impl TerminalView {
                         self.pending_pty_confirms.clear();
                     }
                 }
+                self.sync_environment(cx);
             }
             Event::Reliable(lyrel_wire::push::Change::ProgramStatus(status), _) => {
                 self.deliver_program_status_transition(&status, window, cx);
@@ -1288,11 +1447,16 @@ impl TerminalView {
             Event::Reliable(lyrel_wire::push::Change::Lifecycle(_), _) => {}
             Event::Surface(frame) => {
                 self.tsp.apply_frame(frame);
-                self.tsp.prepare_markdown_views(cx);
+                self.tsp.prepare_node_views(cx);
+                self.request_tsp_blobs();
             }
             Event::SurfaceSnapshot(bytes) => {
                 self.tsp.apply_snapshot_bytes(&bytes);
-                self.tsp.prepare_markdown_views(cx);
+                self.tsp.prepare_node_views(cx);
+                self.request_tsp_blobs();
+            }
+            Event::Blob { blob_id, result } => {
+                self.handle_tsp_blob(blob_id, result, cx);
             }
             Event::PatchApplied(result) => {
                 self.tsp.record_patch_result(result);
@@ -1336,7 +1500,13 @@ impl TerminalView {
                     svc.clone().purge_disconnected();
                 }
             }
-            Event::Reconnected => self.error = None,
+            Event::Reconnected => {
+                self.error = None;
+                self.last_sent_environment = None;
+                self.tsp.retry_failed_blobs();
+                self.request_tsp_blobs();
+                self.sync_environment(cx);
+            }
         }
         cx.notify();
     }
@@ -1681,8 +1851,84 @@ fn message(en: &str, zh: &str) -> String {
     }
 }
 
+/// Reads the OS regional short-time preference (`h:mm tt` vs `HH:mm`).
+/// Defaults to 24-hour (`false`) when the platform does not expose one.
+fn regional_hour12() -> bool {
+    static HOUR12: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        #[cfg(windows)]
+        {
+            windows_short_time_uses_hour12().unwrap_or(false)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    });
+    *HOUR12
+}
+
+#[cfg(windows)]
+fn windows_short_time_uses_hour12() -> Option<bool> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let subkey = wide("Control Panel\\International");
+    let value = wide("sShortTime");
+    let mut bytes: u32 = 0;
+    // SAFETY: null data pointer performs a sizing query on NUL-terminated UTF-16 names.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if rc != 0 || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let mut size = bytes;
+    // SAFETY: `buf` holds `size` bytes as reported by the sizing call.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
+    let format = String::from_utf16_lossy(&buf[..len]);
+    Some(short_time_format_uses_hour12(&format))
+}
+
+/// Windows `sShortTime` uses uppercase `H` for 24-hour and lowercase `h`
+/// (usually with `tt` AM/PM designators) for 12-hour clocks.
+#[cfg(windows)]
+fn short_time_format_uses_hour12(format: &str) -> bool {
+    !format.contains('H') && (format.contains('h') || format.contains("tt"))
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Render passes must not scan or allocate for blob fetches unless a
+        // frame actually left uncached image nodes behind; surface frames and
+        // reconnects already trigger their own dispatches.
+        if self.tsp.has_pending_blob_requests() {
+            self.request_tsp_blobs();
+        }
         if self.search_open && self.search_input.is_none() {
             let input = cx.new(|cx| {
                 let st = InputState::new(window, cx).placeholder(t(L10nKey::PaneFindScrollback));
@@ -1715,6 +1961,7 @@ impl Render for TerminalView {
             self.search_input = Some(input);
             self._search_sub = Some(sub);
         }
+        self.tsp.prepare_node_views(cx);
         let owner = cx.weak_entity();
         let theme = cx.theme();
         let screen = self.live.as_ref().map(|(screen, _)| screen);
@@ -1846,6 +2093,10 @@ impl Render for TerminalView {
         if self.reverse_search.is_some() {
             key_ctx.push_str(" reverse_search");
         }
+        let tsp_enabled = cx
+            .try_global::<lyrel_ui_base::config::Config>()
+            .is_none_or(|c| c.tsp_enabled);
+        let tsp_pane_owner = tsp_enabled && self.tsp.has_pane_owner();
         let fill_program_bg = alt_screen
             && cx
                 .try_global::<lyrel_ui_base::config::Config>()
@@ -2570,7 +2821,7 @@ impl Render for TerminalView {
                     view.child(stack)
                 },
             )
-            .when(!self.tsp.is_empty(), |view| {
+            .when(tsp_pane_owner, |view| {
                 let commands = self.commands.clone();
                 let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
                     let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
@@ -2582,20 +2833,47 @@ impl Render for TerminalView {
                         cx.notify();
                     });
                 });
+                let entity_fold = cx.entity().downgrade();
+                let fold_sink: tsp::NodeFoldSink =
+                    Arc::new(move |surface_id, node_id, default_collapsed, cx| {
+                        let _ = entity_fold.update(cx, |this, cx| {
+                            this.tsp
+                                .toggle_node_fold(&surface_id, &node_id, default_collapsed);
+                            cx.notify();
+                        });
+                    });
                 let entity_patch = cx.entity().downgrade();
                 let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
                     let _ = entity_patch.update(cx, |this, cx| {
                         this.handle_patch_action(action, cx);
                     });
                 });
+                let entity_flow = cx.entity().downgrade();
+                let flow_sink: tsp::FlowActionSink = Arc::new(move |action, cx| {
+                    let _ = entity_flow.update(cx, |this, cx| {
+                        for (surface_id, event) in
+                            this.tsp.apply_flow_action(action, this.controller())
+                        {
+                            let _ = this
+                                .commands
+                                .try_send(Command::SurfaceEvent { surface_id, event });
+                        }
+                        cx.notify();
+                    });
+                });
                 let bare_ssh = self.route.is_bare_ssh();
-                view.child(tsp::render_tsp_surfaces(
+                let tsp_env = self.tsp_host_env();
+                view.child(tsp::render_tsp_surfaces_with_fold(
                     &self.tsp,
                     controlling,
                     bare_ssh,
                     sink,
                     Some(toggle_raw),
+                    Some(fold_sink),
                     Some(patch_sink),
+                    Some(flow_sink),
+                    &tsp_env,
+                    window,
                     cx,
                 ))
             })
@@ -2991,8 +3269,8 @@ impl Render for TerminalView {
                         .child(rows_box),
                 )
             })
-            .child(if self.tsp.has_active_screen() {
-                // Keep a 0px paint trigger for DisplayPainted acks when a `screen` surface covers the pane.
+            .child(if tsp_pane_owner {
+                // Keep a 0px paint trigger for DisplayPainted acks when an `inline` or `screen` surface owns the pane.
                 div()
                     .h(gpui_kit::px(0.0))
                     .overflow_hidden()
@@ -3045,6 +3323,65 @@ impl Render for TerminalView {
                     .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
+            .when(
+                tsp_enabled && !tsp_pane_owner && self.tsp.has_visible_flow_surfaces(),
+                |view| {
+                    let commands = self.commands.clone();
+                    let sink: tsp::SurfaceEventSink = Arc::new(move |surface_id, event| {
+                        let _ = commands.try_send(Command::SurfaceEvent { surface_id, event });
+                    });
+                    let entity = cx.entity().downgrade();
+                    let toggle_raw: tsp::LensToggleSink = Arc::new(move |surface_id, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.tsp.toggle_lens_raw(&surface_id);
+                            cx.notify();
+                        });
+                    });
+                    let entity_fold = cx.entity().downgrade();
+                    let fold_sink: tsp::NodeFoldSink =
+                        Arc::new(move |surface_id, node_id, default_collapsed, cx| {
+                            let _ = entity_fold.update(cx, |this, cx| {
+                                this.tsp
+                                    .toggle_node_fold(&surface_id, &node_id, default_collapsed);
+                                cx.notify();
+                            });
+                        });
+                    let entity_patch = cx.entity().downgrade();
+                    let patch_sink: tsp::PatchActionSink = Arc::new(move |action, cx| {
+                        let _ = entity_patch.update(cx, |this, cx| {
+                            this.handle_patch_action(action, cx);
+                        });
+                    });
+                    let entity_flow = cx.entity().downgrade();
+                    let flow_sink: tsp::FlowActionSink = Arc::new(move |action, cx| {
+                        let _ = entity_flow.update(cx, |this, cx| {
+                            for (surface_id, event) in
+                                this.tsp.apply_flow_action(action, this.controller())
+                            {
+                                let _ = this
+                                    .commands
+                                    .try_send(Command::SurfaceEvent { surface_id, event });
+                            }
+                            cx.notify();
+                        });
+                    });
+                    let bare_ssh = self.route.is_bare_ssh();
+                    let tsp_env = self.tsp_host_env();
+                    view.child(tsp::render_tsp_surfaces_with_fold(
+                        &self.tsp,
+                        controlling,
+                        bare_ssh,
+                        sink,
+                        Some(toggle_raw),
+                        Some(fold_sink),
+                        Some(patch_sink),
+                        Some(flow_sink),
+                        &tsp_env,
+                        window,
+                        cx,
+                    ))
+                },
+            )
     }
 }
 
@@ -3281,11 +3618,12 @@ mod tests {
             block_id: Some(Uuid::new_v4()),
         };
 
-        let (view, cx_window) = cx.add_window_view(|_window, cx| TerminalView {
+        let (view, cx_window) = cx.add_window_view(|window, cx| TerminalView {
             focus: cx.focus_handle(),
             commands: commands_tx,
             identity: None,
             on_opened: None,
+            on_open_path: None,
             route: Route::Local,
             live: Some((test_screen(false), Arc::from([]))),
             painted: None,
@@ -3334,6 +3672,12 @@ mod tests {
             progress_percent: None,
             last_notification_seq: 0,
             path_picker: None,
+            window_visible: true,
+            pane_visible: true,
+            hour12: false,
+            last_sent_environment: None,
+            _theme_sub: cx.observe_global::<gpui_kit::component::Theme>(|_, _| {}),
+            _visibility_sub: cx.observe_window_visibility(window, |_, _, _, _| {}),
         });
 
         // 1. Non-controller observer ignores PtyConfirmRequest.
@@ -3511,6 +3855,404 @@ mod tests {
                 this.clear_unread(cx);
                 assert!(!this.is_unread());
             });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn controller_handoff_resends_environment_to_runtime(cx: &mut TestAppContext) {
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(32);
+        let (view, cx_window) = cx.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                Route::Local,
+                Err(anyhow::anyhow!("unit fixture")),
+                None,
+                14.0,
+                window,
+                cx,
+            );
+            view.commands = commands_tx;
+            view.connected = true;
+            view.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+            // Start attached as a read-only observer.
+            view.live = Some((test_screen(false), Arc::from([])));
+            view
+        });
+        cx_window.run_until_parked();
+
+        let take_sync = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::SyncEnvironment {
+                        visible,
+                        environment,
+                    } => Some((visible, environment)),
+                    _ => None,
+                })
+                .last()
+        };
+        // Drain the initial observer report, then confirm repeat observer
+        // syncs are deduplicated.
+        assert!(take_sync(&commands_rx).is_some());
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.sync_environment(cx)));
+        assert!(
+            commands_rx.try_recv().is_err(),
+            "unchanged observer environment must stay deduplicated"
+        );
+
+        // Promote the window to controller. Even though neither the environment
+        // nor visibility changed, the runtime must be re-keyed with the new
+        // controller's authoritative values.
+        let client_id = Uuid::new_v4();
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(Change::Controller(Some(client_id)), Some(client_id)),
+                    window,
+                    cx,
+                );
+                assert!(this.controller());
+                this.sync_environment(cx);
+            });
+        });
+        let (visible, environment) =
+            take_sync(&commands_rx).expect("controller handoff must resend SyncEnvironment");
+        assert!(visible);
+        assert!(
+            environment.cell.is_some(),
+            "the resent report must carry the controller's cell metrics"
+        );
+
+        // Losing controllership likewise re-keys the runtime.
+        cx_window.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Reliable(Change::Controller(Some(client_id)), None),
+                    window,
+                    cx,
+                );
+                assert!(!this.controller());
+                this.sync_environment(cx);
+            });
+        });
+        assert!(
+            take_sync(&commands_rx).is_some(),
+            "stepping down to observer must resend SyncEnvironment"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn terminal_view_syncs_live_cell_theme_hour12_and_pane_window_visibility(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::component::{Theme, ThemeMode};
+        use lyrel_wire::push::CellSize;
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(32);
+        let (view, cx_window) = cx.add_window_view(|window, cx| {
+            let mut view = TerminalView::new(
+                Route::Local,
+                Err(anyhow::anyhow!("unit fixture")),
+                None,
+                14.0,
+                window,
+                cx,
+            );
+            view.commands = commands_tx;
+            view.connected = true;
+            view.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+            view
+        });
+        let window_handle = cx_window.update(|_, cx| cx.windows().first().copied().unwrap());
+        cx_window.run_until_parked();
+
+        // Drain initial layout/resize commands from the first frame, then take
+        // the latest environment sync from each subsequent transition.
+        let take_sync = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::SyncEnvironment {
+                        visible,
+                        environment,
+                    } => Some((visible, environment)),
+                    _ => None,
+                })
+                .last()
+                .expect("expected SyncEnvironment command")
+        };
+        let _ = take_sync(&commands_rx);
+
+        cx_window.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.cell_size = gpui_kit::size(gpui_kit::px(9.0), gpui_kit::px(19.0));
+                this.sync_environment(cx);
+            });
+        });
+        let (visible, initial) = take_sync(&commands_rx);
+        assert!(visible);
+        assert_eq!(initial.cell, Some(CellSize { w: 9, h: 19 }));
+        assert_eq!(
+            initial.dark,
+            Some(cx_window.update(|_, cx| cx.theme().mode.is_dark()))
+        );
+        assert_eq!(
+            initial.hour12,
+            Some(view.read_with(&*cx_window, |v, _| v.hour12))
+        );
+
+        // Identical environment reports are deduplicated.
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.sync_environment(cx)));
+        assert!(commands_rx.try_recv().is_err());
+
+        // Light/dark theme switches emit the updated `dark` flag.
+        let initial_dark = initial.dark.unwrap();
+        cx_window.update(|window, cx| {
+            Theme::change(
+                if initial_dark {
+                    ThemeMode::Light
+                } else {
+                    ThemeMode::Dark
+                },
+                Some(window),
+                cx,
+            );
+        });
+        let (_, themed) = take_sync(&commands_rx);
+        assert_eq!(themed.dark, Some(!initial_dark));
+        // Theme change re-rendered the grid, which re-measured the real font cell.
+        let measured_cell = themed.cell.expect("measured cell metrics");
+
+        // Pane hide/show transitions emit `visible` without losing metrics.
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.set_pane_visible(false, cx)));
+        let (visible, hidden_pane) = take_sync(&commands_rx);
+        assert!(!visible);
+        assert_eq!(hidden_pane.cell, Some(measured_cell));
+        cx_window.update(|_, cx| view.update(cx, |this, cx| this.set_pane_visible(true, cx)));
+        assert!(take_sync(&commands_rx).0);
+
+        // OS window minimize/occlusion hides the surface; restoring shows it again.
+        cx_window
+            .simulate_window_visibility_change(window_handle, gpui_kit::WindowVisibility::Hidden);
+        cx_window.run_until_parked();
+        assert!(!take_sync(&commands_rx).0);
+        cx_window
+            .simulate_window_visibility_change(window_handle, gpui_kit::WindowVisibility::Visible);
+        cx_window.run_until_parked();
+        assert!(take_sync(&commands_rx).0);
+
+        // Font/DPI cell changes propagate even when grid cols/rows stay unchanged.
+        cx_window.update(|_, cx| {
+            view.update(cx, |this, cx| {
+                this.cell_size = gpui_kit::size(gpui_kit::px(12.0), gpui_kit::px(25.0));
+                this.sync_environment(cx);
+            });
+        });
+        let (_, resized) = take_sync(&commands_rx);
+        assert_eq!(resized.cell, Some(CellSize { w: 12, h: 25 }));
+    }
+
+    #[gpui_kit::test]
+    fn terminal_view_fetches_tsp_blob_images_async_and_renders_without_notify_loops(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::{Role, VisualTestContext, test::TestWindowExt as _};
+        use lyrel_wire::push::SurfaceFrame;
+        use serde_json::json;
+
+        const PNG_2X2: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x72, 0xb6, 0x0d, 0x24, 0x00, 0x00, 0x00, 0x1d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x01, 0x01, 0x12, 0x00, 0xed, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0xff, 0x00,
+            0xff, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x49, 0xc8, 0x09, 0xf7,
+            0xad, 0xab, 0x56, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+            0x60, 0x82,
+        ];
+
+        lyrel_ui_base::config::pin_test_config_dir();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(lyrel_ui_base::config::Config::default());
+        });
+        let (commands_tx, commands_rx) = smol::channel::bounded(64);
+        let mut view_handle = None;
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                let mut view = TerminalView::new(
+                    Route::Local,
+                    Err(anyhow::anyhow!("unit fixture")),
+                    None,
+                    14.0,
+                    window,
+                    cx,
+                );
+                view.commands = commands_tx;
+                view.connected = true;
+                view.live = Some((test_screen(true), Arc::from([])));
+                view
+            });
+            view_handle = Some(view.clone());
+            gpui_kit::component::Root::new(view, window, cx)
+        });
+        let view = view_handle.expect("terminal view entity");
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        while commands_rx.try_recv().is_ok() {}
+
+        let png_id = "a".repeat(64);
+        let corrupt_id = "b".repeat(64);
+        let missing_id = "c".repeat(64);
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Surface(SurfaceFrame::Ops {
+                        surface_id: "sf".into(),
+                        seq: 1,
+                        payload: json!({
+                            "op": "open",
+                            "snapshot": {
+                                "id": "sf",
+                                "mode": "flow",
+                                "open": true,
+                                "seq": 1,
+                                "main": [
+                                    { "id": "img-ok", "k": "image", "p": { "src": format!("blob:{png_id}"), "alt": "Diagram", "w": 48, "h": 48 } },
+                                    { "id": "img-bad", "k": "image", "p": { "src": format!("blob:{corrupt_id}"), "alt": "Broken" } },
+                                    { "id": "img-missing", "k": "image", "p": { "blob": missing_id, "alt": "Gone" } }
+                                ]
+                            }
+                        }),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+
+        let take_blob_commands = |rx: &smol::channel::Receiver<Command>| {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::ReadBlob { blob_id } => Some(blob_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut requested = take_blob_commands(&commands_rx);
+        requested.sort();
+        assert_eq!(
+            requested,
+            vec![png_id.clone(), corrupt_id.clone(), missing_id.clone()],
+            "TerminalView must dispatch async ReadBlob commands for uncached image blobs"
+        );
+
+        // Repeated frames must neither re-request in-flight blobs nor spin cx.notify().
+        vcx.update(|window, cx| {
+            for _ in 0..5 {
+                window.render_frame(cx);
+            }
+        });
+        assert!(take_blob_commands(&commands_rx).is_empty());
+
+        // Valid PNG blob decodes off-thread and renders via gpui_kit::img.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Blob {
+                        blob_id: png_id.clone(),
+                        result: Ok((Some("image/png".into()), PNG_2X2.to_vec())),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let el = window.find("tsp-sf-img-ok");
+            assert_eq!(el.role(), Some(Role::Image));
+            assert_eq!(el.label(), Some("Diagram"));
+            assert_eq!(f32::from(el.bounds().size.width), 48.0);
+            assert_eq!(f32::from(el.bounds().size.height), 48.0);
+            let this = view.read(cx);
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-ok"),
+                Some(tsp::TspImageState::Ready(_))
+            ));
+            assert_eq!(this.tsp.cached_blob_count(), 1);
+        });
+
+        // Corrupt and missing blobs fall back cleanly and never retry in a loop.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Blob {
+                        blob_id: corrupt_id.clone(),
+                        result: Ok((Some("image/png".into()), b"not a png".to_vec())),
+                    },
+                    window,
+                    cx,
+                );
+                this.accept(
+                    Event::Blob {
+                        blob_id: missing_id.clone(),
+                        result: Err("unknown blob".into()),
+                    },
+                    window,
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            for _ in 0..5 {
+                window.render_frame(cx);
+            }
+            let this = view.read(cx);
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-bad"),
+                Some(tsp::TspImageState::Failed)
+            ));
+            assert!(matches!(
+                this.tsp.image_state("sf", "img-missing"),
+                Some(tsp::TspImageState::Failed)
+            ));
+            assert_eq!(window.find("tsp-sf-img-bad").label(), Some("Broken"));
+            assert_eq!(window.find("tsp-sf-img-missing").label(), Some("Gone"));
+        });
+        assert!(
+            take_blob_commands(&commands_rx).is_empty(),
+            "failed blobs must not re-dispatch ReadBlob on render"
+        );
+
+        // Closing the surface evicts its cached RenderImage entries.
+        vcx.update(|window, cx| {
+            view.update(cx, |this, cx| {
+                this.accept(
+                    Event::Surface(SurfaceFrame::Ops {
+                        surface_id: "sf".into(),
+                        seq: 2,
+                        payload: json!({ "op": "close", "keep": false }),
+                    }),
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let this = view.read(cx);
+            assert_eq!(this.tsp.cached_blob_count(), 0);
+            assert!(this.tsp.image_state("sf", "img-ok").is_none());
+            assert!(window.try_find("tsp-sf-img-ok").is_none());
         });
     }
 }

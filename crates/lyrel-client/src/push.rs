@@ -18,7 +18,8 @@ use lyrel_wire::patch::{PatchApplyRequest, PatchApplyResult};
 use lyrel_wire::push::{
     Attachment, BULK, BULK_WINDOW, CONTROL, Command, Control, DISPLAY, Display, DisplayAck, EVENTS,
     Event, EventCursor, FRAGMENT_BYTES, HistoryPage, HistoryRequest, HostRpcError, ImageHeader,
-    MAX_STREAMED_FILE, SURFACE, SurfaceFrame, VERSION, WORKSPACE_EVENTS, WorkspaceEvent,
+    MAX_STREAMED_FILE, SURFACE, SurfaceEnvironment, SurfaceFrame, VERSION, WORKSPACE_EVENTS,
+    WorkspaceEvent,
 };
 use lyrel_wire::terminal::{
     ClientRequest, ClientResponse, Frame, ImageRef, ManagedSsh, ResourceContent, Row, Screen, Size,
@@ -205,7 +206,21 @@ impl PushClient {
     }
 
     pub fn set_surface_visibility(&mut self, visible: bool) -> Result<()> {
-        self.send_surface(&SurfaceFrame::Visibility { visible })
+        self.set_surface_environment(visible, SurfaceEnvironment::default())
+    }
+
+    /// Reports the window's visibility together with optional controller
+    /// environment metadata (`cell`, `dark`, `hour12`). Read-only observers'
+    /// environment fields are ignored by the runtime.
+    pub fn set_surface_environment(
+        &mut self,
+        visible: bool,
+        environment: SurfaceEnvironment,
+    ) -> Result<()> {
+        self.send_surface(&SurfaceFrame::Visibility {
+            visible,
+            environment,
+        })
     }
 
     /// Streams a surface recovery snapshot (up to 64 MiB) over 16 KiB `BULK` fragments.

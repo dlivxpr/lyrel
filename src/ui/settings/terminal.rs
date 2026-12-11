@@ -758,6 +758,29 @@ impl SettingsView {
                 cx,
             ));
         }
+        let tsp_title = if is_zh_tm {
+            "原生程序表面 (TSP)"
+        } else {
+            "Native Program Surfaces (TSP)"
+        };
+        let tsp_desc = if is_zh_tm {
+            "允许支持 TSP 协议的程序（如 omp）使用原生界面渲染；关闭后程序将回退为普通终端 ANSI 输出。"
+        } else {
+            "Render TSP-capable programs (such as omp) with native surfaces. When off, programs fall back to plain ANSI output."
+        };
+        if show_row(tsp_title, tsp_desc, cfg.tsp_enabled != defaults.tsp_enabled) {
+            prompt_rows.push(pref_row(
+                tsp_title,
+                tsp_desc,
+                toggle_cfg(
+                    "term-tsp-enabled",
+                    cfg.tsp_enabled,
+                    |c, v| c.tsp_enabled = v,
+                    cx,
+                ),
+                cx,
+            ));
+        }
         if !prompt_rows.is_empty() {
             col = push_group_head(
                 col,
