@@ -265,3 +265,7 @@ nsh test
 
 - **分支与合并**：每个 Slice 或大特性使用独立并行 `feature` 分支，一分支一 PR，**仅使用 squash and merge** 保持严格线性提交历史。
 - **语言分工**：Git commit、PR、Issue、`AGENTS.md`、`GLOSSARY.md`、`DESIGN.md`、`docs/`（含 `docs/adr/`）使用英文；`.scratch/` 本地工作文档使用简体中文；中英文 README 同步维护；Release Notes 先英文后简体中文。
+
+## Comments
+
+- **2026-12-27 — Slice 0 已完成并合入 `main`**：[Slice 0（基座与契约）](../slice-0-foundation/spec.md) 全部 12 张实施 ticket 已验收 `resolved` 并通过 squash merge 合入本地 `main`（提交 `a9e290a`）；10 项双工作区 / `wasm32` / Web 打包门禁与 Windows 11 实机 UI Gallery 核查通过，其余平台实机视觉验收仍待对应宿主验证。Slice 1–9 保持待实施。

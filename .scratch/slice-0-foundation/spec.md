@@ -255,3 +255,4 @@ nsh package --target web
 - **验证证据**：6 项静态架构边界审计全部零违规；双工作区、`wasm32-unknown-unknown` 与 Web 打包全部 10 项门禁均 exit `0`（`cargo test --workspace` 56/56、`nsh test` 57/57、`nsh package --target web` 7.6 MB）。
 - **实机视觉验收**：已在当前宿主 Windows 11 上通过 `nsh run --target windows` 采集并审查浅/深色 × 正常/减弱动效 UI Gallery 截图（含修复 `Button` 选中+悬停对比度问题并复检确认），已更新 `DESIGN.md` Motion Inventory `src/ui/ Core Controls` 行；macOS / Linux / iOS / Android / Web 浏览器实机视觉验收未测。
 - **范围与 Git 边界**：保留占位应用 ID `com.example.lyrel` 未改动；未触碰本机 `~/.paseo` 与端口 `6767`；未推送远端、未创建 GitHub PR。
+- **收尾合入 `main`**：已通过 squash merge 合入本地 `main`（提交 `a9e290a` / `a9e290aa6871bf56d5f3302322a1e5354df104d8`）；已清理 `feat/slice-0-foundation`、全部临时 worktree / `ticket/*` 分支及未跟踪的 `ext/lyrel-native/Cargo.lock`；本 spec 与全部 12 张 Slice 0 ticket 均保持 `resolved` 关闭状态。
