@@ -1,0 +1,27 @@
+# 全栈垂直切片总装蓝图、协议兼容性门禁与跨端 QA 验收矩阵
+
+Type: grilling
+Status: open
+Blocked by: 07, 08, 09, 13, 14, 15, 16, 17, 18, 19, 20, 21
+
+## Question
+
+在所有领域架构与设计决策收敛后，如何把全部定稿决策总装为可直接移交实施的 `.scratch/lyrel-paseo/spec.md` 总蓝图——按可端到端验证的垂直切片（Vertical Slices）排出实施顺序、里程碑依赖、自动化门禁与跨端 QA 验收矩阵？
+
+### 职责边界与参考基线
+
+- **接管模块**：汇总前面全部决策与 `paseo/docs/{testing.md,qa.md,mobile-testing.md,ad-hoc-daemon-testing.md,protocol-compatibility.md,terminal-performance.md,agent-stream-performance.md}` 的质量标准，并对齐 Lyrel `AGENTS.md` 与 `nsh-design-guides` Finishing Checklist。
+- **前置依赖**：[独立进程 Terminal Worker、Headless VT 回放引擎与跨端 Terminal 桥接架构](./07-detached-terminal-worker-and-vt-engine.md)、[Agent 会话生命周期、Timeline 引擎与全量无 Node.js Provider 适配器架构](./08-agent-runtime-timeline-and-rust-providers.md)、[项目注册表、Workspace/Worktree 生命周期、文件观察器与多 Forge（PR/MR）架构](./09-projects-workspaces-git-and-forges.md)、[Agent 对话流（虚拟化 List Timeline、流式平滑揭示、工具调用折叠与 TextView Markdown）](./13-agent-timeline-streaming-and-markdown-surface.md)、[Composer 体系（RichEditor 输入、Agent controls、Attachment tray 与三条 Composer track）](./14-composer-rich-editor-controls-and-tracks.md)、[目录关联面板与工作区面板（Explorer sidebar、DiffView 代码评审、Editor 与 Forge PR/MR 面板）](./15-explorer-diff-review-editor-and-forge-panels.md)、[内置浏览器（WebView 多 Profile、远程代理隧道与 Agent 浏览器工具）与自动化面板（Scripts、Services、Schedules、Workflows）](./16-in-app-browser-scripts-schedules-and-workflows.md)、[端到端加密 Relay（Noise NK）、设备扫码配对、Connected Hosts 跨机编排与 Paseo Hub 集成](./17-relay-e2ee-pairing-connected-hosts-and-hub.md)、[外部 MCP Server（OAuth 2.1 + PKCE + 临时隧道隔离）、隧道 Provider 与 11 个内置 Usage 配额监控面板](./18-external-mcp-server-tunnels-and-usage-monitoring.md)、[语音交互子系统（跨端音频采集播放、流式 STT 听写 Dictation 与 Realtime 语音 Agent）](./19-voice-dictation-and-realtime-speech-subsystem.md)、[Lyrel 原生插件系统（服务端插件运行时、客户端 NSH UI 贡献沙箱、Registry 安装与安全边界）](./20-lyrel-native-plugin-system-and-registry.md)、[全功能 lyrel CLI（18 组子命令与顶级命令对齐）、推送与系统通知、自托管 Web 内嵌与全平台打包更新体系](./21-cli-notifications-packaging-and-release-pipeline.md)。
+
+### 本单待决定的核心架构/设计问题
+
+1. **垂直切片顺序与可独立运行里程碑**：定义 Slice 0（Workspace/Protocol/Design System 基座）→ Slice 1（最小端到端：Daemon 核心 + `mock` Provider + 基础壳层 + Timeline/Composer）→ Slice 2（真实 Provider + Worktree + Terminal Worker）→ 后续各子系统切片（Explorer/Diff/Editor/Forge、多端 Mobile/Web、Relay/Pairing/Connected Hosts、MCP/Tunnels/Usage、Browser/Scripts/Schedules/Workflows、Voice、Plugins、CLI/Packaging）的切分粒度与每片退出条件。
+2. **协议兼容性与双端回归门禁**：定义可复现的隔离测试环境（临时 `$LYREL_HOME` + 动态端口 + `mock` Provider + 本地测试 relay fixture）以及 Paseo `v0.22.4` 协议对拍套件；固化 `cargo fmt --check`、`cargo clippy --all-targets`、`cargo check --target wasm32-unknown-unknown`、`nsh check`、`nsh build`、完整 `nsh test`（含 Rust `cargo test` 与 Desktop/Mobile 显式 viewport 的 headless TSX 测试）门禁组合。
+3. **性能基线与资源预算**：明确 Terminal 输入→回显延迟与 chunked replay 内存上限、Agent 流式揭示帧率与 commit 成本（`nsh test --trace`）、长列表 1000+ 行回收滚动流畅度、SQLite WAL 与 Replica Cache 字节上限以及冷启动时长目标。
+4. **视觉、无障碍与跨端 QA 证据标准**：要求每个 UI 切片在 `DESIGN.md` 核销 Motion Inventory，并采集 Desktop（Windows/macOS/Linux）、Mobile（iOS/Android）与 Web 浅/深色截图，逐项通过 NSH Design Guides Finishing Checklist（radius、typography、spacing、alignment、color、hover、pressed、states、motion）与键盘/屏幕阅读器检查表；未验证的平台必须显式标明未测，严禁虚报通过。
+5. **分支、PR 与版本治理**：对齐 `AGENTS.md`（英文提交/PR/文档、feature 分支、squash & merge 线性历史、同步中英 README、先英后中 Release Notes）。
+
+### 约束与交付出口
+
+- **约束**：这是本张 Wayfinder 地图的收口总装单；当本单完成时，`.scratch/lyrel-paseo/map.md` 中 `## Not yet specified` 必须为空或明确转交实施期追踪，确保用户可直接据此逐片启动方案细化与实现。
+- **交付出口**：产出定稿 `.scratch/lyrel-paseo/spec.md` 总蓝图、可执行的切片实施清单（每片含目标、涉及 crate/目录、依赖与验证命令）、以及全量 QA 验收矩阵。
