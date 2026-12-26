@@ -1,7 +1,7 @@
 # Lyrel NSH 设计系统（DESIGN.md、主题语义 Token、动效规范与 src/ui/ 组件库）
 
 Type: grilling
-Status: open
+Status: resolved
 Blocked by: 04
 
 ## Question
@@ -26,3 +26,43 @@ Blocked by: 04
 
 - **约束**：遵循 `nsh-design-guides` 的 Finishing Checklist（radius、typography、spacing、alignment、color、hover、pressed、states、motion）与无障碍检查表；`src/ui/` 严禁反向依赖 `src/pages/` 或 `src/store/`；不在此 ticket 内手写业务页面代码。
 - **交付出口**：产出可落盘的 `DESIGN.md` 骨架与 Token 表、`src/ui/` 组件 API 契约清单、图标与 i18n 目录规范，以及基于 `nsh test` + 浅/深色截图的设计基座验收标准。
+
+## Answer
+
+本单（Q1–Q6）已全部确认定稿，并已落盘根目录权威设计规范 [DESIGN.md](../../../DESIGN.md)。
+
+### 1. 视觉方向、语义 Theme Tokens 与平台材质
+
+- **核心语义 Token（`nsh.json` `"theme"` 浅/深色成对定义）**：完整使用 NSH 自动生成的 32 个核心语义 Token（`background`/`foreground`/`card`/`popover`/`primary`/`secondary`/`muted`/`accent`/`destructive`/`border`/`input`/`ring`/`radius`/`chart-1..5`/`sidebar*`），并扩展 Lyrel ADE 专用语义角色（`success`/`warning`/`info` 及其 foreground、`diff-add`/`diff-remove`、`mode-planning`/`mode-moderate`/`mode-dangerous`）。严禁业务代码出现裸 hex/RGB/调色板类；未来 **Plugin** 主题覆写统一经 `setTheme()` 走同一 schema。
+- **字体与材质分层**：UI 正文采用系统平台字体（禁用 CJK 装饰性大写/过大字距），代码/标识/快捷键/对齐数字（`tabular-nums`）使用等宽字体；桌面默认自绘标题栏（`titleBar: { style: "hidden" }` + `TitleBar`/`titleBar()` 安全区）；macOS/iOS 26+ 浮层按需用 Liquid Glass（`backdropFilter: "blur(20px)"` 降级）；Windows 11 主窗在 `nsh.json` `"window"` 声明 `backdrop: "mica"`、浮层用 Acrylic；Linux/Web 用实色语义表面；无边框滚动边缘统一使用 `fadingEdgeLength={12}`。
+
+### 2. 双目标交互家族密度与交互规范
+
+Phase 1 聚焦 **Desktop/桌面 Web** 与 **Mobile（iOS/Android/Mac Catalyst/移动 Web）** 两大图形家族（CLI 独立承担终端工作流，暂不设 NSH TUI 目标）：
+- **Desktop / 桌面 Web**：指针与键盘优先；紧凑尺寸（按钮 `24/28/32pt`、图标 `14–16pt`、行高 `28–36pt`）；次要行操作采用 `isHovered || revealsWithoutHover` 且关键动作永远具备键盘路径与 `ContextMenu`/`Menu` 入口；完整可见 focus ring 与 Tab/Arrow/Enter/Space/Escape 导航。
+- **Mobile**：硬守触摸热区下限（iOS `44×44pt` / Android `48×48dp`）、正文 `>= 16pt`、控件按内容与 `min-h-11` 随 `fontScale()` 伸缩；次级选单与面板优先走 `Sheet` / `NavStack`（`Select presentation="auto"`）；接入系统返回手势、`BackHandler` 与 `Haptics`，禁用 hover-only 与 tooltip 依赖。
+
+### 3. Motion Tokens、`DESIGN.md` 动效清册与 UI Gallery
+
+- **`src/ui/motion.ts`**：集中声明 `duration`（`instant 0ms` / `fast 120ms` / `normal 200ms` / `slow 320ms`）、`easing`、`spring.snappy`、`scale.pressed = 0.97`、`offset.popup = 4pt` 及完整 `reduceMotion` 降级策略；仅使用 NSH 原生动画工具（transitions/springs/`LayoutAnimation`/`AnimatedValue`/`Shader`），严禁 JS 定时器帧循环。
+- **开发硬门禁**：每个新增或改动屏幕编码前必须先在 [DESIGN.md](../../../DESIGN.md) 登记 Motion Inventory；并内置 `src/ui/` Gallery 调试页集中展示全控件变体、尺寸、交互态（hover/pressed/focus/selected/disabled/loading/invalid）以供浅/深色截图审查。
+
+### 4. `src/ui/` 组件 API 契约清单与三条架构红线
+
+- **三条红线**：① 业务页面仅允许从 `src/ui/` 与基础布局原语（`View`/`Text`/`Scroll`/`List`）组合，严禁直接从 `nsh/base` 导入控件或在业务层覆盖颜色/圆角/字号；② 每个 `src/ui/` 控件必须一一包装对应 `nsh/base` 原语并完整样式化所有可见 part（`Select` 不得用 `Popover` 拼、`Menu` 嵌套必用 `Submenu`、`Tabs`/`ToggleGroup` 不得用 `View` 拼）；③ `src/ui/` 严禁反向依赖 `src/pages/` 或 `src/store/`。
+- **首批核心控件清单（统一暴露 `variant`/`size`/正向状态 props 与单对象事件负载）**：
+  - 图标：`Icon`、`FileIcon`、`ProviderIcon`
+  - 操作与输入：`Button`、`IconButton`、`Input`、`Textarea`、`Field`、`ShortcutInput`
+  - 选择与开关：`Select`、`Combobox`、`Checkbox`、`Switch`、`RadioGroup`、`ToggleGroup`
+  - 导航与浮层：`Tabs`、`Menu`、`ContextMenu`、`Submenu`、`Popover`、`HoverCard`、`Tooltip`、`Dialog`、`AlertDialog`、`Sheet`、`Collapsible`、`Accordion`
+  - 反馈与数据展示：`Toast`、`Badge`、`StatusPill`、`Avatar`、`Surface`、`ListItem`、`Separator`、`Empty`、`Skeleton`、`Spinner`、`DataTable`、`Tree`、`Command`
+
+### 5. 单族 SVG 图标体系与 `nsh/i18n` 双语基线
+
+- **图标三件套（严禁 GUI 文本字符/emoji 充当图标）**：① `src/ui/Icon` 统一采用 **Lucide** 静态 `.svg` 资产与 token 着色；② `src/ui/FileIcon` 采用构建期离线预处理（色度收敛 + 安全清洗）的 `material-icon-theme` 静态映射，保证 `wasm32` 与离线零开销；③ `src/ui/ProviderIcon` 内置图标静态打包，远端/插件不受信任 SVG 经 `ext/lyrel-native` 白名单清洗校验（对齐 `findSvgIconProblem`）并安全回退通用图标。
+- **国际化与表单规范**：启用 `nsh/i18n` 下的 `locales/en.yml` 与 `locales/zh-CN.yml` 全量对齐（由 `.nsh/types/nsh/translations.d.ts` 提供编译期键名与 `%{param}` 检查）；所有文案严格遵守 [GLOSSARY.md](../../../GLOSSARY.md) 术语映射；表单统一用 `Field` 管理 label/control/description/error 与 pending/防重复提交/可恢复错误内联提示。
+
+### 6. 设计基座验收标准
+
+1. **行为与无障碍测试（`nsh test`）**：覆盖每个 `src/ui/` 控件与浮层的 trigger → selection/submission → result、键盘焦点顺序/Escape 回焦点、disabled/empty/error/loading 状态（显式声明 `platform: "windows" | "macos" | "linux"` 与 Mobile viewport）。
+2. **视觉与 Finishing Checklist 验收**：运行 `src/ui/` Gallery 采集 Desktop 与 Mobile 浅/深色截图，逐组核销 NSH Design Guides Finishing Checklist（`radius`、`typography`、`spacing`、`alignment`、`color`、`hover`、`pressed`、`states`、`motion`）与 Accessibility Checklist。

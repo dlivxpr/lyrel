@@ -1,7 +1,7 @@
 # 目录关联面板与工作区面板（Explorer sidebar、DiffView 代码评审、Editor 与 Forge PR/MR 面板）
 
 Type: grilling
-Status: open
+Status: resolved
 Blocked by: 09, 12
 
 ## Question
@@ -26,3 +26,50 @@ Blocked by: 09, 12
 
 - **约束**：必须复用 NSH `Tree`、`DiffView`、`Editor`、`TextView`；严禁让两个共享 `cwd` 的工作区在 Git 状态上分叉或泄漏彼此的 Review 草稿；每个列表与树须支持键盘方向键导航与无障碍角色。
 - **交付出口**：产出 Store key 隔离校验表、Explorer/Diff/Editor/Forge 面板状态机与 NSH 控件配置方案、大文件/二进制边界处理规则以及端到端评审闭环测试计划。
+
+## Answer
+
+本单（Q1–Q6）已全部确认定稿，已在 [DESIGN.md](../../../DESIGN.md) 登记 Explorer / Diff / Editor / Forge 面板的 Motion Inventory，并锁定双键控隔离表、NSH 原语配置与端到端评审闭环规范。
+
+### 1. Store 双键控隔离校验表
+
+| 状态 / 数据域 | 强制键控 | 归属语义 | 共享 `cwd` 双工作区行为 |
+| --- | --- | --- | --- |
+| Git status、Git diff 流、**Change request** 状态与 timeline、文件预览内容、目录列表 | `(serverId, cwd)` | **Directory-backed surface** | 完全共享同一真相与底层订阅，绝不分叉 |
+| Review 草稿评论、工作区 diff 比较基准 override、**Composer** 附件与草稿、**Explorer sidebar** 展开路径与选定节点、**Tab** 列表 | `workspaceId` | **Workspace-owned state** | 严格隔离，绝不向同目录兄弟工作区泄漏 |
+
+### 2. `Explorer sidebar`（Files & Changes 双树）
+
+- 基于 NSH `0.11.0` `Tree`（虚拟化、键盘方向键/Home/End/typeahead、无障碍层级播报）渲染：
+  - **Files 树**：集成 `src/ui/FileIcon`（构建期预处理 Material 图标）、顶部搜索过滤、`onItemPress` 预览 / `onAction` 固定打开、`ContextMenu` 新建/重命名/复制/删除与 `256 KiB` 二进制流上传/下载；
+  - **Changes 树**：分组展示暂存/未暂存/未跟踪文件，提供行内一键 stage/unstage/discard（含危险确认 `AlertDialog`）。
+- 路由偏好：Desktop 停靠左 Dock（可拖出为 **Side pane**），Mobile 位于三栏右侧并通过 **Sheet tab** 瞬时打开文件或 Diff。
+
+### 3. `DiffView` 行内评审草稿（Review Drafts）与边界降级
+
+- 全面复用 NSH `DiffView`：消费二进制 `diff` 帧投影或 patch；Desktop 默认 `split` 可切 `unified`，Mobile 默认 `unified` + `selectLineOnPress`。
+- 利用 `annotations`/`renderAnnotation`/`renderAddAnnotation` 挂载行内评审草稿、`hunkBounds` 驱动 overview ruler、`revertHunk`/`acceptHunk` 快捷操作。
+- Review 草稿评论持久化于 `workspaceId` 下，支持增删改、按文件计数与「**一键打包为 Attachment 注入 Composer 交由 Agent 修复**」。
+- 对 `diffTooLarge` / `omitted` 与二进制文件降级为元信息卡 + 手动按文件按需展开，不阻塞主渲染线程。
+
+### 4. `Editor` 多标签编辑、外部磁盘冲突与非文本预览分流
+
+- 代码与文本编辑直接使用 NSH `Editor`（语法高亮、代码折叠、查找替换、软换行、未保存脏态指示、只读/可编辑切换、⌘S/Ctrl+S 写回 `fs.file.write`）。
+- 订阅 `fs.file.update` 实时感知磁盘外部变更：无本地未保存改动时静默刷新；存在未保存编辑时展示顶部冲突横幅（**Stale-write conflict** 语义：Diff 对比 / 重载磁盘 / 覆盖保存）。
+- 按 MIME/扩展名分流：Markdown 支持 `TextView` 预览与 `Editor` 源码切换；图片走 `Image` 预览；PDF/二进制文件提供下载或桌面 `openPath`/`revealPath` 外部打开。
+
+### 5. Git 操作、`BranchSwitcher` 与合并冲突指引
+
+- 整合 `BranchSwitcher`（`Combobox`/`Select` 搜索切换与创建分支，调用 `validate_branch_request` 实时校验）、Commit/Push/Pull/Fetch/Stash 及一键触发 Daemon 内部 Agent 生成提交信息（`metadataGeneration.commitMessage`）。
+- 出现 **Git merge conflict** 时在 Changes 树置顶高亮冲突文件，并在 `Editor`/`DiffView` 提供冲突区块定位与「交由 Agent 解决」快捷入口。
+
+### 6. 多 Forge `Change request`（PR/MR）面板与归档恢复
+
+- 按宿主 **Forge** manifest 自动切换名词与编号前缀（GitHub/Gitea/Forgejo/Codeberg 显示 **PR** `#123`，GitLab 显示 **MR** `!123`）。
+- 展示 CR 摘要、CI checks（含 `traits`: `manual`/`action_required`/`warning` 与 `get_check_details`）、评审对话时间线、关联 Diff 跳转、Approve / Merge / Auto-merge（`checkout.forge.set_auto_merge`），以及一键从 PR/MR **Branch off / Check out** 新建 **Worktree**。
+- 提供 `archived-workspaces` 归档列表检索、撤回归档（`workspace.archive.undo`）与 `workspace.recovery.inspect`/`restore`（恢复 `refs/lyrel/kept-commits/` 保留提交）。
+
+### 7. 端到端评审闭环测试计划（`nsh test`）
+
+1. **双键控隔离测试**：同目录建立两个 `Workspace`，验证 Git status/diff 更新同步可见，而 Review 草稿评论与展开树路径彼此零泄漏。
+2. **评审闭环与冲突测试**：`Tree` 键盘导航打开变更 → `DiffView` 新增行内 Review 评论 → 一键注入 **Composer** → `Editor` 编辑触发外部磁盘修改弹出冲突栏 → **Forge** PR/MR 名词切换与归档恢复验证。

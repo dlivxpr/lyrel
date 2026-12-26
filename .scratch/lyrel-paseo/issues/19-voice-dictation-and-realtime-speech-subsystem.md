@@ -1,7 +1,7 @@
 # 语音交互子系统（跨端音频采集播放、流式 STT 听写 Dictation 与 Realtime 语音 Agent）
 
 Type: grilling
-Status: open
+Status: resolved
 Blocked by: 03, 04, 08, 14
 
 ## Question
@@ -28,3 +28,30 @@ Blocked by: 03, 04, 08, 14
 
 - **约束**：Web 端 (`wasm32`) 编译必须干净隔离原生音频依赖；高频率音频电平/波形必须通过 `AnimatedValue` 或原生视图更新，严禁逐帧 `signal.set()`；不硬编码厂商 API Key，复用用户本地/环境配置。
 - **交付出口**：产出三端音频抽象接口规格、Daemon `speech`/`dictation` 服务状态机、VAD 与回声消除方案、权限/错误态与 UI 交互规范，以及无硬件麦克风环境下的 CI 合成音频测试计划。
+
+## Answer
+
+用户已全部同意推荐项（Q1–Q5），锁定如下三端语音采集/播放、Dictation 听写与 Realtime 语音 Agent 契约：
+
+1. **三端全双工音频采集/播放与 AEC（替换 `expo-two-way-audio`）**：
+   - 在 `ext/lyrel-native` 统一导出 `AudioEngine` `#[class]`（带显式 `dispose()`/`using` 与 `KeepAwake` 屏幕常亮联动），音频数据边界固定为 **16 kHz PCM16LE 单声道**（Rust 侧完成重采样），高频电平/波形仅经原生 `AnimatedRef`/`AnimatedValue` 推送，严禁逐帧 `signal.set()`。
+   - **Desktop（`windows`/`macos`/`linux`）**：纯 Rust `cpal` + 可选 WebRTC APM 回声消除（AEC/NS）与热插拔设备恢复。
+   - **Mobile（`ios`/`android`）**：经 `ext/lyrel-native` 平台桥接直接对接 iOS `AVAudioEngine`（`setVoiceProcessingEnabled(true)` / `.voiceChat`）与 Android `AudioRecord`+`AudioTrack`（硬件 `AcousticEchoCanceler`/`NoiseSuppressor`/`VOICE_COMMUNICATION` 音频焦点），不阻塞等待上游 `longbridge/nsh` 新增录音 API。
+   - **Web（`wasm32`）**：以 `#[cfg(target_arch = "wasm32")]` 严格隔离原生音频依赖，经 `wasm-bindgen` + Web Audio `AudioWorklet`（启用浏览器原生 `echoCancellation`/`noiseSuppression`）收发 PCM16LE，并与 `nsh.json` `capabilities.speech`/`audio` 及 `ERR_ACCESS_DENIED` 协调。
+
+2. **Rust Daemon `dictation` / `speech` 服务、VAD 与独立本地推理 Worker**：
+   - 沿用 Paseo `v0.22.4` 默认策略：**Dictation 默认开启**（默认 STT `local`）、**Voice mode 默认关闭**（`voiceTurnDetection`/`voiceStt`/`voiceTts` 均默认 `local`，按需下载模型并运行隐藏语音 agent）。
+   - 定义 `SpeechProvider` / `TurnDetectionProvider` trait 与热切换 `Resolvable` 配置解析器（`speech-config-resolver`），支持 `local` 与 `openai` 双提供商；`local`（`sherpa-onnx`：Parakeet STT、Sherpa TTS、Silero VAD `silero_vad.onnx`）**必须运行在独立子进程 Worker**（纳入 `ManagedProcessLedger`），防止 ONNX Runtime 崩溃或内存泄漏拖垮主 Daemon。
+   - `dictation-stream-manager` 完整对齐流状态机：按 `seq` 乱序重组 PCM16LE 块、自动分段提交（默认 `15s` 可由环境变量覆盖、静音峰值阈值 `300`）、动态 finish 超时（基础 `10s` + 每待定 segment `15s` + 每秒待定音频 `1.5s` + 每缺失 seq `250ms`，上限 `5min`），覆盖 `recording_state`、`dictation_stream_ack`/`finish_accepted`/`partial`/`final`/`error`、`assistant_chunk`、`audio_output`、`transcription_result`。
+
+3. **Dictation 听写 UX 与 **Composer** 注入**：
+   - 支持点击切换与按住说话（push-to-talk）双模式，显式状态机：`idle → requesting_permission → recording → finalizing → idle | error`（权限拒绝时展示平台引导并提供 `AppSettings.open` 跳转）。
+   - 流式中间态转写实时预览，`final` 注入 **Composer** `RichEditor` 光标处；传递 `transcription-prompt`（workspace/文件/领域词汇上下文增强）；波形/音量指示器用原生 `AnimatedValue`/`AnimatedRef` 驱动（Reduced Motion 降级为静态语义录制圆点+计时）；支持取消（清空未提交缓冲）与失败保留已转写段重试。
+
+4. **Realtime Voice Agent 体验、Barge-in 与 Timeline 双向同步**：
+   - Desktop 提供浮动/可停靠语音面板，Mobile 提供全屏/底部 `Sheet`；通话期间启用 `KeepAwake`，切后台/锁屏或断线时安全挂起并立即释放麦克风与音频焦点。
+   - 支持 **Barge-in（打断）**：在 AEC 生效下，VAD 触发 `speech_started` 立即中止本地 TTS 播报并发送打断信号；转写与回复实时双向同步到底层 **Agent session** **Timeline**（隐藏语音 agent 的 `speak` 工具受 `ToolPolicy` 约束且永不暴露给外部 `/mcp`）。
+
+5. **CLI `lyrel speech`、无麦克风 CI 测试计划与 Motion Inventory**：
+   - 保留 `lyrel speech` 命令组并补齐实用诊断命令：`lyrel speech status`（检查配置、provider 与模型下载状态）与 `lyrel speech test-wav <file>`（输入 PCM16LE WAV 端到端验证 Dictation 链路）。
+   - CI 无硬件麦克风环境使用确定性合成 PCM16LE 测试波形（静音/正弦/测试 WAV + 乱序/丢包注入）验证 `dictation-stream-manager`、VAD 状态机、重采样器及 `AudioEngine` mock 合同测试；已在 [DESIGN.md](../../../DESIGN.md) Motion Inventory 补全 `Voice & Dictation` 行。

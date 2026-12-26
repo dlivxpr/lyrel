@@ -1,7 +1,7 @@
 # 全功能 lyrel CLI（18 组子命令与顶级命令对齐）、推送与系统通知、自托管 Web 内嵌与全平台打包更新体系
 
 Type: grilling
-Status: open
+Status: resolved
 Blocked by: 03, 04, 06, 07, 08, 09, 12, 17, 18, 20
 
 ## Question
@@ -26,3 +26,34 @@ Blocked by: 03, 04, 06, 07, 08, 09, 12, 17, 18, 20
 
 - **约束**：遵循 [ADR-0002](../../../docs/adr/0002-mixed-nsh-client-and-single-multirole-backend-binary.md)；打包阶段不在未获明确授权前替换占位符 `com.example.lyrel`；桌面每目标只能在对应宿主 OS 上打包；更新器与签名密钥严禁入仓。
 - **交付出口**：产出完整 `lyrel` CLI 命令矩阵与退出码约定、通知冷启动路由序列图、`nsh.json` 生产配置模板、自托管 Web/Docker 方案，以及跨平台构建/签名/更新发布检查表。
+
+## Answer
+
+用户已全部同意推荐项（Q1–Q6），锁定如下全功能 CLI、通知路由、自托管 Web/Docker 与全平台发布契约（遵循 [ADR-0002](../../../docs/adr/0002-mixed-nsh-client-and-single-multirole-backend-binary.md)）：
+
+1. **全功能 `lyrel` CLI（`clap`）命令树、退出码与每 Host 独立密钥**：
+   - `crates/lyrel-cli` 1:1 覆盖 Paseo 全部 **18 个子命令组**（`agent`、`daemon`、`workspace`、hidden COMPAT `worktree` 到期 `2027-01-17`、`project`、`terminal`、`script`、`schedule`、`heartbeat` 兼容 `LYREL_AGENT_ID`/`PASEO_AGENT_ID`、`provider`、`usage`、`host`、`hub`、`access`、`auth`、`permit`、`plugin`、`speech` 落地 `status|test-wav`）、**16 个顶级快捷别名**、**3 个顶级命令**（`clone`/`hooks` 极速 fail-open/`onboard`，无参数默认 `onboard`）以及**隐式 `<dir>` 路径**唤醒桌面端 `open-project`。
+   - 全局支持 `--home`、`--host`（冲突报 `TARGET_AMBIGUOUS`）、`--json`、`-v/--version`，区分 TTY 与非交互管道输出，统一稳定退出码（`0` 成功、`1` 通用/远端错误、`2` 参数/冲突、`3` 权限/鉴权拒绝、`4` 目标不存在、`130` 中断）。
+   - CLI 设备密钥按 Host 分文件存于 `$LYREL_HOME/client-keypair.json.hosts/`（`0600` 原子写），独立于 App `SecureStore`，由 Daemon 文件服务硬拒绝暴露。
+
+2. **跨端通知路由、Focus 抑制与冷启动深链**：
+   - 严格对齐 `computeNotificationPlan`（`PRESENCE_THRESHOLD_MS = 180_000`），绝不让 presence 心跳门控 `agent_stream` 订阅或数据正确性。
+   - 在线且可见客户端聚焦目标时同时抑制应用内通知与远程推送；否则有在线客户端仅投递最近活跃 1 个做应用内通知；无在线客户端走远程推送（未读 `finished` 去重；`hidePreviews` 服务端剥离预览与路径仅留路由 ID）。
+   - Desktop：本地 `Notifications.show()` + `setBadge` + 可选系统 `Tray`；Mobile：经 `ext/lyrel-native` 注册原生 APNs/FCM Push Token（失效自动吊销、支持 `{ kind: "plugin", pluginId }` 过滤、冷启动点击等待 **Directory** 就绪后再路由）；Web：在线浏览器通知降级。
+
+3. **Onboarding、外部深链协议（`lyrel://`）与自动脱敏诊断中心**：
+   - 可跳过 Onboarding 向导：检测本地 **Provider** CLI、启停托管 **Daemon**（端口 `6789`）、可选 Relay 配对引导。
+   - 外部深链采用 `lyrel://`（白名单兼容导入 `paseo://` 配对链接），统一经 `external-protocol-policy` 校验动作白名单，拒绝未知 scheme 或任意本地执行。
+   - 一键导出自动脱敏诊断包（强制剔除并正则二次擦除 `hosts.json` 凭据、`daemon-keypair.json`、`client-keypair.json*`、`pmcp_` 令牌、OAuth 密钥与 Bearer Header）；About 页提供版本与 Changelog。
+
+4. **生产级 `nsh.json` 元数据与最小 `capabilities` 白名单**：
+   - 规划正式反向域名 Application ID（如 `dev.lyrel.app`，规划阶段保留当前 `com.example.lyrel` 占位符不动，待正式打包前经确认替换），声明图标/启动屏、`"singleInstance": true`、Windows `backdrop: "mica"`、自定义 `titleBar` 与最小 `capabilities` allowlist。
+   - 为各类 `ERR_ACCESS_DENIED` 提供统一可恢复 UI 引导，以 `nsh build` 作为 CI 强制门禁校验 `capabilities` 拼写。
+
+5. **自托管 Web UI 内嵌与多阶段 Docker 部署**：
+   - `nsh package --target web` 静态产物默认嵌入（支持 `--web-dir` 外部覆盖）至 `lyrel daemon` 同源 HTTP 服务，作为最终 SPA fallback 挂载于 `/mcp`、`/_internal/*`、`/ws`、`/api/*` 之后（受 `daemon.listen`/`daemon.hostnames`/DNS-rebinding/Auth 保护，禁用的 `/mcp` 绝不回退 SPA）。
+   - 提供多阶段轻量 `Dockerfile`（Debian slim 运行时，单一 `lyrel` 二进制 + `git` + CA 证书，非 root `lyrel` 用户，默认暴露端口 `6789` 与持久卷 `/home/lyrel`）。
+
+6. **Desktop / Mobile 打包、Sidecar `lyrel` 协同与 `nsh/updater` 自动更新**：
+   - Desktop（`windows`/`macos`/`linux`）在各自宿主 OS 上用 `nsh package --target <target>` 构建，随包携带同版本唯一 `lyrel` sidecar 二进制并接入 `nsh/updater`，配合版本化 `terminal-worker/<ver>-<hash>/` 实现全平台（含 Windows）更新保留终端不锁文件。
+   - Mobile（`ios`/`android`）走原生签名构建发布（Android 可选 F-Droid 可复现源码构建元信息，无闭源 FCM 时降级为长连接本地通知）；签名/更新密钥严禁入仓，每次发布归档 `<Name>-<target>.map` 与 Rust 调试符号。

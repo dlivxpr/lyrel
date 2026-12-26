@@ -1,7 +1,7 @@
 # 全栈垂直切片总装蓝图、协议兼容性门禁与跨端 QA 验收矩阵
 
 Type: grilling
-Status: open
+Status: resolved
 Blocked by: 07, 08, 09, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
 ## Question
@@ -25,3 +25,13 @@ Blocked by: 07, 08, 09, 13, 14, 15, 16, 17, 18, 19, 20, 21
 
 - **约束**：这是本张 Wayfinder 地图的收口总装单；当本单完成时，`.scratch/lyrel-paseo/map.md` 中 `## Not yet specified` 必须为空或明确转交实施期追踪，确保用户可直接据此逐片启动方案细化与实现。
 - **交付出口**：产出定稿 `.scratch/lyrel-paseo/spec.md` 总蓝图、可执行的切片实施清单（每片含目标、涉及 crate/目录、依赖与验证命令）、以及全量 QA 验收矩阵。
+
+## Answer
+
+用户已全部同意推荐项（Q1–Q5），正式收官本张 Wayfinder 地图全部 22 张票据并产出最终总蓝图 [spec.md](../spec.md)：
+
+1. **10 个垂直切片路线图（Slice 0–Slice 9）**：与 [DESIGN.md](../../../DESIGN.md) Motion Inventory 一一对齐，按 Slice 0（基座与契约）→ Slice 1（最小端到端闭环+壳层实机门禁）→ Slice 2（真实 Providers + Worktree + Terminal Worker）→ Slice 3（Explorer/Diff/Editor/Forge）→ Slice 4（Relay E2EE/Pairing/Connected Hosts/Hub）→ Slice 5（External MCP/Tunnels/11+3 Usage）→ Slice 6（In-App Browser/Scripts/Services/Schedules/Workflows）→ Slice 7（Voice & Dictation）→ Slice 8（Lyrel 原生插件系统）→ Slice 9（全功能 CLI/通知/自托管 Web/Docker/全平台打包发布）分片交付。
+2. **隔离测试、协议对拍与强制 CI 门禁**：全部测试在临时 `$LYREL_HOME` 与动态端口执行（严禁触碰 `~/.paseo` 与 `6767`），固化 Paseo `v0.22.4` Golden Fixtures、`nk-25519-chachapoly-sha256.json` 向量、4 项 `COMPAT` 垫片到期窗口以及 Rust workspace + `ext/lyrel-native` + `wasm32` + `nsh check`/`nsh build`/完整 `nsh test` 门禁组合。
+3. **性能基线与资源预算**：锁定 Terminal（本地回显 p95 `< 16ms`、`5ms` coalescer、`64 KiB` 分片、`10k` 行/`16 MiB` VT、`4 MiB` 背压）、Agent Timeline（`16–32ms` 合并、`>= 60 fps`、`nsh test --trace`、`1,000+` 行平滑滚动、`64/256 KiB` 真实 UTF-8 截断）与存储/连接（`64 MiB` 出站高水位、`100 MiB` 路由帧上限、`128 MiB` `ReplicaCache`、Desktop 冷启动 `< 1.5s`）初始预算，高负载调优在实施期基准中校准。
+4. **视觉、无障碍与跨端 QA 证据标准**：每个 UI 切片须核销 [DESIGN.md](../../../DESIGN.md) Motion Inventory 并采集浅/深色实机截图、通过 NSH Design Guides Finishing Checklist 与无障碍检查；未实测平台必须显式标明未测，严禁以 headless 替代视觉验收；上游 `longbridge/nsh` 实测缺陷按最小复现记入实施期追踪表。
+5. **分支、PR、版本治理与收口交付**：遵循 `AGENTS.md`（并行 feature 分支、单 PR 仅 squash and merge 线性历史、英文代码文档/提交/PR、简体中文 `.scratch/`、中英同步 README、先英后中 Release Notes）；已清空 [map.md](../map.md) `## Not yet specified` 并落盘完整 [spec.md](../spec.md)。
