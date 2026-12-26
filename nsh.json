@@ -3,6 +3,10 @@
   "id": "com.example.lyrel",
   "version": "1.0.0",
   "build": 1,
+  "theme": "theme.json",
+  "window": {
+    "backdrop": "window"
+  },
   "dependencies": {
     "lyrel-native": {
       "path": "ext/lyrel-native"

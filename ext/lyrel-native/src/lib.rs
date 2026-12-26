@@ -5,12 +5,26 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod crypto_dto;
+pub mod protocol_dto;
+pub mod svg_sanitize;
+pub use crypto_dto::{CryptoContract, ProtectedRecordConstantsDto};
+pub use protocol_dto::{
+    CloseCodeInfoDto, NegotiatedCapabilitiesDto, ProtocolContract, ProtocolHelloRejectionMode,
+    ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
+    ProtocolTransportLocality,
+};
+pub use svg_sanitize::SvgIcon;
+
 /// What the nshm exports to TSX, imported from `lyrel-native`.
 #[native_module("lyrel-native")]
 fn native(registry: &mut Registry) {
     registry
         .register::<Badge>()
         .module::<Format>()
+        .module::<CryptoContract>()
+        .module::<ProtocolContract>()
+        .module::<SvgIcon>()
         .class::<Counter>();
 }
 
@@ -85,5 +99,11 @@ impl Counter {
     #[getter]
     pub fn count(&self) -> u32 {
         self.count
+    }
+}
+
+impl Default for Counter {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -1,0 +1,650 @@
+{
+  "baseline": "getpaseo/paseo v0.22.4 (bc54926e5)",
+  "domains": {
+    "Access": {
+      "inbound_tags": [
+        "access.status.get.request",
+        "access.policy.set.request",
+        "access.accounts.list.request",
+        "access.account.update.request",
+        "access.account.avatar.set.request",
+        "access.account.avatar.get.request",
+        "access.account.revoke.request",
+        "access.account.upsert_external.request",
+        "access.credential.revoke.request",
+        "access.invitation.create.request",
+        "access.invitation.list.request",
+        "access.invitation.revoke.request",
+        "access.session.evict.request",
+        "access.session.set_scope.request"
+      ],
+      "outbound_tags": [
+        "access.status.get.response",
+        "access.policy.set.response",
+        "access.accounts.list.response",
+        "access.accounts.changed",
+        "access.account.update.response",
+        "access.account.avatar.set.response",
+        "access.account.avatar.get.response",
+        "access.account.revoke.response",
+        "access.account.upsert_external.response",
+        "access.credential.revoke.response",
+        "access.invitation.create.response",
+        "access.invitation.list.response",
+        "access.invitation.revoke.response",
+        "access.session.evict.response",
+        "access.session.set_scope.response"
+      ]
+    },
+    "Authentication": {
+      "inbound_tags": [
+        "authentication.list_sources.request",
+        "authentication.start.request",
+        "authentication.observe_attempt.request",
+        "authentication.input.request",
+        "authentication.cancel.request",
+        "authentication.disconnect.request",
+        "authentication.revoke.request"
+      ],
+      "outbound_tags": [
+        "authentication.list_sources.response",
+        "authentication.start.response",
+        "authentication.observe_attempt.response",
+        "authentication.input.response",
+        "authentication.cancel.response",
+        "authentication.disconnect.response",
+        "authentication.revoke.response",
+        "authentication.sources.update",
+        "authentication.attempt.update"
+      ]
+    },
+    "HostsHub": {
+      "inbound_tags": [
+        "hosts.list.request",
+        "hosts.add.request",
+        "hosts.update.request",
+        "hosts.remove.request",
+        "hosts.link.open.request",
+        "hosts.link.ack.request",
+        "hosts.route.open.request",
+        "hosts.route.frame.request",
+        "hosts.route.close.request",
+        "hub.execution.agent.create.request",
+        "hub.execution.agent.validate.request",
+        "hub.execution.control.request",
+        "hub.management.daemon.connect.request",
+        "hub.management.daemon.get_status.request",
+        "hub.management.daemon.disconnect.request",
+        "hub.management.daemon.permissions.update.request"
+      ],
+      "outbound_tags": [
+        "hosts.list.response",
+        "hosts.changed",
+        "hosts.add.response",
+        "hosts.update.response",
+        "hosts.remove.response",
+        "hosts.link.open.response",
+        "hosts.route.open.response",
+        "hosts.route.frame",
+        "hosts.route.closed",
+        "hub.execution.agent.create.response",
+        "hub.execution.agent.validate.response",
+        "hub.execution.control.response",
+        "hub.execution.agent.update",
+        "hub.execution.agent.stream",
+        "hub.management.daemon.connect.response",
+        "hub.management.daemon.get_status.response",
+        "hub.management.daemon.disconnect.response",
+        "hub.management.daemon.permissions.update.response"
+      ]
+    },
+    "Tunnels": {
+      "inbound_tags": [
+        "tunnel.providers.list.request",
+        "tunnel.exposures.list.request",
+        "tunnel.exposure.open.request",
+        "tunnel.exposure.close.request",
+        "network.tunnel.create_ticket.request"
+      ],
+      "outbound_tags": [
+        "tunnel.providers.list.response",
+        "tunnel.exposures.list.response",
+        "tunnel.exposure.changed",
+        "tunnel.exposure.open.response",
+        "tunnel.exposure.close.response",
+        "network.tunnel.create_ticket.response"
+      ]
+    },
+    "McpServer": {
+      "inbound_tags": [
+        "mcp_server.get_status.request",
+        "mcp_server.configure.request",
+        "mcp_server.access.list.request",
+        "mcp_server.tokens.create.request",
+        "mcp_server.credentials.revoke.request",
+        "mcp_server.approvals.decide.request",
+        "mcp_server.approval_codes.create.request"
+      ],
+      "outbound_tags": [
+        "mcp_server.get_status.response",
+        "mcp_server.status.changed",
+        "mcp_server.configure.response",
+        "mcp_server.access.list.response",
+        "mcp_server.access.changed",
+        "mcp_server.tokens.create.response",
+        "mcp_server.credentials.revoke.response",
+        "mcp_server.approvals.decide.response",
+        "mcp_server.approval_codes.create.response"
+      ]
+    },
+    "BrowserAutomation": {
+      "inbound_tags": [
+        "browser.host.register.request",
+        "browser.automation.execute.response"
+      ],
+      "outbound_tags": [
+        "browser.host.register.response",
+        "browser.automation.execute.request"
+      ]
+    },
+    "Plugins": {
+      "inbound_tags": [
+        "plugin.catalog.get.request",
+        "plugin.list.request",
+        "plugin.logs.get.request",
+        "plugin.directory.install.request",
+        "plugin.directory.inspect.request",
+        "plugin.source.install.request",
+        "plugin.source.status.request",
+        "plugin.registry.list.request",
+        "plugin.registry.get.request",
+        "plugin.source.update.request",
+        "plugin.source.update.preview.request",
+        "plugin.source.update.apply.request",
+        "plugin.reload.request",
+        "plugin.enable.request",
+        "plugin.disable.request",
+        "plugin.set_required.request",
+        "plugin.remove.request",
+        "plugin.rpc.invoke.request",
+        "plugin.rpc.subscribe.request"
+      ],
+      "outbound_tags": [
+        "plugin.catalog.get.response",
+        "plugin.list.response",
+        "plugin.logs.get.response",
+        "plugin.directory.install.response",
+        "plugin.directory.inspect.response",
+        "plugin.source.install.response",
+        "plugin.source.status.response",
+        "plugin.registry.list.response",
+        "plugin.registry.get.response",
+        "plugin.source.update.response",
+        "plugin.source.update.preview.response",
+        "plugin.source.update.apply.response",
+        "plugin.reload.response",
+        "plugin.enable.response",
+        "plugin.disable.response",
+        "plugin.set_required.response",
+        "plugin.remove.response",
+        "plugin.rpc.invoke.response",
+        "plugin.rpc.subscribe.response",
+        "plugin.rpc.event",
+        "plugin.rpc.closed",
+        "plugin.notification"
+      ]
+    },
+    "ProvidersUsage": {
+      "inbound_tags": [
+        "list_provider_models_request",
+        "list_provider_modes_request",
+        "list_provider_features_request",
+        "provider.controls.list.request",
+        "list_available_providers_request",
+        "get_providers_snapshot_request",
+        "refresh_providers_snapshot_request",
+        "provider_diagnostic_request",
+        "provider.installation.inspect.request",
+        "provider.installation.check_updates.request",
+        "provider.installation.update.request",
+        "provider.installation.update.subscribe.request",
+        "provider.instance.secrets.set.request",
+        "provider.usage.list.request",
+        "usage.list_reports.request"
+      ],
+      "outbound_tags": [
+        "list_provider_models_response",
+        "list_provider_modes_response",
+        "list_provider_features_response",
+        "provider.controls.list.response",
+        "list_available_providers_response",
+        "get_providers_snapshot_response",
+        "providers_snapshot_update",
+        "refresh_providers_snapshot_response",
+        "provider_diagnostic_response",
+        "provider.installation.inspect.response",
+        "provider.installation.check_updates.response",
+        "provider.installation.update.response",
+        "provider.installation.update.subscribe.response",
+        "provider.instance.secrets.set.response",
+        "provider.installation.update.progress",
+        "provider.installation.update.cleared",
+        "provider.usage.list.response",
+        "usage.list_reports.update",
+        "usage.list_reports.response"
+      ]
+    },
+    "VoiceSpeech": {
+      "inbound_tags": [
+        "voice_audio_chunk",
+        "audio_played",
+        "abort_request",
+        "set_voice_mode",
+        "dictation_stream_start",
+        "dictation_stream_chunk",
+        "dictation_stream_finish",
+        "dictation_stream_cancel",
+        "speech.local_models.list.request",
+        "speech.local_models.download.request",
+        "speech.local_models.delete.request"
+      ],
+      "outbound_tags": [
+        "assistant_chunk",
+        "audio_output",
+        "transcription_result",
+        "voice_input_state",
+        "dictation_stream_ack",
+        "dictation_stream_finish_accepted",
+        "dictation_stream_partial",
+        "dictation_stream_final",
+        "dictation_stream_error",
+        "set_voice_mode_response",
+        "speech.local_models.list.response",
+        "speech.local_models.download.response",
+        "speech.local_models.delete.response"
+      ]
+    },
+    "LegacySlash": {
+      "inbound_tags": [
+        "chat/create",
+        "chat/list",
+        "chat/inspect",
+        "chat/delete",
+        "chat/post",
+        "chat/read",
+        "chat/wait",
+        "schedule/create",
+        "schedule/list",
+        "schedule/inspect",
+        "schedule/logs",
+        "schedule/pause",
+        "schedule/resume",
+        "schedule/delete",
+        "schedule/run-once",
+        "schedule/update",
+        "loop/run",
+        "loop/list",
+        "loop/inspect",
+        "loop/logs",
+        "loop/stop"
+      ],
+      "outbound_tags": [
+        "chat/create/response",
+        "chat/list/response",
+        "chat/inspect/response",
+        "chat/delete/response",
+        "chat/post/response",
+        "chat/read/response",
+        "chat/wait/response",
+        "schedule/create/response",
+        "schedule/list/response",
+        "schedule/inspect/response",
+        "schedule/logs/response",
+        "schedule/pause/response",
+        "schedule/resume/response",
+        "schedule/delete/response",
+        "schedule/run-once/response",
+        "schedule/update/response",
+        "loop/run/response",
+        "loop/list/response",
+        "loop/inspect/response",
+        "loop/logs/response",
+        "loop/stop/response"
+      ]
+    }
+  },
+  "samples": {
+    "inbound": {
+      "access_status_get": {
+        "type": "session",
+        "message": {
+          "type": "access.status.get.request",
+          "requestId": "req-acc-1"
+        }
+      },
+      "authentication_start": {
+        "type": "session",
+        "message": {
+          "type": "authentication.start.request",
+          "requestId": "req-auth-1",
+          "sourceId": "openai",
+          "methodId": "oauth",
+          "isLocalClient": true
+        }
+      },
+      "hosts_link_ack": {
+        "type": "session",
+        "message": {
+          "type": "hosts.link.ack.request",
+          "routeId": "route-1",
+          "sequence": 4
+        }
+      },
+      "tunnel_exposure_open": {
+        "type": "session",
+        "message": {
+          "type": "tunnel.exposure.open.request",
+          "requestId": "req-tun-1",
+          "providerId": "cloudflared",
+          "host": "127.0.0.1",
+          "port": 3000,
+          "label": "dev"
+        }
+      },
+      "mcp_server_configure": {
+        "type": "session",
+        "message": {
+          "type": "mcp_server.configure.request",
+          "requestId": "req-mcp-1",
+          "enabled": true,
+          "tunnelProviderId": null,
+          "publicUrl": "https://mcp.example.test",
+          "auth": {
+            "bearerTokens": true,
+            "oauth": true
+          }
+        }
+      },
+      "browser_host_register": {
+        "type": "session",
+        "message": {
+          "type": "browser.host.register.request",
+          "requestId": "req-br-1",
+          "hostKind": "desktop",
+          "label": "Lyrel Desktop",
+          "supportedCommands": ["list_tabs", "new_tab", "snapshot"]
+        }
+      },
+      "browser_execute_response": {
+        "type": "session",
+        "message": {
+          "type": "browser.automation.execute.response",
+          "payload": {
+            "requestId": "req-br-exec-1",
+            "ok": true,
+            "result": {
+              "tabs": []
+            }
+          }
+        }
+      },
+      "plugin_rpc_invoke": {
+        "type": "session",
+        "message": {
+          "type": "plugin.rpc.invoke.request",
+          "requestId": "req-plg-1",
+          "pluginId": "demo-plugin",
+          "method": "ping",
+          "input": { "x": 1 }
+        }
+      },
+      "providers_usage_list_reports": {
+        "type": "session",
+        "message": {
+          "type": "usage.list_reports.request",
+          "requestId": "req-use-1",
+          "forceRefresh": true
+        }
+      },
+      "voice_dictation_start": {
+        "type": "session",
+        "message": {
+          "type": "dictation_stream_start",
+          "dictationId": "dict-1",
+          "format": "audio/pcm;rate=16000;bits=16"
+        }
+      },
+      "voice_abort": {
+        "type": "session",
+        "message": {
+          "type": "abort_request"
+        }
+      },
+      "legacy_chat_post": {
+        "type": "session",
+        "message": {
+          "type": "chat/post",
+          "requestId": "req-chat-1",
+          "room": "general",
+          "body": "hello"
+        }
+      },
+      "legacy_schedule_pause": {
+        "type": "session",
+        "message": {
+          "type": "schedule/pause",
+          "requestId": "req-sched-1",
+          "scheduleId": "sched-1"
+        }
+      },
+      "legacy_loop_stop": {
+        "type": "session",
+        "message": {
+          "type": "loop/stop",
+          "requestId": "req-loop-1",
+          "id": "loop-1"
+        }
+      }
+    },
+    "outbound": {
+      "access_status_resp": {
+        "type": "session",
+        "message": {
+          "type": "access.status.get.response",
+          "payload": {
+            "requestId": "req-acc-1",
+            "policy": {
+              "mode": "protected",
+              "relayRequiresAuth": true,
+              "updatedAt": "2026-12-26T00:00:00Z"
+            }
+          }
+        }
+      },
+      "authentication_attempt_update": {
+        "type": "session",
+        "message": {
+          "type": "authentication.attempt.update",
+          "payload": {
+            "attempt": { "id": "att-1", "state": "waiting" }
+          }
+        }
+      },
+      "hosts_route_closed": {
+        "type": "session",
+        "message": {
+          "type": "hosts.route.closed",
+          "payload": {
+            "subscriptionId": "sub-1",
+            "code": "closed",
+            "message": "done"
+          }
+        }
+      },
+      "tunnel_exposure_changed": {
+        "type": "session",
+        "message": {
+          "type": "tunnel.exposure.changed",
+          "payload": {
+            "subscriptionId": "sub-tun-1",
+            "exposure": { "id": "exp-1", "state": "ready" }
+          }
+        }
+      },
+      "mcp_server_status_changed": {
+        "type": "session",
+        "message": {
+          "type": "mcp_server.status.changed",
+          "payload": {
+            "subscriptionId": "sub-mcp-1",
+            "status": { "enabled": true }
+          }
+        }
+      },
+      "browser_execute_request_list_tabs": {
+        "type": "session",
+        "message": {
+          "type": "browser.automation.execute.request",
+          "requestId": "req-br-exec-1",
+          "command": {
+            "command": "list_tabs",
+            "args": {}
+          }
+        }
+      },
+      "browser_execute_request_new_tab": {
+        "type": "session",
+        "message": {
+          "type": "browser.automation.execute.request",
+          "requestId": "req-br-exec-2",
+          "command": {
+            "command": "new_tab",
+            "args": {
+              "url": "https://example.com"
+            }
+          }
+        }
+      },
+      "browser_execute_request_snapshot": {
+        "type": "session",
+        "message": {
+          "type": "browser.automation.execute.request",
+          "requestId": "req-br-exec-3",
+          "command": {
+            "command": "snapshot",
+            "args": {
+              "browserId": "1735200000000-abcdef"
+            }
+          }
+        }
+      },
+      "plugin_notification": {
+        "type": "session",
+        "message": {
+          "type": "plugin.notification",
+          "payload": {
+            "pluginId": "demo-plugin",
+            "title": "Ready"
+          }
+        }
+      },
+      "providers_usage_update": {
+        "type": "session",
+        "message": {
+          "type": "usage.list_reports.update",
+          "payload": {
+            "requestId": "req-use-1",
+            "reports": []
+          }
+        }
+      },
+      "voice_speech_models_resp": {
+        "type": "session",
+        "message": {
+          "type": "speech.local_models.list.response",
+          "payload": {
+            "requestId": "req-sp-1",
+            "models": [],
+            "error": null
+          }
+        }
+      },
+      "legacy_chat_create_resp": {
+        "type": "session",
+        "message": {
+          "type": "chat/create/response",
+          "payload": {
+            "requestId": "req-chat-1",
+            "room": null,
+            "error": null
+          }
+        }
+      },
+      "legacy_schedule_list_resp": {
+        "type": "session",
+        "message": {
+          "type": "schedule/list/response",
+          "payload": {
+            "requestId": "req-sched-1",
+            "schedules": [],
+            "error": null
+          }
+        }
+      },
+      "legacy_loop_run_resp": {
+        "type": "session",
+        "message": {
+          "type": "loop/run/response",
+          "payload": {
+            "requestId": "req-loop-1",
+            "loop": null,
+            "error": null
+          }
+        }
+      }
+    },
+    "strict_rejections": {
+      "execute_request_extra_field": {
+        "type": "browser.automation.execute.request",
+        "requestId": "req-bad-1",
+        "unexpectedField": true,
+        "command": {
+          "command": "list_tabs",
+          "args": {}
+        }
+      },
+      "tab_target_extra_field": {
+        "type": "browser.automation.execute.request",
+        "requestId": "req-bad-2",
+        "command": {
+          "command": "snapshot",
+          "args": {
+            "browserId": "1735200000000-abcdef",
+            "extra": 123
+          }
+        }
+      },
+      "list_tabs_args_extra_field": {
+        "type": "browser.automation.execute.request",
+        "requestId": "req-bad-3",
+        "command": {
+          "command": "list_tabs",
+          "args": {
+            "extra": true
+          }
+        }
+      },
+      "new_tab_args_extra_field": {
+        "type": "browser.automation.execute.request",
+        "requestId": "req-bad-4",
+        "command": {
+          "command": "new_tab",
+          "args": {
+            "url": "https://example.com",
+            "extra": "nope"
+          }
+        }
+      }
+    }
+  }
+}

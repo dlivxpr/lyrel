@@ -1,0 +1,17 @@
+[workspace]
+resolver = "3"
+members = ["crates/lyrel-protocol", "crates/lyrel-crypto", "crates/lyrel-workflows"]
+exclude = ["ext/lyrel-native", ".nsh", "paseo"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+bytes = "1"
+miniz_oxide = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+serde_yaml_ng = "0.10"

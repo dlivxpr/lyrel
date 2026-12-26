@@ -9,7 +9,7 @@ Normative visual language, semantic tokens, platform density, motion tokens, `sr
 - **Desktop Title Bar**: Custom themed title bar (`titleBar: { style: "hidden" }` + `TitleBar` / `titleBar()` safe insets for macOS traffic lights and Windows/Linux window controls; `.window_drag(true)` on background, `.window_drag(false)` on interactive controls).
 - **Materials & Surfaces**:
   - macOS / iOS 26+: Liquid Glass (`glassEffect`) selectively for floating surfaces over content, with `backdropFilter: "blur(20px)"` fallback.
-  - Windows 11: Main window `backdrop: "mica"` declared in `nsh.json` `"window"` (applied from frame 1); popovers/menus use Acrylic (`popupWindows`).
+  - Windows 11: Main window `backdrop: "window"` (Windows 11 Mica in NSH `0.11.0`) declared in `nsh.json` `"window"` (applied from frame 1); popovers/menus use Acrylic (`popupWindows`).
   - Linux & Web: Solid semantic token surfaces; frosted `backdropFilter` only where supported.
   - Borderless scroll edges use `fadingEdgeLength={12}` (never `maskImage`).
 
@@ -69,7 +69,7 @@ Every state change uses native NSH motion primitives (transitions, springs, `Lay
 
 | Screen / Surface | State Change | NSH Motion Tool | Token(s) | Reduced Motion | Verified |
 | --- | --- | --- | --- | --- | --- |
-| `src/ui/` Core Controls | Hover / press / focus / popup enter-exit / tab indicator / switch thumb | CSS transitions + `spring_move` + `popupStartingClass`/`popupEndingClass` | `duration.fast`, `duration.normal`, `scale.pressed`, `offset.popup`, `spring.snappy` | Opacity-only / instant | Pending implementation |
+| `src/ui/` Core Controls | Hover / press / focus / popup enter-exit / tab indicator / switch thumb | CSS transitions + `spring_move` + `popupStartingClass`/`popupEndingClass` | `duration.fast`, `duration.normal`, `scale.pressed`, `offset.popup`, `spring.snappy` | Opacity-only / instant | Verified on Windows 11 (2026-12-26; Light/Dark × Normal/Reduced Motion via live nsh run --target windows; macOS/Linux/iOS/Android/Web browser visual runs untested) |
 | Cross-Platform Shell (`DockArea` / Sidebar) | Dock collapse/expand, split resize, tab active indicator, panel drag preview | `DockArea` native layout + `Tabs` `spring_move` + `LayoutAnimation` | `duration.normal`, `spring.snappy` | Instant / opacity-only | Pending Slice 1 |
 | Mobile Shell (3-Panel & Global `Sheet`) | 3-panel swipe settle, `Sheet` detent snap, backdrop dim, `NavStack` push/pop | `AnimatedValue` spring + `Sheet` native detents + `NavStack` system transition | `duration.slow`, `spring.snappy` | Opacity fade (`150ms`) | Pending Slice 1 |
 | Command Center & Menus | `Command` dialog enter/exit, highlight move, `ContextMenu` / `Submenu` cascade | `popupStartingClass`/`popupEndingClass` + transitions | `duration.fast`, `offset.popup` | Opacity-only (`120ms`) | Pending Slice 1 |

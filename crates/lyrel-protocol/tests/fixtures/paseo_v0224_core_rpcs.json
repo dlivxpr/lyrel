@@ -1,0 +1,904 @@
+{
+  "baseline": "getpaseo/paseo v0.22.4 (bc54926e5)",
+  "domains": {
+    "Daemon": {
+      "inbound_tags": [
+        "daemon.clients.list.request",
+        "subscription.release.request",
+        "session.events.set_subscription.request",
+        "daemon.get_status.request",
+        "daemon.tailscale.set.request",
+        "daemon.get_pairing_offer.request",
+        "daemon.config.reload.request",
+        "daemon.auth.password.set.request",
+        "diagnostics.request",
+        "get_daemon_config_request",
+        "set_daemon_config_request",
+        "shutdown_server_request",
+        "restart_server_request",
+        "daemon.update.request",
+        "list_available_editors_request",
+        "open_in_editor_request",
+        "client_heartbeat",
+        "ping",
+        "list_commands_request",
+        "register_push_token",
+        "push.unregister.request"
+      ],
+      "outbound_tags": [
+        "daemon.clients.list.response",
+        "daemon.clients.changed",
+        "subscription.release.response",
+        "session.events.set_subscription.response",
+        "activity_log",
+        "status",
+        "pong",
+        "push.unregister.response",
+        "rpc_error",
+        "artifact",
+        "list_available_editors_response",
+        "open_in_editor_response",
+        "daemon.get_status.response",
+        "daemon.tailscale.set.response",
+        "daemon.get_pairing_offer.response",
+        "daemon.config.reload.response",
+        "daemon.auth.password.set.response",
+        "diagnostics.response",
+        "get_daemon_config_response",
+        "set_daemon_config_response",
+        "list_commands_response",
+        "daemon.update.progress",
+        "daemon.update.response"
+      ]
+    },
+    "Projects": {
+      "inbound_tags": [
+        "project.list.request",
+        "project.suggestions.request",
+        "project.rename.request",
+        "project.icon.set.request",
+        "project.remove.request",
+        "read_project_config_request",
+        "write_project_config_request",
+        "open_project_request",
+        "project.add.request",
+        "project.create_directory.request",
+        "project.github.clone.request",
+        "project_icon_request",
+        "project.icon.get.request"
+      ],
+      "outbound_tags": [
+        "project.update",
+        "project.list.response",
+        "project.suggestions.response",
+        "project.add.response",
+        "project.create_directory.response",
+        "open_project_response",
+        "project.github.clone.response",
+        "read_project_config_response",
+        "write_project_config_response",
+        "project.rename.response",
+        "project.icon.set.response",
+        "project.remove.response",
+        "project_icon_response",
+        "project.icon.get.response"
+      ]
+    },
+    "Workspaces": {
+      "inbound_tags": [
+        "fetch_workspaces_request",
+        "fetch_workspace_request",
+        "close_items_request",
+        "workspace.title.set.request",
+        "workspace.metadata.update.request",
+        "workspace.pin.set.request",
+        "workspace.base_branch.set.request",
+        "workspace.label.list.request",
+        "workspace.label.assignment.set.request",
+        "workspace.label.update.request",
+        "workspace.label.delete.request",
+        "workspace.label.delete.inspect.request",
+        "workspace.recovery.inspect.request",
+        "workspace.recovery.restore.request",
+        "workspace.archive.list.request",
+        "workspace.archive.undo.request",
+        "workspace.archive.inspect.request",
+        "workspace_setup_status_request",
+        "workspace.setup.subscribe.request",
+        "workspace.setup.run.request",
+        "workspace.github.search_repositories.request",
+        "archive_workspace_request",
+        "workspace.create.request",
+        "creation.subscribe.request",
+        "workspace.clear_attention.request",
+        "workspace.mark_unread.request",
+        "start_workspace_script_request",
+        "workspace.script.list.request",
+        "workspace.script.start.request",
+        "workspace.script.stop.request",
+        "workspace.script.tunnel.open.request",
+        "workspace.script.tunnel.close.request"
+      ],
+      "outbound_tags": [
+        "workspace_update",
+        "workspace.label.list.response",
+        "workspace.label.update",
+        "workspace.label.assignment.set.response",
+        "workspace.label.update.response",
+        "workspace.label.delete.response",
+        "workspace.label.delete.inspect.response",
+        "script_status_update",
+        "workspace_setup_progress",
+        "workspace_setup_status_response",
+        "workspace.setup.subscribe.response",
+        "workspace.setup.run.response",
+        "fetch_workspaces_response",
+        "fetch_workspace_response",
+        "workspace.github.search_repositories.response",
+        "start_workspace_script_response",
+        "workspace.script.list.response",
+        "workspace.script.start.response",
+        "workspace.script.stop.response",
+        "workspace.script.tunnel.open.response",
+        "workspace.script.tunnel.close.response",
+        "archive_workspace_response",
+        "workspace.create.response",
+        "workspace.create.update",
+        "creation.subscribe.response",
+        "workspace.clear_attention.response",
+        "workspace.mark_unread.response",
+        "workspace.title.set.response",
+        "workspace.metadata.update.response",
+        "workspace.pin.set.response",
+        "workspace.base_branch.set.response",
+        "workspace.recovery.inspect.response",
+        "workspace.recovery.restore.response",
+        "workspace.archive.list.response",
+        "workspace.archive.undo.response",
+        "workspace.archive.inspect.response",
+        "close_items_response"
+      ]
+    },
+    "AgentsTimeline": {
+      "inbound_tags": [
+        "fetch_agents_request",
+        "fetch_agent_history_request",
+        "fetch_recent_provider_sessions_request",
+        "fetch_agent_request",
+        "delete_agent_request",
+        "archive_agent_request",
+        "agent.unarchive.request",
+        "update_agent_request",
+        "agent.metadata.update.request",
+        "send_agent_message_request",
+        "agent.provider.switch.request",
+        "wait_for_finish_request",
+        "agent.timeline.append.request",
+        "agent.skills.get_status.request",
+        "agent.skills.reconcile.request",
+        "agent.skills.uninstall.request",
+        "agent.skills.save_selection.request",
+        "agent.skills.import_legacy_selection.request",
+        "create_agent_request",
+        "resume_agent_request",
+        "import_agent_request",
+        "refresh_agent_request",
+        "cancel_agent_request",
+        "fetch_agent_timeline_request",
+        "agent.timeline.search.request",
+        "agent.timeline.list_prompts.request",
+        "agent.provider_subagents.list.request",
+        "agent.provider_subagents.archive.request",
+        "agent.background_work.list.request",
+        "agent.background_work.stop.request",
+        "agent.queue.withdraw.request",
+        "agent.queue.promote.request",
+        "agent.provider_subagents.timeline.get.request",
+        "agent.timeline.set_subscription.request",
+        "agent.fork_context.request",
+        "set_agent_mode_request",
+        "set_agent_model_request",
+        "set_agent_thinking_request",
+        "set_agent_feature_request",
+        "agent.config.apply.request",
+        "agent.detach.request",
+        "agent.rewind.request",
+        "agent_permission_response",
+        "agent.create.request",
+        "clear_agent_attention"
+      ],
+      "outbound_tags": [
+        "agent.timeline.append.response",
+        "agent.skills.get_status.response",
+        "agent.skills.reconcile.response",
+        "agent.skills.uninstall.response",
+        "agent.skills.save_selection.response",
+        "agent.skills.import_legacy_selection.response",
+        "agent_update",
+        "agent_stream",
+        "agent_status",
+        "fetch_agents_response",
+        "fetch_agent_history_response",
+        "fetch_recent_provider_sessions_response",
+        "fetch_agent_response",
+        "fetch_agent_timeline_response",
+        "agent.timeline.replacement",
+        "agent.timeline.rewind",
+        "agent.timeline.search.response",
+        "agent.timeline.list_prompts.response",
+        "agent.provider_subagents.list.response",
+        "agent.provider_subagents.archive.response",
+        "agent.provider_subagents.timeline.get.response",
+        "agent.provider_subagents.update",
+        "agent.background_work.list.response",
+        "agent.background_work.stop.response",
+        "agent.background_work.update",
+        "agent.queue.withdraw.response",
+        "agent.queue.promote.response",
+        "agent.timeline.set_subscription.response",
+        "agent_attention_required",
+        "agent.fork_context.response",
+        "cancel_agent_response",
+        "clear_agent_attention_response",
+        "agent.create.response",
+        "agent.create.update",
+        "send_agent_message_response",
+        "agent.provider.switch.response",
+        "set_agent_mode_response",
+        "set_agent_model_response",
+        "set_agent_thinking_response",
+        "set_agent_feature_response",
+        "agent.config.apply.response",
+        "agent.detach.response",
+        "agent.rewind.response",
+        "update_agent_response",
+        "agent.metadata.update.response",
+        "wait_for_finish_response",
+        "agent_permission_request",
+        "agent_permission_resolved",
+        "agent_deleted",
+        "agent_archived",
+        "agent.unarchive.response"
+      ]
+    },
+    "CheckoutForge": {
+      "inbound_tags": [
+        "diff.subscribe.request",
+        "diff.unsubscribe.request",
+        "checkout_status_request",
+        "checkout.diff.get.request",
+        "subscribe_checkout_diff_request",
+        "unsubscribe_checkout_diff_request",
+        "checkout_commit_request",
+        "checkout_merge_request",
+        "checkout_merge_from_base_request",
+        "checkout_pull_request",
+        "checkout_push_request",
+        "checkout.refresh.request",
+        "checkout.discard_changes.request",
+        "checkout_pr_create_request",
+        "checkout_pr_merge_request",
+        "checkout.forge.set_auto_merge.request",
+        "checkout.github.set_auto_merge.request",
+        "checkout.commits.list.request",
+        "checkout.worktrees.list.request",
+        "checkout.commits.file_diff.request",
+        "checkout.forge.get_check_details.request",
+        "checkout.github.get_check_details.request",
+        "checkout_pr_status_request",
+        "pull_request_timeline_request",
+        "checkout_switch_branch_request",
+        "checkout.rename_branch.request",
+        "stash_save_request",
+        "stash_pop_request",
+        "stash_list_request",
+        "validate_branch_request",
+        "branch_suggestions_request",
+        "forge.search.request",
+        "github_search_request",
+        "directory_suggestions_request",
+        "paseo_worktree_list_request",
+        "paseo_worktree_archive_request",
+        "create_paseo_worktree_request"
+      ],
+      "outbound_tags": [
+        "diff.subscribe.response",
+        "checkout_status_response",
+        "checkout_status_update",
+        "checkout.diff.get.response",
+        "subscribe_checkout_diff_response",
+        "checkout_diff_update",
+        "checkout_commit_response",
+        "checkout_merge_response",
+        "checkout_merge_from_base_response",
+        "checkout_pull_response",
+        "checkout_push_response",
+        "checkout.refresh.response",
+        "checkout.discard_changes.response",
+        "checkout_pr_create_response",
+        "checkout_pr_merge_response",
+        "checkout.forge.set_auto_merge.response",
+        "checkout.github.set_auto_merge.response",
+        "checkout.commits.list.response",
+        "checkout.worktrees.list.response",
+        "checkout.commits.file_diff.response",
+        "checkout.forge.get_check_details.response",
+        "checkout.github.get_check_details.response",
+        "checkout_pr_status_response",
+        "pull_request_timeline_response",
+        "checkout_switch_branch_response",
+        "checkout.rename_branch.response",
+        "stash_save_response",
+        "stash_pop_response",
+        "stash_list_response",
+        "validate_branch_response",
+        "branch_suggestions_response",
+        "forge.search.response",
+        "github_search_response",
+        "directory_suggestions_response",
+        "paseo_worktree_list_response",
+        "paseo_worktree_archive_response",
+        "create_paseo_worktree_response"
+      ]
+    },
+    "Fs": {
+      "inbound_tags": [
+        "file_explorer_request",
+        "fs.file.subscribe.request",
+        "fs.file.unsubscribe.request",
+        "fs.file.write.request",
+        "fs.entry.create.request",
+        "fs.entry.rename.request",
+        "fs.entry.duplicate.request",
+        "fs.entry.delete.request",
+        "file_download_token_request",
+        "file.upload.request"
+      ],
+      "outbound_tags": [
+        "file_explorer_response",
+        "fs.file.subscribe.response",
+        "fs.file.unsubscribe.response",
+        "fs.file.write.response",
+        "fs.entry.create.response",
+        "fs.entry.rename.response",
+        "fs.entry.duplicate.response",
+        "fs.entry.delete.response",
+        "fs.file.update",
+        "file_download_token_response",
+        "file.upload.response"
+      ]
+    },
+    "Terminals": {
+      "inbound_tags": [
+        "list_terminals_request",
+        "subscribe_terminals_request",
+        "unsubscribe_terminals_request",
+        "create_terminal_request",
+        "terminal.rename.request",
+        "subscribe_terminal_request",
+        "unsubscribe_terminal_request",
+        "terminal_input",
+        "kill_terminal_request",
+        "capture_terminal_request"
+      ],
+      "outbound_tags": [
+        "list_terminals_response",
+        "terminals_changed",
+        "create_terminal_response",
+        "terminal.rename.response",
+        "subscribe_terminal_response",
+        "kill_terminal_response",
+        "capture_terminal_response",
+        "terminal_stream_exit",
+        "terminal_attention_required"
+      ]
+    },
+    "Sync": {
+      "inbound_tags": [
+        "agent.queue.sync.request",
+        "workspace.archive.sync.request",
+        "agent.archive.sync.request"
+      ],
+      "outbound_tags": [
+        "agent.queue.sync.response",
+        "agent.queue.update",
+        "workspace.archive.sync.response",
+        "workspace.archive.update",
+        "agent.archive.sync.response",
+        "agent.archive.update"
+      ]
+    }
+  },
+  "samples": {
+    "inbound": {
+      "daemon_ping": {
+        "type": "session",
+        "message": {
+          "type": "ping",
+          "requestId": "req-ping-1",
+          "clientSentAt": 1700000000000
+        }
+      },
+      "daemon_get_status": {
+        "type": "session",
+        "message": {
+          "type": "daemon.get_status.request",
+          "requestId": "req-st-1",
+          "includeProviders": true,
+          "unknownFutureFlag": true
+        }
+      },
+      "daemon_events_subscribe": {
+        "type": "session",
+        "message": {
+          "type": "session.events.set_subscription.request",
+          "requestId": "req-ev-1",
+          "events": [
+            "project.update",
+            "future.event.v99",
+            "activity_log"
+          ],
+          "notifications": true
+        }
+      },
+      "projects_read_config": {
+        "type": "session",
+        "message": {
+          "type": "read_project_config_request",
+          "requestId": "req-pc-1",
+          "repoRoot": "/repo/lyrel"
+        }
+      },
+      "projects_write_config": {
+        "type": "session",
+        "message": {
+          "type": "write_project_config_request",
+          "requestId": "req-pc-2",
+          "repoRoot": "/repo/lyrel",
+          "config": {
+            "worktree": {
+              "setup": "cargo test"
+            },
+            "customKey": 42
+          },
+          "expectedRevision": {
+            "mtimeMs": 1735200000000,
+            "size": 128
+          }
+        }
+      },
+      "workspaces_create": {
+        "type": "session",
+        "message": {
+          "type": "workspace.create.request",
+          "requestId": "req-ws-1",
+          "source": {
+            "kind": "project",
+            "projectId": "prj_1"
+          },
+          "title": "Slice 0"
+        }
+      },
+      "workspaces_script_start": {
+        "type": "session",
+        "message": {
+          "type": "workspace.script.start.request",
+          "requestId": "req-sc-1",
+          "workspaceId": "wks_0123456789abcdef",
+          "scriptName": "dev"
+        }
+      },
+      "agents_send_message": {
+        "type": "session",
+        "message": {
+          "type": "send_agent_message_request",
+          "requestId": "req-ag-1",
+          "agentId": "agt_1",
+          "text": "hello",
+          "attachments": []
+        }
+      },
+      "agents_timeline_fetch": {
+        "type": "session",
+        "message": {
+          "type": "fetch_agent_timeline_request",
+          "requestId": "req-tl-1",
+          "agentId": "agt_1",
+          "direction": "tail",
+          "limit": 50
+        }
+      },
+      "checkout_diff_subscribe": {
+        "type": "session",
+        "message": {
+          "type": "diff.subscribe.request",
+          "requestId": "req-df-1",
+          "cwd": "/repo/lyrel",
+          "base": "main",
+          "head": "HEAD",
+          "highlight": true
+        }
+      },
+      "checkout_diff_unsubscribe": {
+        "type": "session",
+        "message": {
+          "type": "diff.unsubscribe.request",
+          "subscriptionId": "sub-diff-1"
+        }
+      },
+      "fs_write": {
+        "type": "session",
+        "message": {
+          "type": "fs.file.write.request",
+          "requestId": "req-fs-1",
+          "cwd": "/repo/lyrel",
+          "path": "README.md",
+          "content": "# Lyrel\n",
+          "contentEncoding": "utf-8",
+          "expectedModifiedAt": "2026-12-26T00:00:00.000Z"
+        }
+      },
+      "terminals_rename": {
+        "type": "session",
+        "message": {
+          "type": "terminal.rename.request",
+          "requestId": "req-tm-1",
+          "terminalId": "term-1",
+          "title": "Build"
+        }
+      },
+      "terminals_input": {
+        "type": "session",
+        "message": {
+          "type": "terminal_input",
+          "terminalId": "term-1",
+          "message": {
+            "type": "input",
+            "data": "ls\n"
+          }
+        }
+      },
+      "sync_agent_queue_req": {
+        "type": "session",
+        "message": {
+          "type": "agent.queue.sync.request",
+          "requestId": "req-sq-1",
+          "args": {
+            "agentId": "agt_1"
+          },
+          "subscribe": {
+            "subscriptionId": "sub-q-1"
+          },
+          "sync": {
+            "epoch": "ep-1",
+            "afterSeq": 3
+          }
+        }
+      },
+      "sync_workspace_archive_req": {
+        "type": "session",
+        "message": {
+          "type": "workspace.archive.sync.request",
+          "requestId": "req-sw-1",
+          "args": {}
+        }
+      },
+      "sync_agent_archive_req": {
+        "type": "session",
+        "message": {
+          "type": "agent.archive.sync.request",
+          "requestId": "req-sa-1",
+          "args": {
+            "workspaceId": "wks_1"
+          }
+        }
+      }
+    },
+    "outbound": {
+      "daemon_pong": {
+        "type": "session",
+        "message": {
+          "type": "pong",
+          "payload": {
+            "requestId": "req-ping-1",
+            "clientSentAt": 1700000000000,
+            "serverReceivedAt": 1700000000005,
+            "serverSentAt": 1700000000006
+          }
+        }
+      },
+      "daemon_rpc_error": {
+        "type": "session",
+        "message": {
+          "type": "rpc_error",
+          "payload": {
+            "requestId": "req-bad",
+            "requestType": "daemon.get_status.request",
+            "error": "boom",
+            "code": "internal_error"
+          }
+        }
+      },
+      "daemon_update_progress": {
+        "type": "session",
+        "message": {
+          "type": "daemon.update.progress",
+          "payload": {
+            "requestId": "req-up-1",
+            "phase": "downloading"
+          }
+        }
+      },
+      "daemon_artifact": {
+        "type": "session",
+        "message": {
+          "type": "artifact",
+          "payload": {
+            "type": "markdown",
+            "id": "art-1",
+            "title": "Plan",
+            "content": "# Plan",
+            "isBase64": false
+          }
+        }
+      },
+      "projects_read_config_ok": {
+        "type": "session",
+        "message": {
+          "type": "read_project_config_response",
+          "payload": {
+            "requestId": "req-pc-1",
+            "repoRoot": "/repo/lyrel",
+            "ok": true,
+            "config": {
+              "worktree": {
+                "setup": "cargo check"
+              }
+            },
+            "revision": {
+              "mtimeMs": 1735200000000,
+              "size": 64
+            }
+          }
+        }
+      },
+      "projects_read_config_err": {
+        "type": "session",
+        "message": {
+          "type": "read_project_config_response",
+          "payload": {
+            "requestId": "req-pc-1",
+            "repoRoot": "/repo/lyrel",
+            "ok": false,
+            "error": {
+              "code": "project_not_found"
+            }
+          }
+        }
+      },
+      "workspaces_script_status": {
+        "type": "session",
+        "message": {
+          "type": "script_status_update",
+          "payload": {
+            "workspaceId": "wks_1",
+            "scripts": [
+              {
+                "name": "dev",
+                "status": "running"
+              }
+            ]
+          }
+        }
+      },
+      "workspaces_creation_update": {
+        "type": "session",
+        "message": {
+          "type": "workspace.create.update",
+          "payload": {
+            "kind": "workspace",
+            "idempotencyKey": "idem-1",
+            "revision": 2,
+            "phase": "workspace_ready",
+            "workspaceId": "wks_1"
+          }
+        }
+      },
+      "agents_timeline_fetch_resp": {
+        "type": "session",
+        "message": {
+          "type": "fetch_agent_timeline_response",
+          "payload": {
+            "requestId": "req-tl-1",
+            "agentId": "agt_1",
+            "agent": {
+              "id": "agt_1"
+            },
+            "direction": "tail",
+            "projection": "projected",
+            "epoch": "ep-1",
+            "reset": false,
+            "staleCursor": false,
+            "gap": false,
+            "window": {
+              "minSeq": 1,
+              "maxSeq": 3,
+              "nextSeq": 4
+            },
+            "startCursor": null,
+            "endCursor": null,
+            "hasOlder": false,
+            "hasNewer": false,
+            "entries": [
+              {
+                "provider": "mock",
+                "item": {
+                  "type": "user_message",
+                  "text": "hi"
+                },
+                "timestamp": "2026-12-26T00:00:00.000Z",
+                "seqStart": 1,
+                "seqEnd": 1,
+                "sourceSeqRanges": [],
+                "collapsed": []
+              },
+              {
+                "provider": "mock",
+                "item": {
+                  "type": "future_timeline_item_v99",
+                  "foo": "bar"
+                },
+                "timestamp": "2026-12-26T00:00:01.000Z",
+                "seqStart": 2,
+                "seqEnd": 2,
+                "sourceSeqRanges": [],
+                "collapsed": []
+              },
+              {
+                "provider": "mock",
+                "item": {
+                  "type": "assistant_message",
+                  "text": "hello"
+                },
+                "timestamp": "2026-12-26T00:00:02.000Z",
+                "seqStart": 3,
+                "seqEnd": 3,
+                "sourceSeqRanges": [],
+                "collapsed": []
+              }
+            ],
+            "error": null
+          }
+        }
+      },
+      "checkout_diff_subscribe_resp": {
+        "type": "session",
+        "message": {
+          "type": "diff.subscribe.response",
+          "payload": {
+            "requestId": "req-df-1",
+            "subscriptionId": "sub-diff-1",
+            "slot": 1,
+            "error": null
+          }
+        }
+      },
+      "fs_file_update": {
+        "type": "session",
+        "message": {
+          "type": "fs.file.update",
+          "payload": {
+            "subscriptionId": "sub-fs-1",
+            "version": {
+              "revision": "rev-2",
+              "modifiedAt": "2026-12-26T00:00:01.000Z"
+            }
+          }
+        }
+      },
+      "terminals_rename_resp": {
+        "type": "session",
+        "message": {
+          "type": "terminal.rename.response",
+          "payload": {
+            "requestId": "req-tm-1",
+            "success": true,
+            "error": null
+          }
+        }
+      },
+      "sync_agent_queue_update": {
+        "type": "session",
+        "message": {
+          "type": "agent.queue.update",
+          "payload": {
+            "subscriptionId": "sub-q-1",
+            "epoch": "ep-1",
+            "prevSeq": 3,
+            "seq": 4,
+            "event": {
+              "upserts": [
+                {
+                  "seq": 4,
+                  "value": {
+                    "id": "q-1",
+                    "seq": 4
+                  }
+                }
+              ],
+              "removals": [],
+              "meta": {
+                "held": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "malformed": {
+      "missing_type": {
+        "requestId": "req-1"
+      },
+      "unknown_type": {
+        "type": "future.domain.ping.request",
+        "requestId": "req-1"
+      },
+      "daemon_ping_missing_request_id": {
+        "type": "ping"
+      },
+      "terminal_rename_wrong_type": {
+        "type": "terminal.rename.request",
+        "requestId": "r1",
+        "terminalId": 123,
+        "title": "x"
+      },
+      "events_malformed_non_string": {
+        "type": "session.events.set_subscription.request",
+        "requestId": "req-ev-bad",
+        "events": [
+          "project.update",
+          42
+        ]
+      },
+      "timeline_malformed_known_entry": {
+        "type": "fetch_agent_timeline_response",
+        "payload": {
+          "requestId": "req-tl-bad",
+          "agentId": "agt_1",
+          "agent": {
+            "id": "agt_1"
+          },
+          "direction": "tail",
+          "projection": "projected",
+          "epoch": "ep-1",
+          "reset": false,
+          "staleCursor": false,
+          "gap": false,
+          "window": {
+            "minSeq": 1,
+            "maxSeq": 1,
+            "nextSeq": 2
+          },
+          "startCursor": null,
+          "endCursor": null,
+          "hasOlder": false,
+          "hasNewer": false,
+          "entries": [
+            {
+              "provider": "mock",
+              "item": {
+                "type": "user_message"
+              },
+              "timestamp": "2026-12-26T00:00:00.000Z",
+              "seqStart": 1,
+              "seqEnd": 1,
+              "sourceSeqRanges": [],
+              "collapsed": []
+            }
+          ],
+          "error": null
+        }
+      }
+    }
+  }
+}

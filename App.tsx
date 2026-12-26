@@ -1,6 +1,8 @@
 import { mount, signal, Text, View } from "nsh";
 import { Window } from "nsh/desktop";
+import { t } from "nsh/i18n";
 import { Badge, Counter, Format } from "lyrel-native";
+import { Gallery } from "./src/ui";
 
 // Its count lives in Rust (`ext/lyrel-native/src/lib.rs`).
 const counter = new Counter();
@@ -8,19 +10,23 @@ const counter = new Counter();
 function App() {
   const count = signal(counter.count);
   return (
-    <View
-      style={{
-        flex: 1,
-        paddingTop: "env(safe-area-inset-top)",
-        paddingRight: "env(safe-area-inset-right)",
-        paddingBottom: "env(safe-area-inset-bottom)",
-        paddingLeft: "env(safe-area-inset-left)",
-        alignItems: "center", justifyContent: "center", gap: 16,
-      }}
-    >
-      <Text class="text-foreground" style={{ fontSize: 22 }}>{count() ? `Pressed ${Format.times(count())}` : "Not pressed yet"}</Text>
-      <Badge label="Press me" onPress={() => count.set(counter.increment())} />
-    </View>
+    <Gallery
+      footer={
+        <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-(--radius) border border-border bg-card px-4 py-3">
+          <View class="gap-1">
+            <Text class="text-xs font-medium text-muted-foreground">
+              {t("gallery.controls.nativeSmoke")}
+            </Text>
+            <Text class="text-sm font-medium text-foreground">
+              {count()
+                ? t("app.counter.pressed", { times: Format.times(count()) })
+                : t("app.counter.empty")}
+            </Text>
+          </View>
+          <Badge label={t("app.counter.action")} onPress={() => count.set(counter.increment())} />
+        </View>
+      }
+    />
   );
 }
 

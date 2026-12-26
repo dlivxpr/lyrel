@@ -1,0 +1,21 @@
+{
+  "list_with_unknown_variants": [
+    { "type": "known_item", "id": "item-1", "extraFutureField": true },
+    { "type": "future_item_v99", "payload": { "nested": 1 } },
+    { "type": "known_item", "id": "item-2" },
+    { "type": "another_future_item" }
+  ],
+  "list_with_malformed_known_variant": [
+    { "type": "known_item", "id": "item-1" },
+    { "type": "known_item" }
+  ],
+  "list_with_missing_tag": [
+    { "id": "item-1" }
+  ],
+  "single_unknown_variant": {
+    "type": "future_item_v99"
+  },
+  "single_malformed_known_variant": {
+    "type": "known_item"
+  }
+}

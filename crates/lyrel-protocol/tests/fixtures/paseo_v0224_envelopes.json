@@ -1,0 +1,104 @@
+{
+  "inbound": {
+    "ping": { "type": "ping" },
+    "hello": {
+      "type": "hello",
+      "clientId": "client-1",
+      "clientType": "browser",
+      "protocolVersion": 1,
+      "sessionPermissions": ["daemon.read", "workspace.write"],
+      "routed": false,
+      "hostLink": false,
+      "producer": { "serverId": "srv-1", "sourceId": "src-1" },
+      "auth": { "kind": "password", "password": "redacted-fixture-value" },
+      "device": { "alg": "ed25519", "publicKeyB64": "AAAA", "label": "Dev Laptop" },
+      "invite": "inv-123",
+      "appVersion": "0.22.4",
+      "clientInfo": {
+        "name": "Lyrel",
+        "platform": "windows",
+        "appKind": "desktop",
+        "osName": "Windows",
+        "osVersion": "11",
+        "deviceModel": "Workstation",
+        "browserName": "none"
+      },
+      "capabilities": {
+        "binary_chunking_v1": true,
+        "terminal_chunked_replay": true,
+        "frame_codecs": ["deflate-raw"],
+        "hello_rejection": true,
+        "evolvable_hello_rejection": true,
+        "owned_subscriptions": true,
+        "voice": true,
+        "pushNotifications": false
+      }
+    },
+    "hello_proof": {
+      "type": "hello.proof",
+      "alg": "ed25519",
+      "signatureB64": "BBBB"
+    },
+    "tunnel_hello": {
+      "type": "tunnel_hello",
+      "ticket": "ticket-abc"
+    },
+    "recording_state": {
+      "type": "recording_state",
+      "isRecording": true
+    },
+    "session_ping": {
+      "type": "session",
+      "message": {
+        "type": "ping",
+        "requestId": "req-ping-1",
+        "clientSentAt": 1700000000000
+      }
+    }
+  },
+  "outbound": {
+    "pong": { "type": "pong" },
+    "hello_challenge": {
+      "type": "hello.challenge",
+      "nonce": "nonce-123",
+      "daemonPublicKeyB64": "CCCC",
+      "serverId": "srv-1"
+    },
+    "hello_rejected": {
+      "type": "hello.rejected",
+      "reason": "auth_required",
+      "accepts": ["device_key", "password"],
+      "message": "Authentication required",
+      "action": {
+        "type": "open_url",
+        "url": "https://example.invalid/auth",
+        "label": "Sign in"
+      }
+    },
+    "session_pong": {
+      "type": "session",
+      "message": {
+        "type": "pong",
+        "payload": {
+          "requestId": "req-ping-1",
+          "clientSentAt": 1700000000000,
+          "serverReceivedAt": 1700000000010,
+          "serverSentAt": 1700000000012
+        }
+      }
+    }
+  },
+  "tunnel": {
+    "tunnel_ready": {
+      "type": "tunnel_ready",
+      "maxFramePayloadBytes": 65536,
+      "initialStreamWindowBytes": 524288,
+      "initialConnectionWindowBytes": 4194304
+    },
+    "tunnel_error": {
+      "type": "tunnel_error",
+      "code": "invalid_ticket",
+      "message": "Ticket expired"
+    }
+  }
+}

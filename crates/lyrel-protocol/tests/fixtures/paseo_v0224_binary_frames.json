@@ -1,0 +1,13 @@
+{
+  "description": "Self-contained Paseo v0.22.4 (bc54926e5) binary frame golden vectors (hex bytes).",
+  "terminal_output": "01077074792d6f7574",
+  "file_end_req_1": "12057265712d31",
+  "plugin_event_sub_1": "20057375622d31deadbeef",
+  "host_route_r1": "300002723101026162",
+  "diff_begin_empty": "400001010000000000",
+  "diff_bodies_non_bmp_utf16_runs": "410001010101780100000101018107f09f988065cc81010304",
+  "network_tunnel_half_close_s1": "01050000000000010000000000000000",
+  "network_tunnel_window_update_conn_1024": "0104000000000000000000040000000000000400",
+  "network_tunnel_close_reset_bye": "01060000000000010000000500000000000b627965",
+  "frame_transport_raw_text_chunk_hi": "310100036869"
+}

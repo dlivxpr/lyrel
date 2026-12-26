@@ -1,0 +1,115 @@
+{
+  "valid_full": {
+    "worktree": {
+      "setup": "npm install",
+      "teardown": ["npm run cleanup", "   "],
+      "teardownTimeoutMs": 15000,
+      "servicePorts": {
+        "range": "3000-3010"
+      },
+      "futureWorktreeFlag": 42
+    },
+    "scripts": {
+      "dev": {
+        "type": "service",
+        "command": "npm run dev",
+        "port": 3000
+      }
+    },
+    "metadataGeneration": {
+      "title": {
+        "instructions": "Keep it short"
+      },
+      "agentTitle": {
+        "instructions": "Legacy agent title prompt"
+      }
+    },
+    "customExtension": {
+      "enabled": true
+    }
+  },
+  "bad_timeout_over_max": {
+    "worktree": {
+      "setup": ["echo setup"],
+      "teardown": "echo teardown",
+      "teardownTimeoutMs": 2147483648
+    }
+  },
+  "bad_timeout_string": {
+    "worktree": {
+      "setup": "echo ok",
+      "teardownTimeoutMs": "fast"
+    }
+  },
+  "bad_service_ports_zero": {
+    "worktree": {
+      "servicePorts": {
+        "range": "0-80"
+      }
+    }
+  },
+  "bad_service_ports_reversed": {
+    "worktree": {
+      "servicePorts": {
+        "range": "5000-4000"
+      }
+    }
+  },
+  "bad_service_ports_over_65535": {
+    "worktree": {
+      "servicePorts": {
+        "range": "1-70000"
+      }
+    }
+  },
+  "bad_service_ports_empty": {
+    "worktree": {
+      "servicePorts": {}
+    }
+  },
+  "valid_service_ports_script": {
+    "worktree": {
+      "servicePorts": {
+        "portScript": " ./scripts/alloc-port.sh "
+      }
+    }
+  },
+  "partial_corrupt_scripts_and_worktree": {
+    "worktree": {
+      "setup": ["npm ci", 123, "  "]
+    },
+    "scripts": {
+      "good": {
+        "type": "command",
+        "command": "cargo test"
+      },
+      "bad": 12345
+    }
+  },
+  "corrupt_worktree_root": {
+    "worktree": "not-an-object",
+    "scripts": "also-not-an-object"
+  },
+  "rpc_errors": {
+    "project_not_found": {
+      "code": "project_not_found"
+    },
+    "invalid_project_config": {
+      "code": "invalid_project_config"
+    },
+    "stale_with_revision": {
+      "code": "stale_project_config",
+      "currentRevision": {
+        "mtimeMs": 1735200000123.5,
+        "size": 512
+      }
+    },
+    "stale_null_revision": {
+      "code": "stale_project_config",
+      "currentRevision": null
+    },
+    "write_failed": {
+      "code": "write_failed"
+    }
+  }
+}
