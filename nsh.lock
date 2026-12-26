@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "lyrel-native",
+      "version": "0.1.0",
+      "path": "ext/lyrel-native",
+      "module": "lyrel-native"
+    }
+  ]
+}

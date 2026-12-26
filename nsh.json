@@ -1,0 +1,11 @@
+{
+  "name": "Lyrel",
+  "id": "com.example.lyrel",
+  "version": "1.0.0",
+  "build": 1,
+  "dependencies": {
+    "lyrel-native": {
+      "path": "ext/lyrel-native"
+    }
+  }
+}
