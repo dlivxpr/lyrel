@@ -5,6 +5,10 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod browser_profiles;
+pub mod browser_proxy;
+pub mod browser_rpc;
+pub mod browser_webview;
 pub mod crypto_dto;
 pub mod desktop_daemon;
 pub mod diff_assembler;
@@ -22,6 +26,7 @@ pub mod slice2_dto;
 pub mod slice3_dto;
 pub mod slice4_dto;
 pub mod slice5_dto;
+pub mod slice6_dto;
 pub mod ssh_tunnel;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
@@ -93,6 +98,17 @@ pub use slice5_dto::{
     UsageLoginErrorDto, UsageProblemDto, UsageProviderInstanceRefDto, UsageRefreshDeferredDto,
     UsageReportEntryDto, UsageStreamEventDto, UsageWindowDto,
 };
+pub use slice6_dto::{
+    BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
+    BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
+    ScheduleInspectResultDto, ScheduleListResultDto, ScheduleLogsResultDto, ScheduleRecordDto,
+    ScheduleRunLogEntryDto, ScheduleUpdateInputDto, ScriptActionResultDto, ScriptOutputDto,
+    ScriptStatusEntryDto, ScriptStatusUpdateDto, ScriptTunnelResultDto, ScriptTunnelSummaryDto,
+    WorkflowDefinitionDto, WorkflowDiagnosticDto, WorkflowGateChoiceDto,
+    WorkflowGateResolveInputDto, WorkflowGateResolveResultDto, WorkflowGateSummaryDto,
+    WorkflowRunSummaryDto, WorkflowStepAttemptDto, WorkflowTriggerInputDto,
+    WorkflowTriggerResultDto, WorkflowValidator, WorkflowYamlValidationDto,
+};
 pub use svg_sanitize::SvgIcon;
 pub use terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
@@ -101,6 +117,13 @@ pub use terminal_bridge::{
 pub use timeline_reducer::{
     PaneFindMatchDto, PaneFindResultDto, TimelineBatchDto, TimelineItemDto, TimelineReducer,
 };
+
+/// Registers platform-native browser components on Windows (`nsh-platform-windows`).
+#[cfg(target_os = "windows")]
+#[native_components(windows)]
+fn native_windows_components(components: &nsh_platform_windows::Components) {
+    browser_webview::register_windows_components(components);
+}
 
 /// What the nshm exports to TSX, imported from `lyrel-native`.
 #[native_module("lyrel-native")]
@@ -117,6 +140,7 @@ fn native(registry: &mut Registry) {
         .module::<DesktopDaemon>()
         .module::<SecureStore>()
         .module::<TestGitFixture>()
+        .module::<WorkflowValidator>()
         .class::<Counter>()
         .class::<HostApi>()
         .class::<TimelineReducer>();

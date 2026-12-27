@@ -9,6 +9,7 @@ import {
   type HostSummaryDto,
   type MergedWorkspaceLabelDto,
 } from "lyrel-native";
+import { applyScriptStatusUpdate } from "../automation/scripts/store";
 import { applyUsageStreamEvent } from "../usage/store";
 
 export interface DirectoryWorkspaceView {
@@ -55,6 +56,7 @@ const lastErrorSignal = signal<string | null>(null);
 const selectedWorkspaceKeySignal = signal<string | null>(null);
 
 const subscriptionStops = new Map<string, () => void>();
+const scriptStatusStops = new Map<string, () => void>();
 let runtimeEventStop: (() => void) | null = null;
 let hostsAccessorStop = false;
 
@@ -112,7 +114,9 @@ export async function refreshDirectoryMirror(options?: {
   lastErrorSignal.set(null);
   try {
     const hosts = HostRuntime.listHosts();
-    hostsMirrorSignal.set(hosts);
+    if (JSON.stringify(hosts) !== JSON.stringify(hostsMirrorSignal())) {
+      hostsMirrorSignal.set(hosts);
+    }
 
     const nextWorkspaces: DirectoryWorkspaceView[] = [];
     const nextProjects: DirectoryProjectView[] = [];
@@ -208,6 +212,17 @@ export async function refreshDirectoryMirror(options?: {
         }
       }
 
+      if (shouldSubscribe && !scriptStatusStops.has(host.hostId)) {
+        try {
+          const stop = api.onScriptStatusUpdate("*", (event) => {
+            applyScriptStatusUpdate(event);
+          });
+          scriptStatusStops.set(host.hostId, stop);
+        } catch {
+          // Ignore when host runtime lacks listener owner or offline.
+        }
+      }
+
       api.dispose();
     }
 
@@ -247,6 +262,11 @@ export async function startDirectorySync(): Promise<() => void> {
             stop();
             subscriptionStops.delete(evt.hostId);
           }
+          const scriptStop = scriptStatusStops.get(evt.hostId);
+          if (scriptStop) {
+            scriptStop();
+            scriptStatusStops.delete(evt.hostId);
+          }
         }
         void refreshDirectoryMirror();
       }
@@ -278,6 +298,10 @@ export function stopDirectorySync(): void {
     stop();
   }
   subscriptionStops.clear();
+  for (const stop of scriptStatusStops.values()) {
+    stop();
+  }
+  scriptStatusStops.clear();
 }
 
 /** Clears mirror signals for isolated test cleanup. */

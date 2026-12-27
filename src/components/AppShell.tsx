@@ -1,6 +1,7 @@
 import {
   cleanup,
   colorScheme,
+  computed,
   effect,
   locale,
   platform,
@@ -44,6 +45,7 @@ import {
   setDockLayout,
   setGitDiff,
   setLastPopOutNotice,
+  setMobilePanel,
   setShellStatusBanner,
   setShowHostBadges,
   setSidebarSortMode,
@@ -68,11 +70,19 @@ import {
   type DockTab,
 } from "../ui";
 import { AddProjectDialog, NewWorkspaceDialog, type SubagentTrackItem } from "../composer";
+import { BrowserTabPane, isRemoteHostUrl } from "../browser";
+import { SchedulesPage } from "../automation/schedules";
+import { WorkspaceScriptsPanel } from "../automation/scripts";
 import { DiffReviewPanel } from "../diff";
 import { BranchSwitcher, EditorPanel } from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
+import {
+  createHostApiWorkflowClient,
+  createWorkflowStore,
+  WorkflowsPanel,
+} from "../automation/workflows";
 import { AgentSessionPane, SubagentTimelinePane } from "./AgentSessionPane";
 import { CommandCenter } from "./CommandCenter";
 import {
@@ -129,6 +139,15 @@ function panelTitle(panelId: string): string {
   }
   if (panelId.startsWith("forge:")) {
     return t("shell.dock.forgeTab");
+  }
+  if (panelId.startsWith("browser:")) {
+    return t("browser.title");
+  }
+  if (panelId.startsWith("scripts:")) {
+    return t("scripts.toggleButton");
+  }
+  if (panelId.startsWith("workflows:")) {
+    return t("workflows.panel.title");
   }
   if (panelId.startsWith("ws:")) {
     const rest = panelId.slice(3);
@@ -212,6 +231,29 @@ export function registerShellCommands(deps: {
 
   stops.push(
     commandBus.registerCommand({
+      id: COMMAND_IDS.workspaceScriptsToggle,
+      label: () => t("scripts.title"),
+      group: () => t("shell.commandCenter.groupWorkspace"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        const r = currentRoute();
+        const host =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? r.hostId
+            : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        const wsId =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? (r.workspaceId ?? "")
+            : (workspacesMirror()[0]?.workspaceId ?? "");
+        if (!host || !wsId) return;
+        ref?.addPanel(`scripts:${host}:${wsId}`, "center");
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
       id: COMMAND_IDS.explorerToggle,
       label: () => t("explorer.title"),
       group: () => t("shell.commandCenter.groupLayout"),
@@ -239,6 +281,29 @@ export function registerShellCommands(deps: {
             ? (layout.center.id ?? 2)
             : (layout.center.children[0]?.id ?? 2);
         ref.splitAt(targetGroup, "explorer", "right");
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.workflowsOpen,
+      label: () => t("workflows.panel.openPanel"),
+      group: () => t("shell.commandCenter.groupWorkspace"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        const r = currentRoute();
+        const host =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? r.hostId
+            : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        const wsId =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? (r.workspaceId ?? "")
+            : "";
+        if (!host || !ref) return;
+        ref.addPanel(`workflows:${host}:${wsId}`, "center");
       },
     }),
   );
@@ -313,6 +378,33 @@ export function registerShellCommands(deps: {
             ? (layout.center.id ?? 2)
             : (layout.center.children[0]?.id ?? 2);
         ref.splitAt(targetGroup, panelId, "right");
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.browserNewTab,
+      label: () => t("browser.openTab"),
+      group: () => t("shell.commandCenter.groupWorkspace"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        const r = currentRoute();
+        const host =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? r.hostId
+            : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        const wsId =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? (r.workspaceId ?? "")
+            : "";
+        const panelId = encodeBrowserPanelId(host, wsId, "default");
+        browserPanelMetaByPanel.set({
+          ...browserPanelMetaByPanel(),
+          [panelId]: { hostId: host, workspaceId: wsId, profileId: "default" },
+        });
+        ref?.addPanel(panelId, "center");
       },
     }),
   );
@@ -437,6 +529,21 @@ export function registerShellCommands(deps: {
       label: () => t("shell.menu.home"),
       group: () => t("shell.commandCenter.groupNavigation"),
       run: () => navigate({ kind: "home" }),
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.navSchedules,
+      label: () => t("shell.menu.schedules"),
+      group: () => t("shell.commandCenter.groupNavigation"),
+      keywords: () => ["schedule", "schedules", "cron", "automation"],
+      run: () => {
+        navigate({ kind: "schedules" });
+        if (!platform.desktop) {
+          setMobilePanel("workspace");
+        }
+      },
     }),
   );
 
@@ -730,6 +837,36 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const openForgeForWorkspace = (hostId: string, workspaceId: string) => {
     if (!hostId || !workspaceId) return;
     dockRef?.addPanel(`forge:${hostId}:${workspaceId}`, "center");
+  };
+
+  const openBrowserForWorkspace = (
+    hostId: string,
+    workspaceId: string,
+    url?: string,
+    profileId = "default",
+  ) => {
+    const safeProfile = profileId.trim() || "default";
+    const panelId = encodeBrowserPanelId(hostId, workspaceId, safeProfile);
+    browserPanelMetaByPanel.set({
+      ...browserPanelMetaByPanel(),
+      [panelId]: { hostId, workspaceId, profileId: safeProfile },
+    });
+    if (url) {
+      browserInitialUrlByPanel.set({ ...browserInitialUrlByPanel(), [panelId]: url });
+    }
+    dockRef?.addPanel(panelId, "center");
+  };
+
+  const isHostRemote = (hostId: string): boolean => {
+    const host = hostsMirror().find((h) => h.hostId === hostId);
+    if (!host) return false;
+    if (host.transport === "relay" || host.transport === "sshTunnel") return true;
+    return isRemoteHostUrl(host.url);
+  };
+
+  const openWorkflowsForWorkspace = (hostId: string, workspaceId: string) => {
+    if (!hostId || !workspaceId) return;
+    dockRef?.addPanel(`workflows:${hostId}:${workspaceId}`, "center");
   };
 
   const openTerminalForWorkspace = (
@@ -1136,6 +1273,50 @@ export function AppShell(props: AppShellProps): JSX.Element {
       );
     }
 
+    if (id.startsWith("browser:")) {
+      const { hostId, workspaceId, profileId: initialProfileId } = parseBrowserPanelId(id);
+      const routeKey = hostId && workspaceId ? `${hostId}:${workspaceId}` : "default";
+      return (
+        <BrowserTabPane
+          testID={`dock-panel-${id}`}
+          tabId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          routeKey={routeKey}
+          initialProfileId={initialProfileId}
+          initialUrl={browserInitialUrlByPanel()[id] ?? "about:blank"}
+          isRemoteHost={isHostRemote(hostId)}
+          onOpenNewTab={({ url, profileId }) =>
+            openBrowserForWorkspace(hostId, workspaceId, url, profileId)
+          }
+        />
+      );
+    }
+
+    if (id.startsWith("scripts:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "scripts:");
+      const ws = findWorkspaceByIds(hostId, workspaceId);
+      return (
+        <WorkspaceScriptsPanel
+          testID={`dock-panel-${id}`}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          workspaceTitle={ws?.title ?? ws?.displayName}
+        />
+      );
+    }
+
+    if (id.startsWith("workflows:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "workflows:");
+      return (
+        <DockWorkflowsPanel
+          panelId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+        />
+      );
+    }
+
     if (id.startsWith("ws:")) {
       const rest = id.slice(3);
       const sep = rest.indexOf(":");
@@ -1152,6 +1333,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
           onOpenDiff={(ws) => openDiffForWorkspace(ws.hostId, ws.workspaceId)}
           onOpenBranches={(ws) => openBranchesForWorkspace(ws.hostId, ws.workspaceId)}
           onOpenForge={(ws) => openForgeForWorkspace(ws.hostId, ws.workspaceId)}
+          onOpenBrowser={(ws) => openBrowserForWorkspace(ws.hostId, ws.workspaceId)}
+          onOpenScripts={(ws) =>
+            dockRef?.addPanel(`scripts:${ws.hostId}:${ws.workspaceId}`, "center")
+          }
+          onOpenWorkflows={(ws) => openWorkflowsForWorkspace(ws.hostId, ws.workspaceId)}
           onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
           onCopyDeepLink={(link) =>
             setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -1211,6 +1397,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
         onOpenDiff={(ws) => openDiffForWorkspace(ws.hostId, ws.workspaceId)}
         onOpenBranches={(ws) => openBranchesForWorkspace(ws.hostId, ws.workspaceId)}
         onOpenForge={(ws) => openForgeForWorkspace(ws.hostId, ws.workspaceId)}
+        onOpenBrowser={(ws) => openBrowserForWorkspace(ws.hostId, ws.workspaceId)}
+        onOpenScripts={(ws) =>
+          dockRef?.addPanel(`scripts:${ws.hostId}:${ws.workspaceId}`, "center")
+        }
+        onOpenWorkflows={(ws) => openWorkflowsForWorkspace(ws.hostId, ws.workspaceId)}
         onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
         onCopyDeepLink={(link) =>
           setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -1415,6 +1606,16 @@ export function AppShell(props: AppShellProps): JSX.Element {
           }
           if (route.kind === "settings") {
             return props.renderSettings();
+          }
+          if (route.kind === "schedules") {
+            return (
+              <SchedulesPage
+                onBack={() => navigate({ kind: "home" })}
+                onOpenHostSettings={() =>
+                  navigate({ kind: "settings", section: "hosts" })
+                }
+              />
+            );
           }
           return (
             <DockArea
@@ -1725,6 +1926,66 @@ function DockForgePanel(props: {
   );
 }
 
+function DockWorkflowsPanel(props: {
+  panelId: string;
+  hostId: string;
+  workspaceId: string;
+}): JSX.Element {
+  const store = createWorkflowStore();
+  const projectRoot = computed(() =>
+    props.workspaceId
+      ? (findWorkspaceByIds(props.hostId, props.workspaceId)?.cwd ?? null)
+      : null,
+  );
+  effect(() => {
+    const hostId = props.hostId;
+    const cwd = projectRoot();
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(hostId);
+      store.attachClient(createHostApiWorkflowClient(api), {
+        projectRoot: cwd,
+      });
+    } catch {
+      // Host unavailable; panel shows empty/offline state cleanly.
+    }
+    return () => {
+      store.dispose();
+      api?.dispose();
+    };
+  });
+  return <WorkflowsPanel testID={`dock-panel-${props.panelId}`} store={store} />;
+}
+
+interface BrowserPanelMeta {
+  hostId: string;
+  workspaceId: string;
+  profileId: string;
+}
+
+function encodeBrowserPanelId(hostId: string, workspaceId: string, profileId: string): string {
+  return `browser:${encodeURIComponent(hostId)}:${encodeURIComponent(workspaceId)}:${encodeURIComponent(profileId)}:${Date.now()}`;
+}
+
+function safeDecodeSegment(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseBrowserPanelId(id: string): BrowserPanelMeta {
+  const meta = browserPanelMetaByPanel()[id];
+  if (meta) return meta;
+  const parts = id.slice(8).split(":");
+  return {
+    hostId: safeDecodeSegment(parts[0] ?? ""),
+    workspaceId: safeDecodeSegment(parts[1] ?? ""),
+    profileId: safeDecodeSegment(parts[2] ?? "") || "default",
+  };
+}
+
 let activeDockRef: DockAreaRef | null = null;
 const shellAddProjectOpen = signal(false);
 const shellAddProjectInitialPath = signal<string | undefined>(undefined);
@@ -1732,6 +1993,8 @@ const shellNewWorkspaceOpen = signal(false);
 const shellArchivedOpen = signal(false);
 const editorOpenFileByWs = signal<Record<string, string | null>>({});
 const diffTargetFileByWs = signal<Record<string, string | null>>({});
+const browserInitialUrlByPanel = signal<Record<string, string>>({});
+const browserPanelMetaByPanel = signal<Record<string, BrowserPanelMeta>>({});
 const lastAgentByWs = signal<Record<string, string>>({});
 
 /** Returns the most recently mounted shell `DockAreaRef` (for single command bus actions). */

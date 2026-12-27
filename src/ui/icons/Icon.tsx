@@ -25,6 +25,7 @@ import minus from "./assets/lucide/minus.svg";
 import moon from "./assets/lucide/moon.svg";
 import moreHorizontal from "./assets/lucide/more-horizontal.svg";
 import plus from "./assets/lucide/plus.svg";
+import rotateCw from "./assets/lucide/rotate-cw.svg";
 import search from "./assets/lucide/search.svg";
 import settings from "./assets/lucide/settings.svg";
 import sparkles from "./assets/lucide/sparkles.svg";
@@ -43,6 +44,7 @@ export const LUCIDE_ICONS = {
   "chevron-up": chevronUp,
   search,
   plus,
+  "rotate-cw": rotateCw,
   minus,
   settings,
   sun,

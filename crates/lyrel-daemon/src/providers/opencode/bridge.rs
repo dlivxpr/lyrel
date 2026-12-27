@@ -451,7 +451,10 @@ async fn tools_call_handler(State(state): State<BridgeState>, req: Request) -> R
                     StatusCode::FORBIDDEN
                 }
                 ToolCallError::PolicyInvalid(_) => StatusCode::BAD_REQUEST,
-                ToolCallError::ExecutionFailed(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                ToolCallError::ExecutionFailed(_)
+                | ToolCallError::ExecutionFailedWithCode { .. } => {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                }
                 ToolCallError::NotFound(_) => StatusCode::NOT_FOUND,
             };
             json_error(status, err.code(), &err.message())

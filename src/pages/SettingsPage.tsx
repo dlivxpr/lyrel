@@ -9,6 +9,7 @@ import {
 } from "../components/directory_state";
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
+import { BrowserDataSettingsSection } from "../browser";
 import { DevicesGovernanceSection } from "../devices";
 import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
@@ -275,6 +276,8 @@ export function SettingsPage(): JSX.Element {
         <ProvidersSettingsSection />
 
         <UsageSettingsSection />
+
+        <BrowserDataSettingsSection />
 
         <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
           <View class="gap-1">

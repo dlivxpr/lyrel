@@ -28,6 +28,122 @@ pub const OUTBOUND_TAGS: &[&str] = &[
     "browser.automation.execute.request",
 ];
 
+/// Canonical names of all `22` reverse-RPC commands in [`BrowserAutomationCommand`].
+pub const BROWSER_AUTOMATION_COMMANDS: [&str; 22] = [
+    "list_tabs",
+    "new_tab",
+    "snapshot",
+    "click",
+    "fill",
+    "wait",
+    "type",
+    "keypress",
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "screenshot",
+    "upload",
+    "select",
+    "hover",
+    "drag",
+    "logs",
+    "evaluate",
+    "scroll",
+    "resize",
+    "close_tab",
+];
+
+/// Canonical names of all `23` internal Agent browser tools (`browser_list_hosts` plus the `22` commands).
+pub const BROWSER_TOOL_NAMES: [&str; 23] = [
+    "browser_list_hosts",
+    "browser_list_tabs",
+    "browser_new_tab",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_wait",
+    "browser_type",
+    "browser_keypress",
+    "browser_navigate",
+    "browser_back",
+    "browser_forward",
+    "browser_reload",
+    "browser_screenshot",
+    "browser_upload",
+    "browser_hover",
+    "browser_select",
+    "browser_drag",
+    "browser_logs",
+    "browser_evaluate",
+    "browser_scroll",
+    "browser_resize",
+    "browser_close_tab",
+];
+
+/// Validates that a browser navigation URL uses `http:` or `https:`, has a non-empty host,
+/// and contains no ASCII whitespace or control characters.
+pub fn validate_browser_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() {
+        return Err("browser URL must not be empty");
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("browser URL must not contain whitespace or control characters");
+    }
+    let rest = if let Some(after) = url
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &url[7..])
+    {
+        after
+    } else if let Some(after) = url
+        .get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| &url[8..])
+    {
+        after
+    } else {
+        return Err("browser URL must use http:// or https:// scheme");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+    let host = if let Some(bracketed) = hostport.strip_prefix('[') {
+        let Some((ipv6, _after)) = bracketed.split_once(']') else {
+            return Err("browser URL has malformed IPv6 host");
+        };
+        ipv6
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("browser URL must include a non-empty host");
+    }
+    Ok(())
+}
+
+/// Returns `true` when `url` passes [`validate_browser_url`].
+pub fn is_valid_browser_url(url: &str) -> bool {
+    validate_browser_url(url).is_ok()
+}
+
+/// Validates that an element reference matches `/^@e\d+$/`.
+pub fn validate_element_ref(reference: &str) -> Result<(), &'static str> {
+    let Some(digits) = reference.strip_prefix("@e") else {
+        return Err("element ref must start with '@e' followed by ASCII digits");
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("element ref must match ^@e[0-9]+$");
+    }
+    Ok(())
+}
+
+/// Returns `true` when `reference` matches `/^@e\d+$/`.
+pub fn is_valid_element_ref(reference: &str) -> bool {
+    validate_element_ref(reference).is_ok()
+}
+
 /// Strict tab target argument matching Paseo's `BrowserAutomationTabTargetSchema.strict()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -166,6 +282,36 @@ pub enum BrowserAutomationCommand {
         /// Strict tab target.
         args: BrowserAutomationTabTarget,
     },
+}
+
+impl BrowserAutomationCommand {
+    /// Returns the exact snake_case wire command name for this variant.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::ListTabs { .. } => "list_tabs",
+            Self::NewTab { .. } => "new_tab",
+            Self::Snapshot { .. } => "snapshot",
+            Self::Click { .. } => "click",
+            Self::Fill { .. } => "fill",
+            Self::Wait { .. } => "wait",
+            Self::Type { .. } => "type",
+            Self::Keypress { .. } => "keypress",
+            Self::Navigate { .. } => "navigate",
+            Self::Back { .. } => "back",
+            Self::Forward { .. } => "forward",
+            Self::Reload { .. } => "reload",
+            Self::Screenshot { .. } => "screenshot",
+            Self::Upload { .. } => "upload",
+            Self::Select { .. } => "select",
+            Self::Hover { .. } => "hover",
+            Self::Drag { .. } => "drag",
+            Self::Logs { .. } => "logs",
+            Self::Evaluate { .. } => "evaluate",
+            Self::Scroll { .. } => "scroll",
+            Self::Resize { .. } => "resize",
+            Self::CloseTab { .. } => "close_tab",
+        }
+    }
 }
 
 /// Request payload for `browser.host.register.request` (Client → Daemon).

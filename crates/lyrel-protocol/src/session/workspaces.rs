@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::session::tunnels::WorkspaceScriptTunnel;
 use crate::validation::WireDecodeError;
 
 /// Exact Paseo `v0.22.4` inbound wire tags owned by [`WorkspacesInbound`].
@@ -373,6 +374,155 @@ pub struct WorkspaceScriptTunnelOpenRequest {
     pub request_id: String,
 }
 
+/// Classification of a workspace script entry declared in `lyrel.json` / `paseo.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKind {
+    /// Finite one-shot workspace command script.
+    Script,
+    /// Long-running background workspace service.
+    Service,
+}
+
+/// Runtime lifecycle state of a workspace script or service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptLifecycleState {
+    /// Not currently running.
+    Stopped,
+    /// Process launch in progress.
+    Starting,
+    /// Process is actively running.
+    Running,
+    /// Graceful shutdown in progress.
+    Stopping,
+    /// Failed to start or exited with an error.
+    Failed,
+    /// Finite script completed and exited cleanly.
+    Exited,
+}
+
+/// Health probe state reported by `ScriptHealthMonitor` for running services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptHealthState {
+    /// Within startup grace period or awaiting first probe result.
+    Pending,
+    /// Port health probe succeeded.
+    Healthy,
+    /// Consecutive health probe failures reached threshold.
+    Unhealthy,
+}
+
+/// Runtime status snapshot for a single workspace script or service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptStatusEntry {
+    /// Script name declared in project config.
+    pub name: String,
+    /// Optional classification (`"script"` or `"service"`).
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ScriptKind>,
+    /// Current runtime lifecycle state.
+    pub status: ScriptLifecycleState,
+    /// Optional command string displayed in UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional allocated TCP port (`1..=65535`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Optional OS process identifier while running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Optional health state monitored for running services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ScriptHealthState>,
+    /// Optional human-readable health probe detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_detail: Option<String>,
+    /// Optional exit code after process termination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Optional error message when startup or runtime fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Optional ISO-8601 start timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    /// Optional ISO-8601 last-update timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Optional active or recent public tunnel summary for this service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<WorkspaceScriptTunnel>,
+}
+
+/// Payload for `script_status_update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScriptStatusUpdatePayload {
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Updated script and service status snapshots.
+    pub scripts: Vec<ScriptStatusEntry>,
+}
+
+/// Payload for `workspace.script.list.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScriptListResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// All known scripts and services for the workspace.
+    pub scripts: Vec<ScriptStatusEntry>,
+}
+
+/// Payload for `start_workspace_script_response`, `workspace.script.start.response`,
+/// and `workspace.script.stop.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScriptActionResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Script name targeted by the action.
+    pub script_name: String,
+    /// Whether the requested action succeeded.
+    pub ok: bool,
+    /// Optional updated status snapshot for the script.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptStatusEntry>,
+    /// Optional terminal session identifier streaming script output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_id: Option<String>,
+    /// Optional error message when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Payload for `workspace.script.tunnel.open.response` and `workspace.script.tunnel.close.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceScriptTunnelResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target workspace identifier.
+    pub workspace_id: String,
+    /// Script/service name targeted by the tunnel operation.
+    pub script_name: String,
+    /// Whether the requested tunnel operation succeeded.
+    pub ok: bool,
+    /// Resulting tunnel summary when open or recently updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<WorkspaceScriptTunnel>,
+    /// Optional error message when `ok` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Inbound Session RPC variants for the `Workspaces` domain (`32` variants).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type")]
@@ -566,7 +716,7 @@ pub enum WorkspacesOutbound {
     /// `script_status_update`
     #[serde(rename = "script_status_update")]
     ScriptStatusUpdate {
-        /// Event payload.
+        /// Event payload ([`ScriptStatusUpdatePayload`]).
         payload: Value,
     },
     /// `workspace_setup_progress`
@@ -614,37 +764,37 @@ pub enum WorkspacesOutbound {
     /// `start_workspace_script_response`
     #[serde(rename = "start_workspace_script_response")]
     StartWorkspaceScriptResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptActionResponsePayload`]).
         payload: Value,
     },
     /// `workspace.script.list.response`
     #[serde(rename = "workspace.script.list.response")]
     WorkspaceScriptListResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptListResponsePayload`]).
         payload: Value,
     },
     /// `workspace.script.start.response`
     #[serde(rename = "workspace.script.start.response")]
     WorkspaceScriptStartResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptActionResponsePayload`]).
         payload: Value,
     },
     /// `workspace.script.stop.response`
     #[serde(rename = "workspace.script.stop.response")]
     WorkspaceScriptStopResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptActionResponsePayload`]).
         payload: Value,
     },
     /// `workspace.script.tunnel.open.response`
     #[serde(rename = "workspace.script.tunnel.open.response")]
     WorkspaceScriptTunnelOpenResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptTunnelResponsePayload`]).
         payload: Value,
     },
     /// `workspace.script.tunnel.close.response`
     #[serde(rename = "workspace.script.tunnel.close.response")]
     WorkspaceScriptTunnelCloseResponse {
-        /// Response payload.
+        /// Response payload ([`WorkspaceScriptTunnelResponsePayload`]).
         payload: Value,
     },
     /// `archive_workspace_response`

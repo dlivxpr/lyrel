@@ -18,6 +18,7 @@ import { BackHandler } from "nsh/mobile";
 import { HostRuntime, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { NewWorkspaceDialog } from "../composer";
+import { SchedulesPage } from "../automation/schedules";
 import { ExplorerSidebar } from "../explorer";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { currentRoute, type AppRoute } from "../router";
@@ -341,6 +342,21 @@ function MobileWorkspaceBody(props: MobileWorkspaceBodyProps): JSX.Element {
         }
         if (route.kind === "settings") {
           return props.renderSettings();
+        }
+        if (route.kind === "schedules") {
+          return (
+            <SchedulesPage
+              forceLogsPresentation="sheet"
+              onBack={() => {
+                navigateMobile({ kind: "home" });
+                setMobilePanel("workspace");
+              }}
+              onOpenHostSettings={() => {
+                navigateMobile({ kind: "settings", section: "hosts" });
+                setMobilePanel("workspace");
+              }}
+            />
+          );
         }
         if (route.kind === "terminal") {
           const ws = route.workspaceId

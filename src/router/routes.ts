@@ -19,6 +19,7 @@ export type AppRoute =
       readonly terminalId?: string;
     }
   | { readonly kind: "settings"; readonly section?: string }
+  | { readonly kind: "schedules" }
   | { readonly kind: "gallery" };
 
 export interface RouteTitleContext {
@@ -93,6 +94,8 @@ export function formatRoutePath(route: AppRoute): string {
     }
     case "settings":
       return route.section ? `/settings/${encodeURIComponent(route.section)}` : "/settings";
+    case "schedules":
+      return "/schedules";
     case "gallery":
       return "/debug/gallery";
   }
@@ -140,6 +143,10 @@ export function parseRoute(rawPath: string): AppRoute | null {
       return section ? { kind: "settings", section } : null;
     }
     return null;
+  }
+
+  if (segments[0] === "schedules") {
+    return segments.length === 1 ? { kind: "schedules" } : null;
   }
 
   if (segments[0] === "h" && segments.length === 4) {
@@ -226,6 +233,8 @@ export function formatRouteTitle(route: AppRoute, context?: RouteTitleContext): 
       return "UI Gallery — Lyrel";
     case "settings":
       return "Settings — Lyrel";
+    case "schedules":
+      return "Schedules — Lyrel";
     case "workspace":
       return context?.workspaceTitle ? `${context.workspaceTitle} — Lyrel` : "Workspace — Lyrel";
     case "agent":
@@ -240,6 +249,7 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
   if (a.kind !== b.kind) return false;
   switch (a.kind) {
     case "home":
+    case "schedules":
     case "gallery":
       return true;
     case "settings":
@@ -276,6 +286,8 @@ export function windowIdForRoute(route: AppRoute): string {
       return "win-gallery";
     case "settings":
       return route.section ? `win-settings-${route.section}` : "win-settings";
+    case "schedules":
+      return "win-schedules";
     case "workspace":
       return `win-ws-${route.hostId}-${route.workspaceId}`;
     case "agent":

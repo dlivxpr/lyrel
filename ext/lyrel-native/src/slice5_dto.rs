@@ -36,6 +36,10 @@ pub struct HostServerFeaturesDto {
     pub usage_report_updates: bool,
     /// Whether the host supports legacy `provider.usage.list.request` (`providerUsageList`).
     pub provider_usage_list: bool,
+    /// Whether the host manages workspace scripts and services (`workspaceScriptManagement`).
+    pub workspace_script_management: bool,
+    /// Whether the host supports public tunnels for workspace services (`workspaceScriptTunnels`).
+    pub workspace_script_tunnels: bool,
 }
 
 /// Parses `server_info.features` JSON into [`HostServerFeaturesDto`].
@@ -50,6 +54,8 @@ pub fn parse_server_features(server_info: &Value) -> HostServerFeaturesDto {
         usage_sources: flag("usageSources"),
         usage_report_updates: flag("usageReportUpdates"),
         provider_usage_list: flag("providerUsageList"),
+        workspace_script_management: flag("workspaceScriptManagement"),
+        workspace_script_tunnels: flag("workspaceScriptTunnels"),
     }
 }
 

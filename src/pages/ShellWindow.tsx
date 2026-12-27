@@ -49,6 +49,7 @@ function buildAppMenu() {
         commandBus.menuItem(COMMAND_IDS.dockSplitSide),
         commandBus.menuItem(COMMAND_IDS.dockToggleZoom),
         { type: "separator" as const },
+        commandBus.menuItem(COMMAND_IDS.navSchedules),
         commandBus.menuItem(COMMAND_IDS.navGallery),
         commandBus.menuItem(COMMAND_IDS.themeToggle),
         commandBus.menuItem(COMMAND_IDS.localeToggle),

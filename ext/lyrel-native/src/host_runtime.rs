@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::browser_profiles::BrowserProfileStore;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::browser_proxy::{RemoteBrowserProxyPool, TunnelTicketSpec};
 use crate::diff_assembler::{
     DiffSnapshotDto, DiffStreamEventDto, DirSubKey, DirSubscriptionMux, MuxAcquireOutcome,
     MuxReleaseOutcome, normalize_dir_key_cwd,
@@ -82,6 +86,28 @@ use crate::slice5_dto::{
     parse_tunnel_exposure, parse_tunnel_exposure_close_response,
     parse_tunnel_exposures_list_response, parse_tunnel_providers_list_response,
     parse_usage_report_entry,
+};
+use crate::slice6_dto::{
+    BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
+    BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
+    ScheduleInspectResultDto, ScheduleListResultDto, ScheduleLogsResultDto, ScheduleUpdateInputDto,
+    ScriptActionResultDto, ScriptStatusEntryDto, ScriptStatusUpdateDto, ScriptTunnelResultDto,
+    WorkflowDefinitionDto, WorkflowGateResolveInputDto, WorkflowGateResolveResultDto,
+    WorkflowRunSummaryDto, WorkflowTriggerInputDto, WorkflowTriggerResultDto,
+    WorkflowYamlValidationDto, build_browser_host_register_request, build_schedule_create_request,
+    build_schedule_update_request, build_workflow_gate_resolve_request,
+    build_workflow_trigger_request, parse_browser_host_register_response,
+    parse_schedule_action_response, parse_schedule_delete_response,
+    parse_schedule_inspect_response, parse_schedule_list_response, parse_schedule_logs_response,
+    parse_script_action_response, parse_script_list_response, parse_script_tunnel_response,
+    parse_workflow_definitions_list_response, parse_workflow_gate_resolve_response,
+    parse_workflow_run_cancel_response, parse_workflow_run_inspect_response,
+    parse_workflow_runs_list_response, parse_workflow_trigger_response,
+    validate_browser_automation_response, validate_workflow_yaml_local,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slice6_dto::{
+    parse_browser_automation_execute_event, parse_script_status_update, parse_workflow_run_update,
 };
 use crate::terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
@@ -290,6 +316,9 @@ pub struct CacheStatsDto {
 type TimelineListenerEntry = (String, String, Callback<TimelineBatchDto>);
 type TerminalListenerEntry = (String, String, Callback<TerminalStreamEventDto>);
 type DiffListenerEntry = (String, String, Callback<DiffStreamEventDto>);
+type BrowserAutomationListenerEntry = (String, Callback<BrowserAutomationEventDto>);
+type ScriptStatusListenerEntry = (String, String, Callback<ScriptStatusUpdateDto>);
+type WorkflowRunListenerEntry = (String, Callback<WorkflowRunSummaryDto>);
 
 thread_local! {
     static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
@@ -301,6 +330,12 @@ thread_local! {
     static ENGINE_TERMINAL_LISTENERS: RefCell<HashMap<u64, TerminalListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_DIFF_LISTENERS: RefCell<HashMap<u64, DiffListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_BROWSER_AUTOMATION_LISTENERS: RefCell<HashMap<u64, BrowserAutomationListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_SCRIPT_STATUS_LISTENERS: RefCell<HashMap<u64, ScriptStatusListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_WORKFLOW_RUN_LISTENERS: RefCell<HashMap<u64, WorkflowRunListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
     static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -344,6 +379,15 @@ enum PendingEngineDispatch {
     TerminalStream(TerminalStreamEventDto),
     #[cfg(not(target_arch = "wasm32"))]
     DiffStream(DiffStreamEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    BrowserAutomationRequest(BrowserAutomationEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    ScriptStatusUpdate(ScriptStatusUpdateDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    WorkflowRunUpdate {
+        host_id: String,
+        run: WorkflowRunSummaryDto,
+    },
     SnapshotDirty,
 }
 
@@ -400,7 +444,10 @@ fn maybe_prune_thread_mailbox() {
         && ENGINE_SUB_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_TIMELINE_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_TERMINAL_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_DIFF_LISTENERS.with(|m| m.borrow().is_empty());
+        && ENGINE_DIFF_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_SCRIPT_STATUS_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_WORKFLOW_RUN_LISTENERS.with(|m| m.borrow().is_empty());
     if !all_empty {
         return;
     }
@@ -482,6 +529,37 @@ fn drain_pending_engine_dispatches() {
                     }
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::BrowserAutomationRequest(ev) => {
+                ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|map| {
+                    for (sub_host, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id {
+                            cb.post(ev.clone());
+                        }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::ScriptStatusUpdate(ev) => {
+                ENGINE_SCRIPT_STATUS_LISTENERS.with(|map| {
+                    for (sub_host, sub_ws, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id && (sub_ws == "*" || sub_ws == &ev.workspace_id)
+                        {
+                            cb.post(ev.clone());
+                        }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::WorkflowRunUpdate { host_id, run } => {
+                ENGINE_WORKFLOW_RUN_LISTENERS.with(|map| {
+                    for (sub_host, cb) in map.borrow().values() {
+                        if sub_host == &host_id {
+                            cb.post(run.clone());
+                        }
+                    }
+                });
+            }
             PendingEngineDispatch::SnapshotDirty => {
                 snapshot_dirty = true;
             }
@@ -542,6 +620,8 @@ struct HostEntry {
     usage_reports_subscribed: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     usage_events_sub_id: Option<String>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    browser_host_sub_id: Option<String>,
     subscriptions: BTreeMap<u64, OwnedSubscriptionRecord>,
 }
 
@@ -552,6 +632,10 @@ struct RuntimeCore {
     timeline_reducer_refs: Mutex<HashMap<(String, String), usize>>,
     diff_mux: Mutex<DirSubscriptionMux>,
     fs_mux: Mutex<DirSubscriptionMux>,
+    #[cfg(not(target_arch = "wasm32"))]
+    browser_profiles: OnceLock<BrowserProfileStore>,
+    #[cfg(not(target_arch = "wasm32"))]
+    browser_proxy_pool: RemoteBrowserProxyPool,
     next_id: AtomicU64,
     revision: AtomicU64,
     _pump_guard: AtomicBool,
@@ -567,11 +651,48 @@ impl RuntimeCore {
             timeline_reducer_refs: Mutex::new(HashMap::new()),
             diff_mux: Mutex::new(DirSubscriptionMux::new()),
             fs_mux: Mutex::new(DirSubscriptionMux::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            browser_profiles: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            browser_proxy_pool: RemoteBrowserProxyPool::new(),
             next_id: AtomicU64::new(1),
             revision: AtomicU64::new(1),
             _pump_guard: AtomicBool::new(false),
             cache: ReplicaCache::open_default(),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_profile_store(&self) -> Result<&BrowserProfileStore, String> {
+        if let Some(store) = self.browser_profiles.get() {
+            return Ok(store);
+        }
+        let base_dir = nsh_core::data_dir()
+            .map(|d| d.join("browser-profiles"))
+            .unwrap_or_else(|| std::env::temp_dir().join("lyrel-browser-profiles"));
+        let opened = BrowserProfileStore::open(base_dir)
+            .map_err(|err| coded_error(err.code.as_str(), err.message, false))?;
+        let _ = self.browser_profiles.set(opened);
+        self.browser_profiles.get().ok_or_else(|| {
+            coded_error(
+                "browser_profile_io_error",
+                "failed to initialize browser profile store",
+                false,
+            )
+        })
+    }
+
+    fn close_browser_proxy_for_host(&self, host_id: &str) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pool = self.browser_proxy_pool.clone();
+            let hid = host_id.to_owned();
+            client_runtime().spawn(async move {
+                pool.close_host(&hid).await;
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = host_id;
     }
 
     fn clear_dir_muxes(&self, host_id: &str) {
@@ -661,6 +782,24 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     fn emit_diff_stream(&self, ev: DiffStreamEventDto) {
         enqueue_dispatch_all(PendingEngineDispatch::DiffStream(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_browser_automation_request(&self, ev: BrowserAutomationEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::BrowserAutomationRequest(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_script_status_update(&self, ev: ScriptStatusUpdateDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::ScriptStatusUpdate(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_workflow_run_update(&self, host_id: &str, run: WorkflowRunSummaryDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::WorkflowRunUpdate {
+            host_id: host_id.to_owned(),
+            run,
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -869,6 +1008,7 @@ impl HostRuntime {
                     wants_connection: false,
                     usage_reports_subscribed: false,
                     usage_events_sub_id: None,
+                    browser_host_sub_id: None,
                     subscriptions: BTreeMap::new(),
                 },
             );
@@ -991,6 +1131,7 @@ impl HostRuntime {
         #[cfg(target_arch = "wasm32")]
         let _ = removed_entry;
         rt.clear_dir_muxes(&host_id);
+        rt.close_browser_proxy_for_host(&host_id);
         let _ = rt.cache.delete_host(&host_id);
         rt.publish_snapshot();
         rt.emit_event("hostRemoved", &host_id, None);
@@ -1087,6 +1228,7 @@ impl HostRuntime {
         #[cfg(target_arch = "wasm32")]
         let _ = maybe_tunnel;
         rt.clear_dir_muxes(&host_id);
+        rt.close_browser_proxy_for_host(&host_id);
         rt.publish_snapshot();
         rt.emit_event("disconnected", &host_id, Some("user_disconnect".to_owned()));
         drain_pending_engine_dispatches();
@@ -1371,6 +1513,7 @@ impl HostRuntime {
                             wants_connection: false,
                             usage_reports_subscribed: false,
                             usage_events_sub_id: None,
+                            browser_host_sub_id: None,
                             subscriptions: BTreeMap::new(),
                         },
                     );
@@ -1649,6 +1792,16 @@ async fn finish_connected_host(
                 }
                 ConnectionEvent::SessionNotification(val) => {
                     let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    if msg_type == "browser.automation.execute.request"
+                        && let Ok(evt) = parse_browser_automation_execute_event(&fwd_host_id, &val)
+                    {
+                        fwd_rt.emit_browser_automation_request(evt.clone());
+                        fwd_rt.emit_event(
+                            "browserAutomationRequest",
+                            &fwd_host_id,
+                            serde_json::to_string(&evt).ok(),
+                        );
+                    }
                     if let Some(payload) = val.get("payload") {
                         match msg_type {
                             "terminal_stream_exit" => {
@@ -1802,6 +1955,27 @@ async fn finish_connected_host(
                                     );
                                 }
                             }
+                            "script_status_update" => {
+                                if let Ok(update) = parse_script_status_update(&fwd_host_id, payload)
+                                {
+                                    fwd_rt.emit_script_status_update(update.clone());
+                                    fwd_rt.emit_event(
+                                        "scriptStatusUpdate",
+                                        &fwd_host_id,
+                                        serde_json::to_string(&update).ok(),
+                                    );
+                                }
+                            }
+                            "lyrel.workflow.run.update" => {
+                                if let Ok(run) = parse_workflow_run_update(payload) {
+                                    fwd_rt.emit_workflow_run_update(&fwd_host_id, run.clone());
+                                    fwd_rt.emit_event(
+                                        "workflowRunUpdate",
+                                        &fwd_host_id,
+                                        serde_json::to_string(&run).ok(),
+                                    );
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1820,6 +1994,7 @@ async fn finish_connected_host(
                         {
                             entry.conn = None;
                             entry.usage_events_sub_id = None;
+                            entry.browser_host_sub_id = None;
                             let dead = entry.ssh_tunnel.take();
                             entry.summary.state = HostConnectionState::Disconnected;
                             entry.summary.last_error = Some(reason.clone());
@@ -1833,6 +2008,7 @@ async fn finish_connected_host(
                     }
                     if is_current {
                         fwd_rt.clear_dir_muxes(&fwd_host_id);
+                        fwd_rt.close_browser_proxy_for_host(&fwd_host_id);
                         fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
                     }
                     break;
@@ -5718,6 +5894,727 @@ impl HostApi {
         })
     }
 
+    // -------------------------------------------------------------------------
+    // Slice 6: In-app Browser host, profiles & remote SOCKS5 proxy
+    // -------------------------------------------------------------------------
+
+    /// Registers this desktop window/workspace as a browser automation host
+    /// (`browser.host.register.request`).
+    pub async fn register_browser_host(
+        this: Instance<Self>,
+        host_kind: String,
+        label: Option<String>,
+        instance_id: Option<String>,
+        host_window: Option<String>,
+        workspace_id: Option<String>,
+        supported_commands: Vec<String>,
+    ) -> Result<BrowserHostRegistrationDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_browser_host_register_request(
+            &host_kind,
+            label,
+            instance_id,
+            host_window,
+            workspace_id,
+            supported_commands,
+        );
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        let reg = parse_browser_host_register_response(&resp)?;
+        {
+            let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&host_id) {
+                entry.browser_host_sub_id = Some(reg.subscription_id.clone());
+            }
+        }
+        Ok(reg)
+    }
+
+    /// Unregisters a previously registered browser host subscription
+    /// (`subscription.release.request`).
+    pub async fn unregister_browser_host(
+        this: Instance<Self>,
+        subscription_id: String,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let _ = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "subscription.release.request",
+                "subscriptionId": subscription_id,
+            }),
+            true,
+            5_000,
+        )
+        .await?;
+        {
+            let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&host_id)
+                && entry.browser_host_sub_id.as_deref() == Some(subscription_id.as_str())
+            {
+                entry.browser_host_sub_id = None;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sends a validated `browser.automation.execute.response` reply back to the daemon.
+    pub fn send_browser_automation_response(
+        &self,
+        raw_response_json: String,
+    ) -> Result<(), String> {
+        let msg = validate_browser_automation_response(&raw_response_json)?;
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = msg;
+            Err(feature_unavailable_error(
+                "HostApi.sendBrowserAutomationResponse",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&self.host_id)?;
+            conn.send_session_notification(msg)
+        }
+    }
+
+    /// Subscribes to inbound `browser.automation.execute.request` reverse RPC commands.
+    pub fn on_browser_automation_request(
+        &self,
+        #[args(event)] listener: Callback<BrowserAutomationEventDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, (host_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
+    /// Lists the built-in `Default` and named browser profiles for `route`.
+    pub fn browser_list_profiles(&self, route: String) -> Result<Vec<BrowserProfileDto>, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = route;
+            Err(feature_unavailable_error(
+                "HostApi.browserListProfiles",
+                "native browser profile partitions are unavailable on Web/wasm32",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let store = core().browser_profile_store()?;
+            let records = store
+                .list(&route)
+                .map_err(|err| coded_error(err.code.as_str(), err.message, false))?;
+            Ok(records
+                .into_iter()
+                .map(|r| BrowserProfileDto {
+                    route: r.route,
+                    id: r.id,
+                    label: r.label,
+                    is_default: r.is_default,
+                    created_at_ms: r.created_at_ms,
+                    data_dir: r.data_dir.to_string_lossy().into_owned(),
+                })
+                .collect())
+        }
+    }
+
+    /// Creates a new isolated named browser profile for `route`.
+    pub fn browser_create_profile(
+        &self,
+        route: String,
+        profile_id: String,
+        label: Option<String>,
+    ) -> Result<BrowserProfileDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (route, profile_id, label);
+            Err(feature_unavailable_error(
+                "HostApi.browserCreateProfile",
+                "native browser profile partitions are unavailable on Web/wasm32",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let store = core().browser_profile_store()?;
+            let r = store
+                .create(&route, &profile_id, label.as_deref())
+                .map_err(|err| coded_error(err.code.as_str(), err.message, false))?;
+            Ok(BrowserProfileDto {
+                route: r.route,
+                id: r.id,
+                label: r.label,
+                is_default: r.is_default,
+                created_at_ms: r.created_at_ms,
+                data_dir: r.data_dir.to_string_lossy().into_owned(),
+            })
+        }
+    }
+
+    /// Clears stored cookies/cache/data inside a browser profile partition without deleting it.
+    pub fn browser_clear_profile(&self, route: String, profile_id: String) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (route, profile_id);
+            Err(feature_unavailable_error(
+                "HostApi.browserClearProfile",
+                "native browser profile partitions are unavailable on Web/wasm32",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let store = core().browser_profile_store()?;
+            store
+                .clear_data(&route, &profile_id)
+                .map_err(|err| coded_error(err.code.as_str(), err.message, false))
+        }
+    }
+
+    /// Deletes a named browser profile partition (`Default` is strictly protected).
+    pub fn browser_delete_profile(&self, route: String, profile_id: String) -> Result<(), String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (route, profile_id);
+            Err(feature_unavailable_error(
+                "HostApi.browserDeleteProfile",
+                "native browser profile partitions are unavailable on Web/wasm32",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let store = core().browser_profile_store()?;
+            store
+                .delete(&route, &profile_id)
+                .map_err(|err| coded_error(err.code.as_str(), err.message, false))
+        }
+    }
+
+    /// Ensures a single shared loopback SOCKS5 proxy exists for this remote host.
+    ///
+    /// Tickets are minted internally via `network.tunnel.create_ticket.request` and are never
+    /// logged or returned to TSX.
+    pub async fn browser_ensure_remote_proxy(
+        this: Instance<Self>,
+        profile_id: String,
+    ) -> Result<BrowserProxyStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, profile_id);
+            Err(feature_unavailable_error(
+                "HostApi.browserEnsureRemoteProxy",
+                "native loopback SOCKS5 proxy is unavailable on Web/wasm32",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(addr) = core().browser_proxy_pool.local_addr(&host_id) {
+                return Ok(BrowserProxyStatusDto {
+                    host_id,
+                    active: true,
+                    local_port: Some(addr.port()),
+                    proxy_url: Some(format!("socks5://127.0.0.1:{}", addr.port())),
+                    error: None,
+                });
+            }
+
+            let host_url = {
+                let guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .get(&host_id)
+                    .map(|e| e.summary.url.clone())
+                    .ok_or_else(|| {
+                        coded_error(
+                            CODE_INVALID_ARGUMENT,
+                            format!("unknown host_id '{host_id}'"),
+                            false,
+                        )
+                    })?
+            };
+
+            let ticket_resp = send_host_rpc(
+                &host_id,
+                json!({ "type": "network.tunnel.create_ticket.request" }),
+                false,
+                10_000,
+            )
+            .await?;
+            let ticket_dto = parse_network_tunnel_ticket_response(&ticket_resp)?;
+            let tunnel_ws_url = derive_tunnel_ws_url(&host_url, &ticket_dto.path)?;
+            let spec = TunnelTicketSpec::new(tunnel_ws_url, ticket_dto.ticket);
+            let pool = core().browser_proxy_pool.clone();
+            let hid_for_task = host_id.clone();
+            let addr = client_runtime()
+                .spawn(async move { pool.ensure_proxy(&hid_for_task, &profile_id, spec).await })
+                .await
+                .map_err(|err| format!("browser proxy task join error: {err}"))?
+                .map_err(|err| coded_error(err.code, err.message, false))?;
+
+            Ok(BrowserProxyStatusDto {
+                host_id,
+                active: true,
+                local_port: Some(addr.port()),
+                proxy_url: Some(format!("socks5://127.0.0.1:{}", addr.port())),
+                error: None,
+            })
+        }
+    }
+
+    /// Returns the current loopback SOCKS5 proxy status for this host (ticket-free).
+    pub fn browser_get_proxy_status(&self) -> BrowserProxyStatusDto {
+        #[cfg(target_arch = "wasm32")]
+        {
+            BrowserProxyStatusDto {
+                host_id: self.host_id.clone(),
+                active: false,
+                local_port: None,
+                proxy_url: None,
+                error: Some("native loopback SOCKS5 proxy is unavailable on Web/wasm32".to_owned()),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match core().browser_proxy_pool.local_addr(&self.host_id) {
+                Some(addr) => BrowserProxyStatusDto {
+                    host_id: self.host_id.clone(),
+                    active: true,
+                    local_port: Some(addr.port()),
+                    proxy_url: Some(format!("socks5://127.0.0.1:{}", addr.port())),
+                    error: None,
+                },
+                None => BrowserProxyStatusDto {
+                    host_id: self.host_id.clone(),
+                    active: false,
+                    local_port: None,
+                    proxy_url: None,
+                    error: None,
+                },
+            }
+        }
+    }
+
+    /// Closes the shared loopback SOCKS5 proxy for this host, if active.
+    pub async fn browser_close_remote_proxy(
+        this: Instance<Self>,
+    ) -> Result<BrowserProxyStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pool = core().browser_proxy_pool.clone();
+            let hid = host_id.clone();
+            client_runtime()
+                .spawn(async move {
+                    pool.close_host(&hid).await;
+                })
+                .await
+                .map_err(|err| format!("browser proxy close join error: {err}"))?;
+        }
+        Ok(BrowserProxyStatusDto {
+            host_id,
+            active: false,
+            local_port: None,
+            proxy_url: None,
+            error: None,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 6: Workspace scripts & Services (`workspace.script.*`)
+    // -------------------------------------------------------------------------
+
+    /// Lists declared workspace scripts and services (`workspace.script.list.request`).
+    pub async fn list_workspace_scripts(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<Vec<ScriptStatusEntryDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.script.list.request",
+                "workspaceId": workspace_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_script_list_response(&resp)
+    }
+
+    /// Starts a workspace script or service (`workspace.script.start.request`).
+    pub async fn start_workspace_script(
+        this: Instance<Self>,
+        workspace_id: String,
+        script_name: String,
+    ) -> Result<ScriptActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.script.start.request",
+                "workspaceId": workspace_id,
+                "scriptName": script_name,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_script_action_response(&resp)
+    }
+
+    /// Stops a running workspace script or service (`workspace.script.stop.request`).
+    pub async fn stop_workspace_script(
+        this: Instance<Self>,
+        workspace_id: String,
+        script_name: String,
+    ) -> Result<ScriptActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.script.stop.request",
+                "workspaceId": workspace_id,
+                "scriptName": script_name,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_script_action_response(&resp)
+    }
+
+    /// Opens a public tunnel for a running service (`workspace.script.tunnel.open.request`).
+    pub async fn open_workspace_script_tunnel(
+        this: Instance<Self>,
+        workspace_id: String,
+        script_name: String,
+        provider_id: String,
+    ) -> Result<ScriptTunnelResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.script.tunnel.open.request",
+                "workspaceId": workspace_id,
+                "scriptName": script_name,
+                "providerId": provider_id,
+            }),
+            false,
+            30_000,
+        )
+        .await?;
+        parse_script_tunnel_response(&resp)
+    }
+
+    /// Closes a service's public tunnel (`workspace.script.tunnel.close.request`).
+    pub async fn close_workspace_script_tunnel(
+        this: Instance<Self>,
+        workspace_id: String,
+        script_name: String,
+    ) -> Result<ScriptTunnelResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.script.tunnel.close.request",
+                "workspaceId": workspace_id,
+                "scriptName": script_name,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_script_tunnel_response(&resp)
+    }
+
+    /// Subscribes to deduplicated `script_status_update` events (`"*"` matches all workspaces).
+    pub fn on_script_status_update(
+        &self,
+        workspace_id: String,
+        #[args(event)] listener: Callback<ScriptStatusUpdateDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_SCRIPT_STATUS_LISTENERS.with(|map| {
+            map.borrow_mut()
+                .insert(id, (host_id, workspace_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_SCRIPT_STATUS_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 6: Schedules (`schedule/*`)
+    // -------------------------------------------------------------------------
+
+    /// Lists all persisted schedules (`schedule/list`).
+    pub async fn list_schedules(this: Instance<Self>) -> Result<ScheduleListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp =
+            send_host_rpc(&host_id, json!({ "type": "schedule/list" }), true, 10_000).await?;
+        parse_schedule_list_response(&resp)
+    }
+
+    /// Creates a persisted schedule (`schedule/create`).
+    pub async fn create_schedule(
+        this: Instance<Self>,
+        input: ScheduleCreateInputDto,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_schedule_create_request(&input)?;
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_schedule_action_response(&resp)
+    }
+
+    /// Inspects one persisted schedule (`schedule/inspect`).
+    pub async fn inspect_schedule(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleInspectResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/inspect", "scheduleId": schedule_id }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_schedule_inspect_response(&resp)
+    }
+
+    /// Updates a persisted schedule (`schedule/update`).
+    pub async fn update_schedule(
+        this: Instance<Self>,
+        input: ScheduleUpdateInputDto,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_schedule_update_request(&input)?;
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_schedule_action_response(&resp)
+    }
+
+    /// Pauses an active schedule (`schedule/pause`).
+    pub async fn pause_schedule(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/pause", "scheduleId": schedule_id }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_schedule_action_response(&resp)
+    }
+
+    /// Resumes a paused schedule (`schedule/resume`).
+    pub async fn resume_schedule(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/resume", "scheduleId": schedule_id }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_schedule_action_response(&resp)
+    }
+
+    /// Deletes a persisted schedule (`schedule/delete`).
+    pub async fn delete_schedule(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/delete", "scheduleId": schedule_id }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_schedule_delete_response(&resp)
+    }
+
+    /// Executes a schedule immediately once (`schedule/run-once`).
+    pub async fn run_schedule_once(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/run-once", "scheduleId": schedule_id }),
+            false,
+            30_000,
+        )
+        .await?;
+        parse_schedule_action_response(&resp)
+    }
+
+    /// Lists execution log entries for one schedule (`schedule/logs`).
+    pub async fn list_schedule_logs(
+        this: Instance<Self>,
+        schedule_id: String,
+    ) -> Result<ScheduleLogsResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "schedule/logs", "scheduleId": schedule_id }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_schedule_logs_response(&resp)
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 6: Durable Workflows (`lyrel.workflow.*` + local `wasm32` validator)
+    // -------------------------------------------------------------------------
+
+    /// Validates workflow YAML locally using the pure-Rust `lyrel-workflows` engine
+    /// (`wasm32`-clean, zero daemon round-trip).
+    pub fn validate_workflow_yaml(
+        &self,
+        yaml: String,
+        source_path: Option<String>,
+    ) -> WorkflowYamlValidationDto {
+        validate_workflow_yaml_local(&yaml, source_path.as_deref())
+    }
+
+    /// Lists workflow definitions and project triggers (`lyrel.workflow.definitions.list.request`).
+    pub async fn list_workflow_definitions(
+        this: Instance<Self>,
+        project_root: Option<String>,
+    ) -> Result<Vec<WorkflowDefinitionDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "lyrel.workflow.definitions.list.request" });
+        if let Some(root) = project_root {
+            msg["projectRoot"] = Value::String(root);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 15_000).await?;
+        parse_workflow_definitions_list_response(&resp)
+    }
+
+    /// Lists durable workflow runs (`lyrel.workflow.runs.list.request`).
+    pub async fn list_workflow_runs(
+        this: Instance<Self>,
+        workflow_id: Option<String>,
+        status: Option<String>,
+        limit: Option<u32>,
+    ) -> Result<Vec<WorkflowRunSummaryDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "lyrel.workflow.runs.list.request" });
+        if let Some(wf) = workflow_id {
+            msg["workflowId"] = Value::String(wf);
+        }
+        if let Some(st) = status {
+            msg["status"] = Value::String(st);
+        }
+        if let Some(lim) = limit {
+            msg["limit"] = Value::from(lim);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        parse_workflow_runs_list_response(&resp)
+    }
+
+    /// Inspects one durable workflow run (`lyrel.workflow.runs.inspect.request`).
+    pub async fn inspect_workflow_run(
+        this: Instance<Self>,
+        run_id: String,
+    ) -> Result<WorkflowRunSummaryDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.workflow.runs.inspect.request",
+                "runId": run_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_workflow_run_inspect_response(&resp)
+    }
+
+    /// Manually triggers a workflow run (`lyrel.workflow.runs.trigger.request`).
+    pub async fn trigger_workflow_run(
+        this: Instance<Self>,
+        input: WorkflowTriggerInputDto,
+    ) -> Result<WorkflowTriggerResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_workflow_trigger_request(&input)?;
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_workflow_trigger_response(&resp)
+    }
+
+    /// Cancels an active or parked workflow run (`lyrel.workflow.runs.cancel.request`).
+    pub async fn cancel_workflow_run(
+        this: Instance<Self>,
+        run_id: String,
+    ) -> Result<WorkflowRunSummaryDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.workflow.runs.cancel.request",
+                "runId": run_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_workflow_run_cancel_response(&resp)
+    }
+
+    /// Resolves an open human-in-the-loop workflow **Gate** (`lyrel.workflow.gate.resolve.request`).
+    pub async fn resolve_workflow_gate(
+        this: Instance<Self>,
+        input: WorkflowGateResolveInputDto,
+    ) -> Result<WorkflowGateResolveResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_workflow_gate_resolve_request(&input)?;
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_workflow_gate_resolve_response(&resp)
+    }
+
+    /// Subscribes to live `lyrel.workflow.run.update` notifications.
+    pub fn on_workflow_run_update(
+        &self,
+        #[args(event)] listener: Callback<WorkflowRunSummaryDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_WORKFLOW_RUN_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, (host_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_WORKFLOW_RUN_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
     /// Executes a raw session RPC with explicit idempotency and timeout control.
     pub async fn raw_rpc(
         this: Instance<Self>,
@@ -5802,6 +6699,39 @@ async fn send_host_rpc(
             .await
             .map_err(|err| format!("RPC task join error: {err}"))?
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn derive_tunnel_ws_url(host_url: &str, tunnel_path: &str) -> Result<String, String> {
+    let trimmed = host_url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("ws://") {
+        ("ws://", r)
+    } else if let Some(r) = trimmed.strip_prefix("wss://") {
+        ("wss://", r)
+    } else {
+        return Err(coded_error(
+            "unsupported_capability",
+            format!(
+                "remote browser SOCKS5 proxy requires a ws:// or wss:// host URL (got '{scheme_hint}')",
+                scheme_hint = trimmed.split(':').next().unwrap_or("unknown")
+            ),
+            false,
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "host URL is missing authority for tunnel WebSocket",
+            false,
+        ));
+    }
+    let path = if tunnel_path.starts_with('/') {
+        tunnel_path.to_owned()
+    } else {
+        format!("/{tunnel_path}")
+    };
+    Ok(format!("{scheme}{authority}{path}"))
 }
 
 fn current_wall_ms() -> u64 {

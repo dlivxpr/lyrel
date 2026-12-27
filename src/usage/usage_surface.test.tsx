@@ -81,6 +81,8 @@ test("syncHostUsage guards stale responses on host switch/disable and redacts se
       usageSources: true,
       usageReportUpdates: false,
       providerUsageList: false,
+      workspaceScriptManagement: false,
+      workspaceScriptTunnels: false,
     }),
     usageGetEnabled: async () => ({ enabled: true, supported: true }),
     usageSubscribeReports: async () => true,

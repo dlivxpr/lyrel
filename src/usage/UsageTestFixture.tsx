@@ -285,6 +285,8 @@ export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
     usageSources: true,
     usageReportUpdates: true,
     providerUsageList: true,
+    workspaceScriptManagement: true,
+    workspaceScriptTunnels: true,
   });
 
   const sampleReports = buildSampleUsageReports();

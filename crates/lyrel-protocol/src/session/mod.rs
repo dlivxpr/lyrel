@@ -23,6 +23,7 @@ pub mod sync;
 pub mod terminals;
 pub mod tunnels;
 pub mod voice_speech;
+pub mod workflows;
 pub mod workspaces;
 
 use std::sync::LazyLock;

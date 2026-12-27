@@ -1,6 +1,10 @@
-import { Text, View, type JSX } from "nsh";
+import { signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { COMMAND_IDS, commandBus } from "../actions";
+import {
+  workspaceServiceHealthSummary,
+  WorkspaceScriptsPanel,
+} from "../automation/scripts";
 import { formatDeepLink, isMultiWindowSupported, type AppRoute } from "../router";
 import {
   bumpPanelCounter,
@@ -36,6 +40,12 @@ export interface WorkspaceViewProps {
   onOpenBranches?: (ws: DirectoryWorkspaceView) => void;
   /** Called when user opens the Forge PR/MR panel for this Workspace. */
   onOpenForge?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens an in-app Browser Tab for this Workspace. */
+  onOpenBrowser?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens the Scripts & Services panel externally (e.g. Dock tab). */
+  onOpenScripts?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens the Durable Workflows panel for this Workspace. */
+  onOpenWorkflows?: (ws: DirectoryWorkspaceView) => void;
   /** Called when user clicks "Open in new window". */
   onOpenInNewWindow?: (route: AppRoute) => void;
   /** Called when user copies the deep link. */
@@ -48,6 +58,7 @@ export interface WorkspaceViewProps {
  * so panel preservation across `DockArea` split/move/zoom is visibly verifiable.
  */
 export function WorkspaceView(props: WorkspaceViewProps): JSX.Element {
+  const scriptsExpanded = signal(false);
   const ws = () => props.workspace ?? null;
   const deepLink = () => {
     const current = ws();
@@ -179,6 +190,37 @@ export function WorkspaceView(props: WorkspaceViewProps): JSX.Element {
                   {t("shell.workspaceView.openForge")}
                 </Button>
                 <Button
+                  testID="workspace-open-browser-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenBrowser?.(current)}
+                >
+                  {t("browser.openTab")}
+                </Button>
+                <Button
+                  testID="workspace-scripts-toggle-btn"
+                  variant={scriptsExpanded() ? "secondary" : "outline"}
+                  size="sm"
+                  expanded={props.onOpenScripts ? undefined : scriptsExpanded()}
+                  onPress={() => {
+                    if (props.onOpenScripts) {
+                      props.onOpenScripts(current);
+                    } else {
+                      scriptsExpanded.set(!scriptsExpanded());
+                    }
+                  }}
+                >
+                  {t("scripts.toggleButton")}
+                </Button>
+                <Button
+                  testID="workspace-open-workflows-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenWorkflows?.(current)}
+                >
+                  {t("workflows.panel.openPanel")}
+                </Button>
+                <Button
                   testID="workspace-open-side-pane-btn"
                   variant="outline"
                   size="sm"
@@ -239,14 +281,56 @@ export function WorkspaceView(props: WorkspaceViewProps): JSX.Element {
                 {t("shell.workspaceView.deepLinkLabel", { link: deepLink() })}
               </Text>
               <View class="flex-row items-center gap-2 pt-1">
-                <StatusPill size="sm" dot tone="muted">
-                  {t("shell.workspaceView.serviceSlotHeading")}
-                </StatusPill>
+                {() => {
+                  const health = workspaceServiceHealthSummary(
+                    current.workspaceId,
+                    current.hostId,
+                  );
+                  const tone =
+                    health === "unhealthy"
+                      ? "destructive"
+                      : health === "healthy"
+                        ? "success"
+                        : health === "pending"
+                          ? "warning"
+                          : "muted";
+                  const label =
+                    health === "unhealthy"
+                      ? t("scripts.health.unhealthy")
+                      : health === "healthy"
+                        ? t("scripts.health.healthy")
+                        : health === "pending"
+                          ? t("scripts.health.pending")
+                          : t("shell.workspaceView.serviceSlotHeading");
+                  return (
+                    <StatusPill
+                      testID="workspace-service-health-pill"
+                      size="sm"
+                      dot={health !== "unhealthy"}
+                      icon={health === "unhealthy" ? "alert-triangle" : undefined}
+                      tone={tone}
+                    >
+                      {label}
+                    </StatusPill>
+                  );
+                }}
                 <Text class="text-xs text-muted-foreground">
                   {t("shell.workspaceView.serviceSlotDesc")}
                 </Text>
               </View>
             </Surface>
+
+            {() =>
+              !props.onOpenScripts && scriptsExpanded() ? (
+                <Surface variant="card" bordered radius="md">
+                  <WorkspaceScriptsPanel
+                    hostId={current.hostId}
+                    workspaceId={current.workspaceId}
+                    workspaceTitle={current.title ?? current.displayName}
+                  />
+                </Surface>
+              ) : null
+            }
           </View>
         );
       }}

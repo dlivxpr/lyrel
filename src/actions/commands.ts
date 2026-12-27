@@ -12,12 +12,14 @@ export const COMMAND_IDS = {
   workspaceOpenFolder: "workspace.openFolder",
   workspaceCopyDeepLink: "workspace.copyDeepLink",
   workspaceArchive: "workspace.archive",
+  workspaceScriptsToggle: "workspace.scriptsToggle",
   dockSplitSide: "dock.splitSide",
   dockToggleZoom: "dock.toggleZoom",
   dockToggleLeft: "dock.toggleLeft",
   dockToggleRight: "dock.toggleRight",
   dockToggleBottom: "dock.toggleBottom",
   navHome: "nav.home",
+  navSchedules: "nav.schedules",
   navSettings: "nav.settings",
   navGallery: "nav.gallery",
   themeToggle: "appearance.toggleTheme",
@@ -34,6 +36,8 @@ export const COMMAND_IDS = {
   terminalFind: "terminal.find",
   explorerToggle: "explorer.toggle",
   explorerPopOutSidePane: "explorer.popOutSidePane",
+  browserNewTab: "browser.newTab",
+  workflowsOpen: "workflows.open",
 } as const;
 
 /** Standard shortcut context predicate for global workspace shortcuts (blocked inside overlays, terminals, and browser guests). */

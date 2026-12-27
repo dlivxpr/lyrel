@@ -33,6 +33,11 @@ test("formats and parses opaque-ID routes across workspace, agent, settings, gal
 
   expect(formatRoutePath({ kind: "gallery" })).toBe("/debug/gallery");
   expect(parseRoute("/debug/gallery")).toEqual({ kind: "gallery" });
+
+  expect(formatRoutePath({ kind: "schedules" })).toBe("/schedules");
+  expect(parseRoute("/schedules")).toEqual({ kind: "schedules" });
+  expect(parseRoute("/schedules?tab=active")).toEqual({ kind: "schedules" });
+  expect(parseRoute("/schedules/extra")).toBe(null);
 });
 
 test("parses lyrel:// deep links and accepts paseo:// compatibility links", () => {
@@ -46,6 +51,9 @@ test("parses lyrel:// deep links and accepts paseo:// compatibility links", () =
     section: "sidebar",
   });
   expect(parseDeepLink("paseo://debug/gallery")).toEqual({ kind: "gallery" });
+  expect(formatDeepLink({ kind: "schedules" })).toBe("lyrel://schedules");
+  expect(parseDeepLink("lyrel://schedules")).toEqual({ kind: "schedules" });
+  expect(parseDeepLink("paseo://schedules")).toEqual({ kind: "schedules" });
   expect(parseDeepLink("lyrel://h/prod%201/agent/ag_42")).toEqual({
     kind: "agent",
     hostId: "prod 1",
@@ -78,6 +86,9 @@ test("resolves launch targets from secondInstance args and openFiles paths", () 
     section: "hosts",
   });
   expect(parseLaunchTarget(["paseo://debug/gallery"])).toEqual({ kind: "gallery" });
+  expect(parseLaunchTarget(["--route", "/schedules"])).toEqual({ kind: "schedules" });
+  expect(parseLaunchTarget(["lyrel://schedules"])).toEqual({ kind: "schedules" });
+  expect(parseLaunchTarget(["paseo://schedules"])).toEqual({ kind: "schedules" });
   expect(parseLaunchTarget(["--unknown-flag"])).toBe(null);
 });
 
@@ -85,6 +96,7 @@ test("formats titles cleanly for Web Head and Desktop windows", () => {
   expect(formatRouteTitle({ kind: "home" })).toBe("Lyrel");
   expect(formatRouteTitle({ kind: "gallery" })).toBe("UI Gallery — Lyrel");
   expect(formatRouteTitle({ kind: "settings" })).toBe("Settings — Lyrel");
+  expect(formatRouteTitle({ kind: "schedules" })).toBe("Schedules — Lyrel");
   expect(
     formatRouteTitle(
       { kind: "workspace", hostId: "local", workspaceId: "ws_1" },

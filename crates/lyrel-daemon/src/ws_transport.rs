@@ -32,6 +32,9 @@ use lyrel_protocol::limits::{
     ASYNC_CODEC_OFFLOAD_THRESHOLD_BYTES, HELLO_TIMEOUT_MS, MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, WS_PROTOCOL_VERSION,
 };
+use lyrel_protocol::session::browser_automation::{
+    BrowserAutomationInbound, BrowserAutomationOutbound,
+};
 use lyrel_protocol::session::checkout_forge::{CheckoutForgeInbound, CheckoutForgeOutbound};
 use lyrel_protocol::session::daemon::{
     DaemonInbound, DaemonOutbound, RpcErrorPayload, SessionEventSubscription, StatusPayload,
@@ -68,6 +71,9 @@ use crate::receipts::{
 };
 use crate::relay_transport::try_handle_lyrel_relay_extension;
 use crate::triggers::try_handle_lyrel_triggers_extension;
+use crate::workflows_runtime::{
+    spawn_workflow_event_forwarder, try_handle_lyrel_workflow_extension,
+};
 use crate::workspaces::WorkspaceRecord;
 use crate::worktrees::{
     BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, archive_workspace_safe,
@@ -148,6 +154,11 @@ impl OutboundSender {
     /// Returns the shared byte counter drained by the socket writer task.
     pub fn buffered_counter(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.buffered_bytes)
+    }
+
+    /// Returns a cancellation token triggered when this socket disconnects or hard-closes.
+    pub fn hard_close_token(&self) -> CancellationToken {
+        self.hard_close.clone()
     }
 
     /// Current buffered outbound bytes awaiting socket write completion.
@@ -298,6 +309,8 @@ pub fn default_server_features() -> ServerFeatures {
         tunnel_providers: Some(true),
         mcp_server: Some(true),
         mcp_server_oauth: Some(true),
+        workspace_script_management: Some(true),
+        workspace_script_tunnels: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -525,6 +538,7 @@ async fn run_session_loop_inner(
     let mut revocation_rx = state.revocation.subscribe();
     let mut event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
     let mut terminal_event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
+    let mut script_event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
     let mut terminal_ws_state: Option<Arc<TerminalWsState>> = None;
     let mut link_endpoint: Option<Arc<HostLinkEndpoint>> = None;
 
@@ -627,6 +641,7 @@ async fn run_session_loop_inner(
                         &mut active_session_token,
                         &mut event_forwarder,
                         &mut terminal_event_forwarder,
+                        &mut script_event_forwarder,
                         &mut terminal_ws_state,
                         &mut link_endpoint,
                         routed_ctx.as_ref(),
@@ -658,6 +673,7 @@ async fn run_session_loop_inner(
                     &mut active_session_token,
                     &mut event_forwarder,
                     &mut terminal_event_forwarder,
+                    &mut script_event_forwarder,
                     &mut terminal_ws_state,
                     &mut link_endpoint,
                     routed_ctx.as_ref(),
@@ -683,6 +699,9 @@ async fn run_session_loop_inner(
     }
     if let Some(tfwd) = terminal_event_forwarder {
         tfwd.abort();
+    }
+    if let Some(sfwd) = script_event_forwarder {
+        sfwd.abort();
     }
     if let Some(ep) = link_endpoint {
         ep.close_all();
@@ -728,6 +747,7 @@ async fn process_single_frame(
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    script_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
     link_endpoint: &mut Option<Arc<HostLinkEndpoint>>,
     routed_ctx: Option<&RoutedSessionContext>,
@@ -795,6 +815,7 @@ async fn process_single_frame(
                 active_session_token,
                 event_forwarder,
                 terminal_event_forwarder,
+                script_event_forwarder,
                 terminal_ws_state,
                 link_endpoint,
                 routed_ctx,
@@ -856,6 +877,7 @@ async fn handle_text_envelope(
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    script_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
     link_endpoint: &mut Option<Arc<HostLinkEndpoint>>,
     routed_ctx: Option<&RoutedSessionContext>,
@@ -1034,6 +1056,7 @@ async fn handle_text_envelope(
                 active_session_token,
                 event_forwarder,
                 terminal_event_forwarder,
+                script_event_forwarder,
                 terminal_ws_state,
             )
             .await
@@ -1071,6 +1094,7 @@ async fn handle_text_envelope(
                 active_session_token,
                 event_forwarder,
                 terminal_event_forwarder,
+                script_event_forwarder,
                 terminal_ws_state,
             )
             .await
@@ -1136,6 +1160,7 @@ async fn finalize_admission(
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    script_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
 ) -> Result<(), FrameOutcome> {
     match state
@@ -1221,6 +1246,34 @@ async fn finalize_admission(
                 *terminal_event_forwarder = Some(spawn_terminal_event_forwarder(
                     Arc::clone(state),
                     Arc::clone(&tws),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
+            if script_event_forwarder.is_none()
+                && authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
+                    &crate::authorization::ResourceTarget::Global,
+                )
+            {
+                *script_event_forwarder = Some(spawn_script_status_forwarder(
+                    Arc::clone(state),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
+            if authz.allows_permission_for(
+                lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
+                &crate::authorization::ResourceTarget::Global,
+            ) || authz.allows_permission_for(
+                lyrel_protocol::envelope::DaemonPermission::DaemonRead,
+                &crate::authorization::ResourceTarget::Global,
+            ) || authz.allows_permission_for(
+                lyrel_protocol::envelope::DaemonPermission::AutomationManage,
+                &crate::authorization::ResourceTarget::Global,
+            ) {
+                drop(spawn_workflow_event_forwarder(
+                    Arc::clone(state),
                     sender.clone(),
                     token.cancel.clone(),
                 ));
@@ -1318,6 +1371,9 @@ async fn handle_session_message(
         return;
     }
     if try_handle_lyrel_triggers_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_workflow_extension(&parsed_json, authz, state, sender) {
         return;
     }
     let request_id = parsed_json
@@ -1715,6 +1771,65 @@ async fn handle_session_message(
                 );
             }
         },
+        SessionInboundMessage::BrowserAutomation(inner) => match *inner {
+            BrowserAutomationInbound::HostRegisterRequest(req) => {
+                let host_window = parsed_json
+                    .get("hostWindow")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let workspace_id = parsed_json
+                    .get("workspaceId")
+                    .or_else(|| parsed_json.get("workspace"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let req_id = req.request_id.clone();
+                match state.browser_tools.register_host(
+                    source_id,
+                    ownership,
+                    client_subscription_id.as_deref(),
+                    req,
+                    host_window,
+                    workspace_id,
+                    &state.delivery,
+                    sender.clone(),
+                ) {
+                    Ok(resp) => {
+                        send_session_json(
+                            sender,
+                            &BrowserAutomationOutbound::HostRegisterResponse(resp),
+                        );
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req_id,
+                            Some("browser.host.register.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+            BrowserAutomationInbound::ExecuteResponse { payload } => {
+                let _ = state.browser_tools.complete_execute(source_id, payload);
+            }
+        },
+        SessionInboundMessage::LegacySlash(inner) => {
+            let wire_tag = inner.wire_type();
+            if !crate::schedules::handle_legacy_slash_schedule_message(
+                *inner,
+                Arc::clone(state),
+                sender.clone(),
+            ) {
+                send_rpc_error(
+                    sender,
+                    request_id.as_deref().unwrap_or(""),
+                    Some(wire_tag),
+                    "not_implemented",
+                    "Legacy slash operation not implemented",
+                );
+            }
+        }
         other => {
             send_rpc_error(
                 sender,
@@ -3026,6 +3141,207 @@ fn handle_workspaces_message(
                 ),
             }
         }
+        WorkspacesInbound::WorkspaceScriptListRequest(req) => {
+            match state.workspace_scripts.list_scripts(&req.workspace_id) {
+                Ok(scripts) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceScriptListResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "workspaceId": req.workspace_id,
+                            "scripts": scripts,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.script.list.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::StartWorkspaceScriptRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state
+                    .workspace_scripts
+                    .start_script(&req.workspace_id, &req.script_name)
+                    .await
+                {
+                    Ok(script) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::StartWorkspaceScriptResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": true,
+                                "script": script,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::StartWorkspaceScriptResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }),
+                        },
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceScriptStartRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state
+                    .workspace_scripts
+                    .start_script(&req.workspace_id, &req.script_name)
+                    .await
+                {
+                    Ok(script) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptStartResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": true,
+                                "script": script,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptStartResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }),
+                        },
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceScriptStopRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state
+                    .workspace_scripts
+                    .stop_script(&req.workspace_id, &req.script_name)
+                    .await
+                {
+                    Ok(script) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptStopResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": true,
+                                "script": script,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptStopResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }),
+                        },
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceScriptTunnelOpenRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state
+                    .workspace_scripts
+                    .open_service_tunnel(&req.workspace_id, &req.script_name, &req.provider_id)
+                    .await
+                {
+                    Ok(tunnel) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptTunnelOpenResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": true,
+                                "tunnel": tunnel,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptTunnelOpenResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }),
+                        },
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceScriptTunnelCloseRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match state
+                    .workspace_scripts
+                    .close_service_tunnel(&req.workspace_id, &req.script_name)
+                    .await
+                {
+                    Ok(tunnel) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptTunnelCloseResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": true,
+                                "tunnel": tunnel,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceScriptTunnelCloseResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspaceId": req.workspace_id,
+                                "scriptName": req.script_name,
+                                "ok": false,
+                                "error": err.to_string(),
+                            }),
+                        },
+                    ),
+                }
+            });
+        }
         other => {
             send_rpc_error(
                 sender,
@@ -3036,6 +3352,34 @@ fn handle_workspaces_message(
             );
         }
     }
+}
+
+fn spawn_script_status_forwarder(
+    state: Arc<SharedDaemonState>,
+    sender: OutboundSender,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.workspace_scripts.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                evt = rx.recv() => match evt {
+                    Ok(payload) => {
+                        if let Ok(val) = serde_json::to_value(payload) {
+                            send_session_json(
+                                &sender,
+                                &WorkspacesOutbound::ScriptStatusUpdate { payload: val },
+                            );
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
 }
 
 fn parse_workspace_isolation(source: &Value) -> Result<WorkspaceIsolation, (&'static str, String)> {

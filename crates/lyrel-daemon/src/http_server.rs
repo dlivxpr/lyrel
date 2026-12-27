@@ -38,6 +38,7 @@ use crate::agent_manager::{AgentManager, AgentManagerConfig};
 use crate::agent_queue::AgentMessageQueueStore;
 use crate::agent_subscriptions::AgentSubscriptionStore;
 use crate::auto_archive::AutoArchiveCoordinator;
+use crate::browser_tools::{AgentBrowserContext, BrowserHostRegistry};
 use crate::connected_hosts::{ConnectedHostsConfig, ConnectedHostsService};
 use crate::daemon_config::DaemonConfigStore;
 use crate::database::DaemonDatabase;
@@ -74,13 +75,21 @@ use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider};
 use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
 use crate::relay_transport::{RelayController, RelayError};
 use crate::revocation::RevocationBus;
+use crate::schedules::{
+    AgentManagerScheduleExecutor, PluginsReadyGate, ScheduleService, execute_schedule_tool,
+};
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
-use crate::tool_catalog::{LyrelToolCatalog, McpHttpReply, handle_mcp_json_rpc};
+use crate::tool_catalog::{
+    LyrelToolCatalog, McpHttpReply, ToolCallError, disable_browser_tools_filter,
+    handle_mcp_json_rpc_async,
+};
 use crate::tunnels::TunnelManager;
 use crate::usage::service::UsageService;
+use crate::workflows_runtime::{WorkflowRuntime, WorkflowRuntimeConfig, WorkflowRuntimeError};
 use crate::workspace_git_runtime::WorkspaceGitRuntimeStore;
 use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
+use crate::workspace_scripts::{HealthMonitorConfig, WorkspaceScriptManager};
 use crate::workspaces::WorkspaceRegistry;
 use crate::ws_hub_rpc::{DaemonHubSessionHandler, HubExecutionRegistry};
 use crate::ws_transport::{ServerTimingConfig, handle_ws_connection};
@@ -97,6 +106,9 @@ pub enum StartupStateError {
     /// Project registry failed to load.
     #[error(transparent)]
     Projects(#[from] ProjectError),
+    /// Durable workflow runtime failed to initialize from persisted metadata.
+    #[error(transparent)]
+    Workflows(#[from] WorkflowRuntimeError),
 }
 
 impl StartupStateError {
@@ -105,6 +117,7 @@ impl StartupStateError {
         match self {
             Self::Labels(err) => err.code(),
             Self::Projects(_) => "project_registry_error",
+            Self::Workflows(err) => err.code(),
         }
     }
 }
@@ -123,6 +136,8 @@ pub struct SharedDaemonState {
     pub network_tunnel: Arc<NetworkTunnelService>,
     /// Shared built-in tunnel provider registry and exposure lifecycle manager.
     pub tunnels: Arc<TunnelManager>,
+    /// Workspace scripts & services runtime, port allocator, `ScriptHealthMonitor`, and tunnels.
+    pub workspace_scripts: Arc<WorkspaceScriptManager>,
     /// External MCP server HTTP runtime, `pmcp_` credential store, and isolated tunnel listener.
     pub mcp_server: Arc<McpServerService>,
     /// Persistent cross-host `agent_subscriptions` SQLite store.
@@ -159,6 +174,8 @@ pub struct SharedDaemonState {
     pub file_transfer: Arc<FileTransferStore>,
     /// Agent lifecycle, dual-lane scheduler, timeline, queues, snapshots, and heartbeats.
     pub agents: Arc<AgentManager>,
+    /// Connected browser automation hosts and reverse-RPC dispatcher.
+    pub browser_tools: Arc<BrowserHostRegistry>,
     /// Unified single-source-of-truth tool catalog backing native tools & `/_internal/mcp/agents`.
     pub tool_catalog: Arc<LyrelToolCatalog>,
     /// Derived **Provider instances** (`extends`) store.
@@ -189,6 +206,10 @@ pub struct SharedDaemonState {
     pub daemon_config: Arc<DaemonConfigStore>,
     /// Streaming read-only **Usage source** service gated by host-wide **Check usage**.
     pub usage: Arc<UsageService>,
+    /// File-backed persistent **Schedules** engine (`$LYREL_HOME/schedules/<8hex>.json`).
+    pub schedules: Arc<ScheduleService>,
+    /// Durable workflow runtime (`lyrel-workflows` persisted non-destructively in `agent_storage_meta`).
+    pub workflows: Arc<WorkflowRuntime>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
     /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
@@ -252,17 +273,32 @@ impl SharedDaemonState {
     }
 
     /// Replaces the default [`TunnelManager`] (e.g. to inject fake CLI configs in tests),
-    /// re-binding `mcp_server` to the replacement manager.
+    /// re-binding `mcp_server` and `workspace_scripts` to the replacement manager.
     pub fn with_tunnels(mut self, tunnels: Arc<TunnelManager>) -> Self {
         self.tunnels = Arc::clone(&tunnels);
         let mcp_server = Arc::new(McpServerService::new(
             Arc::clone(&self.database),
             Arc::clone(&self.daemon_config),
-            tunnels,
+            Arc::clone(&tunnels),
             Arc::clone(&self.tool_catalog),
         ));
         mcp_server.install_default_oauth_hook(Arc::clone(&self.database));
         self.mcp_server = mcp_server;
+        self.workspace_scripts = Arc::new(WorkspaceScriptManager::new(
+            Arc::clone(&self.workspaces),
+            Arc::clone(&self.managed_processes),
+            tunnels,
+            self.workspace_scripts.health_config(),
+        ));
+        self
+    }
+
+    /// Replaces the default [`WorkspaceScriptManager`] (e.g. custom `HealthMonitorConfig` in tests).
+    pub fn with_workspace_scripts(
+        mut self,
+        workspace_scripts: Arc<WorkspaceScriptManager>,
+    ) -> Self {
+        self.workspace_scripts = workspace_scripts;
         self
     }
 
@@ -302,6 +338,19 @@ impl SharedDaemonState {
     /// Replaces the default [`UsageService`] (e.g. to inject isolated fixtures in tests).
     pub fn with_usage_service(mut self, usage: Arc<UsageService>) -> Self {
         self.usage = usage;
+        self
+    }
+
+    /// Configures a deferred **Plugin** readiness gate on [`Self::schedules`] so startup
+    /// waits until `gate.release()` before recovering, sweeping, and ticking.
+    pub fn with_schedule_plugins_ready_gate(self, gate: PluginsReadyGate) -> Self {
+        self.schedules.set_plugins_ready_gate(gate);
+        self
+    }
+
+    /// Replaces the default [`WorkflowRuntime`] (e.g. to inject a manual clock or fake executor in tests).
+    pub fn with_workflows(mut self, workflows: Arc<WorkflowRuntime>) -> Self {
+        self.workflows = workflows;
         self
     }
 
@@ -346,7 +395,8 @@ impl SharedDaemonState {
         lyrel_home: PathBuf,
     ) -> Result<Self, StartupStateError> {
         let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
-        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
+        let browser_tools = Arc::new(BrowserHostRegistry::new());
+        let tool_catalog = Arc::new(build_catalog_with_browser_tools(Arc::clone(&browser_tools)));
         let mut providers = default_mock_providers(false);
         providers.push(Arc::new(ClaudeCodeProvider::default()));
         providers.push(Arc::new(CodexProvider::new(
@@ -383,6 +433,7 @@ impl SharedDaemonState {
             providers,
             managed_processes,
             tool_catalog,
+            browser_tools,
         )
     }
 
@@ -397,7 +448,8 @@ impl SharedDaemonState {
         providers: Vec<Arc<dyn crate::agent_types::ProviderClient>>,
     ) -> Result<Self, StartupStateError> {
         let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
-        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
+        let browser_tools = Arc::new(BrowserHostRegistry::new());
+        let tool_catalog = Arc::new(build_catalog_with_browser_tools(Arc::clone(&browser_tools)));
         Self::initialize_with_providers_and_ledger(
             database,
             access,
@@ -407,6 +459,7 @@ impl SharedDaemonState {
             providers,
             managed_processes,
             tool_catalog,
+            browser_tools,
         )
     }
 
@@ -420,6 +473,7 @@ impl SharedDaemonState {
         providers: Vec<Arc<dyn crate::agent_types::ProviderClient>>,
         managed_processes: Arc<ManagedProcessLedger>,
         tool_catalog: Arc<LyrelToolCatalog>,
+        browser_tools: Arc<BrowserHostRegistry>,
     ) -> Result<Self, StartupStateError> {
         let projects = Arc::new(ProjectRegistry::open(lyrel_home.clone())?);
         let workspaces = Arc::new(WorkspaceRegistry::new(Arc::clone(&database)));
@@ -543,6 +597,12 @@ impl SharedDaemonState {
         let tunnels = Arc::new(TunnelManager::with_builtin_providers(Arc::clone(
             &managed_processes,
         )));
+        let workspace_scripts = Arc::new(WorkspaceScriptManager::new(
+            Arc::clone(&workspaces),
+            Arc::clone(&managed_processes),
+            Arc::clone(&tunnels),
+            HealthMonitorConfig::default(),
+        ));
         let agent_subscriptions = Arc::new(AgentSubscriptionStore::new(Arc::clone(&database)));
         let connected_hosts_label = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -586,6 +646,33 @@ impl SharedDaemonState {
                 .flatten()
                 .map(|a| a.provider)
         }));
+        let schedules = Arc::new(ScheduleService::with_executor(
+            lyrel_home.clone(),
+            Arc::new(AgentManagerScheduleExecutor::new(Arc::clone(&agents))),
+        ));
+        let schedules_for_tools = Arc::clone(&schedules);
+        tool_catalog.set_schedule_executor(Arc::new(move |tool_name, args| {
+            execute_schedule_tool(&schedules_for_tools, tool_name, args)
+        }));
+        let workflows = Arc::new(WorkflowRuntime::new(
+            Arc::clone(&database),
+            WorkflowRuntimeConfig::default(),
+        )?);
+        workflows.attach_agent_manager(Arc::clone(&agents), lyrel_home.clone());
+        let agents_for_browser = Arc::clone(&agents);
+        browser_tools.set_agent_context_lookup(Arc::new(move |agent_id: &str| {
+            agents_for_browser
+                .get_agent(agent_id)
+                .ok()
+                .flatten()
+                .map(|a| AgentBrowserContext {
+                    workspace_id: a.workspace_id,
+                    cwd: Some(a.cwd),
+                })
+        }));
+        let config_for_browser = Arc::clone(&daemon_config);
+        browser_tools
+            .set_enabled_check(Arc::new(move || config_for_browser.browser_tools_enabled()));
         Ok(Self {
             database,
             access,
@@ -593,6 +680,7 @@ impl SharedDaemonState {
             revocation,
             network_tunnel,
             tunnels,
+            workspace_scripts,
             mcp_server,
             agent_subscriptions,
             connected_hosts,
@@ -611,6 +699,7 @@ impl SharedDaemonState {
             fs_subscriptions,
             file_transfer,
             agents,
+            browser_tools,
             tool_catalog,
             provider_instances,
             provider_installation,
@@ -626,6 +715,8 @@ impl SharedDaemonState {
             hub_executions,
             daemon_config,
             usage,
+            schedules,
+            workflows,
             daemon_shutdown,
             lyrel_home,
             relay: Mutex::new(None),
@@ -669,6 +760,7 @@ pub struct DaemonHttpServer {
     shutdown: CancellationToken,
     daemon_shutdown: CancellationToken,
     mcp_server: Arc<McpServerService>,
+    workspace_scripts: Arc<WorkspaceScriptManager>,
     tunnels: Arc<TunnelManager>,
     task: JoinHandle<()>,
 }
@@ -706,11 +798,20 @@ impl DaemonHttpServer {
         state.start_git_root_watchers();
         state.network_tunnel.ensure_revocation_watcher_started();
         state.connected_hosts.start_background_tasks();
+        state.schedules.release_plugins_ready_if_not_deferred();
+        state
+            .schedules
+            .start_scheduler_loop(state.daemon_shutdown.clone());
+        state
+            .workflows
+            .start_scheduler(state.daemon_shutdown.clone());
         let shutdown = CancellationToken::new();
         let daemon_shutdown = state.daemon_shutdown.clone();
         let mcp_server = Arc::clone(&state.mcp_server);
         mcp_server.start_on_addr(local_addr);
         let tunnels = Arc::clone(&state.tunnels);
+        let workspace_scripts = Arc::clone(&state.workspace_scripts);
+        workspace_scripts.ensure_monitors_started();
         let ctx = AppContext {
             state,
             config: Arc::new(config),
@@ -732,6 +833,7 @@ impl DaemonHttpServer {
             shutdown,
             daemon_shutdown,
             mcp_server,
+            workspace_scripts,
             tunnels,
             task,
         })
@@ -747,6 +849,7 @@ impl DaemonHttpServer {
         self.daemon_shutdown.cancel();
         self.shutdown.cancel();
         self.mcp_server.shutdown().await;
+        self.workspace_scripts.shutdown().await;
         self.tunnels.shutdown().await;
         let _ = self.task.await;
     }
@@ -933,10 +1036,32 @@ async fn internal_agent_mcp_handler(State(ctx): State<AppContext>, req: Request)
         }
     };
 
-    match handle_mcp_json_rpc(&ctx.state.tool_catalog, &binding, &payload) {
+    let mut effective_binding = binding;
+    if !ctx.state.daemon_config.browser_tools_enabled() {
+        effective_binding.filter = disable_browser_tools_filter(&effective_binding.filter);
+    }
+
+    match handle_mcp_json_rpc_async(&ctx.state.tool_catalog, &effective_binding, &payload).await {
         McpHttpReply::Accepted => StatusCode::ACCEPTED.into_response(),
         McpHttpReply::Json(val) => (StatusCode::OK, Json(val)).into_response(),
     }
+}
+
+fn build_catalog_with_browser_tools(browser_tools: Arc<BrowserHostRegistry>) -> LyrelToolCatalog {
+    LyrelToolCatalog::default_catalog().with_async_executor(Arc::new(
+        move |binding, tool_name, arguments| {
+            let registry = Arc::clone(&browser_tools);
+            Box::pin(async move {
+                registry
+                    .execute_tool(&binding.agent_id, &tool_name, arguments)
+                    .await
+                    .map_err(|err| ToolCallError::ExecutionFailedWithCode {
+                        code: err.code(),
+                        message: err.to_string(),
+                    })
+            })
+        },
+    ))
 }
 
 const MAX_TERMINAL_ACTIVITY_BODY_BYTES: usize = 64 * 1024;

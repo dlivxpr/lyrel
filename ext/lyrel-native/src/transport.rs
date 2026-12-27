@@ -1142,17 +1142,25 @@ pub mod native_ws {
         // Run application `hello` + optional Ed25519 challenge-response strictly inside ProtectedChannel.
         let existing_pk = secure_store.public_key(host_id)?;
         let effective_pw = password_override.or(target.password);
+        let mut caps = json!({
+            "owned_subscriptions": true,
+            "evolvable_hello_rejection": true,
+            "binary_chunking_v1": true,
+            "terminal_chunked_replay": true,
+        });
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            caps["browser_host"] = json!({
+                "hostKind": "desktop",
+                "supportedCommands": lyrel_protocol::session::browser_automation::BROWSER_AUTOMATION_COMMANDS,
+            });
+        }
         let mut hello = json!({
             "type": "hello",
             "protocolVersion": WS_PROTOCOL_VERSION,
             "clientId": client_id,
             "clientType": "browser",
-            "capabilities": {
-                "owned_subscriptions": true,
-                "evolvable_hello_rejection": true,
-                "binary_chunking_v1": true,
-                "terminal_chunked_replay": true,
-            }
+            "capabilities": caps,
         });
         if let Some(pk) = existing_pk {
             hello["device"] = json!({
@@ -1401,17 +1409,25 @@ pub mod native_ws {
             .map_err(|err| format!("WebSocket connect failed for '{ws_url}': {err}"))?;
 
         let existing_pk = secure_store.public_key(host_id)?;
+        let mut caps = json!({
+            "owned_subscriptions": true,
+            "evolvable_hello_rejection": true,
+            "binary_chunking_v1": true,
+            "terminal_chunked_replay": true,
+        });
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            caps["browser_host"] = json!({
+                "hostKind": "desktop",
+                "supportedCommands": lyrel_protocol::session::browser_automation::BROWSER_AUTOMATION_COMMANDS,
+            });
+        }
         let mut hello = json!({
             "type": "hello",
             "protocolVersion": WS_PROTOCOL_VERSION,
             "clientId": client_id,
             "clientType": "browser",
-            "capabilities": {
-                "owned_subscriptions": true,
-                "evolvable_hello_rejection": true,
-                "binary_chunking_v1": true,
-                "terminal_chunked_replay": true,
-            }
+            "capabilities": caps,
         });
         if let Some(pk) = existing_pk.clone() {
             hello["device"] = json!({
@@ -1562,17 +1578,25 @@ pub mod native_ws {
 
         // Build virtual hello frame forwarded inside `hosts.route.frame.request`.
         let existing_pk = secure_store.public_key(host_id)?;
+        let mut caps = json!({
+            "owned_subscriptions": true,
+            "evolvable_hello_rejection": true,
+            "binary_chunking_v1": true,
+            "terminal_chunked_replay": true,
+        });
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            caps["browser_host"] = json!({
+                "hostKind": "desktop",
+                "supportedCommands": lyrel_protocol::session::browser_automation::BROWSER_AUTOMATION_COMMANDS,
+            });
+        }
         let mut hello = json!({
             "type": "hello",
             "protocolVersion": WS_PROTOCOL_VERSION,
             "clientId": client_id,
             "clientType": "browser",
-            "capabilities": {
-                "owned_subscriptions": true,
-                "evolvable_hello_rejection": true,
-                "binary_chunking_v1": true,
-                "terminal_chunked_replay": true,
-            }
+            "capabilities": caps,
         });
         if let Some(pk) = existing_pk {
             hello["device"] = json!({

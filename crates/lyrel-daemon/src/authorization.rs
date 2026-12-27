@@ -2151,6 +2151,10 @@ const TUNNEL_OR_ACCESS: &[DaemonPermission] = &[
     DaemonPermission::TunnelManage,
     DaemonPermission::AccessManage,
 ];
+const TUNNEL_AND_WORKSPACE_WRITE: &[DaemonPermission] = &[
+    DaemonPermission::TunnelManage,
+    DaemonPermission::WorkspaceWrite,
+];
 const WS_READ_OR_HUB: &[DaemonPermission] = &[
     DaemonPermission::WorkspaceRead,
     DaemonPermission::HubExecute,
@@ -2312,9 +2316,12 @@ impl AuthorizationService {
             | O::TunnelExposureCloseRequest
             | O::HubManagementDaemonConnectRequest
             | O::HubManagementDaemonDisconnectRequest
-            | O::HubManagementDaemonGetStatusRequest
-            | O::WorkspaceScriptTunnelOpenRequest
-            | O::WorkspaceScriptTunnelCloseRequest => R::One(P::TunnelManage),
+            | O::HubManagementDaemonGetStatusRequest => R::One(P::TunnelManage),
+
+            // Tunnel AND workspace write (service public tunnels)
+            O::WorkspaceScriptTunnelOpenRequest | O::WorkspaceScriptTunnelCloseRequest => {
+                R::All(TUNNEL_AND_WORKSPACE_WRITE)
+            }
 
             // Tunnel OR access
             O::McpServerConfigureRequest => R::Any(TUNNEL_OR_ACCESS),
@@ -2668,9 +2675,12 @@ impl AuthorizationService {
             | O::ExposureCloseResponse
             | O::HubManagementDaemonConnectResponse
             | O::HubManagementDaemonDisconnectResponse
-            | O::HubManagementDaemonGetStatusResponse
-            | O::WorkspaceScriptTunnelOpenResponse
-            | O::WorkspaceScriptTunnelCloseResponse => R::One(P::TunnelManage),
+            | O::HubManagementDaemonGetStatusResponse => R::One(P::TunnelManage),
+
+            // Tunnel AND workspace write (service public tunnels)
+            O::WorkspaceScriptTunnelOpenResponse | O::WorkspaceScriptTunnelCloseResponse => {
+                R::All(TUNNEL_AND_WORKSPACE_WRITE)
+            }
 
             // Tunnel OR access
             O::McpServerConfigureResponse => R::Any(TUNNEL_OR_ACCESS),

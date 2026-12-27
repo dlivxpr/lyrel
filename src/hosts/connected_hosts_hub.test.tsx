@@ -405,17 +405,21 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
     await app.waitFor("id:settings-global-host-badge-switch");
     await app.press("id:settings-global-host-badge-switch");
     await app.scroll("id:settings-page", 1200);
+    await app.waitFor(`id:settings-host-badge-mode-${hostA}`);
     await app.press(`id:settings-host-badge-mode-${hostA}`);
     await app.waitFor("role:option[Icon]");
     await app.press("role:option[Icon]");
     await app.waitUntil(() =>
-      app.texts(`id:settings-host-badge-mode-${hostA}`).includes("Icon"),
+      app.texts(`id:settings-host-badge-mode-${hostA}`).includes("Icon") &&
+      app.count("role:option[Icon]") === 0,
     );
+    await app.waitFor(`id:settings-host-badge-mode-${hostB}`);
     await app.press(`id:settings-host-badge-mode-${hostB}`);
     await app.waitFor("role:option[Hidden]");
     await app.press("role:option[Hidden]");
     await app.waitUntil(() =>
-      app.texts(`id:settings-host-badge-mode-${hostB}`).includes("Hidden"),
+      app.texts(`id:settings-host-badge-mode-${hostB}`).includes("Hidden") &&
+      app.count("role:option[Hidden]") === 0,
     );
     await app.press("id:titlebar-gallery-btn");
     await app.waitFor("id:gallery-root");

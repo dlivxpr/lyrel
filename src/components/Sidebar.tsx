@@ -48,6 +48,7 @@ import {
   Switch,
 } from "../ui";
 import { UsageSidebarItem } from "../usage";
+import { workspaceServiceHealthSummary } from "../automation/scripts";
 import {
   directoryLoading,
   hostsMirror,
@@ -118,6 +119,70 @@ function isFooterDragPayload(val: unknown): val is { slot: "footer"; id: Sidebar
     (val as { slot?: unknown }).slot === "footer" &&
     "id" in val &&
     typeof (val as { id?: unknown }).id === "string"
+  );
+}
+
+/** Single-slot **Service** health indicator rendered on each Sidebar **Workspace** row. */
+export function WorkspaceServiceSlot(props: {
+  rowId: string;
+  hostId: string;
+  workspaceId: string;
+  fallbackHealth: DirectoryWorkspaceView["serviceHealth"];
+}): JSX.Element {
+  return (
+    <>
+      {() => {
+        const liveHealth = workspaceServiceHealthSummary(
+          props.workspaceId,
+          props.hostId,
+        );
+        const fallback = props.fallbackHealth;
+        const effective =
+          liveHealth !== "idle"
+            ? liveHealth
+            : fallback === "error"
+              ? "unhealthy"
+              : fallback === "warning"
+                ? "pending"
+                : fallback;
+        const ariaLabel =
+          effective === "unhealthy"
+            ? t("scripts.sidebar.unhealthyAlert")
+            : effective === "pending"
+              ? t("scripts.sidebar.pendingStatus")
+              : effective === "healthy"
+                ? t("shell.sidebar.serviceHealthy")
+                : t("shell.sidebar.serviceIdle");
+
+        return (
+          <View
+            testID={`${props.rowId}-service-slot`}
+            accessibilityLabel={ariaLabel}
+            class="size-4 items-center justify-center"
+          >
+            {effective === "unhealthy" ? (
+              <Icon
+                testID={`${props.rowId}-service-alert`}
+                name="alert-triangle"
+                size="sm"
+                tone="destructive"
+                accessibilityLabel={ariaLabel}
+              />
+            ) : (
+              <View
+                class={
+                  effective === "healthy"
+                    ? "size-2 rounded-full bg-success"
+                    : effective === "pending"
+                      ? "size-2 rounded-full bg-warning"
+                      : "size-2 rounded-full border border-border bg-muted"
+                }
+              />
+            )}
+          </View>
+        );
+      }}
+    </>
   );
 }
 
@@ -478,27 +543,12 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               title={title()}
               description={ws().cwd}
               leading={
-                <View
-                  testID={`${rowId()}-service-slot`}
-                  accessibilityLabel={
-                    ws().serviceHealth === "idle"
-                      ? t("shell.sidebar.serviceIdle")
-                      : t("shell.sidebar.serviceHealthy")
-                  }
-                  class="size-4 items-center justify-center"
-                >
-                  <View
-                    class={
-                      ws().serviceHealth === "healthy"
-                        ? "size-2 rounded-full bg-success"
-                        : ws().serviceHealth === "warning"
-                          ? "size-2 rounded-full bg-warning"
-                          : ws().serviceHealth === "error"
-                            ? "size-2 rounded-full bg-destructive"
-                            : "size-2 rounded-full border border-border bg-muted"
-                    }
-                  />
-                </View>
+                <WorkspaceServiceSlot
+                  rowId={rowId()}
+                  hostId={ws().hostId}
+                  workspaceId={ws().workspaceId}
+                  fallbackHealth={ws().serviceHealth}
+                />
               }
               trailing={
                 <View class="flex-row items-center gap-1">
@@ -698,6 +748,23 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             </List>
           );
         }}
+      </View>
+
+      <View class="border-t border-sidebar-border px-2 pt-2">
+        <Button
+          testID="sidebar-schedules-btn"
+          variant="ghost"
+          size="sm"
+          class="w-full justify-start"
+          onPress={() => void commandBus.execute(COMMAND_IDS.navSchedules, "button")}
+        >
+          <View class="flex-row items-center gap-1.5">
+            <Icon name="sparkles" size="sm" tone="muted-foreground" />
+            <Text class="text-xs font-medium text-foreground">
+              {t("schedules.navLabel")}
+            </Text>
+          </View>
+        </Button>
       </View>
 
       <View

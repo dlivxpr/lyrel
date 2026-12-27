@@ -2,7 +2,9 @@
 //! shared between native-tool providers and the `/_internal/mcp/agents` fallback endpoint.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -72,7 +74,9 @@ pub fn external_tool_required_permission(tool: &ToolDefinition) -> Option<Daemon
     }
     Some(match (tool.group, tool.name.as_str()) {
         (ToolGroup::ChangeRequests, _) => DaemonPermission::WorkspaceRead,
-        (ToolGroup::Schedules, "schedules_list") => DaemonPermission::DaemonRead,
+        (ToolGroup::Schedules, "schedules_list" | "schedules_inspect" | "schedules_logs") => {
+            DaemonPermission::DaemonRead
+        }
         (ToolGroup::Schedules, _) => DaemonPermission::AutomationManage,
         (ToolGroup::Orchestration, _) => DaemonPermission::WorkspaceWrite,
         (ToolGroup::Voice | ToolGroup::Browser, _) => return None,
@@ -187,13 +191,30 @@ impl Default for ToolFilter {
 pub type ToolExecutor =
     Arc<dyn Fn(&AgentMcpBinding, &str, Value) -> Result<Value, String> + Send + Sync>;
 
+/// Execution handler invoked for `ToolGroup::Schedules` tools when wired to a live
+/// [`crate::schedules::ScheduleService`].
+pub type ScheduleToolExecutor = Arc<dyn Fn(&str, Value) -> Result<Value, String> + Send + Sync>;
+
+/// Asynchronous execution handler invoked for async-capable tools (such as browser reverse RPCs).
+pub type AsyncToolExecutor = Arc<
+    dyn Fn(
+            AgentMcpBinding,
+            String,
+            Value,
+        ) -> Pin<Box<dyn Future<Output = Result<Value, ToolCallError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Single-source-of-truth tool catalog consumed by native-tool providers,
 /// `/_internal/mcp/agents`, and the permission-projected external `/mcp` endpoint.
 #[derive(Clone)]
 pub struct LyrelToolCatalog {
     tools: Vec<ToolDefinition>,
     executor: ToolExecutor,
+    async_executor: Option<AsyncToolExecutor>,
     external_executor: Option<ExternalToolExecutor>,
+    schedule_executor: Arc<OnceLock<ScheduleToolExecutor>>,
 }
 
 impl std::fmt::Debug for LyrelToolCatalog {
@@ -210,8 +231,25 @@ impl LyrelToolCatalog {
         Self {
             tools,
             executor,
+            async_executor: None,
             external_executor: None,
+            schedule_executor: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Attaches a live schedule tool executor backing `ToolGroup::Schedules` across all
+    /// providers holding a handle to this catalog.
+    pub fn set_schedule_executor(&self, executor: ScheduleToolExecutor) {
+        let _ = self.schedule_executor.set(executor);
+    }
+
+    /// Installs an async execution handler (used by `/_internal/mcp/agents` for browser reverse RPCs).
+    ///
+    /// Returning `None` from the handler would not apply here; wrap fallback sync tools or route
+    /// only async groups inside the handler.
+    pub fn with_async_executor(mut self, executor: AsyncToolExecutor) -> Self {
+        self.async_executor = Some(executor);
+        self
     }
 
     /// Overrides the external `/mcp` tool execution handler while preserving definitions.
@@ -338,9 +376,15 @@ impl LyrelToolCatalog {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, ToolCallError> {
-        let _tool = self
+        let tool = self
             .get_external(tool_name, &caller.permissions)
             .ok_or_else(|| ToolCallError::NotFound(tool_name.to_owned()))?;
+        if tool.group == ToolGroup::Schedules
+            && target_server_id.is_none()
+            && let Some(sched_exec) = self.schedule_executor.get()
+        {
+            return sched_exec(tool_name, arguments).map_err(ToolCallError::ExecutionFailed);
+        }
         if let Some(ref ext_exec) = self.external_executor {
             return ext_exec(caller, target_server_id, tool_name, arguments)
                 .map_err(ToolCallError::ExecutionFailed);
@@ -362,7 +406,7 @@ impl LyrelToolCatalog {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value, ToolCallError> {
-        let _tool = self
+        let tool = self
             .get_filtered(tool_name, &binding.filter)
             .ok_or_else(|| ToolCallError::NotFound(tool_name.to_owned()))?;
         let decision = binding
@@ -370,13 +414,79 @@ impl LyrelToolCatalog {
             .evaluate(tool_name)
             .map_err(|err| ToolCallError::PolicyInvalid(err.to_string()))?;
         match decision {
-            ToolPolicyDecision::Allow => (self.executor)(binding, tool_name, arguments)
-                .map_err(ToolCallError::ExecutionFailed),
+            ToolPolicyDecision::Allow => {
+                if tool.group == ToolGroup::Schedules
+                    && let Some(sched_exec) = self.schedule_executor.get()
+                {
+                    return sched_exec(tool_name, arguments)
+                        .map_err(ToolCallError::ExecutionFailed);
+                }
+                (self.executor)(binding, tool_name, arguments)
+                    .map_err(ToolCallError::ExecutionFailed)
+            }
             ToolPolicyDecision::Ask => Err(ToolCallError::ApprovalRequired {
                 tool: tool_name.to_owned(),
             }),
             ToolPolicyDecision::Deny { message } => Err(ToolCallError::Denied { message }),
         }
+    }
+
+    /// Async counterpart to [`Self::invoke`], delegating to `async_executor` when installed.
+    pub async fn invoke_async(
+        &self,
+        binding: &AgentMcpBinding,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value, ToolCallError> {
+        let tool = self
+            .get_filtered(tool_name, &binding.filter)
+            .ok_or_else(|| ToolCallError::NotFound(tool_name.to_owned()))?;
+        let decision = binding
+            .tool_policy
+            .evaluate(tool_name)
+            .map_err(|err| ToolCallError::PolicyInvalid(err.to_string()))?;
+        match decision {
+            ToolPolicyDecision::Allow => {
+                if tool.group == ToolGroup::Browser
+                    && let Some(ref async_exec) = self.async_executor
+                {
+                    return async_exec(binding.clone(), tool_name.to_owned(), arguments).await;
+                }
+                if tool.group == ToolGroup::Schedules
+                    && let Some(sched_exec) = self.schedule_executor.get()
+                {
+                    return sched_exec(tool_name, arguments)
+                        .map_err(ToolCallError::ExecutionFailed);
+                }
+                (self.executor)(binding, tool_name, arguments)
+                    .map_err(ToolCallError::ExecutionFailed)
+            }
+            ToolPolicyDecision::Ask => Err(ToolCallError::ApprovalRequired {
+                tool: tool_name.to_owned(),
+            }),
+            ToolPolicyDecision::Deny { message } => Err(ToolCallError::Denied { message }),
+        }
+    }
+}
+
+/// Returns a copy of `filter` with [`ToolGroup::Browser`] removed.
+pub fn disable_browser_tools_filter(filter: &ToolFilter) -> ToolFilter {
+    let mut allowed = match filter.allowed_groups {
+        Some(ref set) => set.clone(),
+        None => [
+            ToolGroup::Voice,
+            ToolGroup::Orchestration,
+            ToolGroup::Schedules,
+            ToolGroup::ChangeRequests,
+        ]
+        .into_iter()
+        .collect(),
+    };
+    allowed.remove(&ToolGroup::Browser);
+    ToolFilter {
+        paseo_tools: filter.paseo_tools,
+        internal: filter.internal,
+        allowed_groups: Some(allowed),
     }
 }
 
@@ -388,6 +498,7 @@ pub enum ToolCallError {
     ApprovalRequired { tool: String },
     Denied { message: String },
     ExecutionFailed(String),
+    ExecutionFailedWithCode { code: &'static str, message: String },
 }
 
 impl ToolCallError {
@@ -398,6 +509,7 @@ impl ToolCallError {
             Self::ApprovalRequired { .. } => "permission_required",
             Self::Denied { .. } => "tool_denied",
             Self::ExecutionFailed(_) => "tool_execution_failed",
+            Self::ExecutionFailedWithCode { code, .. } => code,
         }
     }
 
@@ -410,6 +522,7 @@ impl ToolCallError {
             }
             Self::Denied { message } => message.clone(),
             Self::ExecutionFailed(msg) => msg.clone(),
+            Self::ExecutionFailedWithCode { message, .. } => message.clone(),
         }
     }
 }
@@ -617,18 +730,11 @@ pub fn handle_mcp_json_rpc(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match catalog.invoke(binding, name, args) {
-                Ok(data) => {
-                    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
-                    McpHttpReply::Json(json!({
-                        "jsonrpc": "2.0",
-                        "id": resp_id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": data,
-                            "isError": false
-                        }
-                    }))
-                }
+                Ok(data) => McpHttpReply::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": resp_id,
+                    "result": build_mcp_call_result(name, data)
+                })),
                 Err(ToolCallError::NotFound(msg)) => McpHttpReply::Json(jsonrpc_error(
                     resp_id,
                     -32602,
@@ -651,6 +757,92 @@ pub fn handle_mcp_json_rpc(
             &format!("Method not found: {other}"),
         )),
     }
+}
+
+/// Async counterpart to [`handle_mcp_json_rpc`] used by `/_internal/mcp/agents` so browser
+/// automation reverse RPCs execute without blocking the HTTP handler.
+pub async fn handle_mcp_json_rpc_async(
+    catalog: &LyrelToolCatalog,
+    binding: &AgentMcpBinding,
+    payload: &Value,
+) -> McpHttpReply {
+    let method = payload.get("method").and_then(Value::as_str);
+    if method != Some("tools/call") {
+        return handle_mcp_json_rpc(catalog, binding, payload);
+    }
+    let resp_id = payload.get("id").cloned().unwrap_or(Value::Null);
+    let params = payload.get("params").and_then(Value::as_object);
+    let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+        return McpHttpReply::Json(jsonrpc_error(
+            resp_id,
+            -32602,
+            "Invalid params: 'name' is required",
+        ));
+    };
+    let args = params
+        .and_then(|p| p.get("arguments"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    match catalog.invoke_async(binding, name, args).await {
+        Ok(data) => McpHttpReply::Json(json!({
+            "jsonrpc": "2.0",
+            "id": resp_id,
+            "result": build_mcp_call_result(name, data)
+        })),
+        Err(ToolCallError::NotFound(msg)) => McpHttpReply::Json(jsonrpc_error(
+            resp_id,
+            -32602,
+            &format!("Unknown tool: {msg}"),
+        )),
+        Err(err) => McpHttpReply::Json(json!({
+            "jsonrpc": "2.0",
+            "id": resp_id,
+            "result": {
+                "content": [{ "type": "text", "text": err.message() }],
+                "isError": true,
+                "errorCode": err.code(),
+            }
+        })),
+    }
+}
+
+fn build_mcp_call_result(tool_name: &str, mut data: Value) -> Value {
+    if tool_name == "browser_screenshot"
+        && let Some(obj) = data.as_object_mut()
+    {
+        let raw_b64 = obj.remove("dataBase64").and_then(|v| match v {
+            Value::String(s) if !s.is_empty() => Some(s),
+            _ => None,
+        });
+        let mime_type = obj
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/png")
+            .to_owned();
+        let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
+        if let Some(b64) = raw_b64 {
+            return json!({
+                "content": [
+                    { "type": "text", "text": text },
+                    { "type": "image", "data": b64, "mimeType": mime_type }
+                ],
+                "structuredContent": data,
+                "isError": false
+            });
+        }
+        return json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": data,
+            "isError": false
+        });
+    }
+    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": data,
+        "isError": false
+    })
 }
 
 /// Processes one external `/mcp` JSON-RPC 2.0 request projected strictly from `caller.permissions`.
@@ -822,7 +1014,7 @@ fn tool_def(
 }
 
 fn default_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
+    let mut defs = vec![
         // Voice group
         tool_def(
             "voice_speak",
@@ -842,25 +1034,10 @@ fn default_tool_definitions() -> Vec<ToolDefinition> {
             json!({ "type": "object", "properties": {} }),
             false,
         ),
-        // Browser group
-        tool_def(
-            "browser_navigate",
-            ToolGroup::Browser,
-            "Navigate the workspace browser tab to a URL.",
-            json!({
-                "type": "object",
-                "properties": { "url": { "type": "string" } },
-                "required": ["url"]
-            }),
-            false,
-        ),
-        tool_def(
-            "browser_snapshot",
-            ToolGroup::Browser,
-            "Capture a structured accessibility snapshot of the active browser page.",
-            json!({ "type": "object", "properties": {} }),
-            false,
-        ),
+    ];
+    // Browser group (all 23 internal Agent browser tools)
+    defs.extend(crate::browser_tools::browser_tool_definitions());
+    defs.extend(vec![
         // Orchestration group
         tool_def(
             "orchestration_spawn_agent",
@@ -907,16 +1084,112 @@ fn default_tool_definitions() -> Vec<ToolDefinition> {
             false,
         ),
         tool_def(
+            "schedules_inspect",
+            ToolGroup::Schedules,
+            "Inspect a single schedule by ID.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_logs",
+            ToolGroup::Schedules,
+            "Fetch run log history for a schedule.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
             "schedules_create",
             ToolGroup::Schedules,
-            "Create a cron schedule that spawns an agent session.",
+            "Create a cron schedule targeting an existing agent or spawning a new agent session.",
             json!({
                 "type": "object",
                 "properties": {
+                    "name": { "type": "string" },
                     "cron": { "type": "string" },
-                    "prompt": { "type": "string" }
+                    "timezone": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "agentId": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "provider": { "type": "string" },
+                    "model": { "type": "string" },
+                    "modeId": { "type": "string" },
+                    "maxRuns": { "type": "integer" },
+                    "expiresAt": { "type": "string" },
+                    "archiveOnFinish": { "type": "boolean" }
                 },
                 "required": ["cron", "prompt"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_update",
+            ToolGroup::Schedules,
+            "Update an existing schedule.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "scheduleId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "cron": { "type": "string" },
+                    "timezone": { "type": "string" },
+                    "maxRuns": { "type": "integer" },
+                    "expiresAt": { "type": "string" },
+                    "archiveOnFinish": { "type": "boolean" }
+                },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_pause",
+            ToolGroup::Schedules,
+            "Pause an active schedule.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_resume",
+            ToolGroup::Schedules,
+            "Resume a paused schedule.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_delete",
+            ToolGroup::Schedules,
+            "Delete a persisted schedule by ID.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
+            }),
+            false,
+        ),
+        tool_def(
+            "schedules_run_once",
+            ToolGroup::Schedules,
+            "Trigger a single immediate run of a schedule.",
+            json!({
+                "type": "object",
+                "properties": { "scheduleId": { "type": "string" } },
+                "required": ["scheduleId"]
             }),
             false,
         ),
@@ -939,5 +1212,6 @@ fn default_tool_definitions() -> Vec<ToolDefinition> {
             json!({ "type": "object", "properties": {} }),
             false,
         ),
-    ]
+    ]);
+    defs
 }

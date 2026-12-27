@@ -71,6 +71,13 @@ impl DaemonConfigStore {
         usage_enabled_in_value(&guard)
     }
 
+    /// Returns the effective host-wide browser-tools toggle (`browserTools.enabled` /
+    /// `daemon.browserTools.enabled`), defaulting to `true`.
+    pub fn browser_tools_enabled(&self) -> bool {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        browser_tools_enabled_in_value(&guard)
+    }
+
     /// Deep-merges `patch` into the current configuration, writes atomically to `lyrel.json`,
     /// and notifies subscribers. Preserves unknown sibling keys.
     pub fn apply_patch(&self, patch: &Value) -> Result<Value, DaemonConfigError> {
@@ -153,6 +160,26 @@ fn usage_enabled_in_value(value: &Value) -> bool {
         .and_then(|d| d.get("usage"))
         .and_then(|u| u.get("enabled"))
         .and_then(Value::as_bool)
+    {
+        return enabled;
+    }
+    true
+}
+
+fn browser_tools_enabled_in_value(value: &Value) -> bool {
+    if let Some(enabled) = value.get("browserTools").and_then(|b| {
+        b.as_bool()
+            .or_else(|| b.get("enabled").and_then(Value::as_bool))
+    }) {
+        return enabled;
+    }
+    if let Some(enabled) = value
+        .get("daemon")
+        .and_then(|d| d.get("browserTools"))
+        .and_then(|b| {
+            b.as_bool()
+                .or_else(|| b.get("enabled").and_then(Value::as_bool))
+        })
     {
         return enabled;
     }
