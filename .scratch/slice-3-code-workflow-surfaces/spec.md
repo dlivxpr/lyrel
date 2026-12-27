@@ -253,7 +253,7 @@ nsh package --target web
 
 ### 结项摘要（2026-12-27，仅本地集成，未推送远端/未开 PR/未合入 `main`）
 
-- **集成分支与基线**：全部 12 张竖切片票据与双轴 `code-review` 修复轮完成于本地集成分支 `feat/slice-3-code-workflow-surfaces`（代码验证 HEAD `43ca8c35bae2d08780ffea5bdea8a7b0de4d65db` / `43ca8c3`，自 `main` @ `36c1e7d` 切出；注：Slice 0 的 `feat/slice-0-foundation` 已在 Slice 0 合并删除，遵循 Slice 1 `feat/slice-1-e2e-shell` 与 Slice 2 `feat/slice-2-providers-worktree-terminal` 约定使用 Slice 3 专属集成分支）。**未执行 `git push`、未开 PR、未合入 `main`**。
+- **集成分支与基线**：全部 12 张竖切片票据与双轴 `code-review` 修复轮原完成于本地集成分支 `feat/slice-3-code-workflow-surfaces`（`@ 3c5f03f`，代码验证 HEAD `43ca8c35bae2d08780ffea5bdea8a7b0de4d65db` / `43ca8c3`，自 `main` @ `36c1e7d` 切出；注：Slice 0 的 `feat/slice-0-foundation` 已合并删除，沿用 Slice 1/2 命名约定），现已通过本地 squash merge 合入 `main`（提交 `0c4245610a120248b4a7007a6e85c3c52671427b` / `0c42456`）；已清理 `feat/slice-3-code-workflow-surfaces`、全部 `ticket/s3-*` 分支、游离 ref `refs/remotes/local-base/feat-s3`、本会话临时 worktree 及临时截图目录，本 spec 与全部 12 张 Slice 3 ticket 均保持 `resolved` 关闭状态。**未执行 `git push`、未开 PR**。
 - **票据结项状态（12/12 `Status: resolved`）**：
   - `01` (`b9c0045` / merge `6ad8cce` / 结项 `98cec8e`)：`forge-manifest`、`projectKey` 与自定义图标、全局非递归 `.git` 根观察器、`WorkspaceGitRuntimeStore`
   - `02` (`10cf233` / merge `eede27b` / 结项 `2cc2dd1`)：跨平台递归 `FileObserverService` 与 `FsBudget`
