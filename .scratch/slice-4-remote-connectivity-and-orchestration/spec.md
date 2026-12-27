@@ -238,7 +238,7 @@ nsh package --target web
 
 ## Comments
 
-- 全部 11 张实施票据（`01`–`11`）及双轴 `code-review`（Standards + Spec）终审修复已全部合入本地集成分支 `feat/slice-4-remote-connectivity-and-orchestration`（未推送远端、未开 PR）。
+- 全部 11 张实施票据（`01`–`11`）及双轴 `code-review`（Standards + Spec）终审修复原完成于本地集成分支 `feat/slice-4-remote-connectivity-and-orchestration`（`@ ad42c4f`，代码验证 HEAD `d5c4e0f`），现已通过本地 squash merge 合入 `main`（提交 `c0aba9fad376459a636a67ba37cdc3e710a93a74` / `c0aba9f`）；已清理 `feat/slice-4-remote-connectivity-and-orchestration`、全部 `slice4/*` 临时分支、本会话临时 worktree 及会话临时 scratch 文件（探索笔记与截图目录），本 spec 与全部 11 张 Slice 4 ticket 均保持 `resolved` 关闭状态。**未执行 `git push`、未开 PR。**
 - 关键合并节点：Ticket `01` `3ccca42`、Ticket `02` `6e0741f`、Ticket `06` `256adbe`、Ticket `05` `0066571`、Ticket `03` `0761dda`、Ticket `04` `4b8f87b`、Ticket `07` `376161e`、Ticket `08` `0e50471`、Ticket `09` `0d6a5cd`、Ticket `10` `4bb24b7`、Ticket `11` `fa481c2`、终审修复 `d5c4e0f`。
 - 终审修复已解决：`triggers.rs` `file_guard`/`$LYREL_HOME`/`~/.paseo` 拦截、路由虚拟会话避免误标 `OpenMode`+`Relay` 导致的误驱逐、`ws_access_rpc.rs` `is_hub_session` 纵深防御、`DevicesGovernanceSection` `HostApi` 泄漏与 `PairingInvitationOverlay` 重挂载、`parseClientError`/`PairingInvitationOverlay` 错误脱敏、`Slice4VisualFixture` 规范权限名（`workspace.manage`/`workspace.write`）及异步卸载 `disposed` 守卫。
 - 全部 10 项强制门禁在合并 HEAD（`d5c4e0f`）顺序执行全绿（退出码均为 `0`）：根 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（346/346 passed，68 suites）、共享三 crate `wasm32-unknown-unknown`、`ext/lyrel-native` `fmt`/`clippy`、`nsh check`、`nsh build`、`nsh test`（281/281 passed）、`nsh package --target web`（16.0 MB）。
