@@ -296,7 +296,7 @@ nsh package --target web
 
 ### 2026-12-27 本地集成支线结项（`feat/slice-1-e2e-shell`）
 
-- **交付分支与边界**：全部 12 张竖切片票据与双轴 `code-review` 修复轮均严格完成于本地集成支线 `feat/slice-1-e2e-shell`；`main` 保持在 `4a700f0f5289203fec5744918e0db59f5b0659cd` 未改动，**未执行 `git push`、未开 PR**。
+- **交付分支与边界**：全部 12 张竖切片票据与双轴 `code-review` 修复轮原完成于本地集成支线 `feat/slice-1-e2e-shell`（`@ 98a23bf`），现已通过本地 squash merge 合入 `main`（提交 `7ea99f0c3ce665d61ea1c1505e0a64dd4c70a0be` / `7ea99f0`）；已清理 `feat/slice-1-e2e-shell`、全部 `ticket/*` 分支与全部 `lyrel-wt/*` worktree。**未执行 `git push`、未开 PR**。
 - **关键提交记录**：
   - 规格与票据入库：`974c47b`
   - Ticket 01–12 全部已合并并标记 `Status: resolved`（Ticket 12 merge：`effaec3d8330467091288b61edd240e33bc3e835`）

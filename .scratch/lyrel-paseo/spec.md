@@ -268,4 +268,5 @@ nsh test
 
 ## Comments
 
-- **2026-12-27 — Slice 0 已完成并合入 `main`**：[Slice 0（基座与契约）](../slice-0-foundation/spec.md) 全部 12 张实施 ticket 已验收 `resolved` 并通过 squash merge 合入本地 `main`（提交 `a9e290a`）；10 项双工作区 / `wasm32` / Web 打包门禁与 Windows 11 实机 UI Gallery 核查通过，其余平台实机视觉验收仍待对应宿主验证。Slice 1–9 保持待实施。
+- **2026-12-27 — Slice 0 已完成并合入 `main`**：[Slice 0（基座与契约）](../slice-0-foundation/spec.md) 全部 12 张实施 ticket 已验收 `resolved` 并通过 squash merge 合入本地 `main`（提交 `a9e290a`）；10 项双工作区 / `wasm32` / Web 打包门禁与 Windows 11 实机 UI Gallery 核查通过，其余平台实机视觉验收仍待对应宿主验证。
+- **2026-12-27 — Slice 1 已完成并合入 `main`**：[Slice 1（最小端到端闭环与跨平台壳层实机门禁）](../slice-1-e2e-shell/spec.md) 全部 12 张实施 ticket 与双轴 `code-review` 修复轮（原集成分支 `feat/slice-1-e2e-shell` @ `98a23bf`）已验收 `resolved` 并通过 squash merge 合入本地 `main`（提交 `7ea99f0`）；10 项双工作区 / `wasm32` / Web 打包门禁全绿（共 302 条测试通过），`DESIGN.md` Motion Inventory 6 行 `Pending Slice 1` 已如实更新（5 项桌面表面完成 Windows 11 实机浅/深色 × Normal/Reduced Motion 验收，`Mobile Shell` 仅完成 headless `ios`/`android` 验证，其余平台实机视觉未测），上游 NSH `0.11.0` 记录见 [upstream-nsh-011-notes.md](../slice-1-e2e-shell/upstream-nsh-011-notes.md)。Slice 2–9 保持待实施。
