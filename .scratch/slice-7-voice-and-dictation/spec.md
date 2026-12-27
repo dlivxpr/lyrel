@@ -227,9 +227,9 @@ nsh package --target web
 - **Slice 9 CLI 衔接说明**：因独立 `lyrel-cli` crate 尚未创建，Slice 7 在现有后端多角色二进制中提供 `speech status|test-wav` 薄诊断命令；Slice 9 建立 `lyrel-cli` 后直接复用该实现并 1:1 暴露为 `lyrel speech status|test-wav`。
 - **`DESIGN.md` Motion Inventory 核销纪律**：`DESIGN.md` 已按 Windows 11 实机浅/深色 × Normal/Reduced Motion 截图与无障碍结果更新核销 `Voice & Dictation (Composer Mic & Realtime Voice)` 行，并如实标注 macOS/Linux/iOS/Android/Web 实机视觉、物理麦克风/扬声器 AEC 声学以及当前架构 stub 边界。
 
-## Closure Summary (Local Integration Branch `feat/slice-7-voice-and-dictation`, HEAD `841d621`)
+## Closure Summary (Squash-Merged into Local `main` as `54afff6`)
 
-- **状态**：全部 11 张票据（`01`–`11`）已在本地集成分支 `feat/slice-7-voice-and-dictation` 完成实现、逐票审查合并、双轴 `code-review`（`Standards` ∥ `Spec`）、修复合入（`f1a85f8` → `841d621`）与结项；临时 worktree 与 `slice7/*` 分支已全部清理（未推送远端、未开 PR、未合入 `main`）。
+- **状态**：全部 11 张票据（`01`–`11`）已在原集成分支 `feat/slice-7-voice-and-dictation`（`275e112`，代码验证 HEAD `841d621`）完成实现、逐票审查合并、双轴 `code-review`（`Standards` ∥ `Spec`）、修复合入（`f1a85f8` → `841d621`）与结项，并已通过本地 squash merge 合入 `main`（提交 `54afff6`）；临时分支、worktree 与会话中间冗余文件已清理（未推送远端、未开 PR）。
 - **关键修复**：
   - 预合并审查（Ticket 02 `3976cfb`）：`openai_api_key: None` 显式发 `apiKey: null` 清空旧密钥；`LocalSpeechWorkerClient::spawn_worker()` 失败路径 `start_kill()` 防孤儿进程。
   - 双轴 `code-review` 修复（`f1a85f8` → `841d621`）：隐藏语音 Background agent `ToolPolicy` 修正为默认拒绝（`UnmatchedToolPolicy::Deny`）；`voice_session` 增加单块 `4 MiB` / `speech_buffer` `32 MiB` 上限、按 chunk 热解析 VAD、失败显式报错与脱敏诊断；`local_worker` 按 `session_key` 隔离并发 VAD 状态、`read_line` 限制 `16 MiB`、重命名 `normalize_worker_error_code`；`models` 拒绝并发重复下载并接线 `DownloadSourceUnavailable`；`dictation` `finish_stream` 跳过纯静音段；`keep_awake` 在 Windows 使用专用后台线程消除 `SetThreadExecutionState` 线程亲和性泄漏；`AgentSessionPane` 改用 owned `HostApi` 句柄消除 use-after-dispose；`AppShell`/`MobileShell` 为 `setCallbacks` 注册 `cleanup` 恢复；`SpeechSettingsSection` 补充切 Host `hostSeq` 过期响应保护并统一从 `src/voice/index.ts` 导出；`RealtimeVoicePanel` 修复 Mute 按钮语义色对比度；`DESIGN.md` 与 `upstream-nsh-011-notes.md` 增补诚实边界披露。
