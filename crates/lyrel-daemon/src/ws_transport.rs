@@ -12,6 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use lyrel_protocol::binary::file_transfer::{
     FileTransferFrame, FileTransferOpcode, decode_file_transfer_frame,
 };
+use lyrel_protocol::binary::host_route::HOST_ROUTE_OPCODE;
 use lyrel_protocol::binary::terminal::TerminalStreamOpcode;
 use lyrel_protocol::capabilities::{
     ClientCapabilities, NegotiatedSessionCaps, ServerFeatures, SessionCapsBinding, SourceSocketId,
@@ -38,6 +39,7 @@ use lyrel_protocol::session::daemon::{
 use lyrel_protocol::session::fs::FsOutbound;
 use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
 use lyrel_protocol::session::sync::{SyncInbound, SyncOutbound};
+use lyrel_protocol::session::tunnels::{TunnelsInbound, TunnelsOutbound};
 use lyrel_protocol::session::workspaces::{WorkspacesInbound, WorkspacesOutbound};
 use lyrel_protocol::session::{SessionInboundMessage, decode_session_inbound_raw};
 use serde_json::{Value, json};
@@ -50,27 +52,35 @@ use crate::access::{
 };
 use crate::authorization::{AuthorizationService, InboundOperation, SessionAuthorization};
 use crate::checkout_ops::try_handle_lyrel_checkout_extension;
+use crate::connected_hosts::{
+    HostLinkEndpoint, RoutedSessionContext, compute_routed_source_id, intersect_permissions,
+};
 use crate::directory_suggestions::{SearchDirectoryEntriesOptions, search_directory_entries};
 use crate::directory_sync::BackgroundVisibility;
 use crate::file_guard::{CODE_PATH_FORBIDDEN, DAEMON_STATE_ACCESS_MESSAGE};
 use crate::file_transfer::{FileTransferError, FileTransferSession};
 use crate::fs_service::handle_fs_message;
 use crate::http_server::SharedDaemonState;
+use crate::network_tunnel::{NetworkTunnelService, TunnelTicketBinding};
 use crate::owned_subscriptions::SourceId;
 use crate::receipts::{
     CreationKind, CreationPhase, CreationSnapshot, now_epoch_ms as receipt_now_ms,
 };
+use crate::relay_transport::try_handle_lyrel_relay_extension;
+use crate::triggers::try_handle_lyrel_triggers_extension;
 use crate::workspaces::WorkspaceRecord;
 use crate::worktrees::{
     BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, archive_workspace_safe,
     create_workspace, discover_worktrees, inspect_archive, inspect_workspace_recovery,
     restore_workspace_recovery,
 };
+use crate::ws_access_rpc::{AccessCallerContext, handle_access_message};
 use crate::ws_agent_rpc::{
     handle_agents_timeline_message, handle_providers_usage_message, spawn_agent_event_forwarder,
     try_handle_lyrel_heartbeat_extension, try_handle_lyrel_provider_instance_extension,
     try_handle_lyrel_queue_extension,
 };
+use crate::ws_hub_rpc::{HostsRpcContext, handle_hosts_hub_message};
 use crate::ws_terminal_rpc::{
     TerminalWsState, handle_binary_terminal_frame, handle_terminals_message,
     spawn_terminal_event_forwarder, try_handle_lyrel_terminal_extension,
@@ -252,10 +262,12 @@ enum HandshakeState {
     Admitted {
         caps: NegotiatedSessionCaps,
         authz: SessionAuthorization,
+        caller: Box<AccessCallerContext>,
+        routed_source_id: Option<String>,
     },
 }
 
-enum InboundItem {
+pub(crate) enum SessionInbound {
     Frame(TransportFrame),
     PeerClosed,
 }
@@ -272,6 +284,13 @@ pub fn default_server_features() -> ServerFeatures {
         terminal_restore_modes: Some(true),
         terminal_input_mode_replay: Some(true),
         terminal_size_ownership: Some(true),
+        daemon_accounts: Some(true),
+        relay_protected_security: Some(true),
+        network_tunnel: Some(true),
+        hub_relationship: Some(true),
+        hub_agent_rpc: Some(true),
+        connected_hosts: Some(true),
+        host_multiplexing: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -284,7 +303,6 @@ pub async fn handle_ws_connection(
     shutdown: CancellationToken,
     transport_kind: AccessTransport,
 ) {
-    let source_id = SourceId::new(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
     let (mut ws_sink, mut ws_stream) = socket.split();
 
     let hard_close = CancellationToken::new();
@@ -319,6 +337,138 @@ pub async fn handle_ws_connection(
         let _ = ws_sink.close().await;
     });
 
+    // Ordered FIFO inbound channel guarantees strict decoding order even when large 0x31 frames
+    // offload to `spawn_blocking`, and flushes every already-received frame before closing.
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<SessionInbound>();
+    let reader_hard_close = hard_close.clone();
+    let reader_shutdown = shutdown.clone();
+    let max_msg_bytes = timing.max_message_bytes;
+    let reader_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = reader_hard_close.cancelled() => break,
+                _ = reader_shutdown.cancelled() => break,
+                maybe = ws_stream.next() => {
+                    match maybe {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            if text.len() > max_msg_bytes {
+                                let _ = in_tx.send(SessionInbound::PeerClosed);
+                                break;
+                            }
+                            if in_tx.send(SessionInbound::Frame(TransportFrame::Text(text.to_string()))).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Binary(bin))) => {
+                            if bin.len() > max_msg_bytes {
+                                let _ = in_tx.send(SessionInbound::PeerClosed);
+                                break;
+                            }
+                            if in_tx.send(SessionInbound::Frame(TransportFrame::Binary(bin))).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                            let _ = in_tx.send(SessionInbound::PeerClosed);
+                            break;
+                        }
+                        Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {
+                            // Protocol-level WS ping/pong handled by axum/tungstenite.
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    run_session_loop(
+        in_rx,
+        sender,
+        hard_close,
+        writer_task,
+        reader_task,
+        state,
+        timing,
+        shutdown,
+        transport_kind,
+    )
+    .await;
+}
+
+/// Drives one logical daemon session over any paired inbound/outbound frame transport
+/// (direct `/ws` or Noise `NK` protected **Relay**), sharing lease tracking, `64 MiB` HWM
+/// backpressure, `FrameTransport` (`0x31`), admission, RPC dispatch, and `RevocationBus`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_session_loop(
+    in_rx: mpsc::UnboundedReceiver<SessionInbound>,
+    sender: OutboundSender,
+    hard_close: CancellationToken,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+    state: Arc<SharedDaemonState>,
+    timing: ServerTimingConfig,
+    shutdown: CancellationToken,
+    transport_kind: AccessTransport,
+) {
+    run_session_loop_inner(
+        in_rx,
+        sender,
+        hard_close,
+        writer_task,
+        reader_task,
+        state,
+        timing,
+        shutdown,
+        transport_kind,
+        None,
+    )
+    .await;
+}
+
+/// Drives one logical routed virtual daemon session hosted inside a physical `host-link`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_routed_session_loop(
+    in_rx: mpsc::UnboundedReceiver<SessionInbound>,
+    sender: OutboundSender,
+    hard_close: CancellationToken,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+    state: Arc<SharedDaemonState>,
+    timing: ServerTimingConfig,
+    shutdown: CancellationToken,
+    transport_kind: AccessTransport,
+    routed_ctx: RoutedSessionContext,
+) {
+    run_session_loop_inner(
+        in_rx,
+        sender,
+        hard_close,
+        writer_task,
+        reader_task,
+        state,
+        timing,
+        shutdown,
+        transport_kind,
+        Some(routed_ctx),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_loop_inner(
+    mut in_rx: mpsc::UnboundedReceiver<SessionInbound>,
+    sender: OutboundSender,
+    hard_close: CancellationToken,
+    writer_task: tokio::task::JoinHandle<()>,
+    reader_task: tokio::task::JoinHandle<()>,
+    state: Arc<SharedDaemonState>,
+    timing: ServerTimingConfig,
+    shutdown: CancellationToken,
+    transport_kind: AccessTransport,
+    routed_ctx: Option<RoutedSessionContext>,
+) {
+    let source_id = SourceId::new(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
+
     let lease = Arc::new(SocketLease::new(timing.lease_duration));
     let lease_expired = CancellationToken::new();
     let lease_task = {
@@ -343,52 +493,6 @@ pub async fn handle_ws_connection(
         })
     };
 
-    // Ordered FIFO inbound channel guarantees strict decoding order even when large 0x31 frames
-    // offload to `spawn_blocking`, and flushes every already-received frame before closing.
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InboundItem>();
-    let reader_hard_close = hard_close.clone();
-    let reader_lease_expired = lease_expired.clone();
-    let reader_shutdown = shutdown.clone();
-    let max_msg_bytes = timing.max_message_bytes;
-    let reader_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = reader_hard_close.cancelled() => break,
-                _ = reader_lease_expired.cancelled() => break,
-                _ = reader_shutdown.cancelled() => break,
-                maybe = ws_stream.next() => {
-                    match maybe {
-                        Some(Ok(WsMessage::Text(text))) => {
-                            if text.len() > max_msg_bytes {
-                                let _ = in_tx.send(InboundItem::PeerClosed);
-                                break;
-                            }
-                            if in_tx.send(InboundItem::Frame(TransportFrame::Text(text.to_string()))).is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(WsMessage::Binary(bin))) => {
-                            if bin.len() > max_msg_bytes {
-                                let _ = in_tx.send(InboundItem::PeerClosed);
-                                break;
-                            }
-                            if in_tx.send(InboundItem::Frame(TransportFrame::Binary(bin))).is_err() {
-                                break;
-                            }
-                        }
-                        Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
-                            let _ = in_tx.send(InboundItem::PeerClosed);
-                            break;
-                        }
-                        Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {
-                            // Protocol-level WS ping/pong handled by axum/tungstenite.
-                        }
-                    }
-                }
-            }
-        }
-    });
-
     let authz_service = AuthorizationService::new();
     let mut caps_binding = SessionCapsBinding::new();
     let mut handshake = HandshakeState::AwaitingHello;
@@ -411,9 +515,11 @@ pub async fn handle_ws_connection(
 
     let mut close_code: Option<(u16, String)> = None;
     let mut active_session_token: Option<ActiveSessionToken> = None;
+    let mut revocation_rx = state.revocation.subscribe();
     let mut event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
     let mut terminal_event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
     let mut terminal_ws_state: Option<Arc<TerminalWsState>> = None;
+    let mut link_endpoint: Option<Arc<HostLinkEndpoint>> = None;
 
     loop {
         let eviction_token = active_session_token.as_ref().map(|t| t.cancel.clone());
@@ -451,6 +557,36 @@ pub async fn handle_ws_connection(
                 ));
                 break;
             }
+            rev_evt = revocation_rx.recv(), if active_session_token.is_some() || routed_ctx.is_some() => {
+                if let Ok(evt) = rev_evt {
+                    let matched_self = active_session_token.as_ref().is_some_and(|tok| {
+                        evt.matches(
+                            &tok.account_id,
+                            &tok.public_session_id,
+                            tok.credential_id(),
+                            tok.is_password_only(),
+                            tok.is_unprotected_relay(),
+                        )
+                    });
+                    let matched_parent = routed_ctx.as_ref().is_some_and(|rctx| {
+                        evt.matches(
+                            &rctx.parent_principal_id,
+                            &rctx.parent_session_id,
+                            rctx.parent_credential_id.as_deref(),
+                            false,
+                            false,
+                        )
+                    });
+                    if matched_self || matched_parent {
+                        close_code = Some((
+                            DaemonCloseCode::DaemonAuthFailed.code(),
+                            evt.reason().to_owned(),
+                        ));
+                        break;
+                    }
+                }
+                continue;
+            }
             _ = &mut hello_deadline, if !is_admitted => {
                 close_code = Some((
                     DaemonCloseCode::HelloTimeout.code(),
@@ -466,9 +602,9 @@ pub async fn handle_ws_connection(
         };
 
         match item {
-            InboundItem::PeerClosed => {
+            SessionInbound::PeerClosed => {
                 // Drain/flush any already-queued inbound frames in strict FIFO order before closing.
-                while let Ok(InboundItem::Frame(queued)) = in_rx.try_recv() {
+                while let Ok(SessionInbound::Frame(queued)) = in_rx.try_recv() {
                     if process_single_frame(
                         queued,
                         source_id,
@@ -485,6 +621,10 @@ pub async fn handle_ws_connection(
                         &mut event_forwarder,
                         &mut terminal_event_forwarder,
                         &mut terminal_ws_state,
+                        &mut link_endpoint,
+                        routed_ctx.as_ref(),
+                        &timing,
+                        &shutdown,
                         transport_kind,
                     )
                     .await
@@ -495,7 +635,7 @@ pub async fn handle_ws_connection(
                 }
                 break;
             }
-            InboundItem::Frame(raw_frame) => {
+            SessionInbound::Frame(raw_frame) => {
                 match process_single_frame(
                     raw_frame,
                     source_id,
@@ -512,6 +652,10 @@ pub async fn handle_ws_connection(
                     &mut event_forwarder,
                     &mut terminal_event_forwarder,
                     &mut terminal_ws_state,
+                    &mut link_endpoint,
+                    routed_ctx.as_ref(),
+                    &timing,
+                    &shutdown,
                     transport_kind,
                 )
                 .await
@@ -533,6 +677,10 @@ pub async fn handle_ws_connection(
     if let Some(tfwd) = terminal_event_forwarder {
         tfwd.abort();
     }
+    if let Some(ep) = link_endpoint {
+        ep.close_all();
+    }
+    state.connected_hosts.detach_caller_source(source_id);
     state.terminals.detach_source(source_id.get());
     state.delivery.detach(source_id);
     if let Some(tok) = active_session_token {
@@ -574,6 +722,10 @@ async fn process_single_frame(
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
+    link_endpoint: &mut Option<Arc<HostLinkEndpoint>>,
+    routed_ctx: Option<&RoutedSessionContext>,
+    timing: &ServerTimingConfig,
+    shutdown: &CancellationToken,
     transport_kind: AccessTransport,
 ) -> Result<(), FrameOutcome> {
     // Any inbound frame renews an already-claimed physical lease (does not claim unclaimed lease).
@@ -637,6 +789,10 @@ async fn process_single_frame(
                 event_forwarder,
                 terminal_event_forwarder,
                 terminal_ws_state,
+                link_endpoint,
+                routed_ctx,
+                timing,
+                shutdown,
                 transport_kind,
             )
             .await
@@ -652,7 +808,14 @@ async fn process_single_frame(
                 }
             };
             if let Some(&first) = bin.first() {
-                if TerminalStreamOpcode::from_byte(first).is_some() {
+                if first == HOST_ROUTE_OPCODE {
+                    if let Some(ep) = link_endpoint.as_ref()
+                        && ep.feed_binary(bin.clone())
+                    {
+                        return Ok(());
+                    }
+                    let _ = state.connected_hosts.forward_caller_binary(source_id, bin);
+                } else if TerminalStreamOpcode::from_byte(first).is_some() {
                     if let Some(tws) = terminal_ws_state.as_ref() {
                         handle_binary_terminal_frame(bin, authz, authz_service, tws, state, sender);
                     }
@@ -687,6 +850,10 @@ async fn handle_text_envelope(
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
+    link_endpoint: &mut Option<Arc<HostLinkEndpoint>>,
+    routed_ctx: Option<&RoutedSessionContext>,
+    timing: &ServerTimingConfig,
+    shutdown: &CancellationToken,
     transport_kind: AccessTransport,
 ) -> Result<(), FrameOutcome> {
     let envelope = decode_inbound_envelope(text).map_err(|err| {
@@ -721,9 +888,10 @@ async fn handle_text_envelope(
                 .capabilities
                 .clone()
                 .unwrap_or_else(ClientCapabilities::default);
-            let locality = match transport_kind {
-                AccessTransport::Direct => TransportLocality::Local,
-                AccessTransport::Relay => TransportLocality::Remote,
+            let locality = if routed_ctx.is_some() || transport_kind == AccessTransport::Relay {
+                TransportLocality::Remote
+            } else {
+                TransportLocality::Local
             };
             let caps = NegotiatedSessionCaps::negotiate(
                 SourceSocketId(source_id.get()),
@@ -762,6 +930,66 @@ async fn handle_text_envelope(
                     DaemonCloseCode::IncompatibleProtocol.code(),
                     DaemonCloseCode::IncompatibleProtocol.reason().to_owned(),
                 ));
+            }
+
+            // Routed virtual host sessions already authenticated on their parent physical link:
+            // admit strictly under `parent_permissions ∩ hello.session_permissions` and preserve
+            // `route:<principal>:<serverId>:<producer>` provenance.
+            if let Some(rctx) = routed_ctx {
+                let effective_perms = match hello.session_permissions.as_deref() {
+                    Some(requested) => intersect_permissions(&rctx.parent_permissions, requested),
+                    None => rctx.parent_permissions.clone(),
+                };
+                let routed_source =
+                    compute_routed_source_id(rctx, hello.producer.as_ref(), &hello.client_id);
+                let routed_kind = match rctx.parent_credential_id.clone() {
+                    Some(credential_id) => {
+                        crate::access::AdmissionSessionKind::DeviceCredential { credential_id }
+                    }
+                    None => crate::access::AdmissionSessionKind::LocalOwnerIpc,
+                };
+                let admission = SessionAdmission {
+                    account_id: rctx.parent_principal_id.clone(),
+                    account_label: format!("routed:{}", rctx.parent_principal_id),
+                    permissions: effective_perms,
+                    kind: routed_kind,
+                };
+                state
+                    .delivery
+                    .attach(source_id, caps.subscription_ownership())
+                    .map_err(|err| {
+                        FrameOutcome::Close(DaemonCloseCode::ProtocolError.code(), err.to_string())
+                    })?;
+                let token = state.active_sessions.register_routed_session(
+                    admission.account_id.clone(),
+                    admission.kind.clone(),
+                    transport_kind,
+                );
+                *active_session_token = Some(token.clone());
+                let caller = AccessCallerContext {
+                    account_id: admission.account_id.clone(),
+                    account_label: admission.account_label.clone(),
+                    session_id: token.public_session_id.clone(),
+                    credential_id: rctx.parent_credential_id.clone(),
+                    is_hub_session: false,
+                };
+                let authz = SessionAuthorization::from_permissions(admission.permissions.clone());
+                send_server_info(
+                    sender,
+                    state.access.server_id(),
+                    &token.public_session_id,
+                    &admission,
+                    &caps,
+                );
+                let tws = Arc::new(TerminalWsState::new(source_id, caps.terminal_replay_mode()));
+                *terminal_ws_state = Some(tws);
+                *handshake = HandshakeState::Admitted {
+                    caps,
+                    authz,
+                    caller: Box::new(caller),
+                    routed_source_id: Some(routed_source),
+                };
+                return Ok(());
             }
 
             // All network & relay connections (including 127.0.0.1) carrying a device key
@@ -841,10 +1069,18 @@ async fn handle_text_envelope(
             .await
         }
         WsInboundEnvelope::Session { message } => {
-            let (ownership, authz) = match handshake {
-                HandshakeState::Admitted { caps, authz, .. } => {
-                    (caps.subscription_ownership(), authz)
-                }
+            let (ownership, authz, caller, routed_source_id) = match handshake {
+                HandshakeState::Admitted {
+                    caps,
+                    authz,
+                    caller,
+                    routed_source_id,
+                } => (
+                    caps.subscription_ownership(),
+                    authz,
+                    &**caller,
+                    routed_source_id.as_deref(),
+                ),
                 _ => {
                     return Err(FrameOutcome::Close(
                         DaemonCloseCode::InvalidHello.code(),
@@ -852,14 +1088,26 @@ async fn handle_text_envelope(
                     ));
                 }
             };
+            let session_cancel = active_session_token
+                .as_ref()
+                .map(|t| t.cancel.clone())
+                .unwrap_or_default();
             handle_session_message(
                 source_id,
                 ownership,
                 authz,
+                caller,
+                routed_source_id,
+                routed_ctx.is_some(),
+                active_session_token.as_ref(),
+                &session_cancel,
                 authz_service,
                 state,
                 sender,
                 terminal_ws_state.as_ref(),
+                link_endpoint,
+                *timing,
+                shutdown,
                 &message,
             )
             .await;
@@ -918,10 +1166,27 @@ async fn finalize_admission(
                     FrameOutcome::Close(DaemonCloseCode::ProtocolError.code(), err.to_string())
                 })?;
 
-            let token = state.active_sessions.register(admission.kind.clone());
+            let token = state.active_sessions.register_session(
+                admission.account_id.clone(),
+                admission.kind.clone(),
+                transport_kind,
+            );
             *active_session_token = Some(token.clone());
+            let caller = AccessCallerContext {
+                account_id: admission.account_id.clone(),
+                account_label: admission.account_label.clone(),
+                session_id: token.public_session_id.clone(),
+                credential_id: token.credential_id().map(ToOwned::to_owned),
+                is_hub_session: crate::hub_controller::is_hub_principal(&admission.account_id),
+            };
             let authz = SessionAuthorization::from_permissions(admission.permissions.clone());
-            send_server_info(sender, state.access.server_id(), &admission, &caps);
+            send_server_info(
+                sender,
+                state.access.server_id(),
+                &token.public_session_id,
+                &admission,
+                &caps,
+            );
 
             // Spawn live agent event forwarder only for sessions holding workspace read access.
             if event_forwarder.is_none()
@@ -955,7 +1220,12 @@ async fn finalize_admission(
             }
             *terminal_ws_state = Some(tws);
 
-            *handshake = HandshakeState::Admitted { caps, authz };
+            *handshake = HandshakeState::Admitted {
+                caps,
+                authz,
+                caller: Box::new(caller),
+                routed_source_id: None,
+            };
             Ok(())
         }
     }
@@ -964,11 +1234,13 @@ async fn finalize_admission(
 fn send_server_info(
     sender: &OutboundSender,
     server_id: &str,
+    session_id: &str,
     admission: &SessionAdmission,
     caps: &NegotiatedSessionCaps,
 ) {
     let mut extra = serde_json::Map::new();
     extra.insert("serverId".to_owned(), json!(server_id));
+    extra.insert("sessionId".to_owned(), json!(session_id));
     extra.insert("accountId".to_owned(), json!(admission.account_id));
     extra.insert("accountLabel".to_owned(), json!(admission.account_label));
     extra.insert("permissions".to_owned(), json!(admission.permissions));
@@ -998,10 +1270,18 @@ async fn handle_session_message(
     source_id: SourceId,
     ownership: SubscriptionOwnership,
     authz: &SessionAuthorization,
+    caller: &AccessCallerContext,
+    routed_source_id: Option<&str>,
+    is_routed: bool,
+    session_token: Option<&ActiveSessionToken>,
+    session_cancel: &CancellationToken,
     authz_service: &AuthorizationService,
     state: &Arc<SharedDaemonState>,
     sender: &OutboundSender,
     terminal_ws_state: Option<&Arc<TerminalWsState>>,
+    link_endpoint: &mut Option<Arc<HostLinkEndpoint>>,
+    timing: ServerTimingConfig,
+    shutdown: &CancellationToken,
     raw_msg: &serde_json::value::RawValue,
 ) {
     let server_received_at = now_epoch_ms();
@@ -1025,6 +1305,12 @@ async fn handle_session_message(
         return;
     }
     if try_handle_lyrel_checkout_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_relay_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_triggers_extension(&parsed_json, authz, state, sender) {
         return;
     }
     let request_id = parsed_json
@@ -1153,6 +1439,35 @@ async fn handle_session_message(
                 );
             }
         },
+        SessionInboundMessage::Access(inner) => {
+            handle_access_message(
+                *inner,
+                source_id,
+                ownership,
+                client_subscription_id,
+                caller,
+                authz,
+                session_cancel,
+                state,
+                sender,
+            )
+            .await;
+        }
+        SessionInboundMessage::HostsHub(inner) => {
+            let mut hosts_ctx = HostsRpcContext {
+                source_id,
+                is_routed,
+                routed_source_id,
+                is_password_only: session_token.is_some_and(ActiveSessionToken::is_password_only),
+                is_unprotected_relay: session_token
+                    .is_some_and(ActiveSessionToken::is_unprotected_relay),
+                transport_kind: session_token.map_or(AccessTransport::Direct, |t| t.transport),
+                link_endpoint,
+                timing,
+                shutdown,
+            };
+            handle_hosts_hub_message(*inner, caller, authz, &mut hosts_ctx, state, sender).await;
+        }
         SessionInboundMessage::Projects(inner) => {
             handle_projects_message(*inner, state, sender);
         }
@@ -1209,6 +1524,65 @@ async fn handle_session_message(
                 );
             }
         }
+        SessionInboundMessage::Tunnels(inner) => match *inner {
+            TunnelsInbound::NetworkTunnelCreateTicketRequest(req) => {
+                let (admission, is_password_only, is_unprotected_relay) = match session_token {
+                    Some(tok) => (
+                        tok.kind.clone(),
+                        tok.is_password_only(),
+                        tok.is_unprotected_relay(),
+                    ),
+                    None => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("network.tunnel.create_ticket.request"),
+                            "unauthenticated",
+                            "Session admission metadata missing",
+                        );
+                        return;
+                    }
+                };
+                let binding = TunnelTicketBinding {
+                    principal_id: caller.account_id.clone(),
+                    permissions: authz.list_permissions(),
+                    session_id: caller.session_id.clone(),
+                    credential_id: caller.credential_id.clone(),
+                    admission,
+                    is_password_only,
+                    is_unprotected_relay,
+                };
+                match state.network_tunnel.issue_ticket(binding) {
+                    Ok(issued) => {
+                        let resp = TunnelsOutbound::NetworkTunnelCreateTicketResponse {
+                            payload: NetworkTunnelService::format_create_ticket_response(
+                                &req.request_id,
+                                &issued,
+                            ),
+                        };
+                        send_session_json(sender, &resp);
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("network.tunnel.create_ticket.request"),
+                            err.code(),
+                            err.message(),
+                        );
+                    }
+                }
+            }
+            other => {
+                send_rpc_error(
+                    sender,
+                    request_id.as_deref().unwrap_or(""),
+                    Some(other.wire_type()),
+                    "not_implemented",
+                    "Operation not implemented in Slice 4 Ticket 06",
+                );
+            }
+        },
         other => {
             send_rpc_error(
                 sender,

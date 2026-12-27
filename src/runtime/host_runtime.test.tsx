@@ -27,11 +27,11 @@ test("full E2E against isolated lyrel-daemon: connect, RPCs, binary upload, offl
   const bin = daemonBinaryPath();
   const hostId = `e2e_host_${Date.now()}`;
 
-  // Reserved Slice 4 transport slots fail explicitly.
+  // All Slice 4 transport slots are active on desktop targets.
   expect(HostRuntime.checkTransportSlot("directWs")).toBe(true);
-  expect(() => HostRuntime.checkTransportSlot("relay")).toThrow("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
-  expect(() => HostRuntime.checkTransportSlot("sshTunnel")).toThrow("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
-  expect(() => HostRuntime.checkTransportSlot("connectedHost")).toThrow("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+  expect(HostRuntime.checkTransportSlot("relay")).toBe(true);
+  expect(HostRuntime.checkTransportSlot("sshTunnel")).toBe(true);
+  expect(HostRuntime.checkTransportSlot("connectedHost")).toBe(true);
 
   // Client advertises keeps_host_password: true by default.
   expect(HostRuntime.keepsHostPassword()).toBe(true);

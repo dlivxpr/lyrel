@@ -1,12 +1,947 @@
 //! Hosts & **Hub** Session RPC domain (`16` inbound / `18` outbound).
 //!
 //! Covers host directory CRUD, logical host links (`hosts.link.ack.request` has no response),
-//! routed text frames, **Hub** execution control, and **Hub** daemon management.
+//! routed text frames, **Hub** execution control, **Hub** daemon management, strongly-typed
+//! Connected host / **Hub** payload contracts, and percent-encoded `route:<principal>:<serverId>:<producer>`
+//! provenance qualified names.
 
-use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::connection_offer::{percent_decode_component, percent_encode_component};
+use crate::envelope::DaemonPermission;
+use crate::limits::MAX_WEBSOCKET_MESSAGE_BYTES;
 use crate::validation::WireDecodeError;
+
+/// Maximum UTF-8 byte length of a **Connected host** connection string.
+pub const MAX_HOST_CONNECTION_BYTES: usize = 16 * 1024;
+/// Maximum UTF-8 byte length of a **Connected host** display label.
+pub const MAX_HOST_LABEL_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a **Connected host** metadata key.
+pub const MAX_HOST_METADATA_KEY_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a **Connected host** metadata value.
+pub const MAX_HOST_METADATA_VALUE_BYTES: usize = 4096;
+/// Maximum UTF-8 byte length of a logical host link `channelId`.
+pub const MAX_HOST_CHANNEL_ID_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a `hosts.route.open.request` `scopeId`.
+pub const MAX_HOST_ROUTE_SCOPE_BYTES: usize = 256;
+/// Maximum UTF-8 byte length of a `sourceKey` on host registration.
+pub const MAX_HOST_SOURCE_KEY_BYTES: usize = 256;
+/// Maximum concurrent virtual channels multiplexed over one physical host link.
+pub const MAX_HOST_LINK_CHANNELS: usize = 128;
+/// Maximum concurrent routed sessions opened by a single caller.
+pub const MAX_HOST_ROUTED_SESSIONS_PER_CALLER: usize = 32;
+/// Canonical prefix for routed provenance source identifiers.
+pub const ROUTED_SOURCE_PREFIX: &str = "route:";
+
+/// Lifecycle state of a registered **Connected host**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostStatus {
+    /// Initial handshake in progress.
+    Connecting,
+    /// Physical link authenticated and ready for routed sessions.
+    Online,
+    /// Temporarily unreachable; retrying with backoff.
+    Offline,
+    /// Non-transient error (e.g. identity conflict or auth failure) awaiting operator action.
+    Error,
+    /// Explicitly disabled by operator.
+    Disabled,
+}
+
+/// Canonical error and identity-conflict codes for **Connected host** operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostErrorCode {
+    /// Registration or target `serverId` is unknown.
+    HostUnknown,
+    /// Target host is currently offline or stopping.
+    HostOffline,
+    /// Another registration owns the same `(sourceId, sourceKey)`.
+    SourceConflict,
+    /// Channel, routed session, or registration limit reached.
+    ResourceLimit,
+    /// Caller lacks required permissions.
+    PermissionDenied,
+    /// Remote `serverId` differed from the pinned identity.
+    ServerIdMismatch,
+    /// Connection looped back to this daemon's own `serverId`.
+    SelfHost,
+    /// Another registration already owns the remote `serverId`.
+    DuplicateHost,
+    /// Peer does not advertise `connectedHosts` / `hostMultiplexing` or attempted a second hop.
+    UnsupportedCapability,
+    /// Malformed or unexpected host-link handshake/frame message.
+    InvalidMessage,
+    /// Authentication against the remote daemon failed.
+    AuthFailed,
+}
+
+impl HostErrorCode {
+    /// Returns the exact snake_case wire code string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostUnknown => "host_unknown",
+            Self::HostOffline => "host_offline",
+            Self::SourceConflict => "source_conflict",
+            Self::ResourceLimit => "resource_limit",
+            Self::PermissionDenied => "permission_denied",
+            Self::ServerIdMismatch => "server_id_mismatch",
+            Self::SelfHost => "self_host",
+            Self::DuplicateHost => "duplicate_host",
+            Self::UnsupportedCapability => "unsupported_capability",
+            Self::InvalidMessage => "invalid_message",
+            Self::AuthFailed => "auth_failed",
+        }
+    }
+
+    /// Parses a wire code string into a known [`HostErrorCode`].
+    pub fn from_wire(code: &str) -> Option<Self> {
+        match code {
+            "host_unknown" => Some(Self::HostUnknown),
+            "host_offline" => Some(Self::HostOffline),
+            "source_conflict" => Some(Self::SourceConflict),
+            "resource_limit" => Some(Self::ResourceLimit),
+            "permission_denied" => Some(Self::PermissionDenied),
+            "server_id_mismatch" => Some(Self::ServerIdMismatch),
+            "self_host" => Some(Self::SelfHost),
+            "duplicate_host" => Some(Self::DuplicateHost),
+            "unsupported_capability" => Some(Self::UnsupportedCapability),
+            "invalid_message" => Some(Self::InvalidMessage),
+            "auth_failed" => Some(Self::AuthFailed),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for identity conflicts that must halt in `error` awaiting `replaceIdentity`.
+    pub const fn is_identity_conflict(self) -> bool {
+        matches!(
+            self,
+            Self::ServerIdMismatch | Self::SelfHost | Self::DuplicateHost
+        )
+    }
+}
+
+/// Close reason codes carried on `hosts.route.closed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostsRouteCloseCode {
+    /// Physical link closed or peer went offline.
+    HostOffline,
+    /// Per-channel output buffer or channel limit exceeded.
+    ResourceLimit,
+    /// Route denied by authorization policy or revocation.
+    PermissionDenied,
+}
+
+impl HostsRouteCloseCode {
+    /// Returns the exact snake_case wire string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostOffline => "host_offline",
+            Self::ResourceLimit => "resource_limit",
+            Self::PermissionDenied => "permission_denied",
+        }
+    }
+
+    /// Parses a wire code string into a [`HostsRouteCloseCode`].
+    pub fn from_wire(code: &str) -> Option<Self> {
+        match code {
+            "host_offline" => Some(Self::HostOffline),
+            "resource_limit" => Some(Self::ResourceLimit),
+            "permission_denied" => Some(Self::PermissionDenied),
+            _ => None,
+        }
+    }
+}
+
+/// Validation error for **Connected host** / **Hub** DTOs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostsHubValidationError {
+    /// Stable field or rule identifier.
+    pub field: &'static str,
+    /// Concise error message.
+    pub message: String,
+}
+
+impl HostsHubValidationError {
+    fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for HostsHubValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for HostsHubValidationError {}
+
+/// Error summary attached to a [`HostSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostErrorDetail {
+    /// Wire error code (open string for forward compatibility).
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+}
+
+impl HostErrorDetail {
+    /// Resolves `code` into a known [`HostErrorCode`] when recognized.
+    pub fn typed_code(&self) -> Option<HostErrorCode> {
+        HostErrorCode::from_wire(&self.code)
+    }
+}
+
+/// Ownership source recorded on a **Connected host** registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSource {
+    /// Owning principal ID (or percent-encoded `route:<principal>:<serverId>:<producer>`).
+    pub id: String,
+    /// Caller-supplied deduplication key scoped to `id`.
+    pub key: String,
+}
+
+/// Strongly-typed input object for `hosts.add.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostAddInput {
+    /// Target connection URI/spec (`1..=16384` bytes).
+    pub connection: String,
+    /// Optional human-readable label (`<= 256` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Optional metadata map (keys `<= 256` bytes, values `<= 4096` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// Optional source deduplication key (`1..=256` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+}
+
+impl HostAddInput {
+    /// Validates Paseo `v0.22.4` `HostAddSchema` constraints.
+    pub fn validate(&self) -> Result<(), HostsHubValidationError> {
+        if self.connection.is_empty() || self.connection.len() > MAX_HOST_CONNECTION_BYTES {
+            return Err(HostsHubValidationError::new(
+                "connection",
+                format!("length must be 1..={MAX_HOST_CONNECTION_BYTES} bytes"),
+            ));
+        }
+        if let Some(ref label) = self.label
+            && label.len() > MAX_HOST_LABEL_BYTES
+        {
+            return Err(HostsHubValidationError::new(
+                "label",
+                format!("length must be <= {MAX_HOST_LABEL_BYTES} bytes"),
+            ));
+        }
+        if let Some(ref metadata) = self.metadata {
+            validate_host_metadata(metadata)?;
+        }
+        if let Some(ref source_key) = self.source_key
+            && (source_key.is_empty() || source_key.len() > MAX_HOST_SOURCE_KEY_BYTES)
+        {
+            return Err(HostsHubValidationError::new(
+                "sourceKey",
+                format!("length must be 1..={MAX_HOST_SOURCE_KEY_BYTES} bytes"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn deserialize_double_option<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Strongly-typed patch object for `hosts.update.request`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostUpdatePatch {
+    /// Omitted = unchanged, `Some(None)` = clear (`null`), `Some(Some(s))` = set.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub label: Option<Option<String>>,
+    /// Optional replacement metadata map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<BTreeMap<String, String>>,
+    /// Optional enable/disable toggle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Optional replacement connection string (`1..=16384` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
+    /// Explicit operator confirmation to unpin and replace remote identity (requires `connection`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_identity: Option<bool>,
+}
+
+impl HostUpdatePatch {
+    /// Validates Paseo `v0.22.4` `HostUpdateSchema` and `replaceIdentity` invariants.
+    pub fn validate(&self) -> Result<(), HostsHubValidationError> {
+        if let Some(Some(ref label)) = self.label
+            && label.len() > MAX_HOST_LABEL_BYTES
+        {
+            return Err(HostsHubValidationError::new(
+                "label",
+                format!("length must be <= {MAX_HOST_LABEL_BYTES} bytes"),
+            ));
+        }
+        if let Some(ref metadata) = self.metadata {
+            validate_host_metadata(metadata)?;
+        }
+        if let Some(ref connection) = self.connection
+            && (connection.is_empty() || connection.len() > MAX_HOST_CONNECTION_BYTES)
+        {
+            return Err(HostsHubValidationError::new(
+                "connection",
+                format!("length must be 1..={MAX_HOST_CONNECTION_BYTES} bytes"),
+            ));
+        }
+        if self.replace_identity == Some(true) && self.connection.is_none() {
+            return Err(HostsHubValidationError::new(
+                "replaceIdentity",
+                "identity replacement requires a replacement connection",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn validate_host_metadata(
+    metadata: &BTreeMap<String, String>,
+) -> Result<(), HostsHubValidationError> {
+    for (k, v) in metadata {
+        if k.len() > MAX_HOST_METADATA_KEY_BYTES {
+            return Err(HostsHubValidationError::new(
+                "metadata",
+                format!("key length must be <= {MAX_HOST_METADATA_KEY_BYTES} bytes"),
+            ));
+        }
+        if v.len() > MAX_HOST_METADATA_VALUE_BYTES {
+            return Err(HostsHubValidationError::new(
+                "metadata",
+                format!("value length must be <= {MAX_HOST_METADATA_VALUE_BYTES} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Summary view of one **Connected host** registration matching Paseo `HostSummarySchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSummary {
+    /// Stable registration identifier.
+    pub registration_id: String,
+    /// Pinned remote daemon `serverId` (once discovered).
+    pub server_id: Option<String>,
+    /// Optional operator label.
+    pub label: Option<String>,
+    /// Owning source identity and key.
+    pub source: HostSource,
+    /// Arbitrary metadata strings.
+    pub metadata: BTreeMap<String, String>,
+    /// Whether this registration is enabled.
+    pub enabled: bool,
+    /// Current lifecycle state.
+    pub status: HostStatus,
+    /// Redacted target description (never contains credentials).
+    pub target_description: String,
+    /// ISO-8601 timestamp of last successful connection.
+    pub last_online_at: Option<String>,
+    /// ISO-8601 timestamp of next scheduled retry.
+    pub next_retry_at: Option<String>,
+    /// Active error detail, if any.
+    pub error: Option<HostErrorDetail>,
+    /// Optional remote daemon version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Optional granted permissions on the remote link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<DaemonPermission>>,
+    /// Optional ISO-8601 timestamp when the current link connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_at: Option<String>,
+}
+
+/// Local daemon self-description inside [`HostDirectory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDirectorySelf {
+    /// Local daemon `serverId`.
+    pub server_id: String,
+    /// Local daemon label.
+    pub label: String,
+}
+
+/// Complete connected-host directory matching Paseo `HostDirectorySchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDirectory {
+    /// Local daemon identity.
+    #[serde(rename = "self")]
+    pub self_info: HostDirectorySelf,
+    /// Registered remote hosts.
+    pub hosts: Vec<HostSummary>,
+}
+
+/// Typed payload for `hosts.list.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsListResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Current host directory snapshot.
+    pub directory: HostDirectory,
+    /// Optional subscription identifier when `observe: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+}
+
+/// Typed payload for `hosts.changed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsChangedPayload {
+    /// Subscription identifier.
+    pub subscription_id: String,
+    /// Updated host directory snapshot.
+    pub directory: HostDirectory,
+}
+
+/// Typed payload for `hosts.add.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsAddResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Newly added host summary.
+    pub host: HostSummary,
+}
+
+/// Typed payload for `hosts.update.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsUpdateResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Updated host summary.
+    pub host: HostSummary,
+}
+
+/// Typed payload for `hosts.remove.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRemoveResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+}
+
+/// Typed payload for `hosts.link.open.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsLinkOpenResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Assigned route identifier (used on `0x30` `host-route` frames and `hosts.link.ack.request`).
+    pub route_id: String,
+    /// Whether flow-control acks are active on this channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_control: Option<bool>,
+}
+
+/// Typed payload for `hosts.route.open.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRouteOpenResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Assigned route identifier.
+    pub route_id: String,
+}
+
+/// Typed payload for `hosts.route.frame` (text JSON frames only; binary frames use `0x30`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRouteFramePayload {
+    /// Route subscription identifier.
+    pub subscription_id: String,
+    /// UTF-8 JSON text payload.
+    pub data: String,
+    /// Must always be `false`; binary payloads must traverse `0x30` `host-route` frames.
+    pub binary: bool,
+}
+
+impl HostsRouteFramePayload {
+    /// Validates that JSON-framed route messages never carry `binary: true`.
+    pub fn validate(&self) -> Result<(), HostsHubValidationError> {
+        if self.binary {
+            return Err(HostsHubValidationError::new(
+                "binary",
+                "binary route frames must use 0x30 host-route opcode, not JSON envelope",
+            ));
+        }
+        if self.data.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+            return Err(HostsHubValidationError::new(
+                "data",
+                format!("payload exceeds {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Typed payload for `hosts.route.closed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostsRouteClosedPayload {
+    /// Route subscription identifier.
+    pub subscription_id: String,
+    /// Wire close reason code (open string for forward compatibility).
+    pub code: String,
+    /// Human-readable diagnostic message.
+    pub message: String,
+}
+
+impl HostsRouteClosedPayload {
+    /// Resolves `code` into a known [`HostsRouteCloseCode`] when recognized.
+    pub fn typed_code(&self) -> Option<HostsRouteCloseCode> {
+        HostsRouteCloseCode::from_wire(&self.code)
+    }
+}
+
+/// Validates `hosts.link.open.request` channel ID constraints.
+pub fn validate_host_link_open_request(
+    req: &HostsLinkOpenRequest,
+) -> Result<(), HostsHubValidationError> {
+    if req.channel_id.is_empty() || req.channel_id.len() > MAX_HOST_CHANNEL_ID_BYTES {
+        return Err(HostsHubValidationError::new(
+            "channelId",
+            format!("length must be 1..={MAX_HOST_CHANNEL_ID_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `hosts.link.ack.request` invariants (`sequence > 0`, non-empty `routeId`).
+pub fn validate_host_link_ack_request(
+    req: &HostsLinkAckRequest,
+) -> Result<(), HostsHubValidationError> {
+    if req.route_id.is_empty() {
+        return Err(HostsHubValidationError::new(
+            "routeId",
+            "routeId must not be empty",
+        ));
+    }
+    if req.sequence == 0 {
+        return Err(HostsHubValidationError::new(
+            "sequence",
+            "sequence must be a positive integer",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `hosts.route.open.request` invariants.
+pub fn validate_host_route_open_request(
+    req: &HostsRouteOpenRequest,
+) -> Result<(), HostsHubValidationError> {
+    if req.server_id.is_empty() {
+        return Err(HostsHubValidationError::new(
+            "serverId",
+            "serverId must not be empty",
+        ));
+    }
+    if req.scope_id.is_empty() || req.scope_id.len() > MAX_HOST_ROUTE_SCOPE_BYTES {
+        return Err(HostsHubValidationError::new(
+            "scopeId",
+            format!("length must be 1..={MAX_HOST_ROUTE_SCOPE_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates `hosts.route.frame.request` (`binary == false`, size `<= MAX_WEBSOCKET_MESSAGE_BYTES`).
+pub fn validate_host_route_frame_request(
+    req: &HostsRouteFrameRequest,
+) -> Result<(), HostsHubValidationError> {
+    if req.route_id.is_empty() {
+        return Err(HostsHubValidationError::new(
+            "routeId",
+            "routeId must not be empty",
+        ));
+    }
+    if req.binary {
+        return Err(HostsHubValidationError::new(
+            "binary",
+            "binary route frames must use 0x30 host-route opcode, not JSON envelope",
+        ));
+    }
+    if req.data.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+        return Err(HostsHubValidationError::new(
+            "data",
+            format!("payload exceeds {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// Decoded provenance qualified source ID: `route:<principal>:<serverId>:<producer>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RoutedSourceId {
+    /// Authenticated physical-link principal identifier.
+    pub principal_id: String,
+    /// Originating daemon `serverId`.
+    pub server_id: String,
+    /// Originating source identifier within the originating daemon.
+    pub producer_id: String,
+}
+
+/// Errors produced when formatting or parsing `route:<principal>:<serverId>:<producer>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutedSourceIdError {
+    /// Input did not start with `"route:"`.
+    MissingPrefix,
+    /// Input did not have exactly 3 colon-separated encoded components after `"route:"`.
+    WrongSegmentCount(usize),
+    /// One of the components was empty.
+    EmptyComponent,
+    /// A component contained ASCII control characters (e.g. NUL).
+    InvalidComponent,
+    /// Percent-decoding failed (truncated escape, invalid hex, or invalid UTF-8).
+    InvalidPercentEncoding,
+}
+
+impl fmt::Display for RoutedSourceIdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrefix => f.write_str("routed source ID must start with 'route:'"),
+            Self::WrongSegmentCount(n) => {
+                write!(f, "routed source ID must have 3 segments, got {n}")
+            }
+            Self::EmptyComponent => f.write_str("routed source ID component must not be empty"),
+            Self::InvalidComponent => {
+                f.write_str("routed source ID component contains control characters")
+            }
+            Self::InvalidPercentEncoding => {
+                f.write_str("routed source ID contains invalid percent-encoding")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RoutedSourceIdError {}
+
+fn validate_source_component(value: &str) -> Result<(), RoutedSourceIdError> {
+    if value.is_empty() {
+        return Err(RoutedSourceIdError::EmptyComponent);
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(RoutedSourceIdError::InvalidComponent);
+    }
+    Ok(())
+}
+
+/// Formats a percent-encoded provenance qualified name `route:<principal>:<serverId>:<producer>`.
+pub fn format_routed_source_id(
+    principal_id: &str,
+    server_id: &str,
+    producer_id: &str,
+) -> Result<String, RoutedSourceIdError> {
+    validate_source_component(principal_id)?;
+    validate_source_component(server_id)?;
+    validate_source_component(producer_id)?;
+    Ok(format!(
+        "{ROUTED_SOURCE_PREFIX}{}:{}:{}",
+        percent_encode_component(principal_id),
+        percent_encode_component(server_id),
+        percent_encode_component(producer_id),
+    ))
+}
+
+/// Strictly parses a percent-encoded provenance qualified name `route:<principal>:<serverId>:<producer>`.
+pub fn parse_routed_source_id(value: &str) -> Result<RoutedSourceId, RoutedSourceIdError> {
+    let rest = value
+        .strip_prefix(ROUTED_SOURCE_PREFIX)
+        .ok_or(RoutedSourceIdError::MissingPrefix)?;
+    let parts: Vec<&str> = rest.split(':').collect();
+    if parts.len() != 3 {
+        return Err(RoutedSourceIdError::WrongSegmentCount(parts.len()));
+    }
+    let principal_id = percent_decode_component(parts[0])
+        .map_err(|_| RoutedSourceIdError::InvalidPercentEncoding)?;
+    let server_id = percent_decode_component(parts[1])
+        .map_err(|_| RoutedSourceIdError::InvalidPercentEncoding)?;
+    let producer_id = percent_decode_component(parts[2])
+        .map_err(|_| RoutedSourceIdError::InvalidPercentEncoding)?;
+    validate_source_component(&principal_id)?;
+    validate_source_component(&server_id)?;
+    validate_source_component(&producer_id)?;
+    Ok(RoutedSourceId {
+        principal_id,
+        server_id,
+        producer_id,
+    })
+}
+
+/// State machine for the daemon-to-**Hub** outbound relationship.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubRelationshipState {
+    /// No active **Hub** relationship configured.
+    NotConnected,
+    /// Initial connection or enrollment in progress.
+    Connecting,
+    /// Active authenticated WebSocket connection to **Hub**.
+    Connected,
+    /// Disconnected transiently (or recovering permission mismatch); backing off.
+    Reconnecting,
+    /// Graceful disconnect in progress.
+    Disconnecting,
+    /// Permanently revoked by **Hub** (credentials cleared; no reconnect).
+    Revoked,
+}
+
+/// Strongly-typed status object matching Paseo `HubRelationshipStatusSchema`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubRelationshipStatus {
+    /// Current relationship state.
+    pub state: HubRelationshipState,
+    /// Assigned daemon ID on the **Hub**, if enrolled.
+    pub daemon_id: Option<String>,
+    /// Normalized **Hub** origin URL.
+    pub hub_origin: Option<String>,
+    /// Effective permissions granted to the **Hub** relationship.
+    pub permissions: Vec<DaemonPermission>,
+    /// ISO-8601 timestamp when last connected.
+    pub connected_at: Option<String>,
+    /// Redacted last error or remediation message.
+    pub last_error: Option<String>,
+}
+
+/// Typed payload for `hub.management.daemon.connect.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubManagementDaemonConnectResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Updated relationship status.
+    pub status: HubRelationshipStatus,
+}
+
+/// Typed payload for `hub.management.daemon.get_status.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubManagementDaemonGetStatusResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Current relationship status.
+    pub status: HubRelationshipStatus,
+}
+
+/// Typed payload for `hub.management.daemon.disconnect.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubManagementDaemonDisconnectResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Updated relationship status.
+    pub status: HubRelationshipStatus,
+    /// Optional non-fatal disconnect warning (e.g. remote unreachable during force disconnect).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Typed payload for `hub.management.daemon.permissions.update.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubManagementDaemonPermissionsUpdateResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Updated relationship status.
+    pub status: HubRelationshipStatus,
+}
+
+/// Validates a **Hub** permission patch (`grant` / `revoke` lists).
+///
+/// Rejects unknown permission strings and overlapping entries present in both `grant` and `revoke`.
+pub fn validate_hub_permissions_update(
+    grant: &[String],
+    revoke: &[String],
+) -> Result<(Vec<DaemonPermission>, Vec<DaemonPermission>), HostsHubValidationError> {
+    let parse_list = |items: &[String],
+                      field: &'static str|
+     -> Result<Vec<DaemonPermission>, HostsHubValidationError> {
+        let mut parsed = Vec::with_capacity(items.len());
+        for raw in items {
+            let quoted = serde_json::Value::String(raw.clone());
+            let perm: DaemonPermission = serde_json::from_value(quoted).map_err(|_| {
+                HostsHubValidationError::new(field, format!("unknown daemon permission: '{raw}'"))
+            })?;
+            parsed.push(perm);
+        }
+        Ok(parsed)
+    };
+    let granted = parse_list(grant, "grant")?;
+    let revoked = parse_list(revoke, "revoke")?;
+    let grant_set: BTreeSet<String> = grant.iter().cloned().collect();
+    for r in revoke {
+        if grant_set.contains(r) {
+            return Err(HostsHubValidationError::new(
+                "revoke",
+                format!("permission '{r}' cannot be both granted and revoked"),
+            ));
+        }
+    }
+    Ok((granted, revoked))
+}
+
+/// Execution control action matching Paseo `HubExecutionControlActionSchema`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HubExecutionControlAction {
+    /// Interrupt the running execution turn.
+    Interrupt,
+    /// Archive the execution's agent.
+    Archive,
+}
+
+/// Field-level validation issue reported by **Hub** execution RPCs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionAgentValidationIssue {
+    /// Path segments (strings or numeric array indices).
+    pub path: Vec<Value>,
+    /// Issue description.
+    pub message: String,
+}
+
+/// Structured error union matching Paseo `HubExecutionAgentCreateErrorSchema`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum HubExecutionAgentCreateError {
+    /// Provider options failed validation.
+    ProviderOptionsInvalid {
+        /// Target provider identifier.
+        provider: String,
+        /// Individual schema/option issues.
+        issues: Vec<HubExecutionAgentValidationIssue>,
+        /// Summary error message.
+        message: String,
+    },
+    /// Legacy tool policy error retained for wire compatibility.
+    ToolPolicyUnsupported {
+        /// Target provider identifier.
+        provider: String,
+        /// Summary error message.
+        message: String,
+    },
+    /// General creation failure.
+    CreateFailed {
+        /// Summary error message.
+        message: String,
+    },
+}
+
+/// Typed payload for `hub.execution.agent.create.response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionAgentCreateResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// **Hub** execution identifier.
+    pub execution_id: String,
+    /// Created agent ID, when successful.
+    pub agent_id: Option<String>,
+    /// Snapshot payload for the created agent, when successful.
+    pub agent: Option<Value>,
+    /// Whether agent creation succeeded.
+    pub success: bool,
+    /// Optional marker when tool policy was applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_policy_applied: Option<bool>,
+    /// Structured error when `success == false`.
+    pub error: Option<HubExecutionAgentCreateError>,
+}
+
+/// Typed payload for `hub.execution.agent.validate.response`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionAgentValidateResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Whether the requested execution configuration is valid.
+    pub valid: bool,
+    /// Validation issues when `valid == false`.
+    pub issues: Vec<HubExecutionAgentValidationIssue>,
+    /// Optional top-level error message.
+    pub error: Option<String>,
+}
+
+/// Typed payload for `hub.execution.control.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionControlResponsePayload {
+    /// Correlating request ID.
+    pub request_id: String,
+    /// Target **Hub** execution ID.
+    pub execution_id: String,
+    /// Control action applied.
+    pub action: HubExecutionControlAction,
+    /// Whether the control action succeeded.
+    pub success: bool,
+    /// Optional error message.
+    pub error: Option<String>,
+}
+
+/// Typed payload for `hub.execution.agent.update`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionAgentUpdatePayload {
+    /// Optional subscription identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Target **Hub** execution ID.
+    pub execution_id: String,
+    /// Target agent ID.
+    pub agent_id: String,
+    /// Agent snapshot payload.
+    pub agent: Value,
+}
+
+/// Typed payload for `hub.execution.agent.stream`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubExecutionAgentStreamPayload {
+    /// Optional subscription identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Target **Hub** execution ID.
+    pub execution_id: String,
+    /// Target agent ID.
+    pub agent_id: String,
+    /// Agent stream event payload.
+    pub event: Value,
+}
 
 /// Exact Paseo `v0.22.4` inbound wire tags owned by [`HostsHubInbound`].
 pub const INBOUND_TAGS: &[&str] = &[

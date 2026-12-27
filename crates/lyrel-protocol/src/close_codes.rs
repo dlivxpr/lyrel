@@ -2,6 +2,19 @@
 //!
 //! Numeric codes `4002` and `4003` carry distinct meanings depending on whether they
 //! are sent by the daemon server or by a relay client enforcing protected E2EE framing.
+//! Hub-to-daemon relationship closes use [`HUB_CLOSE_CODE_FORBIDDEN`] (`4403`), which is
+//! kept outside [`DaemonCloseCode`] because it is emitted by the **Hub**, not the daemon.
+
+/// WebSocket close code emitted by the **Hub** when rejecting a daemon relationship (`4403`).
+///
+/// Callers MUST inspect the close reason string: when it equals
+/// [`HUB_PERMISSION_MISMATCH_REASON`], keep local relationship credentials and retry after
+/// reconciling permissions; any other `4403` reason revokes the relationship permanently.
+pub const HUB_CLOSE_CODE_FORBIDDEN: u16 = 4403;
+
+/// Exact **Hub** `4403` close reason indicating a recoverable enrollment permission mismatch.
+pub const HUB_PERMISSION_MISMATCH_REASON: &str =
+    "daemon session permissions do not match enrollment";
 
 /// WebSocket close codes emitted by the daemon server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

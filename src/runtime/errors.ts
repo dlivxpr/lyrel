@@ -17,6 +17,13 @@ export interface StructuredClientError {
   userDetail: string;
 }
 
+/** Redacts query/URI and key-value secrets (invite tokens, passwords, tickets, private keys) from error strings. */
+export function redactSecretsInMessage(raw: string): string {
+  return raw
+    .replace(/([?&#](?:invite|password|token|ticket|secret|key)=)[^&\s#"]+/gi, "$1[redacted]")
+    .replace(/((?:invite|password|token|ticket)\s*[:=]\s*["']?)[^\s&"',}]+/gi, "$1[redacted]");
+}
+
 function rawMessage(err: unknown): string {
   if (typeof err === "string") return err;
   if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
@@ -39,7 +46,7 @@ export function parseClientError(err: unknown): StructuredClientError {
     const resource = typeof record.resource === "string" ? record.resource : undefined;
     return {
       code: "ERR_ACCESS_DENIED",
-      message: record.message ?? msg,
+      message: redactSecretsInMessage(record.message ?? msg),
       permission,
       resource,
       retryable: false,
@@ -58,7 +65,9 @@ export function parseClientError(err: unknown): StructuredClientError {
     try {
       const parsed = JSON.parse(jsonText) as Partial<StructuredClientError>;
       const code = typeof parsed.code === "string" ? parsed.code : prefix;
-      const detail = typeof parsed.message === "string" ? parsed.message : msg;
+      const detail = redactSecretsInMessage(
+        typeof parsed.message === "string" ? parsed.message : msg,
+      );
       const outcome = typeof parsed.outcome === "string" ? parsed.outcome : undefined;
       const serverId = typeof parsed.serverId === "string" ? parsed.serverId : undefined;
       const requestId = typeof parsed.requestId === "string" ? parsed.requestId : undefined;
@@ -82,14 +91,14 @@ export function parseClientError(err: unknown): StructuredClientError {
   if (msg.includes("ERR_ACCESS_DENIED")) {
     return decorateUserFeedback({
       code: "ERR_ACCESS_DENIED",
-      message: msg,
+      message: redactSecretsInMessage(msg),
       retryable: false,
     });
   }
 
   return decorateUserFeedback({
     code: "UNKNOWN_ERROR",
-    message: msg,
+    message: redactSecretsInMessage(msg),
     retryable: false,
   });
 }

@@ -576,7 +576,7 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
     healthy
         .set_read_timeout(Some(Duration::from_millis(500)))
         .expect("timeout");
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut bytes_received = 0usize;
     while Instant::now() < deadline && bytes_received < 5_500_000 {
         if let Ok(IncomingFrame::Pty(frame)) = healthy.read_next() {

@@ -9,6 +9,8 @@ import {
 } from "../components/directory_state";
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
+import { DevicesGovernanceSection } from "../devices";
+import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import {
   Button,
   Field,
@@ -259,6 +261,12 @@ export function SettingsPage(): JSX.Element {
             }}
           </View>
         </Surface>
+
+        <DevicesGovernanceSection />
+
+        <ConnectedHostsPanel />
+
+        <HubAndTriggersPanel />
 
         <ProvidersSettingsSection />
 

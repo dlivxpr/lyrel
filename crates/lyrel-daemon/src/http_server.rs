@@ -24,6 +24,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
+use lyrel_protocol::invite_links::DirectEndpoint;
 use lyrel_protocol::session::sync::{ARCHIVE_HEAD_LIMIT, AgentQueueMeta};
 use serde::Deserialize;
 use serde_json::json;
@@ -35,7 +36,9 @@ use tokio_util::sync::CancellationToken;
 use crate::access::{AccessService, AccessTransport, ActiveSessionRegistry};
 use crate::agent_manager::{AgentManager, AgentManagerConfig};
 use crate::agent_queue::AgentMessageQueueStore;
+use crate::agent_subscriptions::AgentSubscriptionStore;
 use crate::auto_archive::AutoArchiveCoordinator;
+use crate::connected_hosts::{ConnectedHostsConfig, ConnectedHostsService};
 use crate::database::DaemonDatabase;
 use crate::diff_service::{DiffService, DiffServiceConfig};
 use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
@@ -48,8 +51,15 @@ use crate::forge::ForgeRegistry;
 use crate::fs_service::FsFileSubscriptionManager;
 use crate::git_root_watcher::{GitRootWatcherConfig, GitRootWatcherManager};
 use crate::heartbeat::HeartbeatStore;
+use crate::hub_controller::{
+    DirectHubRemote, HubCliAuthStore, HubControllerOptions, HubRelationshipController,
+    HubRetryPolicy, daemon_public_key_fingerprint,
+};
 use crate::managed_processes::ManagedProcessLedger;
 use crate::mock_providers::default_mock_providers;
+use crate::network_tunnel::{
+    NETWORK_TUNNEL_WS_PATH, NetworkTunnelConfig, NetworkTunnelService, handle_tunnel_ws_connection,
+};
 use crate::owned_subscriptions::SessionDelivery;
 use crate::paths::provider_snapshots_cache_path;
 use crate::projects::{ProjectError, ProjectRegistry};
@@ -58,12 +68,15 @@ use crate::provider_instances::{ProviderInstanceAdapter, ProviderInstanceStore};
 use crate::provider_snapshots::ProviderSnapshotManager;
 use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider};
 use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
+use crate::relay_transport::{RelayController, RelayError};
+use crate::revocation::RevocationBus;
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
 use crate::tool_catalog::{LyrelToolCatalog, McpHttpReply, handle_mcp_json_rpc};
 use crate::workspace_git_runtime::WorkspaceGitRuntimeStore;
 use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
 use crate::workspaces::WorkspaceRegistry;
+use crate::ws_hub_rpc::{DaemonHubSessionHandler, HubExecutionRegistry};
 use crate::ws_transport::{ServerTimingConfig, handle_ws_connection};
 
 const RESERVED_NO_SPA_PREFIXES: [&str; 4] = ["/api/", "/mcp/", "/_internal/", "/public/"];
@@ -98,6 +111,14 @@ pub struct SharedDaemonState {
     pub access: Arc<AccessService>,
     /// Live session registry for immediate password-change eviction.
     pub active_sessions: Arc<ActiveSessionRegistry>,
+    /// In-process real-time revocation event bus shared across sessions, routes, and tunnels.
+    pub revocation: Arc<RevocationBus>,
+    /// Built-in binary `network-tunnel` service with SSRF/IMDSv2 blocking and `4401` revocation.
+    pub network_tunnel: Arc<NetworkTunnelService>,
+    /// Persistent cross-host `agent_subscriptions` SQLite store.
+    pub agent_subscriptions: Arc<AgentSubscriptionStore>,
+    /// **Connected host** registry, single-link multiplexer, `0x30` router, and recovery service.
+    pub connected_hosts: Arc<ConnectedHostsService>,
     /// Strongly-typed `owned_subscriptions` registry.
     pub delivery: Arc<SessionDelivery>,
     /// Minimal persisted Project registry (`prj_<16 hex>`).
@@ -148,11 +169,57 @@ pub struct SharedDaemonState {
     pub forge_registry: Arc<ForgeRegistry>,
     /// Five-gate `auto-archive-on-merge` coordinator backed by safe archive & kept-commit refs.
     pub auto_archive: Arc<AutoArchiveCoordinator>,
+    /// Human CLI **Hub** credentials stored strictly separately from daemon relationship state.
+    pub hub_cli_auth: Arc<HubCliAuthStore>,
+    /// Pure-outbound **Hub** machine relationship controller (`$LYREL_HOME/hub-relationship.json`).
+    pub hub: Arc<HubRelationshipController>,
+    /// Mapping of **Hub** `executionId` -> local `agentId` for control/event forwarding.
+    pub hub_executions: Arc<HubExecutionRegistry>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
+    /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
+    pub lyrel_home: PathBuf,
+    /// Lazily-initialized opt-in outbound **Relay** controller (`$LYREL_HOME/relay.json`).
+    relay: Mutex<Option<Arc<RelayController>>>,
+    /// Optional advertised direct endpoint populated from the bound listener address.
+    advertised_direct_endpoint: Mutex<Option<DirectEndpoint>>,
+    /// Optional relay pairing URL carrying a protected `#offer=` (set by Relay controller in Ticket 03).
+    relay_pairing_url: Mutex<Option<String>>,
 }
 
 impl SharedDaemonState {
+    /// Returns the advertised direct endpoint used when composing pairing `InviteLinks`.
+    pub fn advertised_direct_endpoint(&self) -> Option<DirectEndpoint> {
+        self.advertised_direct_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Overrides the advertised direct endpoint (e.g. from the listener address or config).
+    pub fn set_advertised_direct_endpoint(&self, endpoint: Option<DirectEndpoint>) {
+        *self
+            .advertised_direct_endpoint
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = endpoint;
+    }
+
+    /// Returns the configured protected relay pairing URL, if relay is enabled.
+    pub fn relay_pairing_url(&self) -> Option<String> {
+        self.relay_pairing_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets or clears the protected relay pairing URL used when composing pairing `InviteLinks`.
+    pub fn set_relay_pairing_url(&self, url: Option<String>) {
+        *self
+            .relay_pairing_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = url;
+    }
+
     /// Starts any deferred global non-recursive `.git` root watchers inside the active runtime.
     pub fn start_git_root_watchers(&self) {
         self.git_root_watcher.ensure_started();
@@ -163,6 +230,55 @@ impl SharedDaemonState {
         self.forge_registry = forge_registry;
         self
     }
+
+    /// Replaces the default [`NetworkTunnelService`] (e.g. to inject deterministic DNS/limits in tests).
+    pub fn with_network_tunnel(mut self, network_tunnel: Arc<NetworkTunnelService>) -> Self {
+        self.network_tunnel = network_tunnel;
+        self
+    }
+
+    /// Replaces the default [`HubRelationshipController`] (e.g. with a custom retry policy in tests).
+    pub fn with_hub_controller(mut self, hub: Arc<HubRelationshipController>) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    /// Replaces the default [`ConnectedHostsService`] (e.g. with custom channel limits or backoff in tests).
+    pub fn with_connected_hosts(mut self, connected_hosts: Arc<ConnectedHostsService>) -> Self {
+        self.connected_hosts = connected_hosts;
+        self
+    }
+
+    /// Injects an explicit [`RelayController`] (e.g. with a deterministic Noise keypair in tests).
+    pub fn with_relay_controller(self, relay: Arc<RelayController>) -> Self {
+        *self.relay.lock().unwrap_or_else(|e| e.into_inner()) = Some(relay);
+        self
+    }
+
+    /// Returns the opt-in [`RelayController`], initializing it lazily without connecting.
+    pub fn relay_controller(self: &Arc<Self>) -> Result<Arc<RelayController>, RelayError> {
+        let mut guard = self.relay.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+        let controller = Arc::new(RelayController::new(
+            self.lyrel_home.clone(),
+            Arc::clone(self),
+        )?);
+        *guard = Some(Arc::clone(&controller));
+        Ok(controller)
+    }
+
+    /// Attaches [`DaemonHubSessionHandler`] to the **Hub** controller so inbound execution RPCs
+    /// received over the direct outbound Hub WebSocket execute against this daemon state.
+    pub fn attach_hub_session_handler(self: &Arc<Self>) {
+        let handler = Arc::new(DaemonHubSessionHandler::new(
+            Arc::clone(self),
+            Arc::clone(&self.hub_executions),
+        ));
+        self.hub.set_session_handler(handler);
+    }
+
     /// Initializes daemon services, executing `workspace-labels` 2PC recovery BEFORE publishing
     /// any directory/workspace state. Fails closed with `workspace_label_storage_uncertain` on
     /// corrupt or uncertain transaction files.
@@ -331,7 +447,21 @@ impl SharedDaemonState {
         ));
         let terminals = TerminalService::initialize(TerminalServiceConfig::new(lyrel_home.clone()));
         let forge_registry = Arc::new(ForgeRegistry::default());
-        let auto_archive = Arc::new(AutoArchiveCoordinator::new(lyrel_home));
+        let hub_cli_auth = Arc::new(HubCliAuthStore::new(lyrel_home.clone()));
+        let hub_executions = Arc::new(HubExecutionRegistry::new());
+        let hub = Arc::new(HubRelationshipController::new(HubControllerOptions {
+            lyrel_home: lyrel_home.clone(),
+            hostname: std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "lyrel-host".to_owned()),
+            server_id: access.server_id().to_owned(),
+            daemon_key_fingerprint: daemon_public_key_fingerprint(
+                access.daemon_public_key_b64().as_bytes(),
+            ),
+            remote: Arc::new(DirectHubRemote::default()),
+            retry_policy: HubRetryPolicy::default(),
+        }));
+        let auto_archive = Arc::new(AutoArchiveCoordinator::new(lyrel_home.clone()));
         let git_runtime_store = Arc::new(WorkspaceGitRuntimeStore::new());
         if let Ok(active_ws) = workspaces.list(true, false) {
             for ws in active_ws {
@@ -350,6 +480,26 @@ impl SharedDaemonState {
             .collect();
         git_root_watcher.sync_projects(&persisted_projects);
 
+        let revocation = Arc::new(RevocationBus::new());
+        access.attach_revocation_bus(Arc::clone(&revocation));
+        let network_tunnel =
+            NetworkTunnelService::new(Arc::clone(&revocation), NetworkTunnelConfig::default());
+        let agent_subscriptions = Arc::new(AgentSubscriptionStore::new(Arc::clone(&database)));
+        let connected_hosts_label = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "lyrel-host".to_owned());
+        let connected_hosts = Arc::new(ConnectedHostsService::initialize(
+            lyrel_home.clone(),
+            access.server_id().to_owned(),
+            connected_hosts_label,
+            access.daemon_key_seed(),
+            access.daemon_public_key_b64().to_owned(),
+            Arc::clone(&revocation),
+            Arc::clone(&agent_subscriptions),
+            daemon_shutdown.clone(),
+            ConnectedHostsConfig::default(),
+        ));
+
         let diff_service = Arc::new(DiffService::with_observer(
             DiffServiceConfig::default(),
             Arc::clone(&file_observer),
@@ -359,6 +509,10 @@ impl SharedDaemonState {
             database,
             access,
             active_sessions,
+            revocation,
+            network_tunnel,
+            agent_subscriptions,
+            connected_hosts,
             delivery,
             projects,
             workspaces,
@@ -384,7 +538,14 @@ impl SharedDaemonState {
             diff_service,
             forge_registry,
             auto_archive,
+            hub_cli_auth,
+            hub,
+            hub_executions,
             daemon_shutdown,
+            lyrel_home,
+            relay: Mutex::new(None),
+            advertised_direct_endpoint: Mutex::new(None),
+            relay_pairing_url: Mutex::new(None),
         })
     }
 }
@@ -451,7 +612,13 @@ impl DaemonHttpServer {
             "http://127.0.0.1:{}/api/terminal-activity",
             local_addr.port()
         ));
+        state.set_advertised_direct_endpoint(Some(DirectEndpoint {
+            host_port: local_addr.to_string(),
+            use_tls: false,
+        }));
         state.start_git_root_watchers();
+        state.network_tunnel.ensure_revocation_watcher_started();
+        state.connected_hosts.start_background_tasks();
         let shutdown = CancellationToken::new();
         let daemon_shutdown = state.daemon_shutdown.clone();
         let ctx = AppContext {
@@ -517,8 +684,12 @@ fn build_router(ctx: AppContext) -> Router {
         )
         // Small-file upload goes through step ⑤ Bearer auth when configured.
         .route("/api/files/upload", post(file_upload_handler))
-        // ④ /ws WebSocket upgrade.
+        // ④ /ws WebSocket upgrade and dedicated /ws/tunnel binary tunnel upgrade.
         .route("/ws", get(ws_upgrade_handler))
+        .route(
+            NETWORK_TUNNEL_WS_PATH,
+            get(network_tunnel_ws_upgrade_handler),
+        )
         // ⑤ /healthz, Bearer auth / CORS, and static resource fallback.
         .route("/healthz", get(healthz_handler))
         .fallback(any(step5_bearer_cors_static_handler))
@@ -1094,6 +1265,41 @@ async fn ws_upgrade_handler(
         .max_frame_size(timing.max_message_bytes)
         .on_upgrade(move |socket| async move {
             handle_ws_connection(socket, state, timing, shutdown, AccessTransport::Direct).await;
+        })
+}
+
+async fn network_tunnel_ws_upgrade_handler(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_origin_allowed_with_scheme(
+            origin,
+            host,
+            forwarded_proto,
+            &ctx.config.allowed_origins,
+        )
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin not allowed",
+        );
+    }
+
+    let service = Arc::clone(&ctx.state.network_tunnel);
+    let max_msg = ctx.config.ws_timing.max_message_bytes;
+    let shutdown = ctx.shutdown.clone();
+
+    ws.max_message_size(max_msg)
+        .max_frame_size(max_msg)
+        .on_upgrade(move |socket| async move {
+            handle_tunnel_ws_connection(socket, service, shutdown).await;
         })
 }
 

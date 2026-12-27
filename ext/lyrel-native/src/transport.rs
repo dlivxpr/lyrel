@@ -3,13 +3,20 @@
 //! `10s` top-level keepalive `ping`, Ed25519 challenge-response handshake, and strict failure
 //! semantics (`RPC_TIMEOUT` vs `DAEMON_CONNECTION_LOST` with `outcome: "unknown"`).
 
+use lyrel_protocol::close_codes::RelayClientCloseCode;
+use lyrel_protocol::invite_links::{
+    ParsedPairingLink, RelayRole, build_relay_websocket_url, parse_pairing_link,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(not(target_arch = "wasm32"))]
 use serde_json::Value;
 
+#[cfg(target_arch = "wasm32")]
 use crate::error::feature_unavailable_error;
+use crate::error::{CODE_AUTH_REJECTED, CODE_INVALID_ARGUMENT, coded_error, relay_close_error};
+use crate::secure_store::decode_noise_public_key_b64;
 
-/// Transport candidate kinds supported or reserved by the client dispatcher.
+/// Transport candidate kinds supported by the client dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TransportKind {
@@ -17,18 +24,151 @@ pub enum TransportKind {
     LocalIpc,
     /// Direct TCP/WebSocket connection (`ws://` or `wss://`).
     DirectWs,
-    /// Reserved candidate slot for Noise `NK` Relay transport (Slice 4).
+    /// Noise `NK` protected Relay transport (`paseo-relay-e2ee/1`).
     Relay,
-    /// Reserved candidate slot for SSH tunnel transport (Slice 4).
+    /// Local SSH port-forwarding tunnel (`shell: false`, native targets only).
     SshTunnel,
-    /// Reserved candidate slot for routed Connected Host transport (`0x30`, Slice 4).
+    /// Multiplexed Connected Host transport over parent physical link (`0x30` binary routing).
     ConnectedHost,
 }
 
-/// Checks whether `kind` is active on the current target in Slice 1.
+/// Parsed and security-validated Relay connection target (`security=protected` mandatory).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParsedRelayTarget {
+    /// Authoritative Daemon `serverId`.
+    pub server_id: String,
+    /// Base64-encoded Daemon Noise X25519 static public key.
+    pub daemon_public_key_b64: String,
+    /// Resolved Relay WebSocket rendezvous URL (`ws://` or `wss://`).
+    pub ws_url: String,
+    /// Mandatory minimum security mode (always `"protected"`).
+    pub minimum_security_mode: String,
+    /// Optional password parsed from the URI (redacted in `Debug`).
+    pub password: Option<String>,
+    /// Optional single-use invite token parsed from the offer/URI (redacted in `Debug`).
+    pub invite: Option<String>,
+}
+
+impl std::fmt::Debug for ParsedRelayTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedRelayTarget")
+            .field("server_id", &self.server_id)
+            .field("daemon_public_key_b64", &self.daemon_public_key_b64)
+            .field("ws_url", &self.ws_url)
+            .field("minimum_security_mode", &self.minimum_security_mode)
+            .field("has_password", &self.password.is_some())
+            .field("has_invite", &self.invite.is_some())
+            .finish()
+    }
+}
+
+/// Parses a `relay://` URI, `#connect=` deep link, or `#offer=` pairing link.
+///
+/// Always mandates `security=protected` and valid 32-byte Noise public key material,
+/// failing closed with browser-safe close code `4002` (`ProtectedHandshakeFailed`) on
+/// any downgrade attempt or malformed input without echoing passwords or invite tokens.
+pub fn parse_relay_target(raw: &str) -> Result<ParsedRelayTarget, String> {
+    let handshake_close = RelayClientCloseCode::ProtectedHandshakeFailed.code();
+    let parsed = parse_pairing_link(raw)
+        .map_err(|err| relay_close_error(CODE_AUTH_REJECTED, handshake_close, err.message))?;
+    let (offer, password) = match parsed {
+        ParsedPairingLink::Relay { offer, password } => (offer, password),
+        ParsedPairingLink::Offer { offer, .. } => (offer, None),
+        ParsedPairingLink::Direct(_) => {
+            return Err(relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_close,
+                "expected relay:// URI, #connect=, or #offer= link",
+            ));
+        }
+    };
+
+    let daemon_public_key_b64 = offer.daemon_public_key_b64().to_owned();
+    decode_noise_public_key_b64(&daemon_public_key_b64).map_err(|_| {
+        relay_close_error(
+            CODE_AUTH_REJECTED,
+            handshake_close,
+            "invalid daemon Noise public key in relay offer",
+        )
+    })?;
+
+    let use_tls = offer.use_tls().unwrap_or(false);
+    let ws_url = build_relay_websocket_url(
+        offer.endpoint(),
+        use_tls,
+        offer.server_id(),
+        offer.route_id(),
+        RelayRole::Client,
+        None,
+        Some("2"),
+    )
+    .map_err(|err| relay_close_error(CODE_AUTH_REJECTED, handshake_close, err.message))?;
+
+    Ok(ParsedRelayTarget {
+        server_id: offer.server_id().to_owned(),
+        daemon_public_key_b64,
+        ws_url,
+        minimum_security_mode: "protected".to_owned(),
+        password,
+        invite: offer.invite().map(ToOwned::to_owned),
+    })
+}
+
+/// Parsed `connected://<parent_host_id>/<target_server_id>` route target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedConnectedHostTarget {
+    /// Already-connected parent Host ID carrying the physical link.
+    pub parent_host_id: String,
+    /// Remote Daemon `serverId` advertised by the parent's `hosts.list`.
+    pub target_server_id: String,
+}
+
+/// Parses and validates `connected://<parent_host_id>/<target_server_id>`.
+pub fn parse_connected_host_target(raw: &str) -> Result<ParsedConnectedHostTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "connected host target must not be empty or contain control characters",
+            false,
+        ));
+    }
+    let Some(rest) = trimmed.strip_prefix("connected://") else {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "connected host target must start with connected://",
+            false,
+        ));
+    };
+    let Some((parent_host_id, target_server_id)) = rest.split_once('/') else {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "connected host target must be connected://<parentHostId>/<targetServerId>",
+            false,
+        ));
+    };
+    if parent_host_id.is_empty()
+        || target_server_id.is_empty()
+        || target_server_id.contains('/')
+        || parent_host_id == ".."
+        || target_server_id == ".."
+    {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "invalid parentHostId or targetServerId in connected:// target",
+            false,
+        ));
+    }
+    Ok(ParsedConnectedHostTarget {
+        parent_host_id: parent_host_id.to_owned(),
+        target_server_id: target_server_id.to_owned(),
+    })
+}
+
+/// Checks whether `kind` is active on the current target platform.
 pub fn validate_transport_slot(kind: TransportKind) -> Result<(), String> {
     match kind {
-        TransportKind::DirectWs => Ok(()),
+        TransportKind::DirectWs | TransportKind::Relay | TransportKind::ConnectedHost => Ok(()),
         TransportKind::LocalIpc => {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -42,18 +182,19 @@ pub fn validate_transport_slot(kind: TransportKind) -> Result<(), String> {
                 ))
             }
         }
-        TransportKind::Relay => Err(feature_unavailable_error(
-            "Transport.Relay",
-            "Relay candidate slot is reserved for Slice 4",
-        )),
-        TransportKind::SshTunnel => Err(feature_unavailable_error(
-            "Transport.SshTunnel",
-            "SSH tunnel candidate slot is reserved for Slice 4",
-        )),
-        TransportKind::ConnectedHost => Err(feature_unavailable_error(
-            "Transport.ConnectedHost",
-            "Connected Host candidate slot is reserved for Slice 4",
-        )),
+        TransportKind::SshTunnel => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Ok(())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Err(feature_unavailable_error(
+                    "Transport.SshTunnel",
+                    "SSH tunnel transport is unavailable on web",
+                ))
+            }
+        }
     }
 }
 
@@ -134,11 +275,21 @@ pub mod native_ws {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
+    use lyrel_crypto::noise::NoiseKeyPair;
+    use lyrel_crypto::secure_channel::{
+        ClientHandshake, DecodedApplicationFrame, NegotiatedParams, ProtectedChannel,
+        ProtectedWireFrame,
+    };
     use lyrel_protocol::binary::diff::DiffOpcode;
+    use lyrel_protocol::binary::host_route::{
+        HOST_ROUTE_OPCODE, decode_host_route_frame, encode_host_route_frame,
+    };
     use lyrel_protocol::binary::terminal::{
         TerminalResizeIntent, TerminalStreamOpcode, decode_terminal_stream_frame,
     };
+    use lyrel_protocol::close_codes::RelayClientCloseCode;
     use lyrel_protocol::envelope::{WsOutboundEnvelope, decode_outbound_envelope};
     use lyrel_protocol::frame_transport::{
         DeflateRawCodec, FRAME_TRANSPORT_OPCODE, FrameTransport, FrameTransportConfig,
@@ -149,15 +300,20 @@ pub mod native_ws {
     use tokio::sync::{mpsc, oneshot};
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
+    use super::parse_relay_target;
     use crate::diff_assembler::{DiffSlotMeta, DiffStreamAssembler, DiffStreamEventDto};
-    use crate::error::{CODE_AUTH_REJECTED, coded_error, connection_lost_error, daemon_rpc_error};
+    use crate::error::{
+        CODE_AUTH_REJECTED, coded_error, connection_lost_error, daemon_rpc_error, relay_close_error,
+    };
     use crate::file_transfer_client::encode_upload_frames;
     use crate::keepalive::{
         ClockSample, DualWindowProbe, InFlightFailureAction, ProbeOutcome,
         WS_KEEPALIVE_PING_INTERVAL, classify_connection_loss, classify_rpc_timeout,
     };
-    use crate::secure_store::SecureStoreManager;
+    use crate::secure_store::{SecureStoreManager, decode_noise_public_key_b64};
     use crate::terminal_bridge::{
         TerminalSlotBridge, TerminalStreamEventDto, encode_input_frame, encode_resize_frame,
     };
@@ -211,12 +367,32 @@ pub mod native_ws {
         pub server_info: Value,
     }
 
-    /// Live handle to one authenticated WebSocket connection.
+    /// Inbound event forwarded from a parent physical link into a routed virtual channel.
+    #[derive(Debug, Clone)]
+    pub enum RoutedInbound {
+        /// Decoded JSON text frame carried inside `hosts.route.frame` (`binary: false`).
+        Text(String),
+        /// Zero-copy binary payload decoded from a `0x30` `host-route` frame.
+        Binary(Bytes),
+        /// Route closed cleanly or due to parent physical link loss.
+        Closed {
+            /// Stable close code (`host_offline`, `resource_limit`, `permission_denied`, etc.).
+            code: String,
+            /// Human-readable close message.
+            message: String,
+        },
+    }
+
+    type RouteMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<RoutedInbound>>>>;
+
+    /// Live handle to one authenticated WebSocket (or routed virtual) connection.
     #[derive(Clone)]
     pub struct WsConnectionHandle {
         server_id: String,
+        is_routed: bool,
         outbound_tx: mpsc::UnboundedSender<WsMessage>,
         pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
+        routes: RouteMap,
         terminal_bridge: Arc<Mutex<TerminalSlotBridge>>,
         diff_assembler: Arc<Mutex<DiffStreamAssembler>>,
         pending_diff_cwd: Arc<Mutex<HashMap<String, String>>>,
@@ -231,6 +407,43 @@ pub mod native_ws {
         /// Returns the daemon `server_id` learned during `server_info`.
         pub fn server_id(&self) -> &str {
             &self.server_id
+        }
+
+        /// Returns `true` when this connection is already multiplexed over a parent `Host`.
+        pub fn is_routed(&self) -> bool {
+            self.is_routed
+        }
+
+        /// Sends a raw binary frame directly onto this physical connection (used for `0x30` routing).
+        pub fn send_raw_binary(&self, bytes: Bytes) -> Result<(), String> {
+            if !self.is_alive() {
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    None,
+                    "connection is closed",
+                ));
+            }
+            self.outbound_tx
+                .send(WsMessage::Binary(bytes))
+                .map_err(|_| {
+                    connection_lost_error(&self.server_id, None, "outbound channel closed")
+                })
+        }
+
+        /// Registers an inbound routed virtual channel sender keyed by `route_id`.
+        pub fn register_route(&self, route_id: String, tx: mpsc::UnboundedSender<RoutedInbound>) {
+            self.routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(route_id, tx);
+        }
+
+        /// Removes a routed virtual channel registration.
+        pub fn unregister_route(&self, route_id: &str) {
+            self.routes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(route_id);
         }
 
         /// Returns whether the physical WebSocket connection is still open.
@@ -600,6 +813,420 @@ pub mod native_ws {
         }
     }
 
+    async fn send_close_frame<S>(sink: &mut S, code: u16, reason: &str)
+    where
+        S: futures_util::Sink<WsMessage> + Unpin,
+    {
+        let cf = CloseFrame {
+            code: CloseCode::from(code),
+            reason: reason.to_owned().into(),
+        };
+        let _ = sink.send(WsMessage::Close(Some(cf))).await;
+        let _ = sink.close().await;
+    }
+
+    fn encrypt_outbound_ws(ch: &mut ProtectedChannel, msg: WsMessage) -> Result<WsMessage, String> {
+        match msg {
+            WsMessage::Text(text) => ch
+                .encrypt_text(&text)
+                .map(|wire| match wire {
+                    ProtectedWireFrame::Binary(b) => WsMessage::Binary(b.into()),
+                    ProtectedWireFrame::Base64Text(t) => WsMessage::Text(t.into()),
+                })
+                .map_err(|err| err.message().to_owned()),
+            WsMessage::Binary(bytes) => ch
+                .encrypt_binary(&bytes)
+                .map(|wire| match wire {
+                    ProtectedWireFrame::Binary(b) => WsMessage::Binary(b.into()),
+                    ProtectedWireFrame::Base64Text(t) => WsMessage::Text(t.into()),
+                })
+                .map_err(|err| err.message().to_owned()),
+            other => Ok(other),
+        }
+    }
+
+    fn decrypt_inbound_ws(
+        ch: &mut ProtectedChannel,
+        msg: WsMessage,
+    ) -> Result<Option<TransportFrame>, (u16, String)> {
+        let record_code = RelayClientCloseCode::ProtectedRecordFailed.code();
+        let wire = match msg {
+            WsMessage::Binary(bytes) => ProtectedWireFrame::Binary(bytes.to_vec()),
+            WsMessage::Text(text) => ProtectedWireFrame::Base64Text(text.to_string()),
+            _ => return Ok(None),
+        };
+        match ch.decrypt_frame(&wire) {
+            Ok(DecodedApplicationFrame::Text(text)) => Ok(Some(TransportFrame::Text(text))),
+            Ok(DecodedApplicationFrame::Binary(bytes)) => {
+                Ok(Some(TransportFrame::Binary(bytes.into())))
+            }
+            Err(err) => Err((record_code, err.message().to_owned())),
+        }
+    }
+
+    /// Connects to a Relay rendezvous endpoint using mandatory Noise `NK` protected security
+    /// (`paseo-relay-e2ee/1`), verifies and persists the per-Daemon `minimumSecurityMode: "protected"`
+    /// pin in `SecureStore`, and reuses the shared `WsConnectionHandle` lifecycle (10s keepalive,
+    /// dual 5s resume probe, `FrameTransport`).
+    pub async fn connect_relay_ws(
+        host_id: &str,
+        relay_uri: &str,
+        client_id: &str,
+        password_override: Option<String>,
+        secure_store: &SecureStoreManager,
+        event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    ) -> Result<(WsConnectionHandle, AdmittedSessionInfo), String> {
+        let handshake_code = RelayClientCloseCode::ProtectedHandshakeFailed.code();
+        let target = parse_relay_target(relay_uri)?;
+        let remote_static = decode_noise_public_key_b64(&target.daemon_public_key_b64)
+            .map_err(|err| relay_close_error(CODE_AUTH_REJECTED, handshake_code, err))?;
+
+        // Enforce persisted per-Daemon public-key pin BEFORE dialing.
+        // Rejection NEVER deletes existing admitted keys or pins.
+        secure_store
+            .verify_daemon_security_pin(
+                &target.server_id,
+                &target.daemon_public_key_b64,
+                Some(&target.minimum_security_mode),
+            )
+            .map_err(|err| {
+                let _ = secure_store.mark_connection_rejected(host_id, "daemon_pin_mismatch");
+                relay_close_error(CODE_AUTH_REJECTED, handshake_code, err)
+            })?;
+
+        let (mut ws, _) = connect_async(&target.ws_url).await.map_err(|err| {
+            // Never log credentials or query secrets; `target.ws_url` carries only slot/role/v.
+            relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_code,
+                format!("Relay WebSocket connect failed: {err}"),
+            )
+        })?;
+
+        // Initiate Noise NK handshake with binaryCiphertext negotiation inside encrypted 2B params.
+        let mut eph_bytes = [0u8; 32];
+        getrandom::fill(&mut eph_bytes).map_err(|err| {
+            relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_code,
+                format!("CSPRNG failed: {err}"),
+            )
+        })?;
+        let eph = NoiseKeyPair::from_secret_bytes(eph_bytes);
+        let (handshake, hello_json) = ClientHandshake::start(
+            remote_static,
+            eph,
+            NegotiatedParams {
+                binary_ciphertext: true,
+            },
+        )
+        .map_err(|err| relay_close_error(CODE_AUTH_REJECTED, handshake_code, err.message()))?;
+
+        if let Err(err) = ws.send(WsMessage::Text(hello_json.into())).await {
+            send_close_frame(&mut ws, handshake_code, "Failed to send e2ee_hello").await;
+            return Err(relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_code,
+                format!("failed to send e2ee_hello: {err}"),
+            ));
+        }
+
+        // Wait strictly for protected `e2ee_ready`. Any non-protected/downgraded frame closes 4002.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let ready_text = loop {
+            let next = tokio::time::timeout_at(deadline, ws.next()).await;
+            match next {
+                Ok(Some(Ok(WsMessage::Text(text)))) => break text.to_string(),
+                Ok(Some(Ok(WsMessage::Ping(p)))) => {
+                    let _ = ws.send(WsMessage::Pong(p)).await;
+                }
+                Ok(Some(Ok(WsMessage::Pong(_)))) => continue,
+                Ok(Some(Ok(WsMessage::Close(cf)))) => {
+                    let detail = cf
+                        .map(|c| format!("{} {}", c.code, c.reason))
+                        .unwrap_or_else(|| "closed".to_owned());
+                    let _ = secure_store.mark_connection_rejected(host_id, &detail);
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        format!("relay closed during protected handshake: {detail}"),
+                    ));
+                }
+                Ok(Some(Ok(_))) => {
+                    send_close_frame(&mut ws, handshake_code, "Expected protected e2ee_ready")
+                        .await;
+                    let _ = secure_store
+                        .mark_connection_rejected(host_id, "unexpected_handshake_frame");
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        "expected protected e2ee_ready text frame",
+                    ));
+                }
+                Ok(Some(Err(err))) => {
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        format!("relay socket error during handshake: {err}"),
+                    ));
+                }
+                Ok(None) => {
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        "relay closed before e2ee_ready",
+                    ));
+                }
+                Err(_) => {
+                    send_close_frame(&mut ws, handshake_code, "Protected handshake timed out")
+                        .await;
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        "protected handshake timed out waiting for e2ee_ready",
+                    ));
+                }
+            }
+        };
+
+        let mut channel = match handshake.accept_ready(&ready_text) {
+            Ok(ch) => ch,
+            Err(err) => {
+                send_close_frame(&mut ws, handshake_code, err.message()).await;
+                let _ =
+                    secure_store.mark_connection_rejected(host_id, "protected_handshake_failed");
+                return Err(relay_close_error(
+                    CODE_AUTH_REJECTED,
+                    handshake_code,
+                    err.message(),
+                ));
+            }
+        };
+
+        // Run application `hello` + optional Ed25519 challenge-response strictly inside ProtectedChannel.
+        let existing_pk = secure_store.public_key(host_id)?;
+        let effective_pw = password_override.or(target.password);
+        let mut hello = json!({
+            "type": "hello",
+            "protocolVersion": WS_PROTOCOL_VERSION,
+            "clientId": client_id,
+            "clientType": "browser",
+            "capabilities": {
+                "owned_subscriptions": true,
+                "evolvable_hello_rejection": true,
+                "binary_chunking_v1": true,
+                "terminal_chunked_replay": true,
+            }
+        });
+        if let Some(pk) = existing_pk {
+            hello["device"] = json!({
+                "alg": "ed25519",
+                "publicKeyB64": pk,
+                "label": "Lyrel NSH Client",
+            });
+        }
+        if let Some(pw) = effective_pw {
+            hello["auth"] = json!({
+                "kind": "password",
+                "password": pw,
+            });
+        }
+        if let Some(inv) = target.invite {
+            hello["invite"] = Value::String(inv);
+        }
+
+        let record_code = RelayClientCloseCode::ProtectedRecordFailed.code();
+        let enc_hello =
+            encrypt_outbound_ws(&mut channel, WsMessage::Text(hello.to_string().into())).map_err(
+                |err| {
+                    channel.close();
+                    relay_close_error(CODE_AUTH_REJECTED, record_code, err)
+                },
+            )?;
+        if let Err(err) = ws.send(enc_hello).await {
+            channel.close();
+            return Err(relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_code,
+                format!("failed to send protected hello: {err}"),
+            ));
+        }
+
+        let mut admitted: Option<AdmittedSessionInfo> = None;
+        let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while admitted.is_none() {
+            let next = tokio::time::timeout_at(auth_deadline, ws.next())
+                .await
+                .map_err(|_| {
+                    channel.close();
+                    relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        "handshake timed out waiting for server_info",
+                    )
+                })?;
+            let Some(Ok(frame)) = next else {
+                channel.close();
+                return Err(relay_close_error(
+                    CODE_AUTH_REJECTED,
+                    handshake_code,
+                    "relay socket closed during session admission",
+                ));
+            };
+            match frame {
+                WsMessage::Close(cf) => {
+                    channel.close();
+                    let msg = cf
+                        .map(|c| format!("{} {}", c.code, c.reason))
+                        .unwrap_or_else(|| "closed".to_owned());
+                    let _ = secure_store.mark_connection_rejected(host_id, &msg);
+                    return Err(relay_close_error(
+                        CODE_AUTH_REJECTED,
+                        handshake_code,
+                        format!("daemon rejected handshake: {msg}"),
+                    ));
+                }
+                WsMessage::Ping(p) => {
+                    let _ = ws.send(WsMessage::Pong(p)).await;
+                    continue;
+                }
+                WsMessage::Pong(_) => continue,
+                other => {
+                    let decrypted = match decrypt_inbound_ws(&mut channel, other) {
+                        Ok(Some(TransportFrame::Text(t))) => t,
+                        Ok(_) => continue,
+                        Err((code, msg)) => {
+                            channel.close();
+                            send_close_frame(&mut ws, code, &msg).await;
+                            return Err(relay_close_error(CODE_AUTH_REJECTED, code, msg));
+                        }
+                    };
+                    let envelope = decode_outbound_envelope(&decrypted).map_err(|err| {
+                        channel.close();
+                        format!("invalid protected handshake envelope: {err}")
+                    })?;
+                    match envelope {
+                        WsOutboundEnvelope::HelloChallenge(ch) => {
+                            let sig = secure_store.sign_challenge(
+                                host_id,
+                                ch.server_id.as_deref().unwrap_or(""),
+                                &ch.daemon_public_key_b64,
+                                &ch.nonce,
+                            )?;
+                            let proof = json!({
+                                "type": "hello.proof",
+                                "signatureB64": sig,
+                            });
+                            let enc_proof = encrypt_outbound_ws(
+                                &mut channel,
+                                WsMessage::Text(proof.to_string().into()),
+                            )
+                            .map_err(|err| {
+                                channel.close();
+                                relay_close_error(CODE_AUTH_REJECTED, record_code, err)
+                            })?;
+                            ws.send(enc_proof).await.map_err(|err| {
+                                channel.close();
+                                format!("failed to send protected hello.proof: {err}")
+                            })?;
+                        }
+                        WsOutboundEnvelope::HelloRejected(rej) => {
+                            channel.close();
+                            let _ = secure_store.mark_connection_rejected(host_id, &rej.reason);
+                            return Err(coded_error(
+                                CODE_AUTH_REJECTED,
+                                format!(
+                                    "hello rejected ({}): {}",
+                                    rej.reason,
+                                    rej.message.unwrap_or_default()
+                                ),
+                                false,
+                            ));
+                        }
+                        WsOutboundEnvelope::Session { message } => {
+                            let val: Value =
+                                serde_json::from_str(message.get()).map_err(|err| {
+                                    channel.close();
+                                    format!("invalid session handshake payload: {err}")
+                                })?;
+                            if let Some(info) = extract_server_info(&val) {
+                                admitted = Some(info);
+                            }
+                        }
+                        WsOutboundEnvelope::Pong => {}
+                    }
+                }
+            }
+        }
+
+        let info = admitted.ok_or_else(|| {
+            channel.close();
+            "missing server_info".to_owned()
+        })?;
+        if !info.server_id.is_empty() && info.server_id != target.server_id {
+            channel.close();
+            send_close_frame(&mut ws, handshake_code, "Relay serverId mismatch").await;
+            let _ = secure_store.mark_connection_rejected(host_id, "server_id_mismatch");
+            return Err(relay_close_error(
+                CODE_AUTH_REJECTED,
+                handshake_code,
+                "admitted serverId did not match pinned relay offer serverId",
+            ));
+        }
+
+        // Persist per-Daemon protected security pin ONLY after admission succeeds.
+        secure_store.pin_daemon_security(
+            &target.server_id,
+            &target.daemon_public_key_b64,
+            "protected",
+        )?;
+
+        Ok((
+            spawn_ws_handle(
+                host_id,
+                info.clone(),
+                ws,
+                Some(Arc::new(Mutex::new(channel))),
+                event_tx,
+            ),
+            info,
+        ))
+    }
+
+    fn extract_server_info(val: &Value) -> Option<AdmittedSessionInfo> {
+        if val.get("type").and_then(Value::as_str) == Some("status")
+            && val
+                .get("payload")
+                .and_then(|p| p.get("status"))
+                .and_then(Value::as_str)
+                == Some("server_info")
+        {
+            let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+            let server_id = payload
+                .get("serverId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let account_id = payload
+                .get("accountId")
+                .and_then(Value::as_str)
+                .unwrap_or("owner")
+                .to_owned();
+            let ownership = payload
+                .get("subscriptionOwnership")
+                .and_then(Value::as_str)
+                .unwrap_or("modern")
+                .to_owned();
+            return Some(AdmittedSessionInfo {
+                server_id,
+                account_id,
+                subscription_ownership: ownership,
+                server_info: payload,
+            });
+        }
+        None
+    }
+
     /// Connects to `ws_url`, completes the `hello` + optional Ed25519 challenge-response
     /// admission, spawns the `10s` keepalive ping & reader/writer tasks, and returns the handle.
     pub async fn connect_direct_ws(
@@ -607,6 +1234,29 @@ pub mod native_ws {
         ws_url: &str,
         client_id: &str,
         password: Option<String>,
+        secure_store: &SecureStoreManager,
+        event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    ) -> Result<(WsConnectionHandle, AdmittedSessionInfo), String> {
+        connect_direct_ws_with_invite(
+            host_id,
+            ws_url,
+            client_id,
+            password,
+            None,
+            secure_store,
+            event_tx,
+        )
+        .await
+    }
+
+    /// Connects to `ws_url` optionally presenting a single-use **Pairing invitation** token
+    /// in `hello.invite`.
+    pub async fn connect_direct_ws_with_invite(
+        host_id: &str,
+        ws_url: &str,
+        client_id: &str,
+        password: Option<String>,
+        invite: Option<String>,
         secure_store: &SecureStoreManager,
         event_tx: mpsc::UnboundedSender<ConnectionEvent>,
     ) -> Result<(WsConnectionHandle, AdmittedSessionInfo), String> {
@@ -636,9 +1286,12 @@ pub mod native_ws {
         }
         if let Some(pw) = password {
             hello["auth"] = json!({
-                "type": "password",
+                "kind": "password",
                 "password": pw,
             });
+        }
+        if let Some(tok) = invite {
+            hello["invite"] = Value::String(tok);
         }
 
         ws.send(WsMessage::Text(hello.to_string().into()))
@@ -704,35 +1357,8 @@ pub mod native_ws {
                 WsOutboundEnvelope::Session { message } => {
                     let val: Value = serde_json::from_str(message.get())
                         .map_err(|err| format!("invalid session handshake payload: {err}"))?;
-                    if val.get("type").and_then(Value::as_str) == Some("status")
-                        && val
-                            .get("payload")
-                            .and_then(|p| p.get("status"))
-                            .and_then(Value::as_str)
-                            == Some("server_info")
-                    {
-                        let payload = val.get("payload").cloned().unwrap_or(Value::Null);
-                        let server_id = payload
-                            .get("serverId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        let account_id = payload
-                            .get("accountId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("owner")
-                            .to_owned();
-                        let ownership = payload
-                            .get("subscriptionOwnership")
-                            .and_then(Value::as_str)
-                            .unwrap_or("modern")
-                            .to_owned();
-                        admitted = Some(AdmittedSessionInfo {
-                            server_id,
-                            account_id,
-                            subscription_ownership: ownership,
-                            server_info: payload,
-                        });
+                    if let Some(info) = extract_server_info(&val) {
+                        admitted = Some(info);
                     }
                 }
                 WsOutboundEnvelope::Pong => {}
@@ -740,10 +1366,606 @@ pub mod native_ws {
         }
 
         let info = admitted.ok_or_else(|| "missing server_info".to_owned())?;
-        let (mut ws_sink, mut ws_stream) = ws.split();
+        Ok((
+            spawn_ws_handle(host_id, info.clone(), ws, None, event_tx),
+            info,
+        ))
+    }
+
+    /// Opens a single-hop routed virtual session to `target_server_id` over an already
+    /// connected parent `Host` physical link using `hosts.route.open` and zero-copy `0x30`
+    /// binary framing.
+    ///
+    /// Rejects second-hop routing unconditionally with `unsupported_capability`.
+    pub async fn connect_routed_host(
+        host_id: &str,
+        parent: &WsConnectionHandle,
+        target_server_id: &str,
+        client_id: &str,
+        password: Option<String>,
+        secure_store: &SecureStoreManager,
+        event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    ) -> Result<(WsConnectionHandle, AdmittedSessionInfo), String> {
+        if parent.is_routed() {
+            return Err(coded_error(
+                "unsupported_capability",
+                "second-hop ConnectedHost routing is forbidden (single-hop only)",
+                false,
+            ));
+        }
+        if !parent.is_alive() {
+            return Err(connection_lost_error(
+                parent.server_id(),
+                None,
+                "parent physical link is not connected",
+            ));
+        }
+
+        let scope_id = format!("scope_{host_id}");
+        let open_resp = parent
+            .send_rpc(
+                json!({
+                    "type": "hosts.route.open.request",
+                    "serverId": target_server_id,
+                    "scopeId": scope_id,
+                }),
+                true,
+                Duration::from_secs(10),
+            )
+            .await?;
+        let route_id = open_resp
+            .get("payload")
+            .and_then(|p| p.get("routeId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "hosts.route.open.response missing routeId".to_owned())?
+            .to_owned();
+
+        let (route_in_tx, mut route_in_rx) = mpsc::unbounded_channel::<RoutedInbound>();
+        parent.register_route(route_id.clone(), route_in_tx);
+
+        // Build virtual hello frame forwarded inside `hosts.route.frame.request`.
+        let existing_pk = secure_store.public_key(host_id)?;
+        let mut hello = json!({
+            "type": "hello",
+            "protocolVersion": WS_PROTOCOL_VERSION,
+            "clientId": client_id,
+            "clientType": "browser",
+            "capabilities": {
+                "owned_subscriptions": true,
+                "evolvable_hello_rejection": true,
+                "binary_chunking_v1": true,
+                "terminal_chunked_replay": true,
+            }
+        });
+        if let Some(pk) = existing_pk {
+            hello["device"] = json!({
+                "alg": "ed25519",
+                "publicKeyB64": pk,
+                "label": "Lyrel NSH Client",
+            });
+        }
+        if let Some(pw) = password {
+            hello["auth"] = json!({
+                "kind": "password",
+                "password": pw,
+            });
+        }
+
+        let send_routed_text = |text: String| {
+            parent.send_session_notification(json!({
+                "type": "hosts.route.frame.request",
+                "routeId": route_id,
+                "data": text,
+                "binary": false,
+            }))
+        };
+        if let Err(err) = send_routed_text(hello.to_string()) {
+            parent.unregister_route(&route_id);
+            return Err(err);
+        }
+
+        let mut admitted: Option<AdmittedSessionInfo> = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while admitted.is_none() {
+            let next = tokio::time::timeout_at(deadline, route_in_rx.recv())
+                .await
+                .map_err(|_| {
+                    parent.unregister_route(&route_id);
+                    "routed handshake timed out waiting for server_info".to_owned()
+                })?;
+            let Some(inbound) = next else {
+                parent.unregister_route(&route_id);
+                return Err(connection_lost_error(
+                    target_server_id,
+                    None,
+                    "parent link closed during routed handshake",
+                ));
+            };
+            match inbound {
+                RoutedInbound::Closed { code, message } => {
+                    parent.unregister_route(&route_id);
+                    let _ = secure_store.mark_connection_rejected(host_id, &code);
+                    return Err(coded_error(
+                        CODE_AUTH_REJECTED,
+                        format!("routed host closed ({code}): {message}"),
+                        false,
+                    ));
+                }
+                RoutedInbound::Binary(_) => continue,
+                RoutedInbound::Text(text) => {
+                    let envelope = decode_outbound_envelope(&text)
+                        .map_err(|err| format!("invalid routed handshake envelope: {err}"))?;
+                    match envelope {
+                        WsOutboundEnvelope::HelloChallenge(ch) => {
+                            let sig = secure_store.sign_challenge(
+                                host_id,
+                                ch.server_id.as_deref().unwrap_or(""),
+                                &ch.daemon_public_key_b64,
+                                &ch.nonce,
+                            )?;
+                            let proof = json!({
+                                "type": "hello.proof",
+                                "signatureB64": sig,
+                            });
+                            if let Err(err) = send_routed_text(proof.to_string()) {
+                                parent.unregister_route(&route_id);
+                                return Err(err);
+                            }
+                        }
+                        WsOutboundEnvelope::HelloRejected(rej) => {
+                            parent.unregister_route(&route_id);
+                            let _ = secure_store.mark_connection_rejected(host_id, &rej.reason);
+                            return Err(coded_error(
+                                CODE_AUTH_REJECTED,
+                                format!(
+                                    "routed hello rejected ({}): {}",
+                                    rej.reason,
+                                    rej.message.unwrap_or_default()
+                                ),
+                                false,
+                            ));
+                        }
+                        WsOutboundEnvelope::Session { message } => {
+                            let val: Value =
+                                serde_json::from_str(message.get()).map_err(|err| {
+                                    format!("invalid routed session handshake payload: {err}")
+                                })?;
+                            if let Some(info) = extract_server_info(&val) {
+                                admitted = Some(info);
+                            }
+                        }
+                        WsOutboundEnvelope::Pong => {}
+                    }
+                }
+            }
+        }
+
+        let info = admitted.ok_or_else(|| {
+            parent.unregister_route(&route_id);
+            "missing routed server_info".to_owned()
+        })?;
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
+        let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
+        let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
+        let pending_diff_cwd: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let last_inbound_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
+        let probe = Arc::new(Mutex::new(DualWindowProbe::default()));
+
+        let writer_parent = parent.clone();
+        let writer_route_id = route_id.clone();
+        let writer_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut close_rx => break,
+                    maybe = out_rx.recv() => {
+                        let Some(msg) = maybe else { break };
+                        match msg {
+                            WsMessage::Text(text) => {
+                                let res = writer_parent.send_session_notification(json!({
+                                    "type": "hosts.route.frame.request",
+                                    "routeId": writer_route_id,
+                                    "data": text.to_string(),
+                                    "binary": false,
+                                }));
+                                if res.is_err() {
+                                    break;
+                                }
+                            }
+                            WsMessage::Binary(bytes) => {
+                                // Zero-copy 0x30 binary routing: NO base64, NO double compression!
+                                let Ok(framed) = encode_host_route_frame(&writer_route_id, &bytes) else {
+                                    break;
+                                };
+                                if writer_parent.send_raw_binary(framed).is_err() {
+                                    break;
+                                }
+                            }
+                            WsMessage::Close(_) => {
+                                let _ = writer_parent.send_session_notification(json!({
+                                    "type": "hosts.route.close.request",
+                                    "routeId": writer_route_id,
+                                }));
+                                break;
+                            }
+                            WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => {}
+                        }
+                    }
+                }
+            }
+            writer_alive.store(false, Ordering::Release);
+            writer_parent.unregister_route(&writer_route_id);
+        });
+
+        let reader_parent = parent.clone();
+        let reader_route_id = route_id;
+        let reader_pending = Arc::clone(&pending);
+        let reader_routes = Arc::clone(&routes);
+        let reader_bridge = Arc::clone(&terminal_bridge);
+        let reader_diff = Arc::clone(&diff_assembler);
+        let reader_pending_diff_cwd = Arc::clone(&pending_diff_cwd);
+        let reader_alive = Arc::clone(&alive);
+        let reader_last = Arc::clone(&last_inbound_ms);
+        let reader_probe = Arc::clone(&probe);
+        let reader_server_id = info.server_id.clone();
+        tokio::spawn(async move {
+            let mut frame_transport = FrameTransport::new(
+                FrameTransportConfig::default(),
+                Some(Box::new(DeflateRawCodec)),
+            )
+            .ok();
+            let mut disconnect_reason = "parent link disconnected".to_owned();
+            while let Some(inbound) = route_in_rx.recv().await {
+                let raw = match inbound {
+                    RoutedInbound::Text(t) => TransportFrame::Text(t),
+                    RoutedInbound::Binary(b) => TransportFrame::Binary(b),
+                    RoutedInbound::Closed { code, message } => {
+                        disconnect_reason = format!("route closed ({code}): {message}");
+                        break;
+                    }
+                };
+                reader_last.store(now_epoch_ms(), Ordering::Release);
+                reader_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_inbound_activity();
+                if let Err(err) = dispatch_logical_frame(
+                    raw,
+                    &mut frame_transport,
+                    &reader_pending,
+                    &reader_routes,
+                    &reader_bridge,
+                    &reader_diff,
+                    &reader_pending_diff_cwd,
+                    &reader_server_id,
+                    &event_tx,
+                ) {
+                    disconnect_reason = err;
+                    break;
+                }
+            }
+            reader_parent.unregister_route(&reader_route_id);
+            finalize_disconnected(
+                &reader_alive,
+                &reader_pending,
+                &reader_routes,
+                &reader_bridge,
+                &reader_diff,
+                &reader_pending_diff_cwd,
+                &reader_server_id,
+                disconnect_reason,
+                &event_tx,
+            );
+        });
+
+        Ok((
+            WsConnectionHandle {
+                server_id: info.server_id.clone(),
+                is_routed: true,
+                outbound_tx: out_tx,
+                pending,
+                routes,
+                terminal_bridge,
+                diff_assembler,
+                pending_diff_cwd,
+                alive,
+                last_inbound_ms,
+                req_seq: Arc::new(AtomicU64::new(1)),
+                probe,
+                close_tx: Arc::new(Mutex::new(Some(close_tx))),
+            },
+            info,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_logical_frame(
+        raw: TransportFrame,
+        frame_transport: &mut Option<FrameTransport>,
+        pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
+        routes: &RouteMap,
+        bridge: &Arc<Mutex<TerminalSlotBridge>>,
+        diff: &Arc<Mutex<DiffStreamAssembler>>,
+        pending_diff_cwd: &Arc<Mutex<HashMap<String, String>>>,
+        server_id: &str,
+        event_tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    ) -> Result<(), String> {
+        let is_ft = matches!(
+            &raw,
+            TransportFrame::Binary(b) if b.first() == Some(&FRAME_TRANSPORT_OPCODE)
+        );
+        let logical = if is_ft {
+            let Some(ft) = frame_transport.as_mut() else {
+                return Ok(());
+            };
+            match ft.decode_inbound(raw) {
+                Ok(Some(done)) => done,
+                Ok(None) => return Ok(()),
+                Err(err) => return Err(format!("FrameTransport error: {err}")),
+            }
+        } else {
+            raw
+        };
+
+        if let TransportFrame::Text(text) = logical {
+            let Ok(env) = decode_outbound_envelope(&text) else {
+                return Ok(());
+            };
+            match env {
+                WsOutboundEnvelope::Pong => {
+                    let _ = event_tx.send(ConnectionEvent::PongReceived);
+                }
+                WsOutboundEnvelope::Session { message } => {
+                    let Ok(val) = serde_json::from_str::<Value>(message.get()) else {
+                        return Ok(());
+                    };
+                    let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+
+                    // Demux inbound `hosts.route.frame` / `hosts.route.closed` for virtual routes.
+                    if msg_type == "hosts.route.frame"
+                        && let Some(payload) = val.get("payload")
+                        && let Some(sub_id) = payload.get("subscriptionId").and_then(Value::as_str)
+                    {
+                        let sender = routes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(sub_id)
+                            .cloned();
+                        if let Some(tx) = sender {
+                            if payload.get("binary").and_then(Value::as_bool) == Some(true) {
+                                routes
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(sub_id);
+                                let _ = tx.send(RoutedInbound::Closed {
+                                    code: "protocol_error".to_owned(),
+                                    message: "binary route frames must use 0x30 opcode".to_owned(),
+                                });
+                            } else if let Some(data) = payload.get("data").and_then(Value::as_str) {
+                                let _ = tx.send(RoutedInbound::Text(data.to_owned()));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    if msg_type == "hosts.route.closed"
+                        && let Some(payload) = val.get("payload")
+                        && let Some(sub_id) = payload.get("subscriptionId").and_then(Value::as_str)
+                    {
+                        let removed = routes
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(sub_id);
+                        if let Some(tx) = removed {
+                            let code = payload
+                                .get("code")
+                                .and_then(Value::as_str)
+                                .unwrap_or("host_offline")
+                                .to_owned();
+                            let msg = payload
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("route closed")
+                                .to_owned();
+                            let _ = tx.send(RoutedInbound::Closed { code, message: msg });
+                            return Ok(());
+                        }
+                    }
+
+                    if msg_type == "subscribe_terminal_response"
+                        && let Some(payload) = val.get("payload")
+                        && let (Some(tid), Some(slot)) = (
+                            payload.get("terminalId").and_then(Value::as_str),
+                            payload.get("slot").and_then(Value::as_u64),
+                        )
+                        && slot > 0
+                        && slot <= u8::MAX as u64
+                    {
+                        bridge
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .register_slot(slot as u8, tid.to_owned());
+                    }
+                    let req_id = val
+                        .get("payload")
+                        .and_then(|p| p.get("requestId"))
+                        .and_then(Value::as_str)
+                        .or_else(|| val.get("requestId").and_then(Value::as_str));
+
+                    if (msg_type == "diff.subscribe.response"
+                        || msg_type == "subscribe_checkout_diff_response")
+                        && let Some(payload) = val.get("payload")
+                        && let Some(slot) = payload.get("slot").and_then(Value::as_u64)
+                        && slot <= u8::MAX as u64
+                    {
+                        let cwd = req_id
+                            .and_then(|rid| {
+                                pending_diff_cwd
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(rid)
+                            })
+                            .unwrap_or_default();
+                        let compare_key = payload
+                            .get("compareKey")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let subscription_id = payload
+                            .get("subscriptionId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        diff.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .register_slot(
+                                slot as u8,
+                                DiffSlotMeta {
+                                    server_id: server_id.to_owned(),
+                                    cwd,
+                                    compare_key,
+                                    subscription_id,
+                                },
+                            );
+                    }
+
+                    if let Some(rid) = req_id {
+                        let waiter = pending
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(rid);
+                        if let Some(pending_rpc) = waiter {
+                            if msg_type == "rpc_error" {
+                                let payload = val.get("payload").unwrap_or(&val);
+                                let code = payload.get("code").and_then(Value::as_str);
+                                let err_msg = payload
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("daemon RPC error");
+                                let _ = pending_rpc.tx.send(Err(daemon_rpc_error(
+                                    Some(server_id),
+                                    Some(rid),
+                                    code,
+                                    err_msg,
+                                )));
+                            } else {
+                                let _ = pending_rpc.tx.send(Ok(val));
+                            }
+                            return Ok(());
+                        }
+                    }
+                    let _ = event_tx.send(ConnectionEvent::SessionNotification(val));
+                }
+                _ => {}
+            }
+        } else if let TransportFrame::Binary(bytes) = logical
+            && let Some(&op_byte) = bytes.first()
+        {
+            if op_byte == HOST_ROUTE_OPCODE {
+                // Zero-copy 0x30 binary routing into matching virtual route.
+                if let Ok(decoded) = decode_host_route_frame(bytes) {
+                    let sender = routes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&decoded.route_id)
+                        .cloned();
+                    if let Some(tx) = sender {
+                        let _ = tx.send(RoutedInbound::Binary(decoded.payload));
+                    }
+                }
+            } else if TerminalStreamOpcode::from_byte(op_byte).is_some() {
+                if let Ok(frame) = decode_terminal_stream_frame(bytes) {
+                    let events = bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ingest_binary_frame(frame);
+                    for ev in events {
+                        let _ = event_tx.send(ConnectionEvent::TerminalStream(ev));
+                    }
+                }
+            } else if DiffOpcode::from_byte(op_byte).is_some()
+                && let Ok(Some(ev)) = diff
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .ingest_bytes(&bytes)
+            {
+                let _ = event_tx.send(ConnectionEvent::DiffStream(ev));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_disconnected(
+        alive: &Arc<AtomicBool>,
+        pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
+        routes: &RouteMap,
+        bridge: &Arc<Mutex<TerminalSlotBridge>>,
+        diff: &Arc<Mutex<DiffStreamAssembler>>,
+        pending_diff_cwd: &Arc<Mutex<HashMap<String, String>>>,
+        server_id: &str,
+        disconnect_reason: String,
+        event_tx: &mpsc::UnboundedSender<ConnectionEvent>,
+    ) {
+        bridge.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        diff.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        pending_diff_cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        alive.store(false, Ordering::Release);
+
+        // Cascade parent link drop to every multiplexed routed virtual channel.
+        let drained_routes: Vec<(String, mpsc::UnboundedSender<RoutedInbound>)> = {
+            let mut map = routes.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (_, tx) in drained_routes {
+            let _ = tx.send(RoutedInbound::Closed {
+                code: "host_offline".to_owned(),
+                message: disconnect_reason.clone(),
+            });
+        }
+
+        let drained: Vec<(String, PendingRpc)> = {
+            let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (rid, rpc) in drained {
+            let err =
+                match classify_connection_loss(server_id, &rid, rpc.idempotent, &disconnect_reason)
+                {
+                    InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                    | InFlightFailureAction::ConnectionLostIdempotent { error }
+                    | InFlightFailureAction::TimeoutKeepConnection { error } => error,
+                };
+            let _ = rpc.tx.send(Err(err));
+        }
+        let _ = event_tx.send(ConnectionEvent::Disconnected {
+            reason: disconnect_reason,
+        });
+    }
+
+    fn spawn_ws_handle(
+        host_id: &str,
+        info: AdmittedSessionInfo,
+        ws: tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        protected: Option<Arc<Mutex<ProtectedChannel>>>,
+        event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    ) -> WsConnectionHandle {
+        let (mut ws_sink, mut ws_stream) = ws.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
+        let (close_tx, mut close_rx) = oneshot::channel::<()>();
+        let (close_code_tx, mut close_code_rx) = oneshot::channel::<(u16, String)>();
+        let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
         let pending_diff_cwd: Arc<Mutex<HashMap<String, String>>> =
@@ -753,21 +1975,55 @@ pub mod native_ws {
         let probe = Arc::new(Mutex::new(DualWindowProbe::default()));
 
         let writer_alive = Arc::clone(&alive);
+        let writer_protected = protected.clone();
         tokio::spawn(async move {
+            let mut explicit_close: Option<(u16, String)> = None;
             loop {
                 tokio::select! {
+                    biased;
+                    code_msg = &mut close_code_rx => {
+                        if let Ok(pair) = code_msg {
+                            explicit_close = Some(pair);
+                        }
+                        break;
+                    }
                     _ = &mut close_rx => break,
                     maybe = out_rx.recv() => {
                         let Some(msg) = maybe else { break };
                         let is_close = matches!(msg, WsMessage::Close(_));
-                        if ws_sink.send(msg).await.is_err() || is_close {
+                        let wire_msg = if let Some(ref ch_arc) = writer_protected {
+                            let enc_res = {
+                                let mut ch = ch_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                encrypt_outbound_ws(&mut ch, msg)
+                            };
+                            match enc_res {
+                                Ok(m) => m,
+                                Err(err) => {
+                                    explicit_close = Some((
+                                        RelayClientCloseCode::ProtectedRecordFailed.code(),
+                                        err,
+                                    ));
+                                    break;
+                                }
+                            }
+                        } else {
+                            msg
+                        };
+                        if ws_sink.send(wire_msg).await.is_err() || is_close {
                             break;
                         }
                     }
                 }
             }
             writer_alive.store(false, Ordering::Release);
-            let _ = ws_sink.close().await;
+            if let Some(ref ch_arc) = writer_protected {
+                ch_arc.lock().unwrap_or_else(|e| e.into_inner()).close();
+            }
+            if let Some((code, reason)) = explicit_close {
+                send_close_frame(&mut ws_sink, code, &reason).await;
+            } else {
+                let _ = ws_sink.close().await;
+            }
         });
 
         let ping_tx = out_tx.clone();
@@ -790,6 +2046,7 @@ pub mod native_ws {
         });
 
         let reader_pending = Arc::clone(&pending);
+        let reader_routes = Arc::clone(&routes);
         let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_diff = Arc::clone(&diff_assembler);
         let reader_pending_diff_cwd = Arc::clone(&pending_diff_cwd);
@@ -797,6 +2054,7 @@ pub mod native_ws {
         let reader_last = Arc::clone(&last_inbound_ms);
         let reader_probe = Arc::clone(&probe);
         let reader_server_id = info.server_id.clone();
+        let reader_protected = protected;
         tokio::spawn(async move {
             let mut frame_transport = FrameTransport::new(
                 FrameTransportConfig::default(),
@@ -804,11 +2062,10 @@ pub mod native_ws {
             )
             .ok();
             let mut disconnect_reason = "socket closed".to_owned();
+            let mut close_code_tx = Some(close_code_tx);
 
             while let Some(item) = ws_stream.next().await {
                 let raw = match item {
-                    Ok(WsMessage::Text(t)) => TransportFrame::Text(t.to_string()),
-                    Ok(WsMessage::Binary(b)) => TransportFrame::Binary(b),
                     Ok(WsMessage::Close(cf)) => {
                         disconnect_reason = cf
                             .map(|c| format!("closed {} {}", c.code, c.reason))
@@ -824,6 +2081,31 @@ pub mod native_ws {
                         continue;
                     }
                     Ok(WsMessage::Frame(_)) => continue,
+                    Ok(other) => {
+                        if let Some(ref ch_arc) = reader_protected {
+                            let dec = {
+                                let mut ch = ch_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                decrypt_inbound_ws(&mut ch, other)
+                            };
+                            match dec {
+                                Ok(Some(f)) => f,
+                                Ok(None) => continue,
+                                Err((code, msg)) => {
+                                    disconnect_reason = format!("close {code}: {msg}");
+                                    if let Some(tx) = close_code_tx.take() {
+                                        let _ = tx.send((code, msg));
+                                    }
+                                    break;
+                                }
+                            }
+                        } else {
+                            match other {
+                                WsMessage::Text(t) => TransportFrame::Text(t.to_string()),
+                                WsMessage::Binary(b) => TransportFrame::Binary(b),
+                                _ => continue,
+                            }
+                        }
+                    }
                     Err(err) => {
                         disconnect_reason = format!("socket error: {err}");
                         break;
@@ -836,192 +2118,41 @@ pub mod native_ws {
                     .unwrap_or_else(|e| e.into_inner())
                     .on_inbound_activity();
 
-                let is_ft = matches!(
-                    &raw,
-                    TransportFrame::Binary(b) if b.first() == Some(&FRAME_TRANSPORT_OPCODE)
-                );
-                let logical = if is_ft {
-                    let Some(ft) = frame_transport.as_mut() else {
-                        continue;
-                    };
-                    match ft.decode_inbound(raw) {
-                        Ok(Some(done)) => done,
-                        Ok(None) => continue,
-                        Err(err) => {
-                            disconnect_reason = format!("FrameTransport error: {err}");
-                            break;
-                        }
-                    }
-                } else {
-                    raw
-                };
-
-                if let TransportFrame::Text(text) = logical {
-                    let Ok(env) = decode_outbound_envelope(&text) else {
-                        continue;
-                    };
-                    match env {
-                        WsOutboundEnvelope::Pong => {
-                            let _ = event_tx.send(ConnectionEvent::PongReceived);
-                        }
-                        WsOutboundEnvelope::Session { message } => {
-                            let Ok(val) = serde_json::from_str::<Value>(message.get()) else {
-                                continue;
-                            };
-                            let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                            // Atomically register terminal binary slot BEFORE resolving the RPC
-                            // waiter so immediately following `ReplayBegin (0x06)` frames match.
-                            if msg_type == "subscribe_terminal_response"
-                                && let Some(payload) = val.get("payload")
-                                && let (Some(tid), Some(slot)) = (
-                                    payload.get("terminalId").and_then(Value::as_str),
-                                    payload.get("slot").and_then(Value::as_u64),
-                                )
-                                && slot > 0
-                                && slot <= u8::MAX as u64
-                            {
-                                reader_bridge
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .register_slot(slot as u8, tid.to_owned());
-                            }
-                            let req_id = val
-                                .get("payload")
-                                .and_then(|p| p.get("requestId"))
-                                .and_then(Value::as_str)
-                                .or_else(|| val.get("requestId").and_then(Value::as_str));
-
-                            // Atomically register binary diff slot BEFORE resolving the RPC
-                            // waiter so immediately following `0x40 Begin` frames match.
-                            if (msg_type == "diff.subscribe.response"
-                                || msg_type == "subscribe_checkout_diff_response")
-                                && let Some(payload) = val.get("payload")
-                                && let Some(slot) = payload.get("slot").and_then(Value::as_u64)
-                                && slot <= u8::MAX as u64
-                            {
-                                let cwd = req_id
-                                    .and_then(|rid| {
-                                        reader_pending_diff_cwd
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .remove(rid)
-                                    })
-                                    .unwrap_or_default();
-                                let compare_key = payload
-                                    .get("compareKey")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                let subscription_id = payload
-                                    .get("subscriptionId")
-                                    .and_then(Value::as_str)
-                                    .map(ToOwned::to_owned);
-                                reader_diff
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .register_slot(
-                                        slot as u8,
-                                        DiffSlotMeta {
-                                            server_id: reader_server_id.clone(),
-                                            cwd,
-                                            compare_key,
-                                            subscription_id,
-                                        },
-                                    );
-                            }
-
-                            if let Some(rid) = req_id {
-                                let waiter = reader_pending
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(rid);
-                                if let Some(pending_rpc) = waiter {
-                                    if msg_type == "rpc_error" {
-                                        let payload = val.get("payload").unwrap_or(&val);
-                                        let code = payload.get("code").and_then(Value::as_str);
-                                        let err_msg = payload
-                                            .get("error")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("daemon RPC error");
-                                        let _ = pending_rpc.tx.send(Err(daemon_rpc_error(
-                                            Some(&reader_server_id),
-                                            Some(rid),
-                                            code,
-                                            err_msg,
-                                        )));
-                                    } else {
-                                        let _ = pending_rpc.tx.send(Ok(val));
-                                    }
-                                    continue;
-                                }
-                            }
-                            let _ = event_tx.send(ConnectionEvent::SessionNotification(val));
-                        }
-                        _ => {}
-                    }
-                } else if let TransportFrame::Binary(bytes) = logical
-                    && let Some(&op_byte) = bytes.first()
-                {
-                    if TerminalStreamOpcode::from_byte(op_byte).is_some() {
-                        if let Ok(frame) = decode_terminal_stream_frame(bytes) {
-                            let events = reader_bridge
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .ingest_binary_frame(frame);
-                            for ev in events {
-                                let _ = event_tx.send(ConnectionEvent::TerminalStream(ev));
-                            }
-                        }
-                    } else if DiffOpcode::from_byte(op_byte).is_some()
-                        && let Ok(Some(ev)) = reader_diff
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .ingest_bytes(&bytes)
-                    {
-                        let _ = event_tx.send(ConnectionEvent::DiffStream(ev));
-                    }
+                if let Err(err) = dispatch_logical_frame(
+                    raw,
+                    &mut frame_transport,
+                    &reader_pending,
+                    &reader_routes,
+                    &reader_bridge,
+                    &reader_diff,
+                    &reader_pending_diff_cwd,
+                    &reader_server_id,
+                    &event_tx,
+                ) {
+                    disconnect_reason = err;
+                    break;
                 }
             }
 
-            reader_bridge
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            reader_diff
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            reader_pending_diff_cwd
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-            reader_alive.store(false, Ordering::Release);
-            let drained: Vec<(String, PendingRpc)> = {
-                let mut map = reader_pending.lock().unwrap_or_else(|e| e.into_inner());
-                map.drain().collect()
-            };
-            for (rid, rpc) in drained {
-                let err = match classify_connection_loss(
-                    &reader_server_id,
-                    &rid,
-                    rpc.idempotent,
-                    &disconnect_reason,
-                ) {
-                    InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
-                    | InFlightFailureAction::ConnectionLostIdempotent { error }
-                    | InFlightFailureAction::TimeoutKeepConnection { error } => error,
-                };
-                let _ = rpc.tx.send(Err(err));
-            }
-            let _ = event_tx.send(ConnectionEvent::Disconnected {
-                reason: disconnect_reason,
-            });
+            finalize_disconnected(
+                &reader_alive,
+                &reader_pending,
+                &reader_routes,
+                &reader_bridge,
+                &reader_diff,
+                &reader_pending_diff_cwd,
+                &reader_server_id,
+                disconnect_reason,
+                &event_tx,
+            );
         });
 
-        let handle = WsConnectionHandle {
+        WsConnectionHandle {
             server_id: info.server_id.clone(),
+            is_routed: false,
             outbound_tx: out_tx,
             pending,
+            routes,
             terminal_bridge,
             diff_assembler,
             pending_diff_cwd,
@@ -1030,8 +2161,7 @@ pub mod native_ws {
             req_seq: Arc::new(AtomicU64::new(1)),
             probe,
             close_tx: Arc::new(Mutex::new(Some(close_tx))),
-        };
-        Ok((handle, info))
+        }
     }
 
     /// Returns a monotonic-ish milliseconds counter paired with wall clock for resume probes.

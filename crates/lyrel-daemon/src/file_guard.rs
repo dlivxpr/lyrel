@@ -26,12 +26,13 @@ const USER_CONTENT_DIRECTORIES: [&str; 6] = [
 const SECRET_TOP_LEVEL_DIRECTORIES: [&str; 1] = ["terminal-worker"];
 
 /// Top-level secret filename prefixes under `$LYREL_HOME` refused for every client.
-const SECRET_TOP_LEVEL_PREFIXES: [&str; 6] = [
+const SECRET_TOP_LEVEL_PREFIXES: [&str; 7] = [
     "local-credential",
     "daemon-keypair.json",
     "client-keypair.json",
     "hub-relationship",
     "hub-credentials.json",
+    "hub-cli-auth.json",
     "hosts.json",
 ];
 

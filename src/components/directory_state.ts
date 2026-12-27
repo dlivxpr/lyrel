@@ -31,6 +31,10 @@ export interface DirectoryWorkspaceView {
   readonly fromCache: boolean;
   /** Single reserved Service health slot placeholder (live Services arrive in Slice 6). */
   readonly serviceHealth: "idle" | "healthy" | "warning" | "error";
+  /** Optional **Connected host** route provenance when discovered through a peer Daemon. */
+  readonly connectedHostRoute?: string | null;
+  /** Optional count of active **Subagent** sessions discovered for this Workspace. */
+  readonly subagentCount?: number;
 }
 
 export interface DirectoryProjectView {
@@ -175,6 +179,10 @@ export async function refreshDirectoryMirror(options?: {
             updatedAt: typeof w.updatedAt === "string" ? w.updatedAt : null,
             fromCache,
             serviceHealth: "idle",
+            connectedHostRoute:
+              typeof w.connectedHostRoute === "string" ? w.connectedHostRoute : null,
+            subagentCount:
+              typeof w.subagentCount === "number" ? w.subagentCount : undefined,
           });
         }
       } catch (err) {

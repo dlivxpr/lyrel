@@ -59,6 +59,9 @@ pub struct ClientErrorPayload {
     /// Underlying daemon `rpc_error.code`, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_code: Option<String>,
+    /// Browser-safe WebSocket close code (e.g. `4002` or `4003` for Relay protected transport).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_code: Option<u16>,
     /// Whether retrying automatically is safe (`false` whenever `outcome == "unknown"`).
     pub retryable: bool,
 }
@@ -82,7 +85,24 @@ pub fn coded_error(code: &str, message: impl Into<String>, retryable: bool) -> S
         server_id: None,
         request_id: None,
         daemon_code: None,
+        close_code: None,
         retryable,
+    }
+    .to_error_string()
+}
+
+/// Encodes a structured error associated with a browser-safe Relay client close code
+/// (`4002` `ProtectedHandshakeFailed` or `4003` `ProtectedRecordFailed`).
+pub fn relay_close_error(code: &str, close_code: u16, message: impl Into<String>) -> String {
+    ClientErrorPayload {
+        code: code.to_owned(),
+        message: format!("close {close_code}: {}", message.into()),
+        outcome: None,
+        server_id: None,
+        request_id: None,
+        daemon_code: None,
+        close_code: Some(close_code),
+        retryable: false,
     }
     .to_error_string()
 }
@@ -103,6 +123,7 @@ pub fn connection_lost_error(
         server_id: Some(server_id.to_owned()),
         request_id: request_id.map(ToOwned::to_owned),
         daemon_code: None,
+        close_code: None,
         retryable: false,
     }
     .to_error_string()
@@ -121,6 +142,7 @@ pub fn rpc_timeout_error(
         server_id: server_id.map(ToOwned::to_owned),
         request_id: request_id.map(ToOwned::to_owned),
         daemon_code: None,
+        close_code: None,
         retryable: false,
     }
     .to_error_string()
@@ -140,6 +162,7 @@ pub fn daemon_rpc_error(
         server_id: server_id.map(ToOwned::to_owned),
         request_id: request_id.map(ToOwned::to_owned),
         daemon_code: daemon_code.map(ToOwned::to_owned),
+        close_code: None,
         retryable: false,
     }
     .to_error_string()

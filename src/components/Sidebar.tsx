@@ -498,6 +498,17 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               trailing={
                 <View class="flex-row items-center gap-1">
                   {() =>
+                    ws().subagentCount && ws().subagentCount! > 0 ? (
+                      <Badge
+                        testID={`${rowId()}-subagent-count`}
+                        variant="secondary"
+                        size="sm"
+                      >
+                        {t("hosts.subagentCount", { count: ws().subagentCount! })}
+                      </Badge>
+                    ) : null
+                  }
+                  {() =>
                     badgeMode() === "name" ? (
                       <Badge testID={`${rowId()}-host-badge`} variant="outline" size="sm">
                         {ws().hostLabel}

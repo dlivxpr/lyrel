@@ -20,8 +20,10 @@ use lyrel_protocol::envelope::{
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -32,9 +34,15 @@ use crate::password_limiter::{
     PasswordAttemptLimiter, PasswordHashError, PasswordVerifyOutcome, hash_password_blocking,
     verify_password_blocking,
 };
+use crate::revocation::{RevocationBus, RevocationEvent};
 
 const DAEMON_KEYPAIR_FILE: &str = "daemon-keypair.json";
 const HOST_PASSWORD_FILE: &str = "host-password.json";
+const AVATARS_DIR: &str = "accounts/avatars";
+const MAX_AVATAR_BYTES: usize = 512 * 1024;
+const MAX_AVATAR_BASE64_LEN: usize = 720_000;
+const MAX_AVATAR_DIMENSION: u32 = 1024;
+const DEFAULT_CHANGE_BUS_CAPACITY: usize = 256;
 const LEGACY_HELLO_REJECTED_REASONS: [&str; 3] = [
     "password_required",
     "incorrect_password",
@@ -75,6 +83,178 @@ pub struct AccessPolicy {
     pub mode: AccessMode,
     /// One-way latch: once enabled, relay connections always require auth even in `open` mode.
     pub relay_requires_auth: bool,
+}
+
+/// Wire-ready snapshot of `access_policy` including `updatedAt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessPolicyInfo {
+    /// `open` or `protected`.
+    pub mode: AccessMode,
+    /// One-way latch: once enabled, relay connections always require auth even in `open` mode.
+    pub relay_requires_auth: bool,
+    /// RFC 3339 timestamp of the last policy update.
+    pub updated_at: String,
+}
+
+/// Enrolled Ed25519 device credential summary matching Paseo `AccessCredentialSummary`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialSummary {
+    /// Credential ID (`cred_...`).
+    pub id: String,
+    /// Owning account ID.
+    pub account_id: String,
+    /// Signing algorithm (`"ed25519"`).
+    pub alg: String,
+    /// Standard base64-encoded public key.
+    pub public_key_b64: String,
+    /// Device display label.
+    pub label: String,
+    /// Client type string (e.g. `"browser"`, `"mobile"`, `"cli"`).
+    pub client_type: String,
+    /// Creation timestamp.
+    pub created_at: String,
+    /// Last authentication timestamp.
+    pub last_used_at: String,
+    /// Optional revocation timestamp.
+    pub revoked_at: Option<String>,
+}
+
+/// Account directory entry matching Paseo `AccessAccountEntry`.
+///
+/// Non-managers receive redacted entries without `permissions`, `metadata`, or `createdAt`,
+/// and with `credentials` only for their own account.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountEntry {
+    /// Account identifier.
+    pub id: String,
+    /// Whether this represents a service account.
+    pub service: bool,
+    /// Display label.
+    pub label: String,
+    /// Optional custom avatar revision token (`custom:<sha256>`).
+    pub avatar_revision: Option<String>,
+    /// Explicit additive grants (only exposed to `access.manage` callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<Vec<DaemonPermission>>,
+    /// Free-form metadata map (only exposed to `access.manage` callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Map<String, Value>>,
+    /// Creation timestamp (only exposed to `access.manage` callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    /// Enrolled device credentials (managers see all; callers see their own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<Vec<CredentialSummary>>,
+}
+
+/// Persisted pairing invitation summary matching Paseo `AccessInvitationSummary`.
+///
+/// Never includes the plaintext token or its SHA-256 hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvitationSummary {
+    /// Invitation row ID.
+    pub id: String,
+    /// `"existing_account"` or `"new_account"`.
+    pub target_kind: String,
+    /// Target account ID when `targetKind == "existing_account"`.
+    pub target_account_id: Option<String>,
+    /// Display label when `targetKind == "new_account"`.
+    pub target_label: Option<String>,
+    /// Explicit additive permissions when `targetKind == "new_account"`.
+    pub target_permissions: Option<Vec<DaemonPermission>>,
+    /// Expiration timestamp.
+    pub expires_at: String,
+    /// Issuing account ID.
+    pub created_by_account_id: String,
+    /// Creation timestamp.
+    pub created_at: String,
+}
+
+/// Snapshot returned by `access.accounts.list` and `access.accounts.changed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountsListSnapshot {
+    /// Active (non-revoked) accounts visible to the caller.
+    pub accounts: Vec<AccountEntry>,
+    /// Active invitations (only included for `access.manage` callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invitations: Option<Vec<InvitationSummary>>,
+}
+
+/// Avatar binary payload returned by `access.account.avatar.get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarPayload {
+    /// Canonical base64-encoded image bytes.
+    pub data: String,
+    /// Sniffed MIME type (`image/png`, `image/jpeg`, `image/gif`, `image/webp`).
+    pub mime_type: String,
+}
+
+/// Result of reading an account's avatar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AvatarSnapshot {
+    /// Target account ID.
+    pub account_id: String,
+    /// Current avatar revision token, if set.
+    pub avatar_revision: Option<String>,
+    /// Current avatar payload, if set.
+    pub avatar: Option<AvatarPayload>,
+}
+
+/// Input for `access.account.upsert_external`.
+#[derive(Debug, Clone)]
+pub struct UpsertExternalAccountInput {
+    /// External provider identifier.
+    pub provider: String,
+    /// External subject identifier.
+    pub subject: String,
+    /// Display label.
+    pub label: String,
+    /// Whether this represents a service account.
+    pub service: bool,
+    /// Explicit additive permissions.
+    pub permissions: Vec<DaemonPermission>,
+    /// Optional metadata map.
+    pub metadata: Option<Map<String, Value>>,
+    /// Whether a previously revoked account may be reactivated.
+    pub allow_reactivate: bool,
+}
+
+/// Optional session scope applied via `access.session.set_scope`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionScope {
+    /// Optional allowed project IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<Vec<String>>,
+    /// Optional allowed workspace IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_ids: Option<Vec<String>>,
+    /// Optional allowed path prefixes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefixes: Option<Vec<String>>,
+}
+
+/// Live access directory change notification emitted on account/credential/invitation updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccessChangeEvent {
+    /// Account directory or invitation snapshot changed; observers should re-query and emit.
+    AccountsChanged,
+}
+
+/// Result of applying a policy update via [`AccessService::set_policy_with_info`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPolicyUpdate {
+    /// Previous policy snapshot.
+    pub previous: AccessPolicyInfo,
+    /// New policy snapshot.
+    pub current: AccessPolicyInfo,
 }
 
 /// Transport classification feeding Step ⑤ admission rules.
@@ -241,6 +421,38 @@ pub enum AccessError {
     /// Target account or invitation was not found.
     #[error("not found: {0}")]
     NotFound(String),
+    /// Recoverable domain validation or permission error carrying a stable wire code.
+    #[error("{message}")]
+    Coded {
+        /// Stable wire error code.
+        code: &'static str,
+        /// Human-readable error message.
+        message: String,
+    },
+}
+
+impl AccessError {
+    /// Creates a coded access error.
+    pub fn coded(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// Stable wire error code matching Paseo `AccessError` conventions.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Database(_) | Self::Sqlite(_) => "database_error",
+            Self::Atomic(_) => "io_error",
+            Self::Json(_) => "invalid_message",
+            Self::PasswordHash(_) => "password_error",
+            Self::Entropy(_) => "internal_error",
+            Self::SelfLockoutPrevented(_) => "self_lockout_prevented",
+            Self::NotFound(_) => "not_found",
+            Self::Coded { code, .. } => code,
+        }
+    }
 }
 
 /// Daemon Ed25519 identity keypair persisted at `$LYREL_HOME/daemon-keypair.json`.
@@ -322,15 +534,53 @@ struct PasswordState {
     version: u64,
 }
 
-/// Active session handle registered so password changes can immediately evict `PasswordOnly` sessions.
+/// Active session handle registered so evictions and revocations can immediately close live sessions.
 #[derive(Debug, Clone)]
 pub struct ActiveSessionToken {
     /// Numeric session identifier.
     pub session_id: u64,
+    /// Public string session identifier (`sess_<n>`).
+    pub public_session_id: String,
+    /// Account / principal identifier that owns this session.
+    pub account_id: String,
+    /// Transport used when this session was admitted.
+    pub transport: AccessTransport,
+    /// `true` when this session is a multiplexed virtual session riding over a parent link.
+    pub is_routed: bool,
     /// Admission mechanism used by this session.
     pub kind: AdmissionSessionKind,
-    /// Cancelled immediately when evicted (e.g. host password changed or removed).
+    /// Optional mutable session scope applied via `access.session.set_scope`.
+    pub scope: Arc<Mutex<Option<SessionScope>>>,
+    /// Cancelled immediately when evicted (e.g. account/credential revoked or password changed).
     pub cancel: CancellationToken,
+}
+
+impl ActiveSessionToken {
+    /// Returns the credential ID if this session was admitted with a device credential.
+    pub fn credential_id(&self) -> Option<&str> {
+        match &self.kind {
+            AdmissionSessionKind::DeviceCredential { credential_id } => {
+                Some(credential_id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this session was admitted solely by host password.
+    pub fn is_password_only(&self) -> bool {
+        matches!(self.kind, AdmissionSessionKind::PasswordOnly)
+    }
+
+    /// Returns `true` when this session is an unprotected relay connection.
+    pub fn is_unprotected_relay(&self) -> bool {
+        self.transport == AccessTransport::Relay
+            && matches!(self.kind, AdmissionSessionKind::OpenMode)
+    }
+
+    /// Reads a snapshot of the session's current scope.
+    pub fn current_scope(&self) -> Option<SessionScope> {
+        self.scope.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 /// Registry tracking live sessions for immediate revocation/eviction.
@@ -348,10 +598,45 @@ impl ActiveSessionRegistry {
 
     /// Registers a newly admitted session and returns its eviction handle.
     pub fn register(&self, kind: AdmissionSessionKind) -> ActiveSessionToken {
+        self.register_session("owner".to_owned(), kind, AccessTransport::Direct)
+    }
+
+    /// Registers a newly admitted physical session with full principal and transport identity.
+    pub fn register_session(
+        &self,
+        account_id: String,
+        kind: AdmissionSessionKind,
+        transport: AccessTransport,
+    ) -> ActiveSessionToken {
+        self.register_session_inner(account_id, kind, transport, false)
+    }
+
+    /// Registers a multiplexed virtual routed session riding over a parent physical link.
+    pub fn register_routed_session(
+        &self,
+        account_id: String,
+        kind: AdmissionSessionKind,
+        transport: AccessTransport,
+    ) -> ActiveSessionToken {
+        self.register_session_inner(account_id, kind, transport, true)
+    }
+
+    fn register_session_inner(
+        &self,
+        account_id: String,
+        kind: AdmissionSessionKind,
+        transport: AccessTransport,
+        is_routed: bool,
+    ) -> ActiveSessionToken {
         let session_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let token = ActiveSessionToken {
             session_id,
+            public_session_id: format!("sess_{session_id}"),
+            account_id,
+            transport,
+            is_routed,
             kind,
+            scope: Arc::new(Mutex::new(None)),
             cancel: CancellationToken::new(),
         };
         let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -367,11 +652,35 @@ impl ActiveSessionRegistry {
 
     /// Immediately cancels and removes every `PasswordOnly` session.
     pub fn evict_password_only(&self) -> usize {
+        self.evict_matching(|s| s.is_password_only())
+    }
+
+    /// Immediately cancels and removes every session matching `session_id` (e.g. `"sess_1"`).
+    pub fn evict_by_session_id(&self, session_id: &str) -> usize {
+        self.evict_matching(|s| s.public_session_id == session_id)
+    }
+
+    /// Immediately cancels and removes every session owned by `account_id`.
+    pub fn evict_by_account(&self, account_id: &str) -> usize {
+        self.evict_matching(|s| s.account_id == account_id)
+    }
+
+    /// Immediately cancels and removes every session authenticated via `credential_id`.
+    pub fn evict_by_credential(&self, credential_id: &str) -> usize {
+        self.evict_matching(|s| s.credential_id() == Some(credential_id))
+    }
+
+    /// Immediately cancels and removes every unprotected `OpenMode` session over `Relay`.
+    pub fn evict_unprotected_relay(&self) -> usize {
+        self.evict_matching(|s| s.is_unprotected_relay())
+    }
+
+    fn evict_matching(&self, predicate: impl Fn(&ActiveSessionToken) -> bool) -> usize {
         let evicted: Vec<ActiveSessionToken> = {
             let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let ids: Vec<u64> = guard
                 .iter()
-                .filter(|(_, s)| matches!(s.kind, AdmissionSessionKind::PasswordOnly))
+                .filter(|(_, s)| predicate(s))
                 .map(|(id, _)| *id)
                 .collect();
             ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
@@ -381,6 +690,43 @@ impl ActiveSessionRegistry {
             s.cancel.cancel();
         }
         count
+    }
+
+    /// Applies or clears `scope` on a live session. Returns `true` if the session was found.
+    pub fn set_session_scope(&self, session_id: &str, scope: Option<SessionScope>) -> bool {
+        let slot = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .find(|s| s.public_session_id == session_id)
+                .map(|s| Arc::clone(&s.scope))
+        };
+        let Some(slot) = slot else {
+            return false;
+        };
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = scope;
+        true
+    }
+
+    /// Returns the account ID owning `session_id`, if currently active.
+    pub fn session_account_id(&self, session_id: &str) -> Option<String> {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .find(|s| s.public_session_id == session_id)
+            .map(|s| s.account_id.clone())
+    }
+
+    /// Returns the current scope of `session_id`, if active and scoped.
+    pub fn get_session_scope(&self, session_id: &str) -> Option<SessionScope> {
+        let slot = {
+            let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .values()
+                .find(|s| s.public_session_id == session_id)
+                .map(|s| Arc::clone(&s.scope))
+        }?;
+        slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Cancels and removes every registered session (used during graceful daemon shutdown).
@@ -402,6 +748,21 @@ impl ActiveSessionRegistry {
         guard.len()
     }
 
+    /// Counts active sessions matching a specific transport kind.
+    pub fn count_by_transport(&self, transport: AccessTransport) -> usize {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().filter(|s| s.transport == transport).count()
+    }
+
+    /// Counts active non-routed physical sessions matching a specific transport kind.
+    pub fn count_physical_by_transport(&self, transport: AccessTransport) -> usize {
+        let guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .values()
+            .filter(|s| !s.is_routed && s.transport == transport)
+            .count()
+    }
+
     /// Returns `true` when no sessions are registered.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -417,6 +778,8 @@ pub struct AccessService {
     password_state: Mutex<PasswordState>,
     password_limiter: Arc<PasswordAttemptLimiter>,
     sign_in_plugin: Arc<dyn SignInPluginHook>,
+    change_tx: broadcast::Sender<AccessChangeEvent>,
+    revocation_bus: Mutex<Option<Arc<RevocationBus>>>,
 }
 
 impl AccessService {
@@ -430,6 +793,7 @@ impl AccessService {
         sign_in_plugin: Arc<dyn SignInPluginHook>,
     ) -> Self {
         let initial_pw = load_host_password_file(&home);
+        let (change_tx, _rx) = broadcast::channel(DEFAULT_CHANGE_BUS_CAPACITY);
         Self {
             database,
             home,
@@ -438,7 +802,26 @@ impl AccessService {
             password_state: Mutex::new(initial_pw),
             password_limiter,
             sign_in_plugin,
+            change_tx,
+            revocation_bus: Mutex::new(None),
         }
+    }
+
+    /// Attaches a shared [`RevocationBus`] so password changes also publish revocation events.
+    pub fn attach_revocation_bus(&self, bus: Arc<RevocationBus>) {
+        *self
+            .revocation_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(bus);
+    }
+
+    /// Subscribes to live access directory change notifications.
+    pub fn subscribe_changes(&self) -> broadcast::Receiver<AccessChangeEvent> {
+        self.change_tx.subscribe()
+    }
+
+    fn emit_accounts_changed(&self) {
+        let _ = self.change_tx.send(AccessChangeEvent::AccountsChanged);
     }
 
     /// Returns the daemon's server ID bound into Ed25519 challenge transcripts.
@@ -449,6 +832,11 @@ impl AccessService {
     /// Returns the daemon's base64-encoded Ed25519 public key.
     pub fn daemon_public_key_b64(&self) -> &str {
         self.keypair.public_key_b64()
+    }
+
+    /// Returns a copy of the daemon's Ed25519 seed bytes for outbound host-link auth proofs.
+    pub(crate) fn daemon_key_seed(&self) -> [u8; 32] {
+        *self.keypair.seed()
     }
 
     /// Returns the shared global password attempt limiter.
@@ -712,6 +1100,535 @@ impl AccessService {
         Ok(next)
     }
 
+    /// Reads the current `access_policy` row including `updatedAt`.
+    pub fn get_policy_info(&self) -> Result<AccessPolicyInfo, AccessError> {
+        let row = self.database.read(|conn| {
+            conn.query_row(
+                "SELECT mode, relay_requires_auth, updated_at FROM access_policy WHERE id = 1",
+                [],
+                |r| {
+                    let mode: String = r.get(0)?;
+                    let relay: i64 = r.get(1)?;
+                    let updated_at: String = r.get(2)?;
+                    let parsed_mode = AccessMode::from_db(&mode);
+                    Ok(AccessPolicyInfo {
+                        mode: parsed_mode,
+                        relay_requires_auth: relay != 0 || parsed_mode == AccessMode::Protected,
+                        updated_at,
+                    })
+                },
+            )
+            .map_err(DatabaseError::Sqlite)
+        })?;
+        Ok(row)
+    }
+
+    /// Updates `access_policy` (enforcing the one-way `relay_requires_auth` latch) and returns
+    /// both previous and new snapshots.
+    pub fn set_policy_with_info(
+        &self,
+        mode: Option<AccessMode>,
+        relay_requires_auth: Option<bool>,
+    ) -> Result<AppliedPolicyUpdate, AccessError> {
+        let now = now_iso();
+        let applied = self.database.write(move |tx| {
+            let (prev_mode_s, prev_relay_i, prev_updated): (String, i64, String) = tx.query_row(
+                "SELECT mode, relay_requires_auth, updated_at FROM access_policy WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let prev_mode = AccessMode::from_db(&prev_mode_s);
+            let previous = AccessPolicyInfo {
+                mode: prev_mode,
+                relay_requires_auth: prev_relay_i != 0 || prev_mode == AccessMode::Protected,
+                updated_at: prev_updated,
+            };
+            let next_mode = mode.unwrap_or(prev_mode);
+            let next_relay = previous.relay_requires_auth
+                || next_mode == AccessMode::Protected
+                || relay_requires_auth == Some(true);
+            tx.execute(
+                "UPDATE access_policy SET mode = ?1, relay_requires_auth = ?2, updated_at = ?3 WHERE id = 1",
+                params![next_mode.as_str(), i64::from(next_relay), now],
+            )?;
+            Ok(AppliedPolicyUpdate {
+                previous,
+                current: AccessPolicyInfo {
+                    mode: next_mode,
+                    relay_requires_auth: next_relay,
+                    updated_at: now,
+                },
+            })
+        })?;
+        Ok(applied)
+    }
+
+    /// Returns a full manager-visible account entry, or `None` if not found / revoked.
+    pub fn get_account_entry(&self, account_id: &str) -> Result<Option<AccountEntry>, AccessError> {
+        let id = account_id.to_owned();
+        let entry = self.database.read(|conn| {
+            let row: Option<AccountRowData> = conn
+                .query_row(
+                    "SELECT id, service, label, avatar_revision, permissions_json, metadata_json, created_at, revoked_at
+                     FROM accounts WHERE id = ?1",
+                    [&id],
+                    read_account_row,
+                )
+                .optional()
+                .map_err(DatabaseError::Sqlite)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            if row.revoked_at.is_some() {
+                return Ok(None);
+            }
+            let creds = query_credentials_for_account(conn, &row.id)?;
+            Ok(Some(row.into_manager_entry(creds)))
+        })?;
+        Ok(entry)
+    }
+
+    /// Lists active accounts and (for `access.manage` callers) active invitations.
+    pub fn list_accounts(
+        &self,
+        caller_account_id: &str,
+        can_manage: bool,
+    ) -> Result<AccountsListSnapshot, AccessError> {
+        let caller_id = caller_account_id.to_owned();
+        let now_dt = Utc::now();
+        let snapshot = self.database.read(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, service, label, avatar_revision, permissions_json, metadata_json, created_at, revoked_at
+                     FROM accounts WHERE revoked_at IS NULL ORDER BY created_at ASC, id ASC",
+                )
+                .map_err(DatabaseError::Sqlite)?;
+            let rows = stmt
+                .query_map([], read_account_row)
+                .map_err(DatabaseError::Sqlite)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DatabaseError::Sqlite)?;
+
+            let mut accounts = Vec::with_capacity(rows.len());
+            for row in rows {
+                if can_manage {
+                    let creds = query_credentials_for_account(conn, &row.id)?;
+                    accounts.push(row.into_manager_entry(creds));
+                } else {
+                    let creds = if row.id == caller_id {
+                        Some(query_credentials_for_account(conn, &row.id)?)
+                    } else {
+                        None
+                    };
+                    accounts.push(row.into_public_entry(creds));
+                }
+            }
+
+            let invitations = if can_manage {
+                Some(query_active_invitations(conn, now_dt)?)
+            } else {
+                None
+            };
+
+            Ok(AccountsListSnapshot {
+                accounts,
+                invitations,
+            })
+        })?;
+        Ok(snapshot)
+    }
+
+    /// Lists all active (unconsumed, non-expired) pairing invitations without secret tokens.
+    pub fn list_invitations(&self) -> Result<Vec<InvitationSummary>, AccessError> {
+        let now_dt = Utc::now();
+        let list = self
+            .database
+            .read(|conn| query_active_invitations(conn, now_dt))?;
+        Ok(list)
+    }
+
+    /// Updates an active account's display label, explicit additive permissions, and/or metadata patch.
+    pub fn update_account(
+        &self,
+        account_id: &str,
+        label: Option<&str>,
+        permissions: Option<&[DaemonPermission]>,
+        metadata_patch: Option<&Map<String, Value>>,
+    ) -> Result<AccountEntry, AccessError> {
+        let id = account_id.to_owned();
+        let label_owned = match label {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 {
+                    return Err(AccessError::coded(
+                        "invalid_account",
+                        "Account label must be between 1 and 128 characters",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let perms_owned = match permissions {
+            Some(list) => {
+                if list.is_empty() {
+                    return Err(AccessError::coded(
+                        "invalid_permissions",
+                        "Permissions list must not be empty",
+                    ));
+                }
+                let dedup = dedup_permissions(list);
+                if id == "owner" && dedup.len() < ALL_DAEMON_PERMISSIONS.len() {
+                    return Err(AccessError::coded(
+                        "permission_denied",
+                        "Built-in owner account permissions cannot be reduced",
+                    ));
+                }
+                Some(dedup)
+            }
+            None => None,
+        };
+        let patch_owned = metadata_patch.cloned();
+
+        let updated = self.database.write(move |tx| {
+            let row: Option<AccountRowData> = tx
+                .query_row(
+                    "SELECT id, service, label, avatar_revision, permissions_json, metadata_json, created_at, revoked_at
+                     FROM accounts WHERE id = ?1",
+                    [&id],
+                    read_account_row,
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Err(DatabaseError::Open(format!("NOT_FOUND:account {id}")));
+            };
+            if row.revoked_at.is_some() {
+                return Err(DatabaseError::Open("REVOKED:Account is revoked".to_owned()));
+            }
+            let next_label = label_owned.unwrap_or(row.label);
+            let next_perms_json = match perms_owned {
+                Some(ref perms) => {
+                    serde_json::to_string(perms).map_err(|e| DatabaseError::Open(e.to_string()))?
+                }
+                None => row.permissions_json,
+            };
+            let mut metadata: Map<String, Value> =
+                serde_json::from_str(&row.metadata_json).unwrap_or_default();
+            if let Some(patch) = patch_owned {
+                for (k, v) in patch {
+                    if v.is_null() {
+                        metadata.remove(&k);
+                    } else {
+                        metadata.insert(k, v);
+                    }
+                }
+            }
+            let next_meta_json =
+                serde_json::to_string(&metadata).map_err(|e| DatabaseError::Open(e.to_string()))?;
+            tx.execute(
+                "UPDATE accounts SET label = ?1, permissions_json = ?2, metadata_json = ?3 WHERE id = ?4",
+                params![next_label, next_perms_json, next_meta_json, id],
+            )?;
+            let updated_row = AccountRowData {
+                label: next_label,
+                permissions_json: next_perms_json,
+                metadata_json: next_meta_json,
+                ..row
+            };
+            let creds = query_credentials_for_account(tx, &id)?;
+            Ok(updated_row.into_manager_entry(creds))
+        });
+
+        match updated {
+            Ok(entry) => {
+                self.emit_accounts_changed();
+                Ok(entry)
+            }
+            Err(DatabaseError::Open(msg)) if msg.starts_with("NOT_FOUND:") => {
+                Err(AccessError::NotFound(msg["NOT_FOUND:".len()..].to_owned()))
+            }
+            Err(DatabaseError::Open(msg)) if msg.starts_with("REVOKED:") => Err(
+                AccessError::coded("account_revoked", msg["REVOKED:".len()..].to_owned()),
+            ),
+            Err(e) => Err(AccessError::Database(e)),
+        }
+    }
+
+    /// Creates or updates an external identity-backed account.
+    pub fn upsert_external_account(
+        &self,
+        input: UpsertExternalAccountInput,
+    ) -> Result<AccountEntry, AccessError> {
+        let provider = input.provider.trim();
+        let subject = input.subject.trim();
+        let label = input.label.trim();
+        if provider.is_empty() || provider.len() > 128 {
+            return Err(AccessError::coded(
+                "invalid_account",
+                "provider must be between 1 and 128 characters",
+            ));
+        }
+        if subject.is_empty() || subject.len() > 256 {
+            return Err(AccessError::coded(
+                "invalid_account",
+                "subject must be between 1 and 256 characters",
+            ));
+        }
+        if label.is_empty() || label.len() > 128 {
+            return Err(AccessError::coded(
+                "invalid_account",
+                "label must be between 1 and 128 characters",
+            ));
+        }
+        if input.permissions.is_empty() {
+            return Err(AccessError::coded(
+                "invalid_permissions",
+                "permissions must not be empty",
+            ));
+        }
+        let perms = dedup_permissions(&input.permissions);
+        let perms_json = serde_json::to_string(&perms)?;
+        let provider_owned = provider.to_owned();
+        let subject_owned = subject.to_owned();
+        let label_owned = label.to_owned();
+        let service_flag = i64::from(input.service);
+        let metadata_patch = input.metadata;
+        let allow_reactivate = input.allow_reactivate;
+        let now = now_iso();
+
+        let result = self.database.write(move |tx| {
+            let existing: Option<AccountRowData> = tx
+                .query_row(
+                    "SELECT id, service, label, avatar_revision, permissions_json, metadata_json, created_at, revoked_at
+                     FROM accounts WHERE external_provider = ?1 AND external_subject = ?2",
+                    params![provider_owned, subject_owned],
+                    read_account_row,
+                )
+                .optional()?;
+
+            if let Some(row) = existing {
+                if row.revoked_at.is_some() && !allow_reactivate {
+                    return Err(DatabaseError::Open(
+                        "REVOKED:External account is revoked".to_owned(),
+                    ));
+                }
+                let mut metadata: Map<String, Value> =
+                    serde_json::from_str(&row.metadata_json).unwrap_or_default();
+                if let Some(patch) = metadata_patch {
+                    for (k, v) in patch {
+                        if v.is_null() {
+                            metadata.remove(&k);
+                        } else {
+                            metadata.insert(k, v);
+                        }
+                    }
+                }
+                let meta_json = serde_json::to_string(&metadata)
+                    .map_err(|e| DatabaseError::Open(e.to_string()))?;
+                tx.execute(
+                    "UPDATE accounts
+                     SET label = ?1, service = ?2, permissions_json = ?3, metadata_json = ?4, revoked_at = NULL
+                     WHERE id = ?5",
+                    params![label_owned, service_flag, perms_json, meta_json, row.id],
+                )?;
+                let creds = query_credentials_for_account(tx, &row.id)?;
+                let updated = AccountRowData {
+                    service: input.service,
+                    label: label_owned,
+                    permissions_json: perms_json,
+                    metadata_json: meta_json,
+                    revoked_at: None,
+                    ..row
+                };
+                return Ok(updated.into_manager_entry(creds));
+            }
+
+            let acc_id = format!("acc_{}", Uuid::new_v4().simple());
+            let mut metadata: Map<String, Value> = Map::new();
+            if let Some(patch) = metadata_patch {
+                for (k, v) in patch {
+                    if !v.is_null() {
+                        metadata.insert(k, v);
+                    }
+                }
+            }
+            let meta_json = serde_json::to_string(&metadata)
+                .map_err(|e| DatabaseError::Open(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO accounts (id, label, avatar_revision, permissions_json, created_at, revoked_at, service, metadata_json, external_provider, external_subject)
+                 VALUES (?1, ?2, NULL, ?3, ?4, NULL, ?5, ?6, ?7, ?8)",
+                params![
+                    acc_id,
+                    label_owned,
+                    perms_json,
+                    now,
+                    service_flag,
+                    meta_json,
+                    provider_owned,
+                    subject_owned
+                ],
+            )?;
+            let created = AccountRowData {
+                id: acc_id,
+                service: input.service,
+                label: label_owned,
+                avatar_revision: None,
+                permissions_json: perms_json,
+                metadata_json: meta_json,
+                created_at: now,
+                revoked_at: None,
+            };
+            Ok(created.into_manager_entry(Vec::new()))
+        });
+
+        match result {
+            Ok(entry) => {
+                self.emit_accounts_changed();
+                Ok(entry)
+            }
+            Err(DatabaseError::Open(msg)) if msg.starts_with("REVOKED:") => Err(
+                AccessError::coded("account_revoked", msg["REVOKED:".len()..].to_owned()),
+            ),
+            Err(e) => Err(AccessError::Database(e)),
+        }
+    }
+
+    /// Validates and persists (or clears) an account's avatar outside SQLite.
+    ///
+    /// Supports `{ "type": "default" }` or `{ "type": "upload", "data": "<canonical base64>" }`.
+    /// Enforces <= 512 KiB, square dimensions <= 1024×1024, and magic-byte PNG/JPEG/GIF/WebP (no SVG).
+    pub fn set_account_avatar(
+        &self,
+        account_id: &str,
+        source: &Value,
+    ) -> Result<Option<String>, AccessError> {
+        let id = account_id.to_owned();
+        let exists = self.database.read(|conn| {
+            let row: Option<Option<String>> = conn
+                .query_row(
+                    "SELECT revoked_at FROM accounts WHERE id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(DatabaseError::Sqlite)?;
+            Ok(row)
+        })?;
+        match exists {
+            None => return Err(AccessError::NotFound(format!("account {account_id}"))),
+            Some(Some(_)) => {
+                return Err(AccessError::coded("account_revoked", "Account is revoked"));
+            }
+            Some(None) => {}
+        }
+
+        let source_type = source.get("type").and_then(Value::as_str).unwrap_or("");
+        let avatar_path = self.avatar_file_path(account_id);
+        let new_revision = match source_type {
+            "default" => {
+                let _ = std::fs::remove_file(&avatar_path);
+                None
+            }
+            "upload" => {
+                let data = source.get("data").and_then(Value::as_str).ok_or_else(|| {
+                    AccessError::coded("invalid_avatar", "Avatar data is required")
+                })?;
+                let validated = validate_avatar_upload(data)?;
+                write_file_atomic(&avatar_path, &validated.bytes)?;
+                Some(compute_avatar_revision(
+                    &validated.mime_type,
+                    &validated.b64,
+                ))
+            }
+            _ => {
+                return Err(AccessError::coded(
+                    "invalid_avatar",
+                    "Avatar source type must be 'default' or 'upload'",
+                ));
+            }
+        };
+
+        let rev_db = new_revision.clone();
+        let id_db = account_id.to_owned();
+        self.database.write(move |tx| {
+            tx.execute(
+                "UPDATE accounts SET avatar_revision = ?1 WHERE id = ?2",
+                params![rev_db, id_db],
+            )?;
+            Ok(())
+        })?;
+        self.emit_accounts_changed();
+        Ok(new_revision)
+    }
+
+    /// Reads an account's stored avatar revision and image payload (if any).
+    pub fn get_account_avatar(&self, account_id: &str) -> Result<AvatarSnapshot, AccessError> {
+        let id = account_id.to_owned();
+        let rev: Option<Option<String>> = self.database.read(|conn| {
+            conn.query_row(
+                "SELECT avatar_revision FROM accounts WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DatabaseError::Sqlite)
+        })?;
+        let Some(avatar_revision) = rev else {
+            return Err(AccessError::NotFound(format!("account {account_id}")));
+        };
+        let avatar_path = self.avatar_file_path(account_id);
+        let avatar = if avatar_path.exists() {
+            match read_file_with_retry(&avatar_path) {
+                Ok(bytes) => validate_avatar_bytes(&bytes).ok().map(|v| AvatarPayload {
+                    data: v.b64,
+                    mime_type: v.mime_type,
+                }),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        Ok(AvatarSnapshot {
+            account_id: account_id.to_owned(),
+            avatar_revision,
+            avatar,
+        })
+    }
+
+    fn avatar_file_path(&self, account_id: &str) -> PathBuf {
+        self.home
+            .join(AVATARS_DIR)
+            .join(format!("{}.bin", sha256_hex(account_id)))
+    }
+
+    /// Looks up the owning account ID of a device credential (if it exists).
+    pub fn credential_owner_account(
+        &self,
+        credential_id: &str,
+    ) -> Result<Option<String>, AccessError> {
+        let id = credential_id.to_owned();
+        let owner = self.database.read(|conn| {
+            conn.query_row(
+                "SELECT account_id FROM device_credentials WHERE id = ?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(DatabaseError::Sqlite)
+        })?;
+        Ok(owner)
+    }
+
+    /// Checks whether a principal holds every permission in `requested` (used on invite creation).
+    pub fn caller_can_grant_permissions(
+        &self,
+        caller_perms: &[DaemonPermission],
+        requested: &[DaemonPermission],
+    ) -> bool {
+        caller_perms.contains(&DaemonPermission::AccessManage)
+            && requested.iter().all(|p| caller_perms.contains(p))
+    }
+
     /// Creates a persisted pairing invitation (stores only the SHA-256 token hash).
     pub fn create_invitation(
         &self,
@@ -751,6 +1668,7 @@ impl AccessService {
             Ok(())
         })?;
 
+        self.emit_accounts_changed();
         Ok(CreatedInvitation {
             id,
             token,
@@ -760,53 +1678,134 @@ impl AccessService {
 
     /// Cancels an invitation by setting `consumed_at` (shared with redemption -> reports `invite_used`).
     pub fn revoke_invitation(&self, invitation_id: &str) -> Result<(), AccessError> {
+        let _ = self.revoke_invitation_checked(invitation_id)?;
+        Ok(())
+    }
+
+    /// Cancels an invitation and returns `true` if it was newly consumed, `false` if already consumed.
+    pub fn revoke_invitation_checked(&self, invitation_id: &str) -> Result<bool, AccessError> {
         let now = now_iso();
         let id = invitation_id.to_owned();
-        let updated = self.database.write(move |tx| {
-            let count = tx.execute(
-                "UPDATE pairing_invitations SET consumed_at = COALESCE(consumed_at, ?1) WHERE id = ?2",
+        let state = self.database.write(move |tx| {
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT consumed_at FROM pairing_invitations WHERE id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(consumed_at) = existing else {
+                return Ok(None);
+            };
+            if consumed_at.is_some() {
+                return Ok(Some(false));
+            }
+            tx.execute(
+                "UPDATE pairing_invitations SET consumed_at = ?1 WHERE id = ?2",
                 params![now, id],
             )?;
-            Ok(count)
+            Ok(Some(true))
         })?;
-        if updated == 0 {
-            return Err(AccessError::NotFound(format!("invitation {invitation_id}")));
+        match state {
+            None => Err(AccessError::NotFound(format!("invitation {invitation_id}"))),
+            Some(newly_revoked) => {
+                if newly_revoked {
+                    self.emit_accounts_changed();
+                }
+                Ok(newly_revoked)
+            }
         }
-        Ok(())
     }
 
     /// Revokes an enrolled device credential.
     pub fn revoke_credential(&self, credential_id: &str) -> Result<(), AccessError> {
+        let _ = self.revoke_credential_checked(credential_id)?;
+        Ok(())
+    }
+
+    /// Revokes a device credential and returns `(newly_revoked, owning_account_id)`.
+    pub fn revoke_credential_checked(
+        &self,
+        credential_id: &str,
+    ) -> Result<(bool, String), AccessError> {
         let now = now_iso();
         let id = credential_id.to_owned();
-        let updated = self.database.write(move |tx| {
-            let count = tx.execute(
-                "UPDATE device_credentials SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+        let res = self.database.write(move |tx| {
+            let existing: Option<(String, Option<String>)> = tx
+                .query_row(
+                    "SELECT account_id, revoked_at FROM device_credentials WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((account_id, revoked_at)) = existing else {
+                return Ok(None);
+            };
+            if revoked_at.is_some() {
+                return Ok(Some((false, account_id)));
+            }
+            tx.execute(
+                "UPDATE device_credentials SET revoked_at = ?1 WHERE id = ?2",
                 params![now, id],
             )?;
-            Ok(count)
+            Ok(Some((true, account_id)))
         })?;
-        if updated == 0 {
-            return Err(AccessError::NotFound(format!("credential {credential_id}")));
+        match res {
+            None => Err(AccessError::NotFound(format!("credential {credential_id}"))),
+            Some((newly_revoked, account_id)) => {
+                if newly_revoked {
+                    self.emit_accounts_changed();
+                }
+                Ok((newly_revoked, account_id))
+            }
         }
-        Ok(())
     }
 
     /// Revokes an account.
     pub fn revoke_account(&self, account_id: &str) -> Result<(), AccessError> {
+        let _ = self.revoke_account_checked(account_id)?;
+        Ok(())
+    }
+
+    /// Revokes an account and returns `true` if newly revoked, `false` if already revoked.
+    pub fn revoke_account_checked(&self, account_id: &str) -> Result<bool, AccessError> {
+        if account_id == "owner" {
+            return Err(AccessError::coded(
+                "permission_denied",
+                "Built-in owner account cannot be revoked",
+            ));
+        }
         let now = now_iso();
         let id = account_id.to_owned();
-        let updated = self.database.write(move |tx| {
-            let count = tx.execute(
-                "UPDATE accounts SET revoked_at = COALESCE(revoked_at, ?1) WHERE id = ?2",
+        let res = self.database.write(move |tx| {
+            let existing: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT revoked_at FROM accounts WHERE id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(revoked_at) = existing else {
+                return Ok(None);
+            };
+            if revoked_at.is_some() {
+                return Ok(Some(false));
+            }
+            tx.execute(
+                "UPDATE accounts SET revoked_at = ?1 WHERE id = ?2",
                 params![now, id],
             )?;
-            Ok(count)
+            Ok(Some(true))
         })?;
-        if updated == 0 {
-            return Err(AccessError::NotFound(format!("account {account_id}")));
+        match res {
+            None => Err(AccessError::NotFound(format!("account {account_id}"))),
+            Some(newly_revoked) => {
+                if newly_revoked {
+                    self.emit_accounts_changed();
+                }
+                Ok(newly_revoked)
+            }
         }
-        Ok(())
     }
 
     /// Sets, changes, or removes the host password, validating `enrolledCredentialId` for remote
@@ -853,6 +1852,21 @@ impl AccessService {
         write_file_atomic(&self.home.join(HOST_PASSWORD_FILE), &encoded)?;
 
         let evicted = active_sessions.evict_password_only();
+        if let Some(bus) = self
+            .revocation_bus
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            bus.publish(RevocationEvent::PasswordChanged {
+                removed: new_password.is_none(),
+                reason: if new_password.is_none() {
+                    "Host password removed".to_owned()
+                } else {
+                    "Host password changed".to_owned()
+                },
+            });
+        }
         Ok(evicted)
     }
 
@@ -1143,7 +2157,12 @@ impl AccessService {
         });
 
         match tx_res {
-            Ok(decision) => decision,
+            Ok(decision) => {
+                if matches!(decision, AdmissionDecision::Admitted(_)) {
+                    self.emit_accounts_changed();
+                }
+                decision
+            }
             Err(err) => AdmissionDecision::Rejected(HelloRejectionSpec {
                 reason: "invalid_invite".to_owned(),
                 accepts: self.accepted_methods(),
@@ -1259,4 +2278,280 @@ fn sha256_hex(input: &str) -> String {
 
 fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+struct AccountRowData {
+    id: String,
+    service: bool,
+    label: String,
+    avatar_revision: Option<String>,
+    permissions_json: String,
+    metadata_json: String,
+    created_at: String,
+    revoked_at: Option<String>,
+}
+
+impl AccountRowData {
+    fn resolved_permissions(&self) -> Vec<DaemonPermission> {
+        if self.id == "owner" {
+            return ALL_DAEMON_PERMISSIONS.to_vec();
+        }
+        serde_json::from_str(&self.permissions_json).unwrap_or_default()
+    }
+
+    fn into_manager_entry(self, credentials: Vec<CredentialSummary>) -> AccountEntry {
+        let permissions = self.resolved_permissions();
+        let metadata: Map<String, Value> =
+            serde_json::from_str(&self.metadata_json).unwrap_or_default();
+        AccountEntry {
+            id: self.id,
+            service: self.service,
+            label: self.label,
+            avatar_revision: self.avatar_revision,
+            permissions: Some(permissions),
+            metadata: Some(metadata),
+            created_at: Some(self.created_at),
+            credentials: Some(credentials),
+        }
+    }
+
+    fn into_public_entry(self, credentials: Option<Vec<CredentialSummary>>) -> AccountEntry {
+        AccountEntry {
+            id: self.id,
+            service: self.service,
+            label: self.label,
+            avatar_revision: self.avatar_revision,
+            permissions: None,
+            metadata: None,
+            created_at: None,
+            credentials,
+        }
+    }
+}
+
+fn read_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRowData> {
+    let service_int: i64 = r.get(1)?;
+    Ok(AccountRowData {
+        id: r.get(0)?,
+        service: service_int != 0,
+        label: r.get(2)?,
+        avatar_revision: r.get(3)?,
+        permissions_json: r.get(4)?,
+        metadata_json: r.get(5)?,
+        created_at: r.get(6)?,
+        revoked_at: r.get(7)?,
+    })
+}
+
+fn query_credentials_for_account(
+    conn: &rusqlite::Connection,
+    account_id: &str,
+) -> Result<Vec<CredentialSummary>, DatabaseError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, account_id, alg, public_key_b64, label, client_type, created_at, last_used_at, revoked_at
+             FROM device_credentials WHERE account_id = ?1 ORDER BY created_at ASC, id ASC",
+        )
+        .map_err(DatabaseError::Sqlite)?;
+    let rows = stmt
+        .query_map([account_id], |r| {
+            Ok(CredentialSummary {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                alg: r.get(2)?,
+                public_key_b64: r.get(3)?,
+                label: r.get(4)?,
+                client_type: r.get(5)?,
+                created_at: r.get(6)?,
+                last_used_at: r.get(7)?,
+                revoked_at: r.get(8)?,
+            })
+        })
+        .map_err(DatabaseError::Sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(DatabaseError::Sqlite)?;
+    Ok(rows)
+}
+
+fn query_active_invitations(
+    conn: &rusqlite::Connection,
+    now_dt: DateTime<Utc>,
+) -> Result<Vec<InvitationSummary>, DatabaseError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, target_kind, target_account_id, target_label, target_permissions_json, expires_at, created_by_account_id, created_at
+             FROM pairing_invitations WHERE consumed_at IS NULL ORDER BY created_at DESC, id ASC",
+        )
+        .map_err(DatabaseError::Sqlite)?;
+    let rows = stmt
+        .query_map([], |r| {
+            let perms_json: Option<String> = r.get(4)?;
+            let target_permissions =
+                perms_json.and_then(|s| serde_json::from_str::<Vec<DaemonPermission>>(&s).ok());
+            Ok(InvitationSummary {
+                id: r.get(0)?,
+                target_kind: r.get(1)?,
+                target_account_id: r.get(2)?,
+                target_label: r.get(3)?,
+                target_permissions,
+                expires_at: r.get(5)?,
+                created_by_account_id: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })
+        .map_err(DatabaseError::Sqlite)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(DatabaseError::Sqlite)?;
+    Ok(rows
+        .into_iter()
+        .filter(|inv| {
+            DateTime::parse_from_rfc3339(&inv.expires_at)
+                .map(|dt| dt.with_timezone(&Utc) > now_dt)
+                .unwrap_or(false)
+        })
+        .collect())
+}
+
+fn dedup_permissions(list: &[DaemonPermission]) -> Vec<DaemonPermission> {
+    let mut out = Vec::with_capacity(list.len());
+    for perm in list {
+        if !out.contains(perm) {
+            out.push(*perm);
+        }
+    }
+    out
+}
+
+struct ValidatedAvatar {
+    bytes: Vec<u8>,
+    b64: String,
+    mime_type: String,
+}
+
+fn compute_avatar_revision(mime_type: &str, canonical_b64: &str) -> String {
+    format!(
+        "custom:{}",
+        sha256_hex(&format!("{mime_type}\0{canonical_b64}"))
+    )
+}
+
+fn validate_avatar_upload(raw_b64: &str) -> Result<ValidatedAvatar, AccessError> {
+    if raw_b64.is_empty()
+        || raw_b64.len() > MAX_AVATAR_BASE64_LEN
+        || !raw_b64.len().is_multiple_of(4)
+        || !raw_b64
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return Err(AccessError::coded(
+            "invalid_avatar",
+            "Avatar data must be canonical base64 within 512 KiB",
+        ));
+    }
+    let bytes = STANDARD
+        .decode(raw_b64)
+        .map_err(|_| AccessError::coded("invalid_avatar", "Avatar data is not valid base64"))?;
+    validate_avatar_bytes(&bytes)
+}
+
+fn validate_avatar_bytes(bytes: &[u8]) -> Result<ValidatedAvatar, AccessError> {
+    if bytes.is_empty() || bytes.len() > MAX_AVATAR_BYTES {
+        return Err(AccessError::coded(
+            "invalid_avatar",
+            "Avatar must be 512 KB or smaller",
+        ));
+    }
+    let (mime_type, width, height) = sniff_raster_image(bytes).ok_or_else(|| {
+        AccessError::coded(
+            "invalid_avatar",
+            "Unsupported or invalid avatar image format (PNG, JPEG, GIF, or WebP required)",
+        )
+    })?;
+    if width == 0 || width != height || width > MAX_AVATAR_DIMENSION {
+        return Err(AccessError::coded(
+            "invalid_avatar",
+            "Avatar must be a square image up to 1024x1024",
+        ));
+    }
+    Ok(ValidatedAvatar {
+        b64: STANDARD.encode(bytes),
+        bytes: bytes.to_vec(),
+        mime_type: mime_type.to_owned(),
+    })
+}
+
+/// Sniffs magic bytes and parses dimensions for PNG, GIF, WebP, and JPEG (rejects SVG/HTML/text).
+fn sniff_raster_image(bytes: &[u8]) -> Option<(&'static str, u32, u32)> {
+    // PNG: 8-byte signature + IHDR chunk (width u32 BE @ 16, height u32 BE @ 20).
+    if bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some(("image/png", w, h));
+    }
+    // GIF: GIF87a / GIF89a (width u16 LE @ 6, height u16 LE @ 8).
+    if bytes.len() >= 10 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        return Some(("image/gif", w, h));
+    }
+    // WebP: RIFF....WEBP (VP8X / VP8L / VP8).
+    if bytes.len() >= 30 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let chunk = &bytes[12..16];
+        if chunk == b"VP8X" && bytes.len() >= 30 {
+            let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
+            let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+            return Some(("image/webp", w, h));
+        }
+        if chunk == b"VP8L" && bytes.len() >= 25 && bytes[20] == 0x2F {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some(("image/webp", w, h));
+        }
+        if chunk == b"VP8 " && bytes.len() >= 30 && bytes[23..26] == [0x9D, 0x01, 0x2A] {
+            let w = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF) as u32;
+            return Some(("image/webp", w, h));
+        }
+        return None;
+    }
+    // JPEG: SOI (FF D8) scan for SOF0..SOF3/SOF5..SOF7/SOF9..SOF11/SOF13..SOF15.
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                return None;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                continue;
+            }
+            if i + 1 >= bytes.len() {
+                return None;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                return None;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some(("image/jpeg", w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
 }

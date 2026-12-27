@@ -14,10 +14,14 @@ pub mod git_fixture;
 pub mod host_runtime;
 pub mod keepalive;
 pub mod protocol_dto;
+pub mod qr_codec;
+pub mod qr_scanner;
 pub mod replica_cache;
 pub mod secure_store;
 pub mod slice2_dto;
 pub mod slice3_dto;
+pub mod slice4_dto;
+pub mod ssh_tunnel;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
 pub mod timeline_reducer;
@@ -43,6 +47,8 @@ pub use protocol_dto::{
     ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
     ProtocolTransportLocality,
 };
+pub use qr_codec::{ParsedPairingLinkDto, QrCodec};
+pub use qr_scanner::QrScanner;
 pub use secure_store::SecureStore;
 pub use slice2_dto::{
     ArchiveInspectEntryDto, ArchiveWorkspaceResultDto, ArchivedWorkspaceSummaryDto,
@@ -58,6 +64,20 @@ pub use slice3_dto::{
     FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, ForgeSignInRecipeDto,
     FsEntryDto, FsFileReadResultDto, FsFileSubscribeResultDto, FsFileWriteInputDto,
     FsFileWriteResultDto, FsListResultDto,
+};
+pub use slice4_dto::{
+    AccessAccountDto, AccessAccountRevokeResultDto, AccessAccountUpdateInputDto,
+    AccessAccountsListResultDto, AccessCredentialDto, AccessCredentialRevokeResultDto,
+    AccessCurrentAccountDto, AccessInvitationCreateInputDto, AccessInvitationCreateResultDto,
+    AccessInvitationListResultDto, AccessInvitationRevokeResultDto, AccessInvitationSummaryDto,
+    AccessInviteLinksDto, AccessPolicyDto, AccessPolicySetInputDto, AccessPolicySetResultDto,
+    AccessSessionEvictInputDto, AccessSessionEvictResultDto, AccessSessionScopeInputDto,
+    AccessSessionSetScopeResultDto, AccessStatusDto, ConnectedHostAddInputDto,
+    ConnectedHostDirectoryDto, ConnectedHostRemoveResultDto, ConnectedHostSelfDto,
+    ConnectedHostSummaryDto, ConnectedHostUpdateInputDto, HubConnectInputDto,
+    HubDisconnectResultDto, HubPermissionsUpdateInputDto, HubStatusDto, NetworkTunnelTicketDto,
+    PairAndConnectResultDto, ProjectTriggersValidationDto, RelayConfigInputDto, RelayStatusDto,
+    TriggerDiagnosticDto, TriggerValidationItemDto,
 };
 pub use svg_sanitize::SvgIcon;
 pub use terminal_bridge::{
@@ -76,6 +96,8 @@ fn native(registry: &mut Registry) {
         .module::<Format>()
         .module::<CryptoContract>()
         .module::<ProtocolContract>()
+        .module::<QrCodec>()
+        .module::<QrScanner>()
         .module::<SvgIcon>()
         .module::<HostRuntime>()
         .module::<DesktopDaemon>()

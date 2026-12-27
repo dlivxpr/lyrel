@@ -47,3 +47,24 @@ test("parses ERR_FEATURE_UNAVAILABLE_ON_PLATFORM and EXTERNAL_DAEMON_ATTACH_ONLY
   expect(attachOnly.code).toBe("EXTERNAL_DAEMON_ATTACH_ONLY");
   expect(attachOnly.userDetail).toContain("attach-only");
 });
+
+test("parseClientError redacts invite tokens, passwords, tokens, and tickets", () => {
+  const secretInvite = "inv_SUPER_SECRET_999";
+  const secretPassword = "pw_DO_NOT_DISPLAY_888";
+  const structured = parseClientError(
+    `RPC_FAILED: {"code":"RPC_FAILED","message":"dial failed relay://h/s?invite=${secretInvite}&password=${secretPassword}","retryable":false}`,
+  );
+  expect(structured.message).not.toContain(secretInvite);
+  expect(structured.message).not.toContain(secretPassword);
+  expect(structured.userDetail).not.toContain(secretInvite);
+  expect(structured.userDetail).not.toContain(secretPassword);
+  expect(structured.userDetail).toContain("invite=[redacted]");
+  expect(structured.userDetail).toContain("password=[redacted]");
+
+  const plain = parseClientError(
+    `bad request token: "tok_abc123" ticket=tkt_xyz789`,
+  );
+  expect(plain.message).not.toContain("tok_abc123");
+  expect(plain.message).not.toContain("tkt_xyz789");
+  expect(plain.userDetail).toContain("[redacted]");
+});

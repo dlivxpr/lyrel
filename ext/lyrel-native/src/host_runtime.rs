@@ -21,6 +21,7 @@ use crate::error::connection_lost_error;
 #[cfg(target_arch = "wasm32")]
 use crate::error::feature_unavailable_error;
 use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+use crate::qr_codec::{ParsedPairingLinkDto, parse_pairing_link_dto};
 use crate::replica_cache::{CachedWorkspaceLabel, ReplicaCache};
 use crate::secure_store::shared_secure_store;
 use crate::slice2_dto::{
@@ -45,6 +46,27 @@ use crate::slice3_dto::{
     parse_fs_file_read, parse_fs_file_subscribe, parse_fs_file_write, parse_fs_list,
     reveal_native_path,
 };
+use crate::slice4_dto::{
+    AccessAccountDto, AccessAccountRevokeResultDto, AccessAccountUpdateInputDto,
+    AccessAccountsListResultDto, AccessCredentialRevokeResultDto, AccessInvitationCreateInputDto,
+    AccessInvitationCreateResultDto, AccessInvitationListResultDto,
+    AccessInvitationRevokeResultDto, AccessPolicySetInputDto, AccessPolicySetResultDto,
+    AccessSessionEvictInputDto, AccessSessionEvictResultDto, AccessSessionScopeInputDto,
+    AccessSessionSetScopeResultDto, AccessStatusDto, ConnectedHostAddInputDto,
+    ConnectedHostDirectoryDto, ConnectedHostRemoveResultDto, ConnectedHostSummaryDto,
+    ConnectedHostUpdateInputDto, HubConnectInputDto, HubDisconnectResultDto,
+    HubPermissionsUpdateInputDto, HubStatusDto, NetworkTunnelTicketDto, PairAndConnectResultDto,
+    ProjectTriggersValidationDto, RelayConfigInputDto, RelayStatusDto,
+    build_pair_and_connect_result, parse_access_account_revoke_response,
+    parse_access_account_update_response, parse_access_accounts_list_response,
+    parse_access_credential_revoke_response, parse_access_invitation_create_response,
+    parse_access_invitation_list_response, parse_access_invitation_revoke_response,
+    parse_access_policy_set_response, parse_access_session_evict_response,
+    parse_access_session_set_scope_response, parse_access_status_response,
+    parse_hosts_list_response, parse_hosts_single_response, parse_hub_disconnect_response,
+    parse_hub_status_response, parse_network_tunnel_ticket_response, parse_relay_status_response,
+    parse_triggers_validate_response,
+};
 use crate::terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
     TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
@@ -63,9 +85,16 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::keepalive::ProbeOutcome;
 #[cfg(not(target_arch = "wasm32"))]
+use crate::ssh_tunnel::{
+    SshBackoffConfig, SshTunnelHandle, SshTunnelSpec, start_ssh_tunnel_with_backoff,
+};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::native_ws::{
     ConnectionEvent, WsConnectionHandle, client_runtime, connect_direct_ws,
+    connect_direct_ws_with_invite, connect_relay_ws, connect_routed_host,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transport::parse_connected_host_target;
 
 /// Transport kind exposed to TSX (`HostRuntime` candidate dispatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
@@ -74,11 +103,11 @@ pub enum HostTransportKind {
     LocalIpc,
     /// Direct TCP/WebSocket endpoint (`ws://` or `wss://`).
     DirectWs,
-    /// Reserved Relay slot (Slice 4).
+    /// Noise `NK` protected Relay transport (`paseo-relay-e2ee/1`).
     Relay,
-    /// Reserved SSH tunnel slot (Slice 4).
+    /// Managed local SSH port-forwarding tunnel (`shell: false`, native targets only).
     SshTunnel,
-    /// Reserved Connected Host slot (Slice 4).
+    /// Single-hop routed Connected Host transport (`0x30` binary routing).
     ConnectedHost,
 }
 
@@ -487,6 +516,8 @@ struct HostEntry {
     #[cfg(not(target_arch = "wasm32"))]
     conn: Option<WsConnectionHandle>,
     #[cfg(not(target_arch = "wasm32"))]
+    ssh_tunnel: Option<SshTunnelHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
     conn_gen: u64,
     #[cfg(not(target_arch = "wasm32"))]
     wants_connection: bool,
@@ -783,6 +814,8 @@ impl HostRuntime {
                     #[cfg(not(target_arch = "wasm32"))]
                     conn: None,
                     #[cfg(not(target_arch = "wasm32"))]
+                    ssh_tunnel: None,
+                    #[cfg(not(target_arch = "wasm32"))]
                     conn_gen: 0,
                     #[cfg(not(target_arch = "wasm32"))]
                     wants_connection: false,
@@ -894,10 +927,19 @@ impl HostRuntime {
             conn.close();
         }
 
-        rt.hosts
+        let removed_entry = rt
+            .hosts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&host_id);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut entry) = removed_entry
+            && let Some(tunnel) = entry.ssh_tunnel.take()
+        {
+            client_runtime().spawn(tunnel.shutdown());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = removed_entry;
         rt.clear_dir_muxes(&host_id);
         let _ = rt.cache.delete_host(&host_id);
         rt.publish_snapshot();
@@ -955,23 +997,7 @@ impl HostRuntime {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if transport == HostTransportKind::LocalIpc {
-                let auth_resp =
-                    crate::transport::send_local_ipc_json(&url, &json!({ "type": "owner_auth" }))?;
-                let server_id = auth_resp
-                    .get("server_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
-                let listen = auth_resp
-                    .get("listen")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "local IPC owner_auth missing listen address".to_owned())?;
-                let ws_url = format!("ws://{listen}/ws");
-                return connect_ws_and_store(rt, &host_id, &ws_url, password, server_id)
-                    .await
-                    .map(|(summary, _)| summary);
-            }
-            connect_ws_and_store(rt, &host_id, &url, password, None)
+            connect_host_and_store(rt, &host_id, transport, &url, password)
                 .await
                 .map(|(summary, _)| summary)
         }
@@ -980,7 +1006,7 @@ impl HostRuntime {
     /// Gracefully disconnects a host without deleting its saved keypair or host password.
     pub async fn disconnect(host_id: String) -> Result<HostSummaryDto, String> {
         let rt = core();
-        let summary = {
+        let (summary, maybe_tunnel) = {
             let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
             let entry = guard.get_mut(&host_id).ok_or_else(|| {
                 coded_error(
@@ -994,12 +1020,22 @@ impl HostRuntime {
                 conn.close();
             }
             #[cfg(not(target_arch = "wasm32"))]
+            let tunnel = entry.ssh_tunnel.take();
+            #[cfg(target_arch = "wasm32")]
+            let tunnel: Option<()> = None;
+            #[cfg(not(target_arch = "wasm32"))]
             {
                 entry.wants_connection = false;
             }
             entry.summary.state = HostConnectionState::Disconnected;
-            entry.summary.clone()
+            (entry.summary.clone(), tunnel)
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(tunnel) = maybe_tunnel {
+            client_runtime().spawn(tunnel.shutdown());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = maybe_tunnel;
         rt.clear_dir_muxes(&host_id);
         rt.publish_snapshot();
         rt.emit_event("disconnected", &host_id, Some("user_disconnect".to_owned()));
@@ -1036,11 +1072,12 @@ impl HostRuntime {
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let (url, maybe_conn, wants_conn) = {
+                let (url, transport, maybe_conn, wants_conn) = {
                     let guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
                     match guard.get(&id) {
                         Some(entry) => (
                             entry.summary.url.clone(),
+                            entry.summary.transport,
                             entry.conn.clone(),
                             entry.wants_connection,
                         ),
@@ -1058,7 +1095,7 @@ impl HostRuntime {
                             ProbeOutcome::ConfirmedDead { .. } => {
                                 // Immediate zero-backoff reconnect + restore owned_subscriptions.
                                 conn.close();
-                                match connect_ws_and_store(rt, &id, &url, None, None).await {
+                                match connect_host_and_store(rt, &id, transport, &url, None).await {
                                     Ok((_, restored)) => {
                                         results.push(ResumeProbeResultDto {
                                             host_id: id,
@@ -1078,7 +1115,7 @@ impl HostRuntime {
                         });
                     } else {
                         // Already dead: immediate zero-backoff reconnect + restore subscriptions.
-                        match connect_ws_and_store(rt, &id, &url, None, None).await {
+                        match connect_host_and_store(rt, &id, transport, &url, None).await {
                             Ok((_, restored)) => {
                                 results.push(ResumeProbeResultDto {
                                     host_id: id,
@@ -1097,7 +1134,7 @@ impl HostRuntime {
                     }
                 } else if wants_conn {
                     // Unexpectedly disconnected host: zero-backoff reconnect + restore subscriptions.
-                    match connect_ws_and_store(rt, &id, &url, None, None).await {
+                    match connect_host_and_store(rt, &id, transport, &url, None).await {
                         Ok((_, restored)) => {
                             results.push(ResumeProbeResultDto {
                                 host_id: id,
@@ -1180,19 +1217,165 @@ impl HostRuntime {
         shared_secure_store().keeps_host_password()
     }
 
-    /// Validates whether a candidate transport slot is active in Slice 1.
+    /// Validates whether a candidate transport slot is active on this platform.
     pub fn check_transport_slot(transport: HostTransportKind) -> Result<bool, String> {
         validate_transport_slot(transport.into()).map(|()| true)
+    }
+
+    /// Parses any supported **Pairing invitation** link (`#offer=`, `#connect=`, `relay://`,
+    /// `tcp://`, `lyrel://`, `paseo://`) into a typed DTO enforcing `security=protected`.
+    pub fn parse_pairing_link(raw: String) -> Result<ParsedPairingLinkDto, String> {
+        parse_pairing_link_dto(&raw)
+    }
+
+    /// One-click pairing connect: parses `link` (mandating `security=protected` for offers and
+    /// relay links), connects via `Relay` or `DirectWs`, pins/enrolls credentials only after
+    /// admission, and never deletes existing admitted keys or host passwords on rejection.
+    pub async fn pair_and_connect(
+        host_id: Option<String>,
+        label: String,
+        link: String,
+    ) -> Result<PairAndConnectResultDto, String> {
+        let trimmed_label = label.trim().to_owned();
+        if trimmed_label.is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "host label must not be empty",
+                false,
+            ));
+        }
+
+        let parsed = parse_pairing_link_dto(&link)?;
+        let transport = if parsed.recommended_transport == "relay" {
+            HostTransportKind::Relay
+        } else {
+            HostTransportKind::DirectWs
+        };
+        validate_transport_slot(transport.into())?;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, trimmed_label, parsed, transport);
+            Err(feature_unavailable_error(
+                "HostRuntime.pairAndConnect",
+                "WebSocket runtime transport is not compiled for wasm32 native stub",
+            ))
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let rt = core();
+            let resolved_id = match host_id {
+                Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+                _ => {
+                    let n = rt.next_id.fetch_add(1, Ordering::Relaxed);
+                    format!("host_{n}")
+                }
+            };
+
+            let had_existing_entry = {
+                let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&resolved_id) {
+                    entry.summary.state = HostConnectionState::Connecting;
+                    entry.summary.last_error = None;
+                    true
+                } else {
+                    guard.insert(
+                        resolved_id.clone(),
+                        HostEntry {
+                            summary: HostSummaryDto {
+                                host_id: resolved_id.clone(),
+                                label: trimmed_label.clone(),
+                                url: parsed.connect_url.clone(),
+                                transport,
+                                state: HostConnectionState::Connecting,
+                                server_id: None,
+                                subscription_ownership: None,
+                                last_error: None,
+                                active_subscriptions: 0,
+                                has_saved_password: shared_secure_store()
+                                    .has_host_password(&resolved_id)
+                                    .unwrap_or(false),
+                                keeps_host_password: shared_secure_store().keeps_host_password(),
+                            },
+                            conn: None,
+                            ssh_tunnel: None,
+                            conn_gen: 0,
+                            wants_connection: false,
+                            subscriptions: BTreeMap::new(),
+                        },
+                    );
+                    false
+                }
+            };
+            rt.publish_snapshot();
+
+            match connect_host_and_store_with_invite(
+                rt,
+                &resolved_id,
+                transport,
+                &parsed.connect_url,
+                parsed.password.clone(),
+                parsed.invite.clone(),
+            )
+            .await
+            {
+                Ok((summary, _)) => {
+                    // Only update stored label/url/transport after successful admission.
+                    let final_label = {
+                        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(&resolved_id) {
+                            entry.summary.label = trimmed_label.clone();
+                            entry.summary.url = parsed.connect_url.clone();
+                            entry.summary.transport = transport;
+                            entry.summary.label.clone()
+                        } else {
+                            trimmed_label.clone()
+                        }
+                    };
+                    rt.publish_snapshot();
+                    Ok(build_pair_and_connect_result(
+                        &summary.host_id,
+                        &final_label,
+                        &parsed,
+                        "connected",
+                        summary.server_id,
+                        summary.subscription_ownership,
+                    ))
+                }
+                Err(err) => {
+                    // Never delete existing admitted keys, passwords, or pre-existing hosts on failure.
+                    if !had_existing_entry {
+                        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.remove(&resolved_id);
+                    }
+                    rt.publish_snapshot();
+                    Err(err)
+                }
+            }
+        }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn connect_ws_and_store(
+async fn connect_host_and_store(
     rt: &Arc<RuntimeCore>,
     host_id: &str,
-    ws_url: &str,
+    transport: HostTransportKind,
+    url: &str,
     password: Option<String>,
-    _known_server_id: Option<String>,
+) -> Result<(HostSummaryDto, u32), String> {
+    connect_host_and_store_with_invite(rt, host_id, transport, url, password, None).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn connect_host_and_store_with_invite(
+    rt: &Arc<RuntimeCore>,
+    host_id: &str,
+    transport: HostTransportKind,
+    url: &str,
+    password: Option<String>,
+    invite: Option<String>,
 ) -> Result<(HostSummaryDto, u32), String> {
     let effective_pw = password.or_else(|| {
         shared_secure_store()
@@ -1200,28 +1383,129 @@ async fn connect_ws_and_store(
             .ok()
             .flatten()
     });
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ConnectionEvent>();
+    let (event_tx, event_rx) = tokio::sync::mpsc::unbounded_channel::<ConnectionEvent>();
     let host_id_owned = host_id.to_owned();
-    let ws_url_owned = ws_url.to_owned();
+    let url_owned = url.to_owned();
     let client_id = format!("lyrel-nsh-{host_id}");
 
-    let connect_res = client_runtime()
-        .spawn(async move {
-            connect_direct_ws(
-                &host_id_owned,
-                &ws_url_owned,
-                &client_id,
-                effective_pw,
-                shared_secure_store(),
-                event_tx,
-            )
-            .await
-        })
-        .await
-        .map_err(|err| format!("connection task join error: {err}"))?;
+    let connect_res: Result<(WsConnectionHandle, _, Option<SshTunnelHandle>), String> =
+        match transport {
+            HostTransportKind::LocalIpc => {
+                let auth_resp =
+                    crate::transport::send_local_ipc_json(url, &json!({ "type": "owner_auth" }))?;
+                let listen = auth_resp
+                    .get("listen")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "local IPC owner_auth missing listen address".to_owned())?;
+                let ws_url = format!("ws://{listen}/ws");
+                client_runtime()
+                    .spawn(async move {
+                        connect_direct_ws(
+                            &host_id_owned,
+                            &ws_url,
+                            &client_id,
+                            effective_pw,
+                            shared_secure_store(),
+                            event_tx,
+                        )
+                        .await
+                        .map(|(c, i)| (c, i, None))
+                    })
+                    .await
+                    .map_err(|err| format!("connection task join error: {err}"))?
+            }
+            HostTransportKind::DirectWs => client_runtime()
+                .spawn(async move {
+                    connect_direct_ws_with_invite(
+                        &host_id_owned,
+                        &url_owned,
+                        &client_id,
+                        effective_pw,
+                        invite,
+                        shared_secure_store(),
+                        event_tx,
+                    )
+                    .await
+                    .map(|(c, i)| (c, i, None))
+                })
+                .await
+                .map_err(|err| format!("connection task join error: {err}"))?,
+            HostTransportKind::Relay => client_runtime()
+                .spawn(async move {
+                    connect_relay_ws(
+                        &host_id_owned,
+                        &url_owned,
+                        &client_id,
+                        effective_pw,
+                        shared_secure_store(),
+                        event_tx,
+                    )
+                    .await
+                    .map(|(c, i)| (c, i, None))
+                })
+                .await
+                .map_err(|err| format!("connection task join error: {err}"))?,
+            HostTransportKind::SshTunnel => {
+                let spec = SshTunnelSpec::parse(url)?;
+                let ssh_bin = std::path::PathBuf::from("ssh");
+                client_runtime()
+                    .spawn(async move {
+                        let tunnel = start_ssh_tunnel_with_backoff(
+                            &ssh_bin,
+                            &spec,
+                            SshBackoffConfig::default(),
+                        )
+                        .await?;
+                        let local_ws = tunnel.local_ws_url();
+                        match connect_direct_ws(
+                            &host_id_owned,
+                            &local_ws,
+                            &client_id,
+                            effective_pw,
+                            shared_secure_store(),
+                            event_tx,
+                        )
+                        .await
+                        {
+                            Ok((conn, info)) => Ok((conn, info, Some(tunnel))),
+                            Err(err) => {
+                                let diag = tunnel.redacted_stderr();
+                                tunnel.shutdown().await;
+                                if diag.is_empty() {
+                                    Err(err)
+                                } else {
+                                    Err(format!("{err} (ssh stderr: {diag})"))
+                                }
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|err| format!("connection task join error: {err}"))?
+            }
+            HostTransportKind::ConnectedHost => {
+                let target = parse_connected_host_target(url)?;
+                let parent_conn = rt.get_conn(&target.parent_host_id)?;
+                client_runtime()
+                    .spawn(async move {
+                        connect_routed_host(
+                            &host_id_owned,
+                            &parent_conn,
+                            &target.target_server_id,
+                            &client_id,
+                            effective_pw,
+                            shared_secure_store(),
+                            event_tx,
+                        )
+                        .await
+                        .map(|(c, i)| (c, i, None))
+                    })
+                    .await
+                    .map_err(|err| format!("connection task join error: {err}"))?
+            }
+        };
 
-    let (conn, info) = match connect_res {
-        Ok(pair) => pair,
+    let (conn, info, ssh_tunnel) = match connect_res {
+        Ok(triple) => triple,
         Err(err) => {
             if let Some(entry) = rt
                 .hosts
@@ -1237,25 +1521,47 @@ async fn connect_ws_and_store(
         }
     };
 
-    let (summary, my_conn_gen) = {
+    finish_connected_host(rt, host_id, conn, info, ssh_tunnel, event_rx).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn finish_connected_host(
+    rt: &Arc<RuntimeCore>,
+    host_id: &str,
+    conn: WsConnectionHandle,
+    info: crate::transport::native_ws::AdmittedSessionInfo,
+    ssh_tunnel: Option<SshTunnelHandle>,
+    mut event_rx: tokio::sync::mpsc::UnboundedReceiver<ConnectionEvent>,
+) -> Result<(HostSummaryDto, u32), String> {
+    let (summary, my_conn_gen, old_tunnel) = {
         let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.get_mut(host_id).ok_or_else(|| {
-            conn.close();
-            coded_error(
-                CODE_INVALID_ARGUMENT,
-                format!("host '{host_id}' was removed during connect"),
-                false,
-            )
-        })?;
+        let entry = match guard.get_mut(host_id) {
+            Some(e) => e,
+            None => {
+                conn.close();
+                if let Some(tunnel) = ssh_tunnel {
+                    client_runtime().spawn(tunnel.shutdown());
+                }
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("host '{host_id}' was removed during connect"),
+                    false,
+                ));
+            }
+        };
         entry.conn_gen = entry.conn_gen.wrapping_add(1);
         entry.conn = Some(conn.clone());
+        let old = std::mem::replace(&mut entry.ssh_tunnel, ssh_tunnel);
         entry.wants_connection = true;
         entry.summary.state = HostConnectionState::Connected;
         entry.summary.server_id = Some(info.server_id);
         entry.summary.subscription_ownership = Some(info.subscription_ownership);
         entry.summary.last_error = None;
-        (entry.summary.clone(), entry.conn_gen)
+        (entry.summary.clone(), entry.conn_gen, old)
     };
+    if let Some(old) = old_tunnel {
+        client_runtime().spawn(old.shutdown());
+    }
 
     // Spawn lightweight notification forwarder bound to `my_conn_gen` so a stale
     // socket closing after zero-backoff reconnect can never clobber the live state.
@@ -1383,19 +1689,23 @@ async fn connect_ws_and_store(
                     );
                 }
                 ConnectionEvent::Disconnected { reason } => {
-                    let is_current = {
+                    let (is_current, dead_tunnel) = {
                         let mut guard = fwd_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(entry) = guard.get_mut(&fwd_host_id)
                             && entry.conn_gen == my_conn_gen
                         {
                             entry.conn = None;
+                            let dead = entry.ssh_tunnel.take();
                             entry.summary.state = HostConnectionState::Disconnected;
                             entry.summary.last_error = Some(reason.clone());
-                            true
+                            (true, dead)
                         } else {
-                            false
+                            (false, None)
                         }
                     };
+                    if let Some(tunnel) = dead_tunnel {
+                        client_runtime().spawn(tunnel.shutdown());
+                    }
                     if is_current {
                         fwd_rt.clear_dir_muxes(&fwd_host_id);
                         fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
@@ -4290,6 +4600,523 @@ impl HostApi {
             5_000,
         )
         .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 4: Relay configuration & status
+    // -------------------------------------------------------------------------
+
+    /// Reads the daemon's opt-in **Relay** configuration and live connection state
+    /// (`lyrel.relay.status.get.request`; requires `access.manage`).
+    pub async fn get_relay_status(this: Instance<Self>) -> Result<RelayStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "lyrel.relay.status.get.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_relay_status_response(&resp)
+    }
+
+    /// Updates and atomically persists the daemon's opt-in **Relay** configuration
+    /// (`lyrel.relay.config.update.request`; requires `access.manage`).
+    ///
+    /// Supports independent `useTls` (actual outbound WS) and `publicUseTls` (advertised offer).
+    pub async fn update_relay_config(
+        this: Instance<Self>,
+        input: RelayConfigInputDto,
+    ) -> Result<RelayStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "lyrel.relay.config.update.request",
+            "enabled": input.enabled,
+        });
+        if let Some(ep) = input.endpoint {
+            msg["endpoint"] = Value::String(ep);
+        }
+        if let Some(use_tls) = input.use_tls {
+            msg["useTls"] = Value::Bool(use_tls);
+        }
+        if let Some(pub_tls) = input.public_use_tls {
+            msg["publicUseTls"] = Value::Bool(pub_tls);
+        }
+        if let Some(route_id) = input.route_id {
+            msg["routeId"] = Value::String(route_id);
+        }
+        if let Some(base_url) = input.pairing_base_url {
+            msg["pairingBaseUrl"] = Value::String(base_url);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_relay_status_response(&resp)
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 4: Access governance & pairing invitations
+    // -------------------------------------------------------------------------
+
+    /// Queries the host's access policy and the calling principal (`access.status.get.request`).
+    pub async fn access_status_get(this: Instance<Self>) -> Result<AccessStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "access.status.get.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_access_status_response(&resp)
+    }
+
+    /// Updates the host's access policy (`access.policy.set.request`; requires `access.manage`).
+    pub async fn access_policy_set(
+        this: Instance<Self>,
+        input: AccessPolicySetInputDto,
+    ) -> Result<AccessPolicySetResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "access.policy.set.request" });
+        if let Some(mode) = input.mode {
+            msg["mode"] = Value::String(mode);
+        }
+        if let Some(relay_auth) = input.relay_requires_auth {
+            msg["relayRequiresAuth"] = Value::Bool(relay_auth);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_access_policy_set_response(&resp)
+    }
+
+    /// Lists active accounts and credentials (`access.accounts.list.request`).
+    pub async fn access_accounts_list(
+        this: Instance<Self>,
+        observe: Option<bool>,
+    ) -> Result<AccessAccountsListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "access.accounts.list.request" });
+        if let Some(obs) = observe {
+            msg["observe"] = Value::Bool(obs);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        parse_access_accounts_list_response(&resp)
+    }
+
+    /// Updates an account's label, explicit additive permissions, or metadata
+    /// (`access.account.update.request`).
+    pub async fn access_account_update(
+        this: Instance<Self>,
+        input: AccessAccountUpdateInputDto,
+    ) -> Result<AccessAccountDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "access.account.update.request" });
+        if let Some(aid) = input.account_id {
+            msg["accountId"] = Value::String(aid);
+        }
+        if let Some(label) = input.label {
+            msg["label"] = Value::String(label);
+        }
+        if let Some(perms) = input.permissions {
+            msg["permissions"] = json!(perms);
+        }
+        if let Some(meta_json) = input.metadata_json {
+            let meta: Value = serde_json::from_str(&meta_json).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid metadataJson: {err}"),
+                    false,
+                )
+            })?;
+            msg["metadata"] = meta;
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_access_account_update_response(&resp)
+    }
+
+    /// Revokes an account and immediately disconnects its active sessions and tunnels
+    /// (`access.account.revoke.request`; requires `access.manage`).
+    pub async fn access_account_revoke(
+        this: Instance<Self>,
+        account_id: String,
+    ) -> Result<AccessAccountRevokeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "access.account.revoke.request",
+                "accountId": account_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_access_account_revoke_response(&resp)
+    }
+
+    /// Revokes an enrolled device credential and immediately disconnects its active sessions
+    /// (`access.credential.revoke.request`).
+    pub async fn access_credential_revoke(
+        this: Instance<Self>,
+        credential_id: String,
+    ) -> Result<AccessCredentialRevokeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "access.credential.revoke.request",
+                "credentialId": credential_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_access_credential_revoke_response(&resp)
+    }
+
+    /// Creates a single-use **Pairing invitation** (`access.invitation.create.request`) and
+    /// includes a self-contained SVG QR code data URL when a pairing link is available.
+    pub async fn access_invitation_create(
+        this: Instance<Self>,
+        input: AccessInvitationCreateInputDto,
+    ) -> Result<AccessInvitationCreateResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "access.invitation.create.request",
+            "targetKind": input.target_kind,
+        });
+        if let Some(aid) = input.target_account_id {
+            msg["targetAccountId"] = Value::String(aid);
+        }
+        if let Some(label) = input.target_label {
+            msg["targetLabel"] = Value::String(label);
+        }
+        if let Some(perms) = input.target_permissions {
+            msg["targetPermissions"] = json!(perms);
+        }
+        if let Some(ttl) = input.expires_in_ms {
+            msg["expiresInMs"] = json!(ttl);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_access_invitation_create_response(&resp)
+    }
+
+    /// Lists active unconsumed **Pairing invitation** entries (`access.invitation.list.request`).
+    pub async fn access_invitation_list(
+        this: Instance<Self>,
+    ) -> Result<AccessInvitationListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "access.invitation.list.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_access_invitation_list_response(&resp)
+    }
+
+    /// Revokes an active **Pairing invitation** (`access.invitation.revoke.request`).
+    pub async fn access_invitation_revoke(
+        this: Instance<Self>,
+        invitation_id: String,
+    ) -> Result<AccessInvitationRevokeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "access.invitation.revoke.request",
+                "invitationId": invitation_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_access_invitation_revoke_response(&resp)
+    }
+
+    /// Immediately evicts one live session or all sessions for an account
+    /// (`access.session.evict.request`).
+    pub async fn access_session_evict(
+        this: Instance<Self>,
+        input: AccessSessionEvictInputDto,
+    ) -> Result<AccessSessionEvictResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "access.session.evict.request" });
+        if let Some(sid) = input.session_id {
+            msg["sessionId"] = Value::String(sid);
+        }
+        if let Some(aid) = input.account_id {
+            msg["accountId"] = Value::String(aid);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_access_session_evict_response(&resp)
+    }
+
+    /// Restricts or clears the project/workspace/path scope for an active session
+    /// (`access.session.set_scope.request`).
+    pub async fn access_session_set_scope(
+        this: Instance<Self>,
+        input: AccessSessionScopeInputDto,
+    ) -> Result<AccessSessionSetScopeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "access.session.set_scope.request",
+            "sessionId": input.session_id,
+        });
+        if input.clear == Some(true) {
+            msg["scope"] = Value::Null;
+        } else {
+            let mut scope = json!({});
+            if let Some(pids) = input.project_ids {
+                scope["projectIds"] = json!(pids);
+            }
+            if let Some(wids) = input.workspace_ids {
+                scope["workspaceIds"] = json!(wids);
+            }
+            if let Some(prefixes) = input.path_prefixes {
+                scope["pathPrefixes"] = json!(prefixes);
+            }
+            msg["scope"] = scope;
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 10_000).await?;
+        parse_access_session_set_scope_response(&resp)
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 4: Connected hosts CRUD & replaceIdentity
+    // -------------------------------------------------------------------------
+
+    /// Lists the daemon's **Connected host** directory (`hosts.list.request`).
+    pub async fn hosts_list(
+        this: Instance<Self>,
+        observe: Option<bool>,
+    ) -> Result<ConnectedHostDirectoryDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "hosts.list.request" });
+        if let Some(obs) = observe {
+            msg["observe"] = Value::Bool(obs);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        parse_hosts_list_response(&resp)
+    }
+
+    /// Registers a new remote **Connected host** on the daemon (`hosts.add.request`).
+    pub async fn hosts_add(
+        this: Instance<Self>,
+        input: ConnectedHostAddInputDto,
+    ) -> Result<ConnectedHostSummaryDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut body = json!({
+            "connection": input.connection,
+        });
+        if let Some(label) = input.label {
+            body["label"] = Value::String(label);
+        }
+        if let Some(sk) = input.source_key {
+            body["sourceKey"] = Value::String(sk);
+        }
+        if let Some(meta_json) = input.metadata_json {
+            let meta: Value = serde_json::from_str(&meta_json).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid metadataJson: {err}"),
+                    false,
+                )
+            })?;
+            body["metadata"] = meta;
+        }
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "hosts.add.request",
+                "input": body,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_hosts_single_response(&resp)
+    }
+
+    /// Updates an existing **Connected host** registration, optionally confirming
+    /// `replaceIdentity: true` to replace a pinned remote daemon identity (`hosts.update.request`).
+    pub async fn hosts_update(
+        this: Instance<Self>,
+        input: ConnectedHostUpdateInputDto,
+    ) -> Result<ConnectedHostSummaryDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut patch = json!({});
+        if input.clear_label == Some(true) {
+            patch["label"] = Value::Null;
+        } else if let Some(label) = input.label {
+            patch["label"] = Value::String(label);
+        }
+        if let Some(enabled) = input.enabled {
+            patch["enabled"] = Value::Bool(enabled);
+        }
+        if let Some(connection) = input.connection {
+            patch["connection"] = Value::String(connection);
+        }
+        if let Some(replace) = input.replace_identity {
+            patch["replaceIdentity"] = Value::Bool(replace);
+        }
+        if let Some(meta_json) = input.metadata_json {
+            let meta: Value = serde_json::from_str(&meta_json).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid metadataJson: {err}"),
+                    false,
+                )
+            })?;
+            patch["metadata"] = meta;
+        }
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "hosts.update.request",
+                "registrationId": input.registration_id,
+                "patch": patch,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_hosts_single_response(&resp)
+    }
+
+    /// Removes a **Connected host** registration (`hosts.remove.request`).
+    pub async fn hosts_remove(
+        this: Instance<Self>,
+        registration_id: String,
+    ) -> Result<ConnectedHostRemoveResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let _ = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "hosts.remove.request",
+                "registrationId": registration_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        Ok(ConnectedHostRemoveResultDto {
+            registration_id,
+            removed: true,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 4: Hub outbound relationship management
+    // -------------------------------------------------------------------------
+
+    /// Queries the daemon's outbound **Hub** relationship status
+    /// (`hub.management.daemon.get_status.request`).
+    pub async fn hub_get_status(this: Instance<Self>) -> Result<HubStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "hub.management.daemon.get_status.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_hub_status_response(&resp)
+    }
+
+    /// Initiates a pure-outbound **Hub** relationship (`hub.management.daemon.connect.request`).
+    pub async fn hub_connect(
+        this: Instance<Self>,
+        input: HubConnectInputDto,
+    ) -> Result<HubStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "hub.management.daemon.connect.request",
+                "hubUrl": input.hub_url,
+                "token": input.token,
+                "permissions": input.permissions.unwrap_or_default(),
+            }),
+            false,
+            20_000,
+        )
+        .await?;
+        parse_hub_status_response(&resp)
+    }
+
+    /// Disconnects the daemon's outbound **Hub** relationship
+    /// (`hub.management.daemon.disconnect.request`).
+    pub async fn hub_disconnect(
+        this: Instance<Self>,
+        force: Option<bool>,
+    ) -> Result<HubDisconnectResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "hub.management.daemon.disconnect.request" });
+        if let Some(f) = force {
+            msg["force"] = Value::Bool(f);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        parse_hub_disconnect_response(&resp)
+    }
+
+    /// Explicitly grants or revokes **Hub** permissions (such as `"hub.execute"`)
+    /// (`hub.management.daemon.permissions.update.request`).
+    pub async fn hub_update_permissions(
+        this: Instance<Self>,
+        input: HubPermissionsUpdateInputDto,
+    ) -> Result<HubStatusDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "hub.management.daemon.permissions.update.request",
+                "grant": input.grant,
+                "revoke": input.revoke,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        parse_hub_status_response(&resp)
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 4: Triggers-as-Code validation & network-tunnel ticket issuance
+    // -------------------------------------------------------------------------
+
+    /// Validates declarative YAML triggers under `<projectRoot>/.lyrel/triggers/` (falling back
+    /// to `.paseo/triggers/`) via `lyrel-workflows` (`lyrel.triggers.validate.request`).
+    pub async fn validate_project_triggers(
+        this: Instance<Self>,
+        project_root: String,
+    ) -> Result<ProjectTriggersValidationDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.triggers.validate.request",
+                "projectRoot": project_root,
+            }),
+            true,
+            15_000,
+        )
+        .await?;
+        parse_triggers_validate_response(&resp)
+    }
+
+    /// Issues a one-time, short-lived ticket for the binary `network-tunnel` WebSocket endpoint
+    /// (`network.tunnel.create_ticket.request`).
+    pub async fn network_tunnel_create_ticket(
+        this: Instance<Self>,
+    ) -> Result<NetworkTunnelTicketDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "network.tunnel.create_ticket.request" }),
+            false,
+            10_000,
+        )
+        .await?;
+        parse_network_tunnel_ticket_response(&resp)
     }
 
     /// Executes a raw session RPC with explicit idempotency and timeout control.

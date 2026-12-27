@@ -94,13 +94,28 @@ impl fmt::Debug for HostCredentialRecord {
     }
 }
 
-/// Persisted document containing all admitted host credentials.
+/// Persisted per-Daemon protected security pin record keyed by Daemon `server_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonSecurityPinRecord {
+    /// Authoritative Daemon `serverId`.
+    pub server_id: String,
+    /// Pinned base64-encoded Noise X25519 static public key of the Daemon.
+    pub daemon_public_key_b64: String,
+    /// Minimum required security mode (always `"protected"`).
+    pub minimum_security_mode: String,
+}
+
+/// Persisted document containing all admitted host credentials and Daemon security pins.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecureStoreDocument {
     /// Admitted host credentials keyed by `host_id`.
     #[serde(default)]
     pub hosts: BTreeMap<String, HostCredentialRecord>,
+    /// Per-Daemon protected security pins keyed by authoritative Daemon `server_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub daemon_pins: BTreeMap<String, DaemonSecurityPinRecord>,
 }
 
 /// Single-source-of-truth persistence backend for per-Host keys and passwords.
@@ -607,6 +622,105 @@ impl SecureStoreManager {
         Ok(())
     }
 
+    /// Reads the persisted per-Daemon protected security pin for `server_id`.
+    ///
+    /// Always reads directly from the persistent backend (single source of truth).
+    pub fn daemon_security_pin(
+        &self,
+        server_id: &str,
+    ) -> Result<Option<DaemonSecurityPinRecord>, String> {
+        validate_server_id(server_id)?;
+        let doc = self
+            .backend
+            .load()
+            .map_err(|e| coded_error(CODE_SECURE_STORE_ERROR, e, false))?;
+        Ok(doc.daemon_pins.get(server_id).cloned())
+    }
+
+    /// Verifies that `offered_security_mode` is `"protected"` and that `daemon_public_key_b64`
+    /// matches any previously pinned Noise public key for `server_id`.
+    ///
+    /// Fails closed on missing/downgraded security mode or key mismatch without modifying
+    /// persisted pins or existing admitted host credentials.
+    pub fn verify_daemon_security_pin(
+        &self,
+        server_id: &str,
+        daemon_public_key_b64: &str,
+        offered_security_mode: Option<&str>,
+    ) -> Result<(), String> {
+        validate_server_id(server_id)?;
+        validate_minimum_security_mode(offered_security_mode)?;
+        decode_noise_public_key_b64(daemon_public_key_b64)?;
+
+        let doc = self
+            .backend
+            .load()
+            .map_err(|e| coded_error(CODE_SECURE_STORE_ERROR, e, false))?;
+        if let Some(existing) = doc.daemon_pins.get(server_id) {
+            if existing.minimum_security_mode != "protected" {
+                return Err(coded_error(
+                    CODE_SECURE_STORE_ERROR,
+                    "persisted daemon security pin is not in protected mode",
+                    false,
+                ));
+            }
+            if existing.daemon_public_key_b64 != daemon_public_key_b64 {
+                return Err(coded_error(
+                    CODE_SECURE_STORE_ERROR,
+                    format!("daemon public key pin mismatch for server '{server_id}'"),
+                    false,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists a per-Daemon `minimumSecurityMode: "protected"` public-key pin keyed by `server_id`.
+    ///
+    /// Refuses non-`"protected"` modes and refuses to overwrite an existing pin with a
+    /// different Daemon public key.
+    pub fn pin_daemon_security(
+        &self,
+        server_id: &str,
+        daemon_public_key_b64: &str,
+        minimum_security_mode: &str,
+    ) -> Result<(), String> {
+        validate_server_id(server_id)?;
+        validate_minimum_security_mode(Some(minimum_security_mode))?;
+        decode_noise_public_key_b64(daemon_public_key_b64)?;
+
+        let mut doc = self
+            .backend
+            .load()
+            .map_err(|e| coded_error(CODE_SECURE_STORE_ERROR, e, false))?;
+        if let Some(existing) = doc.daemon_pins.get(server_id) {
+            if existing.daemon_public_key_b64 != daemon_public_key_b64 {
+                return Err(coded_error(
+                    CODE_SECURE_STORE_ERROR,
+                    format!(
+                        "refusing to overwrite pinned daemon public key for server '{server_id}'"
+                    ),
+                    false,
+                ));
+            }
+            if existing.minimum_security_mode == "protected" {
+                return Ok(());
+            }
+        }
+
+        doc.daemon_pins.insert(
+            server_id.to_owned(),
+            DaemonSecurityPinRecord {
+                server_id: server_id.to_owned(),
+                daemon_public_key_b64: daemon_public_key_b64.to_owned(),
+                minimum_security_mode: "protected".to_owned(),
+            },
+        );
+        self.backend
+            .save(&doc)
+            .map_err(|e| coded_error(CODE_SECURE_STORE_ERROR, e, false))
+    }
+
     fn resolve_seed(&self, host_id: &str) -> Result<SecretSeed, String> {
         if let Some(cand) = self
             .pending
@@ -661,6 +775,46 @@ fn validate_host_id(host_id: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn validate_server_id(server_id: &str) -> Result<(), String> {
+    if server_id.trim().is_empty() {
+        return Err(coded_error(
+            CODE_INVALID_ARGUMENT,
+            "server_id must not be empty",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn validate_minimum_security_mode(mode: Option<&str>) -> Result<(), String> {
+    if mode != Some("protected") {
+        return Err(coded_error(
+            CODE_SECURE_STORE_ERROR,
+            "minimumSecurityMode must be \"protected\" (downgrade rejected)",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes and strictly validates a 32-byte base64-encoded Noise X25519 static public key.
+pub fn decode_noise_public_key_b64(key_b64: &str) -> Result<[u8; 32], String> {
+    let bytes = STANDARD.decode(key_b64).map_err(|_| {
+        coded_error(
+            CODE_INVALID_ARGUMENT,
+            "invalid base64 daemon public key",
+            false,
+        )
+    })?;
+    bytes.try_into().map_err(|_| {
+        coded_error(
+            CODE_INVALID_ARGUMENT,
+            "daemon public key must decode to 32 bytes",
+            false,
+        )
+    })
 }
 
 fn generate_random_seed() -> Result<[u8; 32], String> {
@@ -895,5 +1049,91 @@ mod tests {
         assert_eq!(tab_1.public_key("host_a").unwrap(), None);
         assert_eq!(tab_2.public_key("host_a").unwrap(), None);
         assert!(!tab_2.has_host_password("host_a").unwrap());
+    }
+
+    #[test]
+    fn daemon_security_pin_persists_protected_and_rejects_downgrade_or_mismatch() {
+        let shared = MemorySecureStoreBackend::new();
+        let tab_1 = SecureStoreManager::new(Arc::new(shared.shared_clone()));
+        let tab_2 = SecureStoreManager::new(Arc::new(shared.shared_clone()));
+
+        let pk_a = STANDARD.encode([0x11u8; 32]);
+        let pk_b = STANDARD.encode([0x22u8; 32]);
+
+        // Admit a host credential first so we can prove pin rejections never delete it.
+        let device_pk = tab_1.begin_pairing("host_relay").unwrap();
+        tab_1.commit_admission("host_relay", "cred_r1").unwrap();
+        tab_1.save_host_password("host_relay", "secret_pw").unwrap();
+
+        // Downgraded or missing minimumSecurityMode MUST be rejected.
+        for bad_mode in ["", "open", "legacy", "none"] {
+            assert!(
+                tab_1
+                    .pin_daemon_security("srv_relay", &pk_a, bad_mode)
+                    .is_err(),
+                "mode '{bad_mode}' must be rejected"
+            );
+        }
+        assert!(
+            tab_1
+                .verify_daemon_security_pin("srv_relay", &pk_a, Some("legacy"))
+                .is_err()
+        );
+        assert!(
+            tab_1
+                .verify_daemon_security_pin("srv_relay", &pk_a, None)
+                .is_err()
+        );
+
+        // Pinning with invalid key length MUST be rejected.
+        assert!(
+            tab_1
+                .pin_daemon_security("srv_relay", &STANDARD.encode([0xAAu8; 16]), "protected")
+                .is_err()
+        );
+
+        // Valid protected pin persists across tabs (single source of truth).
+        tab_1
+            .pin_daemon_security("srv_relay", &pk_a, "protected")
+            .unwrap();
+        let pin = tab_2
+            .daemon_security_pin("srv_relay")
+            .unwrap()
+            .expect("pin persisted");
+        assert_eq!(pin.server_id, "srv_relay");
+        assert_eq!(pin.daemon_public_key_b64, pk_a);
+        assert_eq!(pin.minimum_security_mode, "protected");
+
+        // Matching verify succeeds.
+        tab_2
+            .verify_daemon_security_pin("srv_relay", &pk_a, Some("protected"))
+            .unwrap();
+
+        // Mismatched Daemon public key MUST fail closed and MUST NOT overwrite pin or delete keys.
+        assert!(
+            tab_2
+                .verify_daemon_security_pin("srv_relay", &pk_b, Some("protected"))
+                .is_err()
+        );
+        assert!(
+            tab_2
+                .pin_daemon_security("srv_relay", &pk_b, "protected")
+                .is_err()
+        );
+
+        let after_pin = tab_1.daemon_security_pin("srv_relay").unwrap().unwrap();
+        assert_eq!(after_pin.daemon_public_key_b64, pk_a);
+        assert_eq!(
+            tab_1.public_key("host_relay").unwrap().as_deref(),
+            Some(device_pk.as_str())
+        );
+        assert_eq!(
+            tab_1
+                .persisted_credential_id("host_relay")
+                .unwrap()
+                .as_deref(),
+            Some("cred_r1")
+        );
+        assert!(tab_1.has_host_password("host_relay").unwrap());
     }
 }
