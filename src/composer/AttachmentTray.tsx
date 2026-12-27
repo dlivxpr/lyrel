@@ -86,7 +86,9 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
                 {list.map((att) => {
                   const contract = attachmentIconContract(att);
                   const canPreview =
-                    (att.kind === "text_snippet" || att.kind === "chat_history") &&
+                    (att.kind === "text_snippet" ||
+                      att.kind === "chat_history" ||
+                      att.kind === "review_annotation") &&
                     Boolean(att.content);
 
                   return (

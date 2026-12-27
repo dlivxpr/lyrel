@@ -12,6 +12,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
+use crate::diff_assembler::{
+    DiffSnapshotDto, DiffStreamEventDto, DirSubKey, DirSubscriptionMux, MuxAcquireOutcome,
+    MuxReleaseOutcome, normalize_dir_key_cwd,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::error::connection_lost_error;
 #[cfg(target_arch = "wasm32")]
@@ -31,6 +35,15 @@ use crate::slice2_dto::{
     parse_discovered_worktrees, parse_installation_info, parse_project_config_read,
     parse_project_config_write, parse_provider_instance_single, parse_provider_instances,
     parse_recovery_inspect, parse_update_check_result, parse_update_outcome, parse_validate_branch,
+};
+use crate::slice3_dto::{
+    CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
+    FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, FsFileReadResultDto,
+    FsFileSubscribeResultDto, FsFileWriteInputDto, FsFileWriteResultDto, FsListResultDto,
+    all_forge_definitions, open_native_path, parse_checkout_diff_snapshot,
+    parse_diff_subscribe_result, parse_download_token, parse_file_upload_result,
+    parse_fs_file_read, parse_fs_file_subscribe, parse_fs_file_write, parse_fs_list,
+    reveal_native_path,
 };
 use crate::terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
@@ -229,6 +242,7 @@ pub struct CacheStatsDto {
 
 type TimelineListenerEntry = (String, String, Callback<TimelineBatchDto>);
 type TerminalListenerEntry = (String, String, Callback<TerminalStreamEventDto>);
+type DiffListenerEntry = (String, String, Callback<DiffStreamEventDto>);
 
 thread_local! {
     static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
@@ -238,6 +252,8 @@ thread_local! {
     static ENGINE_TIMELINE_LISTENERS: RefCell<HashMap<u64, TimelineListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_TERMINAL_LISTENERS: RefCell<HashMap<u64, TerminalListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_DIFF_LISTENERS: RefCell<HashMap<u64, DiffListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
     static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -279,6 +295,8 @@ enum PendingEngineDispatch {
     },
     #[cfg(not(target_arch = "wasm32"))]
     TerminalStream(TerminalStreamEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    DiffStream(DiffStreamEventDto),
     SnapshotDirty,
 }
 
@@ -334,7 +352,8 @@ fn maybe_prune_thread_mailbox() {
     let all_empty = ENGINE_EVENT_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_SUB_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_TIMELINE_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_TERMINAL_LISTENERS.with(|m| m.borrow().is_empty());
+        && ENGINE_TERMINAL_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_DIFF_LISTENERS.with(|m| m.borrow().is_empty());
     if !all_empty {
         return;
     }
@@ -405,6 +424,17 @@ fn drain_pending_engine_dispatches() {
                     }
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::DiffStream(ev) => {
+                let ev_cwd_norm = normalize_dir_key_cwd(&ev.cwd);
+                ENGINE_DIFF_LISTENERS.with(|map| {
+                    for (sub_host, sub_cwd, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id && (sub_cwd == "*" || sub_cwd == &ev_cwd_norm) {
+                            cb.post(ev.clone());
+                        }
+                    }
+                });
+            }
             PendingEngineDispatch::SnapshotDirty => {
                 snapshot_dirty = true;
             }
@@ -468,6 +498,8 @@ struct RuntimeCore {
     mailboxes: Mutex<HashMap<u64, VecDeque<PendingEngineDispatch>>>,
     timeline_reducers: Mutex<HashMap<(String, String), TimelineReducerCore>>,
     timeline_reducer_refs: Mutex<HashMap<(String, String), usize>>,
+    diff_mux: Mutex<DirSubscriptionMux>,
+    fs_mux: Mutex<DirSubscriptionMux>,
     next_id: AtomicU64,
     revision: AtomicU64,
     _pump_guard: AtomicBool,
@@ -481,11 +513,33 @@ impl RuntimeCore {
             mailboxes: Mutex::new(HashMap::new()),
             timeline_reducers: Mutex::new(HashMap::new()),
             timeline_reducer_refs: Mutex::new(HashMap::new()),
+            diff_mux: Mutex::new(DirSubscriptionMux::new()),
+            fs_mux: Mutex::new(DirSubscriptionMux::new()),
             next_id: AtomicU64::new(1),
             revision: AtomicU64::new(1),
             _pump_guard: AtomicBool::new(false),
             cache: ReplicaCache::open_default(),
         }
+    }
+
+    fn clear_dir_muxes(&self, host_id: &str) {
+        self.diff_mux
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_host(host_id);
+        self.fs_mux
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_host(host_id);
+    }
+
+    fn server_id_for_host(&self, host_id: &str) -> String {
+        self.hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(host_id)
+            .and_then(|e| e.summary.server_id.clone())
+            .unwrap_or_else(|| host_id.to_owned())
     }
 
     fn snapshot(&self) -> HostListSnapshot {
@@ -550,6 +604,11 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     fn emit_terminal_stream(&self, ev: TerminalStreamEventDto) {
         enqueue_dispatch_all(PendingEngineDispatch::TerminalStream(ev));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_diff_stream(&self, ev: DiffStreamEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::DiffStream(ev));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -839,6 +898,7 @@ impl HostRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&host_id);
+        rt.clear_dir_muxes(&host_id);
         let _ = rt.cache.delete_host(&host_id);
         rt.publish_snapshot();
         rt.emit_event("hostRemoved", &host_id, None);
@@ -940,6 +1000,7 @@ impl HostRuntime {
             entry.summary.state = HostConnectionState::Disconnected;
             entry.summary.clone()
         };
+        rt.clear_dir_muxes(&host_id);
         rt.publish_snapshot();
         rt.emit_event("disconnected", &host_id, Some("user_disconnect".to_owned()));
         drain_pending_engine_dispatches();
@@ -1207,6 +1268,9 @@ async fn connect_ws_and_store(
                 ConnectionEvent::TerminalStream(ev) => {
                     fwd_rt.emit_terminal_stream(ev);
                 }
+                ConnectionEvent::DiffStream(ev) => {
+                    fwd_rt.emit_diff_stream(ev);
+                }
                 ConnectionEvent::SessionNotification(val) => {
                     let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
                     if let Some(payload) = val.get("payload") {
@@ -1333,6 +1397,7 @@ async fn connect_ws_and_store(
                         }
                     };
                     if is_current {
+                        fwd_rt.clear_dir_muxes(&fwd_host_id);
                         fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
                     }
                     break;
@@ -3112,6 +3177,1106 @@ impl HostApi {
         )
         .await?;
         Ok(parse_terminal_activity(&resp))
+    }
+
+    // ── Slice 3: Static Forge manifest, Explorer/FS, Diff (`0x40`–`0x42`), Git & Forge ──
+
+    /// Returns the static 5-brand **Forge** manifest from `lyrel-protocol::forge_manifest`.
+    pub fn forge_definitions(&self) -> Vec<ForgeDefinitionDto> {
+        all_forge_definitions()
+    }
+
+    /// Lists entries inside a directory via `file_explorer_request` (`mode: "list"`).
+    pub async fn file_explorer_list(
+        this: Instance<Self>,
+        cwd: String,
+        path: Option<String>,
+    ) -> Result<FsListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "file_explorer_request",
+            "cwd": cwd,
+            "mode": "list",
+        });
+        if let Some(p) = path {
+            msg["path"] = Value::String(p);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 15_000).await?;
+        Ok(parse_fs_list(&resp))
+    }
+
+    /// Reads file contents & metadata via `file_explorer_request` (`mode: "file"`).
+    pub async fn file_explorer_read(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+        accept_binary: Option<bool>,
+        max_bytes: Option<u64>,
+        if_revision: Option<String>,
+    ) -> Result<FsFileReadResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "file_explorer_request",
+            "cwd": cwd,
+            "path": path,
+            "mode": "file",
+        });
+        if let Some(ab) = accept_binary {
+            msg["acceptBinary"] = Value::Bool(ab);
+        }
+        if let Some(mb) = max_bytes {
+            msg["maxBytes"] = json!(mb);
+        }
+        if let Some(rev) = if_revision {
+            msg["ifRevision"] = Value::String(rev);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 20_000).await?;
+        Ok(parse_fs_file_read(&resp))
+    }
+
+    /// Writes a file atomically with optimistic concurrency locking (`fs.file.write.request`).
+    pub async fn fs_file_write(
+        this: Instance<Self>,
+        input: FsFileWriteInputDto,
+    ) -> Result<FsFileWriteResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "fs.file.write.request",
+            "cwd": input.cwd,
+            "path": input.path,
+            "content": input.content,
+            "expectedModifiedAt": input.expected_modified_at,
+        });
+        if let Some(enc) = input.content_encoding {
+            msg["contentEncoding"] = Value::String(enc);
+        }
+        if let Some(rev) = input.expected_revision {
+            msg["expectedRevision"] = Value::String(rev);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 20_000).await?;
+        Ok(parse_fs_file_write(&resp))
+    }
+
+    /// Subscribes to live disk updates for `path` inside `(serverId, cwd)`, multiplexing sibling
+    /// workspaces sharing the same `(serverId, cwd, path)` onto one daemon subscription.
+    pub async fn fs_file_subscribe(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+        consumer_id: Option<String>,
+    ) -> Result<FsFileSubscribeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let server_id = core().server_id_for_host(&host_id);
+        let norm_path = path.trim().replace('\\', "/");
+        let consumer = consumer_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let key = DirSubKey::new(&host_id, &server_id, &cwd, &format!("fs:{norm_path}"));
+
+        let acquire = core()
+            .fs_mux
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquire(key.clone(), &consumer);
+        if let MuxAcquireOutcome::Reuse {
+            subscription_id: Some(sub_id),
+            ..
+        } = acquire
+        {
+            return Ok(FsFileSubscribeResultDto {
+                subscription_id: sub_id,
+                path: norm_path,
+                revision: None,
+                modified_at: None,
+                reused: true,
+            });
+        }
+
+        let res = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fs.file.subscribe.request",
+                "cwd": cwd,
+                "path": norm_path,
+            }),
+            true,
+            15_000,
+        )
+        .await;
+        match res {
+            Ok(resp) => {
+                let dto = parse_fs_file_subscribe(&resp, false);
+                core()
+                    .fs_mux
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bind_server_subscription(&key, dto.subscription_id.clone(), None);
+                Ok(dto)
+            }
+            Err(err) => {
+                core()
+                    .fs_mux
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release(&key, &consumer);
+                Err(err)
+            }
+        }
+    }
+
+    /// Releases one consumer reference on a multiplexed `(serverId, cwd, path)` file subscription.
+    /// Sends `fs.file.unsubscribe.request` only when the last consumer detaches.
+    pub async fn fs_file_unsubscribe(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+        consumer_id: Option<String>,
+        subscription_id: Option<String>,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let server_id = core().server_id_for_host(&host_id);
+        let norm_path = path.trim().replace('\\', "/");
+        let consumer = consumer_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let key = DirSubKey::new(&host_id, &server_id, &cwd, &format!("fs:{norm_path}"));
+
+        let release = {
+            let mut mux = core().fs_mux.lock().unwrap_or_else(|e| e.into_inner());
+            let r = mux.release(&key, consumer);
+            if r == MuxReleaseOutcome::NotFound
+                && let Some(ref sid) = subscription_id
+            {
+                mux.release_by_subscription_id(&host_id, sid, Some(consumer))
+            } else {
+                r
+            }
+        };
+
+        match release {
+            MuxReleaseOutcome::StillActive { .. } => Ok(false),
+            MuxReleaseOutcome::NeedUnsubscribe {
+                subscription_id: sub_id,
+                ..
+            } => {
+                if let Some(id) = sub_id.or(subscription_id) {
+                    let _ = send_host_rpc(
+                        &host_id,
+                        json!({
+                            "type": "fs.file.unsubscribe.request",
+                            "subscriptionId": id,
+                        }),
+                        true,
+                        10_000,
+                    )
+                    .await?;
+                }
+                Ok(true)
+            }
+            MuxReleaseOutcome::NotFound => {
+                if let Some(id) = subscription_id {
+                    let _ = send_host_rpc(
+                        &host_id,
+                        json!({
+                            "type": "fs.file.unsubscribe.request",
+                            "subscriptionId": id,
+                        }),
+                        true,
+                        10_000,
+                    )
+                    .await?;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+    }
+
+    /// Creates a new file or directory via `fs.entry.create.request`.
+    pub async fn fs_entry_create(
+        this: Instance<Self>,
+        cwd: String,
+        parent_path: String,
+        name: String,
+        kind: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fs.entry.create.request",
+                "cwd": cwd,
+                "parentPath": parent_path,
+                "name": name,
+                "kind": kind,
+            }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Renames a file or directory via `fs.entry.rename.request`.
+    pub async fn fs_entry_rename(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+        name: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fs.entry.rename.request",
+                "cwd": cwd,
+                "path": path,
+                "name": name,
+            }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Duplicates a file or directory via `fs.entry.duplicate.request`.
+    pub async fn fs_entry_duplicate(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fs.entry.duplicate.request",
+                "cwd": cwd,
+                "path": path,
+            }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Deletes a file or directory via `fs.entry.delete.request`.
+    pub async fn fs_entry_delete(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fs.entry.delete.request",
+                "cwd": cwd,
+                "path": path,
+            }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Issues a short-lived one-shot HTTP download token (`file_download_token_request`).
+    pub async fn file_download_token(
+        this: Instance<Self>,
+        cwd: String,
+        path: String,
+    ) -> Result<FileDownloadTokenDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "file_download_token_request",
+                "cwd": cwd,
+                "path": path,
+            }),
+            true,
+            15_000,
+        )
+        .await?;
+        Ok(parse_download_token(&resp))
+    }
+
+    /// Uploads a file via `256 KiB` sequential binary `file-transfer` (`0x10`–`0x12`) frames.
+    pub async fn file_upload(
+        this: Instance<Self>,
+        file_name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<FileUploadResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, file_name, mime_type, bytes);
+            Err(feature_unavailable_error(
+                "HostApi.fileUpload",
+                "binary WS upload is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            let resp = client_runtime()
+                .spawn(async move {
+                    conn.upload_file_binary(&file_name, &mime_type, bytes, Duration::from_secs(60))
+                        .await
+                })
+                .await
+                .map_err(|err| format!("upload task join error: {err}"))??;
+            Ok(parse_file_upload_result(&resp))
+        }
+    }
+
+    /// Registers a listener for reassembled binary diff snapshots (`0x40`–`0x42`) scoped to
+    /// `cwd` (or `"*"` for all directories on this host).
+    pub fn on_diff_event(
+        &self,
+        cwd: String,
+        #[args(event)] listener: Callback<DiffStreamEventDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        let cwd_filter = if cwd == "*" {
+            "*".to_owned()
+        } else {
+            normalize_dir_key_cwd(&cwd)
+        };
+        ENGINE_DIFF_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, (host_id, cwd_filter, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_DIFF_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
+    /// Subscribes to binary `diff` frames (`0x40`–`0x42`) multiplexed by `(serverId, cwd, compare)`.
+    pub async fn diff_subscribe(
+        this: Instance<Self>,
+        input: DiffSubscribeInputDto,
+    ) -> Result<DiffSubscribeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let server_id = core().server_id_for_host(&host_id);
+        let scope = format!(
+            "diff:{}|{}|{}|{}|{}",
+            input.base.trim(),
+            input.head.trim(),
+            input.merge_base.as_deref().unwrap_or(""),
+            u8::from(input.ignore_whitespace.unwrap_or(false)),
+            u8::from(input.highlight.unwrap_or(true)),
+        );
+        let consumer = input
+            .consumer_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let key = DirSubKey::new(&host_id, &server_id, &input.cwd, &scope);
+
+        let acquire = core()
+            .diff_mux
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acquire(key.clone(), &consumer);
+        if let MuxAcquireOutcome::Reuse {
+            subscription_id: Some(sub_id),
+            slot: Some(slot),
+            ..
+        } = acquire
+        {
+            return Ok(DiffSubscribeResultDto {
+                subscription_id: sub_id,
+                slot: slot as u32,
+                revision: 0,
+                compare_key: scope,
+                base_sha: String::new(),
+                head_sha: String::new(),
+                merge_base_sha: String::new(),
+                diff_too_large: false,
+                omitted: Vec::new(),
+                entry_count: 0,
+                reused: true,
+            });
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            core()
+                .diff_mux
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(&key, &consumer);
+            Err(feature_unavailable_error(
+                "HostApi.diffSubscribe",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = match core().get_conn(&host_id) {
+                Ok(c) => c,
+                Err(err) => {
+                    core()
+                        .diff_mux
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(&key, &consumer);
+                    return Err(err);
+                }
+            };
+            let req_id = conn.next_request_id("diff_sub");
+            conn.register_pending_diff_cwd(req_id.clone(), input.cwd.clone());
+            let mut msg = json!({
+                "type": "diff.subscribe.request",
+                "requestId": req_id,
+                "cwd": input.cwd,
+                "base": input.base,
+                "head": input.head,
+            });
+            if let Some(mb) = input.merge_base {
+                msg["mergeBase"] = Value::String(mb);
+            }
+            if let Some(iw) = input.ignore_whitespace {
+                msg["ignoreWhitespace"] = Value::Bool(iw);
+            }
+            if let Some(hl) = input.highlight {
+                msg["highlight"] = Value::Bool(hl);
+            }
+
+            let conn_for_call = conn.clone();
+            let res = client_runtime()
+                .spawn(async move {
+                    conn_for_call
+                        .send_rpc(msg, true, Duration::from_secs(20))
+                        .await
+                })
+                .await
+                .map_err(|err| format!("diff subscribe task join error: {err}"))?;
+            match res {
+                Ok(resp) => {
+                    let dto = parse_diff_subscribe_result(&resp, false);
+                    core()
+                        .diff_mux
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .bind_server_subscription(
+                            &key,
+                            dto.subscription_id.clone(),
+                            Some(dto.slot.min(u8::MAX as u32) as u8),
+                        );
+                    Ok(dto)
+                }
+                Err(err) => {
+                    conn.remove_pending_diff_cwd(&req_id);
+                    core()
+                        .diff_mux
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .release(&key, &consumer);
+                    Err(err)
+                }
+            }
+        }
+    }
+
+    /// Releases one consumer reference on a multiplexed `(serverId, cwd, compare)` diff
+    /// subscription; sends `diff.unsubscribe.request` only when the last consumer detaches.
+    pub async fn diff_unsubscribe(
+        this: Instance<Self>,
+        subscription_id: String,
+        consumer_id: Option<String>,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let release = core()
+            .diff_mux
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_by_subscription_id(&host_id, &subscription_id, consumer_id.as_deref());
+        match release {
+            MuxReleaseOutcome::StillActive { .. } => Ok(false),
+            MuxReleaseOutcome::NeedUnsubscribe {
+                subscription_id: sub_id,
+                slot,
+            } => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(conn) = core().get_conn(&host_id) {
+                    if let Some(s) = slot {
+                        conn.unregister_diff_slot(s);
+                    }
+                    let id = sub_id.unwrap_or(subscription_id);
+                    let _ = conn.send_session_notification(json!({
+                        "type": "diff.unsubscribe.request",
+                        "subscriptionId": id,
+                    }));
+                }
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = (sub_id, slot, subscription_id);
+                }
+                Ok(true)
+            }
+            MuxReleaseOutcome::NotFound => Ok(false),
+        }
+    }
+
+    /// Fetches a one-shot diff snapshot via `checkout.diff.get.request`.
+    pub async fn checkout_diff_get(
+        this: Instance<Self>,
+        cwd: String,
+        compare: Value,
+    ) -> Result<DiffSnapshotDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "checkout.diff.get.request",
+                "cwd": cwd,
+                "compare": compare,
+            }),
+            true,
+            20_000,
+        )
+        .await?;
+        Ok(parse_checkout_diff_snapshot(&resp))
+    }
+
+    /// Fetches directory-backed Git status (`checkout_status_request`).
+    pub async fn checkout_status(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout_status_request", "cwd": cwd }),
+            true,
+            15_000,
+        )
+        .await
+    }
+
+    /// Forces a fresh Git status refresh (`checkout.refresh.request`).
+    pub async fn checkout_refresh(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout.refresh.request", "cwd": cwd }),
+            true,
+            20_000,
+        )
+        .await
+    }
+
+    /// Commits staged (or all) changes via `checkout_commit_request` (synthesizes commit message
+    /// when `message` is omitted).
+    pub async fn checkout_commit(
+        this: Instance<Self>,
+        cwd: String,
+        message: Option<String>,
+        add_all: Option<bool>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout_commit_request",
+            "cwd": cwd,
+        });
+        if let Some(m) = message {
+            msg["message"] = Value::String(m);
+        }
+        if let Some(aa) = add_all {
+            msg["addAll"] = Value::Bool(aa);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Merges `branch` into the current checkout (`checkout_merge_request`).
+    pub async fn checkout_merge(
+        this: Instance<Self>,
+        cwd: String,
+        branch: String,
+        no_ff: Option<bool>,
+        squash: Option<bool>,
+        message: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout_merge_request",
+            "cwd": cwd,
+            "branch": branch,
+        });
+        if let Some(nf) = no_ff {
+            msg["noFf"] = Value::Bool(nf);
+        }
+        if let Some(sq) = squash {
+            msg["squash"] = Value::Bool(sq);
+        }
+        if let Some(m) = message {
+            msg["message"] = Value::String(m);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Merges the repository base branch into the current checkout (`checkout_merge_from_base_request`).
+    pub async fn checkout_merge_from_base(
+        this: Instance<Self>,
+        cwd: String,
+        base_branch: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout_merge_from_base_request",
+            "cwd": cwd,
+        });
+        if let Some(bb) = base_branch {
+            msg["baseBranch"] = Value::String(bb);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Pulls upstream changes (`checkout_pull_request`).
+    pub async fn checkout_pull(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout_pull_request", "cwd": cwd }),
+            false,
+            60_000,
+        )
+        .await
+    }
+
+    /// Pushes current branch upstream (`checkout_push_request`).
+    pub async fn checkout_push(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout_push_request", "cwd": cwd }),
+            false,
+            60_000,
+        )
+        .await
+    }
+
+    /// Discards working tree / staged changes for `paths` (`checkout.discard_changes.request`).
+    pub async fn checkout_discard_changes(
+        this: Instance<Self>,
+        cwd: String,
+        paths: Vec<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "checkout.discard_changes.request",
+                "cwd": cwd,
+                "paths": paths,
+            }),
+            false,
+            20_000,
+        )
+        .await
+    }
+
+    /// Stages working tree / untracked paths via `lyrel.checkout.stage.request`.
+    pub async fn checkout_stage(
+        this: Instance<Self>,
+        cwd: String,
+        paths: Vec<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.checkout.stage.request",
+                "cwd": cwd,
+                "paths": paths,
+            }),
+            false,
+            20_000,
+        )
+        .await
+    }
+
+    /// Unstages indexed paths via `lyrel.checkout.unstage.request`.
+    pub async fn checkout_unstage(
+        this: Instance<Self>,
+        cwd: String,
+        paths: Vec<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.checkout.unstage.request",
+                "cwd": cwd,
+                "paths": paths,
+            }),
+            false,
+            20_000,
+        )
+        .await
+    }
+
+    /// Switches or creates a branch (`checkout_switch_branch_request`).
+    pub async fn checkout_switch_branch(
+        this: Instance<Self>,
+        cwd: String,
+        branch: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "checkout_switch_branch_request",
+                "cwd": cwd,
+                "branch": branch,
+            }),
+            false,
+            20_000,
+        )
+        .await
+    }
+
+    /// Renames the current branch (`checkout.rename_branch.request`).
+    pub async fn checkout_rename_branch(
+        this: Instance<Self>,
+        cwd: String,
+        branch: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "checkout.rename_branch.request",
+                "cwd": cwd,
+                "branch": branch,
+            }),
+            false,
+            20_000,
+        )
+        .await
+    }
+
+    /// Saves working tree changes to Git stash (`stash_save_request`).
+    pub async fn stash_save(
+        this: Instance<Self>,
+        cwd: String,
+        message: Option<String>,
+        include_untracked: Option<bool>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "stash_save_request",
+            "cwd": cwd,
+        });
+        if let Some(m) = message {
+            msg["message"] = Value::String(m);
+        }
+        if let Some(iu) = include_untracked {
+            msg["includeUntracked"] = Value::Bool(iu);
+        }
+        send_host_rpc(&host_id, msg, false, 20_000).await
+    }
+
+    /// Pops a Git stash entry (`stash_pop_request`).
+    pub async fn stash_pop(
+        this: Instance<Self>,
+        cwd: String,
+        stash_ref: Option<String>,
+        index: Option<u32>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "stash_pop_request",
+            "cwd": cwd,
+        });
+        if let Some(r) = stash_ref {
+            msg["ref"] = Value::String(r);
+        }
+        if let Some(i) = index {
+            msg["index"] = json!(i);
+        }
+        send_host_rpc(&host_id, msg, false, 20_000).await
+    }
+
+    /// Lists Git stash entries (`stash_list_request`).
+    pub async fn stash_list(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "stash_list_request", "cwd": cwd }),
+            true,
+            15_000,
+        )
+        .await
+    }
+
+    /// Lists recent commits on the current branch (`checkout.commits.list.request`).
+    pub async fn checkout_commits_list(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout.commits.list.request", "cwd": cwd }),
+            true,
+            15_000,
+        )
+        .await
+    }
+
+    /// Fetches single-commit file diff(s) (`checkout.commits.file_diff.request`).
+    pub async fn checkout_commit_file_diff(
+        this: Instance<Self>,
+        cwd: String,
+        sha: String,
+        path: Option<String>,
+        max_bytes: Option<u64>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout.commits.file_diff.request",
+            "cwd": cwd,
+            "sha": sha,
+        });
+        if let Some(p) = path {
+            msg["path"] = Value::String(p);
+        }
+        if let Some(mb) = max_bytes {
+            msg["maxBytes"] = json!(mb);
+        }
+        send_host_rpc(&host_id, msg, true, 20_000).await
+    }
+
+    /// Fetches directory-backed **Change request** status (`checkout_pr_status_request`).
+    pub async fn checkout_pr_status(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "checkout_pr_status_request", "cwd": cwd }),
+            true,
+            30_000,
+        )
+        .await
+    }
+
+    /// Fetches **Change request** review/comment timeline (`pull_request_timeline_request`).
+    pub async fn pull_request_timeline(
+        this: Instance<Self>,
+        cwd: String,
+        number: u64,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "pull_request_timeline_request",
+            "cwd": cwd,
+            "number": number,
+        });
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, true, 30_000).await
+    }
+
+    /// Creates a new **Change request** on the detected **Forge** (`checkout_pr_create_request`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn checkout_pr_create(
+        this: Instance<Self>,
+        cwd: String,
+        title: String,
+        body: Option<String>,
+        base: Option<String>,
+        head: Option<String>,
+        draft: Option<bool>,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout_pr_create_request",
+            "cwd": cwd,
+            "title": title,
+        });
+        if let Some(b) = body {
+            msg["body"] = Value::String(b);
+        }
+        if let Some(base_ref) = base {
+            msg["base"] = Value::String(base_ref);
+        }
+        if let Some(head_ref) = head {
+            msg["head"] = Value::String(head_ref);
+        }
+        if let Some(d) = draft {
+            msg["draft"] = Value::Bool(d);
+        }
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Merges a **Change request** (`checkout_pr_merge_request`).
+    pub async fn checkout_pr_merge(
+        this: Instance<Self>,
+        cwd: String,
+        number: u64,
+        method: Option<String>,
+        delete_branch: Option<bool>,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout_pr_merge_request",
+            "cwd": cwd,
+            "number": number,
+        });
+        if let Some(m) = method {
+            msg["method"] = Value::String(m);
+        }
+        if let Some(db) = delete_branch {
+            msg["deleteBranch"] = Value::Bool(db);
+        }
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Enables or disables auto-merge on a **Change request** (`checkout.forge.set_auto_merge.request`).
+    pub async fn forge_set_auto_merge(
+        this: Instance<Self>,
+        cwd: String,
+        number: u64,
+        enabled: bool,
+        method: Option<String>,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout.forge.set_auto_merge.request",
+            "cwd": cwd,
+            "number": number,
+            "enabled": enabled,
+        });
+        if let Some(m) = method {
+            msg["method"] = Value::String(m);
+        }
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Fetches detailed CI check output (`checkout.forge.get_check_details.request`).
+    pub async fn forge_get_check_details(
+        this: Instance<Self>,
+        cwd: String,
+        number: Option<u64>,
+        head_sha: Option<String>,
+        check_id: Option<String>,
+        check_name: Option<String>,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "checkout.forge.get_check_details.request",
+            "cwd": cwd,
+        });
+        if let Some(n) = number {
+            msg["number"] = json!(n);
+        }
+        if let Some(s) = head_sha {
+            msg["headSha"] = Value::String(s);
+        }
+        if let Some(cid) = check_id {
+            msg["checkId"] = Value::String(cid);
+        }
+        if let Some(cn) = check_name {
+            msg["checkName"] = Value::String(cn);
+        }
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, true, 30_000).await
+    }
+
+    /// Searches **Change requests** / issues on the detected **Forge** (`forge.search.request`).
+    pub async fn forge_search(
+        this: Instance<Self>,
+        cwd: String,
+        query: String,
+        state: Option<String>,
+        limit: Option<u32>,
+        remote: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "forge.search.request",
+            "cwd": cwd,
+            "query": query,
+        });
+        if let Some(s) = state {
+            msg["state"] = Value::String(s);
+        }
+        if let Some(l) = limit {
+            msg["limit"] = json!(l);
+        }
+        if let Some(r) = remote {
+            msg["remote"] = Value::String(r);
+        }
+        send_host_rpc(&host_id, msg, true, 30_000).await
+    }
+
+    /// Creates a managed **Worktree** from a **Forge** **Change request**
+    /// (`create_paseo_worktree_request` with `forgeCheckout`).
+    pub async fn create_worktree_from_forge_checkout(
+        this: Instance<Self>,
+        input: CreateWorktreeFromForgeInputDto,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut fc = json!({
+            "number": input.number,
+        });
+        if let Some(r) = input.remote {
+            fc["remote"] = Value::String(r);
+        }
+        if let Some(fr) = input.fetch_remote {
+            fc["fetchRemote"] = Value::String(fr);
+        }
+        if let Some(ba) = input.branch_action {
+            fc["branchAction"] = Value::String(ba);
+        }
+        if let Some(bn) = input.branch_name {
+            fc["branchName"] = Value::String(bn);
+        }
+        let mut msg = json!({
+            "type": "create_paseo_worktree_request",
+            "repoRoot": input.repo_root,
+            "forgeCheckout": fc,
+        });
+        if let Some(pid) = input.project_id {
+            msg["projectId"] = Value::String(pid);
+        }
+        if let Some(t) = input.title {
+            msg["title"] = Value::String(t);
+        }
+        send_host_rpc(&host_id, msg, false, 60_000).await
+    }
+
+    /// Opens a file/directory with the host OS default application (desktop only; returns
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on Web / iOS / Android).
+    pub async fn open_path(_this: Instance<Self>, path: String) -> Result<bool, String> {
+        open_native_path(&path)
+    }
+
+    /// Reveals a file/directory in the host OS file manager (desktop only; returns
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on Web / iOS / Android).
+    pub async fn reveal_path(_this: Instance<Self>, path: String) -> Result<bool, String> {
+        reveal_native_path(&path)
     }
 
     /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`).

@@ -18,6 +18,12 @@ import {
   Surface,
 } from "../ui";
 import {
+  getChangeRequestAbbrev,
+  getChangeRequestNoun,
+  parseForgeSearchResults,
+  type ForgeSearchItem,
+} from "../forge/registry";
+import {
   parseDirectorySuggestionsResponse,
   type DirectorySuggestionEntry,
 } from "./suggestions";
@@ -328,6 +334,11 @@ export interface NewWorkspaceDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Optional shortcut to open Add Project when no project exists yet. */
   onRequestAddProject?: () => void;
+  /** Optional custom searchable **Change request** loader overriding `HostApi.forgeSearch`. */
+  onSearchChangeRequests?: (cwd: string, query: string) => Promise<{
+    forge?: string | null;
+    items: readonly ForgeSearchItem[];
+  }>;
   /** Called after Workspace creation/attach succeeds. */
   onWorkspaceCreated?: (result: {
     workspaceId?: string;
@@ -342,8 +353,8 @@ export interface NewWorkspaceDialogProps {
 /**
  * New Workspace creation flow featuring the canonical **Isolation** picker:
  * - `project_directory`: pure directory Workspace creation without modifying Git
- * - `worktree`: unlocked Slice 2 **New worktree** (**Branch off / Check out**) & **Existing worktree** attach
- * - `forge_checkout`: clearly gated with Slice 3 status hint (no crash, no fake success)
+ * - `worktree`: **New worktree** (**Branch off / Check out**) & **Existing worktree** attach
+ * - `forge_checkout`: unlocked Slice 3 searchable PR/MR **Branch off / Check out** into a managed **Worktree**
  */
 export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element {
   const selectedProjectId = signal<string | null>(null);
@@ -359,11 +370,21 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
   const discoveredWorktrees = signal<DiscoveredWorktreeDto[]>([]);
   const loadingWorktrees = signal(false);
   const existingWorktreePath = signal("");
+  // Forge checkout state (Slice 3 unlocked).
+  const forgeSearchQuery = signal("");
+  const forgeSearchResults = signal<ForgeSearchItem[]>([]);
+  const forgeDetectedBrand = signal<string | null>(null);
+  const forgeSearching = signal(false);
+  const forgeSearchError = signal<string | null>(null);
+  const forgeSelectedNumber = signal("");
+  const forgeBranchAction = signal<"branch_off" | "check_out">("branch_off");
+  const forgeBranchName = signal("");
   const phase = signal<WorkspaceCreationPhase>("idle");
   const errorMsg = signal<string | null>(null);
   const createdName = signal<string | null>(null);
   let branchFetchSeq = 0;
   let worktreeFetchSeq = 0;
+  let forgeSearchSeq = 0;
   let retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
   let popOverlay: (() => void) | null = null;
 
@@ -424,12 +445,54 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
     }
   };
 
+  const searchForgeChangeRequests = async (queryOverride?: string) => {
+    const project = activeProject();
+    if (!project) return;
+    const query = queryOverride ?? forgeSearchQuery();
+    const seq = ++forgeSearchSeq;
+    forgeSearching.set(true);
+    forgeSearchError.set(null);
+    let api: HostApi | null = null;
+    try {
+      if (props.onSearchChangeRequests) {
+        const custom = await props.onSearchChangeRequests(project.rootPath, query);
+        if (seq !== forgeSearchSeq) return;
+        if (custom.forge) forgeDetectedBrand.set(custom.forge);
+        forgeSearchResults.set([...custom.items]);
+        return;
+      }
+      api = props.getApi();
+      if (!api) {
+        forgeSearchError.set(t("composer.disconnected"));
+        return;
+      }
+      const raw = await api.forgeSearch(project.rootPath, query, "open", 20, null);
+      if (seq !== forgeSearchSeq) return;
+      const parsed = parseForgeSearchResults(raw, forgeDetectedBrand());
+      if (parsed.forge) forgeDetectedBrand.set(parsed.forge);
+      forgeSearchResults.set([...parsed.items]);
+    } catch (err) {
+      if (seq === forgeSearchSeq) {
+        forgeSearchError.set(String(err));
+        forgeSearchResults.set([]);
+      }
+    } finally {
+      if (props.disposeApi && api) api.dispose();
+      if (seq === forgeSearchSeq) forgeSearching.set(false);
+    }
+  };
+
   const refreshWorktreeMetadata = () => {
-    if (isolation() !== "worktree") return;
-    if (worktreeSubMode() === "new_worktree") {
-      void loadBranchSuggestions();
-    } else {
-      void loadExistingWorktrees();
+    if (isolation() === "worktree") {
+      if (worktreeSubMode() === "new_worktree") {
+        void loadBranchSuggestions();
+      } else {
+        void loadExistingWorktrees();
+      }
+      return;
+    }
+    if (isolation() === "forge_checkout") {
+      void searchForgeChangeRequests();
     }
   };
 
@@ -468,15 +531,6 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
     }
 
     const mode = isolation();
-    if (mode === "forge_checkout") {
-      errorMsg.set(
-        t("composerDeep.newWorkspaceGatedNotice", {
-          slice: t("composerDeep.isolationSliceHint3"),
-        }),
-      );
-      return;
-    }
-
     const project = activeProject();
     if (!project) {
       errorMsg.set(t("composerDeep.newWorkspaceProjectRequired"));
@@ -496,6 +550,64 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
 
     try {
       const trimmedTitle = titleDraft().trim() || null;
+
+      if (mode === "forge_checkout") {
+        const cleanedNum = forgeSelectedNumber().trim().replace(/^[#!]/, "");
+        const parsedNum = Number(cleanedNum);
+        if (!cleanedNum || !Number.isInteger(parsedNum) || parsedNum <= 0) {
+          errorMsg.set(t("forgePanel.checkout.numberRequired"));
+          phase.set("error");
+          return;
+        }
+        const action = forgeBranchAction();
+        const customBranch = forgeBranchName().trim();
+        phase.set("creating");
+        const res = (await api.createWorktreeFromForgeCheckout({
+          repoRoot: project.rootPath,
+          number: parsedNum,
+          projectId: project.projectId,
+          branchAction: action,
+          branchName: action === "branch_off" && customBranch ? customBranch : undefined,
+          title: trimmedTitle ?? undefined,
+        })) as {
+          payload?: {
+            workspace?: {
+              workspaceId?: string;
+              displayName?: string;
+              title?: string;
+              cwd?: string;
+              kind?: string;
+              branch?: string;
+            };
+            forgeCheckout?: {
+              reference?: string;
+              headBranch?: string;
+            };
+          };
+        };
+        phase.set("syncing");
+        const ws = res?.payload?.workspace;
+        const display =
+          ws?.title ??
+          ws?.displayName ??
+          trimmedTitle ??
+          res?.payload?.forgeCheckout?.reference ??
+          project.displayName;
+        createdName.set(display);
+        phase.set("created");
+        retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+        titleDraft.set("");
+        forgeBranchName.set("");
+        props.onWorkspaceCreated?.({
+          workspaceId: ws?.workspaceId,
+          projectId: project.projectId,
+          cwd: ws?.cwd ?? project.rootPath,
+          title: trimmedTitle,
+          kind: ws?.kind ?? "worktree",
+          branch: ws?.branch ?? res?.payload?.forgeCheckout?.headBranch ?? null,
+        });
+        return;
+      }
 
       if (mode === "worktree" && worktreeSubMode() === "new_worktree") {
         const chosenBase = baseBranch().trim() || branches()[0] || "HEAD";
@@ -696,6 +808,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
                     existingWorktreePath.set("");
                     branches.set([]);
                     discoveredWorktrees.set([]);
+                    forgeSearchResults.set([]);
+                    forgeSelectedNumber.set("");
+                    forgeDetectedBrand.set(null);
                     refreshWorktreeMetadata();
                   }}
                 />
@@ -727,7 +842,7 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
                   isolation.set(value);
                   errorMsg.set(null);
                   branchValidationError.set(null);
-                  if (value === "worktree") {
+                  if (value === "worktree" || value === "forge_checkout") {
                     refreshWorktreeMetadata();
                   }
                 }
@@ -760,19 +875,14 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
                   </Radio>
                 </Surface>
 
-                <Surface variant="muted" class="border border-border p-2.5">
+                <Surface variant="card" class="border border-border p-2.5">
                   <Radio testID="isolation-option-forge_checkout" value="forge_checkout">
                     <View class="gap-0.5">
-                      <View class="flex-row items-center gap-1.5">
-                        <Text class="text-xs font-semibold text-foreground">
-                          {t("composerDeep.isolationForge")}
-                        </Text>
-                        <Badge variant="outline" size="sm">
-                          {t("composerDeep.isolationSliceHint3")}
-                        </Badge>
-                      </View>
+                      <Text class="text-xs font-semibold text-foreground">
+                        {t("composerDeep.isolationForge")}
+                      </Text>
                       <Text class="text-xs text-muted-foreground">
-                        {t("composerDeep.isolationForgeDesc")}
+                        {t("forgePanel.checkout.isolationDesc")}
                       </Text>
                     </View>
                   </Radio>
@@ -1002,20 +1112,180 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
             );
           }}
 
-          {/* Slice 3 gating notice (forge_checkout only) */}
+          {/* Unlocked Slice 3 Forge Change request checkout configuration */}
           {() => {
             if (isolation() !== "forge_checkout") return null;
+            const abbrev = () => getChangeRequestAbbrev(forgeDetectedBrand());
+            const noun = () => getChangeRequestNoun(forgeDetectedBrand());
             return (
-              <View
-                testID="new-workspace-gated-notice"
-                class="rounded-sm bg-warning/10 px-2.5 py-1.5"
+              <Surface
+                testID="forge-checkout-config-panel"
+                variant="muted"
+                class="gap-3 border border-border p-3"
               >
-                <Text class="text-xs text-foreground">
-                  {t("composerDeep.newWorkspaceGatedNotice", {
-                    slice: t("composerDeep.isolationSliceHint3"),
-                  })}
+                <Text class="text-xs font-semibold text-foreground">
+                  {t("forgePanel.checkout.panelTitle")}
                 </Text>
-              </View>
+
+                <Field label={t("forgePanel.checkout.searchLabel", { abbrev: abbrev() })}>
+                  <View class="flex-row items-center gap-2">
+                    <View class="min-w-0 flex-1">
+                      <Input
+                        testID="forge-checkout-search-input"
+                        size="sm"
+                        value={forgeSearchQuery()}
+                        placeholder={t("forgePanel.checkout.searchPlaceholder", { noun: noun() })}
+                        accessibilityLabel={t("forgePanel.checkout.searchLabel", { abbrev: abbrev() })}
+                        onChange={({ value }) => {
+                          forgeSearchQuery.set(value);
+                        }}
+                      />
+                    </View>
+                    <Button
+                      testID="forge-checkout-search-btn"
+                      variant="outline"
+                      size="sm"
+                      disabled={forgeSearching()}
+                      loading={forgeSearching()}
+                      onPress={() => void searchForgeChangeRequests()}
+                    >
+                      {forgeSearching()
+                        ? t("forgePanel.checkout.searching")
+                        : t("forgePanel.checkout.searchAction")}
+                    </Button>
+                  </View>
+                </Field>
+
+                {() => {
+                  const err = forgeSearchError();
+                  if (err) {
+                    return (
+                      <View
+                        testID="forge-checkout-search-error"
+                        class="rounded-sm bg-destructive/10 px-2 py-1.5"
+                      >
+                        <Text class="text-xs text-destructive">
+                          {t("forgePanel.checkout.searchError", { error: err })}
+                        </Text>
+                      </View>
+                    );
+                  }
+                  const list = forgeSearchResults();
+                  if (forgeSearching() && list.length === 0) {
+                    return (
+                      <View class="items-center py-2">
+                        <Spinner size="sm" />
+                      </View>
+                    );
+                  }
+                  if (list.length === 0) {
+                    return (
+                      <Text
+                        testID="forge-checkout-search-empty"
+                        class="text-xs text-muted-foreground"
+                      >
+                        {t("forgePanel.checkout.searchEmpty", { abbrev: abbrev() })}
+                      </Text>
+                    );
+                  }
+                  return (
+                    <View class="gap-1.5">
+                      {list.map((item) => {
+                        const isSelected = () =>
+                          forgeSelectedNumber().trim().replace(/^[#!]/, "") === String(item.number);
+                        return (
+                          <Button
+                            testID={`forge-checkout-result-${item.number}`}
+                            variant={isSelected() ? "secondary" : "outline"}
+                            size="sm"
+                            class="justify-start"
+                            onPress={() => {
+                              forgeSelectedNumber.set(String(item.number));
+                              if (errorMsg()) errorMsg.set(null);
+                            }}
+                          >
+                            <View class="flex-row flex-wrap items-center gap-1.5">
+                              <Badge variant="outline" size="sm">
+                                {item.reference}
+                              </Badge>
+                              <Text class="text-xs font-medium text-foreground">{item.title}</Text>
+                              {item.headRef ? (
+                                <Text class="font-mono text-xs text-muted-foreground">
+                                  {item.headRef}
+                                </Text>
+                              ) : null}
+                            </View>
+                          </Button>
+                        );
+                      })}
+                    </View>
+                  );
+                }}
+
+                <Field label={t("forgePanel.checkout.numberLabel", { abbrev: abbrev() })} required>
+                  <Input
+                    testID="forge-checkout-number-input"
+                    size="sm"
+                    value={forgeSelectedNumber()}
+                    placeholder={t("forgePanel.checkout.numberPlaceholder")}
+                    accessibilityLabel={t("forgePanel.checkout.numberLabel", { abbrev: abbrev() })}
+                    onChange={({ value }) => {
+                      forgeSelectedNumber.set(value);
+                      if (errorMsg()) errorMsg.set(null);
+                    }}
+                  />
+                </Field>
+
+                <Field label={t("forgePanel.checkout.branchActionLabel")}>
+                  <RadioGroup
+                    testID="forge-checkout-branch-action-group"
+                    value={forgeBranchAction()}
+                    onChange={({ value }) => {
+                      if (value === "branch_off" || value === "check_out") {
+                        forgeBranchAction.set(value);
+                      }
+                    }}
+                  >
+                    <View class="gap-1.5">
+                      <Radio testID="forge-checkout-action-branch_off" value="branch_off">
+                        <View class="gap-0.5">
+                          <Text class="text-xs font-medium text-foreground">
+                            {t("forgePanel.checkout.branchOff")}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground">
+                            {t("forgePanel.checkout.branchOffDesc")}
+                          </Text>
+                        </View>
+                      </Radio>
+                      <Radio testID="forge-checkout-action-check_out" value="check_out">
+                        <View class="gap-0.5">
+                          <Text class="text-xs font-medium text-foreground">
+                            {t("forgePanel.checkout.checkOut")}
+                          </Text>
+                          <Text class="text-xs text-muted-foreground">
+                            {t("forgePanel.checkout.checkOutDesc")}
+                          </Text>
+                        </View>
+                      </Radio>
+                    </View>
+                  </RadioGroup>
+                </Field>
+
+                {() =>
+                  forgeBranchAction() === "branch_off" ? (
+                    <Field label={t("forgePanel.checkout.branchNameLabel")}>
+                      <Input
+                        testID="forge-checkout-branch-name-input"
+                        size="sm"
+                        value={forgeBranchName()}
+                        placeholder={t("forgePanel.checkout.branchNamePlaceholder")}
+                        accessibilityLabel={t("forgePanel.checkout.branchNameLabel")}
+                        onChange={({ value }) => forgeBranchName.set(value)}
+                      />
+                    </Field>
+                  ) : null
+                }
+              </Surface>
             );
           }}
 
@@ -1027,11 +1297,13 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
               p === "validating"
                 ? t("composerDeep.newWorkspaceProgressValidating")
                 : p === "creating"
-                  ? isolation() === "worktree"
-                    ? worktreeSubMode() === "existing_worktree"
-                      ? t("composerDeep.worktreeProgressAttaching")
-                      : t("composerDeep.worktreeProgressCreating")
-                    : t("composerDeep.newWorkspaceProgressCreating")
+                  ? isolation() === "forge_checkout"
+                    ? t("forgePanel.checkout.progressCreating")
+                    : isolation() === "worktree"
+                      ? worktreeSubMode() === "existing_worktree"
+                        ? t("composerDeep.worktreeProgressAttaching")
+                        : t("composerDeep.worktreeProgressCreating")
+                      : t("composerDeep.newWorkspaceProgressCreating")
                   : p === "syncing"
                     ? t("composerDeep.newWorkspaceProgressSyncing")
                     : p === "created"
@@ -1079,7 +1351,6 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
             variant="primary"
             size="sm"
             disabled={
-              isolation() === "forge_checkout" ||
               phase() === "validating" ||
               phase() === "creating" ||
               phase() === "syncing"

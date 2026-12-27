@@ -35,7 +35,7 @@ use lyrel_protocol::session::checkout_forge::{CheckoutForgeInbound, CheckoutForg
 use lyrel_protocol::session::daemon::{
     DaemonInbound, DaemonOutbound, RpcErrorPayload, StatusPayload,
 };
-use lyrel_protocol::session::fs::{FsInbound, FsOutbound};
+use lyrel_protocol::session::fs::FsOutbound;
 use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
 use lyrel_protocol::session::sync::{SyncInbound, SyncOutbound};
 use lyrel_protocol::session::workspaces::{WorkspacesInbound, WorkspacesOutbound};
@@ -49,10 +49,12 @@ use crate::access::{
     close_reason_for_hello_rejection, format_hello_rejected_frame,
 };
 use crate::authorization::{AuthorizationService, InboundOperation, SessionAuthorization};
+use crate::checkout_ops::try_handle_lyrel_checkout_extension;
 use crate::directory_suggestions::{SearchDirectoryEntriesOptions, search_directory_entries};
 use crate::directory_sync::BackgroundVisibility;
 use crate::file_guard::{CODE_PATH_FORBIDDEN, DAEMON_STATE_ACCESS_MESSAGE};
 use crate::file_transfer::{FileTransferError, FileTransferSession};
+use crate::fs_service::handle_fs_message;
 use crate::http_server::SharedDaemonState;
 use crate::owned_subscriptions::SourceId;
 use crate::receipts::{
@@ -390,8 +392,9 @@ pub async fn handle_ws_connection(
     let authz_service = AuthorizationService::new();
     let mut caps_binding = SessionCapsBinding::new();
     let mut handshake = HandshakeState::AwaitingHello;
-    let mut file_transfer_session =
-        FileTransferSession::new(state.file_transfer.max_upload_bytes());
+    let mut file_transfer_session = Some(FileTransferSession::new(
+        state.file_transfer.max_upload_bytes(),
+    ));
     let mut frame_transport = Some(
         FrameTransport::new(
             FrameTransportConfig {
@@ -566,7 +569,7 @@ async fn process_single_frame(
     offload_threshold: usize,
     caps_binding: &mut SessionCapsBinding,
     handshake: &mut HandshakeState,
-    file_transfer_session: &mut FileTransferSession,
+    file_transfer_session: &mut Option<FileTransferSession>,
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
     terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
@@ -661,7 +664,8 @@ async fn process_single_frame(
                         state,
                         sender,
                         file_transfer_session,
-                    );
+                    )
+                    .await;
                 }
             }
             Ok(())
@@ -857,7 +861,8 @@ async fn handle_text_envelope(
                 sender,
                 terminal_ws_state.as_ref(),
                 &message,
-            );
+            )
+            .await;
             Ok(())
         }
     }
@@ -989,7 +994,7 @@ fn send_server_info(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_session_message(
+async fn handle_session_message(
     source_id: SourceId,
     ownership: SubscriptionOwnership,
     authz: &SessionAuthorization,
@@ -1017,6 +1022,9 @@ fn handle_session_message(
         return;
     }
     if try_handle_lyrel_terminal_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_checkout_extension(&parsed_json, authz, state, sender) {
         return;
     }
     let request_id = parsed_json
@@ -1152,10 +1160,25 @@ fn handle_session_message(
             handle_workspaces_message(*inner, state, sender);
         }
         SessionInboundMessage::CheckoutForge(inner) => {
-            handle_checkout_forge_message(*inner, state, sender);
+            handle_checkout_forge_message(
+                *inner,
+                source_id,
+                ownership,
+                client_subscription_id,
+                state,
+                sender,
+            );
         }
         SessionInboundMessage::Fs(inner) => {
-            handle_fs_message(*inner, state, sender);
+            handle_fs_message(
+                *inner,
+                source_id,
+                ownership,
+                client_subscription_id,
+                state,
+                sender,
+            )
+            .await;
         }
         SessionInboundMessage::Sync(inner) => {
             handle_sync_message(*inner, state, sender);
@@ -1198,13 +1221,13 @@ fn handle_session_message(
     }
 }
 
-fn handle_binary_file_transfer(
+async fn handle_binary_file_transfer(
     bin: Bytes,
     authz: &SessionAuthorization,
     authz_service: &AuthorizationService,
     state: &Arc<SharedDaemonState>,
     sender: &OutboundSender,
-    session: &mut FileTransferSession,
+    session_slot: &mut Option<FileTransferSession>,
 ) {
     if let Err(err) = authz_service.check_inbound(authz, InboundOperation::FileUploadRequest) {
         send_rpc_error(
@@ -1234,7 +1257,39 @@ fn handle_binary_file_transfer(
         | FileTransferFrame::Chunk { request_id, .. }
         | FileTransferFrame::End { request_id } => request_id.clone(),
     };
-    match session.handle_frame(frame, &state.file_transfer) {
+    let Some(mut session) = session_slot.take() else {
+        send_rpc_error(
+            sender,
+            &req_id,
+            Some("file.upload.request"),
+            "internal_error",
+            "File transfer session unavailable",
+        );
+        return;
+    };
+    let store = Arc::clone(&state.file_transfer);
+    let task_res = tokio::task::spawn_blocking(move || {
+        let res = session.handle_frame(frame, &store);
+        (session, res)
+    })
+    .await;
+    let res = match task_res {
+        Ok((session_back, out)) => {
+            *session_slot = Some(session_back);
+            out
+        }
+        Err(join_err) => {
+            send_rpc_error(
+                sender,
+                &req_id,
+                Some("file.upload.request"),
+                "internal_error",
+                &join_err.to_string(),
+            );
+            return;
+        }
+    };
+    match res {
         Ok(Some(record)) => {
             let resp = FsOutbound::FileUploadResponse {
                 payload: json!({
@@ -1311,60 +1366,106 @@ fn handle_projects_message(
             );
         }
         ProjectsInbound::ProjectAddRequest(req) => {
-            let path = std::path::Path::new(&req.cwd);
-            match state.projects.add_or_open(path) {
-                Ok(project) => {
-                    if let Ok(val) = serde_json::to_value(&project) {
-                        state
-                            .directory_sync
-                            .sequence_project_change(Some(val), &project.project_id);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let cwd = req.cwd;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    state_blocking
+                        .projects
+                        .add_or_open(std::path::Path::new(&cwd))
+                })
+                .await;
+                match res {
+                    Ok(Ok(project)) => {
+                        state.git_root_watcher.watch_project_root(
+                            &project.project_id,
+                            std::path::Path::new(&project.root_path),
+                        );
+                        if let Ok(val) = serde_json::to_value(&project) {
+                            state
+                                .directory_sync
+                                .sequence_project_change(Some(val), &project.project_id);
+                        }
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ProjectAddResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "project": project,
+                                }),
+                            },
+                        );
                     }
-                    send_session_json(
-                        sender,
-                        &ProjectsOutbound::ProjectAddResponse {
-                            payload: json!({
-                                "requestId": req.request_id,
-                                "project": project,
-                            }),
-                        },
-                    );
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.add.request"),
+                        "invalid_directory",
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.add.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
                 }
-                Err(err) => send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("project.add.request"),
-                    "invalid_directory",
-                    &err.to_string(),
-                ),
-            }
+            });
         }
         ProjectsInbound::OpenProjectRequest(req) => {
-            let path = std::path::Path::new(&req.cwd);
-            match state.projects.add_or_open(path) {
-                Ok(project) => {
-                    if let Ok(val) = serde_json::to_value(&project) {
-                        state
-                            .directory_sync
-                            .sequence_project_change(Some(val), &project.project_id);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let cwd = req.cwd;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    state_blocking
+                        .projects
+                        .add_or_open(std::path::Path::new(&cwd))
+                })
+                .await;
+                match res {
+                    Ok(Ok(project)) => {
+                        state.git_root_watcher.watch_project_root(
+                            &project.project_id,
+                            std::path::Path::new(&project.root_path),
+                        );
+                        if let Ok(val) = serde_json::to_value(&project) {
+                            state
+                                .directory_sync
+                                .sequence_project_change(Some(val), &project.project_id);
+                        }
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::OpenProjectResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "project": project,
+                                }),
+                            },
+                        );
                     }
-                    send_session_json(
-                        sender,
-                        &ProjectsOutbound::OpenProjectResponse {
-                            payload: json!({
-                                "requestId": req.request_id,
-                                "project": project,
-                            }),
-                        },
-                    );
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("open_project_request"),
+                        "invalid_directory",
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("open_project_request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
                 }
-                Err(err) => send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("open_project_request"),
-                    "invalid_directory",
-                    &err.to_string(),
-                ),
-            }
+            });
         }
         ProjectsInbound::ProjectRenameRequest(req) => {
             match state.projects.rename(&req.project_id, req.custom_name) {
@@ -1393,10 +1494,115 @@ fn handle_projects_message(
                 ),
             }
         }
+        ProjectsInbound::ProjectIconSetRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let project_id = req.project_id;
+            let source = req.source;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    handle_project_icon_set(&state, &project_id, &source)
+                })
+                .await;
+                match res {
+                    Ok(Ok(project)) => {
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ProjectIconSetResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "project": project,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err((code, msg))) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.icon.set.request"),
+                        code,
+                        &msg,
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.icon.set.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProjectsInbound::ProjectIconGetRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let project_id = req.project_id;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    state.projects.read_custom_icon(&project_id)
+                })
+                .await;
+                match res {
+                    Ok(Ok(Some(icon))) => {
+                        use base64::Engine as _;
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(&icon.bytes);
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ProjectIconGetResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "icon": {
+                                        "fileName": icon.file_name,
+                                        "extension": icon.extension,
+                                        "mimeType": icon.mime_type,
+                                        "dataBase64": encoded,
+                                    },
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Ok(None)) => {
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ProjectIconGetResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "icon": Value::Null,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        let code = match err {
+                            crate::projects::ProjectError::NotFound(_) => "project_not_found",
+                            crate::projects::ProjectError::InvalidIcon(_) => "invalid_project_icon",
+                            _ => "project_icon_read_failed",
+                        };
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("project.icon.get.request"),
+                            code,
+                            &err.to_string(),
+                        );
+                    }
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.icon.get.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
         ProjectsInbound::ProjectRemoveRequest(req) => {
             match state.projects.remove(&req.project_id) {
                 Ok(removed) => {
                     if removed {
+                        state.git_root_watcher.unwatch_project(&req.project_id);
                         state
                             .directory_sync
                             .sequence_project_change(None, &req.project_id);
@@ -1540,6 +1746,74 @@ fn handle_projects_message(
     }
 }
 
+fn handle_project_icon_set(
+    state: &SharedDaemonState,
+    project_id: &str,
+    source: &Value,
+) -> Result<crate::projects::ProjectRecord, (&'static str, String)> {
+    use base64::Engine as _;
+
+    let map_err = |err: crate::projects::ProjectError| {
+        let code = match err {
+            crate::projects::ProjectError::NotFound(_) => "project_not_found",
+            crate::projects::ProjectError::InvalidIcon(_) => "invalid_project_icon",
+            _ => "project_icon_write_failed",
+        };
+        (code, err.to_string())
+    };
+
+    if source.is_null()
+        || source
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == "clear" || k == "none")
+    {
+        return state
+            .projects
+            .clear_custom_icon(project_id)
+            .map_err(map_err);
+    }
+
+    let extension = source
+        .get("extension")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            (
+                "invalid_project_icon",
+                "icon extension is required".to_owned(),
+            )
+        })?;
+    let encoded = source
+        .get("dataBase64")
+        .or_else(|| source.get("base64"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            (
+                "invalid_project_icon",
+                "icon dataBase64 is required".to_owned(),
+            )
+        })?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|e| {
+            (
+                "invalid_project_icon",
+                format!("invalid base64 icon data: {e}"),
+            )
+        })?;
+
+    let updated = state
+        .projects
+        .set_custom_icon(project_id, extension, &bytes)
+        .map_err(map_err)?;
+    if let Ok(val) = serde_json::to_value(&updated) {
+        state
+            .directory_sync
+            .sequence_project_change(Some(val), &updated.project_id);
+    }
+    Ok(updated)
+}
+
 fn handle_workspaces_message(
     msg: WorkspacesInbound,
     state: &Arc<SharedDaemonState>,
@@ -1653,6 +1927,10 @@ fn handle_workspaces_message(
                 .await;
                 match res {
                     Ok(Ok(outcome)) => {
+                        state.git_runtime_store.register_workspace(
+                            &outcome.workspace.workspace_id,
+                            std::path::Path::new(&outcome.workspace.cwd),
+                        );
                         if let Some(adm) = admission {
                             let _ = state.creation_receipts.complete(
                                 &adm.identity,
@@ -1817,6 +2095,9 @@ fn handle_workspaces_message(
                 .await;
                 match res {
                     Ok(Ok(outcome)) => {
+                        state
+                            .git_runtime_store
+                            .unregister_workspace_by_id(&outcome.workspace.workspace_id);
                         if let Some(val) = workspace_sync_value(outcome.workspace.clone())
                             && let Ok(mut archive) = state.workspace_archive_sync.lock()
                         {
@@ -1912,6 +2193,9 @@ fn handle_workspaces_message(
                 .await;
                 match res {
                     Ok(Ok(ws)) => {
+                        state
+                            .git_runtime_store
+                            .register_workspace(&ws.workspace_id, std::path::Path::new(&ws.cwd));
                         if let Ok(mut archive) = state.workspace_archive_sync.lock() {
                             archive.remove_with_update(&ws.workspace_id, None);
                         }
@@ -1996,6 +2280,9 @@ fn handle_workspaces_message(
                 .await;
                 match res {
                     Ok(Ok(ws)) => {
+                        state
+                            .git_runtime_store
+                            .register_workspace(&ws.workspace_id, std::path::Path::new(&ws.cwd));
                         if let Ok(mut archive) = state.workspace_archive_sync.lock() {
                             archive.remove_with_update(&ws.workspace_id, None);
                         }
@@ -2330,10 +2617,120 @@ fn parse_workspace_isolation(source: &Value) -> Result<WorkspaceIsolation, (&'st
 
 fn handle_checkout_forge_message(
     msg: CheckoutForgeInbound,
+    source_id: SourceId,
+    ownership: SubscriptionOwnership,
+    client_subscription_id: Option<String>,
     state: &Arc<SharedDaemonState>,
     sender: &OutboundSender,
 ) {
     match msg {
+        CheckoutForgeInbound::DiffSubscribeRequest(req) => {
+            crate::diff_service::handle_diff_subscribe(
+                req,
+                source_id,
+                ownership,
+                client_subscription_id,
+                state,
+                sender,
+            );
+        }
+        CheckoutForgeInbound::DiffUnsubscribeRequest(req) => {
+            crate::diff_service::handle_diff_unsubscribe(req, source_id, state);
+        }
+        CheckoutForgeInbound::SubscribeCheckoutDiffRequest(req) => {
+            crate::diff_service::handle_subscribe_checkout_diff(
+                req,
+                source_id,
+                ownership,
+                client_subscription_id,
+                state,
+                sender,
+            );
+        }
+        CheckoutForgeInbound::UnsubscribeCheckoutDiffRequest(req) => {
+            crate::diff_service::handle_diff_unsubscribe(req, source_id, state);
+        }
+        CheckoutForgeInbound::CheckoutDiffGetRequest(req) => {
+            crate::diff_service::handle_checkout_diff_get(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutStatusRequest(req) => {
+            crate::checkout_ops::handle_checkout_status(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutRefreshRequest(req) => {
+            crate::checkout_ops::handle_checkout_refresh(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutCommitRequest(req) => {
+            crate::checkout_ops::handle_checkout_commit(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutMergeRequest(req) => {
+            crate::checkout_ops::handle_checkout_merge(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutMergeFromBaseRequest(req) => {
+            crate::checkout_ops::handle_checkout_merge_from_base(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutPullRequest(req) => {
+            crate::checkout_ops::handle_checkout_pull(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutPushRequest(req) => {
+            crate::checkout_ops::handle_checkout_push(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutDiscardChangesRequest(req) => {
+            crate::checkout_ops::handle_checkout_discard_changes(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutSwitchBranchRequest(req) => {
+            crate::checkout_ops::handle_checkout_switch_branch(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutRenameBranchRequest(req) => {
+            crate::checkout_ops::handle_checkout_rename_branch(req, state, sender);
+        }
+        CheckoutForgeInbound::StashSaveRequest(req) => {
+            crate::checkout_ops::handle_stash_save(req, state, sender);
+        }
+        CheckoutForgeInbound::StashPopRequest(req) => {
+            crate::checkout_ops::handle_stash_pop(req, state, sender);
+        }
+        CheckoutForgeInbound::StashListRequest(req) => {
+            crate::checkout_ops::handle_stash_list(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutCommitsListRequest(req) => {
+            crate::checkout_ops::handle_checkout_commits_list(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutCommitFileDiffRequest(req) => {
+            crate::checkout_ops::handle_checkout_commit_file_diff(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutPrStatusRequest(req) => {
+            crate::forge::handle_checkout_pr_status(req, state, sender);
+        }
+        CheckoutForgeInbound::PullRequestTimelineRequest(req) => {
+            crate::forge::handle_pull_request_timeline(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutPrCreateRequest(req) => {
+            crate::forge::handle_checkout_pr_create(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutPrMergeRequest(req) => {
+            crate::forge::handle_checkout_pr_merge(req, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutForgeSetAutoMergeRequest(req) => {
+            crate::forge::handle_set_auto_merge(req, false, state, sender);
+        }
+        // COMPAT(checkoutGithubSetAutoMerge): remove after 2027-01-17.
+        CheckoutForgeInbound::CheckoutGithubSetAutoMergeRequest(req) => {
+            crate::forge::handle_set_auto_merge(req, true, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutForgeGetCheckDetailsRequest(req) => {
+            crate::forge::handle_get_check_details(req, false, state, sender);
+        }
+        // COMPAT(githubCheckDetails): remove after 2027-01-17.
+        CheckoutForgeInbound::CheckoutGithubGetCheckDetailsRequest(req) => {
+            crate::forge::handle_get_check_details(req, true, state, sender);
+        }
+        CheckoutForgeInbound::ForgeSearchRequest(req) => {
+            crate::forge::handle_forge_search(req, false, state, sender);
+        }
+        // COMPAT(githubSearchRpc): remove after 2027-01-17.
+        CheckoutForgeInbound::GithubSearchRequest(req) => {
+            crate::forge::handle_forge_search(req, true, state, sender);
+        }
         CheckoutForgeInbound::DirectorySuggestionsRequest(req) => {
             handle_directory_suggestions(req.request_id, &req.extra, state, sender);
         }
@@ -2430,6 +2827,16 @@ fn handle_checkout_forge_message(
             });
         }
         CheckoutForgeInbound::CreatePaseoWorktreeRequest(req) => {
+            if let Some(fc) = req
+                .extra
+                .get("forgeCheckout")
+                .or_else(|| req.extra.get("forge_checkout"))
+                .filter(|v| !v.is_null())
+                .cloned()
+            {
+                crate::forge::handle_create_worktree_from_forge_checkout(req, fc, state, sender);
+                return;
+            }
             let mut source_obj = serde_json::Map::new();
             for (k, v) in &req.extra {
                 source_obj.insert(k.clone(), v.clone());
@@ -2464,10 +2871,11 @@ fn handle_checkout_forge_message(
             let sender = sender.clone();
             let request_id = req.request_id;
             tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
                 let res = tokio::task::spawn_blocking(move || {
                     create_workspace(
-                        state.file_guard.lyrel_home(),
-                        &state.workspaces,
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
                         CreateWorkspaceOptions {
                             explicit_id: None,
                             project_id,
@@ -2480,17 +2888,23 @@ fn handle_checkout_forge_message(
                 })
                 .await;
                 match res {
-                    Ok(Ok(outcome)) => send_session_json(
-                        &sender,
-                        &CheckoutForgeOutbound::CreatePaseoWorktreeResponse {
-                            payload: json!({
-                                "requestId": request_id,
-                                "workspace": outcome.workspace,
-                                "worktreeInclude": outcome.worktree_include,
-                                "setupResults": outcome.setup_results,
-                            }),
-                        },
-                    ),
+                    Ok(Ok(outcome)) => {
+                        state.git_runtime_store.register_workspace(
+                            &outcome.workspace.workspace_id,
+                            std::path::Path::new(&outcome.workspace.cwd),
+                        );
+                        send_session_json(
+                            &sender,
+                            &CheckoutForgeOutbound::CreatePaseoWorktreeResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": outcome.workspace,
+                                    "worktreeInclude": outcome.worktree_include,
+                                    "setupResults": outcome.setup_results,
+                                }),
+                            },
+                        );
+                    }
                     Ok(Err(err)) => send_rpc_error(
                         &sender,
                         &request_id,
@@ -2541,6 +2955,9 @@ fn handle_checkout_forge_message(
                 .await;
                 match res {
                     Ok(Ok(outcome)) => {
+                        state
+                            .git_runtime_store
+                            .unregister_workspace_by_id(&outcome.workspace.workspace_id);
                         if let Some(val) = workspace_sync_value(outcome.workspace.clone())
                             && let Ok(mut archive) = state.workspace_archive_sync.lock()
                         {
@@ -2671,57 +3088,6 @@ fn handle_checkout_forge_message(
                 ),
             }
         }
-        other => {
-            send_rpc_error(
-                sender,
-                &other_request_id(&other),
-                Some(other.wire_type()),
-                "not_implemented",
-                "Operation not implemented in Slice 2 worktree layer",
-            );
-        }
-    }
-}
-
-fn other_request_id(msg: &CheckoutForgeInbound) -> String {
-    match msg {
-        CheckoutForgeInbound::DiffSubscribeRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutStatusRequest(r)
-        | CheckoutForgeInbound::CheckoutPullRequest(r)
-        | CheckoutForgeInbound::CheckoutPushRequest(r)
-        | CheckoutForgeInbound::CheckoutRefreshRequest(r)
-        | CheckoutForgeInbound::CheckoutCommitsListRequest(r)
-        | CheckoutForgeInbound::CheckoutWorktreesListRequest(r)
-        | CheckoutForgeInbound::CheckoutPrStatusRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutDiffGetRequest(r)
-        | CheckoutForgeInbound::SubscribeCheckoutDiffRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutCommitRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutDiscardChangesRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutSwitchBranchRequest(r)
-        | CheckoutForgeInbound::CheckoutRenameBranchRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::CheckoutMergeRequest(r)
-        | CheckoutForgeInbound::CheckoutMergeFromBaseRequest(r)
-        | CheckoutForgeInbound::CheckoutPrCreateRequest(r)
-        | CheckoutForgeInbound::CheckoutPrMergeRequest(r)
-        | CheckoutForgeInbound::CheckoutForgeSetAutoMergeRequest(r)
-        | CheckoutForgeInbound::CheckoutGithubSetAutoMergeRequest(r)
-        | CheckoutForgeInbound::CheckoutCommitFileDiffRequest(r)
-        | CheckoutForgeInbound::CheckoutForgeGetCheckDetailsRequest(r)
-        | CheckoutForgeInbound::CheckoutGithubGetCheckDetailsRequest(r)
-        | CheckoutForgeInbound::PullRequestTimelineRequest(r)
-        | CheckoutForgeInbound::StashSaveRequest(r)
-        | CheckoutForgeInbound::StashPopRequest(r)
-        | CheckoutForgeInbound::StashListRequest(r)
-        | CheckoutForgeInbound::ValidateBranchRequest(r)
-        | CheckoutForgeInbound::BranchSuggestionsRequest(r)
-        | CheckoutForgeInbound::ForgeSearchRequest(r)
-        | CheckoutForgeInbound::GithubSearchRequest(r)
-        | CheckoutForgeInbound::DirectorySuggestionsRequest(r)
-        | CheckoutForgeInbound::PaseoWorktreeListRequest(r)
-        | CheckoutForgeInbound::PaseoWorktreeArchiveRequest(r)
-        | CheckoutForgeInbound::CreatePaseoWorktreeRequest(r) => r.request_id.clone(),
-        CheckoutForgeInbound::DiffUnsubscribeRequest(_)
-        | CheckoutForgeInbound::UnsubscribeCheckoutDiffRequest(_) => String::new(),
     }
 }
 
@@ -2795,101 +3161,6 @@ fn handle_directory_suggestions(
             }),
         },
     );
-}
-
-fn handle_fs_message(msg: FsInbound, state: &Arc<SharedDaemonState>, sender: &OutboundSender) {
-    match msg {
-        FsInbound::FileDownloadTokenRequest(req) => {
-            let base = std::path::Path::new(&req.cwd);
-            let target = {
-                let p = std::path::Path::new(&req.path);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    if state.file_guard.is_refused(base, Some(&req.path), false) {
-                        send_rpc_error(
-                            sender,
-                            &req.request_id,
-                            Some("file_download_token_request"),
-                            CODE_PATH_FORBIDDEN,
-                            DAEMON_STATE_ACCESS_MESSAGE,
-                        );
-                        return;
-                    }
-                    base.join(p)
-                }
-            };
-            match state.file_transfer.issue_download_token(&target) {
-                Ok(token) => send_session_json(
-                    sender,
-                    &FsOutbound::FileDownloadTokenResponse {
-                        payload: json!({
-                            "requestId": req.request_id,
-                            "token": token,
-                            "url": format!("/api/files/download?token={token}"),
-                        }),
-                    },
-                ),
-                Err(FileTransferError::Forbidden { code, message }) => {
-                    send_rpc_error(
-                        sender,
-                        &req.request_id,
-                        Some("file_download_token_request"),
-                        code,
-                        &message,
-                    );
-                }
-                Err(err) => send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("file_download_token_request"),
-                    "download_token_failed",
-                    &err.to_string(),
-                ),
-            }
-        }
-        FsInbound::FileUploadRequest(req) => {
-            if let Err(msg) = crate::file_guard::validate_safe_file_name(&req.file_name) {
-                send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("file.upload.request"),
-                    CODE_PATH_FORBIDDEN,
-                    msg,
-                );
-                return;
-            }
-            if req.size > state.file_transfer.max_upload_bytes() as u64 {
-                send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("file.upload.request"),
-                    "file_too_large",
-                    "Uploaded file exceeds maximum allowed size",
-                );
-                return;
-            }
-            send_session_json(
-                sender,
-                &FsOutbound::FileUploadResponse {
-                    payload: json!({
-                        "requestId": req.request_id,
-                        "ready": true,
-                        "transport": "binary",
-                    }),
-                },
-            );
-        }
-        other => {
-            send_rpc_error(
-                sender,
-                "",
-                Some(other.wire_type()),
-                "not_implemented",
-                "Operation not implemented in Slice 1 transport layer",
-            );
-        }
-    }
 }
 
 fn handle_sync_message(msg: SyncInbound, state: &Arc<SharedDaemonState>, sender: &OutboundSender) {

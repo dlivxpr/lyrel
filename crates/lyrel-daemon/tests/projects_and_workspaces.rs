@@ -211,3 +211,279 @@ fn last_prompt_advances_only_on_human_submissions_including_archived_workspaces(
         Some(t4)
     );
 }
+
+fn init_git_repo_with_origin(dir: &std::path::Path, remote_url: &str) {
+    use lyrel_daemon::git_cli::{GitRunOptions, run_git_checked};
+    run_git_checked(
+        ["init", "--initial-branch=main"],
+        GitRunOptions {
+            cwd: Some(dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    run_git_checked(
+        ["remote", "add", "origin", remote_url],
+        GitRunOptions {
+            cwd: Some(dir),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn project_key_normalizes_remotes_and_groups_distinct_local_projects_across_hosts() {
+    use lyrel_daemon::projects::{group_by_project_key, normalize_git_remote_project_key};
+
+    // Equivalent URLs normalize to the exact same key.
+    for url in [
+        "https://github.com/LyrelDev/Core.git",
+        "https://github.com/lyreldev/core/",
+        "https://user:token@github.com:443/LyrelDev/Core.git",
+        "git@github.com:LyrelDev/Core.git",
+        "ssh://git@github.com:22/LyrelDev/Core.git",
+        "git+ssh://git@GITHUB.COM/lyreldev/core",
+        "git://github.com/LyrelDev/Core.git",
+    ] {
+        assert_eq!(
+            normalize_git_remote_project_key(url).as_deref(),
+            Some("github.com/lyreldev/core"),
+            "url={url}"
+        );
+    }
+
+    // Non-default ports remain distinct.
+    assert_eq!(
+        normalize_git_remote_project_key("ssh://git@git.example.com:2222/Team/App.git").as_deref(),
+        Some("git.example.com:2222/team/app")
+    );
+    // Nested GitLab groups work cleanly.
+    assert_eq!(
+        normalize_git_remote_project_key("git@gitlab.com:org/sub/service.git").as_deref(),
+        Some("gitlab.com/org/sub/service")
+    );
+    // Local file paths and traversal do not produce cross-host equivalence keys.
+    assert_eq!(normalize_git_remote_project_key("file:///tmp/repo"), None);
+    assert_eq!(normalize_git_remote_project_key("/var/repos/local"), None);
+    assert_eq!(
+        normalize_git_remote_project_key("https://github.com/org/../secret"),
+        None
+    );
+
+    // Two distinct local repos with equivalent remotes keep distinct local IDs but share projectKey.
+    let home = TempDir::new().unwrap();
+    let repo_a = TempDir::new().unwrap();
+    let repo_b = TempDir::new().unwrap();
+    let repo_c = TempDir::new().unwrap();
+    init_git_repo_with_origin(repo_a.path(), "git@github.com:LyrelDev/Core.git");
+    init_git_repo_with_origin(repo_b.path(), "https://github.com/lyreldev/core");
+    init_git_repo_with_origin(repo_c.path(), "https://codeberg.org/other/repo.git");
+
+    let reg = ProjectRegistry::open(home.path().to_path_buf()).unwrap();
+    let a = reg.add_or_open(repo_a.path()).unwrap();
+    let b = reg.add_or_open(repo_b.path()).unwrap();
+    let c = reg.add_or_open(repo_c.path()).unwrap();
+
+    assert_ne!(a.project_id, b.project_id);
+    assert!(is_valid_project_id(&a.project_id));
+    assert!(is_valid_project_id(&b.project_id));
+    assert_eq!(a.project_key.as_deref(), Some("github.com/lyreldev/core"));
+    assert_eq!(b.project_key.as_deref(), Some("github.com/lyreldev/core"));
+    assert_eq!(c.project_key.as_deref(), Some("codeberg.org/other/repo"));
+
+    // Persisted across reload.
+    let reloaded = ProjectRegistry::open(home.path().to_path_buf()).unwrap();
+    let all = reloaded.list();
+    let grouped = group_by_project_key(&all);
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped["github.com/lyreldev/core"].len(), 2);
+    assert_eq!(grouped["codeberg.org/other/repo"].len(), 1);
+}
+
+#[test]
+fn project_custom_icon_stores_safely_and_rejects_traversal_and_unexpected_extensions() {
+    use lyrel_daemon::projects::{ProjectError, project_icons_dir};
+
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let reg = ProjectRegistry::open(home.path().to_path_buf()).unwrap();
+    let prj = reg.add_or_open(repo.path()).unwrap();
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-icon";
+    let updated = reg
+        .set_custom_icon(&prj.project_id, "PNG", png_bytes)
+        .unwrap();
+    let expected_name = format!("{}.png", prj.project_id);
+    assert_eq!(updated.custom_icon.as_deref(), Some(expected_name.as_str()));
+
+    let icon_path = project_icons_dir(home.path()).join(&expected_name);
+    assert!(icon_path.is_file());
+    assert_eq!(fs::read(&icon_path).unwrap(), png_bytes);
+
+    let read_back = reg.read_custom_icon(&prj.project_id).unwrap().unwrap();
+    assert_eq!(read_back.file_name, expected_name);
+    assert_eq!(read_back.extension, "png");
+    assert_eq!(read_back.mime_type, "image/png");
+    assert_eq!(read_back.bytes, png_bytes);
+
+    // Replacing with a different allowed extension removes the previous icon file.
+    let webp_bytes = b"RIFFfakeWEBP";
+    let replaced = reg
+        .set_custom_icon(&prj.project_id, "webp", webp_bytes)
+        .unwrap();
+    assert_eq!(
+        replaced.custom_icon.as_deref(),
+        Some(format!("{}.webp", prj.project_id).as_str())
+    );
+    assert!(!icon_path.exists());
+
+    // Reject traversal IDs and disallowed extensions.
+    for bad_id in ["../evil", "prj_0000000000000000/../x", "not-a-project-id"] {
+        assert!(matches!(
+            reg.set_custom_icon(bad_id, "png", png_bytes),
+            Err(ProjectError::InvalidIcon(_))
+        ));
+    }
+    for bad_ext in ["exe", "sh", "html", "js", "../png", "png/evil", ".png", ""] {
+        assert!(
+            matches!(
+                reg.set_custom_icon(&prj.project_id, bad_ext, png_bytes),
+                Err(ProjectError::InvalidIcon(_))
+            ),
+            "expected rejection for extension '{bad_ext}'"
+        );
+    }
+    // Reject empty bytes.
+    assert!(matches!(
+        reg.set_custom_icon(&prj.project_id, "png", b""),
+        Err(ProjectError::InvalidIcon(_))
+    ));
+
+    // Persisted icon survives reload and is removed when project is cleared/removed.
+    let reloaded = ProjectRegistry::open(home.path().to_path_buf()).unwrap();
+    assert_eq!(
+        reloaded
+            .read_custom_icon(&prj.project_id)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        webp_bytes
+    );
+
+    let cleared = reloaded.clear_custom_icon(&prj.project_id).unwrap();
+    assert!(cleared.custom_icon.is_none());
+    assert!(
+        reloaded
+            .read_custom_icon(&prj.project_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // Re-set then remove project cleans up icon file on disk.
+    reloaded
+        .set_custom_icon(&prj.project_id, "png", png_bytes)
+        .unwrap();
+    assert!(icon_path.is_file());
+    assert!(reloaded.remove(&prj.project_id).unwrap());
+    assert!(!icon_path.exists());
+}
+
+#[test]
+fn project_custom_svg_icon_rejects_malicious_payloads_and_allows_safe_svg() {
+    use lyrel_daemon::projects::{ProjectError, project_icons_dir};
+
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let reg = ProjectRegistry::open(home.path().to_path_buf()).unwrap();
+    let prj = reg.add_or_open(repo.path()).unwrap();
+    let svg_path = project_icons_dir(home.path()).join(format!("{}.svg", prj.project_id));
+
+    let malicious_svgs = [
+        (
+            "script",
+            r#"<svg viewBox="0 0 24 24"><script>alert(1)</script></svg>"#,
+        ),
+        (
+            "script-ns",
+            r#"<svg><svg:script>alert(1)</svg:script></svg>"#,
+        ),
+        (
+            "onload",
+            r#"<svg onload="alert(1)"><circle cx="12" cy="12" r="8"/></svg>"#,
+        ),
+        (
+            "onclick",
+            r#"<svg><rect onclick='alert(1)' width="10" height="10"/></svg>"#,
+        ),
+        (
+            "js-href",
+            r#"<svg><a href="javascript:alert(1)"><rect/></a></svg>"#,
+        ),
+        (
+            "js-entity-href",
+            r#"<svg><a href="&#106;avascript:alert(1)"><rect/></a></svg>"#,
+        ),
+        (
+            "ext-href",
+            r#"<svg><image href="https://evil.example/x.png"/></svg>"#,
+        ),
+        (
+            "ext-xlink-href",
+            r#"<svg><use xlink:href="https://evil.example/sprite.svg#a"/></svg>"#,
+        ),
+        (
+            "ext-url",
+            r#"<svg><rect fill="url(https://evil.example/grad)"/></svg>"#,
+        ),
+        (
+            "foreign-object",
+            r#"<svg><foreignObject><div>hi</div></foreignObject></svg>"#,
+        ),
+        (
+            "style-tag",
+            r#"<svg><style>body{background:url(https://evil.example)}</style></svg>"#,
+        ),
+        (
+            "doctype",
+            r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#,
+        ),
+        ("entity", r#"<!ENTITY x "y"><svg></svg>"#),
+        ("non-svg-root", r#"<html><body>not svg</body></html>"#),
+        (
+            "malformed-unclosed",
+            r#"<svg><circle cx="12" cy="12" r="8">"#,
+        ),
+        ("malformed-mismatch", r#"<svg><g></rect></svg>"#),
+    ];
+
+    for (label, payload) in malicious_svgs {
+        let err = reg.set_custom_icon(&prj.project_id, "svg", payload.as_bytes());
+        assert!(
+            matches!(err, Err(ProjectError::InvalidIcon(_))),
+            "expected malicious SVG '{label}' to be rejected, got {err:?}"
+        );
+        assert!(
+            !svg_path.exists(),
+            "malicious SVG '{label}' must not be written to disk"
+        );
+    }
+
+    // Valid SVG using local fragment references (`#grad`, `#shape`) succeeds.
+    let valid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><defs><linearGradient id="grad"><stop offset="0%"/></linearGradient><path id="shape" d="M0 0h24v24z"/></defs><use href="#shape" fill="url(#grad)"/></svg>"##;
+    let updated = reg
+        .set_custom_icon(&prj.project_id, "svg", valid_svg)
+        .unwrap();
+    assert_eq!(
+        updated.custom_icon.as_deref(),
+        Some(format!("{}.svg", prj.project_id).as_str())
+    );
+    assert!(svg_path.is_file());
+    assert_eq!(
+        reg.read_custom_icon(&prj.project_id)
+            .unwrap()
+            .unwrap()
+            .bytes,
+        valid_svg
+    );
+}

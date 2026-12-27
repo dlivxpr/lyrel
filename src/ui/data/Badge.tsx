@@ -63,15 +63,19 @@ export function Badge(props: BadgeProps): JSX.Element {
       accessibilityLabel={props.accessibilityLabel}
       class={`self-start flex-row items-center gap-1 rounded-(--radius) ${sizeClass()} ${VARIANT_CONTAINER_CLASSES[variant()]} ${props.class ?? ""}`}
     >
-      {() =>
-        typeof props.children === "string" || typeof props.children === "number" ? (
+      {() => {
+        const child =
+          typeof props.children === "function"
+            ? (props.children as () => JSX.Element)()
+            : props.children;
+        return typeof child === "string" || typeof child === "number" ? (
           <Text class={`text-xs font-medium ${VARIANT_TEXT_CLASSES[variant()]}`}>
-            {String(props.children)}
+            {String(child)}
           </Text>
         ) : (
-          props.children
-        )
-      }
+          child
+        );
+      }}
     </View>
   );
 }

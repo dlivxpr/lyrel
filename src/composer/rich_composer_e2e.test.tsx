@@ -478,15 +478,14 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
     await app.press("id:add-project-cancel-btn");
     await app.waitFor("Projects: 1");
 
-    // 2. New Workspace: verify Worktree is unlocked in Slice 2 & Forge stays gated to Slice 3!
+    // 2. New Workspace: verify both Worktree & Forge checkout are unlocked!
     await app.press("id:fixture-open-new-workspace");
     await app.waitFor("id:new-workspace-dialog");
     await app.press("id:isolation-option-worktree");
     await app.waitFor("id:worktree-config-panel");
 
     await app.press("id:isolation-option-forge_checkout");
-    await app.waitFor("id:new-workspace-gated-notice");
-    await app.waitFor("Slice 3");
+    await app.waitFor("id:forge-checkout-config-panel");
 
     // 3. Switch back to `Project directory` -> create end-to-end with visible progress!
     await app.press("id:isolation-option-project_directory");

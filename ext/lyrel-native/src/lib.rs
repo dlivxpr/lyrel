@@ -7,7 +7,9 @@ use nsh_core::prelude::*;
 
 pub mod crypto_dto;
 pub mod desktop_daemon;
+pub mod diff_assembler;
 pub mod error;
+pub mod file_transfer_client;
 pub mod git_fixture;
 pub mod host_runtime;
 pub mod keepalive;
@@ -15,6 +17,7 @@ pub mod protocol_dto;
 pub mod replica_cache;
 pub mod secure_store;
 pub mod slice2_dto;
+pub mod slice3_dto;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
 pub mod timeline_reducer;
@@ -24,6 +27,10 @@ pub use crypto_dto::{CryptoContract, ProtectedRecordConstantsDto};
 pub use desktop_daemon::{
     DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, StartManagedDaemonInputDto,
     VersionReplaceResultDto,
+};
+pub use diff_assembler::{
+    DiffEntryDto, DiffFileBodyDto, DiffHighlightRunDto, DiffHunkDto, DiffLineDto, DiffSnapshotDto,
+    DiffStreamEventDto,
 };
 pub use git_fixture::{TempGitRepoDto, TestGitFixture};
 pub use host_runtime::{
@@ -45,6 +52,12 @@ pub use slice2_dto::{
     ProviderInstallationInfoDto, ProviderInstanceDto, ProviderUpdateCheckResultDto,
     ProviderUpdateOutcomeDto, RecoveryInspectResultDto, UpdateProviderInstanceInputDto,
     ValidateBranchDto, WorktreeBranchAction, WorktreeDirtyReportDto,
+};
+pub use slice3_dto::{
+    CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
+    FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, ForgeSignInRecipeDto,
+    FsEntryDto, FsFileReadResultDto, FsFileSubscribeResultDto, FsFileWriteInputDto,
+    FsFileWriteResultDto, FsListResultDto,
 };
 pub use svg_sanitize::SvgIcon;
 pub use terminal_bridge::{

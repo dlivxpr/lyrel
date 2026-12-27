@@ -7,6 +7,7 @@ pub mod capabilities;
 pub mod close_codes;
 pub mod compat;
 pub mod envelope;
+pub mod forge_manifest;
 pub mod frame_transport;
 pub mod limits;
 pub mod project_config;

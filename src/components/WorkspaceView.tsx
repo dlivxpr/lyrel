@@ -28,6 +28,14 @@ export interface WorkspaceViewProps {
   onOpenMockAgent?: (ws: DirectoryWorkspaceView) => void;
   /** Called when user opens a Terminal Tab or Side pane for this Workspace. */
   onOpenTerminal?: (ws: DirectoryWorkspaceView, mode: "tab" | "side") => void;
+  /** Called when user opens the multi-tab Editor panel for this Workspace. */
+  onOpenEditor?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens the Diff review panel for this Workspace. */
+  onOpenDiff?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens the Branch switcher / Git panel for this Workspace. */
+  onOpenBranches?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens the Forge PR/MR panel for this Workspace. */
+  onOpenForge?: (ws: DirectoryWorkspaceView) => void;
   /** Called when user clicks "Open in new window". */
   onOpenInNewWindow?: (route: AppRoute) => void;
   /** Called when user copies the deep link. */
@@ -137,6 +145,38 @@ export function WorkspaceView(props: WorkspaceViewProps): JSX.Element {
                   onPress={() => props.onOpenTerminal?.(current, "side")}
                 >
                   {t("terminal.openSidePane")}
+                </Button>
+                <Button
+                  testID="workspace-open-editor-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenEditor?.(current)}
+                >
+                  {t("shell.workspaceView.openEditor")}
+                </Button>
+                <Button
+                  testID="workspace-open-diff-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenDiff?.(current)}
+                >
+                  {t("shell.workspaceView.openDiff")}
+                </Button>
+                <Button
+                  testID="workspace-open-branches-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenBranches?.(current)}
+                >
+                  {t("shell.workspaceView.openBranches")}
+                </Button>
+                <Button
+                  testID="workspace-open-forge-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenForge?.(current)}
+                >
+                  {t("shell.workspaceView.openForge")}
                 </Button>
                 <Button
                   testID="workspace-open-side-pane-btn"

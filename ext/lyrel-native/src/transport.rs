@@ -134,11 +134,8 @@ pub mod native_ws {
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-    use bytes::Bytes;
     use futures_util::{SinkExt, StreamExt};
-    use lyrel_protocol::binary::file_transfer::{
-        FileBeginMetadata, FileEncoding, FileTransferFrame, encode_file_transfer_frame,
-    };
+    use lyrel_protocol::binary::diff::DiffOpcode;
     use lyrel_protocol::binary::terminal::{
         TerminalResizeIntent, TerminalStreamOpcode, decode_terminal_stream_frame,
     };
@@ -153,7 +150,9 @@ pub mod native_ws {
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+    use crate::diff_assembler::{DiffSlotMeta, DiffStreamAssembler, DiffStreamEventDto};
     use crate::error::{CODE_AUTH_REJECTED, coded_error, connection_lost_error, daemon_rpc_error};
+    use crate::file_transfer_client::encode_upload_frames;
     use crate::keepalive::{
         ClockSample, DualWindowProbe, InFlightFailureAction, ProbeOutcome,
         WS_KEEPALIVE_PING_INTERVAL, classify_connection_loss, classify_rpc_timeout,
@@ -188,6 +187,8 @@ pub mod native_ws {
         SessionNotification(Value),
         /// Decoded binary terminal stream event (`0x01`–`0x08`).
         TerminalStream(TerminalStreamEventDto),
+        /// Reassembled binary diff stream event (`0x40`–`0x42`).
+        DiffStream(DiffStreamEventDto),
         /// Physical socket disconnected unexpectedly.
         Disconnected {
             /// Disconnect reason string.
@@ -217,6 +218,8 @@ pub mod native_ws {
         outbound_tx: mpsc::UnboundedSender<WsMessage>,
         pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
         terminal_bridge: Arc<Mutex<TerminalSlotBridge>>,
+        diff_assembler: Arc<Mutex<DiffStreamAssembler>>,
+        pending_diff_cwd: Arc<Mutex<HashMap<String, String>>>,
         alive: Arc<AtomicBool>,
         last_inbound_ms: Arc<AtomicU64>,
         req_seq: Arc<AtomicU64>,
@@ -367,7 +370,7 @@ pub mod native_ws {
             }
         }
 
-        /// Uploads a binary attachment using `file-transfer` (`0x10..=0x12`) frames.
+        /// Uploads a binary attachment using `256 KiB` streaming `file-transfer` (`0x10..=0x12`) frames.
         pub async fn upload_file_binary(
             &self,
             file_name: &str,
@@ -383,6 +386,14 @@ pub mod native_ws {
                     "connection closed before binary upload",
                 ));
             }
+            let frames = encode_upload_frames(
+                &req_id,
+                file_name,
+                mime_type,
+                &bytes,
+                &now_epoch_ms().to_string(),
+            )?;
+
             let (tx, rx) = oneshot::channel();
             self.pending
                 .lock()
@@ -395,33 +406,7 @@ pub mod native_ws {
                     },
                 );
 
-            let meta = FileBeginMetadata {
-                mime: mime_type.to_owned(),
-                size: bytes.len() as u64,
-                encoding: FileEncoding::Binary,
-                modified_at: now_epoch_ms().to_string(),
-                revision: None,
-                file_name: Some(file_name.to_owned()),
-            };
-            let begin = FileTransferFrame::Begin {
-                request_id: req_id.clone(),
-                metadata: meta,
-            };
-            let chunk_size = 64 * 1024;
-            let mut frames = Vec::new();
-            frames.push(encode_file_transfer_frame(&begin));
-            for chunk in bytes.chunks(chunk_size) {
-                frames.push(encode_file_transfer_frame(&FileTransferFrame::Chunk {
-                    request_id: req_id.clone(),
-                    payload: Bytes::copy_from_slice(chunk),
-                }));
-            }
-            frames.push(encode_file_transfer_frame(&FileTransferFrame::End {
-                request_id: req_id.clone(),
-            }));
-
-            for encoded in frames {
-                let raw = encoded.map_err(|err| format!("failed to encode file frame: {err}"))?;
+            for raw in frames {
                 if self.outbound_tx.send(WsMessage::Binary(raw)).is_err() {
                     self.pending
                         .lock()
@@ -560,6 +545,31 @@ pub mod native_ws {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .unregister_terminal(terminal_id);
+        }
+
+        /// Registers the requested `cwd` for an in-flight diff subscribe RPC so the binary
+        /// slot can be bound atomically before the first `0x40 Begin` frame arrives.
+        pub fn register_pending_diff_cwd(&self, request_id: String, cwd: String) {
+            self.pending_diff_cwd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(request_id, cwd);
+        }
+
+        /// Removes a pending diff `cwd` hint if the RPC failed before binding a slot.
+        pub fn remove_pending_diff_cwd(&self, request_id: &str) {
+            self.pending_diff_cwd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(request_id);
+        }
+
+        /// Releases a binary diff slot mapping when its last subscriber detaches.
+        pub fn unregister_diff_slot(&self, slot: u8) {
+            self.diff_assembler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unregister_slot(slot);
         }
 
         /// Flushes any trailing incomplete UTF-8 carry bytes when a terminal exits.
@@ -735,6 +745,9 @@ pub mod native_ws {
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
+        let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
+        let pending_diff_cwd: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let last_inbound_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
         let probe = Arc::new(Mutex::new(DualWindowProbe::default()));
@@ -778,6 +791,8 @@ pub mod native_ws {
 
         let reader_pending = Arc::clone(&pending);
         let reader_bridge = Arc::clone(&terminal_bridge);
+        let reader_diff = Arc::clone(&diff_assembler);
+        let reader_pending_diff_cwd = Arc::clone(&pending_diff_cwd);
         let reader_alive = Arc::clone(&alive);
         let reader_last = Arc::clone(&last_inbound_ms);
         let reader_probe = Arc::clone(&probe);
@@ -876,6 +891,45 @@ pub mod native_ws {
                                 .and_then(Value::as_str)
                                 .or_else(|| val.get("requestId").and_then(Value::as_str));
 
+                            // Atomically register binary diff slot BEFORE resolving the RPC
+                            // waiter so immediately following `0x40 Begin` frames match.
+                            if (msg_type == "diff.subscribe.response"
+                                || msg_type == "subscribe_checkout_diff_response")
+                                && let Some(payload) = val.get("payload")
+                                && let Some(slot) = payload.get("slot").and_then(Value::as_u64)
+                                && slot <= u8::MAX as u64
+                            {
+                                let cwd = req_id
+                                    .and_then(|rid| {
+                                        reader_pending_diff_cwd
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .remove(rid)
+                                    })
+                                    .unwrap_or_default();
+                                let compare_key = payload
+                                    .get("compareKey")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let subscription_id = payload
+                                    .get("subscriptionId")
+                                    .and_then(Value::as_str)
+                                    .map(ToOwned::to_owned);
+                                reader_diff
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .register_slot(
+                                        slot as u8,
+                                        DiffSlotMeta {
+                                            server_id: reader_server_id.clone(),
+                                            cwd,
+                                            compare_key,
+                                            subscription_id,
+                                        },
+                                    );
+                            }
+
                             if let Some(rid) = req_id {
                                 let waiter = reader_pending
                                     .lock()
@@ -907,20 +961,37 @@ pub mod native_ws {
                     }
                 } else if let TransportFrame::Binary(bytes) = logical
                     && let Some(&op_byte) = bytes.first()
-                    && TerminalStreamOpcode::from_byte(op_byte).is_some()
-                    && let Ok(frame) = decode_terminal_stream_frame(bytes)
                 {
-                    let events = reader_bridge
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .ingest_binary_frame(frame);
-                    for ev in events {
-                        let _ = event_tx.send(ConnectionEvent::TerminalStream(ev));
+                    if TerminalStreamOpcode::from_byte(op_byte).is_some() {
+                        if let Ok(frame) = decode_terminal_stream_frame(bytes) {
+                            let events = reader_bridge
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .ingest_binary_frame(frame);
+                            for ev in events {
+                                let _ = event_tx.send(ConnectionEvent::TerminalStream(ev));
+                            }
+                        }
+                    } else if DiffOpcode::from_byte(op_byte).is_some()
+                        && let Ok(Some(ev)) = reader_diff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .ingest_bytes(&bytes)
+                    {
+                        let _ = event_tx.send(ConnectionEvent::DiffStream(ev));
                     }
                 }
             }
 
             reader_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            reader_diff
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            reader_pending_diff_cwd
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -952,6 +1023,8 @@ pub mod native_ws {
             outbound_tx: out_tx,
             pending,
             terminal_bridge,
+            diff_assembler,
+            pending_diff_cwd,
             alive,
             last_inbound_ms,
             req_seq: Arc::new(AtomicU64::new(1)),

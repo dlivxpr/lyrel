@@ -32,6 +32,8 @@ export const COMMAND_IDS = {
   terminalNewTab: "terminal.newTab",
   terminalNewSidePane: "terminal.newSidePane",
   terminalFind: "terminal.find",
+  explorerToggle: "explorer.toggle",
+  explorerPopOutSidePane: "explorer.popOutSidePane",
 } as const;
 
 /** Standard shortcut context predicate for global workspace shortcuts (blocked inside overlays, terminals, and browser guests). */

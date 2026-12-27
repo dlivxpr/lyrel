@@ -1,4 +1,16 @@
-import { colorScheme, locale, platform, setColorScheme, signal, Text, View, type JSX, type Point } from "nsh";
+import {
+  cleanup,
+  colorScheme,
+  effect,
+  locale,
+  platform,
+  setColorScheme,
+  signal,
+  Text,
+  View,
+  type JSX,
+  type Point,
+} from "nsh";
 import { FileDialog, Window } from "nsh/desktop";
 import { setLocale, t } from "nsh/i18n";
 import { HostRuntime, type HostApi } from "lyrel-native";
@@ -18,14 +30,19 @@ import {
   type AppRoute,
 } from "../router";
 import {
+  applyDiffStreamEvent,
   bumpPanelCounter,
   computePaneEdgeInsets,
   dockLayout,
+  getDiffCompareOverride,
+  getGitDiff,
   lastPopOutNotice,
   nextPopOutPlacement,
   panelCounter,
   setCommandCenterOpen,
+  setDiffCompareOverride,
   setDockLayout,
+  setGitDiff,
   setLastPopOutNotice,
   setShellStatusBanner,
   setShowHostBadges,
@@ -51,6 +68,10 @@ import {
   type DockTab,
 } from "../ui";
 import { AddProjectDialog, NewWorkspaceDialog, type SubagentTrackItem } from "../composer";
+import { DiffReviewPanel } from "../diff";
+import { BranchSwitcher, EditorPanel } from "../editor";
+import { ExplorerSidebar } from "../explorer";
+import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
 import { AgentSessionPane, SubagentTimelinePane } from "./AgentSessionPane";
 import { CommandCenter } from "./CommandCenter";
 import {
@@ -82,6 +103,7 @@ export interface AppShellProps {
 
 function panelTitle(panelId: string): string {
   if (panelId === "sidebar") return t("shell.sidebar.title");
+  if (panelId === "explorer") return t("explorer.title");
   if (panelId === "overview") return t("shell.dock.homeTab");
   if (panelId === "side-pane") return t("shell.dock.sideTab");
   if (panelId === "inspector") return t("shell.dock.inspectorTab");
@@ -94,6 +116,18 @@ function panelTitle(panelId: string): string {
   }
   if (panelId.startsWith("terminal:")) {
     return t("terminal.title");
+  }
+  if (panelId.startsWith("editor:")) {
+    return t("shell.dock.editorTab");
+  }
+  if (panelId.startsWith("diff:")) {
+    return t("shell.dock.diffTab");
+  }
+  if (panelId.startsWith("branches:")) {
+    return t("shell.dock.branchesTab");
+  }
+  if (panelId.startsWith("forge:")) {
+    return t("shell.dock.forgeTab");
   }
   if (panelId.startsWith("ws:")) {
     const rest = panelId.slice(3);
@@ -172,6 +206,39 @@ export function registerShellCommands(deps: {
       label: () => t("shell.menu.sortUpdated"),
       group: () => t("shell.commandCenter.groupWorkspace"),
       run: () => setSidebarSortMode("updatedAt"),
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.explorerToggle,
+      label: () => t("explorer.title"),
+      group: () => t("shell.commandCenter.groupLayout"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        if (!ref) return;
+        ref.addPanel("explorer", "left");
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.explorerPopOutSidePane,
+      label: () => t("explorer.popOutSidePane"),
+      group: () => t("shell.commandCenter.groupLayout"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        if (!ref) return;
+        const layout = dockLayout();
+        const targetGroup =
+          layout.center.type === "tabs"
+            ? (layout.center.id ?? 2)
+            : (layout.center.children[0]?.id ?? 2);
+        ref.splitAt(targetGroup, "explorer", "right");
+      },
     }),
   );
 
@@ -549,6 +616,120 @@ export function AppShell(props: AppShellProps): JSX.Element {
     dockRef.splitAt(targetGroup, panelId, "right");
   };
 
+  const parseHostWsPanel = (
+    id: string,
+    prefix: string,
+  ): { hostId: string; workspaceId: string } => {
+    const rest = id.slice(prefix.length);
+    const sep = rest.indexOf(":");
+    return {
+      hostId: sep > 0 ? rest.slice(0, sep) : "",
+      workspaceId: sep > 0 ? rest.slice(sep + 1) : rest,
+    };
+  };
+
+  const resolveServerId = (hostId: string): string =>
+    hostsMirror().find((item) => item.hostId === hostId)?.serverId ?? hostId;
+
+  const rememberWorkspaceAgent = (
+    hostId: string,
+    workspaceId: string | undefined,
+    agentId: string,
+  ) => {
+    if (!hostId || !workspaceId || !agentId) return;
+    const key = `${hostId}:${workspaceId}`;
+    if (lastAgentByWs()[key] === agentId) return;
+    lastAgentByWs.set({ ...lastAgentByWs(), [key]: agentId });
+  };
+
+  const resolveComposerAgentId = (
+    hostId: string,
+    workspaceId: string,
+  ): string | undefined => {
+    const r = activeRoute();
+    if (r.kind === "agent" && r.hostId === hostId && r.workspaceId === workspaceId) {
+      return r.agentId;
+    }
+    const remembered = lastAgentByWs()[`${hostId}:${workspaceId}`];
+    if (remembered) return remembered;
+    // Also check currently open Dock panels for an `agent:<hostId>:<agentId>` tab.
+    const layout = dockLayout();
+    const visit = (node: unknown): string | undefined => {
+      if (!node || typeof node !== "object") return undefined;
+      const rec = node as { type?: string; tabs?: Array<{ panel?: string }>; children?: unknown[] };
+      if (rec.type === "tabs" && Array.isArray(rec.tabs)) {
+        for (const tab of rec.tabs) {
+          const p = tab?.panel ?? "";
+          if (p.startsWith(`agent:${hostId}:`)) {
+            return p.slice(`agent:${hostId}:`.length);
+          }
+        }
+      }
+      if (Array.isArray(rec.children)) {
+        for (const child of rec.children) {
+          const found = visit(child);
+          if (found) return found;
+        }
+      }
+      return undefined;
+    };
+    return visit(layout.center);
+  };
+
+  const openEditorForWorkspace = (
+    hostId: string,
+    workspaceId: string,
+    relPath?: string | null,
+  ) => {
+    if (!hostId || !workspaceId) return;
+    if (relPath !== undefined) {
+      editorOpenFileByWs.set({
+        ...editorOpenFileByWs(),
+        [`${hostId}:${workspaceId}`]: relPath,
+      });
+    }
+    dockRef?.addPanel(`editor:${hostId}:${workspaceId}`, "center");
+  };
+
+  const openDiffForWorkspace = (
+    hostId: string,
+    workspaceId: string,
+    filePath?: string | null,
+  ) => {
+    if (!hostId || !workspaceId) return;
+    if (filePath !== undefined) {
+      diffTargetFileByWs.set({
+        ...diffTargetFileByWs(),
+        [`${hostId}:${workspaceId}`]: filePath,
+      });
+    }
+    dockRef?.addPanel(`diff:${hostId}:${workspaceId}`, "center");
+  };
+
+  const openBranchesForWorkspace = (
+    hostId: string,
+    workspaceId: string,
+    splitRight = false,
+  ) => {
+    if (!hostId || !workspaceId) return;
+    const panelId = `branches:${hostId}:${workspaceId}`;
+    if (splitRight && dockRef) {
+      const layout = dockLayout();
+      const targetGroup =
+        layout.center.type === "tabs"
+          ? (layout.center.id ?? 2)
+          : (layout.center.children[0]?.id ?? 2);
+      dockRef.splitAt(targetGroup, panelId, "right");
+    } else {
+      dockRef?.addPanel(panelId, "center");
+    }
+  };
+
+  const openForgeForWorkspace = (hostId: string, workspaceId: string) => {
+    if (!hostId || !workspaceId) return;
+    dockRef?.addPanel(`forge:${hostId}:${workspaceId}`, "center");
+  };
+
   const openTerminalForWorkspace = (
     ws: DirectoryWorkspaceView,
     mode: "tab" | "side",
@@ -583,6 +764,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
         setShellStatusBanner("Failed to create mock agent session: missing agent id");
         return;
       }
+      rememberWorkspaceAgent(ws.hostId, ws.workspaceId, agentId);
       navigate({
         kind: "agent",
         hostId: ws.hostId,
@@ -633,6 +815,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
     if (!forkedId) return;
     if (event.target === "workspace") {
       void refreshDirectoryMirror();
+    } else {
+      rememberWorkspaceAgent(hostId, workspaceId, forkedId);
     }
     navigate({
       kind: "agent",
@@ -702,6 +886,53 @@ export function AppShell(props: AppShellProps): JSX.Element {
           }}
           onArchiveWorkspace={(ws) => void archiveWorkspace(ws)}
           onOpenArchived={() => archivedOpen.set(true)}
+        />
+      );
+    }
+
+    if (id === "explorer") {
+      const targetWs = () => {
+        const r = activeRoute();
+        return r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+          ? (r.workspaceId ? findWorkspaceByIds(r.hostId, r.workspaceId) : undefined)
+          : workspacesMirror()[0];
+      };
+      const targetHost = () => {
+        const ws = targetWs();
+        return ws
+          ? hostsMirror().find((h) => h.hostId === ws.hostId)
+          : hostsMirror().find((h) => h.state === "connected") ?? hostsMirror()[0];
+      };
+      return (
+        <ExplorerSidebar
+          testID="dock-panel-explorer"
+          hostId={targetWs()?.hostId ?? targetHost()?.hostId ?? ""}
+          serverId={targetHost()?.serverId ?? targetWs()?.hostId ?? targetHost()?.hostId ?? ""}
+          workspaceId={targetWs()?.workspaceId ?? ""}
+          cwd={targetWs()?.cwd ?? ""}
+          mode="desktop"
+          onOpenFile={({ path }) => {
+            const ws = targetWs();
+            if (!ws) return;
+            openEditorForWorkspace(ws.hostId, ws.workspaceId, path);
+          }}
+          onOpenDiff={({ path }) => {
+            const ws = targetWs();
+            if (!ws) return;
+            openDiffForWorkspace(ws.hostId, ws.workspaceId, path);
+          }}
+          onRequestResolveConflicts={(files) => {
+            const ws = targetWs();
+            if (!ws) return;
+            openBranchesForWorkspace(ws.hostId, ws.workspaceId, true);
+            setShellStatusBanner(
+              t("explorer.changes.conflictBanner", { count: files.length }),
+            );
+          }}
+          onPopOutSidePane={() => {
+            void commandBus.execute(COMMAND_IDS.explorerPopOutSidePane, "button");
+          }}
+          onNotice={(msg) => setShellStatusBanner(msg)}
         />
       );
     }
@@ -798,6 +1029,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
             ? r.workspaceId
             : undefined;
       const ws = wsId ? findWorkspaceByIds(hostId, wsId) : undefined;
+      if (wsId) rememberWorkspaceAgent(hostId, wsId, agentId);
       return (
         <AgentSessionPane
           hostId={hostId}
@@ -837,6 +1069,71 @@ export function AppShell(props: AppShellProps): JSX.Element {
       );
     }
 
+    if (id.startsWith("editor:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "editor:");
+      return (
+        <DockEditorPanel
+          panelId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          resolveServerId={resolveServerId}
+        />
+      );
+    }
+
+    if (id.startsWith("diff:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "diff:");
+      return (
+        <DockDiffPanel
+          panelId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          resolveServerId={resolveServerId}
+          resolveComposerAgentId={() => resolveComposerAgentId(hostId, workspaceId)}
+          onActivateAgent={(agentId) => {
+            rememberWorkspaceAgent(hostId, workspaceId, agentId);
+            dockRef?.addPanel(`agent:${hostId}:${agentId}`, "center");
+          }}
+        />
+      );
+    }
+
+    if (id.startsWith("branches:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "branches:");
+      return (
+        <DockBranchSwitcherPanel
+          panelId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          resolveServerId={resolveServerId}
+          onOpenFile={(relPath) => openEditorForWorkspace(hostId, workspaceId, relPath)}
+        />
+      );
+    }
+
+    if (id.startsWith("forge:")) {
+      const { hostId, workspaceId } = parseHostWsPanel(id, "forge:");
+      return (
+        <DockForgePanel
+          panelId={id}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          resolveServerId={resolveServerId}
+          onViewDiff={(target: ForgeViewDiffTarget) => {
+            setDiffCompareOverride(workspaceId, {
+              mode: "range",
+              base: target.baseRef ?? undefined,
+              head: target.headSha ?? target.headRef ?? undefined,
+            });
+            openDiffForWorkspace(hostId, workspaceId, null);
+            setShellStatusBanner(
+              t("explorer.changes.diffPreviewOpened", { path: target.reference }),
+            );
+          }}
+        />
+      );
+    }
+
     if (id.startsWith("ws:")) {
       const rest = id.slice(3);
       const sep = rest.indexOf(":");
@@ -849,6 +1146,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
           onOpenSidePane={openSidePane}
           onOpenMockAgent={(ws) => void openMockAgent(ws)}
           onOpenTerminal={openTerminalForWorkspace}
+          onOpenEditor={(ws) => openEditorForWorkspace(ws.hostId, ws.workspaceId)}
+          onOpenDiff={(ws) => openDiffForWorkspace(ws.hostId, ws.workspaceId)}
+          onOpenBranches={(ws) => openBranchesForWorkspace(ws.hostId, ws.workspaceId)}
+          onOpenForge={(ws) => openForgeForWorkspace(ws.hostId, ws.workspaceId)}
           onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
           onCopyDeepLink={(link) =>
             setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -904,6 +1205,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
         onOpenSidePane={openSidePane}
         onOpenMockAgent={(ws) => void openMockAgent(ws)}
         onOpenTerminal={openTerminalForWorkspace}
+        onOpenEditor={(ws) => openEditorForWorkspace(ws.hostId, ws.workspaceId)}
+        onOpenDiff={(ws) => openDiffForWorkspace(ws.hostId, ws.workspaceId)}
+        onOpenBranches={(ws) => openBranchesForWorkspace(ws.hostId, ws.workspaceId)}
+        onOpenForge={(ws) => openForgeForWorkspace(ws.hostId, ws.workspaceId)}
         onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
         onCopyDeepLink={(link) =>
           setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -1027,6 +1332,14 @@ export function AppShell(props: AppShellProps): JSX.Element {
               onPress={() => void commandBus.execute(COMMAND_IDS.windowNew, "button")}
             />
           ) : null}
+          <IconButton
+            testID="titlebar-explorer-btn"
+            icon="folder"
+            size="sm"
+            variant="ghost"
+            accessibilityLabel={t("explorer.openAction")}
+            onPress={() => void commandBus.execute(COMMAND_IDS.explorerToggle, "button")}
+          />
           <Button
             testID="titlebar-gallery-btn"
             variant={activeRoute().kind === "gallery" ? "secondary" : "ghost"}
@@ -1108,6 +1421,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
               layout={dockLayout()}
               panels={[
                 { id: "sidebar", closable: false, zoomable: false },
+                { id: "explorer", closable: true, zoomable: false },
                 { id: "overview", closable: false, zoomable: true },
                 { id: "inspector", closable: false, zoomable: false },
                 { id: "activity", closable: false, zoomable: false },
@@ -1188,11 +1502,234 @@ export function AppShell(props: AppShellProps): JSX.Element {
   );
 }
 
+function DockEditorPanel(props: {
+  panelId: string;
+  hostId: string;
+  workspaceId: string;
+  resolveServerId: (hostId: string) => string;
+}): JSX.Element {
+  return (
+    <EditorPanel
+      testID={`dock-panel-${props.panelId}`}
+      hostId={props.hostId}
+      serverId={props.resolveServerId(props.hostId)}
+      cwd={findWorkspaceByIds(props.hostId, props.workspaceId)?.cwd ?? "."}
+      workspaceId={props.workspaceId}
+      openFilePath={editorOpenFileByWs()[`${props.hostId}:${props.workspaceId}`] ?? null}
+      onConflictInjected={(att) => {
+        setShellStatusBanner(`${t("editorPanel.conflict.injectedNotice")} (${att.label})`);
+      }}
+    />
+  );
+}
+
+function DockDiffPanel(props: {
+  panelId: string;
+  hostId: string;
+  workspaceId: string;
+  resolveServerId: (hostId: string) => string;
+  resolveComposerAgentId: () => string | undefined;
+  onActivateAgent: (agentId: string) => void;
+}): JSX.Element {
+  const activeCompareKey = signal<string | undefined>(undefined);
+  const wsCwd = () => findWorkspaceByIds(props.hostId, props.workspaceId)?.cwd ?? "";
+  const serverId = () => props.resolveServerId(props.hostId);
+
+  let seq = 0;
+  let unmounted = false;
+
+  cleanup(() => {
+    unmounted = true;
+    seq += 1;
+  });
+
+  effect(() => {
+    const hostId = props.hostId;
+    const cwd = wsCwd();
+    const server = serverId();
+    const override = getDiffCompareOverride(props.workspaceId);
+    const mode = override?.mode ?? "working_tree";
+    const base = override?.base ?? (mode === "unstaged" ? "INDEX" : "HEAD");
+    const head = override?.head ?? (mode === "staged" ? "INDEX" : "WORKTREE");
+    const mergeBase = override?.mergeBase;
+    const ignoreWhitespace = override?.ignoreWhitespace;
+
+    const mySeq = ++seq;
+    let stopDiffEvents: (() => void) | null = null;
+    let subscribedId: string | null = null;
+    let effectDisposed = false;
+
+    const releaseSub = () => {
+      if (stopDiffEvents) {
+        stopDiffEvents();
+        stopDiffEvents = null;
+      }
+      if (subscribedId && hostId) {
+        const subId = subscribedId;
+        subscribedId = null;
+        try {
+          const cleanupApi = HostRuntime.getApi(hostId);
+          void cleanupApi
+            .diffUnsubscribe(subId, props.workspaceId)
+            .catch(() => {})
+            .finally(() => cleanupApi.dispose());
+        } catch {
+          // Host disconnected; ignore teardown errors.
+        }
+      }
+    };
+
+    if (hostId && cwd) {
+      let api: HostApi | null = null;
+      try {
+        api = HostRuntime.getApi(hostId);
+        stopDiffEvents = api.onDiffEvent(cwd, (ev) => {
+          if (unmounted || effectDisposed || mySeq !== seq) return;
+          applyDiffStreamEvent(ev);
+          activeCompareKey.set(ev.compareKey);
+        });
+
+        const comparePayload: Record<string, unknown> = { mode };
+        if (override?.base) comparePayload.base = override.base;
+        if (override?.head) comparePayload.head = override.head;
+        if (mergeBase) comparePayload.mergeBase = mergeBase;
+        if (ignoreWhitespace !== undefined) comparePayload.ignoreWhitespace = ignoreWhitespace;
+
+        const apiRef = api;
+        const getPromise = apiRef
+          .checkoutDiffGet(cwd, comparePayload)
+          .then((snap) => {
+            if (unmounted || effectDisposed || mySeq !== seq) return null;
+            setGitDiff(server, cwd, snap, activeCompareKey());
+            return snap;
+          })
+          .catch(() => null);
+
+        const subPromise = apiRef
+          .diffSubscribe({
+            cwd,
+            base,
+            head,
+            mergeBase: mergeBase ?? null,
+            ignoreWhitespace: ignoreWhitespace ?? null,
+            highlight: true,
+            consumerId: props.workspaceId,
+          })
+          .then(async (sub) => {
+            if (unmounted || effectDisposed || mySeq !== seq) {
+              try {
+                const staleApi = HostRuntime.getApi(hostId);
+                await staleApi.diffUnsubscribe(sub.subscriptionId, props.workspaceId);
+                staleApi.dispose();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            subscribedId = sub.subscriptionId;
+            activeCompareKey.set(sub.compareKey);
+            const snap = await getPromise;
+            if (snap && !unmounted && !effectDisposed && mySeq === seq) {
+              setGitDiff(server, cwd, snap, sub.compareKey);
+            }
+          })
+          .catch(() => {
+            // Non-git directories or disconnected hosts fall back gracefully to one-shot state.
+          });
+
+        void Promise.allSettled([getPromise, subPromise]).finally(() => {
+          apiRef.dispose();
+        });
+      } catch {
+        api?.dispose();
+        releaseSub();
+      }
+    }
+
+    cleanup(() => {
+      effectDisposed = true;
+      releaseSub();
+    });
+  });
+
+  return (
+    <DiffReviewPanel
+      testID={`dock-panel-${props.panelId}`}
+      workspaceId={props.workspaceId}
+      agentOrDraftId={props.resolveComposerAgentId()}
+      snapshot={getGitDiff(serverId(), wsCwd() || ".", activeCompareKey())}
+      filePath={diffTargetFileByWs()[`${props.hostId}:${props.workspaceId}`] ?? undefined}
+      onPackagedToComposer={(bundle) => {
+        setShellStatusBanner(
+          t("diffReview.packagedNotice", {
+            count: bundle.commentCount,
+            files: bundle.fileCount,
+          }),
+        );
+        const agentId = props.resolveComposerAgentId();
+        if (agentId) {
+          props.onActivateAgent(agentId);
+        }
+      }}
+    />
+  );
+}
+
+function DockBranchSwitcherPanel(props: {
+  panelId: string;
+  hostId: string;
+  workspaceId: string;
+  resolveServerId: (hostId: string) => string;
+  onOpenFile: (relPath: string) => void;
+}): JSX.Element {
+  return (
+    <BranchSwitcher
+      testID={`dock-panel-${props.panelId}`}
+      hostId={props.hostId}
+      serverId={props.resolveServerId(props.hostId)}
+      cwd={findWorkspaceByIds(props.hostId, props.workspaceId)?.cwd ?? "."}
+      workspaceId={props.workspaceId}
+      onOpenFile={props.onOpenFile}
+      onConflictInjected={(att) => {
+        setShellStatusBanner(`${t("editorPanel.conflict.injectedNotice")} (${att.label})`);
+      }}
+    />
+  );
+}
+
+function DockForgePanel(props: {
+  panelId: string;
+  hostId: string;
+  workspaceId: string;
+  resolveServerId: (hostId: string) => string;
+  onViewDiff: (target: ForgeViewDiffTarget) => void;
+}): JSX.Element {
+  return (
+    <ChangeRequestPanel
+      testID={`dock-panel-${props.panelId}`}
+      serverId={props.resolveServerId(props.hostId)}
+      cwd={findWorkspaceByIds(props.hostId, props.workspaceId)?.cwd ?? "."}
+      getApi={() => {
+        try {
+          return HostRuntime.getApi(props.hostId);
+        } catch {
+          return null;
+        }
+      }}
+      disposeApi
+      onViewDiff={props.onViewDiff}
+    />
+  );
+}
+
 let activeDockRef: DockAreaRef | null = null;
 const shellAddProjectOpen = signal(false);
 const shellAddProjectInitialPath = signal<string | undefined>(undefined);
 const shellNewWorkspaceOpen = signal(false);
 const shellArchivedOpen = signal(false);
+const editorOpenFileByWs = signal<Record<string, string | null>>({});
+const diffTargetFileByWs = signal<Record<string, string | null>>({});
+const lastAgentByWs = signal<Record<string, string>>({});
 
 /** Returns the most recently mounted shell `DockAreaRef` (for single command bus actions). */
 export function getActiveDockRef(): DockAreaRef | null {

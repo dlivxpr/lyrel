@@ -9,13 +9,17 @@ pub const DAEMON_STATE_ACCESS_MESSAGE: &str = "Access to Lyrel daemon state is n
 /// Stable error code for refused sensitive paths.
 pub const CODE_PATH_FORBIDDEN: &str = "path_forbidden";
 
+/// Maximum accepted single filename length in UTF-8 bytes (`255`).
+pub const MAX_FILE_NAME_BYTES: usize = 255;
+
 /// User-content directories under `$LYREL_HOME` readable by scoped principals.
-const USER_CONTENT_DIRECTORIES: [&str; 5] = [
+const USER_CONTENT_DIRECTORIES: [&str; 6] = [
     "uploads",
     "lyrel-attachments",
     "desktop-attachments",
     "plans",
     "workspaces",
+    "worktrees",
 ];
 
 /// Top-level secret directories under `$LYREL_HOME` refused for every client (including owners).
@@ -95,6 +99,45 @@ impl DaemonStateGuard {
             return true;
         }
 
+        // Defeat dangling symlinks pointing at `$LYREL_HOME` secrets, `client-keypair.json*`, or `..`.
+        if let Ok(link_target) = std::fs::read_link(target) {
+            let resolved_link = if link_target.is_absolute() {
+                resolve_best_effort(&link_target)
+            } else if let Some(parent) = target.parent() {
+                resolve_best_effort(&parent.join(&link_target))
+            } else {
+                link_target.clone()
+            };
+            if link_target
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+                || is_client_keypair_name(&resolved_link)
+                || is_client_keypair_name(&link_target)
+            {
+                // Still inspect whether the resolved link target hits `$LYREL_HOME`.
+                let resolved_home = resolve_best_effort(&self.lyrel_home);
+                if let Some(rel) = relative_inside_root(&resolved_home, &resolved_link) {
+                    if is_blanket_banned_secret(&rel)
+                        || (!can_access_daemon_state && !is_inside_user_content_dir(&rel))
+                    {
+                        return true;
+                    }
+                } else if is_client_keypair_name(&resolved_link)
+                    || is_client_keypair_name(&link_target)
+                {
+                    return true;
+                }
+            } else {
+                let resolved_home = resolve_best_effort(&self.lyrel_home);
+                if let Some(rel) = relative_inside_root(&resolved_home, &resolved_link)
+                    && (is_blanket_banned_secret(&rel)
+                        || (!can_access_daemon_state && !is_inside_user_content_dir(&rel)))
+                {
+                    return true;
+                }
+            }
+        }
+
         let resolved_home = resolve_best_effort(&self.lyrel_home);
         let Some(rel_to_home) = relative_inside_root(&resolved_home, &resolved_target) else {
             return false;
@@ -126,19 +169,47 @@ impl DaemonStateGuard {
     }
 }
 
-/// Validates a single upload/create file name (no separators, traversal, NUL, or secret prefix).
+/// Validates a single upload/create file name (length `<= 255B`, no separators, traversal, NUL,
+/// `client-keypair.json*`, or secret prefix).
 pub fn validate_safe_file_name(name: &str) -> Result<String, &'static str> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         return Err("Invalid file name");
     }
+    if trimmed.len() > MAX_FILE_NAME_BYTES {
+        return Err("File name exceeds maximum length of 255 bytes");
+    }
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains('\0') {
         return Err("File name must not contain path separators or NUL bytes");
     }
-    if is_blanket_banned_secret(trimmed) {
+    if is_client_keypair_name(Path::new(trimmed)) || is_blanket_banned_secret(trimmed) {
         return Err(DAEMON_STATE_ACCESS_MESSAGE);
     }
     Ok(trimmed.to_owned())
+}
+
+/// Returns `true` if `rel` contains NUL bytes, backslashes, or `..` traversal segments.
+pub fn has_forbidden_relative_syntax(rel: &str) -> bool {
+    has_forbidden_raw_syntax(rel)
+}
+
+/// Returns `true` if `path` exists as a symlink or (on Windows) a reparse point / junction.
+pub fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolves a path by canonicalizing its deepest existing ancestor and re-appending remaining parts.

@@ -35,10 +35,18 @@ use tokio_util::sync::CancellationToken;
 use crate::access::{AccessService, AccessTransport, ActiveSessionRegistry};
 use crate::agent_manager::{AgentManager, AgentManagerConfig};
 use crate::agent_queue::AgentMessageQueueStore;
+use crate::auto_archive::AutoArchiveCoordinator;
 use crate::database::DaemonDatabase;
+use crate::diff_service::{DiffService, DiffServiceConfig};
 use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
 use crate::file_guard::DaemonStateGuard;
-use crate::file_transfer::{FileTransferError, FileTransferStore};
+use crate::file_observer::{FileObserverConfig, FileObserverService};
+use crate::file_transfer::{
+    FileTransferError, FileTransferStore, TRANSFER_CHUNK_BYTES, read_download_chunk,
+};
+use crate::forge::ForgeRegistry;
+use crate::fs_service::FsFileSubscriptionManager;
+use crate::git_root_watcher::{GitRootWatcherConfig, GitRootWatcherManager};
 use crate::heartbeat::HeartbeatStore;
 use crate::managed_processes::ManagedProcessLedger;
 use crate::mock_providers::default_mock_providers;
@@ -53,6 +61,7 @@ use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
 use crate::tool_catalog::{LyrelToolCatalog, McpHttpReply, handle_mcp_json_rpc};
+use crate::workspace_git_runtime::WorkspaceGitRuntimeStore;
 use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
 use crate::workspaces::WorkspaceRegistry;
 use crate::ws_transport::{ServerTimingConfig, handle_ws_connection};
@@ -111,6 +120,10 @@ pub struct SharedDaemonState {
     pub message_receipts: Arc<MessageReceiptStore>,
     /// `$LYREL_HOME` secret & traversal path safety guard.
     pub file_guard: Arc<DaemonStateGuard>,
+    /// Cross-platform recursive file observer backing `fs.file.subscribe` / `fs.file.update`.
+    pub file_observer: Arc<FileObserverService>,
+    /// Active file subscriptions multiplexed onto `file_observer` and `owned_subscriptions`.
+    pub fs_subscriptions: Arc<FsFileSubscriptionManager>,
     /// Small-file binary upload/download store and opaque token issuer.
     pub file_transfer: Arc<FileTransferStore>,
     /// Agent lifecycle, dual-lane scheduler, timeline, queues, snapshots, and heartbeats.
@@ -125,11 +138,31 @@ pub struct SharedDaemonState {
     pub managed_processes: Arc<ManagedProcessLedger>,
     /// Detached `lyrel-terminal-worker` orchestration, profiles, activity, and hooks service.
     pub terminals: Arc<TerminalService>,
+    /// In-memory directory-level Git and **Forge** runtime snapshot cache (`resolvedCwd`-keyed).
+    pub git_runtime_store: Arc<WorkspaceGitRuntimeStore>,
+    /// Global non-recursive `.git` root watcher running independently of connected clients.
+    pub git_root_watcher: Arc<GitRootWatcherManager>,
+    /// Binary `diff` (`0x40`–`0x42`) subscription service with `RecordCache` & UTF-16 highlighting.
+    pub diff_service: Arc<DiffService>,
+    /// Multi-**Forge** registry covering 5 brands / 3 adapter families.
+    pub forge_registry: Arc<ForgeRegistry>,
+    /// Five-gate `auto-archive-on-merge` coordinator backed by safe archive & kept-commit refs.
+    pub auto_archive: Arc<AutoArchiveCoordinator>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
 }
 
 impl SharedDaemonState {
+    /// Starts any deferred global non-recursive `.git` root watchers inside the active runtime.
+    pub fn start_git_root_watchers(&self) {
+        self.git_root_watcher.ensure_started();
+    }
+
+    /// Replaces the default [`ForgeRegistry`] (e.g. to inject fake CLI executables in tests).
+    pub fn with_forge_registry(mut self, forge_registry: Arc<ForgeRegistry>) -> Self {
+        self.forge_registry = forge_registry;
+        self
+    }
     /// Initializes daemon services, executing `workspace-labels` 2PC recovery BEFORE publishing
     /// any directory/workspace state. Fails closed with `workspace_label_storage_uncertain` on
     /// corrupt or uncertain transaction files.
@@ -287,12 +320,41 @@ impl SharedDaemonState {
         let creation_receipts = Arc::new(CreationReceiptStore::new(Arc::clone(&database)));
         let message_receipts = Arc::new(MessageReceiptStore::new(Arc::clone(&database)));
         let file_guard = Arc::new(DaemonStateGuard::new(lyrel_home.clone()));
+        let file_observer = Arc::new(FileObserverService::new(FileObserverConfig::default()));
+        let fs_subscriptions = Arc::new(FsFileSubscriptionManager::new(
+            Arc::clone(&file_observer),
+            Arc::clone(&file_guard),
+        ));
         let file_transfer = Arc::new(FileTransferStore::new(
             lyrel_home.clone(),
             (*file_guard).clone(),
         ));
-        let terminals = TerminalService::initialize(TerminalServiceConfig::new(lyrel_home));
+        let terminals = TerminalService::initialize(TerminalServiceConfig::new(lyrel_home.clone()));
+        let forge_registry = Arc::new(ForgeRegistry::default());
+        let auto_archive = Arc::new(AutoArchiveCoordinator::new(lyrel_home));
+        let git_runtime_store = Arc::new(WorkspaceGitRuntimeStore::new());
+        if let Ok(active_ws) = workspaces.list(true, false) {
+            for ws in active_ws {
+                git_runtime_store.register_workspace(&ws.workspace_id, Path::new(&ws.cwd));
+            }
+        }
+        let git_root_watcher = Arc::new(GitRootWatcherManager::new(
+            GitRootWatcherConfig::default(),
+            Arc::clone(&git_runtime_store),
+            daemon_shutdown.clone(),
+        ));
+        let persisted_projects: Vec<(String, PathBuf)> = projects
+            .list()
+            .into_iter()
+            .map(|p| (p.project_id, PathBuf::from(p.root_path)))
+            .collect();
+        git_root_watcher.sync_projects(&persisted_projects);
 
+        let diff_service = Arc::new(DiffService::with_observer(
+            DiffServiceConfig::default(),
+            Arc::clone(&file_observer),
+            Arc::clone(&file_guard),
+        ));
         Ok(Self {
             database,
             access,
@@ -308,6 +370,8 @@ impl SharedDaemonState {
             creation_receipts,
             message_receipts,
             file_guard,
+            file_observer,
+            fs_subscriptions,
             file_transfer,
             agents,
             tool_catalog,
@@ -315,6 +379,11 @@ impl SharedDaemonState {
             provider_installation,
             managed_processes,
             terminals,
+            git_runtime_store,
+            git_root_watcher,
+            diff_service,
+            forge_registry,
+            auto_archive,
             daemon_shutdown,
         })
     }
@@ -382,6 +451,7 @@ impl DaemonHttpServer {
             "http://127.0.0.1:{}/api/terminal-activity",
             local_addr.port()
         ));
+        state.start_git_root_watchers();
         let shutdown = CancellationToken::new();
         let daemon_shutdown = state.daemon_shutdown.clone();
         let ctx = AppContext {
@@ -790,25 +860,61 @@ async fn serve_file_download(ctx: &AppContext, raw_token: Option<&str>) -> Respo
             return json_error(StatusCode::BAD_REQUEST, "download_failed", &err.to_string());
         }
     };
-    let read_path = path.clone();
-    match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
-        Ok(Ok(bytes)) => {
-            let content_type = guess_content_type(&path);
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && let Ok(val) = HeaderValue::from_str(&format!(
-                    "attachment; filename=\"{}\"",
-                    name.replace('"', "")
-                ))
-            {
-                resp.headers_mut().insert(CONTENT_DISPOSITION, val);
+
+    let open_path = path.clone();
+    let store = Arc::clone(&ctx.state.file_transfer);
+    let (file, file_len) =
+        match tokio::task::spawn_blocking(move || store.open_download_file(&open_path)).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(FileTransferError::Forbidden { code, message })) => {
+                return json_error(StatusCode::FORBIDDEN, code, &message);
             }
-            resp
+            _ => return json_error(StatusCode::NOT_FOUND, "not_found", "File not found"),
+        };
+
+    // Single stable file handle streamed sequentially in `256 KiB` chunks with bounded backpressure.
+    let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, io::Error>>(4);
+    tokio::task::spawn_blocking(move || {
+        let mut handle = file;
+        let mut buf = vec![0u8; TRANSFER_CHUNK_BYTES];
+        loop {
+            match read_download_chunk(&mut handle, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = bytes::Bytes::copy_from_slice(&buf[..n]);
+                    if chunk_tx.blocking_send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = chunk_tx.blocking_send(Err(err));
+                    break;
+                }
+            }
         }
-        _ => json_error(StatusCode::NOT_FOUND, "not_found", "File not found"),
+    });
+
+    let stream = futures_util::stream::unfold(chunk_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+
+    let content_type = guess_content_type(&path);
+    let mut resp = Response::new(Body::from_stream(stream));
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(len_val) = HeaderValue::from_str(&file_len.to_string()) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_LENGTH, len_val);
     }
+    if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && let Ok(val) = HeaderValue::from_str(&format!(
+            "attachment; filename=\"{}\"",
+            name.replace('"', "")
+        ))
+    {
+        resp.headers_mut().insert(CONTENT_DISPOSITION, val);
+    }
+    resp
 }
 
 async fn file_upload_handler(State(ctx): State<AppContext>, req: Request) -> Response {
@@ -852,32 +958,107 @@ async fn file_upload_handler(State(ctx): State<AppContext>, req: Request) -> Res
         .and_then(|v| v.to_str().ok())
         .unwrap_or("application/octet-stream")
         .to_owned();
-    let limit = ctx.state.file_transfer.max_upload_bytes();
-    let body = match to_bytes(req.into_body(), limit).await {
-        Ok(b) => b,
-        Err(_) => {
+    let declared_size = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let store_begin = Arc::clone(&ctx.state.file_transfer);
+    let mut handle = match tokio::task::spawn_blocking(move || {
+        store_begin.begin_stream_upload(&file_name, &mime_type, declared_size)
+    })
+    .await
+    {
+        Ok(Ok(h)) => h,
+        Ok(Err(FileTransferError::Forbidden { code, message })) => {
+            return json_error(StatusCode::FORBIDDEN, code, &message);
+        }
+        Ok(Err(FileTransferError::TooLarge { .. })) => {
             return json_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "file_too_large",
                 "Uploaded file exceeds maximum allowed size",
             );
         }
+        Ok(Err(err)) => {
+            return json_error(StatusCode::BAD_REQUEST, "upload_failed", &err.to_string());
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Upload initialization task failed",
+            );
+        }
     };
-    match ctx
-        .state
-        .file_transfer
-        .save_upload(&file_name, &mime_type, &body)
-    {
-        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
-        Err(FileTransferError::Forbidden { code, message }) => {
+
+    // Stream request body sequentially in `<= 256 KiB` slices into the single open temp handle.
+    use futures_util::StreamExt;
+    let mut body_stream = req.into_body().into_data_stream();
+    while let Some(next_chunk) = body_stream.next().await {
+        let bytes = match next_chunk {
+            Ok(b) => b,
+            Err(err) => {
+                handle.abort();
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "upload_failed",
+                    &format!("Failed to read upload stream: {err}"),
+                );
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let write_res = tokio::task::spawn_blocking(move || {
+            let res = handle.write_chunk(&bytes);
+            (handle, res)
+        })
+        .await;
+        match write_res {
+            Ok((returned, Ok(()))) => {
+                handle = returned;
+            }
+            Ok((_, Err(FileTransferError::TooLarge { .. }))) => {
+                return json_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "file_too_large",
+                    "Uploaded file exceeds maximum allowed size",
+                );
+            }
+            Ok((_, Err(FileTransferError::Forbidden { code, message }))) => {
+                return json_error(StatusCode::FORBIDDEN, code, &message);
+            }
+            Ok((_, Err(err))) => {
+                return json_error(StatusCode::BAD_REQUEST, "upload_failed", &err.to_string());
+            }
+            Err(_) => {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Upload write task failed",
+                );
+            }
+        }
+    }
+
+    let store_finish = Arc::clone(&ctx.state.file_transfer);
+    match tokio::task::spawn_blocking(move || handle.finish(store_finish.guard())).await {
+        Ok(Ok(record)) => (StatusCode::OK, Json(record)).into_response(),
+        Ok(Err(FileTransferError::Forbidden { code, message })) => {
             json_error(StatusCode::FORBIDDEN, code, &message)
         }
-        Err(FileTransferError::TooLarge { .. }) => json_error(
+        Ok(Err(FileTransferError::TooLarge { .. })) => json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "file_too_large",
             "Uploaded file exceeds maximum allowed size",
         ),
-        Err(err) => json_error(StatusCode::BAD_REQUEST, "upload_failed", &err.to_string()),
+        Ok(Err(err)) => json_error(StatusCode::BAD_REQUEST, "upload_failed", &err.to_string()),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Upload completion task failed",
+        ),
     }
 }
 

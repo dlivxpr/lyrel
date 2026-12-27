@@ -75,12 +75,11 @@ test("Desktop 1280x800 E2E: New worktree (Branch off / Check out), Existing work
 
     await app.waitFor("id:s2-fixture-root");
 
-    // 1. NewWorkspaceDialog: `forge_checkout` remains explicitly gated to Slice 3.
+    // 1. NewWorkspaceDialog: `forge_checkout` is now unlocked in Slice 3.
     await app.press("id:s2-open-new-workspace");
     await app.waitFor("id:new-workspace-dialog");
     await app.press("id:isolation-option-forge_checkout");
-    await app.waitFor("id:new-workspace-gated-notice");
-    await app.waitFor("Slice 3");
+    await app.waitFor("id:forge-checkout-config-panel");
 
     // 2. Unlock `worktree` -> New worktree (Branch off).
     await app.press("id:isolation-option-worktree");
@@ -261,7 +260,7 @@ test("Mobile iOS (390x844) & Android (412x915): Worktree creation, forge gated, 
       await app.press("id:isolation-option-worktree");
       await app.waitFor("id:worktree-config-panel");
       await app.press("id:isolation-option-forge_checkout");
-      await app.waitFor("Slice 3");
+      await app.waitFor("id:forge-checkout-config-panel");
       await app.press("id:new-workspace-cancel-btn");
 
       await app.press("id:s2-open-archived");

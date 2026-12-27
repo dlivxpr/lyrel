@@ -18,6 +18,7 @@ import { BackHandler } from "nsh/mobile";
 import { HostRuntime, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { NewWorkspaceDialog } from "../composer";
+import { ExplorerSidebar } from "../explorer";
 import { currentRoute, type AppRoute } from "../router";
 import {
   handleMobileBack,
@@ -167,6 +168,53 @@ function MobileInfoPanel(props: MobileInfoPanelProps): JSX.Element {
             {t("mobile.info.subtitle")}
           </Text>
         </View>
+
+        {() => {
+          const r = currentRoute();
+          const ws =
+            r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+              ? (r.workspaceId ? findWorkspaceByIds(r.hostId, r.workspaceId) : undefined)
+              : undefined;
+          const host = ws
+            ? hostsMirror().find((h) => h.hostId === ws.hostId)
+            : undefined;
+          if (!ws) return null;
+          return (
+            <View class="min-h-80 overflow-hidden rounded-(--radius) border border-border">
+              <ExplorerSidebar
+                testID="mobile-explorer-sidebar"
+                hostId={ws.hostId}
+                serverId={host?.serverId ?? ws.hostId}
+                workspaceId={ws.workspaceId}
+                cwd={ws.cwd}
+                mode="mobile"
+                onOpenFile={({ path }) => {
+                  const name = path.split("/").pop() ?? path;
+                  pushMobileSheetTab({
+                    id: `explorer-file-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+                    target: {
+                      kind: "filePreview",
+                      path,
+                      title: t("explorer.mobile.sheetFileTitle", { name }),
+                    },
+                  });
+                }}
+                onOpenDiff={({ path, section }) => {
+                  const name = path.split("/").pop() ?? path;
+                  pushMobileSheetTab({
+                    id: `explorer-diff-${section}-${path.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+                    target: {
+                      kind: "filePreview",
+                      path,
+                      title: t("explorer.mobile.sheetDiffTitle", { name }),
+                      snippet: section,
+                    },
+                  });
+                }}
+              />
+            </View>
+          );
+        }}
 
         <Surface variant="card" class="gap-2 p-4">
           <View

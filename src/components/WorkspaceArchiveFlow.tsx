@@ -16,6 +16,7 @@ import {
   Button,
   Dialog,
   Empty,
+  Input,
   Separator,
   Spinner,
   StatusPill,
@@ -178,22 +179,36 @@ export interface ArchivedWorkspacesDialogProps {
   open: boolean;
   /** Target host ID (optional; falls back to `null` message when disconnected). */
   hostId: string | null;
+  /** Optional list of workspace IDs known to have been archived by `auto-archive-on-merge`. */
+  autoArchivedWorkspaceIds?: readonly string[];
   /** Called when open state changes. */
   onOpenChange: (open: boolean) => void;
   /** Called after an undo or recovery restore completes. */
   onRestored?: (workspaceId: string, name: string) => void | Promise<void>;
 }
 
+type ArchiveFilterMode = "all" | "kept" | "auto";
+
+function isEntryAutoArchived(
+  entry: ArchivedWorkspaceSummaryDto,
+  autoArchivedIds?: readonly string[],
+): boolean {
+  return Boolean(autoArchivedIds && autoArchivedIds.includes(entry.workspaceId));
+}
+
 /**
- * Dialog listing archived **Workspaces** with Undo (`workspace.archive.undo`) and
- * Recovery inspect/restore (`workspace.recovery.inspect` / `workspace.recovery.restore`)
- * backed by `refs/lyrel/kept-commits/` (compatible with `refs/paseo/kept-commits/`).
+ * Dialog listing archived **Workspaces** with search/filter (including
+ * `auto-archive-on-merge` and `refs/lyrel/kept-commits/` filters), Undo
+ * (`workspace.archive.undo`), and Recovery inspect/restore
+ * (`workspace.recovery.inspect` / `workspace.recovery.restore`).
  */
 export function ArchivedWorkspacesDialog(
   props: ArchivedWorkspacesDialogProps,
 ): JSX.Element {
   const entries = signal<ArchivedWorkspaceSummaryDto[]>([]);
   const recoveryById = signal<Record<string, RecoveryInspectResultDto>>({});
+  const searchQuery = signal("");
+  const filterMode = signal<ArchiveFilterMode>("all");
   const loading = signal(false);
   const busyId = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
@@ -347,6 +362,43 @@ export function ArchivedWorkspacesDialog(
           ) : null
         }
 
+        <View class="gap-2">
+          <Input
+            testID="archived-search-input"
+            size="sm"
+            value={searchQuery()}
+            placeholder={t("forgePanel.archive.searchPlaceholder")}
+            accessibilityLabel={t("forgePanel.archive.searchLabel")}
+            onChange={({ value }) => searchQuery.set(value)}
+          />
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            <Button
+              testID="archived-filter-all"
+              variant={filterMode() === "all" ? "secondary" : "outline"}
+              size="sm"
+              onPress={() => filterMode.set("all")}
+            >
+              {t("forgePanel.archive.filterAll")}
+            </Button>
+            <Button
+              testID="archived-filter-kept"
+              variant={filterMode() === "kept" ? "secondary" : "outline"}
+              size="sm"
+              onPress={() => filterMode.set("kept")}
+            >
+              {t("forgePanel.archive.filterKept")}
+            </Button>
+            <Button
+              testID="archived-filter-auto"
+              variant={filterMode() === "auto" ? "secondary" : "outline"}
+              size="sm"
+              onPress={() => filterMode.set("auto")}
+            >
+              {t("forgePanel.archive.filterAuto")}
+            </Button>
+          </View>
+        </View>
+
         <Separator />
 
         <Scroll class="max-h-72">
@@ -367,17 +419,45 @@ export function ArchivedWorkspacesDialog(
                   </View>
                 );
               }
-              const list = entries();
-              if (list.length === 0) {
+              const allEntries = entries();
+              if (allEntries.length === 0) {
                 return (
                   <Text testID="archived-empty" class="py-4 text-center text-xs text-muted-foreground">
                     {t("shell.archive.empty")}
                   </Text>
                 );
               }
+              const q = searchQuery().trim().toLowerCase();
+              const mode = filterMode();
+              const list = allEntries.filter((entry) => {
+                const isAuto = isEntryAutoArchived(entry, props.autoArchivedWorkspaceIds);
+                if (mode === "kept" && !entry.keptRef) return false;
+                if (mode === "auto" && !isAuto) return false;
+                if (!q) return true;
+                const haystack = [
+                  entry.title ?? "",
+                  entry.displayName,
+                  entry.workspaceId,
+                  entry.cwd,
+                  entry.branch ?? "",
+                  entry.keptRef ?? "",
+                  isAuto ? "auto-archive-on-merge" : "",
+                ]
+                  .join(" ")
+                  .toLowerCase();
+                return haystack.includes(q);
+              });
+              if (list.length === 0) {
+                return (
+                  <Text testID="archived-filtered-empty" class="py-4 text-center text-xs text-muted-foreground">
+                    {t("forgePanel.archive.filteredEmpty")}
+                  </Text>
+                );
+              }
               return list.map((entry) => {
                 const recovery = () => recoveryById()[entry.workspaceId] ?? null;
                 const isBusy = () => busyId() === entry.workspaceId;
+                const isAuto = isEntryAutoArchived(entry, props.autoArchivedWorkspaceIds);
                 return (
                   <Surface
                     testID={`archived-ws-row-${entry.workspaceId}`}
@@ -393,6 +473,24 @@ export function ArchivedWorkspacesDialog(
                           <Badge variant="outline" size="sm">
                             {entry.kind}
                           </Badge>
+                          {isAuto ? (
+                            <Badge
+                              testID={`archived-auto-badge-${entry.workspaceId}`}
+                              variant="info"
+                              size="sm"
+                            >
+                              {t("forgePanel.archive.badgeAutoArchived")}
+                            </Badge>
+                          ) : null}
+                          {entry.keptRef ? (
+                            <Badge
+                              testID={`archived-kept-badge-${entry.workspaceId}`}
+                              variant="secondary"
+                              size="sm"
+                            >
+                              {t("forgePanel.archive.badgeKeptRef")}
+                            </Badge>
+                          ) : null}
                           {entry.directoryLeftBehind ? (
                             <Badge variant="warning" size="sm">
                               {t("shell.archive.badgeLeftBehind")}
