@@ -18,12 +18,47 @@ use uuid::Uuid;
 use crate::database::{DaemonDatabase, DatabaseError};
 use crate::file_guard::resolve_best_effort;
 
-/// Persistent workspace isolation kind. Slice 1 lands pure-directory workspaces (`"directory"`).
+/// Persistent Git-derived workspace kind reflecting actual filesystem state.
+///
+/// Strictly decoupled from create-time **Isolation** (`project_directory` / `new_worktree` /
+/// `existing_worktree`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceKind {
-    /// Existing external project directory (`ExternalDirectoryBacking`: archive never deletes disk dir).
+    /// Plain non-Git directory.
     Directory,
+    /// Main Git repository checkout on disk.
+    LocalCheckout,
+    /// Linked Git worktree (managed by Lyrel or externally created).
+    Worktree,
+}
+
+/// Recovery metadata persisted on archived/left-behind worktree workspaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecoveryMeta {
+    /// Main repository root owning the Git object database.
+    pub repo_root: String,
+    /// Original worktree path on disk.
+    pub worktree_path: String,
+    /// Checked-out branch name when archived, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Base branch/ref recorded at worktree creation, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Commit SHA pinned prior to removing the managed worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_commit_sha: Option<String>,
+    /// Ref written to protect `kept_commit_sha` (`refs/lyrel/kept-commits/<sha>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_ref: Option<String>,
+    /// Ownership marker source (`"lyrel"` or `"paseo"`), when managed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+    /// Reason the directory was preserved on disk when `directory_left_behind == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_behind_reason: Option<String>,
 }
 
 /// Origin of a prompt/activity event for **Last prompt** tracking.
@@ -94,6 +129,21 @@ pub struct WorkspaceRecord {
     /// **Last prompt** timestamp — advances ONLY on human-submitted prompts (including archived).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_user_message_at: Option<String>,
+    /// Owning main Git repository root, when this workspace is a checkout or worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    /// Checked-out Git branch name, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Selected base ref for worktree workspaces, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Set to `true` when archiving preserved a managed directory/worktree on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_left_behind: Option<bool>,
+    /// Optional recovery snapshot allowing `workspace.recovery.*` and `workspace.archive.undo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<WorkspaceRecoveryMeta>,
 }
 
 /// Errors produced by [`WorkspaceRegistry`].
@@ -211,26 +261,69 @@ impl WorkspaceRegistry {
             updated_at: now,
             archived_at: None,
             last_user_message_at: None,
+            repo_root: None,
+            branch: None,
+            base_ref: None,
+            directory_left_behind: None,
+            recovery: None,
         };
+        self.insert_record(rec)
+    }
+
+    /// Inserts a fully constructed [`WorkspaceRecord`] into SQLite.
+    pub fn insert_record(&self, rec: WorkspaceRecord) -> Result<WorkspaceRecord, WorkspaceError> {
+        self.ensure_not_blocked()?;
         let record_json =
             serde_json::to_string(&rec).map_err(|e| WorkspaceError::Corrupt(e.to_string()))?;
-        let bg_int = i64::from(background);
-        self.database.write(move |tx| {
-            tx.execute(
-                "INSERT INTO workspaces (workspace_id, project_id, background, created_at, updated_at, archived_at, record_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
-                params![
-                    rec.workspace_id,
-                    rec.project_id,
-                    bg_int,
-                    rec.created_at,
-                    rec.updated_at,
-                    record_json,
-                ],
-            )?;
-            Ok(rec)
-        })
-        .map_err(WorkspaceError::Database)
+        let bg_int = i64::from(rec.background);
+        self.database
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO workspaces (workspace_id, project_id, background, created_at, updated_at, archived_at, record_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        rec.workspace_id,
+                        rec.project_id,
+                        bg_int,
+                        rec.created_at,
+                        rec.updated_at,
+                        rec.archived_at,
+                        record_json,
+                    ],
+                )?;
+                Ok(rec)
+            })
+            .map_err(WorkspaceError::Database)
+    }
+
+    /// Applies an arbitrary mutation closure atomically to one persisted workspace record.
+    pub fn update_record<F>(
+        &self,
+        workspace_id: &str,
+        mutate: F,
+    ) -> Result<WorkspaceRecord, WorkspaceError>
+    where
+        F: FnOnce(&mut WorkspaceRecord) + Send + 'static,
+    {
+        self.mutate_record(workspace_id, mutate)
+    }
+
+    /// Returns all active (non-archived) workspaces referencing the same normalized `cwd`,
+    /// excluding `exclude_workspace_id`.
+    pub fn active_workspaces_sharing_cwd(
+        &self,
+        cwd: &Path,
+        exclude_workspace_id: &str,
+    ) -> Result<Vec<WorkspaceRecord>, WorkspaceError> {
+        let target_key = crate::git_cli::normalize_path_key(cwd);
+        let active = self.list(true, false)?;
+        Ok(active
+            .into_iter()
+            .filter(|w| {
+                w.workspace_id != exclude_workspace_id
+                    && crate::git_cli::normalize_path_key(Path::new(&w.cwd)) == target_key
+            })
+            .collect())
     }
 
     /// Reads one workspace by ID.

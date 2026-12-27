@@ -1,7 +1,7 @@
 import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
 import { FileDialog, isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
-import type { HostApi } from "lyrel-native";
+import type { DiscoveredWorktreeDto, HostApi } from "lyrel-native";
 import { commandBus } from "../actions";
 import {
   Badge,
@@ -29,6 +29,8 @@ export interface ProjectOptionItem {
 }
 
 export type IsolationMode = "project_directory" | "worktree" | "forge_checkout";
+export type WorktreeSubMode = "new_worktree" | "existing_worktree";
+export type WorktreeBranchActionMode = "branchOff" | "checkOut";
 
 export type WorkspaceCreationPhase =
   | "idle"
@@ -326,28 +328,42 @@ export interface NewWorkspaceDialogProps {
   onOpenChange: (open: boolean) => void;
   /** Optional shortcut to open Add Project when no project exists yet. */
   onRequestAddProject?: () => void;
-  /** Called after pure-directory Workspace creation succeeds. */
+  /** Called after Workspace creation/attach succeeds. */
   onWorkspaceCreated?: (result: {
     workspaceId?: string;
     projectId: string;
     cwd: string;
     title?: string | null;
+    kind?: string;
+    branch?: string | null;
   }) => void;
 }
 
 /**
  * New Workspace creation flow featuring the canonical **Isolation** picker:
- * - `project_directory`: Slice 1 end-to-end creation with visible async progress tracking
- * - `worktree`: clearly gated with Slice 2 status hint (no crash, no fake success)
+ * - `project_directory`: pure directory Workspace creation without modifying Git
+ * - `worktree`: unlocked Slice 2 **New worktree** (**Branch off / Check out**) & **Existing worktree** attach
  * - `forge_checkout`: clearly gated with Slice 3 status hint (no crash, no fake success)
  */
 export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element {
   const selectedProjectId = signal<string | null>(null);
   const titleDraft = signal("");
   const isolation = signal<IsolationMode>("project_directory");
+  const worktreeSubMode = signal<WorktreeSubMode>("new_worktree");
+  const branchAction = signal<WorktreeBranchActionMode>("branchOff");
+  const baseBranch = signal("");
+  const newBranchName = signal("");
+  const branchValidationError = signal<string | null>(null);
+  const branches = signal<string[]>([]);
+  const loadingBranches = signal(false);
+  const discoveredWorktrees = signal<DiscoveredWorktreeDto[]>([]);
+  const loadingWorktrees = signal(false);
+  const existingWorktreePath = signal("");
   const phase = signal<WorkspaceCreationPhase>("idle");
   const errorMsg = signal<string | null>(null);
   const createdName = signal<string | null>(null);
+  let branchFetchSeq = 0;
+  let worktreeFetchSeq = 0;
   let retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
   let popOverlay: (() => void) | null = null;
 
@@ -357,6 +373,65 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
   };
 
   cleanup(() => detachOverlay());
+
+  const activeProject = (): ProjectOptionItem | undefined => {
+    const id = selectedProjectId() ?? props.projects[0]?.projectId ?? null;
+    return props.projects.find((p) => p.projectId === id);
+  };
+
+  const loadBranchSuggestions = async () => {
+    const project = activeProject();
+    if (!project) return;
+    const api = props.getApi();
+    if (!api) return;
+    const seq = ++branchFetchSeq;
+    loadingBranches.set(true);
+    try {
+      const res = await api.listBranchSuggestions(project.rootPath, null);
+      if (seq !== branchFetchSeq) return;
+      branches.set(res.branches);
+      if (!baseBranch() && res.branches.length > 0) {
+        baseBranch.set(res.branches[0]);
+      }
+    } catch {
+      if (seq === branchFetchSeq) branches.set([]);
+    } finally {
+      if (props.disposeApi) api.dispose();
+      if (seq === branchFetchSeq) loadingBranches.set(false);
+    }
+  };
+
+  const loadExistingWorktrees = async () => {
+    const project = activeProject();
+    if (!project) return;
+    const api = props.getApi();
+    if (!api) return;
+    const seq = ++worktreeFetchSeq;
+    loadingWorktrees.set(true);
+    try {
+      const list = await api.listWorktrees(project.rootPath);
+      if (seq !== worktreeFetchSeq) return;
+      discoveredWorktrees.set(list);
+      const linked = list.find((w) => !w.isMain);
+      if (!existingWorktreePath() && linked) {
+        existingWorktreePath.set(linked.path);
+      }
+    } catch {
+      if (seq === worktreeFetchSeq) discoveredWorktrees.set([]);
+    } finally {
+      if (props.disposeApi) api.dispose();
+      if (seq === worktreeFetchSeq) loadingWorktrees.set(false);
+    }
+  };
+
+  const refreshWorktreeMetadata = () => {
+    if (isolation() !== "worktree") return;
+    if (worktreeSubMode() === "new_worktree") {
+      void loadBranchSuggestions();
+    } else {
+      void loadExistingWorktrees();
+    }
+  };
 
   effect(() => {
     const isOpen = props.open;
@@ -376,7 +451,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
           phase.set("idle");
         }
         errorMsg.set(null);
+        branchValidationError.set(null);
         createdName.set(null);
+        refreshWorktreeMetadata();
       });
     } else {
       queueMicrotask(() => {
@@ -391,20 +468,16 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
     }
 
     const mode = isolation();
-    if (mode !== "project_directory") {
+    if (mode === "forge_checkout") {
       errorMsg.set(
         t("composerDeep.newWorkspaceGatedNotice", {
-          slice:
-            mode === "worktree"
-              ? t("composerDeep.isolationSliceHint2")
-              : t("composerDeep.isolationSliceHint3"),
+          slice: t("composerDeep.isolationSliceHint3"),
         }),
       );
       return;
     }
 
-    const projId = selectedProjectId() ?? props.projects[0]?.projectId ?? null;
-    const project = props.projects.find((p) => p.projectId === projId);
+    const project = activeProject();
     if (!project) {
       errorMsg.set(t("composerDeep.newWorkspaceProjectRequired"));
       return;
@@ -417,19 +490,125 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
     }
 
     errorMsg.set(null);
+    branchValidationError.set(null);
     createdName.set(null);
     phase.set("validating");
 
     try {
-      phase.set("creating");
       const trimmedTitle = titleDraft().trim() || null;
+
+      if (mode === "worktree" && worktreeSubMode() === "new_worktree") {
+        const chosenBase = baseBranch().trim() || branches()[0] || "HEAD";
+        const action = branchAction();
+        const customBranch = newBranchName().trim();
+        if (action === "branchOff" && customBranch) {
+          const check = await api.validateBranch(project.rootPath, customBranch);
+          if (!check.valid) {
+            branchValidationError.set(t("composerDeep.worktreeBranchInvalid"));
+            errorMsg.set(t("composerDeep.worktreeBranchInvalid"));
+            phase.set("error");
+            return;
+          }
+        }
+        phase.set("creating");
+        const res = (await api.createWorktreeWorkspace({
+          repoRoot: project.rootPath,
+          projectId: project.projectId,
+          title: trimmedTitle ?? undefined,
+          baseRef: chosenBase,
+          branchAction: action,
+          branchName: action === "branchOff" && customBranch ? customBranch : undefined,
+          idempotencyKey: retryIdempotencyKey,
+        })) as {
+          payload?: {
+            workspace?: {
+              workspaceId?: string;
+              displayName?: string;
+              title?: string;
+              cwd?: string;
+              kind?: string;
+              branch?: string;
+            };
+          };
+        };
+        phase.set("syncing");
+        const ws = res?.payload?.workspace;
+        const display = ws?.title ?? ws?.displayName ?? trimmedTitle ?? project.displayName;
+        createdName.set(display);
+        phase.set("created");
+        retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+        titleDraft.set("");
+        newBranchName.set("");
+        props.onWorkspaceCreated?.({
+          workspaceId: ws?.workspaceId,
+          projectId: project.projectId,
+          cwd: ws?.cwd ?? project.rootPath,
+          title: trimmedTitle,
+          kind: ws?.kind ?? "worktree",
+          branch: ws?.branch ?? (customBranch || chosenBase),
+        });
+        return;
+      }
+
+      if (mode === "worktree" && worktreeSubMode() === "existing_worktree") {
+        const wtPath = existingWorktreePath().trim();
+        if (!wtPath) {
+          errorMsg.set(t("composerDeep.worktreeExistingPathRequired"));
+          phase.set("error");
+          return;
+        }
+        phase.set("creating");
+        const res = (await api.attachExistingWorktree({
+          worktreePath: wtPath,
+          repoRoot: project.rootPath,
+          projectId: project.projectId,
+          title: trimmedTitle ?? undefined,
+          idempotencyKey: retryIdempotencyKey,
+        })) as {
+          payload?: {
+            workspace?: {
+              workspaceId?: string;
+              displayName?: string;
+              title?: string;
+              cwd?: string;
+              kind?: string;
+              branch?: string;
+            };
+          };
+        };
+        phase.set("syncing");
+        const ws = res?.payload?.workspace;
+        const display = ws?.title ?? ws?.displayName ?? trimmedTitle ?? project.displayName;
+        createdName.set(display);
+        phase.set("created");
+        retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+        titleDraft.set("");
+        props.onWorkspaceCreated?.({
+          workspaceId: ws?.workspaceId,
+          projectId: project.projectId,
+          cwd: ws?.cwd ?? wtPath,
+          title: trimmedTitle,
+          kind: ws?.kind ?? "worktree",
+          branch: ws?.branch ?? null,
+        });
+        return;
+      }
+
+      phase.set("creating");
       const res = (await api.createDirectoryWorkspace(
         project.rootPath,
         project.projectId,
         trimmedTitle,
         retryIdempotencyKey,
       )) as {
-        payload?: { workspace?: { workspaceId?: string; displayName?: string; title?: string } };
+        payload?: {
+          workspace?: {
+            workspaceId?: string;
+            displayName?: string;
+            title?: string;
+            kind?: string;
+          };
+        };
       };
       phase.set("syncing");
       const ws = res?.payload?.workspace;
@@ -444,6 +623,7 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
         projectId: project.projectId,
         cwd: project.rootPath,
         title: trimmedTitle,
+        kind: ws?.kind,
       });
     } catch (err) {
       const msg = String(err);
@@ -471,189 +651,421 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
           </Text>
         </View>
 
-        <Field label={t("composerDeep.newWorkspaceProjectLabel")} required>
-          {() => {
-            const list = props.projects;
-            if (list.length === 0) {
-              return (
-                <View class="flex-row items-center justify-between gap-2 rounded-md border border-border bg-muted px-2.5 py-2">
-                  <Text class="text-xs text-muted-foreground">
-                    {t("composerDeep.newWorkspaceProjectRequired")}
-                  </Text>
-                  {props.onRequestAddProject ? (
-                    <Button
-                      testID="new-workspace-add-project-shortcut"
-                      variant="outline"
-                      size="sm"
-                      onPress={() => {
-                        props.onOpenChange(false);
-                        props.onRequestAddProject?.();
-                      }}
-                    >
-                      {t("composerDeep.addProjectButton")}
-                    </Button>
-                  ) : null}
-                </View>
-              );
-            }
-            return (
-              <Select
-                testID="new-workspace-project-select"
-                size="sm"
-                presentation="auto"
-                value={selectedProjectId() ?? list[0].projectId}
-                accessibilityLabel={t("composerDeep.newWorkspaceProjectLabel")}
-                items={list.map((p) => ({
-                  value: p.projectId,
-                  title: `${p.displayName} (${p.rootPath})`,
-                }))}
-                onChange={({ value }) => selectedProjectId.set(value)}
-              />
-            );
-          }}
-        </Field>
+        <Scroll class="max-h-104">
+          <View class="gap-3 pr-1">
 
-        <Field label={t("composerDeep.newWorkspaceTitleLabel")}>
-          <Input
-            testID="new-workspace-title-input"
-            size="sm"
-            value={titleDraft()}
-            placeholder={t("composerDeep.newWorkspaceTitlePlaceholder")}
-            accessibilityLabel={t("composerDeep.newWorkspaceTitleLabel")}
-            onChange={({ value }) => titleDraft.set(value)}
-          />
-        </Field>
-
-        <Field label={t("composerDeep.newWorkspaceIsolationLabel")}>
-          <RadioGroup
-            testID="new-workspace-isolation-group"
-            value={isolation()}
-            onChange={({ value }) => {
-              if (
-                value === "project_directory" ||
-                value === "worktree" ||
-                value === "forge_checkout"
-              ) {
-                isolation.set(value);
-                errorMsg.set(null);
-              }
-            }}
-          >
-            <View class="gap-2">
-              <Surface variant="card" class="border border-border p-2.5">
-                <Radio testID="isolation-option-project_directory" value="project_directory">
-                  <View class="gap-0.5">
-                    <Text class="text-xs font-semibold text-foreground">
-                      {t("composerDeep.isolationProjectDir")}
-                    </Text>
+          <Field label={t("composerDeep.newWorkspaceProjectLabel")} required>
+            {() => {
+              const list = props.projects;
+              if (list.length === 0) {
+                return (
+                  <View class="flex-row items-center justify-between gap-2 rounded-md border border-border bg-muted px-2.5 py-2">
                     <Text class="text-xs text-muted-foreground">
-                      {t("composerDeep.isolationProjectDirDesc")}
+                      {t("composerDeep.newWorkspaceProjectRequired")}
                     </Text>
+                    {props.onRequestAddProject ? (
+                      <Button
+                        testID="new-workspace-add-project-shortcut"
+                        variant="outline"
+                        size="sm"
+                        onPress={() => {
+                          props.onOpenChange(false);
+                          props.onRequestAddProject?.();
+                        }}
+                      >
+                        {t("composerDeep.addProjectButton")}
+                      </Button>
+                    ) : null}
                   </View>
-                </Radio>
-              </Surface>
+                );
+              }
+              return (
+                <Select
+                  testID="new-workspace-project-select"
+                  size="sm"
+                  presentation="auto"
+                  value={selectedProjectId() ?? list[0].projectId}
+                  accessibilityLabel={t("composerDeep.newWorkspaceProjectLabel")}
+                  items={list.map((p) => ({
+                    value: p.projectId,
+                    title: `${p.displayName} (${p.rootPath})`,
+                  }))}
+                  onChange={({ value }) => {
+                    selectedProjectId.set(value);
+                    baseBranch.set("");
+                    existingWorktreePath.set("");
+                    branches.set([]);
+                    discoveredWorktrees.set([]);
+                    refreshWorktreeMetadata();
+                  }}
+                />
+              );
+            }}
+          </Field>
 
-              <Surface variant="muted" class="border border-border p-2.5">
-                <Radio testID="isolation-option-worktree" value="worktree">
-                  <View class="gap-0.5">
-                    <View class="flex-row items-center gap-1.5">
+          <Field label={t("composerDeep.newWorkspaceTitleLabel")}>
+            <Input
+              testID="new-workspace-title-input"
+              size="sm"
+              value={titleDraft()}
+              placeholder={t("composerDeep.newWorkspaceTitlePlaceholder")}
+              accessibilityLabel={t("composerDeep.newWorkspaceTitleLabel")}
+              onChange={({ value }) => titleDraft.set(value)}
+            />
+          </Field>
+
+          <Field label={t("composerDeep.newWorkspaceIsolationLabel")}>
+            <RadioGroup
+              testID="new-workspace-isolation-group"
+              value={isolation()}
+              onChange={({ value }) => {
+                if (
+                  value === "project_directory" ||
+                  value === "worktree" ||
+                  value === "forge_checkout"
+                ) {
+                  isolation.set(value);
+                  errorMsg.set(null);
+                  branchValidationError.set(null);
+                  if (value === "worktree") {
+                    refreshWorktreeMetadata();
+                  }
+                }
+              }}
+            >
+              <View class="gap-2">
+                <Surface variant="card" class="border border-border p-2.5">
+                  <Radio testID="isolation-option-project_directory" value="project_directory">
+                    <View class="gap-0.5">
+                      <Text class="text-xs font-semibold text-foreground">
+                        {t("composerDeep.isolationProjectDir")}
+                      </Text>
+                      <Text class="text-xs text-muted-foreground">
+                        {t("composerDeep.isolationProjectDirDesc")}
+                      </Text>
+                    </View>
+                  </Radio>
+                </Surface>
+
+                <Surface variant="card" class="border border-border p-2.5">
+                  <Radio testID="isolation-option-worktree" value="worktree">
+                    <View class="gap-0.5">
                       <Text class="text-xs font-semibold text-foreground">
                         {t("composerDeep.isolationWorktree")}
                       </Text>
-                      <Badge variant="warning" size="sm">
-                        {t("composerDeep.isolationSliceHint2")}
-                      </Badge>
-                    </View>
-                    <Text class="text-xs text-muted-foreground">
-                      {t("composerDeep.isolationWorktreeDesc")}
-                    </Text>
-                  </View>
-                </Radio>
-              </Surface>
-
-              <Surface variant="muted" class="border border-border p-2.5">
-                <Radio testID="isolation-option-forge_checkout" value="forge_checkout">
-                  <View class="gap-0.5">
-                    <View class="flex-row items-center gap-1.5">
-                      <Text class="text-xs font-semibold text-foreground">
-                        {t("composerDeep.isolationForge")}
+                      <Text class="text-xs text-muted-foreground">
+                        {t("composerDeep.isolationWorktreeDesc")}
                       </Text>
-                      <Badge variant="outline" size="sm">
-                        {t("composerDeep.isolationSliceHint3")}
-                      </Badge>
                     </View>
-                    <Text class="text-xs text-muted-foreground">
-                      {t("composerDeep.isolationForgeDesc")}
-                    </Text>
-                  </View>
-                </Radio>
-              </Surface>
-            </View>
-          </RadioGroup>
-        </Field>
+                  </Radio>
+                </Surface>
 
-        {/* Slice 2–3 gating notice */}
-        {() => {
-          const mode = isolation();
-          if (mode === "project_directory") return null;
-          return (
-            <View
-              testID="new-workspace-gated-notice"
-              class="rounded-sm bg-warning/10 px-2.5 py-1.5"
-            >
-              <Text class="text-xs text-foreground">
-                {t("composerDeep.newWorkspaceGatedNotice", {
-                  slice:
-                    mode === "worktree"
-                      ? t("composerDeep.isolationSliceHint2")
-                      : t("composerDeep.isolationSliceHint3"),
-                })}
-              </Text>
-            </View>
-          );
-        }}
+                <Surface variant="muted" class="border border-border p-2.5">
+                  <Radio testID="isolation-option-forge_checkout" value="forge_checkout">
+                    <View class="gap-0.5">
+                      <View class="flex-row items-center gap-1.5">
+                        <Text class="text-xs font-semibold text-foreground">
+                          {t("composerDeep.isolationForge")}
+                        </Text>
+                        <Badge variant="outline" size="sm">
+                          {t("composerDeep.isolationSliceHint3")}
+                        </Badge>
+                      </View>
+                      <Text class="text-xs text-muted-foreground">
+                        {t("composerDeep.isolationForgeDesc")}
+                      </Text>
+                    </View>
+                  </Radio>
+                </Surface>
+              </View>
+            </RadioGroup>
+          </Field>
 
-        {/* Async progress tracker */}
-        {() => {
-          const p = phase();
-          if (p === "idle") return null;
-          const label =
-            p === "validating"
-              ? t("composerDeep.newWorkspaceProgressValidating")
-              : p === "creating"
-                ? t("composerDeep.newWorkspaceProgressCreating")
-                : p === "syncing"
-                  ? t("composerDeep.newWorkspaceProgressSyncing")
-                  : p === "created"
-                    ? t("composerDeep.newWorkspaceProgressCreated", {
-                        name: createdName() ?? "",
-                      })
-                    : (errorMsg() ?? "");
-          return (
-            <View
-              testID="new-workspace-progress"
-              class="flex-row items-center gap-2 rounded-sm border border-border bg-muted px-2.5 py-2"
-            >
-              <StatusPill
-                size="sm"
-                dot
-                tone={p === "created" ? "success" : p === "error" ? "destructive" : "info"}
+          {/* Worktree Isolation configuration (New worktree / Existing worktree) */}
+          {() => {
+            if (isolation() !== "worktree") return null;
+            return (
+              <Surface
+                testID="worktree-config-panel"
+                variant="muted"
+                class="gap-3 border border-border p-3"
               >
-                {label}
-              </StatusPill>
-            </View>
-          );
-        }}
+                <Field label={t("composerDeep.worktreeSubModeLabel")}>
+                  <RadioGroup
+                    testID="worktree-submode-group"
+                    value={worktreeSubMode()}
+                    onChange={({ value }) => {
+                      if (value === "new_worktree" || value === "existing_worktree") {
+                        worktreeSubMode.set(value);
+                        errorMsg.set(null);
+                        branchValidationError.set(null);
+                        refreshWorktreeMetadata();
+                      }
+                    }}
+                  >
+                    <View class="flex-row flex-wrap gap-3">
+                      <Radio testID="worktree-submode-new" value="new_worktree">
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("composerDeep.worktreeSubModeNew")}
+                        </Text>
+                      </Radio>
+                      <Radio testID="worktree-submode-existing" value="existing_worktree">
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("composerDeep.worktreeSubModeExisting")}
+                        </Text>
+                      </Radio>
+                    </View>
+                  </RadioGroup>
+                </Field>
 
-        {() =>
-          errorMsg() && phase() !== "error" ? (
-            <View testID="new-workspace-error" class="rounded-sm bg-destructive/10 px-2.5 py-1.5">
-              <Text class="text-xs text-destructive">{errorMsg()}</Text>
-            </View>
-          ) : null
-        }
+                {() => {
+                  if (worktreeSubMode() === "new_worktree") {
+                    const branchList = branches();
+                    return (
+                      <View class="gap-2.5">
+                        <Field label={t("composerDeep.worktreeBaseBranchLabel")}>
+                          <View class="flex-row items-center gap-2">
+                            <View class="min-w-0 flex-1">
+                              {branchList.length > 0 ? (
+                                <Select
+                                  testID="worktree-base-branch-select"
+                                  size="sm"
+                                  presentation="auto"
+                                  value={baseBranch() || branchList[0]}
+                                  accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
+                                  items={branchList.map((b) => ({
+                                    value: b,
+                                    title: b,
+                                  }))}
+                                  onChange={({ value }) => {
+                                    if (value) baseBranch.set(value);
+                                  }}
+                                />
+                              ) : (
+                                <Input
+                                  testID="worktree-base-branch-input"
+                                  size="sm"
+                                  value={baseBranch()}
+                                  placeholder={t("composerDeep.worktreeBaseBranchPlaceholder")}
+                                  accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
+                                  onChange={({ value }) => baseBranch.set(value)}
+                                />
+                              )}
+                            </View>
+                            <Button
+                              testID="worktree-refresh-branches-btn"
+                              variant="outline"
+                              size="sm"
+                              disabled={loadingBranches()}
+                              loading={loadingBranches()}
+                              onPress={() => void loadBranchSuggestions()}
+                            >
+                              {t("composerDeep.worktreeRefreshBranches")}
+                            </Button>
+                          </View>
+                        </Field>
 
-        <View class="flex-row justify-end gap-2">
+                        <Field label={t("composerDeep.worktreeBranchActionLabel")}>
+                          <RadioGroup
+                            testID="worktree-branch-action-group"
+                            value={branchAction()}
+                            onChange={({ value }) => {
+                              if (value === "branchOff" || value === "checkOut") {
+                                branchAction.set(value);
+                                branchValidationError.set(null);
+                              }
+                            }}
+                          >
+                            <View class="gap-1.5">
+                              <Radio testID="worktree-action-branchOff" value="branchOff">
+                                <View class="gap-0.5">
+                                  <Text class="text-xs font-medium text-foreground">
+                                    {t("composerDeep.worktreeBranchOff")}
+                                  </Text>
+                                  <Text class="text-xs text-muted-foreground">
+                                    {t("composerDeep.worktreeBranchOffDesc")}
+                                  </Text>
+                                </View>
+                              </Radio>
+                              <Radio testID="worktree-action-checkOut" value="checkOut">
+                                <View class="gap-0.5">
+                                  <Text class="text-xs font-medium text-foreground">
+                                    {t("composerDeep.worktreeCheckOut")}
+                                  </Text>
+                                  <Text class="text-xs text-muted-foreground">
+                                    {t("composerDeep.worktreeCheckOutDesc")}
+                                  </Text>
+                                </View>
+                              </Radio>
+                            </View>
+                          </RadioGroup>
+                        </Field>
+
+                        {() =>
+                          branchAction() === "branchOff" ? (
+                            <Field
+                              label={t("composerDeep.worktreeBranchNameLabel")}
+                              error={branchValidationError() ?? undefined}
+                            >
+                              <Input
+                                testID="worktree-new-branch-input"
+                                size="sm"
+                                value={newBranchName()}
+                                placeholder={t("composerDeep.worktreeBranchNamePlaceholder")}
+                                accessibilityLabel={t("composerDeep.worktreeBranchNameLabel")}
+                                onChange={({ value }) => {
+                                  newBranchName.set(value);
+                                  if (branchValidationError()) branchValidationError.set(null);
+                                }}
+                              />
+                            </Field>
+                          ) : null
+                        }
+                      </View>
+                    );
+                  }
+
+                  const wtList = discoveredWorktrees();
+                  return (
+                    <View class="gap-2.5">
+                      <View class="flex-row items-center justify-between gap-2">
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("composerDeep.worktreeExistingListLabel")}
+                        </Text>
+                        <Button
+                          testID="worktree-refresh-existing-btn"
+                          variant="outline"
+                          size="sm"
+                          disabled={loadingWorktrees()}
+                          loading={loadingWorktrees()}
+                          onPress={() => void loadExistingWorktrees()}
+                        >
+                          {t("composerDeep.worktreeExistingRefresh")}
+                        </Button>
+                      </View>
+
+                      {wtList.length === 0 ? (
+                        <Text
+                          testID="worktree-existing-empty"
+                          class="text-xs text-muted-foreground"
+                        >
+                          {t("composerDeep.worktreeExistingEmpty")}
+                        </Text>
+                      ) : (
+                        <View class="gap-1.5">
+                          {wtList.map((wt, idx) => (
+                            <Button
+                              testID={`worktree-discovered-${idx}`}
+                              variant={existingWorktreePath() === wt.path ? "secondary" : "outline"}
+                              size="sm"
+                              class="justify-start"
+                              onPress={() => {
+                                existingWorktreePath.set(wt.path);
+                                errorMsg.set(null);
+                              }}
+                            >
+                              <View class="flex-row flex-wrap items-center gap-1.5">
+                                <Icon name="git-branch" size="sm" tone="muted-foreground" />
+                                <Text class="font-mono text-xs text-foreground">
+                                  {wt.branch ?? wt.path}
+                                </Text>
+                                <Badge variant="outline" size="sm">
+                                  {wt.isMain
+                                    ? t("composerDeep.worktreeBadgeMain")
+                                    : wt.managed
+                                      ? t("composerDeep.worktreeBadgeManaged")
+                                      : t("composerDeep.worktreeBadgeExternal")}
+                                </Badge>
+                              </View>
+                            </Button>
+                          ))}
+                        </View>
+                      )}
+
+                      <Field label={t("composerDeep.worktreeExistingPathLabel")} required>
+                        <Input
+                          testID="worktree-existing-path-input"
+                          size="sm"
+                          value={existingWorktreePath()}
+                          placeholder={t("composerDeep.worktreeExistingPathPlaceholder")}
+                          accessibilityLabel={t("composerDeep.worktreeExistingPathLabel")}
+                          onChange={({ value }) => {
+                            existingWorktreePath.set(value);
+                            if (errorMsg()) errorMsg.set(null);
+                          }}
+                        />
+                      </Field>
+                    </View>
+                  );
+                }}
+              </Surface>
+            );
+          }}
+
+          {/* Slice 3 gating notice (forge_checkout only) */}
+          {() => {
+            if (isolation() !== "forge_checkout") return null;
+            return (
+              <View
+                testID="new-workspace-gated-notice"
+                class="rounded-sm bg-warning/10 px-2.5 py-1.5"
+              >
+                <Text class="text-xs text-foreground">
+                  {t("composerDeep.newWorkspaceGatedNotice", {
+                    slice: t("composerDeep.isolationSliceHint3"),
+                  })}
+                </Text>
+              </View>
+            );
+          }}
+
+          {/* Async progress tracker */}
+          {() => {
+            const p = phase();
+            if (p === "idle") return null;
+            const label =
+              p === "validating"
+                ? t("composerDeep.newWorkspaceProgressValidating")
+                : p === "creating"
+                  ? isolation() === "worktree"
+                    ? worktreeSubMode() === "existing_worktree"
+                      ? t("composerDeep.worktreeProgressAttaching")
+                      : t("composerDeep.worktreeProgressCreating")
+                    : t("composerDeep.newWorkspaceProgressCreating")
+                  : p === "syncing"
+                    ? t("composerDeep.newWorkspaceProgressSyncing")
+                    : p === "created"
+                      ? t("composerDeep.newWorkspaceProgressCreated", {
+                          name: createdName() ?? "",
+                        })
+                      : (errorMsg() ?? "");
+            return (
+              <View
+                testID="new-workspace-progress"
+                class="flex-row items-center gap-2 rounded-sm border border-border bg-muted px-2.5 py-2"
+              >
+                <StatusPill
+                  size="sm"
+                  dot
+                  tone={p === "created" ? "success" : p === "error" ? "destructive" : "info"}
+                >
+                  {label}
+                </StatusPill>
+              </View>
+            );
+          }}
+
+          {() =>
+            errorMsg() && phase() !== "error" ? (
+              <View testID="new-workspace-error" class="rounded-sm bg-destructive/10 px-2.5 py-1.5">
+                <Text class="text-xs text-destructive">{errorMsg()}</Text>
+              </View>
+            ) : null
+          }
+          </View>
+        </Scroll>
+
+        <View class="flex-row justify-end gap-2 border-t border-border pt-3">
           <Button
             testID="new-workspace-cancel-btn"
             variant="outline"
@@ -667,7 +1079,7 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
             variant="primary"
             size="sm"
             disabled={
-              isolation() !== "project_directory" ||
+              isolation() === "forge_checkout" ||
               phase() === "validating" ||
               phase() === "creating" ||
               phase() === "syncing"

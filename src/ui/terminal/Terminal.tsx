@@ -1,0 +1,113 @@
+import { colorScheme, reduceMotion, token, type JSX } from "nsh";
+import { t } from "nsh/i18n";
+import {
+  Terminal as BaseTerminal,
+  type TerminalPalette,
+  type TerminalProps as BaseTerminalProps,
+  type TerminalRef,
+} from "nsh/base";
+
+export type { TerminalPalette, TerminalRef };
+
+/**
+ * Props for the shared Lyrel `Terminal` control (`src/ui/` 1:1 wrapper over `nsh/base` `Terminal`).
+ *
+ * Enforces `DESIGN.md` red lines:
+ * - `sendComposing` is forced to `false` to protect character-level CJK/IME composition (pinyin/kana).
+ * - `palette` defaults strictly to semantic theme tokens (`token()`), zero raw colors.
+ * - `cursorBlink` is gated on `!reduceMotion()`.
+ */
+export interface TerminalProps extends Omit<BaseTerminalProps, "sendComposing"> {
+  /** Override semantic palette entries (defaults to `buildTerminalPalette()`). */
+  palette?: TerminalPalette | null;
+}
+
+/**
+ * Builds the 16-color ANSI `TerminalPalette` exclusively from semantic theme tokens (`token()`).
+ * Adapts neutral slots (ANSI 0 black, 7 white, 8 bright black, 15 bright white) for light/dark contrast.
+ */
+export function buildTerminalPalette(isDark: boolean = colorScheme() === "dark"): TerminalPalette {
+  const foreground = token("foreground");
+  const background = token("background");
+  const card = token("card");
+  const mutedFg = token("muted-foreground");
+  const primary = token("primary");
+  const destructive = token("destructive");
+  const success = token("success");
+  const warning = token("warning");
+  const info = token("info");
+  const chart1 = token("chart-1");
+  const chart2 = token("chart-2");
+  const chart4 = token("chart-4");
+  const diffAddFg = token("diff-add-foreground");
+  const modeDangerous = token("mode-dangerous");
+  const modeModerate = token("mode-moderate");
+  const modePlanning = token("mode-planning");
+
+  const ansi: string[] = isDark
+    ? [
+        // Normal 0..7: black, red, green, yellow, blue, magenta, cyan, white
+        card,
+        destructive,
+        success,
+        warning,
+        info,
+        chart4,
+        chart2,
+        foreground,
+        // Bright 8..15
+        mutedFg,
+        modeDangerous,
+        diffAddFg,
+        modeModerate,
+        modePlanning,
+        chart4,
+        chart1,
+        primary,
+      ]
+    : [
+        // Normal 0..7: black, red, green, yellow, blue, magenta, cyan, white
+        foreground,
+        destructive,
+        success,
+        warning,
+        info,
+        chart4,
+        chart2,
+        mutedFg,
+        // Bright 8..15
+        mutedFg,
+        modeDangerous,
+        diffAddFg,
+        modeModerate,
+        modePlanning,
+        chart4,
+        chart1,
+        card,
+      ];
+
+  return {
+    foreground,
+    background,
+    ansi,
+  };
+}
+
+/**
+ * Shared 1:1 wrapper around `nsh/base` `Terminal`.
+ * Business panes must compose this wrapper instead of importing `nsh/base` directly.
+ */
+export function Terminal(props: TerminalProps): JSX.Element {
+  const effectiveCursorBlink = () => Boolean(props.cursorBlink ?? true) && !reduceMotion();
+  const effectivePalette = () => props.palette ?? buildTerminalPalette();
+
+  return (
+    <BaseTerminal
+      {...props}
+      sendComposing={false}
+      cursorBlink={effectiveCursorBlink()}
+      palette={effectivePalette()}
+      accessibilityLabel={props.accessibilityLabel ?? t("terminal.interactiveLabel")}
+    />
+  );
+}

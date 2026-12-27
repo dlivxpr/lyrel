@@ -19,6 +19,25 @@ use crate::error::feature_unavailable_error;
 use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
 use crate::replica_cache::{CachedWorkspaceLabel, ReplicaCache};
 use crate::secure_store::shared_secure_store;
+use crate::slice2_dto::{
+    ArchiveInspectEntryDto, ArchiveWorkspaceResultDto, ArchivedWorkspaceSummaryDto,
+    AttachWorktreeWorkspaceInputDto, AvailableProviderDto, BranchSuggestionsDto,
+    CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto, DiscoveredWorktreeDto,
+    ProjectConfigReadResultDto, ProjectConfigRevisionDto, ProjectConfigWriteResultDto,
+    ProviderInstallationInfoDto, ProviderInstanceDto, ProviderUpdateCheckResultDto,
+    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, UpdateProviderInstanceInputDto,
+    ValidateBranchDto, parse_archive_inspect, parse_archive_workspace_result,
+    parse_archived_workspaces, parse_available_providers, parse_branch_suggestions,
+    parse_discovered_worktrees, parse_installation_info, parse_project_config_read,
+    parse_project_config_write, parse_provider_instance_single, parse_provider_instances,
+    parse_recovery_inspect, parse_update_check_result, parse_update_outcome, parse_validate_branch,
+};
+use crate::terminal_bridge::{
+    CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
+    TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
+    parse_capture_output, parse_terminal_activity, parse_terminal_list, parse_terminal_profiles,
+    parse_terminal_single, parse_terminal_subscribe_result,
+};
 use crate::timeline_reducer::{
     COALESCE_DEFAULT_MS, PANE_FIND_LIMITATION_NOTE, PageMergeMode, PaneFindResultDto,
     TimelineBatchDto, TimelineReducerCore,
@@ -209,6 +228,7 @@ pub struct CacheStatsDto {
 }
 
 type TimelineListenerEntry = (String, String, Callback<TimelineBatchDto>);
+type TerminalListenerEntry = (String, String, Callback<TerminalStreamEventDto>);
 
 thread_local! {
     static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
@@ -216,6 +236,8 @@ thread_local! {
     static ENGINE_SUB_LISTENERS: RefCell<HashMap<u64, (String, Callback<Value>)>> =
         RefCell::new(HashMap::new());
     static ENGINE_TIMELINE_LISTENERS: RefCell<HashMap<u64, TimelineListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_TERMINAL_LISTENERS: RefCell<HashMap<u64, TerminalListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
     static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -255,6 +277,8 @@ enum PendingEngineDispatch {
         host_id: String,
         payload: Value,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    TerminalStream(TerminalStreamEventDto),
     SnapshotDirty,
 }
 
@@ -309,7 +333,8 @@ fn ensure_engine_pump() {
 fn maybe_prune_thread_mailbox() {
     let all_empty = ENGINE_EVENT_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_SUB_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_TIMELINE_LISTENERS.with(|m| m.borrow().is_empty());
+        && ENGINE_TIMELINE_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_TERMINAL_LISTENERS.with(|m| m.borrow().is_empty());
     if !all_empty {
         return;
     }
@@ -364,6 +389,18 @@ fn drain_pending_engine_dispatches() {
                     for (sub_host, cb) in map.borrow().values() {
                         if sub_host == &host_id {
                             cb.post(payload.clone());
+                        }
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::TerminalStream(ev) => {
+                ENGINE_TERMINAL_LISTENERS.with(|map| {
+                    for (sub_host, sub_term, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id
+                            && (sub_term == "*" || sub_term == &ev.terminal_id)
+                        {
+                            cb.post(ev.clone());
                         }
                     }
                 });
@@ -508,6 +545,11 @@ impl RuntimeCore {
             host_id: host_id.to_owned(),
             payload,
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_terminal_stream(&self, ev: TerminalStreamEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::TerminalStream(ev));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1158,10 +1200,117 @@ async fn connect_ws_and_store(
     // socket closing after zero-backoff reconnect can never clobber the live state.
     let fwd_rt = Arc::clone(rt);
     let fwd_host_id = host_id.to_owned();
+    let fwd_conn = conn.clone();
     client_runtime().spawn(async move {
         while let Some(evt) = event_rx.recv().await {
             match evt {
+                ConnectionEvent::TerminalStream(ev) => {
+                    fwd_rt.emit_terminal_stream(ev);
+                }
                 ConnectionEvent::SessionNotification(val) => {
+                    let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(payload) = val.get("payload") {
+                        match msg_type {
+                            "terminal_stream_exit" => {
+                                if let Some(tid) = payload.get("terminalId").and_then(Value::as_str)
+                                {
+                                    if let Some(tail) = fwd_conn.flush_terminal_exit(tid) {
+                                        fwd_rt.emit_terminal_stream(TerminalStreamEventDto {
+                                            kind: "output".to_owned(),
+                                            host_id: fwd_host_id.clone(),
+                                            terminal_id: tid.to_owned(),
+                                            slot: payload
+                                                .get("slot")
+                                                .and_then(Value::as_u64)
+                                                .map(|s| s as u32),
+                                            data: Some(tail),
+                                            rows: None,
+                                            cols: None,
+                                            retained_history_lines: None,
+                                            exit_code: None,
+                                            signal: None,
+                                            reason: None,
+                                            error: None,
+                                        });
+                                    }
+                                    fwd_rt.emit_terminal_stream(TerminalStreamEventDto {
+                                        kind: "exit".to_owned(),
+                                        host_id: fwd_host_id.clone(),
+                                        terminal_id: tid.to_owned(),
+                                        slot: payload
+                                            .get("slot")
+                                            .and_then(Value::as_u64)
+                                            .map(|s| s as u32),
+                                        data: None,
+                                        rows: None,
+                                        cols: None,
+                                        retained_history_lines: None,
+                                        exit_code: payload
+                                            .get("exitCode")
+                                            .and_then(Value::as_i64)
+                                            .map(|n| n as i32),
+                                        signal: payload
+                                            .get("signal")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned),
+                                        reason: None,
+                                        error: None,
+                                    });
+                                }
+                            }
+                            "terminal_attention_required" => {
+                                if let Some(tid) = payload.get("terminalId").and_then(Value::as_str)
+                                {
+                                    fwd_rt.emit_terminal_stream(TerminalStreamEventDto {
+                                        kind: "attention".to_owned(),
+                                        host_id: fwd_host_id.clone(),
+                                        terminal_id: tid.to_owned(),
+                                        slot: None,
+                                        data: None,
+                                        rows: None,
+                                        cols: None,
+                                        retained_history_lines: None,
+                                        exit_code: None,
+                                        signal: None,
+                                        reason: payload
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .map(ToOwned::to_owned),
+                                        error: None,
+                                    });
+                                }
+                            }
+                            "terminals_changed" => {
+                                let tid = payload
+                                    .get("terminalId")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("*");
+                                let removed = payload
+                                    .get("removed")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                fwd_rt.emit_terminal_stream(TerminalStreamEventDto {
+                                    kind: "changed".to_owned(),
+                                    host_id: fwd_host_id.clone(),
+                                    terminal_id: tid.to_owned(),
+                                    slot: None,
+                                    data: serde_json::to_string(payload).ok(),
+                                    rows: None,
+                                    cols: None,
+                                    retained_history_lines: None,
+                                    exit_code: None,
+                                    signal: None,
+                                    reason: if removed {
+                                        Some("removed".to_owned())
+                                    } else {
+                                        None
+                                    },
+                                    error: None,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
                     fwd_rt.notify_subscribers(&fwd_host_id, val.clone());
                     fwd_rt.emit_event(
                         "notification",
@@ -1624,22 +1773,185 @@ impl HostApi {
         send_host_rpc(&host_id, msg, false, 15_000).await
     }
 
-    /// Archives a workspace without deleting its external directory.
+    /// Lists Git branch suggestions for a repository (`branch_suggestions_request`).
+    pub async fn list_branch_suggestions(
+        this: Instance<Self>,
+        cwd: String,
+        query: Option<String>,
+    ) -> Result<BranchSuggestionsDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "branch_suggestions_request",
+                "cwd": cwd,
+                "query": query.unwrap_or_default(),
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_branch_suggestions(&resp))
+    }
+
+    /// Validates a Git branch name against the target repository (`validate_branch_request`).
+    pub async fn validate_branch(
+        this: Instance<Self>,
+        cwd: String,
+        branch: String,
+    ) -> Result<ValidateBranchDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "validate_branch_request",
+                "cwd": cwd,
+                "branch": branch,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_validate_branch(&resp))
+    }
+
+    /// Discovers existing Git worktrees for a repository (`checkout.worktrees.list.request`).
+    pub async fn list_worktrees(
+        this: Instance<Self>,
+        cwd: String,
+    ) -> Result<Vec<DiscoveredWorktreeDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "checkout.worktrees.list.request",
+                "cwd": cwd,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_discovered_worktrees(&resp))
+    }
+
+    /// Creates a new managed **Worktree** workspace (`BranchOff` or `CheckOut`).
+    pub async fn create_worktree_workspace(
+        this: Instance<Self>,
+        input: CreateWorktreeWorkspaceInputDto,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut source = json!({
+            "isolation": "new_worktree",
+            "repoRoot": input.repo_root,
+            "baseRef": input.base_ref,
+            "branchAction": input.branch_action.wire_str(),
+        });
+        if let Some(project_id) = input.project_id {
+            source["projectId"] = Value::String(project_id);
+        }
+        if let Some(branch_name) = input.branch_name.filter(|s| !s.trim().is_empty()) {
+            source["branchName"] = Value::String(branch_name);
+        }
+        let mut msg = json!({
+            "type": "workspace.create.request",
+            "source": source,
+            "title": input.title,
+        });
+        if let Some(key) = input.idempotency_key {
+            msg["idempotencyKey"] = Value::String(key);
+        }
+        send_host_rpc(&host_id, msg, false, 60_000).await
+    }
+
+    /// Attaches an **Existing worktree** as a workspace (external worktrees are never removed).
+    pub async fn attach_existing_worktree(
+        this: Instance<Self>,
+        input: AttachWorktreeWorkspaceInputDto,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut source = json!({
+            "isolation": "existing_worktree",
+            "path": input.worktree_path,
+        });
+        if let Some(repo_root) = input.repo_root {
+            source["repoRoot"] = Value::String(repo_root);
+        }
+        if let Some(project_id) = input.project_id {
+            source["projectId"] = Value::String(project_id);
+        }
+        let mut msg = json!({
+            "type": "workspace.create.request",
+            "source": source,
+            "title": input.title,
+        });
+        if let Some(key) = input.idempotency_key {
+            msg["idempotencyKey"] = Value::String(key);
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Inspects safe-archive consequences for one or more workspaces.
+    pub async fn inspect_archive(
+        this: Instance<Self>,
+        workspace_ids: Vec<String>,
+    ) -> Result<Vec<ArchiveInspectEntryDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.archive.inspect.request",
+                "workspaceIds": workspace_ids,
+            }),
+            true,
+            15_000,
+        )
+        .await?;
+        Ok(parse_archive_inspect(&resp))
+    }
+
+    /// Archives a workspace safely (pass `force: true` only after explicit user confirmation).
     pub async fn archive_workspace(
         this: Instance<Self>,
         workspace_id: String,
-    ) -> Result<Value, String> {
+        force: Option<bool>,
+    ) -> Result<ArchiveWorkspaceResultDto, String> {
         let host_id = this.with(|s| s.host_id.clone());
-        send_host_rpc(
+        let resp = send_host_rpc(
             &host_id,
-            json!({ "type": "archive_workspace_request", "workspaceId": workspace_id }),
+            json!({
+                "type": "archive_workspace_request",
+                "workspaceId": workspace_id,
+                "force": force.unwrap_or(false),
+            }),
             false,
-            10_000,
+            30_000,
         )
-        .await
+        .await?;
+        Ok(parse_archive_workspace_result(&resp))
     }
 
-    /// Unarchives a previously archived workspace.
+    /// Lists archived workspaces for Undo and Recovery flows (`workspace.archive.list.request`).
+    pub async fn list_archived_workspaces(
+        this: Instance<Self>,
+        limit: Option<u32>,
+        include_background: Option<bool>,
+    ) -> Result<Vec<ArchivedWorkspaceSummaryDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.archive.list.request",
+                "limit": limit.unwrap_or(50),
+                "includeBackground": include_background.unwrap_or(false),
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_archived_workspaces(&resp))
+    }
+
+    /// Unarchives a previously archived workspace (`workspace.archive.undo.request`).
     pub async fn unarchive_workspace(
         this: Instance<Self>,
         workspace_id: String,
@@ -1649,9 +1961,359 @@ impl HostApi {
             &host_id,
             json!({ "type": "workspace.archive.undo.request", "workspaceId": workspace_id }),
             false,
-            10_000,
+            30_000,
         )
         .await
+    }
+
+    /// Inspects whether an archived workspace can be recovered (`refs/lyrel/kept-commits/`).
+    pub async fn inspect_workspace_recovery(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<RecoveryInspectResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.recovery.inspect.request",
+                "workspaceId": workspace_id,
+            }),
+            true,
+            15_000,
+        )
+        .await?;
+        Ok(parse_recovery_inspect(&resp))
+    }
+
+    /// Restores an archived workspace using its preserved directory or kept-commit ref.
+    pub async fn restore_workspace_recovery(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.recovery.restore.request",
+                "workspaceId": workspace_id,
+            }),
+            false,
+            30_000,
+        )
+        .await
+    }
+
+    /// Reads `lyrel.json` (fallback `paseo.json`) and its optimistic-concurrency revision.
+    pub async fn read_project_config(
+        this: Instance<Self>,
+        repo_root: String,
+    ) -> Result<ProjectConfigReadResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "read_project_config_request",
+                "repoRoot": repo_root,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_project_config_read(&resp))
+    }
+
+    /// Writes `lyrel.json` (or active `paseo.json`) using `expected_revision` optimistic locking.
+    /// Surfaces `stale_project_config` conflicts via `staleConflict` and `currentRevision`.
+    pub async fn write_project_config(
+        this: Instance<Self>,
+        repo_root: String,
+        config_json: String,
+        expected_revision: Option<ProjectConfigRevisionDto>,
+    ) -> Result<ProjectConfigWriteResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let parsed_config: Value = serde_json::from_str(&config_json).map_err(|err| {
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("invalid project config JSON: {err}"),
+                false,
+            )
+        })?;
+        let expected_val = expected_revision.map(|r| {
+            json!({
+                "mtimeMs": r.mtime_ms,
+                "size": r.size,
+            })
+        });
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "write_project_config_request",
+                "repoRoot": repo_root,
+                "config": parsed_config,
+                "expectedRevision": expected_val,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        Ok(parse_project_config_write(&resp))
+    }
+
+    /// Lists all registered **Providers** and **Provider instances** with availability status.
+    pub async fn list_available_providers(
+        this: Instance<Self>,
+    ) -> Result<Vec<AvailableProviderDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "list_available_providers_request" }),
+            true,
+            15_000,
+        )
+        .await?;
+        Ok(parse_available_providers(&resp))
+    }
+
+    /// Fetches cached or `stat`-validated provider catalog snapshot (`get_providers_snapshot_request`).
+    pub async fn get_providers_snapshot(
+        this: Instance<Self>,
+        cwd: Option<String>,
+        if_none_match: Option<String>,
+        known_hashes: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "get_providers_snapshot_request" });
+        if let Some(dir) = cwd {
+            msg["cwd"] = Value::String(dir);
+        }
+        if let Some(etag) = if_none_match {
+            msg["ifNoneMatch"] = Value::String(etag);
+        }
+        if let Some(hashes) = known_hashes {
+            msg["knownHashes"] = json!(hashes);
+        }
+        send_host_rpc(&host_id, msg, true, 30_000).await
+    }
+
+    /// Forces a manual refresh of provider catalog snapshots (`refresh_providers_snapshot_request`).
+    pub async fn refresh_providers_snapshot(
+        this: Instance<Self>,
+        cwd: Option<String>,
+        providers: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "refresh_providers_snapshot_request" });
+        if let Some(dir) = cwd {
+            msg["cwd"] = Value::String(dir);
+        }
+        if let Some(list) = providers {
+            msg["providers"] = json!(list);
+        }
+        send_host_rpc(&host_id, msg, true, 125_000).await
+    }
+
+    /// Lists configured **Provider instances** (`lyrel.provider_instance.list.request`).
+    pub async fn list_provider_instances(
+        this: Instance<Self>,
+    ) -> Result<Vec<ProviderInstanceDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "lyrel.provider_instance.list.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_provider_instances(&resp))
+    }
+
+    /// Retrieves one **Provider instance** (`lyrel.provider_instance.get.request`).
+    pub async fn get_provider_instance(
+        this: Instance<Self>,
+        instance_id: String,
+    ) -> Result<ProviderInstanceDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.provider_instance.get.request",
+                "instanceId": instance_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_provider_instance_single(&resp))
+    }
+
+    /// Creates a **Provider instance** extending a base provider (or `"acp"` for custom commands).
+    pub async fn create_provider_instance(
+        this: Instance<Self>,
+        input: CreateProviderInstanceInputDto,
+    ) -> Result<ProviderInstanceDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let config_val: Value = match input.config_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw).map_err(|err| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid provider instance config JSON: {err}"),
+                    false,
+                )
+            })?,
+            _ => json!({}),
+        };
+        if !config_val.is_object() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "provider instance config must be a JSON object",
+                false,
+            ));
+        }
+        let mut msg = json!({
+            "type": "lyrel.provider_instance.create.request",
+            "instanceId": input.instance_id,
+            "extends": input.extends,
+            "displayName": input.display_name,
+            "config": config_val,
+            "isolateCredentials": input.isolate_credentials.unwrap_or(false),
+        });
+        if let Some(dir) = input.credentials_dir.filter(|s| !s.trim().is_empty()) {
+            msg["credentialsDir"] = Value::String(dir);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        Ok(parse_provider_instance_single(&resp))
+    }
+
+    /// Updates an existing **Provider instance** (`lyrel.provider_instance.update.request`).
+    pub async fn update_provider_instance(
+        this: Instance<Self>,
+        instance_id: String,
+        patch: UpdateProviderInstanceInputDto,
+    ) -> Result<ProviderInstanceDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "lyrel.provider_instance.update.request",
+            "instanceId": instance_id,
+        });
+        if let Some(name) = patch.display_name {
+            msg["displayName"] = Value::String(name);
+        }
+        if let Some(raw) = patch.config_json {
+            let trimmed = raw.trim();
+            let parsed: Value = if trimmed.is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(trimmed).map_err(|err| {
+                    coded_error(
+                        CODE_INVALID_ARGUMENT,
+                        format!("invalid provider instance config JSON: {err}"),
+                        false,
+                    )
+                })?
+            };
+            if !parsed.is_object() {
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    "provider instance config must be a JSON object",
+                    false,
+                ));
+            }
+            msg["config"] = parsed;
+        }
+        if patch.clear_credentials_dir == Some(true) {
+            msg["credentialsDir"] = Value::Null;
+        } else if let Some(dir) = patch.credentials_dir.filter(|s| !s.trim().is_empty()) {
+            msg["credentialsDir"] = Value::String(dir);
+        }
+        if let Some(iso) = patch.isolate_credentials {
+            msg["isolateCredentials"] = Value::Bool(iso);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        Ok(parse_provider_instance_single(&resp))
+    }
+
+    /// Deletes a **Provider instance** (`lyrel.provider_instance.delete.request`).
+    pub async fn delete_provider_instance(
+        this: Instance<Self>,
+        instance_id: String,
+    ) -> Result<bool, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.provider_instance.delete.request",
+                "instanceId": instance_id,
+            }),
+            false,
+            15_000,
+        )
+        .await?;
+        Ok(resp
+            .get("payload")
+            .and_then(|p| p.get("deleted"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false))
+    }
+
+    /// Inspects CLI installation status (`provider.installation.inspect.request`).
+    pub async fn inspect_provider_installation(
+        this: Instance<Self>,
+        provider: String,
+        refresh: Option<bool>,
+    ) -> Result<ProviderInstallationInfoDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "provider.installation.inspect.request",
+                "provider": provider,
+                "refresh": refresh.unwrap_or(false),
+            }),
+            true,
+            25_000,
+        )
+        .await?;
+        Ok(parse_installation_info(&resp))
+    }
+
+    /// Checks whether CLI updates are available (`provider.installation.check_updates.request`).
+    pub async fn check_provider_updates(
+        this: Instance<Self>,
+        provider: String,
+        refresh: Option<bool>,
+    ) -> Result<ProviderUpdateCheckResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "provider.installation.check_updates.request",
+                "provider": provider,
+                "refresh": refresh.unwrap_or(false),
+            }),
+            true,
+            30_000,
+        )
+        .await?;
+        Ok(parse_update_check_result(&resp))
+    }
+
+    /// Runs a mutually-exclusive provider CLI update (`provider.installation.update.request`).
+    pub async fn update_provider_installation(
+        this: Instance<Self>,
+        provider: String,
+    ) -> Result<ProviderUpdateOutcomeDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "provider.installation.update.request",
+                "provider": provider,
+            }),
+            false,
+            180_000,
+        )
+        .await?;
+        Ok(parse_update_outcome(&resp))
     }
 
     /// Sets or clears a workspace's custom title.
@@ -2112,6 +2774,344 @@ impl HostApi {
                 note: PANE_FIND_LIMITATION_NOTE.to_owned(),
             })
         }
+    }
+
+    /// Lists active **Terminals** on this host, optionally filtered by `cwd` or `workspace_id`.
+    pub async fn list_terminals(
+        this: Instance<Self>,
+        cwd: Option<String>,
+        workspace_id: Option<String>,
+    ) -> Result<Vec<TerminalInfoDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "list_terminals_request" });
+        if let Some(c) = cwd {
+            msg["cwd"] = Value::String(c);
+        }
+        if let Some(ws) = workspace_id {
+            msg["workspaceId"] = Value::String(ws);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        Ok(parse_terminal_list(&resp))
+    }
+
+    /// Subscribes to terminal collection change events for a `cwd` / `workspace_id` scope.
+    pub async fn subscribe_terminals(
+        this: Instance<Self>,
+        cwd: Option<String>,
+        workspace_id: Option<String>,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "subscribe_terminals_request" });
+        if let Some(c) = cwd {
+            msg["cwd"] = Value::String(c);
+        }
+        if let Some(ws) = workspace_id {
+            msg["workspaceId"] = Value::String(ws);
+        }
+        let _ = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        Ok(())
+    }
+
+    /// Unsubscribes from terminal collection change events (fire-and-forget notification).
+    pub async fn unsubscribe_terminals(
+        this: Instance<Self>,
+        cwd: Option<String>,
+        workspace_id: Option<String>,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, cwd, workspace_id);
+            Err(feature_unavailable_error(
+                "HostApi.unsubscribeTerminals",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            let mut msg = json!({ "type": "unsubscribe_terminals_request" });
+            if let Some(c) = cwd {
+                msg["cwd"] = Value::String(c);
+            }
+            if let Some(ws) = workspace_id {
+                msg["workspaceId"] = Value::String(ws);
+            }
+            conn.send_session_notification(msg)
+        }
+    }
+
+    /// Creates a new managed **Terminal** on the host (supporting **Terminal profile** selection).
+    pub async fn create_terminal(
+        this: Instance<Self>,
+        input: CreateTerminalInputDto,
+    ) -> Result<TerminalInfoDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let rows = input.rows.unwrap_or(24).max(1);
+        let cols = input.cols.unwrap_or(80).max(1);
+        let mut msg = json!({
+            "type": "create_terminal_request",
+            "cwd": input.cwd,
+            "size": { "rows": rows, "cols": cols },
+        });
+        if let Some(ws) = input.workspace_id {
+            msg["workspaceId"] = Value::String(ws);
+        }
+        if let Some(name) = input.name {
+            msg["name"] = Value::String(name);
+        }
+        if let Some(agent_id) = input.agent_id {
+            msg["agentId"] = Value::String(agent_id);
+        }
+        if let Some(cmd) = input.command {
+            msg["command"] = Value::String(cmd);
+        }
+        if let Some(args) = input.args {
+            msg["args"] = json!(args);
+        }
+        if let Some(profile_id) = input.profile_id {
+            msg["profileId"] = Value::String(profile_id);
+        }
+        let resp = send_host_rpc(&host_id, msg, false, 20_000).await?;
+        Ok(parse_terminal_single(&resp))
+    }
+
+    /// Renames a managed **Terminal** (`terminal.rename.request`).
+    pub async fn rename_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+        title: String,
+    ) -> Result<TerminalInfoDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "terminal.rename.request",
+                "terminalId": terminal_id,
+                "title": title,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_terminal_single(&resp))
+    }
+
+    /// Subscribes this connection to a **Terminal**'s multiplexed binary stream (`0x01`–`0x08`).
+    /// Register `onTerminalEvent(terminalId, ...)` first so replay frames are never missed.
+    pub async fn subscribe_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+        max_history_lines: Option<u32>,
+    ) -> Result<TerminalSubscribeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "subscribe_terminal_request",
+            "terminalId": terminal_id,
+        });
+        if let Some(max_lines) = max_history_lines {
+            msg["restore"] = json!({ "maxHistoryLines": max_lines });
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 15_000).await?;
+        Ok(parse_terminal_subscribe_result(&resp))
+    }
+
+    /// Unsubscribes from a **Terminal** binary stream slot and releases client-side replay state.
+    pub async fn unsubscribe_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, terminal_id);
+            Err(feature_unavailable_error(
+                "HostApi.unsubscribeTerminal",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            conn.unregister_terminal_slot(&terminal_id);
+            let msg = json!({
+                "type": "unsubscribe_terminal_request",
+                "terminalId": terminal_id,
+            });
+            conn.send_session_notification(msg)
+        }
+    }
+
+    /// Registers a single-writer stream listener for `terminal_id` (or `"*"` for all terminals
+    /// on this host). Returns a `Stop` cleanup handle.
+    ///
+    /// Note: callers outside `AppShell` must ensure the `HostRuntime` pump is running first
+    /// (e.g. `await HostRuntime.hosts()` or `await HostRuntime.onEvent(...)`), because NSH
+    /// `#[class]` calls do not bind a reactive runtime for `spawn()`.
+    pub fn on_terminal_event(
+        &self,
+        terminal_id: String,
+        #[args(event)] listener: Callback<TerminalStreamEventDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_TERMINAL_LISTENERS.with(|map| {
+            map.borrow_mut()
+                .insert(id, (host_id, terminal_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_TERMINAL_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
+    /// Sends raw keyboard/paste bytes over binary `Input (0x02)` frame on the subscribed slot.
+    pub async fn send_terminal_input(
+        this: Instance<Self>,
+        terminal_id: String,
+        data: String,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, terminal_id, data);
+            Err(feature_unavailable_error(
+                "HostApi.sendTerminalInput",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            conn.send_terminal_input(&terminal_id, data.as_bytes())
+        }
+    }
+
+    /// Sends a binary `Resize (0x03)` frame with explicit `intent: "claim" | "update"`.
+    pub async fn resize_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+        rows: u32,
+        cols: u32,
+        intent: TerminalResizeIntentKind,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, terminal_id, rows, cols, intent);
+            Err(feature_unavailable_error(
+                "HostApi.resizeTerminal",
+                "native WebSocket transport is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            conn.send_terminal_resize(&terminal_id, rows, cols, intent.to_protocol())
+        }
+    }
+
+    /// Kills a managed **Terminal** (`kill_terminal_request`).
+    pub async fn kill_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<TerminalInfoDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "kill_terminal_request",
+                "terminalId": terminal_id,
+            }),
+            false,
+            10_000,
+        )
+        .await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(conn) = core().get_conn(&host_id) {
+            conn.unregister_terminal_slot(&terminal_id);
+        }
+        Ok(parse_terminal_single(&resp))
+    }
+
+    /// Captures rendered terminal text/scrollback (`capture_terminal_request`).
+    pub async fn capture_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+        start: Option<i64>,
+        end: Option<i64>,
+        strip_ansi: Option<bool>,
+    ) -> Result<String, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "capture_terminal_request",
+            "terminalId": terminal_id,
+            "stripAnsi": strip_ansi.unwrap_or(true),
+        });
+        if let Some(s) = start {
+            msg["start"] = json!(s);
+        }
+        if let Some(e) = end {
+            msg["end"] = json!(e);
+        }
+        let resp = send_host_rpc(&host_id, msg, true, 10_000).await?;
+        Ok(parse_capture_output(&resp))
+    }
+
+    /// Lists available **Terminal profiles** (`lyrel.terminal_profile.list.request`).
+    pub async fn list_terminal_profiles(
+        this: Instance<Self>,
+    ) -> Result<Vec<TerminalProfileDto>, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "lyrel.terminal_profile.list.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_terminal_profiles(&resp))
+    }
+
+    /// Marks a **Terminal** focused, clearing any `finished` or `needs_input` attention state.
+    pub async fn focus_terminal(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<TerminalActivityDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.terminal.focus.request",
+                "terminalId": terminal_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_terminal_activity(&resp))
+    }
+
+    /// Marks a **Terminal** as read (clears `finished` only, preserves `needs_input`).
+    pub async fn mark_terminal_read(
+        this: Instance<Self>,
+        terminal_id: String,
+    ) -> Result<TerminalActivityDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.terminal.mark_read.request",
+                "terminalId": terminal_id,
+            }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_terminal_activity(&resp))
     }
 
     /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`).

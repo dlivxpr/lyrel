@@ -12,6 +12,12 @@ export type AppRoute =
       readonly agentId: string;
       readonly workspaceId?: string;
     }
+  | {
+      readonly kind: "terminal";
+      readonly hostId: string;
+      readonly workspaceId?: string;
+      readonly terminalId?: string;
+    }
   | { readonly kind: "settings"; readonly section?: string }
   | { readonly kind: "gallery" };
 
@@ -74,6 +80,13 @@ export function formatRoutePath(route: AppRoute): string {
       return `/h/${encodeURIComponent(route.hostId)}/workspace/${encodeURIComponent(route.workspaceId)}`;
     case "agent": {
       const base = `/h/${encodeURIComponent(route.hostId)}/agent/${encodeURIComponent(route.agentId)}`;
+      return route.workspaceId
+        ? `${base}?workspace=${encodeURIComponent(route.workspaceId)}`
+        : base;
+    }
+    case "terminal": {
+      const id = route.terminalId ?? "new";
+      const base = `/h/${encodeURIComponent(route.hostId)}/terminal/${encodeURIComponent(id)}`;
       return route.workspaceId
         ? `${base}?workspace=${encodeURIComponent(route.workspaceId)}`
         : base;
@@ -146,6 +159,18 @@ export function parseRoute(rawPath: string): AppRoute | null {
         ? { kind: "agent", hostId, agentId: entityId, workspaceId: ws }
         : { kind: "agent", hostId, agentId: entityId };
     }
+    if (entity === "terminal") {
+      const params = parseQueryParams(queryOnly);
+      const ws = params.get("workspace");
+      if (ws !== undefined && !isValidOpaqueId(ws)) return null;
+      const tid = entityId === "new" ? undefined : entityId;
+      return {
+        kind: "terminal",
+        hostId,
+        ...(tid ? { terminalId: tid } : {}),
+        ...(ws ? { workspaceId: ws } : {}),
+      };
+    }
   }
 
   return null;
@@ -205,6 +230,8 @@ export function formatRouteTitle(route: AppRoute, context?: RouteTitleContext): 
       return context?.workspaceTitle ? `${context.workspaceTitle} — Lyrel` : "Workspace — Lyrel";
     case "agent":
       return context?.agentTitle ? `${context.agentTitle} — Lyrel` : "Agent session — Lyrel";
+    case "terminal":
+      return "Terminal — Lyrel";
   }
 }
 
@@ -229,6 +256,14 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
         a.workspaceId === other.workspaceId
       );
     }
+    case "terminal": {
+      const other = b as Extract<AppRoute, { kind: "terminal" }>;
+      return (
+        a.hostId === other.hostId &&
+        a.terminalId === other.terminalId &&
+        a.workspaceId === other.workspaceId
+      );
+    }
   }
 }
 
@@ -245,5 +280,7 @@ export function windowIdForRoute(route: AppRoute): string {
       return `win-ws-${route.hostId}-${route.workspaceId}`;
     case "agent":
       return `win-ag-${route.hostId}-${route.agentId}`;
+    case "terminal":
+      return `win-term-${route.hostId}-${route.terminalId ?? "new"}`;
   }
 }

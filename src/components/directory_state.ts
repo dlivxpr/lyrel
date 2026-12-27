@@ -23,6 +23,11 @@ export interface DirectoryWorkspaceView {
   readonly archivedAt?: string | null;
   readonly lastUserMessageAt?: string | null;
   readonly updatedAt?: string | null;
+  readonly kind?: string;
+  readonly backing?: string;
+  readonly branch?: string | null;
+  readonly baseRef?: string | null;
+  readonly directoryLeftBehind?: boolean;
   readonly fromCache: boolean;
   /** Single reserved Service health slot placeholder (live Services arrive in Slice 6). */
   readonly serviceHealth: "idle" | "healthy" | "warning" | "error";
@@ -94,7 +99,10 @@ function asArray<T>(val: unknown): T[] {
 }
 
 /** Pulls authoritative snapshots from Rust `HostRuntime` / `HostApi` into read-only TSX mirror signals. */
-export async function refreshDirectoryMirror(): Promise<void> {
+export async function refreshDirectoryMirror(options?: {
+  subscribe?: boolean;
+}): Promise<void> {
+  const shouldSubscribe = options?.subscribe !== false;
   loadingSignal.set(true);
   lastErrorSignal.set(null);
   try {
@@ -157,6 +165,11 @@ export async function refreshDirectoryMirror(): Promise<void> {
             labels: asArray<string>(w.labels).filter((x) => typeof x === "string"),
             pinned: Boolean(w.pinned),
             archivedAt,
+            kind: typeof w.kind === "string" ? w.kind : undefined,
+            backing: typeof w.backing === "string" ? w.backing : undefined,
+            branch: typeof w.branch === "string" ? w.branch : null,
+            baseRef: typeof w.baseRef === "string" ? w.baseRef : null,
+            directoryLeftBehind: Boolean(w.directoryLeftBehind),
             lastUserMessageAt:
               typeof w.lastUserMessageAt === "string" ? w.lastUserMessageAt : null,
             updatedAt: typeof w.updatedAt === "string" ? w.updatedAt : null,
@@ -174,12 +187,16 @@ export async function refreshDirectoryMirror(): Promise<void> {
         // Ignore label fetch error if host disconnected without cache.
       }
 
-      // Ensure an owned directory subscription exists per host.
-      if (!subscriptionStops.has(host.hostId)) {
-        const stop = api.subscribeDirectory("default", () => {
-          void refreshDirectoryMirror();
-        });
-        subscriptionStops.set(host.hostId, stop);
+      // Ensure an owned directory subscription exists per host (requires a reactive owner).
+      if (shouldSubscribe && !subscriptionStops.has(host.hostId)) {
+        try {
+          const stop = api.subscribeDirectory("default", () => {
+            void refreshDirectoryMirror();
+          });
+          subscriptionStops.set(host.hostId, stop);
+        } catch {
+          // Called outside a reactive owner (e.g. one-shot async hydration in fixtures).
+        }
       }
 
       api.dispose();

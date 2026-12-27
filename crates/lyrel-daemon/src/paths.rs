@@ -96,6 +96,26 @@ pub fn managed_processes_dir(home: &Path) -> PathBuf {
     home.join("runtime").join("managed-processes")
 }
 
+/// Path to the persisted provider snapshot disk cache (`$LYREL_HOME/runtime/provider-snapshots-cache.json`).
+pub fn provider_snapshots_cache_path(home: &Path) -> PathBuf {
+    home.join("runtime").join("provider-snapshots-cache.json")
+}
+
+/// Path to the persisted provider instances registry (`$LYREL_HOME/provider-instances.json`).
+pub fn provider_instances_config_path(home: &Path) -> PathBuf {
+    home.join("provider-instances.json")
+}
+
+/// Base directory storing owned isolated provider instance credentials (`$LYREL_HOME/provider-instances`).
+pub fn provider_instances_dir(home: &Path) -> PathBuf {
+    home.join("provider-instances")
+}
+
+/// Default directory for bundled orchestration skills (`$LYREL_HOME/skills`).
+pub fn orchestration_skills_dir(home: &Path) -> PathBuf {
+    home.join("skills")
+}
+
 /// Platform `sockaddr_un.sun_path` byte budget excluding trailing NUL.
 pub const fn platform_unix_socket_max_bytes() -> usize {
     #[cfg(any(

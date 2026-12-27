@@ -29,6 +29,10 @@ use crate::directory_sync::BackgroundVisibility;
 use crate::heartbeat::{CreateHeartbeatInput, UpdateHeartbeatInput};
 use crate::http_server::SharedDaemonState;
 use crate::owned_subscriptions::SourceId;
+use crate::provider_installation::ProviderUpdateEvent;
+use crate::provider_instances::{
+    CreateProviderInstanceInput, ProviderInstanceAdapter, UpdateProviderInstanceInput,
+};
 use crate::ws_transport::{OutboundSender, send_rpc_error_pub, send_session_json_pub};
 
 /// Checks and dispatches `lyrel.heartbeat.*` extension tags before standard protocol decoding.
@@ -1509,7 +1513,230 @@ pub fn handle_agents_timeline_message(
     }
 }
 
-/// Dispatches `ProvidersUsageInbound` messages onto [`ProviderSnapshotManager`].
+/// Checks and dispatches `lyrel.provider_instance.*` CRUD extension tags.
+/// Returns `true` if the tag belonged to `lyrel.provider_instance.*` and was handled.
+pub fn try_handle_lyrel_provider_instance_extension(
+    raw_json: &Value,
+    authz: &SessionAuthorization,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) -> bool {
+    let Some(tag) = raw_json.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !tag.starts_with("lyrel.provider_instance.") {
+        return false;
+    }
+    let request_id = raw_json
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Err(err) = validate_lyrel_extension_tag(tag) {
+        send_rpc_error_pub(sender, &request_id, Some(tag), "invalid_message", err);
+        return true;
+    }
+
+    let is_read = matches!(
+        tag,
+        "lyrel.provider_instance.list.request" | "lyrel.provider_instance.get.request"
+    );
+    let allowed = if is_read {
+        authz.allows_permission_for(DaemonPermission::DaemonRead, &ResourceTarget::Global)
+            || authz.allows_permission_for(DaemonPermission::DaemonManage, &ResourceTarget::Global)
+    } else {
+        authz.allows_permission_for(DaemonPermission::DaemonManage, &ResourceTarget::Global)
+    };
+    if !allowed {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "permission_denied",
+            "Missing required permission for provider instance operation",
+        );
+        return true;
+    }
+
+    match tag {
+        "lyrel.provider_instance.list.request" => match state.provider_instances.list() {
+            Ok(instances) => send_session_json_pub(
+                sender,
+                &json!({
+                    "type": "lyrel.provider_instance.list.response",
+                    "payload": { "requestId": request_id, "instances": instances }
+                }),
+            ),
+            Err(err) => {
+                send_rpc_error_pub(sender, &request_id, Some(tag), err.code(), &err.to_string())
+            }
+        },
+        "lyrel.provider_instance.get.request" => {
+            let instance_id = raw_json
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match state.provider_instances.get(instance_id) {
+                Ok(Some(instance)) => send_session_json_pub(
+                    sender,
+                    &json!({
+                        "type": "lyrel.provider_instance.get.response",
+                        "payload": { "requestId": request_id, "instance": instance }
+                    }),
+                ),
+                Ok(None) => send_rpc_error_pub(
+                    sender,
+                    &request_id,
+                    Some(tag),
+                    "provider_instance_not_found",
+                    &format!("Provider instance '{instance_id}' not found"),
+                ),
+                Err(err) => {
+                    send_rpc_error_pub(sender, &request_id, Some(tag), err.code(), &err.to_string())
+                }
+            }
+        }
+        "lyrel.provider_instance.create.request" => {
+            let instance_id = raw_json
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let extends = raw_json
+                .get("extends")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let display_name = raw_json
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or(&instance_id)
+                .to_owned();
+            let config: BTreeMap<String, Value> = raw_json
+                .get("config")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let credentials_dir = raw_json
+                .get("credentialsDir")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let isolate_credentials = raw_json
+                .get("isolateCredentials")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parent = state.agents.snapshots().get_provider(&extends);
+            match state.provider_instances.create(
+                CreateProviderInstanceInput {
+                    instance_id,
+                    extends,
+                    display_name,
+                    config,
+                    credentials_dir,
+                    isolate_credentials,
+                },
+                parent.as_ref(),
+            ) {
+                Ok(instance) => {
+                    if let Some(p) = parent {
+                        state.agents.snapshots().upsert_provider(Arc::new(
+                            ProviderInstanceAdapter::new(instance.clone(), p),
+                        ));
+                    }
+                    send_session_json_pub(
+                        sender,
+                        &json!({
+                            "type": "lyrel.provider_instance.create.response",
+                            "payload": { "requestId": request_id, "instance": instance }
+                        }),
+                    );
+                }
+                Err(err) => {
+                    send_rpc_error_pub(sender, &request_id, Some(tag), err.code(), &err.to_string())
+                }
+            }
+        }
+        "lyrel.provider_instance.update.request" => {
+            let instance_id = raw_json
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let display_name = raw_json
+                .get("displayName")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let config: Option<BTreeMap<String, Value>> = raw_json
+                .get("config")
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            let credentials_dir = raw_json
+                .get("credentialsDir")
+                .map(|v| v.as_str().map(ToOwned::to_owned));
+            let isolate_credentials = raw_json.get("isolateCredentials").and_then(Value::as_bool);
+            match state.provider_instances.update(
+                instance_id,
+                UpdateProviderInstanceInput {
+                    display_name,
+                    config,
+                    credentials_dir,
+                    isolate_credentials,
+                },
+            ) {
+                Ok(instance) => {
+                    if let Some(p) = state.agents.snapshots().get_provider(&instance.extends) {
+                        state.agents.snapshots().upsert_provider(Arc::new(
+                            ProviderInstanceAdapter::new(instance.clone(), p),
+                        ));
+                    }
+                    send_session_json_pub(
+                        sender,
+                        &json!({
+                            "type": "lyrel.provider_instance.update.response",
+                            "payload": { "requestId": request_id, "instance": instance }
+                        }),
+                    );
+                }
+                Err(err) => {
+                    send_rpc_error_pub(sender, &request_id, Some(tag), err.code(), &err.to_string())
+                }
+            }
+        }
+        "lyrel.provider_instance.delete.request" => {
+            let instance_id = raw_json
+                .get("instanceId")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match state.provider_instances.delete(instance_id) {
+                Ok(deleted) => {
+                    if deleted {
+                        state.agents.snapshots().remove_provider(instance_id);
+                    }
+                    send_session_json_pub(
+                        sender,
+                        &json!({
+                            "type": "lyrel.provider_instance.delete.response",
+                            "payload": { "requestId": request_id, "deleted": deleted }
+                        }),
+                    );
+                }
+                Err(err) => {
+                    send_rpc_error_pub(sender, &request_id, Some(tag), err.code(), &err.to_string())
+                }
+            }
+        }
+        _ => send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "not_implemented",
+            "Unknown provider instance extension tag",
+        ),
+    }
+    true
+}
+
+/// Dispatches `ProvidersUsageInbound` messages onto [`ProviderSnapshotManager`],
+/// [`ProviderInstallationService`], and [`ProviderInstanceStore`].
 pub fn handle_providers_usage_message(
     msg: ProvidersUsageInbound,
     state: &Arc<SharedDaemonState>,
@@ -1518,15 +1745,29 @@ pub fn handle_providers_usage_message(
     match msg {
         ProvidersUsageInbound::ListAvailableProvidersRequest(req) => {
             let providers = state.agents.snapshots().all_providers();
+            let instances_by_id: BTreeMap<String, _> = state
+                .provider_instances
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| (i.instance_id.clone(), i))
+                .collect();
             let sender = sender.clone();
             tokio::spawn(async move {
                 let mut list = Vec::with_capacity(providers.len());
                 for p in providers {
                     let available = p.is_available().await;
+                    let id = p.provider_id().to_owned();
+                    let inst = instances_by_id.get(&id);
                     list.push(json!({
-                        "provider": p.provider_id(),
+                        "provider": id,
                         "available": available,
                         "capabilities": p.capabilities(),
+                        "catalogRefresh": p.catalog_refresh(),
+                        "supportsNativePaseoTools": p.supports_native_paseo_tools(),
+                        "extends": p.parent_provider_id(),
+                        "displayName": inst.map(|i| i.display_name.as_str()),
+                        "hasInstallationHooks": p.installation().is_some(),
                     }));
                 }
                 send_session_json_pub(
@@ -1542,7 +1783,11 @@ pub fn handle_providers_usage_message(
             let sender = sender.clone();
             tokio::spawn(async move {
                 match snapshots
-                    .refresh_provider(&req.provider, req.cwd.as_deref(), CancellationToken::new())
+                    .get_cached_or_refresh_provider(
+                        &req.provider,
+                        req.cwd.as_deref(),
+                        CancellationToken::new(),
+                    )
                     .await
                 {
                     Ok(entry) => send_session_json_pub(
@@ -1570,7 +1815,11 @@ pub fn handle_providers_usage_message(
             let sender = sender.clone();
             tokio::spawn(async move {
                 match snapshots
-                    .refresh_provider(&req.provider, req.cwd.as_deref(), CancellationToken::new())
+                    .get_cached_or_refresh_provider(
+                        &req.provider,
+                        req.cwd.as_deref(),
+                        CancellationToken::new(),
+                    )
                     .await
                 {
                     Ok(entry) => send_session_json_pub(
@@ -1682,13 +1931,174 @@ pub fn handle_providers_usage_message(
                 );
             });
         }
+        ProvidersUsageInbound::ProviderInstallationInspectRequest(req) => {
+            let svc = Arc::clone(&state.provider_installation);
+            let sender = sender.clone();
+            let refresh = req.refresh.unwrap_or(false);
+            tokio::spawn(async move {
+                match svc.inspect(&req.provider, refresh).await {
+                    Ok(info) => send_session_json_pub(
+                        &sender,
+                        &ProvidersUsageOutbound::ProviderInstallationInspectResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "installation": info,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("provider.installation.inspect.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProvidersUsageInbound::ProviderInstallationCheckUpdatesRequest(req) => {
+            let svc = Arc::clone(&state.provider_installation);
+            let sender = sender.clone();
+            let refresh = req.refresh.unwrap_or(false);
+            tokio::spawn(async move {
+                match svc.check_for_updates(&req.provider, refresh).await {
+                    Ok(result) => send_session_json_pub(
+                        &sender,
+                        &ProvidersUsageOutbound::ProviderInstallationCheckUpdatesResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "result": result,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("provider.installation.check_updates.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProvidersUsageInbound::ProviderInstallationUpdateRequest(req) => {
+            let svc = Arc::clone(&state.provider_installation);
+            let sender = sender.clone();
+            // Spawned detached from WS connection lifetime: cancelled only on daemon shutdown.
+            tokio::spawn(async move {
+                match svc.update(&req.provider).await {
+                    Ok(outcome) => send_session_json_pub(
+                        &sender,
+                        &ProvidersUsageOutbound::ProviderInstallationUpdateResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "outcome": outcome,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("provider.installation.update.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProvidersUsageInbound::ProviderInstallationUpdateSubscribeRequest(req) => {
+            let mut rx = state.provider_installation.subscribe();
+            let target_provider = req.provider.clone();
+            let sender_sub = sender.clone();
+            send_session_json_pub(
+                sender,
+                &ProvidersUsageOutbound::ProviderInstallationUpdateSubscribeResponse {
+                    payload: json!({
+                        "requestId": req.request_id,
+                        "provider": req.provider,
+                        "subscribed": true,
+                    }),
+                },
+            );
+            let stop = state.daemon_shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        res = rx.recv() => {
+                            match res {
+                                Ok(ProviderUpdateEvent::Progress { provider, stream, text, bytes_total, truncated }) if provider == target_provider => {
+                                    send_session_json_pub(
+                                        &sender_sub,
+                                        &ProvidersUsageOutbound::ProviderInstallationUpdateProgress {
+                                            payload: json!({
+                                                "provider": provider,
+                                                "stream": stream,
+                                                "text": text,
+                                                "bytesTotal": bytes_total,
+                                                "truncated": truncated,
+                                            }),
+                                        },
+                                    );
+                                }
+                                Ok(ProviderUpdateEvent::Cleared { provider, outcome }) if provider == target_provider => {
+                                    send_session_json_pub(
+                                        &sender_sub,
+                                        &ProvidersUsageOutbound::ProviderInstallationUpdateCleared {
+                                            payload: json!({
+                                                "provider": provider,
+                                                "outcome": outcome,
+                                            }),
+                                        },
+                                    );
+                                }
+                                Ok(_) => continue,
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        ProvidersUsageInbound::ProviderInstanceSecretsSetRequest(req) => {
+            let Some(map) = req.secrets.as_object() else {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("provider.instance.secrets.set.request"),
+                    "invalid_message",
+                    "secrets must be a JSON object",
+                );
+                return;
+            };
+            match state.provider_instances.set_secrets(&req.provider, map) {
+                Ok(keys) => send_session_json_pub(
+                    sender,
+                    &ProvidersUsageOutbound::ProviderInstanceSecretsSetResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "provider": req.provider,
+                            "keys": keys,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("provider.instance.secrets.set.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
         other => {
             send_rpc_error_pub(
                 sender,
                 "",
                 Some(other.wire_type()),
                 "not_implemented",
-                "Provider/usage operation not implemented in Slice 1",
+                "Provider/usage operation not implemented in Slice 2 Ticket 01",
             );
         }
     }

@@ -40,11 +40,19 @@ use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
 use crate::file_guard::DaemonStateGuard;
 use crate::file_transfer::{FileTransferError, FileTransferStore};
 use crate::heartbeat::HeartbeatStore;
+use crate::managed_processes::ManagedProcessLedger;
 use crate::mock_providers::default_mock_providers;
 use crate::owned_subscriptions::SessionDelivery;
+use crate::paths::provider_snapshots_cache_path;
 use crate::projects::{ProjectError, ProjectRegistry};
+use crate::provider_installation::ProviderInstallationService;
+use crate::provider_instances::{ProviderInstanceAdapter, ProviderInstanceStore};
 use crate::provider_snapshots::ProviderSnapshotManager;
+use crate::providers::{ClaudeCodeProvider, CodexConfig, CodexProvider};
 use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
+use crate::terminal_activity::ActivityError;
+use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
+use crate::tool_catalog::{LyrelToolCatalog, McpHttpReply, handle_mcp_json_rpc};
 use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
 use crate::workspaces::WorkspaceRegistry;
 use crate::ws_transport::{ServerTimingConfig, handle_ws_connection};
@@ -107,6 +115,18 @@ pub struct SharedDaemonState {
     pub file_transfer: Arc<FileTransferStore>,
     /// Agent lifecycle, dual-lane scheduler, timeline, queues, snapshots, and heartbeats.
     pub agents: Arc<AgentManager>,
+    /// Unified single-source-of-truth tool catalog backing native tools & `/_internal/mcp/agents`.
+    pub tool_catalog: Arc<LyrelToolCatalog>,
+    /// Derived **Provider instances** (`extends`) store.
+    pub provider_instances: Arc<ProviderInstanceStore>,
+    /// CLI installation inspection, update check, and mutually-exclusive update runner.
+    pub provider_installation: Arc<ProviderInstallationService>,
+    /// Persistent ledger for Lyrel-spawned long-lived helper processes.
+    pub managed_processes: Arc<ManagedProcessLedger>,
+    /// Detached `lyrel-terminal-worker` orchestration, profiles, activity, and hooks service.
+    pub terminals: Arc<TerminalService>,
+    /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
+    pub daemon_shutdown: CancellationToken,
 }
 
 impl SharedDaemonState {
@@ -120,13 +140,44 @@ impl SharedDaemonState {
         delivery: Arc<SessionDelivery>,
         lyrel_home: PathBuf,
     ) -> Result<Self, StartupStateError> {
-        Self::initialize_with_providers(
+        let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
+        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
+        let mut providers = default_mock_providers(false);
+        providers.push(Arc::new(ClaudeCodeProvider::default()));
+        providers.push(Arc::new(CodexProvider::new(
+            CodexConfig::default(),
+            Arc::clone(&managed_processes),
+        )));
+        providers.push(Arc::new(
+            crate::providers::opencode::OpenCodeProviderClient::default_from_home(
+                &lyrel_home,
+                Arc::clone(&managed_processes),
+                Arc::clone(&tool_catalog),
+            ),
+        ));
+        providers.extend(crate::providers::default_jsonl_rpc_providers(
+            &lyrel_home,
+            Arc::clone(&managed_processes),
+            Arc::clone(&tool_catalog),
+        ));
+        for acp_provider in
+            crate::providers::builtin_acp_providers(Some(Arc::clone(&managed_processes)))
+        {
+            providers.push(acp_provider);
+        }
+        providers.push(Arc::new(crate::providers::MuseMspProvider::new(
+            crate::providers::MuseMspConfig::default(),
+            Some(Arc::clone(&managed_processes)),
+        )));
+        Self::initialize_with_providers_and_ledger(
             database,
             access,
             active_sessions,
             delivery,
             lyrel_home,
-            default_mock_providers(false),
+            providers,
+            managed_processes,
+            tool_catalog,
         )
     }
 
@@ -139,6 +190,31 @@ impl SharedDaemonState {
         delivery: Arc<SessionDelivery>,
         lyrel_home: PathBuf,
         providers: Vec<Arc<dyn crate::agent_types::ProviderClient>>,
+    ) -> Result<Self, StartupStateError> {
+        let managed_processes = Arc::new(ManagedProcessLedger::system(&lyrel_home));
+        let tool_catalog = Arc::new(LyrelToolCatalog::default_catalog());
+        Self::initialize_with_providers_and_ledger(
+            database,
+            access,
+            active_sessions,
+            delivery,
+            lyrel_home,
+            providers,
+            managed_processes,
+            tool_catalog,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initialize_with_providers_and_ledger(
+        database: Arc<DaemonDatabase>,
+        access: Arc<AccessService>,
+        active_sessions: Arc<ActiveSessionRegistry>,
+        delivery: Arc<SessionDelivery>,
+        lyrel_home: PathBuf,
+        providers: Vec<Arc<dyn crate::agent_types::ProviderClient>>,
+        managed_processes: Arc<ManagedProcessLedger>,
+        tool_catalog: Arc<LyrelToolCatalog>,
     ) -> Result<Self, StartupStateError> {
         let projects = Arc::new(ProjectRegistry::open(lyrel_home.clone())?);
         let workspaces = Arc::new(WorkspaceRegistry::new(Arc::clone(&database)));
@@ -178,7 +254,25 @@ impl SharedDaemonState {
         let agent_archive_sync = Arc::new(Mutex::new(SyncCollectionService::new(epoch, json!({}))));
         let agent_queue_sync = Arc::new(Mutex::new(agent_queue_init));
         let heartbeats = Arc::new(HeartbeatStore::new(Arc::clone(&database)));
-        let snapshots = Arc::new(ProviderSnapshotManager::new(providers));
+        let snapshot_cache = provider_snapshots_cache_path(&lyrel_home);
+        let snapshots =
+            Arc::new(ProviderSnapshotManager::new(providers).with_disk_cache(snapshot_cache));
+        let provider_instances = Arc::new(ProviderInstanceStore::new(
+            lyrel_home.clone(),
+            Arc::clone(&database),
+        ));
+        if let Ok(instances) = provider_instances.list() {
+            for inst in instances {
+                if let Some(parent) = snapshots.get_provider(&inst.extends) {
+                    snapshots.upsert_provider(Arc::new(ProviderInstanceAdapter::new(inst, parent)));
+                }
+            }
+        }
+        let daemon_shutdown = CancellationToken::new();
+        let provider_installation = Arc::new(ProviderInstallationService::new(
+            Arc::clone(&snapshots),
+            daemon_shutdown.clone(),
+        ));
         let agents = AgentManager::new(
             AgentManagerConfig::default(),
             Arc::clone(&database),
@@ -193,7 +287,11 @@ impl SharedDaemonState {
         let creation_receipts = Arc::new(CreationReceiptStore::new(Arc::clone(&database)));
         let message_receipts = Arc::new(MessageReceiptStore::new(Arc::clone(&database)));
         let file_guard = Arc::new(DaemonStateGuard::new(lyrel_home.clone()));
-        let file_transfer = Arc::new(FileTransferStore::new(lyrel_home, (*file_guard).clone()));
+        let file_transfer = Arc::new(FileTransferStore::new(
+            lyrel_home.clone(),
+            (*file_guard).clone(),
+        ));
+        let terminals = TerminalService::initialize(TerminalServiceConfig::new(lyrel_home));
 
         Ok(Self {
             database,
@@ -212,6 +310,12 @@ impl SharedDaemonState {
             file_guard,
             file_transfer,
             agents,
+            tool_catalog,
+            provider_instances,
+            provider_installation,
+            managed_processes,
+            terminals,
+            daemon_shutdown,
         })
     }
 }
@@ -248,6 +352,7 @@ struct AppContext {
 pub struct DaemonHttpServer {
     local_addr: SocketAddr,
     shutdown: CancellationToken,
+    daemon_shutdown: CancellationToken,
     task: JoinHandle<()>,
 }
 
@@ -269,7 +374,16 @@ impl DaemonHttpServer {
         config: HttpServerConfig,
     ) -> io::Result<Self> {
         let local_addr = listener.local_addr()?;
+        state.agents.set_mcp_endpoint_url(format!(
+            "http://127.0.0.1:{}/_internal/mcp/agents",
+            local_addr.port()
+        ));
+        state.terminals.set_activity_url(format!(
+            "http://127.0.0.1:{}/api/terminal-activity",
+            local_addr.port()
+        ));
         let shutdown = CancellationToken::new();
+        let daemon_shutdown = state.daemon_shutdown.clone();
         let ctx = AppContext {
             state,
             config: Arc::new(config),
@@ -289,6 +403,7 @@ impl DaemonHttpServer {
         Ok(Self {
             local_addr,
             shutdown,
+            daemon_shutdown,
             task,
         })
     }
@@ -300,6 +415,7 @@ impl DaemonHttpServer {
 
     /// Triggers graceful shutdown and waits for the HTTP server task to finish.
     pub async fn shutdown(self) {
+        self.daemon_shutdown.cancel();
         self.shutdown.cancel();
         let _ = self.task.await;
     }
@@ -312,13 +428,17 @@ fn build_router(ctx: AppContext) -> Router {
         .route("/mcp/{*rest}", any(external_mcp_handler))
         .route("/mcp/agents", any(external_mcp_handler))
         .route("/mcp/agents/{*rest}", any(external_mcp_handler))
-        // ③ Internal placeholder boundaries (reject external/unauthenticated cleanly).
-        .route("/_internal/mcp/agents", any(internal_boundary_handler))
+        // ③ Internal agent MCP adapter bound to per-agent token & unified LyrelToolCatalog.
+        .route("/_internal/mcp/agents", post(internal_agent_mcp_handler))
         .route(
             "/_internal/mcp/agents/{*rest}",
             any(internal_boundary_handler),
         )
-        .route("/api/terminal-activity", any(internal_boundary_handler))
+        .route("/api/terminal-activity", post(terminal_activity_handler))
+        .route(
+            "/api/terminal-activity",
+            any(terminal_activity_method_guard),
+        )
         // File download bypasses step ⑤ Bearer auth (authenticated by short-lived opaque token).
         .route("/api/files/download", get(file_download_handler))
         .route(
@@ -367,6 +487,235 @@ async fn external_mcp_handler(headers: HeaderMap) -> Response {
         "not_found",
         "MCP endpoint is not enabled",
     )
+}
+
+const MAX_INTERNAL_MCP_BODY_BYTES: usize = 1024 * 1024;
+
+async fn internal_agent_mcp_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if headers.contains_key(ORIGIN) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin header is not permitted on internal MCP endpoint",
+        );
+    }
+    let Some(token) = extract_bearer_token(&headers).map(ToOwned::to_owned) else {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Internal authentication required",
+        );
+    };
+
+    let Some(binding) = ctx.state.agents.mcp_tokens().lookup_constant_time(&token) else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Invalid agent MCP credential",
+        );
+    };
+
+    let body = match to_bytes(req.into_body(), MAX_INTERNAL_MCP_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "MCP request body exceeds 1 MiB limit",
+            );
+        }
+    };
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": serde_json::Value::Null,
+                    "error": { "code": -32700, "message": format!("Parse error: {err}") }
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    match handle_mcp_json_rpc(&ctx.state.tool_catalog, &binding, &payload) {
+        McpHttpReply::Accepted => StatusCode::ACCEPTED.into_response(),
+        McpHttpReply::Json(val) => (StatusCode::OK, Json(val)).into_response(),
+    }
+}
+
+const MAX_TERMINAL_ACTIVITY_BODY_BYTES: usize = 64 * 1024;
+
+async fn terminal_activity_method_guard(headers: HeaderMap) -> Response {
+    if headers.contains_key(ORIGIN) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin header is not permitted on /api/terminal-activity",
+        );
+    }
+    json_error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "method_not_allowed",
+        "Only POST is supported on /api/terminal-activity",
+    )
+}
+
+async fn terminal_activity_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    if headers.contains_key(ORIGIN) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin header is not permitted on /api/terminal-activity",
+        );
+    }
+
+    let header_token = extract_bearer_token(&headers)
+        .or_else(|| {
+            headers
+                .get("x-lyrel-activity-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            headers
+                .get("x-paseo-activity-token")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned);
+
+    let body = match to_bytes(req.into_body(), MAX_TERMINAL_ACTIVITY_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "Terminal activity body exceeds 64 KiB limit",
+            );
+        }
+    };
+    if body.is_empty() {
+        return if header_token.is_none() {
+            json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Terminal activity token required",
+            )
+        } else {
+            json_error(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Invalid terminalId or activity token",
+            )
+        };
+    }
+    let payload: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return if header_token.is_none() {
+                json_error(
+                    StatusCode::UNAUTHORIZED,
+                    "unauthorized",
+                    "Terminal activity token required",
+                )
+            } else {
+                json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_json",
+                    &format!("Invalid JSON payload: {err}"),
+                )
+            };
+        }
+    };
+
+    let token = header_token.or_else(|| {
+        payload
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    });
+
+    let Some(token) = token else {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Terminal activity token required",
+        );
+    };
+
+    let Some(terminal_id) = payload
+        .get("terminalId")
+        .or_else(|| payload.get("terminal_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "missing_terminal_id",
+            "terminalId is required",
+        );
+    };
+
+    let Some(event) = payload
+        .get("event")
+        .or_else(|| payload.get("state"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "missing_event",
+            "event is required",
+        );
+    };
+
+    if !ctx
+        .state
+        .terminals
+        .activity()
+        .verify_token_constant_time(terminal_id, &token)
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Invalid terminalId or activity token",
+        );
+    }
+
+    match ctx
+        .state
+        .terminals
+        .record_activity_event(terminal_id, event)
+    {
+        Ok(transition) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "terminalId": terminal_id,
+                "activity": transition.snapshot,
+                "stateChanged": transition.state_changed,
+                "attentionChanged": transition.attention_changed,
+            })),
+        )
+            .into_response(),
+        Err(TerminalServiceError::Activity(ActivityError::InvalidEvent(ev))) => json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_activity_event",
+            &format!("Unsupported terminal activity event: {ev}"),
+        ),
+        Err(err) => json_error(StatusCode::NOT_FOUND, err.code(), &err.to_string()),
+    }
 }
 
 async fn internal_boundary_handler(State(ctx): State<AppContext>, headers: HeaderMap) -> Response {

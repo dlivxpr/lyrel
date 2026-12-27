@@ -1,0 +1,542 @@
+//! Cross-platform real PTY session management backed by `portable-pty` (ConPTY on Windows, PTY on POSIX)
+//! with per-terminal isolated headless VT tracking (`VtEngine`).
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::framing::{PtyBinaryFrame, TerminalInfo};
+use crate::records::now_iso8601;
+use crate::vt::{AlacrittyVtEngine, ReplayOptions, VtConfig, VtEngine, VtReplaySnapshot};
+
+/// Callback invoked whenever a terminal emits raw PTY output bytes.
+pub type OutputCallback = Arc<dyn Fn(PtyBinaryFrame) + Send + Sync>;
+
+/// Callback invoked whenever a terminal's underlying process exits.
+pub type ExitCallback = Arc<dyn Fn(TerminalExitEvent) + Send + Sync>;
+
+/// Callback invoked when an OSC title sequence changes a terminal's display title.
+pub type TitleChangeCallback = Arc<dyn Fn(TerminalTitleEvent) + Send + Sync>;
+
+/// Callback invoked when `catch_unwind` isolates a VT panic and resets a single terminal.
+pub type FaultResetCallback = Arc<dyn Fn(TerminalFaultEvent) + Send + Sync>;
+
+/// Factory constructing a per-terminal [`VtEngine`] instance.
+pub type VtEngineFactory = Arc<dyn Fn(u16, u16) -> Box<dyn VtEngine + Send> + Send + Sync>;
+
+/// Event payload emitted when a PTY child process terminates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalExitEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Exit code reported by the OS when available.
+    pub exit_code: Option<i32>,
+    /// Signal name reported by the OS when available.
+    pub signal: Option<String>,
+    /// Revision at exit boundary.
+    pub revision: u64,
+}
+
+/// Event payload emitted when an OSC title sequence updates a terminal title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalTitleEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Updated display title.
+    pub title: String,
+    /// Revision associated with the title change boundary.
+    pub revision: u64,
+}
+
+/// Event payload emitted when `catch_unwind` resets a single terminal after a VT panic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalFaultEvent {
+    /// Domain terminal identifier.
+    pub terminal_id: String,
+    /// Numeric binary frame slot.
+    pub terminal_slot: u32,
+    /// Phase where panic occurred (`"parse"` or `"serialize"`).
+    pub phase: &'static str,
+    /// Revision associated with the reset.
+    pub revision: u64,
+}
+
+/// Parameters for spawning a new PTY terminal.
+#[derive(Debug, Clone)]
+pub struct SpawnTerminalParams {
+    /// Optional caller-supplied terminal identifier (UUID generated if `None`).
+    pub terminal_id: Option<String>,
+    /// Optional command executable (defaults to platform shell).
+    pub command: Option<String>,
+    /// Command arguments (`shell: false`).
+    pub args: Vec<String>,
+    /// Optional working directory.
+    pub cwd: Option<String>,
+    /// Extra environment variables.
+    pub env: BTreeMap<String, String>,
+    /// Terminal column count (clamped to `>= 1`).
+    pub cols: u16,
+    /// Terminal row count (clamped to `>= 1`).
+    pub rows: u16,
+    /// Optional initial title.
+    pub title: Option<String>,
+}
+
+/// Errors raised by PTY operations.
+#[derive(Debug, Error)]
+pub enum PtyError {
+    /// Requested terminal was not found.
+    #[error("terminal not found: {0}")]
+    NotFound(String),
+    /// Requested terminal slot was not found.
+    #[error("terminal slot not found: {0}")]
+    SlotNotFound(u32),
+    /// Requested terminal has already exited.
+    #[error("terminal has already exited: {0}")]
+    AlreadyExited(String),
+    /// Underlying PTY creation/IO failure.
+    #[error("PTY error: {0}")]
+    Backend(String),
+    /// Underlying IO failure.
+    #[error("PTY IO error: {0}")]
+    Io(#[from] io::Error),
+}
+
+struct ManagedTerminal {
+    terminal_id: String,
+    terminal_slot: u32,
+    title: Mutex<String>,
+    pid: Option<u32>,
+    dims: Mutex<(u16, u16)>,
+    cwd: Option<String>,
+    created_at: String,
+    alive: AtomicBool,
+    exit_code: Mutex<Option<i32>>,
+    latest_revision: AtomicU64,
+    vt: Mutex<Box<dyn VtEngine + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+}
+
+impl ManagedTerminal {
+    fn info(&self) -> TerminalInfo {
+        let (cols, rows) = *self.dims.lock().unwrap_or_else(|e| e.into_inner());
+        let title = self.title.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let exit_code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        TerminalInfo {
+            terminal_id: self.terminal_id.clone(),
+            terminal_slot: self.terminal_slot,
+            title,
+            pid: self.pid,
+            rows,
+            cols,
+            cwd: self.cwd.clone(),
+            created_at: self.created_at.clone(),
+            alive: self.alive.load(Ordering::Acquire),
+            exit_code,
+            latest_revision: self.latest_revision.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Manages active and recently exited PTY terminals inside one worker process.
+pub struct PtyManager {
+    next_slot: AtomicU32,
+    by_id: Mutex<BTreeMap<String, Arc<ManagedTerminal>>>,
+    id_by_slot: Mutex<BTreeMap<u32, String>>,
+    on_output: OutputCallback,
+    on_exit: ExitCallback,
+    on_title_change: Option<TitleChangeCallback>,
+    on_fault_reset: Option<FaultResetCallback>,
+    vt_factory: VtEngineFactory,
+}
+
+impl PtyManager {
+    /// Creates a new [`PtyManager`] wired to output and exit callbacks using the default
+    /// `alacritty_terminal` headless VT backend.
+    pub fn new(on_output: OutputCallback, on_exit: ExitCallback) -> Self {
+        Self {
+            next_slot: AtomicU32::new(1),
+            by_id: Mutex::new(BTreeMap::new()),
+            id_by_slot: Mutex::new(BTreeMap::new()),
+            on_output,
+            on_exit,
+            on_title_change: None,
+            on_fault_reset: None,
+            vt_factory: default_vt_factory(),
+        }
+    }
+
+    /// Installs a callback invoked when an OSC escape sequence updates a terminal's title.
+    pub fn with_title_callback(mut self, cb: TitleChangeCallback) -> Self {
+        self.on_title_change = Some(cb);
+        self
+    }
+
+    /// Installs a callback invoked when `catch_unwind` isolates a single-terminal VT panic.
+    pub fn with_fault_callback(mut self, cb: FaultResetCallback) -> Self {
+        self.on_fault_reset = Some(cb);
+        self
+    }
+
+    /// Overrides the per-terminal [`VtEngine`] factory.
+    pub fn with_vt_factory(mut self, factory: VtEngineFactory) -> Self {
+        self.vt_factory = factory;
+        self
+    }
+
+    /// Spawns a real cross-platform PTY terminal and starts its reader and exit-watcher threads.
+    pub fn spawn(&self, params: SpawnTerminalParams) -> Result<TerminalInfo, PtyError> {
+        let cols = params.cols.max(1);
+        let rows = params.rows.max(1);
+        let terminal_id = params
+            .terminal_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let terminal_slot = self.next_slot.fetch_add(1, Ordering::AcqRel);
+
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+
+        let program = params.command.unwrap_or_else(default_shell);
+        let mut cmd = CommandBuilder::new(&program);
+        for arg in &params.args {
+            cmd.arg(arg);
+        }
+        if let Some(ref cwd) = params.cwd {
+            cmd.cwd(cwd);
+        }
+        for (key, value) in &params.env {
+            cmd.env(key, value);
+        }
+
+        let mut child = pair
+            .slave
+            .spawn_command(cmd)
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        drop(pair.slave);
+
+        let pid = child.process_id();
+        let killer = child.clone_killer();
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        let writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+
+        let title = params.title.unwrap_or_else(|| {
+            std::path::Path::new(&program)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "terminal".to_owned())
+        });
+
+        let mut vt_engine = (self.vt_factory)(cols, rows);
+        vt_engine.set_title(Some(title.clone()));
+
+        let term = Arc::new(ManagedTerminal {
+            terminal_id: terminal_id.clone(),
+            terminal_slot,
+            title: Mutex::new(title),
+            pid,
+            dims: Mutex::new((cols, rows)),
+            cwd: params.cwd,
+            created_at: now_iso8601(),
+            alive: AtomicBool::new(true),
+            exit_code: Mutex::new(None),
+            latest_revision: AtomicU64::new(0),
+            vt: Mutex::new(vt_engine),
+            writer: Mutex::new(writer),
+            master: Mutex::new(pair.master),
+            killer: Mutex::new(killer),
+        });
+
+        {
+            let mut by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+            let mut id_by_slot = self.id_by_slot.lock().unwrap_or_else(|e| e.into_inner());
+            by_id.insert(terminal_id.clone(), Arc::clone(&term));
+            id_by_slot.insert(terminal_slot, terminal_id.clone());
+        }
+
+        // Dedicated reader thread pushing raw PTY output bytes with monotonic revision and feeding VT.
+        let term_for_reader = Arc::clone(&term);
+        let on_output = Arc::clone(&self.on_output);
+        let on_title_change = self.on_title_change.clone();
+        let on_fault_reset = self.on_fault_reset.clone();
+        thread::Builder::new()
+            .name(format!("tw-pty-rd-{terminal_slot}"))
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = &buf[..n];
+                            let revision = term_for_reader
+                                .latest_revision
+                                .fetch_add(1, Ordering::AcqRel)
+                                + 1;
+
+                            // Feed this terminal's isolated VT engine before broadcasting output
+                            // so snapshot capture immediately sees all bytes up to `revision`.
+                            let outcome = {
+                                let mut vt =
+                                    term_for_reader.vt.lock().unwrap_or_else(|e| e.into_inner());
+                                vt.feed(chunk)
+                            };
+
+                            on_output(PtyBinaryFrame {
+                                terminal_slot: term_for_reader.terminal_slot,
+                                revision,
+                                data: chunk.to_vec(),
+                            });
+
+                            if outcome.reset_occurred
+                                && let Some(ref cb) = on_fault_reset
+                            {
+                                cb(TerminalFaultEvent {
+                                    terminal_id: term_for_reader.terminal_id.clone(),
+                                    terminal_slot: term_for_reader.terminal_slot,
+                                    phase: "parse",
+                                    revision,
+                                });
+                            }
+
+                            if let Some(title_opt) = outcome.title_changed {
+                                let next_title = title_opt.unwrap_or_default();
+                                *term_for_reader
+                                    .title
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = next_title.clone();
+                                if let Some(ref cb) = on_title_change {
+                                    cb(TerminalTitleEvent {
+                                        terminal_id: term_for_reader.terminal_id.clone(),
+                                        terminal_slot: term_for_reader.terminal_slot,
+                                        title: next_title,
+                                        revision,
+                                    });
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| PtyError::Backend(format!("failed to spawn PTY reader thread: {e}")))?;
+
+        // Dedicated waiter thread tracking exact child exit and notifying subscribers.
+        let term_for_wait = Arc::clone(&term);
+        let on_exit = Arc::clone(&self.on_exit);
+        thread::Builder::new()
+            .name(format!("tw-pty-wt-{terminal_slot}"))
+            .spawn(move || {
+                let status = child.wait().ok();
+                let exit_code = status.as_ref().map(|s| s.exit_code() as i32);
+                let signal = status.as_ref().and_then(|s| s.signal()).map(str::to_owned);
+                *term_for_wait
+                    .exit_code
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = exit_code;
+                term_for_wait.alive.store(false, Ordering::Release);
+                let revision = term_for_wait.latest_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                on_exit(TerminalExitEvent {
+                    terminal_id: term_for_wait.terminal_id.clone(),
+                    terminal_slot: term_for_wait.terminal_slot,
+                    exit_code,
+                    signal,
+                    revision,
+                });
+            })
+            .map_err(|e| PtyError::Backend(format!("failed to spawn PTY waiter thread: {e}")))?;
+
+        Ok(term.info())
+    }
+
+    /// Captures a one-shot ANSI replay snapshot and exact `replayRevision` for one terminal.
+    pub fn snapshot_replay(
+        &self,
+        terminal_id: &str,
+        options: ReplayOptions,
+    ) -> Result<(TerminalInfo, u64, VtReplaySnapshot), PtyError> {
+        let term = self.lookup(terminal_id)?;
+        let snapshot = {
+            let mut vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+            vt.serialize_replay(options)
+        };
+        let replay_revision = term.latest_revision.load(Ordering::Acquire);
+        if snapshot.reset_occurred
+            && let Some(ref cb) = self.on_fault_reset
+        {
+            cb(TerminalFaultEvent {
+                terminal_id: term.terminal_id.clone(),
+                terminal_slot: term.terminal_slot,
+                phase: "serialize",
+                revision: replay_revision,
+            });
+        }
+        Ok((term.info(), replay_revision, snapshot))
+    }
+
+    /// Returns snapshots for all tracked terminals.
+    pub fn list(&self) -> Vec<TerminalInfo> {
+        let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+        by_id.values().map(|t| t.info()).collect()
+    }
+
+    /// Returns snapshot for one terminal by ID.
+    pub fn get(&self, terminal_id: &str) -> Option<TerminalInfo> {
+        let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+        by_id.get(terminal_id).map(|t| t.info())
+    }
+
+    /// Returns the terminal ID mapped to `slot`, if known.
+    pub fn terminal_id_for_slot(&self, slot: u32) -> Option<String> {
+        let id_by_slot = self.id_by_slot.lock().unwrap_or_else(|e| e.into_inner());
+        id_by_slot.get(&slot).cloned()
+    }
+
+    /// Returns the number of currently alive PTY terminals.
+    pub fn live_count(&self) -> usize {
+        let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+        by_id
+            .values()
+            .filter(|t| t.alive.load(Ordering::Acquire))
+            .count()
+    }
+
+    /// Writes raw input bytes to a terminal identified by its numeric `0x02` binary slot.
+    pub fn write_input_by_slot(&self, terminal_slot: u32, data: &[u8]) -> Result<(), PtyError> {
+        let term = {
+            let id_by_slot = self.id_by_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let id = id_by_slot
+                .get(&terminal_slot)
+                .ok_or(PtyError::SlotNotFound(terminal_slot))?
+                .clone();
+            let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+            by_id.get(&id).cloned().ok_or(PtyError::NotFound(id))?
+        };
+        if !term.alive.load(Ordering::Acquire) {
+            return Err(PtyError::AlreadyExited(term.terminal_id.clone()));
+        }
+        let mut writer = term.writer.lock().unwrap_or_else(|e| e.into_inner());
+        writer.write_all(data)?;
+        writer.flush()?;
+        Ok(())
+    }
+
+    /// Updates a terminal's display title and returns `(terminal_slot, revision)`.
+    pub fn set_title(&self, terminal_id: &str, title: String) -> Result<(u32, u64), PtyError> {
+        let term = self.lookup(terminal_id)?;
+        *term.title.lock().unwrap_or_else(|e| e.into_inner()) = title.clone();
+        {
+            let mut vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+            vt.set_title(Some(title));
+        }
+        let revision = term.latest_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok((term.terminal_slot, revision))
+    }
+
+    /// Resizes a live PTY terminal and synchronizes its headless VT dimensions.
+    pub fn resize(&self, terminal_id: &str, cols: u16, rows: u16) -> Result<(), PtyError> {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        let term = self.lookup(terminal_id)?;
+        let master = term.master.lock().unwrap_or_else(|e| e.into_inner());
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| PtyError::Backend(e.to_string()))?;
+        *term.dims.lock().unwrap_or_else(|e| e.into_inner()) = (cols, rows);
+        {
+            let mut vt = term.vt.lock().unwrap_or_else(|e| e.into_inner());
+            vt.resize(cols, rows);
+        }
+        Ok(())
+    }
+
+    /// Terminates a single terminal's underlying process.
+    pub fn kill(&self, terminal_id: &str) -> Result<(), PtyError> {
+        let term = self.lookup(terminal_id)?;
+        if term.alive.load(Ordering::Acquire) {
+            let mut killer = term.killer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(err) = killer.kill() {
+                // On Windows, `portable-pty`'s ConPTY killer can return OS error 0 after succeeding.
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(0) {
+                    return Ok(());
+                }
+                return Err(PtyError::Backend(err.to_string()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Terminates all currently alive terminals during explicit worker shutdown.
+    pub fn kill_all(&self) {
+        let terms: Vec<Arc<ManagedTerminal>> = {
+            let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+            by_id.values().cloned().collect()
+        };
+        for term in terms {
+            if term.alive.load(Ordering::Acquire) {
+                let mut killer = term.killer.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = killer.kill();
+            }
+        }
+    }
+
+    fn lookup(&self, terminal_id: &str) -> Result<Arc<ManagedTerminal>, PtyError> {
+        let by_id = self.by_id.lock().unwrap_or_else(|e| e.into_inner());
+        by_id
+            .get(terminal_id)
+            .cloned()
+            .ok_or_else(|| PtyError::NotFound(terminal_id.to_owned()))
+    }
+}
+
+fn default_vt_factory() -> VtEngineFactory {
+    Arc::new(|cols, rows| Box::new(AlacrittyVtEngine::new(VtConfig::new(cols, rows))))
+}
+
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_owned())
+    }
+}

@@ -33,6 +33,7 @@ use crate::database::{DaemonDatabase, DatabaseError};
 use crate::directory_sync::{BackgroundVisibility, DirectorySyncService, SyncCollectionService};
 use crate::heartbeat::HeartbeatStore;
 use crate::provider_snapshots::ProviderSnapshotManager;
+use crate::tool_catalog::{ToolCatalogTokenRegistry, ToolFilter};
 
 /// Default `resumeOnStartup` setting (`false`).
 pub const DEFAULT_RESUME_ON_STARTUP: bool = false;
@@ -280,6 +281,8 @@ pub struct AgentManager {
     lanes: Mutex<HashMap<String, Arc<SessionLanes>>>,
     runtimes: Mutex<HashMap<String, LiveRuntime>>,
     pending_permissions: Arc<Mutex<HashMap<String, HashMap<String, PermissionRequest>>>>,
+    mcp_tokens: Arc<ToolCatalogTokenRegistry>,
+    mcp_endpoint_url: Mutex<Option<String>>,
     next_run_id: Mutex<u64>,
     events_tx: broadcast::Sender<AgentManagerEvent>,
 }
@@ -346,9 +349,39 @@ impl AgentManager {
             lanes: Mutex::new(HashMap::new()),
             runtimes: Mutex::new(HashMap::new()),
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_tokens: Arc::new(ToolCatalogTokenRegistry::new()),
+            mcp_endpoint_url: Mutex::new(None),
             next_run_id: Mutex::new(1),
             events_tx,
         })
+    }
+
+    /// Exposes the per-agent MCP token registry shared with `/_internal/mcp/agents`.
+    pub fn mcp_tokens(&self) -> &Arc<ToolCatalogTokenRegistry> {
+        &self.mcp_tokens
+    }
+
+    /// Sets the loopback `/_internal/mcp/agents` URL injected into non-native provider sessions.
+    pub fn set_mcp_endpoint_url(&self, url: impl Into<String>) {
+        *self
+            .mcp_endpoint_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(url.into());
+    }
+
+    /// Returns the configured loopback `/_internal/mcp/agents` URL, if any.
+    pub fn mcp_endpoint_url(&self) -> Option<String> {
+        self.mcp_endpoint_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn effective_legacy_options_provider(&self, provider_id: &str) -> String {
+        self.snapshots
+            .get_provider(provider_id)
+            .and_then(|p| p.parent_provider_id().map(ToOwned::to_owned))
+            .unwrap_or_else(|| provider_id.to_owned())
     }
 
     pub fn config(&self) -> &AgentManagerConfig {
@@ -445,7 +478,8 @@ impl AgentManager {
             let res: Result<AgentRunResult, AgentProviderError> = tokio::select! {
                 biased;
                 _ = run_cancel.cancelled() => {
-                    let _ = session.interrupt().await;
+                    // `interrupt_agent` already invoked `session.interrupt().await` once; do not
+                    // call it a second time here.
                     Ok(AgentRunResult {
                         turn_id: format!("turn_cancelled_{run_id}"),
                         status: AgentStatus::Idle,
@@ -511,7 +545,8 @@ impl AgentManager {
         self: &Arc<Self>,
         input: CreateAgentInput,
     ) -> Result<AgentRecord, AgentManagerError> {
-        let normalized_options = convert_legacy_options(&input.provider, &input.provider_options)?;
+        let legacy_provider = self.effective_legacy_options_provider(&input.provider);
+        let normalized_options = convert_legacy_options(&legacy_provider, &input.provider_options)?;
         let effective_policy = if let Some(ref parent_id) = input.parent_agent_id {
             let parent = self
                 .get_agent(parent_id)?
@@ -897,7 +932,8 @@ impl AgentManager {
             let mut record = self
                 .get_agent(agent_id)?
                 .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
-            let normalized = convert_legacy_options(&record.provider, &options)?;
+            let legacy_provider = self.effective_legacy_options_provider(&record.provider);
+            let normalized = convert_legacy_options(&legacy_provider, &options)?;
             if let Some(session) = self.live_session(agent_id) {
                 session.apply_options(normalized.clone()).await?;
             }
@@ -921,6 +957,9 @@ impl AgentManager {
     ) -> Result<(RewindResult, TimelineRetirement), AgentManagerError> {
         let session = self.ensure_runtime_session(agent_id).await?;
         let provider_res = session.rewind(retire_from_seq, scope).await?;
+        if let Some(persisted) = session.describe_persistence() {
+            let _ = self.save_persistence_handle(agent_id, &persisted);
+        }
         let retirement = self
             .timeline
             .rewind(&TimelineScope::root(agent_id), retire_from_seq)?;
@@ -1013,6 +1052,7 @@ impl AgentManager {
                 .get_agent(agent_id)?
                 .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
             self.stop_runtime(agent_id).await;
+            self.mcp_tokens.revoke_agent(agent_id);
             let now = now_iso();
             record.archived_at = Some(now.clone());
             record.status = AgentStatus::Closed;
@@ -1059,6 +1099,7 @@ impl AgentManager {
     pub async fn close_agent(self: &Arc<Self>, agent_id: &str) -> Result<(), AgentManagerError> {
         self.enqueue_lifecycle_mutation(agent_id, || async {
             self.stop_runtime(agent_id).await;
+            self.mcp_tokens.revoke_agent(agent_id);
             if let Some(mut record) = self.get_agent(agent_id)? {
                 record.status = AgentStatus::Closed;
                 record.updated_at = now_iso();
@@ -1378,6 +1419,31 @@ impl AgentManager {
             .snapshots
             .get_provider(&record.provider)
             .ok_or_else(|| AgentProviderError::Unavailable(record.provider.clone()))?;
+        let mcp_endpoint = if provider.supports_native_paseo_tools() {
+            // Native-tool providers MUST skip HTTP MCP injection and per-agent token issuance.
+            self.mcp_tokens.revoke_agent(&record.id);
+            None
+        } else {
+            let endpoint_url = self.mcp_endpoint_url();
+            let paseo_tools = record
+                .provider_options
+                .get("paseoTools")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            endpoint_url.and_then(|url| {
+                self.mcp_tokens.issue_for_agent(
+                    &record.id,
+                    false,
+                    ToolFilter {
+                        paseo_tools,
+                        internal: record.internal,
+                        allowed_groups: None,
+                    },
+                    record.tool_policy.clone(),
+                    &url,
+                )
+            })
+        };
         let config = AgentSessionConfig {
             agent_id: record.id.clone(),
             provider: record.provider.clone(),
@@ -1389,6 +1455,9 @@ impl AgentManager {
             tool_policy: record.tool_policy.clone(),
             background: record.background,
             internal: record.internal,
+            launch_wrap: provider.launch_wrap(),
+            credentials_dir: provider.credentials_dir().map(ToOwned::to_owned),
+            mcp_endpoint,
         };
         let session = match handle {
             Some(h) => provider.resume_session(h, config).await?,
@@ -1444,7 +1513,24 @@ impl AgentManager {
             .remove(agent_id);
         if let Some(rt) = removed {
             rt._pump_task.abort();
+            if let Some(persisted) = rt.session.describe_persistence() {
+                let _ = self.save_persistence_handle(agent_id, &persisted);
+            }
             rt.session.close().await;
+        }
+    }
+
+    fn persist_live_session_handle(&self, agent_id: &str) {
+        let session = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .map(|rt| Arc::clone(&rt.session));
+        if let Some(session) = session
+            && let Some(persisted) = session.describe_persistence()
+        {
+            let _ = self.save_persistence_handle(agent_id, &persisted);
         }
     }
 
@@ -1533,26 +1619,28 @@ impl AgentManager {
                 {
                     match record.tool_policy.evaluate(&request.tool_name) {
                         Ok(ToolPolicyDecision::Allow) => {
-                            let option_id = request
-                                .options
-                                .iter()
-                                .find(|o| o.kind.is_allow())
-                                .map(|o| o.option_id.clone());
-                            if let Some(session) = self.live_session(agent_id) {
-                                let pid = request.permission_id.clone();
-                                tokio::spawn(async move {
-                                    let _ = session
-                                        .respond_permission(PermissionResponse {
-                                            permission_id: pid,
-                                            option_id,
-                                            cancelled: false,
-                                            message: None,
-                                            answers: Vec::new(),
-                                        })
-                                        .await;
-                                });
+                            let mut allow_options =
+                                request.options.iter().filter(|o| o.kind.is_allow());
+                            let first_allow = allow_options.next();
+                            let has_multiple_allow = allow_options.next().is_some();
+                            if !has_multiple_allow && let Some(opt) = first_allow {
+                                let option_id = Some(opt.option_id.clone());
+                                if let Some(session) = self.live_session(agent_id) {
+                                    let pid = request.permission_id.clone();
+                                    tokio::spawn(async move {
+                                        let _ = session
+                                            .respond_permission(PermissionResponse {
+                                                permission_id: pid,
+                                                option_id,
+                                                cancelled: false,
+                                                message: None,
+                                                answers: Vec::new(),
+                                            })
+                                            .await;
+                                    });
+                                }
+                                return;
                             }
-                            return;
                         }
                         Ok(ToolPolicyDecision::Deny { message }) => {
                             if let Some(session) = self.live_session(agent_id) {
@@ -1678,6 +1766,7 @@ impl AgentManager {
                 });
             }
             AgentStreamEvent::TurnStarted { turn_id } => {
+                self.persist_live_session_handle(agent_id);
                 self.emit(AgentManagerEvent::AgentStream {
                     agent_id: agent_id.to_owned(),
                     payload: json!({ "kind": "turn_started", "turnId": turn_id }),
@@ -1689,6 +1778,7 @@ impl AgentManager {
                 retracted_steer_texts,
                 error,
             } => {
+                self.persist_live_session_handle(agent_id);
                 self.emit(AgentManagerEvent::AgentStream {
                     agent_id: agent_id.to_owned(),
                     payload: json!({

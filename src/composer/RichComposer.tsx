@@ -211,6 +211,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     );
 
   const sending = signal(false);
+  const refreshingCatalogs = signal(false);
   const errorMessage = signal<string | null>(null);
   const noticeMessage = signal<string | null>(null);
   const attachments = signal<ComposerAttachment[]>([]);
@@ -364,38 +365,55 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     }
   };
 
-  const fetchDaemonCatalogs = async () => {
+  const applyCatalogSnapshotResponse = (resp: unknown) => {
+    const parsed = parseProviderSnapshots(resp);
+    catalogs.set(parsed);
+    const current = options();
+    if (parsed.length > 0) {
+      const providerId =
+        current.provider && findProviderCatalog(parsed, current.provider)
+          ? current.provider
+          : props.initialProvider && findProviderCatalog(parsed, props.initialProvider)
+            ? props.initialProvider
+            : (parsed.find((p) => p.available)?.provider ?? parsed[0].provider);
+      const normalized = normalizeDraftOptions(parsed, {
+        ...current,
+        provider: providerId,
+      });
+      options.set(normalized);
+      draftStore.setOptions(currentDraftKey, normalized);
+    }
+    const activeSlash = session.suggestion("slash");
+    if (activeSlash?.active) {
+      refreshSlashItems(activeSlash.query ?? "");
+    }
+  };
+
+  const fetchDaemonCatalogs = async (forceRefresh = false) => {
     const api = props.getApi?.();
     if (!api || disposed) return;
+    if (forceRefresh && refreshingCatalogs()) return;
+    if (forceRefresh) refreshingCatalogs.set(true);
     try {
-      const resp = await api.rawRpc(
-        {
-          type: "get_providers_snapshot_request",
-          cwd: props.cwd ?? undefined,
-        },
-        true,
-        10_000,
-      );
+      const resp = forceRefresh
+        ? await api.refreshProvidersSnapshot(props.cwd ?? null, null)
+        : await api.getProvidersSnapshot(props.cwd ?? null, null, null);
       if (disposed) return;
-      const parsed = parseProviderSnapshots(resp);
-      catalogs.set(parsed);
-      const current = options();
-      if (parsed.length > 0) {
-        const providerId =
-          current.provider && findProviderCatalog(parsed, current.provider)
-            ? current.provider
-            : props.initialProvider && findProviderCatalog(parsed, props.initialProvider)
-              ? props.initialProvider
-              : parsed[0].provider;
-        const normalized = normalizeDraftOptions(parsed, {
-          ...current,
-          provider: providerId,
-        });
-        options.set(normalized);
-        draftStore.setOptions(currentDraftKey, normalized);
+      applyCatalogSnapshotResponse(resp);
+      if (forceRefresh) {
+        noticeMessage.set(t("shell.providers.snapshotRefreshed"));
       }
-    } catch {
-      // Leave catalogs empty when daemon is unreachable (never invent fake local models).
+    } catch (err) {
+      if (forceRefresh && !disposed) {
+        errorMessage.set(
+          t("composerDeep.controlsRefreshError", { error: String(err) }),
+        );
+      }
+      // Leave catalogs unchanged when initial load fails (never invent fake local models).
+    } finally {
+      if (forceRefresh && !disposed) {
+        refreshingCatalogs.set(false);
+      }
     }
   };
 
@@ -1393,8 +1411,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
           catalogs={catalogs()}
           selection={options()}
           disabled={!props.connected || sending()}
+          refreshing={refreshingCatalogs()}
           onChangeSelection={handleOptionsChange}
-          onRefreshCatalogs={() => void fetchDaemonCatalogs()}
+          onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
           onNotice={(msg) => noticeMessage.set(msg)}
         />
         <Text testID="composer-key-hint" class="text-xs text-muted-foreground">

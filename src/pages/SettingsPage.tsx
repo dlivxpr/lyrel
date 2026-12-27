@@ -7,6 +7,8 @@ import {
   hostsMirror,
   refreshDirectoryMirror,
 } from "../components/directory_state";
+import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
+import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import {
   Button,
   Field,
@@ -28,6 +30,8 @@ export function SettingsPage(): JSX.Element {
   const deepLinkInput = signal("");
   const deepLinkError = signal<string | null>(null);
   const busy = signal(false);
+  const archivedOpen = signal(false);
+  const activeHostId = () => hostsMirror().find((h) => h.state === "connected")?.hostId ?? null;
 
   const handleAddHost = async () => {
     const url = hostUrl().trim();
@@ -256,6 +260,28 @@ export function SettingsPage(): JSX.Element {
           </View>
         </Surface>
 
+        <ProvidersSettingsSection />
+
+        <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
+          <View class="gap-1">
+            <Text role="header" class="text-sm font-semibold text-foreground">
+              {t("shell.archive.dialogTitle")}
+            </Text>
+            <Text class="text-xs text-muted-foreground">
+              {t("shell.archive.dialogDesc")}
+            </Text>
+          </View>
+          <Button
+            testID="settings-open-archived-btn"
+            variant="outline"
+            size="sm"
+            disabled={!activeHostId()}
+            onPress={() => archivedOpen.set(true)}
+          >
+            {t("shell.archive.buttonLabel")}
+          </Button>
+        </Surface>
+
         <Surface variant="card" class="gap-3 p-4">
           <Text role="header" class="text-sm font-semibold text-foreground">
             {t("shell.settings.deepLinkHeading")}
@@ -305,6 +331,13 @@ export function SettingsPage(): JSX.Element {
           </Button>
         </Surface>
       </View>
+
+      <ArchivedWorkspacesDialog
+        open={archivedOpen()}
+        hostId={activeHostId()}
+        onOpenChange={(open) => archivedOpen.set(open)}
+        onRestored={() => void refreshDirectoryMirror()}
+      />
     </Scroll>
   );
 }

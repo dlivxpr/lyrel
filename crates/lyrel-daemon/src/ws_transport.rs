@@ -12,6 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use lyrel_protocol::binary::file_transfer::{
     FileTransferFrame, FileTransferOpcode, decode_file_transfer_frame,
 };
+use lyrel_protocol::binary::terminal::TerminalStreamOpcode;
 use lyrel_protocol::capabilities::{
     ClientCapabilities, NegotiatedSessionCaps, ServerFeatures, SessionCapsBinding, SourceSocketId,
     SubscriptionOwnership, TransportLocality,
@@ -58,9 +59,19 @@ use crate::receipts::{
     CreationKind, CreationPhase, CreationSnapshot, now_epoch_ms as receipt_now_ms,
 };
 use crate::workspaces::WorkspaceRecord;
+use crate::worktrees::{
+    BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, archive_workspace_safe,
+    create_workspace, discover_worktrees, inspect_archive, inspect_workspace_recovery,
+    restore_workspace_recovery,
+};
 use crate::ws_agent_rpc::{
     handle_agents_timeline_message, handle_providers_usage_message, spawn_agent_event_forwarder,
-    try_handle_lyrel_heartbeat_extension, try_handle_lyrel_queue_extension,
+    try_handle_lyrel_heartbeat_extension, try_handle_lyrel_provider_instance_extension,
+    try_handle_lyrel_queue_extension,
+};
+use crate::ws_terminal_rpc::{
+    TerminalWsState, handle_binary_terminal_frame, handle_terminals_message,
+    spawn_terminal_event_forwarder, try_handle_lyrel_terminal_extension,
 };
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -253,6 +264,12 @@ pub fn default_server_features() -> ServerFeatures {
         owned_subscriptions: Some(true),
         binary_chunking_v1: Some(true),
         frame_codecs: Some(vec![FRAME_CODEC_DEFLATE_RAW.to_owned()]),
+        terminal_collection: Some(true),
+        workspace_terminals: Some(true),
+        terminals_survive_restart: Some(true),
+        terminal_restore_modes: Some(true),
+        terminal_input_mode_replay: Some(true),
+        terminal_size_ownership: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -392,6 +409,8 @@ pub async fn handle_ws_connection(
     let mut close_code: Option<(u16, String)> = None;
     let mut active_session_token: Option<ActiveSessionToken> = None;
     let mut event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
+    let mut terminal_event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
+    let mut terminal_ws_state: Option<Arc<TerminalWsState>> = None;
 
     loop {
         let eviction_token = active_session_token.as_ref().map(|t| t.cancel.clone());
@@ -461,6 +480,8 @@ pub async fn handle_ws_connection(
                         &mut file_transfer_session,
                         &mut active_session_token,
                         &mut event_forwarder,
+                        &mut terminal_event_forwarder,
+                        &mut terminal_ws_state,
                         transport_kind,
                     )
                     .await
@@ -486,6 +507,8 @@ pub async fn handle_ws_connection(
                     &mut file_transfer_session,
                     &mut active_session_token,
                     &mut event_forwarder,
+                    &mut terminal_event_forwarder,
+                    &mut terminal_ws_state,
                     transport_kind,
                 )
                 .await
@@ -504,6 +527,10 @@ pub async fn handle_ws_connection(
     if let Some(fwd) = event_forwarder {
         fwd.abort();
     }
+    if let Some(tfwd) = terminal_event_forwarder {
+        tfwd.abort();
+    }
+    state.terminals.detach_source(source_id.get());
     state.delivery.detach(source_id);
     if let Some(tok) = active_session_token {
         state.active_sessions.unregister(tok.session_id);
@@ -542,6 +569,8 @@ async fn process_single_frame(
     file_transfer_session: &mut FileTransferSession,
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
     transport_kind: AccessTransport,
 ) -> Result<(), FrameOutcome> {
     // Any inbound frame renews an already-claimed physical lease (does not claim unclaimed lease).
@@ -603,6 +632,8 @@ async fn process_single_frame(
                 handshake,
                 active_session_token,
                 event_forwarder,
+                terminal_event_forwarder,
+                terminal_ws_state,
                 transport_kind,
             )
             .await
@@ -617,17 +648,21 @@ async fn process_single_frame(
                     ));
                 }
             };
-            if let Some(&first) = bin.first()
-                && FileTransferOpcode::from_byte(first).is_some()
-            {
-                handle_binary_file_transfer(
-                    bin,
-                    authz,
-                    authz_service,
-                    state,
-                    sender,
-                    file_transfer_session,
-                );
+            if let Some(&first) = bin.first() {
+                if TerminalStreamOpcode::from_byte(first).is_some() {
+                    if let Some(tws) = terminal_ws_state.as_ref() {
+                        handle_binary_terminal_frame(bin, authz, authz_service, tws, state, sender);
+                    }
+                } else if FileTransferOpcode::from_byte(first).is_some() {
+                    handle_binary_file_transfer(
+                        bin,
+                        authz,
+                        authz_service,
+                        state,
+                        sender,
+                        file_transfer_session,
+                    );
+                }
             }
             Ok(())
         }
@@ -646,6 +681,8 @@ async fn handle_text_envelope(
     handshake: &mut HandshakeState,
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
     transport_kind: AccessTransport,
 ) -> Result<(), FrameOutcome> {
     let envelope = decode_inbound_envelope(text).map_err(|err| {
@@ -757,6 +794,8 @@ async fn handle_text_envelope(
                 handshake,
                 active_session_token,
                 event_forwarder,
+                terminal_event_forwarder,
+                terminal_ws_state,
             )
             .await
         }
@@ -792,6 +831,8 @@ async fn handle_text_envelope(
                 handshake,
                 active_session_token,
                 event_forwarder,
+                terminal_event_forwarder,
+                terminal_ws_state,
             )
             .await
         }
@@ -814,6 +855,7 @@ async fn handle_text_envelope(
                 authz_service,
                 state,
                 sender,
+                terminal_ws_state.as_ref(),
                 &message,
             );
             Ok(())
@@ -833,6 +875,8 @@ async fn finalize_admission(
     handshake: &mut HandshakeState,
     active_session_token: &mut Option<ActiveSessionToken>,
     event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    terminal_ws_state: &mut Option<Arc<TerminalWsState>>,
 ) -> Result<(), FrameOutcome> {
     match state
         .access
@@ -890,6 +934,21 @@ async fn finalize_admission(
                     token.cancel.clone(),
                 ));
             }
+            let tws = Arc::new(TerminalWsState::new(source_id, caps.terminal_replay_mode()));
+            if terminal_event_forwarder.is_none()
+                && authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
+                    &crate::authorization::ResourceTarget::Global,
+                )
+            {
+                *terminal_event_forwarder = Some(spawn_terminal_event_forwarder(
+                    Arc::clone(state),
+                    Arc::clone(&tws),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
+            *terminal_ws_state = Some(tws);
 
             *handshake = HandshakeState::Admitted { caps, authz };
             Ok(())
@@ -929,6 +988,7 @@ fn send_server_info(
     send_session_outbound(sender, &msg);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_session_message(
     source_id: SourceId,
     ownership: SubscriptionOwnership,
@@ -936,6 +996,7 @@ fn handle_session_message(
     authz_service: &AuthorizationService,
     state: &Arc<SharedDaemonState>,
     sender: &OutboundSender,
+    terminal_ws_state: Option<&Arc<TerminalWsState>>,
     raw_msg: &serde_json::value::RawValue,
 ) {
     let server_received_at = now_epoch_ms();
@@ -950,6 +1011,12 @@ fn handle_session_message(
         return;
     }
     if try_handle_lyrel_queue_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_provider_instance_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_terminal_extension(&parsed_json, authz, state, sender) {
         return;
     }
     let request_id = parsed_json
@@ -1084,20 +1151,9 @@ fn handle_session_message(
         SessionInboundMessage::Workspaces(inner) => {
             handle_workspaces_message(*inner, state, sender);
         }
-        SessionInboundMessage::CheckoutForge(inner) => match *inner {
-            CheckoutForgeInbound::DirectorySuggestionsRequest(req) => {
-                handle_directory_suggestions(req.request_id, &req.extra, state, sender);
-            }
-            other => {
-                send_rpc_error(
-                    sender,
-                    request_id.as_deref().unwrap_or(""),
-                    Some(other.wire_type()),
-                    "not_implemented",
-                    "Operation not implemented in Slice 1 transport layer",
-                );
-            }
-        },
+        SessionInboundMessage::CheckoutForge(inner) => {
+            handle_checkout_forge_message(*inner, state, sender);
+        }
         SessionInboundMessage::Fs(inner) => {
             handle_fs_message(*inner, state, sender);
         }
@@ -1116,6 +1172,19 @@ fn handle_session_message(
         }
         SessionInboundMessage::ProvidersUsage(inner) => {
             handle_providers_usage_message(*inner, state, sender);
+        }
+        SessionInboundMessage::Terminals(inner) => {
+            if let Some(tws) = terminal_ws_state {
+                handle_terminals_message(*inner, &parsed_json, tws, state, sender);
+            } else {
+                send_rpc_error(
+                    sender,
+                    request_id.as_deref().unwrap_or(""),
+                    Some(inner.wire_type()),
+                    "internal_error",
+                    "Terminal session state not initialized",
+                );
+            }
         }
         other => {
             send_rpc_error(
@@ -1351,6 +1420,114 @@ fn handle_projects_message(
                 ),
             }
         }
+        ProjectsInbound::ReadProjectConfigRequest(req) => {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let req_id = req.request_id;
+                let repo_root_str = req.repo_root;
+                let repo_for_task = repo_root_str.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::project_config::read_project_config(std::path::Path::new(&repo_for_task))
+                })
+                .await;
+                match res {
+                    Ok(Ok(loaded)) => {
+                        let payload =
+                            lyrel_protocol::session::projects::ReadProjectConfigPayload::Ok {
+                                request_id: req_id,
+                                repo_root: repo_root_str,
+                                ok: true,
+                                config: Box::new(loaded.config),
+                                revision: loaded.revision,
+                                has_uncommitted_worktree_setup_changes: Some(
+                                    loaded.has_uncommitted_worktree_setup_changes,
+                                ),
+                            };
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ReadProjectConfigResponse { payload },
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        let payload =
+                            lyrel_protocol::session::projects::ReadProjectConfigPayload::Err {
+                                request_id: req_id,
+                                repo_root: repo_root_str,
+                                ok: false,
+                                error,
+                            };
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ReadProjectConfigResponse { payload },
+                        );
+                    }
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &req_id,
+                        Some("project.config.read.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProjectsInbound::WriteProjectConfigRequest(req) => {
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let req_id = req.request_id;
+                let repo_root_str = req.repo_root;
+                let repo_for_task = repo_root_str.clone();
+                let config = req.config;
+                let expected_revision = req.expected_revision;
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::project_config::write_project_config(
+                        std::path::Path::new(&repo_for_task),
+                        &config,
+                        expected_revision.as_ref(),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(saved)) => {
+                        let payload =
+                            lyrel_protocol::session::projects::WriteProjectConfigPayload::Ok {
+                                request_id: req_id,
+                                repo_root: repo_root_str,
+                                ok: true,
+                                config: Box::new(saved.config),
+                                revision: saved.revision,
+                                has_uncommitted_worktree_setup_changes: Some(
+                                    saved.has_uncommitted_worktree_setup_changes,
+                                ),
+                            };
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::WriteProjectConfigResponse { payload },
+                        );
+                    }
+                    Ok(Err(error)) => {
+                        let payload =
+                            lyrel_protocol::session::projects::WriteProjectConfigPayload::Err {
+                                request_id: req_id,
+                                repo_root: repo_root_str,
+                                ok: false,
+                                error,
+                            };
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::WriteProjectConfigResponse { payload },
+                        );
+                    }
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &req_id,
+                        Some("project.config.write.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
         other => {
             send_rpc_error(
                 sender,
@@ -1370,20 +1547,18 @@ fn handle_workspaces_message(
 ) {
     match msg {
         WorkspacesInbound::WorkspaceCreateRequest(req) => {
-            let cwd_opt = req
-                .source
-                .get("cwd")
-                .or_else(|| req.source.get("path"))
-                .and_then(Value::as_str);
-            let Some(cwd) = cwd_opt else {
-                send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("workspace.create.request"),
-                    "invalid_directory",
-                    "workspace source.cwd is required",
-                );
-                return;
+            let isolation = match parse_workspace_isolation(&req.source) {
+                Ok(iso) => iso,
+                Err((code, msg)) => {
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("workspace.create.request"),
+                        code,
+                        &msg,
+                    );
+                    return;
+                }
             };
             let project_id = req
                 .source
@@ -1455,61 +1630,100 @@ fn handle_workspaces_message(
                 .as_ref()
                 .and_then(|a| a.snapshot.resource_id.clone())
                 .unwrap_or(desired_id);
-            match state.workspaces.create_directory_workspace_with_id(
-                Some(target_id),
-                project_id,
-                std::path::Path::new(cwd),
-                req.title,
-                background,
-                internal,
-            ) {
-                Ok(ws) => {
-                    if let Some(adm) = admission {
-                        let _ = state.creation_receipts.complete(
-                            &adm.identity,
-                            CreationSnapshot {
-                                kind: CreationKind::Workspace,
-                                phase: CreationPhase::Completed,
-                                resource_id: Some(ws.workspace_id.clone()),
-                                error_code: None,
-                                error_message: None,
-                            },
-                            receipt_now_ms(),
-                        );
-                    }
-                    send_session_json(
-                        sender,
-                        &WorkspacesOutbound::WorkspaceCreateResponse {
-                            payload: json!({
-                                "requestId": req.request_id,
-                                "workspace": ws,
-                            }),
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let title = req.title;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    create_workspace(
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
+                        CreateWorkspaceOptions {
+                            explicit_id: Some(target_id),
+                            project_id,
+                            isolation,
+                            title,
+                            background,
+                            internal,
                         },
-                    );
-                }
-                Err(err) => {
-                    if let Some(adm) = admission {
-                        let _ = state.creation_receipts.complete(
-                            &adm.identity,
-                            CreationSnapshot {
-                                kind: CreationKind::Workspace,
-                                phase: CreationPhase::Failed,
-                                resource_id: None,
-                                error_code: Some(err.code().to_owned()),
-                                error_message: Some(err.to_string()),
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if let Some(adm) = admission {
+                            let _ = state.creation_receipts.complete(
+                                &adm.identity,
+                                CreationSnapshot {
+                                    kind: CreationKind::Workspace,
+                                    phase: CreationPhase::Completed,
+                                    resource_id: Some(outcome.workspace.workspace_id.clone()),
+                                    error_code: None,
+                                    error_message: None,
+                                },
+                                receipt_now_ms(),
+                            );
+                        }
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::WorkspaceCreateResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": outcome.workspace,
+                                    "worktreeInclude": outcome.worktree_include,
+                                    "setupResults": outcome.setup_results,
+                                }),
                             },
-                            receipt_now_ms(),
                         );
                     }
-                    send_rpc_error(
-                        sender,
-                        &req.request_id,
-                        Some("workspace.create.request"),
-                        err.code(),
-                        &err.to_string(),
-                    );
+                    Ok(Err(err)) => {
+                        if let Some(adm) = admission {
+                            let _ = state.creation_receipts.complete(
+                                &adm.identity,
+                                CreationSnapshot {
+                                    kind: CreationKind::Workspace,
+                                    phase: CreationPhase::Failed,
+                                    resource_id: None,
+                                    error_code: Some(err.code().to_owned()),
+                                    error_message: Some(err.to_string()),
+                                },
+                                receipt_now_ms(),
+                            );
+                        }
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("workspace.create.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                    Err(join_err) => {
+                        if let Some(adm) = admission {
+                            let _ = state.creation_receipts.complete(
+                                &adm.identity,
+                                CreationSnapshot {
+                                    kind: CreationKind::Workspace,
+                                    phase: CreationPhase::Failed,
+                                    resource_id: None,
+                                    error_code: Some("internal_error".to_owned()),
+                                    error_message: Some(join_err.to_string()),
+                                },
+                                receipt_now_ms(),
+                            );
+                        }
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("workspace.create.request"),
+                            "internal_error",
+                            &join_err.to_string(),
+                        );
+                    }
                 }
-            }
+            });
         }
         WorkspacesInbound::FetchWorkspacesRequest(req) => {
             let include_bg = req.include_background.unwrap_or(false);
@@ -1585,52 +1799,253 @@ fn handle_workspaces_message(
             }
         }
         WorkspacesInbound::ArchiveWorkspaceRequest(req) => {
-            match state.workspaces.archive(&req.workspace_id) {
-                Ok(ws) => {
-                    if let Some(val) = workspace_sync_value(ws.clone())
-                        && let Ok(mut archive) = state.workspace_archive_sync.lock()
-                    {
-                        archive.replace(val);
+            let force = req.force.unwrap_or(false);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    archive_workspace_safe(
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
+                        &workspace_id,
+                        force,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if let Some(val) = workspace_sync_value(outcome.workspace.clone())
+                            && let Ok(mut archive) = state.workspace_archive_sync.lock()
+                        {
+                            archive.replace(val);
+                        }
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::ArchiveWorkspaceResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": outcome.workspace,
+                                    "directoryRemoved": outcome.directory_removed,
+                                    "directoryLeftBehind": outcome.directory_left_behind,
+                                    "leftBehindReason": outcome.left_behind_reason,
+                                    "keptRef": outcome.kept_ref,
+                                    "teardownResults": outcome.teardown_results,
+                                }),
+                            },
+                        );
                     }
-                    send_session_json(
-                        sender,
-                        &WorkspacesOutbound::ArchiveWorkspaceResponse {
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("archive_workspace_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("archive_workspace_request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceArchiveInspectRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_ids = req.workspace_ids;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    inspect_archive(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
+                        &workspace_ids,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(entries)) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceArchiveInspectResponse {
                             payload: json!({
-                                "requestId": req.request_id,
-                                "workspace": ws,
+                                "requestId": request_id,
+                                "entries": entries,
                             }),
                         },
-                    );
+                    ),
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.archive.inspect.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.archive.inspect.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
                 }
-                Err(err) => send_rpc_error(
-                    sender,
-                    &req.request_id,
-                    Some("archive_workspace_request"),
-                    err.code(),
-                    &err.to_string(),
-                ),
-            }
+            });
         }
         WorkspacesInbound::WorkspaceArchiveUndoRequest(req) => {
-            match state.workspaces.unarchive(&req.workspace_id) {
-                Ok(ws) => {
-                    if let Ok(mut archive) = state.workspace_archive_sync.lock() {
-                        archive.remove_with_update(&ws.workspace_id, None);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    restore_workspace_recovery(
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
+                        &workspace_id,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(ws)) => {
+                        if let Ok(mut archive) = state.workspace_archive_sync.lock() {
+                            archive.remove_with_update(&ws.workspace_id, None);
+                        }
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::WorkspaceArchiveUndoResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": ws,
+                                }),
+                            },
+                        );
                     }
-                    send_session_json(
-                        sender,
-                        &WorkspacesOutbound::WorkspaceArchiveUndoResponse {
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.archive.undo.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.archive.undo.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceRecoveryInspectRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    inspect_workspace_recovery(&state.workspaces, &workspace_id)
+                })
+                .await;
+                match res {
+                    Ok(Ok(info)) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceRecoveryInspectResponse {
                             payload: json!({
-                                "requestId": req.request_id,
-                                "workspace": ws,
+                                "requestId": request_id,
+                                "recovery": info,
                             }),
                         },
-                    );
+                    ),
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.recovery.inspect.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.recovery.inspect.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
                 }
+            });
+        }
+        WorkspacesInbound::WorkspaceRecoveryRestoreRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    restore_workspace_recovery(
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
+                        &workspace_id,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(ws)) => {
+                        if let Ok(mut archive) = state.workspace_archive_sync.lock() {
+                            archive.remove_with_update(&ws.workspace_id, None);
+                        }
+                        send_session_json(
+                            &sender,
+                            &WorkspacesOutbound::WorkspaceRecoveryRestoreResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": ws,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.recovery.restore.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.recovery.restore.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        WorkspacesInbound::WorkspaceBaseBranchSetRequest(req) => {
+            let base = req.base_ref;
+            match state.workspaces.update_record(&req.workspace_id, move |r| {
+                r.base_ref = Some(base);
+                r.updated_at =
+                    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+            }) {
+                Ok(ws) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceBaseBranchSetResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "workspace": ws,
+                        }),
+                    },
+                ),
                 Err(err) => send_rpc_error(
                     sender,
                     &req.request_id,
-                    Some("workspace.archive.undo.request"),
+                    Some("workspace.base_branch.set.request"),
                     err.code(),
                     &err.to_string(),
                 ),
@@ -1827,6 +2242,486 @@ fn handle_workspaces_message(
                 "Operation not implemented in Slice 1 transport layer",
             );
         }
+    }
+}
+
+fn parse_workspace_isolation(source: &Value) -> Result<WorkspaceIsolation, (&'static str, String)> {
+    let isolation = source
+        .get("isolation")
+        .or_else(|| source.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("project_directory");
+
+    match isolation {
+        "project_directory" | "directory" | "local" => {
+            let cwd = source
+                .get("cwd")
+                .or_else(|| source.get("path"))
+                .and_then(Value::as_str)
+                .ok_or((
+                    "invalid_directory",
+                    "workspace source.cwd is required".to_owned(),
+                ))?;
+            Ok(WorkspaceIsolation::ProjectDirectory {
+                cwd: std::path::PathBuf::from(cwd),
+            })
+        }
+        "new_worktree" => {
+            let repo_root = source
+                .get("repoRoot")
+                .or_else(|| source.get("cwd"))
+                .or_else(|| source.get("path"))
+                .and_then(Value::as_str)
+                .ok_or((
+                    "invalid_directory",
+                    "source.repoRoot is required for new_worktree".to_owned(),
+                ))?;
+            let base_ref = source
+                .get("baseRef")
+                .or_else(|| source.get("baseBranch"))
+                .and_then(Value::as_str)
+                .unwrap_or("HEAD")
+                .to_owned();
+            let branch_action = match source
+                .get("branchAction")
+                .and_then(Value::as_str)
+                .unwrap_or("branch_off")
+            {
+                "check_out" | "checkout" => BranchAction::CheckOut,
+                _ => BranchAction::BranchOff,
+            };
+            let branch_name = source
+                .get("branchName")
+                .or_else(|| source.get("branch"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            Ok(WorkspaceIsolation::NewWorktree {
+                repo_root: std::path::PathBuf::from(repo_root),
+                base_ref,
+                branch_action,
+                branch_name,
+            })
+        }
+        "existing_worktree" | "worktree" => {
+            let path = source
+                .get("worktreePath")
+                .or_else(|| source.get("path"))
+                .or_else(|| source.get("cwd"))
+                .and_then(Value::as_str)
+                .ok_or((
+                    "invalid_directory",
+                    "source.path is required for existing_worktree".to_owned(),
+                ))?;
+            let repo_root = source
+                .get("repoRoot")
+                .and_then(Value::as_str)
+                .map(std::path::PathBuf::from);
+            Ok(WorkspaceIsolation::ExistingWorktree {
+                worktree_path: std::path::PathBuf::from(path),
+                repo_root,
+            })
+        }
+        other => Err((
+            "invalid_isolation",
+            format!("unsupported workspace isolation: {other}"),
+        )),
+    }
+}
+
+fn handle_checkout_forge_message(
+    msg: CheckoutForgeInbound,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) {
+    match msg {
+        CheckoutForgeInbound::DirectorySuggestionsRequest(req) => {
+            handle_directory_suggestions(req.request_id, &req.extra, state, sender);
+        }
+        CheckoutForgeInbound::CheckoutWorktreesListRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let cwd = req.cwd;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    discover_worktrees(state.file_guard.lyrel_home(), std::path::Path::new(&cwd))
+                })
+                .await;
+                match res {
+                    Ok(Ok(worktrees)) => send_session_json(
+                        &sender,
+                        &CheckoutForgeOutbound::CheckoutWorktreesListResponse {
+                            payload: json!({
+                                "requestId": request_id,
+                                "worktrees": worktrees,
+                            }),
+                        },
+                    ),
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("checkout.worktrees.list.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("checkout.worktrees.list.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        CheckoutForgeInbound::PaseoWorktreeListRequest(req) => {
+            let Some(cwd) = req
+                .extra
+                .get("repoRoot")
+                .or_else(|| req.extra.get("cwd"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+            else {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("paseo_worktree_list_request"),
+                    "invalid_directory",
+                    "cwd or repoRoot is required",
+                );
+                return;
+            };
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    discover_worktrees(state.file_guard.lyrel_home(), std::path::Path::new(&cwd))
+                })
+                .await;
+                match res {
+                    Ok(Ok(all)) => {
+                        let managed: Vec<_> = all.into_iter().filter(|w| w.managed).collect();
+                        send_session_json(
+                            &sender,
+                            &CheckoutForgeOutbound::PaseoWorktreeListResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "worktrees": managed,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("paseo_worktree_list_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("paseo_worktree_list_request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        CheckoutForgeInbound::CreatePaseoWorktreeRequest(req) => {
+            let mut source_obj = serde_json::Map::new();
+            for (k, v) in &req.extra {
+                source_obj.insert(k.clone(), v.clone());
+            }
+            source_obj
+                .entry("isolation".to_owned())
+                .or_insert_with(|| json!("new_worktree"));
+            let isolation = match parse_workspace_isolation(&Value::Object(source_obj)) {
+                Ok(i) => i,
+                Err((code, message)) => {
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("create_paseo_worktree_request"),
+                        code,
+                        &message,
+                    );
+                    return;
+                }
+            };
+            let project_id = req
+                .extra
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let title = req
+                .extra
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || {
+                    create_workspace(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
+                        CreateWorkspaceOptions {
+                            explicit_id: None,
+                            project_id,
+                            isolation,
+                            title,
+                            background: false,
+                            internal: false,
+                        },
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(outcome)) => send_session_json(
+                        &sender,
+                        &CheckoutForgeOutbound::CreatePaseoWorktreeResponse {
+                            payload: json!({
+                                "requestId": request_id,
+                                "workspace": outcome.workspace,
+                                "worktreeInclude": outcome.worktree_include,
+                                "setupResults": outcome.setup_results,
+                            }),
+                        },
+                    ),
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("create_paseo_worktree_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("create_paseo_worktree_request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        CheckoutForgeInbound::PaseoWorktreeArchiveRequest(req) => {
+            let Some(workspace_id) = req.extra.get("workspaceId").and_then(Value::as_str) else {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("paseo_worktree_archive_request"),
+                    "workspace_not_found",
+                    "workspaceId is required",
+                );
+                return;
+            };
+            let force = req
+                .extra
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = workspace_id.to_owned();
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || {
+                    archive_workspace_safe(
+                        state_blocking.file_guard.lyrel_home(),
+                        &state_blocking.workspaces,
+                        &workspace_id,
+                        force,
+                    )
+                })
+                .await;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        if let Some(val) = workspace_sync_value(outcome.workspace.clone())
+                            && let Ok(mut archive) = state.workspace_archive_sync.lock()
+                        {
+                            archive.replace(val);
+                        }
+                        send_session_json(
+                            &sender,
+                            &CheckoutForgeOutbound::PaseoWorktreeArchiveResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "workspace": outcome.workspace,
+                                    "directoryRemoved": outcome.directory_removed,
+                                    "directoryLeftBehind": outcome.directory_left_behind,
+                                    "leftBehindReason": outcome.left_behind_reason,
+                                    "keptRef": outcome.kept_ref,
+                                    "teardownResults": outcome.teardown_results,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("paseo_worktree_archive_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("paseo_worktree_archive_request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        CheckoutForgeInbound::BranchSuggestionsRequest(req) => {
+            let Some(cwd) = req
+                .extra
+                .get("cwd")
+                .or_else(|| req.extra.get("repoRoot"))
+                .and_then(Value::as_str)
+            else {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("branch_suggestions_request"),
+                    "invalid_directory",
+                    "cwd is required",
+                );
+                return;
+            };
+            let query = req
+                .extra
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match crate::git_cli::list_branches(std::path::Path::new(cwd)) {
+                Ok(branches) => {
+                    let filtered: Vec<String> = if query.is_empty() {
+                        branches
+                    } else {
+                        branches
+                            .into_iter()
+                            .filter(|b| b.to_ascii_lowercase().contains(&query))
+                            .collect()
+                    };
+                    send_session_json(
+                        sender,
+                        &CheckoutForgeOutbound::BranchSuggestionsResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "branches": filtered,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("branch_suggestions_request"),
+                    "git_error",
+                    &err.to_string(),
+                ),
+            }
+        }
+        CheckoutForgeInbound::ValidateBranchRequest(req) => {
+            let Some(cwd) = req
+                .extra
+                .get("cwd")
+                .or_else(|| req.extra.get("repoRoot"))
+                .and_then(Value::as_str)
+            else {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("validate_branch_request"),
+                    "invalid_directory",
+                    "cwd is required",
+                );
+                return;
+            };
+            let name = req
+                .extra
+                .get("branch")
+                .or_else(|| req.extra.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match crate::git_cli::validate_branch_name(std::path::Path::new(cwd), name) {
+                Ok(valid) => send_session_json(
+                    sender,
+                    &CheckoutForgeOutbound::ValidateBranchResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "branch": name,
+                            "valid": valid,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("validate_branch_request"),
+                    "git_error",
+                    &err.to_string(),
+                ),
+            }
+        }
+        other => {
+            send_rpc_error(
+                sender,
+                &other_request_id(&other),
+                Some(other.wire_type()),
+                "not_implemented",
+                "Operation not implemented in Slice 2 worktree layer",
+            );
+        }
+    }
+}
+
+fn other_request_id(msg: &CheckoutForgeInbound) -> String {
+    match msg {
+        CheckoutForgeInbound::DiffSubscribeRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutStatusRequest(r)
+        | CheckoutForgeInbound::CheckoutPullRequest(r)
+        | CheckoutForgeInbound::CheckoutPushRequest(r)
+        | CheckoutForgeInbound::CheckoutRefreshRequest(r)
+        | CheckoutForgeInbound::CheckoutCommitsListRequest(r)
+        | CheckoutForgeInbound::CheckoutWorktreesListRequest(r)
+        | CheckoutForgeInbound::CheckoutPrStatusRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutDiffGetRequest(r)
+        | CheckoutForgeInbound::SubscribeCheckoutDiffRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutCommitRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutDiscardChangesRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutSwitchBranchRequest(r)
+        | CheckoutForgeInbound::CheckoutRenameBranchRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::CheckoutMergeRequest(r)
+        | CheckoutForgeInbound::CheckoutMergeFromBaseRequest(r)
+        | CheckoutForgeInbound::CheckoutPrCreateRequest(r)
+        | CheckoutForgeInbound::CheckoutPrMergeRequest(r)
+        | CheckoutForgeInbound::CheckoutForgeSetAutoMergeRequest(r)
+        | CheckoutForgeInbound::CheckoutGithubSetAutoMergeRequest(r)
+        | CheckoutForgeInbound::CheckoutCommitFileDiffRequest(r)
+        | CheckoutForgeInbound::CheckoutForgeGetCheckDetailsRequest(r)
+        | CheckoutForgeInbound::CheckoutGithubGetCheckDetailsRequest(r)
+        | CheckoutForgeInbound::PullRequestTimelineRequest(r)
+        | CheckoutForgeInbound::StashSaveRequest(r)
+        | CheckoutForgeInbound::StashPopRequest(r)
+        | CheckoutForgeInbound::StashListRequest(r)
+        | CheckoutForgeInbound::ValidateBranchRequest(r)
+        | CheckoutForgeInbound::BranchSuggestionsRequest(r)
+        | CheckoutForgeInbound::ForgeSearchRequest(r)
+        | CheckoutForgeInbound::GithubSearchRequest(r)
+        | CheckoutForgeInbound::DirectorySuggestionsRequest(r)
+        | CheckoutForgeInbound::PaseoWorktreeListRequest(r)
+        | CheckoutForgeInbound::PaseoWorktreeArchiveRequest(r)
+        | CheckoutForgeInbound::CreatePaseoWorktreeRequest(r) => r.request_id.clone(),
+        CheckoutForgeInbound::DiffUnsubscribeRequest(_)
+        | CheckoutForgeInbound::UnsubscribeCheckoutDiffRequest(_) => String::new(),
     }
 }
 

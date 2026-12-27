@@ -15,7 +15,9 @@ import {
 } from "nsh";
 import { t } from "nsh/i18n";
 import { BackHandler } from "nsh/mobile";
+import { HostRuntime, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
+import { NewWorkspaceDialog } from "../composer";
 import { currentRoute, type AppRoute } from "../router";
 import {
   handleMobileBack,
@@ -55,6 +57,9 @@ import { AgentSessionPane } from "./AgentSessionPane";
 import { CommandCenter } from "./CommandCenter";
 import {
   findWorkspaceByIds,
+  hostsMirror,
+  projectsMirror,
+  refreshDirectoryMirror,
   type DirectoryWorkspaceView,
 } from "./directory_state";
 import {
@@ -63,6 +68,11 @@ import {
 } from "./MobileInputAccessory";
 import { MobileSheetStack } from "./MobileSheetStack";
 import { Sidebar } from "./Sidebar";
+import { TerminalPane } from "./TerminalPane";
+import {
+  ArchivedWorkspacesDialog,
+  runSafeArchiveWorkspaceFlow,
+} from "./WorkspaceArchiveFlow";
 
 export interface MobileShellProps {
   /** Renders the Settings page inside the mobile workspace panel/column. */
@@ -283,6 +293,30 @@ function MobileWorkspaceBody(props: MobileWorkspaceBodyProps): JSX.Element {
         if (route.kind === "settings") {
           return props.renderSettings();
         }
+        if (route.kind === "terminal") {
+          const ws = route.workspaceId
+            ? findWorkspaceByIds(route.hostId, route.workspaceId)
+            : undefined;
+          return (
+            <TerminalPane
+              hostId={route.hostId}
+              workspaceId={route.workspaceId}
+              initialTerminalId={route.terminalId}
+              cwd={ws?.cwd ?? "."}
+              onClose={() => {
+                if (route.workspaceId) {
+                  navigateMobile({
+                    kind: "workspace",
+                    hostId: route.hostId,
+                    workspaceId: route.workspaceId,
+                  });
+                } else {
+                  navigateMobile({ kind: "home" });
+                }
+              }}
+            />
+          );
+        }
         if (route.kind === "agent") {
           const ws = route.workspaceId
             ? findWorkspaceByIds(route.hostId, route.workspaceId)
@@ -354,6 +388,22 @@ function MobileWorkspaceBody(props: MobileWorkspaceBodyProps): JSX.Element {
                   >
                     {t("mobile.actions.openSheetTab")}
                   </Button>
+                  {ws ? (
+                    <Button
+                      testID="mobile-open-terminal-btn"
+                      variant="outline"
+                      size="md"
+                      onPress={() =>
+                        navigateMobile({
+                          kind: "terminal",
+                          hostId: ws.hostId,
+                          workspaceId: ws.workspaceId,
+                        })
+                      }
+                    >
+                      {t("terminal.openTab")}
+                    </Button>
+                  ) : null}
                 </View>
               </Surface>
 
@@ -386,6 +436,9 @@ interface MobileTabletShellProps {
   quickDraft: () => string;
   onQuickDraftChange: (next: string) => void;
   onOpenWorkspace: (ws: DirectoryWorkspaceView) => void;
+  onNewWorkspace: () => void;
+  onOpenArchived: () => void;
+  onArchiveWorkspace: (ws: DirectoryWorkspaceView) => void;
 }
 
 function MobileTabletShell(props: MobileTabletShellProps): JSX.Element {
@@ -406,7 +459,9 @@ function MobileTabletShell(props: MobileTabletShellProps): JSX.Element {
               <NavPage title={t("mobile.tablet.sidebarTitle")} testID="mobile-split-sidebar-page">
                 <Sidebar
                   onOpenWorkspace={props.onOpenWorkspace}
-                  onNewWorkspace={() => navigateMobile({ kind: "settings", section: "hosts" })}
+                  onNewWorkspace={props.onNewWorkspace}
+                  onOpenArchived={props.onOpenArchived}
+                  onArchiveWorkspace={props.onArchiveWorkspace}
                 />
               </NavPage>
             )}
@@ -459,6 +514,9 @@ interface MobilePhoneShellProps {
   quickDraft: () => string;
   onQuickDraftChange: (next: string) => void;
   onOpenWorkspace: (ws: DirectoryWorkspaceView) => void;
+  onNewWorkspace: () => void;
+  onOpenArchived: () => void;
+  onArchiveWorkspace: (ws: DirectoryWorkspaceView) => void;
 }
 
 function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
@@ -649,10 +707,9 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
           >
             <Sidebar
               onOpenWorkspace={props.onOpenWorkspace}
-              onNewWorkspace={() => {
-                navigateMobile({ kind: "settings", section: "hosts" });
-                setMobilePanel("workspace");
-              }}
+              onNewWorkspace={props.onNewWorkspace}
+              onOpenArchived={props.onOpenArchived}
+              onArchiveWorkspace={props.onArchiveWorkspace}
             />
           </View>
 
@@ -732,6 +789,9 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
  */
 export function MobileShell(props: MobileShellProps): JSX.Element {
   const quickDraft = signal("");
+  const newWorkspaceOpen = signal(false);
+  const archivedOpen = signal(false);
+  const statusNotice = signal<string | null>(null);
   const stopCommands = registerMobileCommands();
 
   const stops: Array<() => void> = [stopCommands];
@@ -742,6 +802,40 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
   cleanup(() => {
     for (const stop of stops) stop();
   });
+
+  const activeHost = () =>
+    hostsMirror().find((h) => h.state === "connected") ?? hostsMirror()[0] ?? null;
+
+  const resolveActiveHostApi = (): HostApi | null => {
+    const target = activeHost();
+    if (!target) return null;
+    try {
+      return HostRuntime.getApi(target.hostId);
+    } catch {
+      return null;
+    }
+  };
+
+  const handleOpenNewWorkspace = () => {
+    if (activeHost()?.state === "connected") {
+      newWorkspaceOpen.set(true);
+    } else {
+      navigateMobile({ kind: "settings", section: "hosts" });
+      setMobilePanel("workspace");
+    }
+  };
+
+  const handleArchiveWorkspace = (ws: DirectoryWorkspaceView) => {
+    void runSafeArchiveWorkspaceFlow({
+      hostId: ws.hostId,
+      workspaceId: ws.workspaceId,
+      workspaceName: ws.title ?? ws.displayName,
+      onArchived: async () => {
+        await refreshDirectoryMirror();
+      },
+      onNotice: ({ message }) => statusNotice.set(message),
+    });
+  };
 
   const handleOpenWorkspace = (ws: DirectoryWorkspaceView) => {
     navigateMobile({
@@ -755,6 +849,24 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
   return (
     <View testID="mobile-shell-root" class="flex-1 bg-background text-foreground">
       {() =>
+        statusNotice() ? (
+          <View
+            testID="mobile-status-banner"
+            class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1.5"
+          >
+            <Text class="flex-1 text-xs text-muted-foreground">{statusNotice()}</Text>
+            <Button
+              variant="ghost"
+              size="sm"
+              onPress={() => statusNotice.set(null)}
+            >
+              {t("ui.dismiss")}
+            </Button>
+          </View>
+        ) : null
+      }
+
+      {() =>
         isTabletViewport(windowSize().width) ? (
           <MobileTabletShell
             renderSettings={props.renderSettings}
@@ -762,6 +874,9 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
             quickDraft={quickDraft}
             onQuickDraftChange={(next) => quickDraft.set(next)}
             onOpenWorkspace={handleOpenWorkspace}
+            onNewWorkspace={handleOpenNewWorkspace}
+            onOpenArchived={() => archivedOpen.set(true)}
+            onArchiveWorkspace={handleArchiveWorkspace}
           />
         ) : (
           <MobilePhoneShell
@@ -770,6 +885,9 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
             quickDraft={quickDraft}
             onQuickDraftChange={(next) => quickDraft.set(next)}
             onOpenWorkspace={handleOpenWorkspace}
+            onNewWorkspace={handleOpenNewWorkspace}
+            onOpenArchived={() => archivedOpen.set(true)}
+            onArchiveWorkspace={handleArchiveWorkspace}
           />
         )
       }
@@ -779,6 +897,34 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
         onInsertSlash={() => quickDraft.update((prev) => `${prev}/`)}
         onDismiss={() => {
           // Focus dismissal is handled natively on iOS keyboard accessory action.
+        }}
+      />
+
+      <NewWorkspaceDialog
+        open={newWorkspaceOpen()}
+        projects={
+          activeHost()
+            ? projectsMirror().filter((p) => p.hostId === activeHost()!.hostId)
+            : []
+        }
+        getApi={resolveActiveHostApi}
+        disposeApi
+        onOpenChange={(open) => newWorkspaceOpen.set(open)}
+        onWorkspaceCreated={({ title, cwd }) => {
+          statusNotice.set(
+            t("composerDeep.newWorkspaceProgressCreated", { name: title ?? cwd }),
+          );
+          void refreshDirectoryMirror();
+        }}
+      />
+
+      <ArchivedWorkspacesDialog
+        open={archivedOpen()}
+        hostId={activeHost()?.hostId ?? null}
+        onOpenChange={(open) => archivedOpen.set(open)}
+        onRestored={(_id, name) => {
+          statusNotice.set(t("shell.archive.undoSuccess", { name }));
+          void refreshDirectoryMirror();
         }}
       />
 

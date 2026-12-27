@@ -29,6 +29,9 @@ export const COMMAND_IDS = {
   mobileSheetOpenTab: "mobile.sheetOpenTab",
   paneFind: "pane.find",
   agentInterrupt: "agent.interrupt",
+  terminalNewTab: "terminal.newTab",
+  terminalNewSidePane: "terminal.newSidePane",
+  terminalFind: "terminal.find",
 } as const;
 
 /** Standard shortcut context predicate for global workspace shortcuts (blocked inside overlays, terminals, and browser guests). */

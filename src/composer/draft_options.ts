@@ -59,6 +59,12 @@ export interface ProviderCapabilitiesSnapshot {
 export interface ProviderCatalogSnapshot {
   readonly provider: string;
   readonly available: boolean;
+  readonly error?: string | null;
+  readonly displayName?: string | null;
+  readonly extends?: string | null;
+  readonly catalogRefresh?: string | null;
+  readonly contentHash?: string | null;
+  readonly fetchedAt?: string | null;
   readonly capabilities: ProviderCapabilitiesSnapshot;
   readonly models: readonly ModelSnapshot[];
   readonly modes: readonly ModeSnapshot[];
@@ -129,7 +135,39 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
     const cat = (entry.catalog && typeof entry.catalog === "object"
       ? entry.catalog
       : null) as Record<string, unknown> | null;
-    if (!cat) continue;
+    const errorReason = typeof entry.error === "string" ? entry.error : null;
+    const displayName = typeof entry.displayName === "string" ? entry.displayName : null;
+    const extendsParent = typeof entry.extends === "string" ? entry.extends : null;
+    const catalogRefresh =
+      typeof entry.catalogRefresh === "string" ? entry.catalogRefresh : null;
+    const contentHash =
+      typeof entry.contentHash === "string" ? entry.contentHash : null;
+    const fetchedAt = typeof entry.fetchedAt === "string" ? entry.fetchedAt : null;
+
+    if (!cat) {
+      out.push({
+        provider: providerId,
+        available: false,
+        error: errorReason,
+        displayName,
+        extends: extendsParent,
+        catalogRefresh,
+        contentHash,
+        fetchedAt,
+        capabilities: {
+          supportsStreaming: false,
+          supportsReasoningStream: false,
+          supportsToolInvocations: false,
+          supportsRewindConversation: false,
+          supportsSteer: false,
+        },
+        models: [],
+        modes: [],
+        slashCommands: [],
+        controls: [],
+      });
+      continue;
+    }
 
     const rawCaps = (cat.capabilities && typeof cat.capabilities === "object"
       ? cat.capabilities
@@ -196,6 +234,12 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
     out.push({
       provider: providerId,
       available: entry.available !== false && cat.available !== false,
+      error: errorReason,
+      displayName,
+      extends: extendsParent,
+      catalogRefresh,
+      contentHash,
+      fetchedAt,
       capabilities: {
         supportsStreaming: Boolean(rawCaps.supportsStreaming),
         supportsReasoningStream: Boolean(rawCaps.supportsReasoningStream),

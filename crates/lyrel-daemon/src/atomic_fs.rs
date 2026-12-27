@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -238,14 +238,14 @@ pub fn write_file_atomic_with_ops(
     data: &[u8],
     ops: &dyn FsOps,
 ) -> Result<(), AtomicFsError> {
-    let destination = resolve_symlink_target(path);
-    let parent = destination
+    reject_symlink_target(path)?;
+    let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     ops.ensure_private_dir(parent)?;
 
-    let file_name = destination
+    let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_owned());
@@ -261,7 +261,10 @@ pub fn write_file_atomic_with_ops(
         return Err(AtomicFsError::Io(err));
     }
 
-    let rename_result = retry_windows_io(ops, || ops.rename(&temp_path, &destination));
+    let rename_result = retry_windows_io(ops, || {
+        reject_symlink_target_io(path)?;
+        ops.rename(&temp_path, path)
+    });
     if let Err(err) = rename_result {
         let _ = ops.remove_file_if_exists(&temp_path);
         return Err(AtomicFsError::Io(err));
@@ -305,12 +308,20 @@ pub fn is_retryable_windows_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::PermissionDenied {
         return true;
     }
-    matches!(
-        err.raw_os_error(),
+    #[cfg(windows)]
+    {
         // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
-        // POSIX/CRT equivalents when surfaced via mocks or CRT: EPERM (1), EACCES (13), EBUSY (16)
-        Some(1 | 5 | 13 | 16 | 32 | 33)
-    )
+        matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(unix)]
+    {
+        // POSIX: EPERM (1), EACCES (13), EBUSY (16)
+        matches!(err.raw_os_error(), Some(1 | 13 | 16))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
 }
 
 /// Opens a file with `O_CREAT | O_EXCL` and private permissions for callers writing locks.
@@ -328,12 +339,34 @@ pub fn open_exclusive_private_file(path: &Path) -> io::Result<File> {
     opts.open(path)
 }
 
-fn resolve_symlink_target(path: &Path) -> PathBuf {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-        && let Ok(real) = fs::canonicalize(path)
-    {
-        return real;
+fn reject_symlink_target_io(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing atomic write to symlink '{}'", path.display()),
+        )),
+        #[cfg(windows)]
+        Ok(meta) => {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing atomic write to reparse point '{}'",
+                        path.display()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
     }
-    path.to_path_buf()
+}
+
+fn reject_symlink_target(path: &Path) -> Result<(), AtomicFsError> {
+    reject_symlink_target_io(path).map_err(AtomicFsError::Io)
 }

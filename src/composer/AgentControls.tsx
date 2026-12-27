@@ -42,6 +42,8 @@ export interface AgentControlsProps {
   onChangeSelection: (next: DraftOptionSelection) => void;
   /** Called to refresh the catalog snapshot from daemon. */
   onRefreshCatalogs?: () => void;
+  /** True while a manual snapshot refresh is in flight. */
+  refreshing?: boolean;
   /** Optional status callback (e.g. one-shot profile applied confirmation). */
   onNotice?: (message: string) => void;
   /** Optional stable test identifier. */
@@ -196,10 +198,14 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
           );
         }
 
-        const providerItems = cats.map((c) => ({
-          value: c.provider,
-          title: c.provider,
-        }));
+        const providerItems = cats.map((c) => {
+          const base = c.displayName ? `${c.displayName} (${c.provider})` : c.provider;
+          return {
+            value: c.provider,
+            title: c.available ? base : `${base} — ${t("composerDeep.controlsUnavailableBadge")}`,
+          };
+        });
+        const activeCat = cats.find((c) => c.provider === sel.provider);
         const models = resolveAvailableModels(cats, sel.provider);
         const modelItems = models.map((m) => ({
           value: m.id,
@@ -237,6 +243,23 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 props.onChangeSelection(switchProvider(cats, sel, value));
               }}
             />
+
+            {activeCat?.extends ? (
+              <Badge testID="controls-instance-badge" variant="outline" size="sm">
+                {t("composerDeep.controlsInstanceBadge", { parent: activeCat.extends })}
+              </Badge>
+            ) : null}
+
+            {activeCat && !activeCat.available ? (
+              <Badge testID="controls-unavailable-badge" variant="warning" size="sm">
+                {activeCat.error
+                  ? t("composerDeep.controlsUnavailableReason", {
+                      provider: activeCat.provider,
+                      reason: activeCat.error,
+                    })
+                  : t("composerDeep.controlsUnavailableBadge")}
+              </Badge>
+            ) : null}
 
             {modelItems.length > 0 ? (
               <Select
@@ -360,6 +383,20 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                   )}
                 </View>
               </Popover>
+            ) : null}
+            {props.onRefreshCatalogs ? (
+              <Button
+                testID="controls-refresh-btn"
+                variant="ghost"
+                size="sm"
+                disabled={props.disabled || props.refreshing}
+                loading={props.refreshing}
+                onPress={() => props.onRefreshCatalogs?.()}
+              >
+                {props.refreshing
+                  ? t("composerDeep.controlsRefreshing")
+                  : t("composerDeep.controlsRefresh")}
+              </Button>
             ) : null}
           </View>
         );

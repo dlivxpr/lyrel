@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,6 +95,10 @@ pub struct AgentCapabilityFlags {
     pub supports_rewind_both: bool,
     #[serde(default)]
     pub supports_steer: bool,
+    /// True when the provider exposes per-task stop controls so stopping the main turn never kills
+    /// detached background subagents (e.g. Claude Code).
+    #[serde(default)]
+    pub per_task_stop_affordance: bool,
 }
 
 /// Thinking/effort level option on a model definition.
@@ -613,6 +619,231 @@ pub enum AgentStreamEvent {
     },
 }
 
+/// Catalog refresh scheduling policy declared by a [`ProviderClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogRefreshPolicy {
+    /// Staggered background timer refresh (default for Direct providers, `30min`, `force: false`).
+    #[default]
+    Background,
+    /// Skip background polling; rely on cross-restart disk cache and explicit/on-demand refresh
+    /// (default for ACP providers).
+    OnDemand,
+}
+
+/// Optional executable wrapper applied when spawning a provider process (`shell: false`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchWrap {
+    /// Wrapper executable path or command name.
+    pub program: String,
+    /// Leading arguments prepended before the provider command and its arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Extra environment variables injected when invoking the wrapped process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+impl LaunchWrap {
+    /// Wraps `(command, args, env)` without invoking any shell.
+    pub fn wrap(
+        &self,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+    ) -> (String, Vec<String>, BTreeMap<String, String>) {
+        let mut wrapped_args = Vec::with_capacity(self.args.len() + 1 + args.len());
+        wrapped_args.extend(self.args.iter().cloned());
+        wrapped_args.push(command.to_owned());
+        wrapped_args.extend(args.iter().cloned());
+        let mut wrapped_env = env.clone();
+        wrapped_env.extend(self.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        (self.program.clone(), wrapped_args, wrapped_env)
+    }
+}
+
+/// Metadata-only (`stat`) fingerprint of a provider executable.
+///
+/// MUST NEVER spawn any child process to compute or validate staleness.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinaryFingerprint {
+    /// Resolved executable path observed via `stat`.
+    pub path: String,
+    /// File size in bytes.
+    pub size: u64,
+    /// Modification timestamp in milliseconds since Unix epoch.
+    pub mtime_ms: i64,
+    /// Platform-specific creation/change timestamp in milliseconds when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctime_ms: Option<i64>,
+}
+
+/// Computes a [`BinaryFingerprint`] strictly via filesystem `stat` (`std::fs::metadata`).
+///
+/// Returns `None` if `path` does not exist or is not a regular file. Never spawns processes.
+pub fn stat_binary_fingerprint(path: &Path) -> Option<BinaryFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let ctime_ms = meta
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64);
+    Some(BinaryFingerprint {
+        path: path.to_string_lossy().into_owned(),
+        size: meta.len(),
+        mtime_ms,
+        ctime_ms,
+    })
+}
+
+/// Resolves an executable strictly via filesystem `stat` checks along `PATH` (and `PATHEXT` on
+/// Windows). Never spawns `which`, `where`, or any shell command.
+pub fn resolve_binary_on_path(binary: &str) -> Option<PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.components().count() > 1 || direct.is_absolute() {
+        return direct.is_file().then(|| direct.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let raw = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect()
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            if candidate.extension().is_none() {
+                for ext in &exts {
+                    let with_ext = dir.join(format!("{trimmed}{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Internal HTTP MCP endpoint descriptor injected only for providers that do NOT declare native
+/// Lyrel tool support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSessionEndpoint {
+    /// Loopback URL pointing at `/_internal/mcp/agents`.
+    pub url: String,
+    /// Per-agent cryptographically random bearer token.
+    pub token: String,
+}
+
+/// CLI installation inspection result returned by [`ProviderInstallationHooks::inspect`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderInstallationInfo {
+    pub provider: String,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, Value>,
+}
+
+/// CLI update check result returned by [`ProviderInstallationHooks::check_for_updates`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUpdateCheckResult {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, Value>,
+}
+
+/// Streaming output chunk emitted during a provider CLI update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUpdateOutputChunk {
+    /// `"stdout"` or `"stderr"`.
+    pub stream: String,
+    /// Chunk text (already capped to fit within the `64 KiB` rolling limit).
+    pub text: String,
+    /// Total bytes captured so far for this update run.
+    pub bytes_total: usize,
+    /// True once captured output exceeded the `64 KiB` cap.
+    pub truncated: bool,
+}
+
+/// Final result returned by [`ProviderInstallationHooks::update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUpdateOutcome {
+    pub provider: String,
+    pub success: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// Accumulated output capped at `64 KiB`.
+    pub output: String,
+    pub truncated: bool,
+    pub cancelled: bool,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Lifecycle hooks for inspecting, checking updates, and updating a provider CLI (`shell: false`).
+pub trait ProviderInstallationHooks: Send + Sync {
+    /// Inspects local CLI installation state (`20s` timeout / `30s` cache enforced by caller).
+    fn inspect(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderInstallationInfo, AgentProviderError>>;
+
+    /// Checks whether a newer CLI version is available (`25s` timeout / `1h` cache).
+    fn check_for_updates(
+        &self,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderUpdateCheckResult, AgentProviderError>>;
+
+    /// Runs the provider CLI update with per-provider mutual exclusion and `64 KiB` output cap.
+    fn update(
+        &self,
+        on_output: Arc<dyn Fn(ProviderUpdateOutputChunk) + Send + Sync>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderUpdateOutcome, AgentProviderError>>;
+}
+
 /// Configuration used when creating or resuming a provider session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -634,6 +865,15 @@ pub struct AgentSessionConfig {
     pub background: bool,
     #[serde(default)]
     pub internal: bool,
+    /// Optional executable launch wrapper (`shell: false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_wrap: Option<LaunchWrap>,
+    /// Optional isolated credentials directory owned by a provider instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials_dir: Option<String>,
+    /// Per-agent HTTP MCP bridge endpoint; omitted for providers with native Lyrel tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_endpoint: Option<McpSessionEndpoint>,
 }
 
 /// Provider/session errors with stable machine-readable error codes.
@@ -709,13 +949,50 @@ pub fn convert_legacy_options(
     }
 }
 
-/// Narrow provider adapter trait implemented by `mock`, `mock-slow`, and future native providers.
+/// Narrow provider adapter trait implemented by `mock`, `mock-slow`, and native providers.
 pub trait ProviderClient: Send + Sync {
-    /// Stable provider identifier (e.g. `"mock"`, `"mock-slow"`).
+    /// Stable provider identifier (e.g. `"mock"`, `"mock-slow"`, or an instance ID).
     fn provider_id(&self) -> &str;
 
     /// Capability flags advertised by this provider.
     fn capabilities(&self) -> AgentCapabilityFlags;
+
+    /// Refresh scheduling policy (`Background` for Direct, `OnDemand` for ACP).
+    fn catalog_refresh(&self) -> CatalogRefreshPolicy {
+        CatalogRefreshPolicy::Background
+    }
+
+    /// True when the provider injects Lyrel tools natively and MUST skip `/_internal/mcp/agents`
+    /// injection and per-agent MCP token issuance.
+    fn supports_native_paseo_tools(&self) -> bool {
+        false
+    }
+
+    /// Metadata-only (`stat`) binary fingerprint used to invalidate cached snapshots without
+    /// spawning external CLI processes.
+    fn binary_fingerprint(&self) -> Option<BinaryFingerprint> {
+        None
+    }
+
+    /// Optional executable launch wrapper (`shell: false`).
+    fn launch_wrap(&self) -> Option<LaunchWrap> {
+        None
+    }
+
+    /// Optional CLI installation/update lifecycle hooks.
+    fn installation(&self) -> Option<Arc<dyn ProviderInstallationHooks>> {
+        None
+    }
+
+    /// Parent provider ID when this adapter is a derived provider instance (`extends`).
+    fn parent_provider_id(&self) -> Option<&str> {
+        None
+    }
+
+    /// Isolated credentials directory bound to this provider instance, if any.
+    fn credentials_dir(&self) -> Option<&str> {
+        None
+    }
 
     /// Whether this provider is currently enabled/available.
     fn is_available(&self) -> BoxFuture<'_, bool>;
@@ -814,6 +1091,16 @@ pub trait AgentSession: Send + Sync {
 
     /// Subscribes to live [`AgentStreamEvent`] notifications.
     fn events(&self) -> broadcast::Receiver<AgentStreamEvent>;
+
+    /// Optional launch wrapper active for this session.
+    fn launch_wrap(&self) -> Option<&LaunchWrap> {
+        None
+    }
+
+    /// Whether this session uses native Lyrel tool injection (skipping HTTP MCP bridge).
+    fn supports_native_paseo_tools(&self) -> bool {
+        false
+    }
 
     /// Closes the runtime session cleanly.
     fn close(&self) -> BoxFuture<'_, ()>;

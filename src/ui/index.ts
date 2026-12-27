@@ -320,3 +320,10 @@ export {
   type TextViewTaskPressEvent,
   type ToolShimmerProps,
 } from "./chat";
+export {
+  buildTerminalPalette,
+  Terminal,
+  type TerminalPalette,
+  type TerminalProps,
+  type TerminalRef,
+} from "./terminal";

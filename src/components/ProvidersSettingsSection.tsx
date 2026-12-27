@@ -1,0 +1,821 @@
+import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
+import { t } from "nsh/i18n";
+import {
+  HostRuntime,
+  type AvailableProviderDto,
+  type HostApi,
+  type ProviderInstallationInfoDto,
+  type ProviderInstanceDto,
+  type ProviderUpdateCheckResultDto,
+  type ProviderUpdateOutcomeDto,
+} from "lyrel-native";
+import { parseProviderSnapshots, type ProviderCatalogSnapshot } from "../composer/draft_options";
+import {
+  AlertDialog,
+  Badge,
+  Button,
+  Field,
+  Input,
+  Select,
+  Separator,
+  Spinner,
+  StatusPill,
+  Surface,
+  Switch,
+  Textarea,
+} from "../ui";
+import { hostsMirror } from "./directory_state";
+
+/**
+ * Settings section managing:
+ * - Registered **Providers**, **Provider instances**, and **Custom command providers** (`extends: "acp"`)
+ * - Availability / unavailable reasons & manual snapshot refresh (`refreshProvidersSnapshot`)
+ * - CLI lifecycle: `inspect`, `checkForUpdates`, `update` (per-provider duplicate-submit guard)
+ * - **Provider instances** CRUD (`lyrel.provider_instance.{list,create,update,delete}`)
+ */
+export function ProvidersSettingsSection(): JSX.Element {
+  const providers = signal<AvailableProviderDto[]>([]);
+  const snapshotsById = signal<Record<string, ProviderCatalogSnapshot>>({});
+  const instances = signal<ProviderInstanceDto[]>([]);
+  const installById = signal<Record<string, ProviderInstallationInfoDto>>({});
+  const updateCheckById = signal<Record<string, ProviderUpdateCheckResultDto>>({});
+  const updateOutcomeById = signal<Record<string, ProviderUpdateOutcomeDto>>({});
+  const busyProviderKey = signal<string | null>(null);
+  const loading = signal(false);
+  const refreshingSnapshot = signal(false);
+  const errorMsg = signal<string | null>(null);
+  const noticeMsg = signal<string | null>(null);
+
+  // Instance form state (strictly using `Field` + `Input` / `Textarea` / `Select` / `Switch`).
+  const formOpen = signal(false);
+  const editingId = signal<string | null>(null);
+  const instIdDraft = signal("");
+  const instExtendsDraft = signal("");
+  const instNameDraft = signal("");
+  const instConfigDraft = signal("{}");
+  const instCredsDirDraft = signal("");
+  const instIsolateDraft = signal(false);
+  const instFormError = signal<string | null>(null);
+  const instSaving = signal(false);
+
+  const activeHost = () => {
+    const hosts = hostsMirror();
+    return hosts.find((h) => h.state === "connected") ?? null;
+  };
+
+  let loadSeq = 0;
+  let disposed = false;
+
+  cleanup(() => {
+    disposed = true;
+    loadSeq += 1;
+  });
+
+  const loadLists = async (expectedSeq?: number, expectedHostId?: string) => {
+    const hostId = expectedHostId ?? activeHost()?.hostId;
+    if (!hostId) return;
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(hostId);
+      const [avail, instList] = await Promise.all([
+        api.listAvailableProviders(),
+        api.listProviderInstances().catch(() => [] as ProviderInstanceDto[]),
+      ]);
+      if (disposed || (expectedSeq !== undefined && expectedSeq !== loadSeq)) return;
+      if (activeHost()?.hostId !== hostId) return;
+      providers.set(avail);
+      instances.set(instList);
+      if (!instExtendsDraft() && avail.length > 0) {
+        const base = avail.find((p) => !p.extends) ?? avail[0];
+        instExtendsDraft.set(base.provider);
+      }
+    } catch (err) {
+      if (disposed || (expectedSeq !== undefined && expectedSeq !== loadSeq)) return;
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+    }
+  };
+
+  const loadAll = async (hostId: string) => {
+    const seq = ++loadSeq;
+    loading.set(true);
+    errorMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      await loadLists(seq, hostId);
+      if (disposed || seq !== loadSeq || activeHost()?.hostId !== hostId) return;
+      api = HostRuntime.getApi(hostId);
+      const snapRaw = await api.getProvidersSnapshot(null, null, null).catch(() => null);
+      if (disposed || seq !== loadSeq || activeHost()?.hostId !== hostId) return;
+      if (snapRaw) {
+        const parsed = parseProviderSnapshots(snapRaw);
+        const map: Record<string, ProviderCatalogSnapshot> = {};
+        for (const entry of parsed) {
+          map[entry.provider] = entry;
+        }
+        snapshotsById.set(map);
+      }
+    } catch (err) {
+      if (disposed || seq !== loadSeq) return;
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      if (!disposed && seq === loadSeq) {
+        loading.set(false);
+      }
+    }
+  };
+
+  effect(() => {
+    const hostId = activeHost()?.hostId ?? null;
+    if (hostId) {
+      queueMicrotask(() => {
+        if (!disposed) void loadAll(hostId);
+      });
+    } else {
+      loadSeq += 1;
+      queueMicrotask(() => {
+        if (disposed) return;
+        providers.set([]);
+        instances.set([]);
+        snapshotsById.set({});
+        loading.set(false);
+      });
+    }
+  });
+
+  const handleRefreshSnapshot = async () => {
+    const host = activeHost();
+    if (!host || refreshingSnapshot()) return;
+    refreshingSnapshot.set(true);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const snapRaw = await api.refreshProvidersSnapshot(null, null);
+      const parsed = parseProviderSnapshots(snapRaw);
+      const map: Record<string, ProviderCatalogSnapshot> = {};
+      for (const entry of parsed) {
+        map[entry.provider] = entry;
+      }
+      snapshotsById.set(map);
+      const avail = await api.listAvailableProviders();
+      providers.set(avail);
+      noticeMsg.set(t("shell.providers.snapshotRefreshed"));
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      refreshingSnapshot.set(false);
+    }
+  };
+
+  const handleInspectCli = async (providerId: string) => {
+    const host = activeHost();
+    const key = `inspect:${providerId}`;
+    if (!host || busyProviderKey()) return;
+    busyProviderKey.set(key);
+    errorMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const info = await api.inspectProviderInstallation(providerId, true);
+      installById.update((prev) => ({ ...prev, [providerId]: info }));
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      busyProviderKey.set(null);
+    }
+  };
+
+  const handleCheckUpdates = async (providerId: string) => {
+    const host = activeHost();
+    const key = `check:${providerId}`;
+    if (!host || busyProviderKey()) return;
+    busyProviderKey.set(key);
+    errorMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const res = await api.checkProviderUpdates(providerId, true);
+      updateCheckById.update((prev) => ({ ...prev, [providerId]: res }));
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      busyProviderKey.set(null);
+    }
+  };
+
+  const handleUpdateCli = async (providerId: string) => {
+    const host = activeHost();
+    const key = `update:${providerId}`;
+    if (!host || busyProviderKey()) return;
+    busyProviderKey.set(key);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const out = await api.updateProviderInstallation(providerId);
+      updateOutcomeById.update((prev) => ({ ...prev, [providerId]: out }));
+      if (out.success) {
+        noticeMsg.set(
+          t("shell.providers.cliUpdateSucceeded", { code: out.exitCode ?? 0 }),
+        );
+      } else {
+        errorMsg.set(
+          t("shell.providers.cliUpdateFailed", {
+            error: out.error ?? `exit ${out.exitCode ?? "unknown"}`,
+          }),
+        );
+      }
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      busyProviderKey.set(null);
+    }
+  };
+
+  const startCreateInstance = () => {
+    editingId.set(null);
+    instIdDraft.set("");
+    const base = providers().find((p) => !p.extends) ?? providers()[0];
+    instExtendsDraft.set(base?.provider ?? "");
+    instNameDraft.set("");
+    instConfigDraft.set("{}");
+    instCredsDirDraft.set("");
+    instIsolateDraft.set(false);
+    instFormError.set(null);
+    formOpen.set(true);
+  };
+
+  const startEditInstance = (inst: ProviderInstanceDto) => {
+    editingId.set(inst.instanceId);
+    instIdDraft.set(inst.instanceId);
+    instExtendsDraft.set(inst.extends);
+    instNameDraft.set(inst.displayName);
+    instConfigDraft.set(inst.configJson || "{}");
+    instCredsDirDraft.set(inst.credentialsDir ?? "");
+    instIsolateDraft.set(inst.ownsDirectory);
+    instFormError.set(null);
+    formOpen.set(true);
+  };
+
+  const handleSaveInstance = async () => {
+    const host = activeHost();
+    if (!host || instSaving()) return;
+    const isEdit = editingId() !== null;
+    const id = instIdDraft().trim();
+    const extendsParent = instExtendsDraft().trim();
+    if (!isEdit && (!id || !extendsParent)) {
+      instFormError.set(t("shell.providers.instanceRequiredError"));
+      return;
+    }
+
+    const configRaw = instConfigDraft().trim() || "{}";
+    try {
+      const parsed = JSON.parse(configRaw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        instFormError.set(t("shell.providers.instanceInvalidJson"));
+        return;
+      }
+    } catch {
+      instFormError.set(t("shell.providers.instanceInvalidJson"));
+      return;
+    }
+
+    instSaving.set(true);
+    instFormError.set(null);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const displayName = instNameDraft().trim() || id;
+      const credsDir = instCredsDirDraft().trim() || undefined;
+      if (isEdit) {
+        const targetId = editingId()!;
+        await api.updateProviderInstance(targetId, {
+          displayName,
+          configJson: configRaw,
+          credentialsDir: credsDir,
+          clearCredentialsDir: !credsDir && !instIsolateDraft(),
+          isolateCredentials: instIsolateDraft(),
+        });
+        noticeMsg.set(t("shell.providers.instanceUpdated", { id: targetId }));
+      } else {
+        await api.createProviderInstance({
+          instanceId: id,
+          extends: extendsParent,
+          displayName,
+          configJson: configRaw,
+          credentialsDir: credsDir,
+          isolateCredentials: instIsolateDraft(),
+        });
+        noticeMsg.set(t("shell.providers.instanceCreated", { id }));
+      }
+      formOpen.set(false);
+      editingId.set(null);
+      await loadLists();
+    } catch (err) {
+      instFormError.set(String(err));
+    } finally {
+      api?.dispose();
+      instSaving.set(false);
+    }
+  };
+
+  const handleDeleteInstance = async (inst: ProviderInstanceDto) => {
+    const host = activeHost();
+    if (!host || instSaving()) return;
+    const confirm = await AlertDialog.show({
+      title: t("shell.providers.deleteConfirmTitle"),
+      description: t("shell.providers.deleteConfirmBody", {
+        name: inst.displayName,
+        id: inst.instanceId,
+      }),
+      actions: [
+        { id: "cancel", label: t("shell.archive.cancel"), role: "cancel" },
+        { id: "delete", label: t("shell.providers.deleteConfirmAction"), role: "destructive" },
+      ],
+    });
+    if (confirm.action !== "delete") return;
+
+    instSaving.set(true);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      await api.deleteProviderInstance(inst.instanceId);
+      noticeMsg.set(t("shell.providers.instanceDeleted", { id: inst.instanceId }));
+      await loadLists();
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      instSaving.set(false);
+    }
+  };
+
+  const baseProviderOptions = () =>
+    providers()
+      .filter((p) => !p.extends || p.extends === "acp")
+      .map((p) => ({
+        value: p.provider,
+        title: p.displayName ? `${p.displayName} (${p.provider})` : p.provider,
+      }));
+
+  return (
+    <Surface testID="settings-providers-section" variant="card" class="gap-4 p-4">
+      <View class="flex-row flex-wrap items-start justify-between gap-2">
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text role="header" class="text-sm font-semibold text-foreground">
+            {t("shell.providers.heading")}
+          </Text>
+          <Text class="text-xs text-muted-foreground">
+            {t("shell.providers.desc")}
+          </Text>
+        </View>
+        <Button
+          testID="settings-providers-refresh-btn"
+          variant="outline"
+          size="sm"
+          disabled={!activeHost() || refreshingSnapshot()}
+          loading={refreshingSnapshot()}
+          onPress={() => void handleRefreshSnapshot()}
+        >
+          {refreshingSnapshot()
+            ? t("shell.providers.refreshing")
+            : t("shell.providers.refreshSnapshot")}
+        </Button>
+      </View>
+
+      {() =>
+        errorMsg() ? (
+          <View
+            testID="settings-providers-error"
+            class="rounded-sm bg-destructive/10 px-2.5 py-1.5"
+          >
+            <Text class="text-xs text-destructive">{errorMsg()}</Text>
+          </View>
+        ) : null
+      }
+
+      {() =>
+        noticeMsg() ? (
+          <View
+            testID="settings-providers-notice"
+            class="rounded-sm bg-success/10 px-2.5 py-1.5"
+          >
+            <Text class="text-xs text-foreground">{noticeMsg()}</Text>
+          </View>
+        ) : null
+      }
+
+      {() => {
+        if (!activeHost()) {
+          return (
+            <Text class="text-xs text-muted-foreground">
+              {t("shell.providers.noConnectedHost")}
+            </Text>
+          );
+        }
+        if (loading() && providers().length === 0) {
+          return (
+            <View class="items-center py-4">
+              <Spinner accessibilityLabel={t("ui.loading")} />
+            </View>
+          );
+        }
+
+        const list = providers();
+        return (
+          <View class="gap-4">
+            {/* Registered Providers */}
+            <View class="gap-2">
+              <Text class="text-xs font-semibold text-foreground">
+                {t("shell.providers.registeredHeading")}
+              </Text>
+              {list.length === 0 ? (
+                <Text class="text-xs text-muted-foreground">
+                  {t("shell.providers.emptyProviders")}
+                </Text>
+              ) : (
+                list.map((p) => {
+                  const snap = () => snapshotsById()[p.provider];
+                  const install = () => installById()[p.provider];
+                  const check = () => updateCheckById()[p.provider];
+                  const outcome = () => updateOutcomeById()[p.provider];
+                  const isCustomAcp = p.extends === "acp";
+                  const isBusy = (action: string) =>
+                    busyProviderKey() === `${action}:${p.provider}`;
+
+                  return (
+                    <Surface
+                      testID={`provider-row-${p.provider}`}
+                      variant="muted"
+                      class="gap-2 border border-border p-3"
+                    >
+                      <View class="flex-row flex-wrap items-center justify-between gap-2">
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          <Text class="text-xs font-semibold text-foreground">
+                            {p.displayName ?? p.provider}
+                          </Text>
+                          <Text class="font-mono text-xs text-muted-foreground">
+                            {p.provider}
+                          </Text>
+                          <StatusPill
+                            size="sm"
+                            dot
+                            tone={p.available ? "success" : "destructive"}
+                          >
+                            {p.available
+                              ? t("shell.providers.availableBadge")
+                              : t("shell.providers.unavailableBadge")}
+                          </StatusPill>
+                          {p.extends ? (
+                            <Badge variant="outline" size="sm">
+                              {isCustomAcp
+                                ? t("shell.providers.customAcpBadge")
+                                : t("shell.providers.instanceBadge", {
+                                    parent: p.extends,
+                                  })}
+                            </Badge>
+                          ) : null}
+                          {p.catalogRefresh ? (
+                            <Badge variant="secondary" size="sm">
+                              {t("shell.providers.refreshPolicyBadge", {
+                                policy: p.catalogRefresh,
+                              })}
+                            </Badge>
+                          ) : null}
+                        </View>
+
+                        <View class="flex-row flex-wrap items-center gap-1.5">
+                          {p.hasInstallationHooks ? (
+                            <>
+                              <Button
+                                testID={`provider-inspect-${p.provider}`}
+                                variant="outline"
+                                size="sm"
+                                disabled={Boolean(busyProviderKey())}
+                                loading={isBusy("inspect")}
+                                onPress={() => void handleInspectCli(p.provider)}
+                              >
+                                {t("shell.providers.inspectCli")}
+                              </Button>
+                              <Button
+                                testID={`provider-check-updates-${p.provider}`}
+                                variant="outline"
+                                size="sm"
+                                disabled={Boolean(busyProviderKey())}
+                                loading={isBusy("check")}
+                                onPress={() => void handleCheckUpdates(p.provider)}
+                              >
+                                {t("shell.providers.checkUpdates")}
+                              </Button>
+                              <Button
+                                testID={`provider-update-${p.provider}`}
+                                variant="secondary"
+                                size="sm"
+                                disabled={Boolean(busyProviderKey())}
+                                loading={isBusy("update")}
+                                onPress={() => void handleUpdateCli(p.provider)}
+                              >
+                                {t("shell.providers.updateCli")}
+                              </Button>
+                            </>
+                          ) : (
+                            <Text class="text-xs text-muted-foreground">
+                              {t("shell.providers.cliNoHooks")}
+                            </Text>
+                          )}
+                        </View>
+                      </View>
+
+                      {() => {
+                        const s = snap();
+                        if (s && !s.available && s.error) {
+                          return (
+                            <Text
+                              testID={`provider-error-${p.provider}`}
+                              class="text-xs text-destructive"
+                            >
+                              {s.error}
+                            </Text>
+                          );
+                        }
+                        return null;
+                      }}
+
+                      {() => {
+                        const info = install();
+                        const chk = check();
+                        const out = outcome();
+                        if (!info && !chk && !out) return null;
+                        return (
+                          <View class="gap-1 border-t border-border pt-2">
+                            {info ? (
+                              <Text
+                                testID={`provider-install-info-${p.provider}`}
+                                class="font-mono text-xs text-muted-foreground"
+                              >
+                                {info.installed
+                                  ? t("shell.providers.cliInstalled", {
+                                      version: info.version ?? "unknown",
+                                    })
+                                  : t("shell.providers.cliNotInstalled")}
+                              </Text>
+                            ) : null}
+                            {chk ? (
+                              <Text
+                                testID={`provider-update-check-${p.provider}`}
+                                class="font-mono text-xs text-muted-foreground"
+                              >
+                                {chk.updateAvailable
+                                  ? t("shell.providers.cliUpdateAvailable", {
+                                      latest: chk.latestVersion ?? "unknown",
+                                    })
+                                  : t("shell.providers.cliUpToDate", {
+                                      version: chk.currentVersion ?? "—",
+                                    })}
+                              </Text>
+                            ) : null}
+                            {out ? (
+                              <View class="gap-0.5">
+                                {out.output ? (
+                                  <Text
+                                    testID={`provider-update-output-${p.provider}`}
+                                    class="font-mono text-xs text-muted-foreground"
+                                  >
+                                    {out.output}
+                                  </Text>
+                                ) : null}
+                                {out.truncated ? (
+                                  <Text class="text-xs text-warning">
+                                    {t("shell.providers.cliOutputTruncated")}
+                                  </Text>
+                                ) : null}
+                              </View>
+                            ) : null}
+                          </View>
+                        );
+                      }}
+                    </Surface>
+                  );
+                })
+              )}
+            </View>
+
+            <Separator />
+
+            {/* Provider instances CRUD */}
+            <View class="gap-2">
+              <View class="flex-row items-center justify-between gap-2">
+                <Text class="text-xs font-semibold text-foreground">
+                  {t("shell.providers.instancesHeading")}
+                </Text>
+                <Button
+                  testID="provider-instance-new-btn"
+                  variant="primary"
+                  size="sm"
+                  disabled={providers().length === 0 || instSaving()}
+                  onPress={startCreateInstance}
+                >
+                  {t("shell.providers.createInstance")}
+                </Button>
+              </View>
+
+              {() =>
+                formOpen() ? (
+                  <Surface
+                    testID="provider-instance-form"
+                    variant="muted"
+                    class="gap-2.5 border border-border p-3"
+                  >
+                    <Field
+                      label={t("shell.providers.instanceIdLabel")}
+                      required
+                      error={instFormError() ?? undefined}
+                    >
+                      <Input
+                        testID="provider-instance-id-input"
+                        size="sm"
+                        disabled={editingId() !== null}
+                        value={instIdDraft()}
+                        placeholder={t("shell.providers.instanceIdPlaceholder")}
+                        accessibilityLabel={t("shell.providers.instanceIdLabel")}
+                        onChange={({ value }) => {
+                          instIdDraft.set(value);
+                          if (instFormError()) instFormError.set(null);
+                        }}
+                      />
+                    </Field>
+
+                    <Field label={t("shell.providers.instanceExtendsLabel")} required>
+                      <Select
+                        testID="provider-instance-extends-select"
+                        size="sm"
+                        presentation="auto"
+                        disabled={editingId() !== null}
+                        value={instExtendsDraft() || null}
+                        accessibilityLabel={t("shell.providers.instanceExtendsLabel")}
+                        items={baseProviderOptions()}
+                        onChange={({ value }) => {
+                          if (value) instExtendsDraft.set(value);
+                        }}
+                      />
+                    </Field>
+
+                    <Field label={t("shell.providers.instanceDisplayNameLabel")}>
+                      <Input
+                        testID="provider-instance-name-input"
+                        size="sm"
+                        value={instNameDraft()}
+                        placeholder={t("shell.providers.instanceDisplayNamePlaceholder")}
+                        accessibilityLabel={t("shell.providers.instanceDisplayNameLabel")}
+                        onChange={({ value }) => instNameDraft.set(value)}
+                      />
+                    </Field>
+
+                    <Field label={t("shell.providers.instanceConfigLabel")}>
+                      <Textarea
+                        testID="provider-instance-config-input"
+                        size="sm"
+                        value={instConfigDraft()}
+                        placeholder={t("shell.providers.instanceConfigPlaceholder")}
+                        accessibilityLabel={t("shell.providers.instanceConfigLabel")}
+                        onChange={({ value }) => {
+                          instConfigDraft.set(value);
+                          if (instFormError()) instFormError.set(null);
+                        }}
+                      />
+                    </Field>
+
+                    <Field label={t("shell.providers.instanceCredsDirLabel")}>
+                      <Input
+                        testID="provider-instance-creds-input"
+                        size="sm"
+                        value={instCredsDirDraft()}
+                        placeholder={t("shell.providers.instanceCredsDirPlaceholder")}
+                        accessibilityLabel={t("shell.providers.instanceCredsDirLabel")}
+                        onChange={({ value }) => instCredsDirDraft.set(value)}
+                      />
+                    </Field>
+
+                    <Switch
+                      testID="provider-instance-isolate-switch"
+                      size="sm"
+                      checked={instIsolateDraft()}
+                      onChange={({ checked }) => instIsolateDraft.set(checked)}
+                    >
+                      {t("shell.providers.instanceIsolateCreds")}
+                    </Switch>
+
+                    <View class="flex-row justify-end gap-2">
+                      <Button
+                        testID="provider-instance-cancel-btn"
+                        variant="outline"
+                        size="sm"
+                        onPress={() => {
+                          formOpen.set(false);
+                          editingId.set(null);
+                          instFormError.set(null);
+                        }}
+                      >
+                        {t("shell.providers.instanceCancel")}
+                      </Button>
+                      <Button
+                        testID="provider-instance-save-btn"
+                        variant="primary"
+                        size="sm"
+                        disabled={instSaving()}
+                        loading={instSaving()}
+                        onPress={() => void handleSaveInstance()}
+                      >
+                        {t("shell.providers.instanceSave")}
+                      </Button>
+                    </View>
+                  </Surface>
+                ) : null
+              }
+
+              {() => {
+                const instList = instances();
+                if (instList.length === 0) {
+                  return (
+                    <Text
+                      testID="provider-instances-empty"
+                      class="text-xs text-muted-foreground"
+                    >
+                      {t("shell.providers.emptyInstances")}
+                    </Text>
+                  );
+                }
+                return instList.map((inst) => (
+                  <Surface
+                    testID={`provider-instance-row-${inst.instanceId}`}
+                    variant="card"
+                    class="flex-row flex-wrap items-center justify-between gap-2 border border-border p-2.5"
+                  >
+                    <View class="min-w-0 flex-1 gap-0.5">
+                      <View class="flex-row flex-wrap items-center gap-1.5">
+                        <Text class="text-xs font-semibold text-foreground">
+                          {inst.displayName}
+                        </Text>
+                        <Text class="font-mono text-xs text-muted-foreground">
+                          {inst.instanceId}
+                        </Text>
+                        <Badge variant="outline" size="sm">
+                          {t("shell.providers.instanceBadge", { parent: inst.extends })}
+                        </Badge>
+                        {inst.credentialsDir ? (
+                          <Badge variant="secondary" size="sm">
+                            {inst.ownsDirectory
+                              ? t("shell.providers.instanceCredsOwned")
+                              : t("shell.providers.instanceCredsExternal")}
+                          </Badge>
+                        ) : null}
+                      </View>
+                      {inst.credentialsDir ? (
+                        <Text class="font-mono text-xs text-muted-foreground">
+                          {inst.credentialsDir}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View class="flex-row items-center gap-1.5">
+                      <Button
+                        testID={`provider-instance-edit-${inst.instanceId}`}
+                        variant="outline"
+                        size="sm"
+                        disabled={instSaving()}
+                        onPress={() => startEditInstance(inst)}
+                      >
+                        {t("shell.providers.editInstance")}
+                      </Button>
+                      <Button
+                        testID={`provider-instance-delete-${inst.instanceId}`}
+                        variant="destructive"
+                        size="sm"
+                        disabled={instSaving()}
+                        onPress={() => void handleDeleteInstance(inst)}
+                      >
+                        {t("shell.providers.deleteInstance")}
+                      </Button>
+                    </View>
+                  </Surface>
+                ));
+              }}
+            </View>
+          </View>
+        );
+      }}
+    </Surface>
+  );
+}

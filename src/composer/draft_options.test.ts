@@ -182,3 +182,30 @@ test("switching model resets incompatible thinking option to new model default",
   expect(next.model).toBe("max-only-thinking-stream");
   expect(next.thinking).toBe("max");
 });
+
+test("parseProviderSnapshots preserves unavailable providers, error reasons, and instance metadata", () => {
+  const catalogs = parseProviderSnapshots({
+    payload: {
+      snapshot: {
+        entries: [
+          {
+            provider: "claude-work",
+            extends: "claude",
+            displayName: "Claude Work",
+            catalogRefresh: "background",
+            available: false,
+            error: "CLI binary not found on PATH",
+            catalog: null,
+          },
+        ],
+      },
+    },
+  });
+  expect(catalogs.length).toBe(1);
+  expect(catalogs[0].provider).toBe("claude-work");
+  expect(catalogs[0].available).toBe(false);
+  expect(catalogs[0].extends).toBe("claude");
+  expect(catalogs[0].displayName).toBe("Claude Work");
+  expect(catalogs[0].error).toBe("CLI binary not found on PATH");
+  expect(catalogs[0].models).toEqual([]);
+});

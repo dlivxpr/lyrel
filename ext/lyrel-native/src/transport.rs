@@ -139,6 +139,9 @@ pub mod native_ws {
     use lyrel_protocol::binary::file_transfer::{
         FileBeginMetadata, FileEncoding, FileTransferFrame, encode_file_transfer_frame,
     };
+    use lyrel_protocol::binary::terminal::{
+        TerminalResizeIntent, TerminalStreamOpcode, decode_terminal_stream_frame,
+    };
     use lyrel_protocol::envelope::{WsOutboundEnvelope, decode_outbound_envelope};
     use lyrel_protocol::frame_transport::{
         DeflateRawCodec, FRAME_TRANSPORT_OPCODE, FrameTransport, FrameTransportConfig,
@@ -156,6 +159,9 @@ pub mod native_ws {
         WS_KEEPALIVE_PING_INTERVAL, classify_connection_loss, classify_rpc_timeout,
     };
     use crate::secure_store::SecureStoreManager;
+    use crate::terminal_bridge::{
+        TerminalSlotBridge, TerminalStreamEventDto, encode_input_frame, encode_resize_frame,
+    };
 
     /// Returns the process-global background `tokio` runtime dedicated to host connections.
     pub fn client_runtime() -> &'static tokio::runtime::Runtime {
@@ -180,6 +186,8 @@ pub mod native_ws {
     pub enum ConnectionEvent {
         /// Inbound session notification frame (e.g. `sync.update`, timeline deltas, status).
         SessionNotification(Value),
+        /// Decoded binary terminal stream event (`0x01`–`0x08`).
+        TerminalStream(TerminalStreamEventDto),
         /// Physical socket disconnected unexpectedly.
         Disconnected {
             /// Disconnect reason string.
@@ -208,6 +216,7 @@ pub mod native_ws {
         server_id: String,
         outbound_tx: mpsc::UnboundedSender<WsMessage>,
         pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
+        terminal_bridge: Arc<Mutex<TerminalSlotBridge>>,
         alive: Arc<AtomicBool>,
         last_inbound_ms: Arc<AtomicU64>,
         req_seq: Arc<AtomicU64>,
@@ -451,6 +460,116 @@ pub mod native_ws {
             }
         }
 
+        /// Sends a fire-and-forget session message (no `requestId` reply expected).
+        pub fn send_session_notification(&self, message: Value) -> Result<(), String> {
+            if !self.is_alive() {
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    None,
+                    "connection is closed",
+                ));
+            }
+            let envelope = json!({
+                "type": "session",
+                "message": message,
+            });
+            let encoded = serde_json::to_string(&envelope)
+                .map_err(|err| format!("failed to serialize session message: {err}"))?;
+            self.outbound_tx
+                .send(WsMessage::Text(encoded.into()))
+                .map_err(|_| {
+                    connection_lost_error(&self.server_id, None, "outbound channel closed")
+                })
+        }
+
+        /// Sends raw keyboard/paste bytes over binary slot frame `Input (0x02)`.
+        pub fn send_terminal_input(&self, terminal_id: &str, bytes: &[u8]) -> Result<(), String> {
+            if !self.is_alive() {
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    None,
+                    "connection is closed",
+                ));
+            }
+            let slot = self
+                .terminal_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .slot_for_terminal(terminal_id)
+                .ok_or_else(|| {
+                    coded_error(
+                        "terminal_not_subscribed",
+                        format!("terminal '{terminal_id}' is not subscribed on this connection"),
+                        false,
+                    )
+                })?;
+            let encoded = encode_input_frame(slot, bytes);
+            self.outbound_tx
+                .send(WsMessage::Binary(encoded))
+                .map_err(|_| {
+                    connection_lost_error(&self.server_id, None, "outbound channel closed")
+                })
+        }
+
+        /// Sends a binary `Resize (0x03)` frame with explicit `intent: "claim" | "update"`.
+        pub fn send_terminal_resize(
+            &self,
+            terminal_id: &str,
+            rows: u32,
+            cols: u32,
+            intent: TerminalResizeIntent,
+        ) -> Result<(), String> {
+            if !self.is_alive() {
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    None,
+                    "connection is closed",
+                ));
+            }
+            let slot = self
+                .terminal_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .slot_for_terminal(terminal_id)
+                .ok_or_else(|| {
+                    coded_error(
+                        "terminal_not_subscribed",
+                        format!("terminal '{terminal_id}' is not subscribed on this connection"),
+                        false,
+                    )
+                })?;
+            let encoded = encode_resize_frame(slot, rows, cols, intent)?;
+            self.outbound_tx
+                .send(WsMessage::Binary(encoded))
+                .map_err(|_| {
+                    connection_lost_error(&self.server_id, None, "outbound channel closed")
+                })
+        }
+
+        /// Registers a binary slot mapping for `terminal_id`.
+        pub fn register_terminal_slot(&self, slot: u8, terminal_id: String) {
+            self.terminal_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register_slot(slot, terminal_id);
+        }
+
+        /// Releases the binary slot mapping for `terminal_id`.
+        pub fn unregister_terminal_slot(&self, terminal_id: &str) {
+            self.terminal_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .unregister_terminal(terminal_id);
+        }
+
+        /// Flushes any trailing incomplete UTF-8 carry bytes when a terminal exits.
+        pub fn flush_terminal_exit(&self, terminal_id: &str) -> Option<String> {
+            self.terminal_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush_terminal_exit(terminal_id)
+        }
+
         /// Milliseconds elapsed since the last inbound frame (monotonic proxy).
         pub fn last_inbound_epoch_ms(&self) -> u64 {
             self.last_inbound_ms.load(Ordering::Acquire)
@@ -495,6 +614,7 @@ pub mod native_ws {
                 "owned_subscriptions": true,
                 "evolvable_hello_rejection": true,
                 "binary_chunking_v1": true,
+                "terminal_chunked_replay": true,
             }
         });
         if let Some(pk) = existing_pk.clone() {
@@ -614,6 +734,7 @@ pub mod native_ws {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let alive = Arc::new(AtomicBool::new(true));
         let last_inbound_ms = Arc::new(AtomicU64::new(now_epoch_ms()));
         let probe = Arc::new(Mutex::new(DualWindowProbe::default()));
@@ -656,6 +777,7 @@ pub mod native_ws {
         });
 
         let reader_pending = Arc::clone(&pending);
+        let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_alive = Arc::clone(&alive);
         let reader_last = Arc::clone(&last_inbound_ms);
         let reader_probe = Arc::clone(&probe);
@@ -732,6 +854,22 @@ pub mod native_ws {
                                 continue;
                             };
                             let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                            // Atomically register terminal binary slot BEFORE resolving the RPC
+                            // waiter so immediately following `ReplayBegin (0x06)` frames match.
+                            if msg_type == "subscribe_terminal_response"
+                                && let Some(payload) = val.get("payload")
+                                && let (Some(tid), Some(slot)) = (
+                                    payload.get("terminalId").and_then(Value::as_str),
+                                    payload.get("slot").and_then(Value::as_u64),
+                                )
+                                && slot > 0
+                                && slot <= u8::MAX as u64
+                            {
+                                reader_bridge
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .register_slot(slot as u8, tid.to_owned());
+                            }
                             let req_id = val
                                 .get("payload")
                                 .and_then(|p| p.get("requestId"))
@@ -767,9 +905,25 @@ pub mod native_ws {
                         }
                         _ => {}
                     }
+                } else if let TransportFrame::Binary(bytes) = logical
+                    && let Some(&op_byte) = bytes.first()
+                    && TerminalStreamOpcode::from_byte(op_byte).is_some()
+                    && let Ok(frame) = decode_terminal_stream_frame(bytes)
+                {
+                    let events = reader_bridge
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ingest_binary_frame(frame);
+                    for ev in events {
+                        let _ = event_tx.send(ConnectionEvent::TerminalStream(ev));
+                    }
                 }
             }
 
+            reader_bridge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
             reader_alive.store(false, Ordering::Release);
             let drained: Vec<(String, PendingRpc)> = {
                 let mut map = reader_pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -797,6 +951,7 @@ pub mod native_ws {
             server_id: info.server_id.clone(),
             outbound_tx: out_tx,
             pending,
+            terminal_bridge,
             alive,
             last_inbound_ms,
             req_seq: Arc::new(AtomicU64::new(1)),

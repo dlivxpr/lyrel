@@ -10,6 +10,19 @@ use lyrel_daemon::supervisor::{SupervisorConfig, WorkerConfig, run_supervisor, r
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        if first == "--hook" || first == "hooks" {
+            let code = lyrel_daemon::terminal_hooks::run_fail_open_hook_cli(&args[1..]);
+            std::process::exit(code);
+        }
+        if first == "--launch" || first == "--serve" {
+            if let Err(msg) = lyrel_terminal_worker::dispatch_cli(&args) {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if let Err(msg) = run(&args) {
         eprintln!("{msg}");
         std::process::exit(1);
@@ -19,7 +32,7 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(
-            "Usage: lyrel-daemon <daemon|status|reload|stop|replace-desktop-managed> [options]"
+            "Usage: lyrel-daemon <daemon|status|reload|stop|replace-desktop-managed|--hook|--launch|--serve> [options]"
                 .to_owned(),
         );
     };

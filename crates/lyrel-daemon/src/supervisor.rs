@@ -630,13 +630,18 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
     };
 
     let pruner_shutdown = CancellationToken::new();
-    let pruner_handle = {
+    let (pruner_handle, snapshot_refresh_handle) = {
         let _rt_guard = rt.enter();
-        spawn_receipt_pruner(
+        let pruner = spawn_receipt_pruner(
             Arc::clone(&shared_state.creation_receipts),
             Arc::clone(&shared_state.message_receipts),
             pruner_shutdown.clone(),
-        )
+        );
+        let refresh = shared_state
+            .agents
+            .snapshots()
+            .start_background_refresh_loop(shared_state.daemon_shutdown.clone());
+        (pruner, refresh)
     };
 
     let bind_addr: std::net::SocketAddr = config.listen_addr.parse().map_err(|err| {
@@ -697,6 +702,7 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
                 reason,
                 keep_terminals,
             }) => {
+                shared_state.terminals.shutdown(keep_terminals);
                 append_daemon_log(
                     &config.home,
                     "info",
@@ -710,6 +716,7 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
                 break;
             }
             Err(_) => {
+                shared_state.terminals.shutdown(true);
                 append_daemon_log(
                     &config.home,
                     "warn",
@@ -723,7 +730,9 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
 
     shared_state.active_sessions.evict_all();
     pruner_shutdown.cancel();
+    shared_state.daemon_shutdown.cancel();
     let _ = rt.block_on(pruner_handle);
+    let _ = rt.block_on(snapshot_refresh_handle);
     rt.block_on(http_server.shutdown());
     drop(rt);
     let _ = database.close();

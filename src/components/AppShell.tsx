@@ -62,6 +62,11 @@ import {
   type DirectoryWorkspaceView,
 } from "./directory_state";
 import { Sidebar } from "./Sidebar";
+import { TerminalPane } from "./TerminalPane";
+import {
+  ArchivedWorkspacesDialog,
+  runSafeArchiveWorkspaceFlow,
+} from "./WorkspaceArchiveFlow";
 import { WorkspaceView } from "./WorkspaceView";
 
 export interface AppShellProps {
@@ -86,6 +91,9 @@ function panelTitle(panelId: string): string {
   }
   if (panelId.startsWith("agent:")) {
     return t("shell.dock.agentTab");
+  }
+  if (panelId.startsWith("terminal:")) {
+    return t("terminal.title");
   }
   if (panelId.startsWith("ws:")) {
     const rest = panelId.slice(3);
@@ -184,6 +192,59 @@ export function registerShellCommands(deps: {
               : (layout.center.children[0]?.id ?? 2);
           ref.splitAt(targetGroup, "side-pane", "right");
         }
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.terminalNewTab,
+      label: () => t("terminal.openTab"),
+      group: () => t("shell.commandCenter.groupWorkspace"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        const r = currentRoute();
+        const host =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? r.hostId
+            : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        const wsId =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? (r.workspaceId ?? "")
+            : "";
+        if (!host) return;
+        const panelId = `terminal:${host}:${wsId}:tab-${Date.now()}`;
+        ref?.addPanel(panelId, "center");
+      },
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.terminalNewSidePane,
+      label: () => t("terminal.openSidePane"),
+      group: () => t("shell.commandCenter.groupLayout"),
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        const ref = deps.dockRef();
+        const r = currentRoute();
+        const host =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? r.hostId
+            : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        const wsId =
+          r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal"
+            ? (r.workspaceId ?? "")
+            : "";
+        if (!host || !ref) return;
+        const panelId = `terminal:${host}:${wsId}:side-${Date.now()}`;
+        const layout = dockLayout();
+        const targetGroup =
+          layout.center.type === "tabs"
+            ? (layout.center.id ?? 2)
+            : (layout.center.children[0]?.id ?? 2);
+        ref.splitAt(targetGroup, panelId, "right");
       },
     }),
   );
@@ -425,6 +486,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const activeRoute = () => props.windowRoute ?? currentRoute();
   const addProjectOpen = shellAddProjectOpen;
   const newWorkspaceOpen = shellNewWorkspaceOpen;
+  const archivedOpen = shellArchivedOpen;
+  const lastUndoArchive = signal<{ hostId: string; workspaceId: string; name: string } | null>(
+    null,
+  );
 
   const resolveActiveHostApi = (): HostApi | null => {
     const hosts = hostsMirror();
@@ -482,6 +547,24 @@ export function AppShell(props: AppShellProps): JSX.Element {
         ? (layout.center.id ?? 2)
         : (layout.center.children[0]?.id ?? 2);
     dockRef.splitAt(targetGroup, panelId, "right");
+  };
+
+  const openTerminalForWorkspace = (
+    ws: DirectoryWorkspaceView,
+    mode: "tab" | "side",
+  ) => {
+    if (!dockRef) return;
+    const panelId = `terminal:${ws.hostId}:${ws.workspaceId}:${Date.now()}`;
+    if (mode === "side") {
+      const layout = dockLayout();
+      const targetGroup =
+        layout.center.type === "tabs"
+          ? (layout.center.id ?? 2)
+          : (layout.center.children[0]?.id ?? 2);
+      dockRef.splitAt(targetGroup, panelId, "right");
+    } else {
+      dockRef.addPanel(panelId, "center");
+    }
   };
 
   const openMockAgent = async (ws: DirectoryWorkspaceView) => {
@@ -561,16 +644,30 @@ export function AppShell(props: AppShellProps): JSX.Element {
   };
 
   const archiveWorkspace = async (ws: DirectoryWorkspaceView) => {
+    await runSafeArchiveWorkspaceFlow({
+      hostId: ws.hostId,
+      workspaceId: ws.workspaceId,
+      workspaceName: ws.title ?? ws.displayName,
+      onArchived: async () => {
+        await refreshDirectoryMirror();
+      },
+      onNotice: ({ message, undoWorkspace }) => {
+        lastUndoArchive.set(undoWorkspace ?? null);
+        setShellStatusBanner(message);
+      },
+    });
+  };
+
+  const handleUndoLastArchive = async () => {
+    const target = lastUndoArchive();
+    if (!target) return;
     let api: HostApi | null = null;
     try {
-      api = HostRuntime.getApi(ws.hostId);
-      await api.archiveWorkspace(ws.workspaceId);
+      api = HostRuntime.getApi(target.hostId);
+      await api.unarchiveWorkspace(target.workspaceId);
+      lastUndoArchive.set(null);
       await refreshDirectoryMirror();
-      setShellStatusBanner(
-        t("shell.actions.workspaceArchived", {
-          name: ws.title ?? ws.displayName,
-        }),
-      );
+      setShellStatusBanner(t("shell.archive.undoSuccess", { name: target.name }));
     } catch (err) {
       setShellStatusBanner(String(err));
     } finally {
@@ -604,6 +701,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
             setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`);
           }}
           onArchiveWorkspace={(ws) => void archiveWorkspace(ws)}
+          onOpenArchived={() => archivedOpen.set(true)}
         />
       );
     }
@@ -718,6 +816,27 @@ export function AppShell(props: AppShellProps): JSX.Element {
       );
     }
 
+    if (id.startsWith("terminal:")) {
+      const parts = id.slice(9).split(":");
+      const hostId = parts[0] ?? "";
+      const workspaceId = parts[1] ? parts[1] : undefined;
+      const ws = workspaceId ? findWorkspaceByIds(hostId, workspaceId) : undefined;
+      return (
+        <TerminalPane
+          testID={`dock-panel-${id}`}
+          hostId={hostId}
+          workspaceId={workspaceId}
+          cwd={ws?.cwd ?? "."}
+          onWorkspaceLinkJump={(link) => {
+            const loc = link.line
+              ? `${link.path}:${link.line}${link.column ? `:${link.column}` : ""}`
+              : link.path;
+            setShellStatusBanner(t("timeline.linkJumped", { target: loc }));
+          }}
+        />
+      );
+    }
+
     if (id.startsWith("ws:")) {
       const rest = id.slice(3);
       const sep = rest.indexOf(":");
@@ -729,6 +848,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
           workspace={findWorkspaceByIds(hostId, workspaceId)}
           onOpenSidePane={openSidePane}
           onOpenMockAgent={(ws) => void openMockAgent(ws)}
+          onOpenTerminal={openTerminalForWorkspace}
           onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
           onCopyDeepLink={(link) =>
             setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -737,8 +857,25 @@ export function AppShell(props: AppShellProps): JSX.Element {
       );
     }
 
-    // Primary overview panel follows route (home/workspace/agent).
+    // Primary overview panel follows route (home/workspace/agent/terminal).
     const r = activeRoute();
+    if (r.kind === "terminal") {
+      const ws = r.workspaceId ? findWorkspaceByIds(r.hostId, r.workspaceId) : undefined;
+      return (
+        <TerminalPane
+          hostId={r.hostId}
+          workspaceId={r.workspaceId}
+          initialTerminalId={r.terminalId}
+          cwd={ws?.cwd ?? "."}
+          onWorkspaceLinkJump={(link) => {
+            const loc = link.line
+              ? `${link.path}:${link.line}${link.column ? `:${link.column}` : ""}`
+              : link.path;
+            setShellStatusBanner(t("timeline.linkJumped", { target: loc }));
+          }}
+        />
+      );
+    }
     if (r.kind === "agent") {
       const ws = r.workspaceId ? findWorkspaceByIds(r.hostId, r.workspaceId) : undefined;
       return (
@@ -766,6 +903,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
         workspace={activeWs}
         onOpenSidePane={openSidePane}
         onOpenMockAgent={(ws) => void openMockAgent(ws)}
+        onOpenTerminal={openTerminalForWorkspace}
         onOpenInNewWindow={(route) => props.onOpenWindowRoute(route)}
         onCopyDeepLink={(link) =>
           setShellStatusBanner(`${t("shell.actions.deepLinkCopied")}: ${link}`)
@@ -925,16 +1063,31 @@ export function AppShell(props: AppShellProps): JSX.Element {
             class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1"
           >
             <Text class="text-xs text-muted-foreground">{notice}</Text>
-            <IconButton
-              icon="x"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={t("ui.dismiss")}
-              onPress={() => {
-                setLastPopOutNotice(null);
-                setShellStatusBanner(null);
-              }}
-            />
+            <View class="flex-row items-center gap-1">
+              {() =>
+                lastUndoArchive() ? (
+                  <Button
+                    testID="shell-banner-undo-archive-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={() => void handleUndoLastArchive()}
+                  >
+                    {t("shell.archive.undoAction")}
+                  </Button>
+                ) : null
+              }
+              <IconButton
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("ui.dismiss")}
+                onPress={() => {
+                  lastUndoArchive.set(null);
+                  setLastPopOutNotice(null);
+                  setShellStatusBanner(null);
+                }}
+              />
+            </View>
           </View>
         );
       }}
@@ -1016,6 +1169,21 @@ export function AppShell(props: AppShellProps): JSX.Element {
           void refreshDirectoryMirror();
         }}
       />
+
+      <ArchivedWorkspacesDialog
+        open={archivedOpen()}
+        hostId={
+          hostsMirror().find((h) => h.state === "connected")?.hostId ??
+          hostsMirror()[0]?.hostId ??
+          null
+        }
+        onOpenChange={(open) => archivedOpen.set(open)}
+        onRestored={(_id, name) => {
+          lastUndoArchive.set(null);
+          setShellStatusBanner(t("shell.archive.restoreSuccess", { name }));
+          void refreshDirectoryMirror();
+        }}
+      />
     </View>
   );
 }
@@ -1024,6 +1192,7 @@ let activeDockRef: DockAreaRef | null = null;
 const shellAddProjectOpen = signal(false);
 const shellAddProjectInitialPath = signal<string | undefined>(undefined);
 const shellNewWorkspaceOpen = signal(false);
+const shellArchivedOpen = signal(false);
 
 /** Returns the most recently mounted shell `DockAreaRef` (for single command bus actions). */
 export function getActiveDockRef(): DockAreaRef | null {

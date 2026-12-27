@@ -218,6 +218,30 @@ impl ManagedProcessLedger {
         cmd
     }
 
+    /// Immediately records a Lyrel-spawned long-lived provider helper process so it is visible in
+    /// the ledger for crash recovery and shutdown cleanup.
+    ///
+    /// Never call this for reused external services that Lyrel did not spawn.
+    pub fn register_helper(
+        &self,
+        provider: &str,
+        kind: &str,
+        pid: u32,
+        command: &str,
+        args: &[String],
+    ) -> Result<ManagedProcessRecord, LedgerError> {
+        self.record(ManagedProcessRecordInput {
+            owner: ProcessOwner {
+                provider: provider.to_owned(),
+                kind: kind.to_owned(),
+            },
+            kind: ManagedProcessKind::ManagedHelper,
+            pid,
+            command: command.to_owned(),
+            args: args.to_vec(),
+        })
+    }
+
     /// Persists a newly spawned process record atomically, capturing its OS identity snapshot.
     pub fn record(
         &self,

@@ -8,12 +8,15 @@ use nsh_core::prelude::*;
 pub mod crypto_dto;
 pub mod desktop_daemon;
 pub mod error;
+pub mod git_fixture;
 pub mod host_runtime;
 pub mod keepalive;
 pub mod protocol_dto;
 pub mod replica_cache;
 pub mod secure_store;
+pub mod slice2_dto;
 pub mod svg_sanitize;
+pub mod terminal_bridge;
 pub mod timeline_reducer;
 pub mod transport;
 
@@ -22,6 +25,7 @@ pub use desktop_daemon::{
     DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, StartManagedDaemonInputDto,
     VersionReplaceResultDto,
 };
+pub use git_fixture::{TempGitRepoDto, TestGitFixture};
 pub use host_runtime::{
     AddHostInputDto, CacheStatsDto, HostApi, HostConnectionState, HostListSnapshot, HostRuntime,
     HostSummaryDto, HostTransportKind, MergedWorkspaceLabelDto, RemoveHostResultDto,
@@ -33,7 +37,20 @@ pub use protocol_dto::{
     ProtocolTransportLocality,
 };
 pub use secure_store::SecureStore;
+pub use slice2_dto::{
+    ArchiveInspectEntryDto, ArchiveWorkspaceResultDto, ArchivedWorkspaceSummaryDto,
+    AttachWorktreeWorkspaceInputDto, AvailableProviderDto, BranchSuggestionsDto,
+    CreateProviderInstanceInputDto, CreateWorktreeWorkspaceInputDto, DiscoveredWorktreeDto,
+    ProjectConfigReadResultDto, ProjectConfigRevisionDto, ProjectConfigWriteResultDto,
+    ProviderInstallationInfoDto, ProviderInstanceDto, ProviderUpdateCheckResultDto,
+    ProviderUpdateOutcomeDto, RecoveryInspectResultDto, UpdateProviderInstanceInputDto,
+    ValidateBranchDto, WorktreeBranchAction, WorktreeDirtyReportDto,
+};
 pub use svg_sanitize::SvgIcon;
+pub use terminal_bridge::{
+    CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
+    TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
+};
 pub use timeline_reducer::{
     PaneFindMatchDto, PaneFindResultDto, TimelineBatchDto, TimelineItemDto, TimelineReducer,
 };
@@ -50,6 +67,7 @@ fn native(registry: &mut Registry) {
         .module::<HostRuntime>()
         .module::<DesktopDaemon>()
         .module::<SecureStore>()
+        .module::<TestGitFixture>()
         .class::<Counter>()
         .class::<HostApi>()
         .class::<TimelineReducer>();

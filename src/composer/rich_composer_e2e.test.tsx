@@ -210,6 +210,7 @@ test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, 
     // 3. Send real `/mock handled-command` out-of-band without starting a turn
     await app.press("id:fixture-type-slash");
     await app.waitFor("id:composer-slash-popup");
+    await app.waitFor("/mock handled-command");
     await app.press("/mock handled-command");
     await app.press("id:composer-send-btn");
     await app.waitFor("Command handled: /mock handled-command");
@@ -355,6 +356,7 @@ test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash pop
     await app.waitFor("Use Send button to submit · @ files · / commands");
     await app.press("id:fixture-type-slash");
     await app.waitFor("id:composer-slash-popup");
+    await app.waitFor("/mock handled-command");
     await app.press("/mock handled-command");
     await app.press("id:composer-send-btn");
     await app.waitFor("Command handled: /mock handled-command");
@@ -476,14 +478,14 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
     await app.press("id:add-project-cancel-btn");
     await app.waitFor("Projects: 1");
 
-    // 2. New Workspace: verify Worktree (Slice 2) & Forge (Slice 3) are clearly gated!
+    // 2. New Workspace: verify Worktree is unlocked in Slice 2 & Forge stays gated to Slice 3!
     await app.press("id:fixture-open-new-workspace");
     await app.waitFor("id:new-workspace-dialog");
     await app.press("id:isolation-option-worktree");
-    await app.waitFor("id:new-workspace-gated-notice");
-    await app.waitFor("Slice 2");
+    await app.waitFor("id:worktree-config-panel");
 
     await app.press("id:isolation-option-forge_checkout");
+    await app.waitFor("id:new-workspace-gated-notice");
     await app.waitFor("Slice 3");
 
     // 3. Switch back to `Project directory` -> create end-to-end with visible progress!

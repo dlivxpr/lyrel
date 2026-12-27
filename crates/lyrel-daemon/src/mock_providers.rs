@@ -60,6 +60,7 @@ fn mock_capabilities() -> AgentCapabilityFlags {
         supports_rewind_files: true,
         supports_rewind_both: true,
         supports_steer: true,
+        per_task_stop_affordance: false,
     }
 }
 

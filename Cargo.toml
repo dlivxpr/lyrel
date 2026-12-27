@@ -5,6 +5,7 @@ members = [
     "crates/lyrel-crypto",
     "crates/lyrel-workflows",
     "crates/lyrel-daemon",
+    "crates/lyrel-terminal-worker",
 ]
 exclude = ["ext/lyrel-native", ".nsh", "paseo"]
 

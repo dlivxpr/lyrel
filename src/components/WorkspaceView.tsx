@@ -26,6 +26,8 @@ export interface WorkspaceViewProps {
   onOpenSidePane?: () => void;
   /** Called when user clicks "New Mock Agent" to open a live streaming Agent session Tab. */
   onOpenMockAgent?: (ws: DirectoryWorkspaceView) => void;
+  /** Called when user opens a Terminal Tab or Side pane for this Workspace. */
+  onOpenTerminal?: (ws: DirectoryWorkspaceView, mode: "tab" | "side") => void;
   /** Called when user clicks "Open in new window". */
   onOpenInNewWindow?: (route: AppRoute) => void;
   /** Called when user copies the deep link. */
@@ -119,6 +121,22 @@ export function WorkspaceView(props: WorkspaceViewProps): JSX.Element {
                   onPress={() => props.onOpenMockAgent?.(current)}
                 >
                   {t("timeline.openMockAgent")}
+                </Button>
+                <Button
+                  testID="workspace-new-terminal-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenTerminal?.(current, "tab")}
+                >
+                  {t("terminal.openTab")}
+                </Button>
+                <Button
+                  testID="workspace-new-terminal-side-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onOpenTerminal?.(current, "side")}
+                >
+                  {t("terminal.openSidePane")}
                 </Button>
                 <Button
                   testID="workspace-open-side-pane-btn"

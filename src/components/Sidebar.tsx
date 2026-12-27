@@ -68,6 +68,8 @@ export interface SidebarProps {
   onNewWorkspace?: () => void;
   /** Called when a user clicks Add Project. */
   onAddProject?: () => void;
+  /** Called when a user opens the Archived Workspaces & Recovery dialog. */
+  onOpenArchived?: () => void;
 }
 
 function headerSlotLabel(id: SidebarHeaderItemId): string {
@@ -588,6 +590,17 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             {t("shell.sidebar.title")}
           </Text>
           <View class="flex-row items-center gap-1">
+            {props.onOpenArchived ? (
+              <Button
+                testID="sidebar-archived-btn"
+                variant="ghost"
+                size="sm"
+                accessibilityLabel={t("shell.archive.dialogTitle")}
+                onPress={() => props.onOpenArchived?.()}
+              >
+                {t("shell.archive.buttonLabel")}
+              </Button>
+            ) : null}
             {props.onAddProject ? (
               <IconButton
                 testID="sidebar-add-project-btn"

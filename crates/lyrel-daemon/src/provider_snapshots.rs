@@ -1,19 +1,44 @@
 //! `ProviderSnapshotManager`: `cacheKey` scoping, `contentHash` (SHA-256 strictly excluding
-//! `fetchedAt`), `knownHashes` hash-ref transfer, ETag matching, and cancellable refresh.
+//! `fetchedAt`), `knownHashes` hash-ref transfer, ETag matching, `stat`-only `binaryFingerprint`
+//! invalidation, per-provider concurrency cap (`4`), `120s` total refresh timeout, atomic
+//! `on_published` epoch commit, and tiered refresh (Direct `30min` staggered / ACP `on_demand`
+//! with cross-restart disk cache).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_types::{AgentProviderError, ProviderCatalog, ProviderClient};
+use crate::agent_types::{
+    AgentProviderError, BinaryFingerprint, CatalogRefreshPolicy, ProviderCatalog, ProviderClient,
+};
+use crate::atomic_fs::{read_file_with_retry, write_json_atomic};
 
-/// Default timeout when refreshing a provider catalog snapshot.
-pub const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default timeout when refreshing a single provider catalog snapshot (`75s`, kept under the
+/// `120s` total refresh cap so Claude `model-discovery`'s `60s` clean-exit wait is not cancelled).
+pub const DEFAULT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Default total timeout across a full multi-provider snapshot refresh (`120s`).
+pub const DEFAULT_TOTAL_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Hard limit on concurrent catalog probes for a single provider (`4`).
+pub const MAX_CONCURRENT_PROBES_PER_PROVIDER: usize = 4;
+
+/// Default staggered background refresh interval for Direct (`Background`) providers (`30min`).
+pub const DIRECT_BACKGROUND_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
+/// Default stagger offset applied between Direct providers in the single background timer.
+pub const DEFAULT_STAGGER_STEP: Duration = Duration::from_secs(2);
+
+/// Callback invoked atomically when a snapshot entry wins commit and is published.
+pub type OnPublishedCallback = Arc<dyn Fn(&ProviderSnapshotEntry) + Send + Sync>;
 
 /// One cached provider snapshot entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +57,9 @@ pub struct ProviderSnapshotEntry {
     /// True when the response omits `catalog` because the client already holds `content_hash`.
     #[serde(default)]
     pub ref_only: bool,
+    /// Metadata-only (`stat`) binary fingerprint observed when this entry was fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_fingerprint: Option<BinaryFingerprint>,
 }
 
 /// Combined snapshot payload returned by `get_providers_snapshot_request`.
@@ -42,6 +70,19 @@ pub struct ProvidersSnapshotResponse {
     pub etag: String,
     pub not_modified: bool,
     pub entries: Vec<ProviderSnapshotEntry>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotDiskCacheFile {
+    entries: Vec<ProviderSnapshotEntry>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<(String, String), ProviderSnapshotEntry>,
+    next_epoch: HashMap<(String, String), u64>,
+    committed_epoch: HashMap<(String, String), u64>,
 }
 
 /// Computes the deterministic `cacheKey` for an optional working directory context.
@@ -82,11 +123,18 @@ fn compute_combined_etag(entries: &[ProviderSnapshotEntry]) -> String {
     hex
 }
 
-/// Manages cached provider catalogs with hash-reference transfer and cancellable refreshes.
+/// Manages cached provider catalogs with `stat`-only fingerprint invalidation, per-provider
+/// concurrency limits, atomic epoch publication, hash-reference transfer, and tiered refresh.
 pub struct ProviderSnapshotManager {
-    providers: BTreeMap<String, Arc<dyn ProviderClient>>,
-    cache: Mutex<HashMap<(String, String), ProviderSnapshotEntry>>,
+    providers: RwLock<BTreeMap<String, Arc<dyn ProviderClient>>>,
+    semaphores: Mutex<HashMap<String, Arc<Semaphore>>>,
+    cache: Mutex<CacheState>,
     refresh_timeout: Duration,
+    total_refresh_timeout: Duration,
+    background_interval: Duration,
+    stagger_step: Duration,
+    disk_cache_path: Option<PathBuf>,
+    on_published: RwLock<Option<OnPublishedCallback>>,
 }
 
 impl ProviderSnapshotManager {
@@ -96,9 +144,15 @@ impl ProviderSnapshotManager {
             map.insert(p.provider_id().to_owned(), p);
         }
         Self {
-            providers: map,
-            cache: Mutex::new(HashMap::new()),
+            providers: RwLock::new(map),
+            semaphores: Mutex::new(HashMap::new()),
+            cache: Mutex::new(CacheState::default()),
             refresh_timeout: DEFAULT_SNAPSHOT_TIMEOUT,
+            total_refresh_timeout: DEFAULT_TOTAL_REFRESH_TIMEOUT,
+            background_interval: DIRECT_BACKGROUND_REFRESH_INTERVAL,
+            stagger_step: DEFAULT_STAGGER_STEP,
+            disk_cache_path: None,
+            on_published: RwLock::new(None),
         }
     }
 
@@ -107,23 +161,198 @@ impl ProviderSnapshotManager {
         self
     }
 
-    /// Registers or replaces a provider adapter.
+    pub fn with_total_timeout(mut self, timeout: Duration) -> Self {
+        self.total_refresh_timeout = timeout;
+        self
+    }
+
+    pub fn with_background_schedule(mut self, interval: Duration, stagger_step: Duration) -> Self {
+        self.background_interval = interval;
+        self.stagger_step = stagger_step;
+        self
+    }
+
+    /// Configures a persistent disk cache file (loaded immediately if readable) used primarily
+    /// for cross-restart `OnDemand` (ACP) provider snapshots.
+    pub fn with_disk_cache(mut self, path: PathBuf) -> Self {
+        self.disk_cache_path = Some(path);
+        self.load_disk_cache();
+        self
+    }
+
+    /// Installs an atomic publication callback invoked only when a refresh wins commit.
+    pub fn set_on_published(&self, callback: OnPublishedCallback) {
+        *self.on_published.write().unwrap_or_else(|e| e.into_inner()) = Some(callback);
+    }
+
+    /// Returns the configured disk cache path, if any.
+    pub fn disk_cache_path(&self) -> Option<&Path> {
+        self.disk_cache_path.as_deref()
+    }
+
+    /// Registers or replaces a provider adapter (mutable builder convenience).
     pub fn register_provider(&mut self, provider: Arc<dyn ProviderClient>) {
+        self.upsert_provider(provider);
+    }
+
+    /// Dynamically registers or replaces a provider adapter at runtime.
+    pub fn upsert_provider(&self, provider: Arc<dyn ProviderClient>) {
+        let id = provider.provider_id().to_owned();
         self.providers
-            .insert(provider.provider_id().to_owned(), provider);
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), provider);
+        // Clear cached snapshots for this provider ID so changed configs/parents re-evaluate.
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.retain(|(pid, _), _| pid != &id);
+    }
+
+    /// Dynamically removes a provider adapter and all of its cached snapshots.
+    pub fn remove_provider(&self, provider_id: &str) -> bool {
+        let removed = self
+            .providers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(provider_id)
+            .is_some();
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.retain(|(pid, _), _| pid != provider_id);
+        cache.next_epoch.retain(|(pid, _), _| pid != provider_id);
+        cache
+            .committed_epoch
+            .retain(|(pid, _), _| pid != provider_id);
+        drop(cache);
+        self.semaphores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(provider_id);
+        removed
     }
 
     /// Looks up a registered provider adapter by ID.
     pub fn get_provider(&self, id: &str) -> Option<Arc<dyn ProviderClient>> {
-        self.providers.get(id).cloned()
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
     }
 
-    /// Returns all registered provider adapters.
+    /// Returns all registered provider adapters in deterministic ID order.
     pub fn all_providers(&self) -> Vec<Arc<dyn ProviderClient>> {
-        self.providers.values().cloned().collect()
+        self.providers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
-    /// Refreshes one provider's catalog with timeout and external cancellation support.
+    /// Loads persisted snapshots from disk cache without spawning any provider processes.
+    pub fn load_disk_cache(&self) -> usize {
+        let Some(ref path) = self.disk_cache_path else {
+            return 0;
+        };
+        if !path.exists() {
+            return 0;
+        }
+        let Ok(bytes) = read_file_with_retry(path) else {
+            return 0;
+        };
+        let Ok(parsed) = serde_json::from_slice::<SnapshotDiskCacheFile>(&bytes) else {
+            return 0;
+        };
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loaded = 0usize;
+        for entry in parsed.entries {
+            let key = (entry.provider.clone(), entry.cache_key.clone());
+            guard.entries.insert(key, entry);
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Persists all cached snapshot entries atomically to `disk_cache_path`.
+    pub fn persist_disk_cache(&self) {
+        let Some(ref path) = self.disk_cache_path else {
+            return;
+        };
+        let entries: Vec<ProviderSnapshotEntry> = {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<_> = guard.entries.values().cloned().collect();
+            v.sort_by(|a, b| (&a.provider, &a.cache_key).cmp(&(&b.provider, &b.cache_key)));
+            v
+        };
+        let _ = write_json_atomic(path, &SnapshotDiskCacheFile { entries });
+    }
+
+    /// Checks whether a cached entry is still valid strictly via `stat`-only `binaryFingerprint`.
+    /// Never spawns any process.
+    fn get_valid_cached_entry(
+        &self,
+        provider: &Arc<dyn ProviderClient>,
+        cache_key: &str,
+    ) -> Option<ProviderSnapshotEntry> {
+        let pid = provider.provider_id();
+        let cached = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .get(&(pid.to_owned(), cache_key.to_owned()))
+            .cloned()?;
+        let current_fp = provider.binary_fingerprint();
+        if current_fp != cached.binary_fingerprint {
+            // Binary metadata changed on disk: invalidate without spawning anything.
+            return None;
+        }
+        Some(cached)
+    }
+
+    /// Returns a valid cached snapshot entry when present. On cache miss, avoids spawning cold
+    /// `OnDemand` providers (returning a lightweight stat-only placeholder instead), while
+    /// refreshing `Background` providers normally.
+    pub async fn get_cached_or_refresh_provider(
+        &self,
+        provider_id: &str,
+        cwd: Option<&str>,
+        cancel: CancellationToken,
+    ) -> Result<ProviderSnapshotEntry, AgentProviderError> {
+        let provider = self
+            .get_provider(provider_id)
+            .ok_or_else(|| AgentProviderError::Unavailable(provider_id.to_owned()))?;
+        let cache_key = snapshot_cache_key(cwd);
+        if let Some(cached) = self.get_valid_cached_entry(&provider, &cache_key) {
+            return Ok(cached);
+        }
+        if provider.catalog_refresh() == CatalogRefreshPolicy::OnDemand {
+            let pid = provider.provider_id().to_owned();
+            let placeholder_hash = {
+                let digest = Sha256::digest(format!("on_demand:{pid}").as_bytes());
+                let mut hex = String::with_capacity(digest.len() * 2);
+                for b in digest {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                hex
+            };
+            return Ok(ProviderSnapshotEntry {
+                provider: pid,
+                cache_key,
+                content_hash: placeholder_hash,
+                fetched_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                available: false,
+                catalog: None,
+                error: None,
+                ref_only: false,
+                binary_fingerprint: provider.binary_fingerprint(),
+            });
+        }
+        self.refresh_provider(provider_id, cwd, cancel).await
+    }
+
+    /// Refreshes one provider's catalog respecting per-provider concurrency (`4`), timeout,
+    /// external cancellation, and atomic epoch commit (preventing stale overwrites).
     pub async fn refresh_provider(
         &self,
         provider_id: &str,
@@ -131,13 +360,28 @@ impl ProviderSnapshotManager {
         cancel: CancellationToken,
     ) -> Result<ProviderSnapshotEntry, AgentProviderError> {
         let provider = self
-            .providers
-            .get(provider_id)
-            .cloned()
+            .get_provider(provider_id)
             .ok_or_else(|| AgentProviderError::Unavailable(provider_id.to_owned()))?;
         let cache_key = snapshot_cache_key(cwd);
-        let child_cancel = cancel.child_token();
+        let key = (provider_id.to_owned(), cache_key.clone());
 
+        // Assign monotonic epoch BEFORE invoking the provider probe so late responses lose.
+        let started_epoch = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let next = guard.next_epoch.entry(key.clone()).or_insert(0);
+            *next += 1;
+            *next
+        };
+
+        let sem = self.provider_semaphore(provider_id);
+        let _permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(AgentProviderError::Cancelled),
+            p = sem.acquire_owned() => p.map_err(|_| AgentProviderError::Cancelled)?,
+        };
+
+        let child_cancel = cancel.child_token();
+        let observed_fp = provider.binary_fingerprint();
         let catalog_res = tokio::select! {
             biased;
             _ = child_cancel.cancelled() => Err(AgentProviderError::Cancelled),
@@ -164,6 +408,7 @@ impl ProviderSnapshotManager {
                     catalog: Some(catalog),
                     error: None,
                     ref_only: false,
+                    binary_fingerprint: observed_fp,
                 }
             }
             Err(err) => {
@@ -188,17 +433,45 @@ impl ProviderSnapshotManager {
                     catalog: None,
                     error: Some(err.to_string()),
                     ref_only: false,
+                    binary_fingerprint: observed_fp,
                 }
             }
         };
 
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert((provider_id.to_owned(), cache_key), entry.clone());
-        Ok(entry)
+        // Atomic epoch-guarded commit: never let a stale slower refresh overwrite a newer one.
+        let (committed, winning_entry) = {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let committed_epoch = guard.committed_epoch.get(&key).copied().unwrap_or(0);
+            if started_epoch < committed_epoch {
+                let latest = guard.entries.get(&key).cloned().unwrap_or(entry);
+                (false, latest)
+            } else {
+                guard.committed_epoch.insert(key.clone(), started_epoch);
+                guard.entries.insert(key, entry.clone());
+                (true, entry)
+            }
+        };
+
+        if committed {
+            if provider.catalog_refresh() == CatalogRefreshPolicy::OnDemand {
+                self.persist_disk_cache();
+            }
+            let cb = self
+                .on_published
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(callback) = cb {
+                callback(&winning_entry);
+            }
+        }
+
+        Ok(winning_entry)
     }
 
-    /// Reads (or populates on cache miss) the combined provider snapshot, applying
-    /// `if_none_match` ETag checks and `known_hashes` hash-reference transfer.
+    /// Reads (or populates on cache miss / `stat`-only fingerprint change) the combined provider
+    /// snapshot, enforcing `total_refresh_timeout` (`120s`), `if_none_match` ETag checks, and
+    /// `known_hashes` hash-reference transfer.
     pub async fn get_snapshot(
         &self,
         cwd: Option<&str>,
@@ -210,36 +483,90 @@ impl ProviderSnapshotManager {
     ) -> Result<ProvidersSnapshotResponse, AgentProviderError> {
         let cache_key = snapshot_cache_key(cwd);
         let known: HashSet<&str> = known_hashes.iter().map(String::as_str).collect();
-        let target_ids: Vec<String> = self
-            .providers
-            .keys()
-            .filter(|id| {
+        let target_providers: Vec<Arc<dyn ProviderClient>> = self
+            .all_providers()
+            .into_iter()
+            .filter(|p| {
                 filter_providers
-                    .map(|f| f.iter().any(|wanted| wanted == *id))
+                    .map(|f| f.iter().any(|wanted| wanted == p.provider_id()))
                     .unwrap_or(true)
             })
-            .cloned()
             .collect();
 
-        let mut full_entries = Vec::with_capacity(target_ids.len());
-        for pid in target_ids {
-            let cached = if force_refresh {
-                None
-            } else {
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&(pid.clone(), cache_key.clone()))
-                    .cloned()
-            };
-            match cached {
-                Some(entry) => full_entries.push(entry),
-                None => {
-                    let entry = self.refresh_provider(&pid, cwd, cancel.clone()).await?;
-                    full_entries.push(entry);
-                }
+        let refresh_cancel = cancel.child_token();
+        let full_entries = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                refresh_cancel.cancel();
+                return Err(AgentProviderError::Cancelled);
             }
-        }
+            _ = tokio::time::sleep(self.total_refresh_timeout) => {
+                refresh_cancel.cancel();
+                return Err(AgentProviderError::Other {
+                    code: "provider_snapshot_total_timeout",
+                    message: "Total provider snapshot refresh timed out".to_owned(),
+                });
+            }
+            res = async {
+                let futs = target_providers.into_iter().map(|provider| {
+                    let cache_key = cache_key.clone();
+                    let refresh_cancel = refresh_cancel.clone();
+                    async move {
+                        let cached = if force_refresh {
+                            None
+                        } else {
+                            self.get_valid_cached_entry(&provider, &cache_key)
+                        };
+                        match cached {
+                            Some(entry) => Ok(entry),
+                            None => {
+                                // Strictly honor `CatalogRefreshPolicy::OnDemand`: on a cold global
+                                // `get_snapshot(..., force_refresh: false)` without an explicit
+                                // provider filter, return a lightweight stat-only placeholder
+                                // instead of spawning external ACP CLI processes.
+                                if !force_refresh
+                                    && filter_providers.is_none()
+                                    && provider.catalog_refresh() == CatalogRefreshPolicy::OnDemand
+                                {
+                                    let pid = provider.provider_id().to_owned();
+                                    let placeholder_hash = {
+                                        let digest =
+                                            Sha256::digest(format!("on_demand:{pid}").as_bytes());
+                                        let mut hex = String::with_capacity(digest.len() * 2);
+                                        for b in digest {
+                                            use std::fmt::Write;
+                                            let _ = write!(&mut hex, "{b:02x}");
+                                        }
+                                        hex
+                                    };
+                                    Ok(ProviderSnapshotEntry {
+                                        provider: pid,
+                                        cache_key,
+                                        content_hash: placeholder_hash,
+                                        fetched_at: Utc::now()
+                                            .to_rfc3339_opts(SecondsFormat::Millis, true),
+                                        available: false,
+                                        catalog: None,
+                                        error: None,
+                                        ref_only: false,
+                                        binary_fingerprint: provider.binary_fingerprint(),
+                                    })
+                                } else {
+                                    self.refresh_provider(
+                                        provider.provider_id(),
+                                        cwd,
+                                        refresh_cancel,
+                                    )
+                                    .await
+                                }
+                            }
+                        }
+                    }
+                });
+                let results = futures_util::future::join_all(futs).await;
+                results.into_iter().collect::<Result<Vec<_>, _>>()
+            } => res?,
+        };
 
         let etag = compute_combined_etag(&full_entries);
         if if_none_match == Some(etag.as_str()) {
@@ -268,5 +595,63 @@ impl ProviderSnapshotManager {
             not_modified: false,
             entries,
         })
+    }
+
+    /// Performs one staggered background tick covering ONLY `CatalogRefreshPolicy::Background`
+    /// providers with `force: false` (never wakes `OnDemand` / ACP providers).
+    pub async fn run_background_refresh_tick(&self, cancel: CancellationToken) -> Vec<String> {
+        let bg_providers: Vec<Arc<dyn ProviderClient>> = self
+            .all_providers()
+            .into_iter()
+            .filter(|p| p.catalog_refresh() == CatalogRefreshPolicy::Background)
+            .collect();
+
+        let mut checked = Vec::with_capacity(bg_providers.len());
+        for (idx, provider) in bg_providers.into_iter().enumerate() {
+            if idx > 0 && !self.stagger_step.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(self.stagger_step) => {}
+                }
+            }
+            if cancel.is_cancelled() {
+                break;
+            }
+            let pid = provider.provider_id().to_owned();
+            // Always force: false so valid cached entries (unchanged stat fingerprint) are kept.
+            if self.get_valid_cached_entry(&provider, "global").is_none() {
+                let _ = self.refresh_provider(&pid, None, cancel.clone()).await;
+            }
+            checked.push(pid);
+        }
+        checked
+    }
+
+    /// Starts the single staggered background timer task for Direct (`Background`) providers.
+    pub fn start_background_refresh_loop(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+    ) -> JoinHandle<()> {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(this.background_interval) => {
+                        let _ = this.run_background_refresh_tick(cancel.clone()).await;
+                    }
+                }
+            }
+        })
+    }
+
+    fn provider_semaphore(&self, provider_id: &str) -> Arc<Semaphore> {
+        let mut guard = self.semaphores.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(provider_id.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES_PER_PROVIDER)))
+            .clone()
     }
 }
