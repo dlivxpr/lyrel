@@ -260,7 +260,7 @@ nsh package --target web
 
 ### 结项摘要（2026-12-27，仅本地集成，未推送远端/未开 PR）
 
-- **集成分支与基线**：`feat/slice-2-providers-worktree-terminal`（自 `main` @ `63fd02b` 切出；注：用户指令中提及的 `feat/slice-0-foundation` 为已合并并删除的 Slice 0 分支，本切片沿用 Slice 1 命名规范，如需改名可执行 `git branch -m`）。
+- **集成分支与基线**：全部 12 张竖切片票据与双轴 `code-review` 修复轮原完成于本地集成分支 `feat/slice-2-providers-worktree-terminal`（`@ 9cbfa32`，自 `main` @ `63fd02b` 切出；注：Slice 0 的 `feat/slice-0-foundation` 已合并删除），现已通过本地 squash merge 合入 `main`（提交 `6c58aeb0cccf4c08836250bfadd930860230467e` / `6c58aeb`）；已清理 `feat/slice-2-providers-worktree-terminal` 及全部 `ticket/*` 分支与已注册 worktree，本 spec 与全部 12 张 Slice 2 ticket 均保持 `resolved` 关闭状态。**未执行 `git push`、未开 PR**。
 - **票据结项状态**：全部 12 张票据（`01`–`12`）均已完成审查、合入、独立验证，并在 `.scratch/slice-2-providers-worktree-terminal/issues/` 下标记为 `Status: resolved`：
   - `01` (`6f218ba` / 结项 `d60d334`)、`02` (`d4f0b8b` / `d073a3d`)、`03` (`f713eac` / `e60b774`)、`04` (`5844e44` / `028ab78`)、`05` (`aac1f3b` / `29c492e`)、`06` (`2ba5260` / `38484ba`)、`07` (`1de9139` / `021cb60`)、`08` (`3fc7358` / `7c31cc2`)、`09` (`1f3da88` / `14acb3a`)、`10` (`6c0b5c7` + 集成修复 `787ac60` / `c776323`)、`11` (`cb153c1` / `3f4147d`)、`12` (`8c69b39` / `9c6ecb6`)。
   - 双轴 `code-review` 修复：`6abe7eb` → 合入 `8e3085f`；测试二进制解析修正：`6a80833`。
