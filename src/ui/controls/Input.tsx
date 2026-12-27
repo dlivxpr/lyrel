@@ -59,6 +59,8 @@ export interface InputProps {
   autoComplete?: AutoComplete | TextContentType;
   /** Behavior when Return is pressed. */
   submitBehavior?: SubmitBehavior;
+  /** Optional iOS `InputAccessoryView` `nativeID` attached above the soft keyboard. */
+  iosInputAccessoryViewID?: string;
   /** Optional reduced-motion override for previews. */
   reducedMotion?: boolean;
   /** Accessible name for the input. */
@@ -120,6 +122,7 @@ export function Input(props: InputProps): JSX.Element {
       autoCorrect={props.autoCorrect}
       autoComplete={props.autoComplete}
       submitBehavior={props.submitBehavior}
+      ios={props.iosInputAccessoryViewID ? { inputAccessoryViewID: props.iosInputAccessoryViewID } : undefined}
       accessibilityLabel={props.accessibilityLabel}
       accessibilityDescribedBy={describedBy()}
       accessibilityState={{

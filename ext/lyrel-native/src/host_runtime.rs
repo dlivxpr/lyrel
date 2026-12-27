@@ -1,0 +1,2258 @@
+//! Single-write-owner `HostRuntime` module and pure-capability `HostApi` (`LyrelApi`) class.
+//!
+//! Process-global state survives ~120ms TSX hot reloads so live Host connections,
+//! `owned_subscriptions`, `ReplicaCache`, `SecureStore`, and reactive `Signal` views
+//! remain intact across hot updates.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use nsh_core::prelude::*;
+use serde_json::{Value, json};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::error::connection_lost_error;
+#[cfg(target_arch = "wasm32")]
+use crate::error::feature_unavailable_error;
+use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+use crate::replica_cache::{CachedWorkspaceLabel, ReplicaCache};
+use crate::secure_store::shared_secure_store;
+use crate::timeline_reducer::{
+    COALESCE_DEFAULT_MS, PANE_FIND_LIMITATION_NOTE, PageMergeMode, PaneFindResultDto,
+    TimelineBatchDto, TimelineReducerCore,
+};
+use crate::transport::{TransportKind, validate_transport_slot};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::keepalive::ProbeOutcome;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::transport::native_ws::{
+    ConnectionEvent, WsConnectionHandle, client_runtime, connect_direct_ws,
+};
+
+/// Transport kind exposed to TSX (`HostRuntime` candidate dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum HostTransportKind {
+    /// Desktop private local owner IPC (UDS or Named Pipe).
+    LocalIpc,
+    /// Direct TCP/WebSocket endpoint (`ws://` or `wss://`).
+    DirectWs,
+    /// Reserved Relay slot (Slice 4).
+    Relay,
+    /// Reserved SSH tunnel slot (Slice 4).
+    SshTunnel,
+    /// Reserved Connected Host slot (Slice 4).
+    ConnectedHost,
+}
+
+impl From<HostTransportKind> for TransportKind {
+    fn from(value: HostTransportKind) -> Self {
+        match value {
+            HostTransportKind::LocalIpc => Self::LocalIpc,
+            HostTransportKind::DirectWs => Self::DirectWs,
+            HostTransportKind::Relay => Self::Relay,
+            HostTransportKind::SshTunnel => Self::SshTunnel,
+            HostTransportKind::ConnectedHost => Self::ConnectedHost,
+        }
+    }
+}
+
+impl From<TransportKind> for HostTransportKind {
+    fn from(value: TransportKind) -> Self {
+        match value {
+            TransportKind::LocalIpc => Self::LocalIpc,
+            TransportKind::DirectWs => Self::DirectWs,
+            TransportKind::Relay => Self::Relay,
+            TransportKind::SshTunnel => Self::SshTunnel,
+            TransportKind::ConnectedHost => Self::ConnectedHost,
+        }
+    }
+}
+
+/// Connection lifecycle state for one configured Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum HostConnectionState {
+    /// Not connected.
+    Disconnected,
+    /// Handshake in progress.
+    Connecting,
+    /// Admitted and live.
+    Connected,
+    /// Reconnecting after confirmed socket loss.
+    Reconnecting,
+    /// Last attempt failed or was rejected.
+    Error,
+}
+
+/// Narrow read-only host summary projected to TSX.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct HostSummaryDto {
+    /// Stable client-side host identifier.
+    pub host_id: String,
+    /// Human-readable label shown in the shell.
+    pub label: String,
+    /// Target endpoint (`ws://host:port/ws` or local IPC path).
+    pub url: String,
+    /// Preferred candidate transport.
+    pub transport: HostTransportKind,
+    /// Current connection state.
+    pub state: HostConnectionState,
+    /// Authoritative daemon `serverId` once admitted.
+    pub server_id: Option<String>,
+    /// Negotiated subscription ownership (`"modern"` or `"legacy"`).
+    pub subscription_ownership: Option<String>,
+    /// Last error string when `state == "error"`.
+    pub last_error: Option<String>,
+    /// Count of active `owned_subscriptions` tracked for automatic restore on reconnect.
+    pub active_subscriptions: u32,
+    /// Whether this host has a saved controlled password.
+    pub has_saved_password: bool,
+    /// Whether this client advertises `keeps_host_password: true`.
+    pub keeps_host_password: bool,
+}
+
+/// Reactive wrapper stored inside `nsh_core::global::<HostListSnapshot>()`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, JsObject)]
+pub struct HostListSnapshot {
+    /// Monotonic revision bumped on every host list state change.
+    pub revision: u64,
+    /// Current snapshot of all configured hosts.
+    pub hosts: Vec<HostSummaryDto>,
+}
+
+/// Runtime lifecycle event pushed to `HostRuntime.onEvent` listeners.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct RuntimeEventDto {
+    /// Event kind (`"hostAdded"`, `"hostUpdated"`, `"hostRemoved"`, `"connected"`, `"disconnected"`, `"subscriptionsRestored"`, `"notification"`).
+    pub kind: String,
+    /// Affected host identifier.
+    pub host_id: String,
+    /// Optional detail string or JSON payload.
+    pub detail: Option<String>,
+}
+
+/// Input DTO for adding a new host configuration.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct AddHostInputDto {
+    /// Optional explicit host ID (auto-generated if omitted).
+    pub host_id: Option<String>,
+    /// Human-readable display label.
+    pub label: String,
+    /// WebSocket URL (`ws://127.0.0.1:6789/ws`) or local owner IPC path.
+    pub url: String,
+    /// Preferred transport (`"directWs"` or `"localIpc"`).
+    pub transport: Option<HostTransportKind>,
+}
+
+/// Patch DTO for updating an existing host configuration.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct UpdateHostInputDto {
+    /// Updated display label.
+    pub label: Option<String>,
+    /// Updated endpoint URL or local IPC path.
+    pub url: Option<String>,
+    /// Updated transport kind.
+    pub transport: Option<HostTransportKind>,
+}
+
+/// Outcome of removing a host via `HostRuntime.removeHost`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct RemoveHostResultDto {
+    /// Removed host ID.
+    pub host_id: String,
+    /// Whether online remote credential revocation completed before local key deletion.
+    pub revoked_online: bool,
+    /// Whether local cached data, keypair, and saved password were removed.
+    pub removed_local: bool,
+}
+
+/// Outcome of a foreground-resume dual `5s` check for one host.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct ResumeProbeResultDto {
+    /// Evaluated host ID.
+    pub host_id: String,
+    /// Outcome (`"healthy"`, `"pending"`, `"discardedSuspend"`, `"reconnected"`, `"disconnected"`).
+    pub outcome: String,
+    /// Number of `owned_subscriptions` restored if reconnected.
+    pub restored_subscriptions: u32,
+}
+
+/// Deterministic cross-Host merged workspace label DTO.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct MergedWorkspaceLabelDto {
+    /// Deterministic key `"{hostId}:{name}"`.
+    pub key: String,
+    /// Owning host ID.
+    pub host_id: String,
+    /// Host-local label name.
+    pub name: String,
+    /// Host-local label color preserved independently per host.
+    pub color: String,
+}
+
+/// Per-Host `ReplicaCache` usage metrics DTO.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct CacheStatsDto {
+    /// Current cached bytes for this host.
+    pub used_bytes: usize,
+    /// Soft cap bytes (`128 MiB` default).
+    pub soft_cap_bytes: usize,
+    /// Cached entity row count for this host.
+    pub entity_count: usize,
+    /// Cumulative LRU evictions for this host.
+    pub evictions: u64,
+}
+
+type TimelineListenerEntry = (String, String, Callback<TimelineBatchDto>);
+
+thread_local! {
+    static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_SUB_LISTENERS: RefCell<HashMap<u64, (String, Callback<Value>)>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_TIMELINE_LISTENERS: RefCell<HashMap<u64, TimelineListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
+    static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
+    #[cfg(target_arch = "wasm32")]
+    static ENGINE_START_MS: RefCell<u64> = const { RefCell::new(0) };
+}
+
+fn current_thread_mailbox_id() -> u64 {
+    ENGINE_MAILBOX_ID.with(|cell| {
+        if let Some(id) = *cell.borrow() {
+            return id;
+        }
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        core()
+            .mailboxes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id)
+            .or_default();
+        *cell.borrow_mut() = Some(id);
+        id
+    })
+}
+
+fn enqueue_dispatch_all(item: PendingEngineDispatch) {
+    let mut mailboxes = core().mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+    for q in mailboxes.values_mut() {
+        q.push_back(item.clone());
+    }
+}
+
+#[derive(Clone)]
+enum PendingEngineDispatch {
+    RuntimeEvent(RuntimeEventDto),
+    #[cfg(not(target_arch = "wasm32"))]
+    SubscriptionNotification {
+        host_id: String,
+        payload: Value,
+    },
+    SnapshotDirty,
+}
+
+fn engine_now_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        ENGINE_START_MS.with(|m| {
+            let mut v = m.borrow_mut();
+            *v = v.saturating_add(16);
+            *v
+        })
+    }
+}
+
+fn try_start_engine_pump_if_needed() {
+    let should_start = ENGINE_PUMP_STARTED.with(|flag| !*flag.borrow());
+    if should_start {
+        ensure_engine_pump();
+    }
+}
+
+/// Ensures the background pump is running when called from a `#[module]` method with `cx: &mut ModuleCx`.
+fn ensure_engine_pump() {
+    let _ = current_thread_mailbox_id();
+    let already_running = ENGINE_PUMP_STARTED.with(|flag| {
+        let mut started = flag.borrow_mut();
+        if *started {
+            true
+        } else {
+            *started = true;
+            false
+        }
+    });
+    if already_running {
+        return;
+    }
+    spawn(async {
+        loop {
+            drain_pending_engine_dispatches();
+            timer(std::time::Duration::from_millis(8)).await;
+        }
+    });
+}
+
+fn maybe_prune_thread_mailbox() {
+    let all_empty = ENGINE_EVENT_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_SUB_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_TIMELINE_LISTENERS.with(|m| m.borrow().is_empty());
+    if !all_empty {
+        return;
+    }
+    ENGINE_MAILBOX_ID.with(|cell| {
+        if let Some(id) = cell.borrow_mut().take() {
+            core()
+                .mailboxes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+        }
+    });
+}
+
+fn merge_payload_preserving_reserved(msg: &mut Value, payload: Value, reserved: &[&str]) {
+    if let Value::Object(map) = payload
+        && let Some(obj) = msg.as_object_mut()
+    {
+        for (k, v) in map {
+            if !reserved.contains(&k.as_str()) {
+                obj.insert(k, v);
+            }
+        }
+    }
+}
+
+fn drain_pending_engine_dispatches() {
+    let now_ms = engine_now_ms();
+    let maybe_mailbox_id = ENGINE_MAILBOX_ID.with(|cell| *cell.borrow());
+    let items: Vec<PendingEngineDispatch> = if let Some(mailbox_id) = maybe_mailbox_id {
+        let mut mailboxes = core().mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+        mailboxes
+            .get_mut(&mailbox_id)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut snapshot_dirty = false;
+    for item in items {
+        match item {
+            PendingEngineDispatch::RuntimeEvent(evt) => {
+                ENGINE_EVENT_LISTENERS.with(|map| {
+                    for cb in map.borrow().values() {
+                        cb.post(evt.clone());
+                    }
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::SubscriptionNotification { host_id, payload } => {
+                ENGINE_SUB_LISTENERS.with(|map| {
+                    for (sub_host, cb) in map.borrow().values() {
+                        if sub_host == &host_id {
+                            cb.post(payload.clone());
+                        }
+                    }
+                });
+            }
+            PendingEngineDispatch::SnapshotDirty => {
+                snapshot_dirty = true;
+            }
+        }
+    }
+
+    // Emit at most one coalesced TimelineBatchDto per (host_id, agent_id) whose 16-32ms window elapsed.
+    let due_batches: Vec<(String, String, TimelineBatchDto)> = {
+        let mut reducers = core()
+            .timeline_reducers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for ((host_id, agent_id), reducer) in reducers.iter_mut() {
+            if let Some(batch) = reducer.flush_if_due(now_ms) {
+                out.push((host_id.clone(), agent_id.clone(), batch));
+            }
+        }
+        out
+    };
+    if !due_batches.is_empty() {
+        ENGINE_TIMELINE_LISTENERS.with(|map| {
+            let borrowed = map.borrow();
+            for (host_id, agent_id, batch) in due_batches {
+                for (sub_host, sub_agent, cb) in borrowed.values() {
+                    if sub_host == &host_id && sub_agent == &agent_id {
+                        cb.post(batch.clone());
+                    }
+                }
+            }
+        });
+    }
+
+    if snapshot_dirty {
+        global::<HostListSnapshot>().set(core().snapshot());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct OwnedSubscriptionRecord {
+    sub_key: u64,
+    kind: String, // "directory" | "timeline"
+    target: String,
+    #[allow(dead_code)]
+    server_subscription_id: Option<String>,
+}
+
+struct HostEntry {
+    summary: HostSummaryDto,
+    #[cfg(not(target_arch = "wasm32"))]
+    conn: Option<WsConnectionHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    conn_gen: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    wants_connection: bool,
+    subscriptions: BTreeMap<u64, OwnedSubscriptionRecord>,
+}
+
+struct RuntimeCore {
+    hosts: Mutex<BTreeMap<String, HostEntry>>,
+    mailboxes: Mutex<HashMap<u64, VecDeque<PendingEngineDispatch>>>,
+    timeline_reducers: Mutex<HashMap<(String, String), TimelineReducerCore>>,
+    timeline_reducer_refs: Mutex<HashMap<(String, String), usize>>,
+    next_id: AtomicU64,
+    revision: AtomicU64,
+    _pump_guard: AtomicBool,
+    cache: ReplicaCache,
+}
+
+impl RuntimeCore {
+    fn new() -> Self {
+        Self {
+            hosts: Mutex::new(BTreeMap::new()),
+            mailboxes: Mutex::new(HashMap::new()),
+            timeline_reducers: Mutex::new(HashMap::new()),
+            timeline_reducer_refs: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            revision: AtomicU64::new(1),
+            _pump_guard: AtomicBool::new(false),
+            cache: ReplicaCache::open_default(),
+        }
+    }
+
+    fn snapshot(&self) -> HostListSnapshot {
+        let hosts = self
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|e| {
+                let mut s = e.summary.clone();
+                s.active_subscriptions = e.subscriptions.len() as u32;
+                s.has_saved_password = shared_secure_store()
+                    .has_host_password(&s.host_id)
+                    .unwrap_or(false);
+                s
+            })
+            .collect();
+        HostListSnapshot {
+            revision: self.revision.load(Ordering::Acquire),
+            hosts,
+        }
+    }
+
+    fn publish_snapshot(&self) {
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        enqueue_dispatch_all(PendingEngineDispatch::SnapshotDirty);
+    }
+
+    fn emit_event(&self, kind: &str, host_id: &str, detail: Option<String>) {
+        let evt = RuntimeEventDto {
+            kind: kind.to_owned(),
+            host_id: host_id.to_owned(),
+            detail,
+        };
+        enqueue_dispatch_all(PendingEngineDispatch::RuntimeEvent(evt));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn notify_subscribers(&self, host_id: &str, payload: Value) {
+        // Ingest once into the single Rust-owned TimelineReducer (coalesced 16–32ms)
+        // before fanning out raw notifications to per-engine-thread mailboxes.
+        if let Some(agent_id) = payload
+            .get("payload")
+            .and_then(|p| p.get("agentId"))
+            .and_then(Value::as_str)
+        {
+            let now_ms = engine_now_ms();
+            let mut reducers = self
+                .timeline_reducers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(reducer) = reducers.get_mut(&(host_id.to_owned(), agent_id.to_owned())) {
+                reducer.ingest_notification(&payload, now_ms);
+            }
+        }
+        enqueue_dispatch_all(PendingEngineDispatch::SubscriptionNotification {
+            host_id: host_id.to_owned(),
+            payload,
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_conn(&self, host_id: &str) -> Result<WsConnectionHandle, String> {
+        let guard = self.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(host_id).ok_or_else(|| {
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("unknown host_id '{host_id}'"),
+                false,
+            )
+        })?;
+        if let Some(conn) = &entry.conn {
+            Ok(conn.clone())
+        } else {
+            let sid = entry.summary.server_id.as_deref().unwrap_or(host_id);
+            Err(connection_lost_error(sid, None, "host is not connected"))
+        }
+    }
+}
+
+fn core() -> &'static Arc<RuntimeCore> {
+    static CORE: OnceLock<Arc<RuntimeCore>> = OnceLock::new();
+    CORE.get_or_init(|| Arc::new(RuntimeCore::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn restore_owned_subscriptions(
+    runtime: &Arc<RuntimeCore>,
+    host_id: &str,
+    conn: &WsConnectionHandle,
+) -> u32 {
+    let subs: Vec<(u64, String, String)> = {
+        let guard = runtime.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get(host_id) else {
+            return 0;
+        };
+        entry
+            .subscriptions
+            .values()
+            .map(|s| (s.sub_key, s.kind.clone(), s.target.clone()))
+            .collect()
+    };
+
+    let mut restored = 0u32;
+    for (sub_key, kind, target) in subs {
+        let req = match kind.as_str() {
+            "directory" => json!({
+                "type": "session.events.set_subscription.request",
+                "events": [],
+            }),
+            _ => json!({
+                "type": "agent.timeline.set_subscription.request",
+                "agentId": target,
+            }),
+        };
+        if let Ok(resp) = conn.send_rpc(req, true, Duration::from_secs(5)).await {
+            let server_sub_id = resp
+                .get("payload")
+                .and_then(|p| p.get("subscriptionId"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let mut guard = runtime.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(host_id)
+                && let Some(sub) = entry.subscriptions.get_mut(&sub_key)
+            {
+                sub.server_subscription_id = server_sub_id;
+            }
+            restored += 1;
+        }
+    }
+    if restored > 0 {
+        runtime.emit_event("subscriptionsRestored", host_id, Some(restored.to_string()));
+    }
+    restored
+}
+
+/// Single-write-owner `HostRuntime` module exposed to TSX.
+#[module]
+pub struct HostRuntime;
+
+#[module]
+impl HostRuntime {
+    /// Returns a tracked reactive `Accessor<HostListSnapshot>` surviving TSX hot reloads.
+    pub fn hosts(cx: &mut ModuleCx) -> Signal<HostListSnapshot> {
+        let _ = cx;
+        try_start_engine_pump_if_needed();
+        let sig = global::<HostListSnapshot>();
+        sig.set(core().snapshot());
+        sig
+    }
+
+    /// Registers a runtime lifecycle event listener and returns a `Stop` cleanup handle.
+    pub fn on_event(#[args(event)] listener: Callback<RuntimeEventDto>, cx: &mut ModuleCx) -> Stop {
+        let _ = cx;
+        ensure_engine_pump();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        ENGINE_EVENT_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, listener);
+        });
+        Stop::new(move || {
+            ENGINE_EVENT_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        })
+    }
+
+    /// Returns a plain snapshot list of configured hosts.
+    pub fn list_hosts() -> Vec<HostSummaryDto> {
+        core().snapshot().hosts
+    }
+
+    /// Adds a new host configuration and updates the reactive `hosts()` signal.
+    pub fn add_host(input: AddHostInputDto, cx: &mut ModuleCx) -> Result<HostSummaryDto, String> {
+        let _ = cx;
+        let transport = input.transport.unwrap_or(HostTransportKind::DirectWs);
+        validate_transport_slot(transport.into())?;
+
+        if input.label.trim().is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "host label must not be empty",
+                false,
+            ));
+        }
+        if input.url.trim().is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "host url must not be empty",
+                false,
+            ));
+        }
+
+        let host_id = match input.host_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_owned(),
+            _ => {
+                let n = core().next_id.fetch_add(1, Ordering::Relaxed);
+                format!("host_{n}")
+            }
+        };
+
+        let summary = HostSummaryDto {
+            host_id: host_id.clone(),
+            label: input.label.trim().to_owned(),
+            url: input.url.trim().to_owned(),
+            transport,
+            state: HostConnectionState::Disconnected,
+            server_id: None,
+            subscription_ownership: None,
+            last_error: None,
+            active_subscriptions: 0,
+            has_saved_password: shared_secure_store()
+                .has_host_password(&host_id)
+                .unwrap_or(false),
+            keeps_host_password: shared_secure_store().keeps_host_password(),
+        };
+
+        {
+            let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.contains_key(&host_id) {
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("host '{host_id}' already exists"),
+                    false,
+                ));
+            }
+            guard.insert(
+                host_id.clone(),
+                HostEntry {
+                    summary: summary.clone(),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    conn: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    conn_gen: 0,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    wants_connection: false,
+                    subscriptions: BTreeMap::new(),
+                },
+            );
+        }
+        core().publish_snapshot();
+        core().emit_event("hostAdded", &host_id, None);
+        drain_pending_engine_dispatches();
+        Ok(summary)
+    }
+
+    /// Updates an existing host's label, endpoint URL, or transport kind.
+    pub fn update_host(
+        host_id: String,
+        patch: UpdateHostInputDto,
+        cx: &mut ModuleCx,
+    ) -> Result<HostSummaryDto, String> {
+        let _ = cx;
+        if let Some(t) = patch.transport {
+            validate_transport_slot(t.into())?;
+        }
+        let updated = {
+            let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(&host_id).ok_or_else(|| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("unknown host_id '{host_id}'"),
+                    false,
+                )
+            })?;
+            if let Some(label) = patch.label {
+                entry.summary.label = label.trim().to_owned();
+            }
+            if let Some(url) = patch.url {
+                entry.summary.url = url.trim().to_owned();
+            }
+            if let Some(transport) = patch.transport {
+                entry.summary.transport = transport;
+            }
+            entry.summary.clone()
+        };
+        core().publish_snapshot();
+        core().emit_event("hostUpdated", &host_id, None);
+        drain_pending_engine_dispatches();
+        Ok(updated)
+    }
+
+    /// Removes a host: attempts online remote revocation FIRST when connected, then deletes
+    /// the local keypair, saved password, and cached replica rows.
+    pub async fn remove_host(
+        host_id: String,
+        force_offline: Option<bool>,
+    ) -> Result<RemoveHostResultDto, String> {
+        let force = force_offline.unwrap_or(false);
+        let rt = core();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let maybe_conn = {
+            let guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.get(&host_id).and_then(|e| e.conn.clone())
+        };
+
+        // Perform the async remote credential revocation RPC BEFORE entering the
+        // synchronous `shared_secure_store().remove_host(...)` call (no nested `block_on`).
+        let cred_id = shared_secure_store().persisted_credential_id(&host_id)?;
+        let precomputed_revoke: Result<(), String> = if let Some(cid) = cred_id {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if let Some(conn) = maybe_conn.as_ref() {
+                    let c = conn.clone();
+                    let join_res = client_runtime()
+                        .spawn(async move {
+                            c.send_rpc(
+                                json!({
+                                    "type": "access.credential.revoke.request",
+                                    "credentialId": cid,
+                                }),
+                                false,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                        })
+                        .await;
+                    match join_res {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(err)) => Err(err),
+                        Err(err) => Err(format!("revocation task join error: {err}")),
+                    }
+                } else {
+                    Err("host is offline; cannot revoke credential remotely".to_owned())
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = cid;
+                Err("host is offline; cannot revoke credential remotely".to_owned())
+            }
+        } else {
+            Ok(())
+        };
+
+        let revoked_online =
+            shared_secure_store().remove_host(&host_id, force, |_cred_id| precomputed_revoke)?;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(conn) = maybe_conn {
+            conn.close();
+        }
+
+        rt.hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&host_id);
+        let _ = rt.cache.delete_host(&host_id);
+        rt.publish_snapshot();
+        rt.emit_event("hostRemoved", &host_id, None);
+        drain_pending_engine_dispatches();
+        Ok(RemoveHostResultDto {
+            host_id,
+            revoked_online,
+            removed_local: true,
+        })
+    }
+
+    /// Connects to a configured host (completing Ed25519 challenge-response when a keypair exists).
+    pub async fn connect(
+        host_id: String,
+        password: Option<String>,
+    ) -> Result<HostSummaryDto, String> {
+        let rt = core();
+        let (url, transport) = {
+            let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(&host_id).ok_or_else(|| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("unknown host_id '{host_id}'"),
+                    false,
+                )
+            })?;
+            entry.summary.state = HostConnectionState::Connecting;
+            entry.summary.last_error = None;
+            (entry.summary.url.clone(), entry.summary.transport)
+        };
+        rt.publish_snapshot();
+
+        validate_transport_slot(transport.into())?;
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (url, password);
+            let err = feature_unavailable_error(
+                "HostRuntime.connect",
+                "WebSocket runtime transport is not compiled for wasm32 native stub",
+            );
+            if let Some(entry) = rt
+                .hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&host_id)
+            {
+                entry.summary.state = HostConnectionState::Error;
+                entry.summary.last_error = Some(err.clone());
+            }
+            rt.publish_snapshot();
+            Err(err)
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if transport == HostTransportKind::LocalIpc {
+                let auth_resp =
+                    crate::transport::send_local_ipc_json(&url, &json!({ "type": "owner_auth" }))?;
+                let server_id = auth_resp
+                    .get("server_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let listen = auth_resp
+                    .get("listen")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "local IPC owner_auth missing listen address".to_owned())?;
+                let ws_url = format!("ws://{listen}/ws");
+                return connect_ws_and_store(rt, &host_id, &ws_url, password, server_id)
+                    .await
+                    .map(|(summary, _)| summary);
+            }
+            connect_ws_and_store(rt, &host_id, &url, password, None)
+                .await
+                .map(|(summary, _)| summary)
+        }
+    }
+
+    /// Gracefully disconnects a host without deleting its saved keypair or host password.
+    pub async fn disconnect(host_id: String) -> Result<HostSummaryDto, String> {
+        let rt = core();
+        let summary = {
+            let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(&host_id).ok_or_else(|| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("unknown host_id '{host_id}'"),
+                    false,
+                )
+            })?;
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(conn) = entry.conn.take() {
+                conn.close();
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                entry.wants_connection = false;
+            }
+            entry.summary.state = HostConnectionState::Disconnected;
+            entry.summary.clone()
+        };
+        rt.publish_snapshot();
+        rt.emit_event("disconnected", &host_id, Some("user_disconnect".to_owned()));
+        drain_pending_engine_dispatches();
+        Ok(summary)
+    }
+
+    /// Triggers foreground-resume dual `5s` window probes (zero-backoff reconnect + restores
+    /// all `owned_subscriptions` when confirmed dead).
+    pub async fn notify_foreground_resume(
+        host_id: Option<String>,
+    ) -> Result<Vec<ResumeProbeResultDto>, String> {
+        let rt = core();
+        let target_ids: Vec<String> = match host_id {
+            Some(id) => vec![id],
+            None => rt
+                .hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .keys()
+                .cloned()
+                .collect(),
+        };
+
+        let mut results = Vec::new();
+        for id in target_ids {
+            #[cfg(target_arch = "wasm32")]
+            {
+                results.push(ResumeProbeResultDto {
+                    host_id: id,
+                    outcome: "healthy".to_owned(),
+                    restored_subscriptions: 0,
+                });
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (url, maybe_conn, wants_conn) = {
+                    let guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                    match guard.get(&id) {
+                        Some(entry) => (
+                            entry.summary.url.clone(),
+                            entry.conn.clone(),
+                            entry.wants_connection,
+                        ),
+                        None => continue,
+                    }
+                };
+                if let Some(conn) = maybe_conn {
+                    if conn.is_alive() {
+                        let sample = crate::transport::native_ws::current_clock_sample();
+                        let outcome = match conn.check_foreground_resume(sample) {
+                            ProbeOutcome::Healthy => "healthy",
+                            ProbeOutcome::Pending => "pending",
+                            ProbeOutcome::DiscardedSuspend { .. } => "discardedSuspend",
+                            ProbeOutcome::WindowFailedWaitSecond { .. } => "pending",
+                            ProbeOutcome::ConfirmedDead { .. } => {
+                                // Immediate zero-backoff reconnect + restore owned_subscriptions.
+                                conn.close();
+                                match connect_ws_and_store(rt, &id, &url, None, None).await {
+                                    Ok((_, restored)) => {
+                                        results.push(ResumeProbeResultDto {
+                                            host_id: id,
+                                            outcome: "reconnected".to_owned(),
+                                            restored_subscriptions: restored,
+                                        });
+                                        continue;
+                                    }
+                                    Err(_) => "disconnected",
+                                }
+                            }
+                        };
+                        results.push(ResumeProbeResultDto {
+                            host_id: id,
+                            outcome: outcome.to_owned(),
+                            restored_subscriptions: 0,
+                        });
+                    } else {
+                        // Already dead: immediate zero-backoff reconnect + restore subscriptions.
+                        match connect_ws_and_store(rt, &id, &url, None, None).await {
+                            Ok((_, restored)) => {
+                                results.push(ResumeProbeResultDto {
+                                    host_id: id,
+                                    outcome: "reconnected".to_owned(),
+                                    restored_subscriptions: restored,
+                                });
+                            }
+                            Err(_) => {
+                                results.push(ResumeProbeResultDto {
+                                    host_id: id,
+                                    outcome: "disconnected".to_owned(),
+                                    restored_subscriptions: 0,
+                                });
+                            }
+                        }
+                    }
+                } else if wants_conn {
+                    // Unexpectedly disconnected host: zero-backoff reconnect + restore subscriptions.
+                    match connect_ws_and_store(rt, &id, &url, None, None).await {
+                        Ok((_, restored)) => {
+                            results.push(ResumeProbeResultDto {
+                                host_id: id,
+                                outcome: "reconnected".to_owned(),
+                                restored_subscriptions: restored,
+                            });
+                        }
+                        Err(_) => {
+                            results.push(ResumeProbeResultDto {
+                                host_id: id,
+                                outcome: "disconnected".to_owned(),
+                                restored_subscriptions: 0,
+                            });
+                        }
+                    }
+                } else {
+                    results.push(ResumeProbeResultDto {
+                        host_id: id,
+                        outcome: "disconnected".to_owned(),
+                        restored_subscriptions: 0,
+                    });
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    /// Returns a pure `HostApi` (`LyrelApi`) capability handle bound to `host_id`.
+    pub fn get_api(host_id: String) -> Result<HostApi, String> {
+        let exists = core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&host_id);
+        if !exists {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("unknown host_id '{host_id}'"),
+                false,
+            ));
+        }
+        Ok(HostApi { host_id })
+    }
+
+    /// Computes a deterministic merged cross-Host workspace label projection preserving
+    /// independent colors per host.
+    pub fn merged_workspace_labels() -> Result<Vec<MergedWorkspaceLabelDto>, String> {
+        let host_ids: Vec<String> = core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        let merged = core().cache.merged_workspace_labels(&host_ids)?;
+        Ok(merged
+            .into_iter()
+            .map(|l| MergedWorkspaceLabelDto {
+                key: l.key,
+                host_id: l.host_id,
+                name: l.name,
+                color: l.color,
+            })
+            .collect())
+    }
+
+    /// Returns `ReplicaCache` usage metrics for one host.
+    pub fn cache_stats(host_id: String) -> Result<CacheStatsDto, String> {
+        let s = core().cache.host_stats(&host_id)?;
+        Ok(CacheStatsDto {
+            used_bytes: s.used_bytes,
+            soft_cap_bytes: s.soft_cap_bytes,
+            entity_count: s.entity_count,
+            evictions: s.evictions,
+        })
+    }
+
+    /// Advertises `keeps_host_password: true` by default.
+    pub fn keeps_host_password() -> bool {
+        shared_secure_store().keeps_host_password()
+    }
+
+    /// Validates whether a candidate transport slot is active in Slice 1.
+    pub fn check_transport_slot(transport: HostTransportKind) -> Result<bool, String> {
+        validate_transport_slot(transport.into()).map(|()| true)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn connect_ws_and_store(
+    rt: &Arc<RuntimeCore>,
+    host_id: &str,
+    ws_url: &str,
+    password: Option<String>,
+    _known_server_id: Option<String>,
+) -> Result<(HostSummaryDto, u32), String> {
+    let effective_pw = password.or_else(|| {
+        shared_secure_store()
+            .load_host_password(host_id)
+            .ok()
+            .flatten()
+    });
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<ConnectionEvent>();
+    let host_id_owned = host_id.to_owned();
+    let ws_url_owned = ws_url.to_owned();
+    let client_id = format!("lyrel-nsh-{host_id}");
+
+    let connect_res = client_runtime()
+        .spawn(async move {
+            connect_direct_ws(
+                &host_id_owned,
+                &ws_url_owned,
+                &client_id,
+                effective_pw,
+                shared_secure_store(),
+                event_tx,
+            )
+            .await
+        })
+        .await
+        .map_err(|err| format!("connection task join error: {err}"))?;
+
+    let (conn, info) = match connect_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(entry) = rt
+                .hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(host_id)
+            {
+                entry.summary.state = HostConnectionState::Error;
+                entry.summary.last_error = Some(err.clone());
+            }
+            rt.publish_snapshot();
+            return Err(err);
+        }
+    };
+
+    let (summary, my_conn_gen) = {
+        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(host_id).ok_or_else(|| {
+            conn.close();
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("host '{host_id}' was removed during connect"),
+                false,
+            )
+        })?;
+        entry.conn_gen = entry.conn_gen.wrapping_add(1);
+        entry.conn = Some(conn.clone());
+        entry.wants_connection = true;
+        entry.summary.state = HostConnectionState::Connected;
+        entry.summary.server_id = Some(info.server_id);
+        entry.summary.subscription_ownership = Some(info.subscription_ownership);
+        entry.summary.last_error = None;
+        (entry.summary.clone(), entry.conn_gen)
+    };
+
+    // Spawn lightweight notification forwarder bound to `my_conn_gen` so a stale
+    // socket closing after zero-backoff reconnect can never clobber the live state.
+    let fwd_rt = Arc::clone(rt);
+    let fwd_host_id = host_id.to_owned();
+    client_runtime().spawn(async move {
+        while let Some(evt) = event_rx.recv().await {
+            match evt {
+                ConnectionEvent::SessionNotification(val) => {
+                    fwd_rt.notify_subscribers(&fwd_host_id, val.clone());
+                    fwd_rt.emit_event(
+                        "notification",
+                        &fwd_host_id,
+                        serde_json::to_string(&val).ok(),
+                    );
+                }
+                ConnectionEvent::Disconnected { reason } => {
+                    let is_current = {
+                        let mut guard = fwd_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = guard.get_mut(&fwd_host_id)
+                            && entry.conn_gen == my_conn_gen
+                        {
+                            entry.conn = None;
+                            entry.summary.state = HostConnectionState::Disconnected;
+                            entry.summary.last_error = Some(reason.clone());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if is_current {
+                        fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
+                    }
+                    break;
+                }
+                ConnectionEvent::PongReceived => {}
+            }
+        }
+    });
+
+    // Automatically restore any previously registered `owned_subscriptions` exactly once.
+    let restored = client_runtime()
+        .spawn({
+            let rt_clone = Arc::clone(rt);
+            let hid = host_id.to_owned();
+            let c = conn.clone();
+            async move { restore_owned_subscriptions(&rt_clone, &hid, &c).await }
+        })
+        .await
+        .unwrap_or(0);
+
+    rt.publish_snapshot();
+    rt.emit_event("connected", host_id, summary.server_id.clone());
+    drain_pending_engine_dispatches();
+    Ok((summary, restored))
+}
+
+/// Pure `LyrelApi` capability handle bound to one host (NO connection lifecycle methods!).
+#[class]
+pub struct HostApi {
+    host_id: String,
+}
+
+#[class]
+impl HostApi {
+    /// Returns the host ID bound to this capability handle.
+    #[getter]
+    pub fn host_id(&self) -> String {
+        self.host_id.clone()
+    }
+
+    /// Returns the daemon `server_id` learned on admission, or `null` if never admitted.
+    #[getter]
+    pub fn server_id(&self) -> Option<String> {
+        core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.host_id)
+            .and_then(|e| e.summary.server_id.clone())
+    }
+
+    /// Subscribes to directory updates (`owned_subscriptions`); auto-restores on reconnect.
+    pub fn subscribe_directory(
+        &self,
+        scope: String,
+        #[args(event)] listener: Callback<Value>,
+    ) -> Result<Stop, String> {
+        register_owned_subscription(&self.host_id, "directory", &scope, listener)
+    }
+
+    /// Subscribes to timeline updates for `agent_id` (`owned_subscriptions`); auto-restores on reconnect.
+    pub fn subscribe_timeline(
+        &self,
+        agent_id: String,
+        #[args(event)] listener: Callback<Value>,
+    ) -> Result<Stop, String> {
+        register_owned_subscription(&self.host_id, "timeline", &agent_id, listener)
+    }
+
+    /// Subscribes to Rust-coalesced (`16–32ms`) timeline updates for `agent_id`.
+    /// Registers an `owned_subscription` so reconnect automatically restores it.
+    pub fn subscribe_timeline_reduced(
+        &self,
+        agent_id: String,
+        coalesce_window_ms: Option<u64>,
+        #[args(batch)] listener: Callback<TimelineBatchDto>,
+    ) -> Result<Stop, String> {
+        ensure_engine_pump();
+        let rt = core();
+        let sub_key = rt.next_id.fetch_add(1, Ordering::Relaxed);
+        let window_ms = coalesce_window_ms.unwrap_or(COALESCE_DEFAULT_MS);
+        {
+            let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_mut(&self.host_id).ok_or_else(|| {
+                coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("unknown host_id '{}'", self.host_id),
+                    false,
+                )
+            })?;
+            entry.subscriptions.insert(
+                sub_key,
+                OwnedSubscriptionRecord {
+                    sub_key,
+                    kind: "timeline".to_owned(),
+                    target: agent_id.clone(),
+                    server_subscription_id: None,
+                },
+            );
+        }
+        let reducer_key = (self.host_id.clone(), agent_id.clone());
+        {
+            let mut refs = rt
+                .timeline_reducer_refs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *refs.entry(reducer_key.clone()).or_insert(0) += 1;
+        }
+        {
+            let mut reducers = rt
+                .timeline_reducers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reducers
+                .entry(reducer_key)
+                .or_insert_with(|| TimelineReducerCore::new(agent_id.clone(), window_ms));
+        }
+        let host_id_owned = self.host_id.clone();
+        let agent_id_owned = agent_id.clone();
+        ENGINE_TIMELINE_LISTENERS.with(|map| {
+            map.borrow_mut()
+                .insert(sub_key, (host_id_owned, agent_id_owned, listener));
+        });
+
+        let cleanup_host_id = self.host_id.clone();
+        let cleanup_agent_id = agent_id;
+        Ok(Stop::new(move || {
+            let removed_local =
+                ENGINE_TIMELINE_LISTENERS.with(|map| map.borrow_mut().remove(&sub_key).is_some());
+            {
+                let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&cleanup_host_id) {
+                    entry.subscriptions.remove(&sub_key);
+                }
+            }
+            if removed_local {
+                let key = (cleanup_host_id, cleanup_agent_id);
+                let should_drop_reducer = {
+                    let mut refs = core()
+                        .timeline_reducer_refs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match refs.get_mut(&key) {
+                        Some(count) if *count > 1 => {
+                            *count -= 1;
+                            false
+                        }
+                        Some(_) => {
+                            refs.remove(&key);
+                            true
+                        }
+                        None => false,
+                    }
+                };
+                if should_drop_reducer {
+                    let mut reducers = core()
+                        .timeline_reducers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    reducers.remove(&key);
+                }
+            }
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
+    /// Merges a fetched timeline page (`"replace"`, `"prepend"`, or `"resync"`) through
+    /// the single Rust-owned `TimelineReducer` for `agent_id`.
+    pub fn apply_timeline_page(
+        &self,
+        agent_id: String,
+        page: Value,
+        mode: String,
+    ) -> Result<TimelineBatchDto, String> {
+        let merge_mode = match mode.as_str() {
+            "replace" => PageMergeMode::Replace,
+            "prepend" => PageMergeMode::Prepend,
+            "resync" => PageMergeMode::Resync,
+            other => {
+                return Err(coded_error(
+                    CODE_INVALID_ARGUMENT,
+                    format!("invalid page merge mode '{other}'"),
+                    false,
+                ));
+            }
+        };
+        let now_ms = engine_now_ms();
+        let mut reducers = core()
+            .timeline_reducers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reducer = reducers
+            .entry((self.host_id.clone(), agent_id.clone()))
+            .or_insert_with(|| TimelineReducerCore::new(agent_id, COALESCE_DEFAULT_MS));
+        Ok(reducer.apply_page(&page, merge_mode, now_ms))
+    }
+
+    /// Creates a new agent session on this host.
+    pub async fn create_agent(this: Instance<Self>, config: Value) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "agent.create.request", "config": config }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Lists agent sessions on this host.
+    pub async fn list_agents(
+        this: Instance<Self>,
+        include_background: Option<bool>,
+        include_internal: Option<bool>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fetch_agents_request",
+                "includeBackground": include_background.unwrap_or(false),
+                "includeInternal": include_internal.unwrap_or(false),
+            }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Fetches a paginated timeline page for `agent_id` (`tail`, `before`, or `after`).
+    pub async fn fetch_timeline(
+        this: Instance<Self>,
+        agent_id: String,
+        options: Option<Value>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "fetch_agent_timeline_request",
+            "agentId": agent_id,
+        });
+        if let Some(opts) = options {
+            merge_payload_preserving_reserved(&mut msg, opts, &["type", "agentId"]);
+        }
+        send_host_rpc(&host_id, msg, true, 15_000).await
+    }
+
+    /// Lists registered projects (offline-first cache fallback when disconnected).
+    pub async fn list_projects(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        match send_host_rpc(
+            &host_id,
+            json!({ "type": "project.list.request" }),
+            true,
+            10_000,
+        )
+        .await
+        {
+            Ok(resp) => {
+                if let Some(payload) = resp.get("payload") {
+                    let sync = payload.get("sync");
+                    let generation = sync
+                        .and_then(|s| s.get("generation"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let seq = sync
+                        .and_then(|s| s.get("headSeq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if let Some(arr) = payload.get("projects").and_then(Value::as_array) {
+                        let upserts: Vec<(String, Value)> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                let id = item.get("projectId").and_then(Value::as_str)?;
+                                Some((id.to_owned(), item.clone()))
+                            })
+                            .collect();
+                        let _ = core().cache.commit_network_snapshot(
+                            &host_id,
+                            "projects",
+                            generation,
+                            seq,
+                            &upserts,
+                            &[],
+                        );
+                    }
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Ok(Some(cached)) = core().cache.load_scope_on_demand(&host_id, "projects") {
+                    let items: Vec<Value> = cached.entities.into_values().collect();
+                    return Ok(json!({
+                        "type": "project.list.response",
+                        "fromCache": true,
+                        "payload": { "projects": items },
+                    }));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Registers a local directory as a Project.
+    pub async fn add_project(this: Instance<Self>, cwd: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "project.add.request", "cwd": cwd }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Renames a Project.
+    pub async fn rename_project(
+        this: Instance<Self>,
+        project_id: String,
+        custom_name: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "project.rename.request",
+                "projectId": project_id,
+                "customName": custom_name,
+            }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Removes a Project from the daemon registry.
+    pub async fn remove_project(this: Instance<Self>, project_id: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "project.remove.request", "projectId": project_id }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Lists workspaces (offline-first cache fallback when disconnected).
+    pub async fn list_workspaces(
+        this: Instance<Self>,
+        include_background: Option<bool>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        match send_host_rpc(
+            &host_id,
+            json!({
+                "type": "fetch_workspaces_request",
+                "includeBackground": include_background.unwrap_or(false),
+                "filter": {},
+                "sort": {},
+                "page": {},
+                "subscribe": false,
+            }),
+            true,
+            10_000,
+        )
+        .await
+        {
+            Ok(resp) => {
+                if let Some(payload) = resp.get("payload") {
+                    let sync = payload.get("sync");
+                    let generation = sync
+                        .and_then(|s| s.get("generation"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let seq = sync
+                        .and_then(|s| s.get("headSeq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    if let Some(arr) = payload.get("entries").and_then(Value::as_array) {
+                        let upserts: Vec<(String, Value)> = arr
+                            .iter()
+                            .filter_map(|item| {
+                                let id = item
+                                    .get("workspaceId")
+                                    .or_else(|| item.get("id"))
+                                    .and_then(Value::as_str)?;
+                                Some((id.to_owned(), item.clone()))
+                            })
+                            .collect();
+                        let _ = core().cache.commit_network_snapshot(
+                            &host_id,
+                            "workspaces",
+                            generation,
+                            seq,
+                            &upserts,
+                            &[],
+                        );
+                    }
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Ok(Some(cached)) = core().cache.load_scope_on_demand(&host_id, "workspaces")
+                {
+                    let items: Vec<Value> = cached.entities.into_values().collect();
+                    return Ok(json!({
+                        "type": "fetch_workspaces_response",
+                        "fromCache": true,
+                        "payload": { "entries": items },
+                    }));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Creates a pure-directory workspace (non-idempotent without `idempotencyKey` -> never auto-replayed!).
+    pub async fn create_directory_workspace(
+        this: Instance<Self>,
+        cwd: String,
+        project_id: Option<String>,
+        title: Option<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "workspace.create.request",
+            "source": {
+                "kind": "directory",
+                "cwd": cwd,
+                "projectId": project_id,
+            },
+            "title": title,
+        });
+        if let Some(key) = idempotency_key {
+            msg["idempotencyKey"] = Value::String(key);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Archives a workspace without deleting its external directory.
+    pub async fn archive_workspace(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "archive_workspace_request", "workspaceId": workspace_id }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Unarchives a previously archived workspace.
+    pub async fn unarchive_workspace(
+        this: Instance<Self>,
+        workspace_id: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "workspace.archive.undo.request", "workspaceId": workspace_id }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Sets or clears a workspace's custom title.
+    pub async fn set_workspace_title(
+        this: Instance<Self>,
+        workspace_id: String,
+        title: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "workspace.title.set.request", "workspaceId": workspace_id, "title": title }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Pins or unpins a workspace.
+    pub async fn set_workspace_pin(
+        this: Instance<Self>,
+        workspace_id: String,
+        pinned: bool,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "workspace.pin.set.request", "workspaceId": workspace_id, "pinned": pinned }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Lists workspace labels for this host (updates independent per-Host `ReplicaCache` replica).
+    pub async fn list_workspace_labels(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        match send_host_rpc(
+            &host_id,
+            json!({ "type": "workspace.label.list.request" }),
+            true,
+            10_000,
+        )
+        .await
+        {
+            Ok(resp) => {
+                if let Some(arr) = resp
+                    .get("payload")
+                    .and_then(|p| p.get("labels"))
+                    .and_then(Value::as_array)
+                {
+                    let labels: Vec<CachedWorkspaceLabel> = arr
+                        .iter()
+                        .filter_map(|item| {
+                            Some(CachedWorkspaceLabel {
+                                name: item.get("name")?.as_str()?.to_owned(),
+                                color: item.get("color")?.as_str()?.to_owned(),
+                            })
+                        })
+                        .collect();
+                    let _ = core().cache.set_host_labels(&host_id, &labels);
+                }
+                Ok(resp)
+            }
+            Err(err) => {
+                if let Ok(labels) = core().cache.get_host_labels(&host_id)
+                    && !labels.is_empty()
+                {
+                    return Ok(json!({
+                        "type": "workspace.label.list.response",
+                        "fromCache": true,
+                        "payload": { "labels": labels },
+                    }));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Assigns or removes a label on a workspace.
+    pub async fn set_workspace_label_assignment(
+        this: Instance<Self>,
+        workspace_id: String,
+        label: String,
+        assigned: bool,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.label.assignment.set.request",
+                "workspaceId": workspace_id,
+                "label": label,
+                "assigned": assigned,
+            }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Renames or recolors a workspace label.
+    pub async fn update_workspace_label(
+        this: Instance<Self>,
+        name: String,
+        new_name: Option<String>,
+        color: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "workspace.label.update.request",
+                "name": name,
+                "newName": new_name,
+                "color": color,
+            }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Deletes a workspace label.
+    pub async fn delete_workspace_label(
+        this: Instance<Self>,
+        name: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "workspace.label.delete.request", "name": name }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Sends a prompt to an agent session (flat `send_agent_message_request` fields; never auto-replayed!).
+    pub async fn send_prompt(
+        this: Instance<Self>,
+        agent_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "send_agent_message_request",
+            "agentId": agent_id,
+            "text": "",
+            "attachments": [],
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId"]);
+        if let Some(obj) = msg.as_object_mut()
+            && (!obj.contains_key("attachments")
+                || obj.get("attachments").is_some_and(Value::is_null))
+        {
+            obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+        }
+        send_host_rpc(&host_id, msg, false, 30_000).await
+    }
+
+    /// Steers an active agent turn (`send_agent_message_request` with flat `urgency: "steer"`; never auto-replayed!).
+    pub async fn steer_agent(
+        this: Instance<Self>,
+        agent_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "send_agent_message_request",
+            "agentId": agent_id,
+            "text": "",
+            "attachments": [],
+            "urgency": "steer",
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "urgency"]);
+        if let Some(obj) = msg.as_object_mut()
+            && (!obj.contains_key("attachments")
+                || obj.get("attachments").is_some_and(Value::is_null))
+        {
+            obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Interrupts the active agent turn.
+    pub async fn interrupt_agent(this: Instance<Self>, agent_id: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "cancel_agent_request", "agentId": agent_id }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Executes an agent message queue operation (`list`, `sync`, `edit`, `reorder`, `resume`, `withdraw`/`remove`, `promote`).
+    pub async fn queue_operation(
+        this: Instance<Self>,
+        agent_id: String,
+        action: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let (msg_type, idempotent, mut msg) = match action.as_str() {
+            "list" => (
+                "lyrel.queue.list.request".to_owned(),
+                true,
+                json!({ "type": "lyrel.queue.list.request", "agentId": agent_id }),
+            ),
+            "sync" => (
+                "agent.queue.sync.request".to_owned(),
+                true,
+                json!({ "type": "agent.queue.sync.request", "args": { "agentId": agent_id } }),
+            ),
+            "edit" => (
+                "lyrel.queue.edit.request".to_owned(),
+                false,
+                json!({ "type": "lyrel.queue.edit.request", "agentId": agent_id }),
+            ),
+            "reorder" => (
+                "lyrel.queue.reorder.request".to_owned(),
+                false,
+                json!({ "type": "lyrel.queue.reorder.request", "agentId": agent_id }),
+            ),
+            "resume" => (
+                "lyrel.queue.resume.request".to_owned(),
+                false,
+                json!({ "type": "lyrel.queue.resume.request", "agentId": agent_id }),
+            ),
+            "withdraw" | "remove" => (
+                "agent.queue.withdraw.request".to_owned(),
+                false,
+                json!({ "type": "agent.queue.withdraw.request", "agentId": agent_id }),
+            ),
+            "promote" => (
+                "agent.queue.promote.request".to_owned(),
+                false,
+                json!({ "type": "agent.queue.promote.request", "agentId": agent_id }),
+            ),
+            other => {
+                let tag = format!("agent.queue.{other}.request");
+                (
+                    tag.clone(),
+                    false,
+                    json!({ "type": tag, "agentId": agent_id }),
+                )
+            }
+        };
+        if msg_type != "agent.queue.sync.request" {
+            merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId"]);
+        }
+        send_host_rpc(&host_id, msg, idempotent, 10_000).await
+    }
+
+    /// Lists read-only provider `child_session` subagent scopes belonging to `agent_id`.
+    pub async fn list_subagents(this: Instance<Self>, agent_id: String) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "agent.provider_subagents.list.request", "agentId": agent_id }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Fetches the read-only timeline page of a provider `child_session` subagent scope.
+    pub async fn fetch_subagent_timeline(
+        this: Instance<Self>,
+        agent_id: String,
+        subagent_id: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "agent.provider_subagents.timeline.get.request",
+                "agentId": agent_id,
+                "subagentId": subagent_id,
+            }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Replies to a pending permission approval request (`agent_permission_response` flat wire contract).
+    pub async fn reply_permission(
+        this: Instance<Self>,
+        agent_id: String,
+        request_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id,
+            "permissionId": request_id,
+            "cancelled": false,
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "permissionId"]);
+        send_host_rpc(&host_id, msg, false, 10_000).await
+    }
+
+    /// Replies to a pending structured question prompt (`agent_permission_response` flat wire contract; supports skip vs `cancelled: true`).
+    pub async fn reply_question(
+        this: Instance<Self>,
+        agent_id: String,
+        request_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent_permission_response",
+            "agentId": agent_id,
+            "permissionId": request_id,
+            "cancelled": false,
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "permissionId"]);
+        send_host_rpc(&host_id, msg, false, 10_000).await
+    }
+
+    /// Rewinds an agent timeline (append-only retirement via `agent.rewind.request` flat wire contract).
+    pub async fn rewind_agent(
+        this: Instance<Self>,
+        agent_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent.rewind.request",
+            "agentId": agent_id,
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId"]);
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Forks an agent session into a new tab or workspace (`agent.fork_context.request` flat wire contract).
+    /// Completed-turn forks include `boundarySeq`; live mid-run forks omit boundary fields.
+    pub async fn fork_agent(
+        this: Instance<Self>,
+        agent_id: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent.fork_context.request",
+            "sourceAgentId": agent_id,
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "sourceAgentId", "agentId"]);
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Manages a same-session Heartbeat reminder (`lyrel.heartbeat.{list,create,update,delete,trigger}.request` flat contract).
+    pub async fn manage_heartbeat(
+        this: Instance<Self>,
+        agent_id: String,
+        action: String,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let idempotent = action == "list";
+        let mut msg = json!({
+            "type": format!("lyrel.heartbeat.{action}.request"),
+            "agentId": agent_id,
+        });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId"]);
+        send_host_rpc(&host_id, msg, idempotent, 10_000).await
+    }
+
+    /// Requests filesystem directory suggestions (`@` mentions & remote Add Project).
+    pub async fn directory_suggestions(
+        this: Instance<Self>,
+        cwd: String,
+        query: String,
+        options: Option<Value>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "directory_suggestions_request",
+            "cwd": cwd,
+            "query": query,
+        });
+        if let Some(opts) = options {
+            merge_payload_preserving_reserved(&mut msg, opts, &["type", "cwd", "query"]);
+        }
+        send_host_rpc(&host_id, msg, true, 10_000).await
+    }
+
+    /// Uploads a binary attachment over the daemon's `file-transfer` (`0x10..=0x12`) frames.
+    pub async fn upload_attachment(
+        this: Instance<Self>,
+        file_name: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (host_id, file_name, mime_type, bytes);
+            Err(feature_unavailable_error(
+                "HostApi.uploadAttachment",
+                "binary WS upload is unavailable in wasm32 native stub",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let conn = core().get_conn(&host_id)?;
+            client_runtime()
+                .spawn(async move {
+                    conn.upload_file_binary(&file_name, &mime_type, bytes, Duration::from_secs(30))
+                        .await
+                })
+                .await
+                .map_err(|err| format!("upload task join error: {err}"))?
+        }
+    }
+
+    /// Stores an exact `TextView.plainText` string for `item_id` inside the Rust-owned
+    /// `TimelineReducer` so `findInPane` emits exact UTF-16 offsets for rendered Markdown.
+    pub fn set_pane_find_plain_text(&self, agent_id: String, item_id: String, plain_text: String) {
+        let mut reducers = core()
+            .timeline_reducers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let reducer = reducers
+            .entry((self.host_id.clone(), agent_id.clone()))
+            .or_insert_with(|| TimelineReducerCore::new(agent_id, COALESCE_DEFAULT_MS));
+        reducer.set_plain_text_override(&item_id, &plain_text);
+    }
+
+    /// Searches across loaded and historical reduced timeline items maintained in `lyrel-native`,
+    /// returning UTF-16 `TextViewRange` offsets and wrapped `activeIndex`.
+    /// Note: NSH 0.11.0 `TextView.searchMatches` skips code blocks, formulas, and images.
+    pub async fn find_in_pane(
+        this: Instance<Self>,
+        agent_id: String,
+        query: String,
+        active_index: Option<i64>,
+    ) -> Result<PaneFindResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let reducers = core()
+            .timeline_reducers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(reducer) = reducers.get(&(host_id, agent_id.clone())) {
+            Ok(reducer.find_in_pane(&query, active_index))
+        } else {
+            Ok(PaneFindResultDto {
+                agent_id,
+                query: query.trim().to_owned(),
+                total_matches: 0,
+                active_index: None,
+                active_item_id: None,
+                matches: Vec::new(),
+                note: PANE_FIND_LIMITATION_NOTE.to_owned(),
+            })
+        }
+    }
+
+    /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`).
+    pub async fn ping_rtt(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let sent_at = current_wall_ms();
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "ping", "clientSentAt": sent_at }),
+            true,
+            5_000,
+        )
+        .await
+    }
+
+    /// Executes a raw session RPC with explicit idempotency and timeout control.
+    pub async fn raw_rpc(
+        this: Instance<Self>,
+        message: Value,
+        idempotent: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(&host_id, message, idempotent, timeout_ms.unwrap_or(10_000)).await
+    }
+}
+
+fn register_owned_subscription(
+    host_id: &str,
+    kind: &str,
+    target: &str,
+    listener: Callback<Value>,
+) -> Result<Stop, String> {
+    ensure_engine_pump();
+    let rt = core();
+    let sub_key = rt.next_id.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut(host_id).ok_or_else(|| {
+            coded_error(
+                CODE_INVALID_ARGUMENT,
+                format!("unknown host_id '{host_id}'"),
+                false,
+            )
+        })?;
+        entry.subscriptions.insert(
+            sub_key,
+            OwnedSubscriptionRecord {
+                sub_key,
+                kind: kind.to_owned(),
+                target: target.to_owned(),
+                server_subscription_id: None,
+            },
+        );
+    }
+    ENGINE_SUB_LISTENERS.with(|map| {
+        map.borrow_mut()
+            .insert(sub_key, (host_id.to_owned(), listener));
+    });
+
+    let cleanup_host_id = host_id.to_owned();
+    Ok(Stop::new(move || {
+        ENGINE_SUB_LISTENERS.with(|map| {
+            map.borrow_mut().remove(&sub_key);
+        });
+        let mut guard = core().hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(&cleanup_host_id) {
+            entry.subscriptions.remove(&sub_key);
+        }
+        drop(guard);
+        maybe_prune_thread_mailbox();
+    }))
+}
+
+async fn send_host_rpc(
+    host_id: &str,
+    message: Value,
+    idempotent: bool,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (host_id, message, idempotent, timeout_ms);
+        Err(feature_unavailable_error(
+            "HostApi.rpc",
+            "native WebSocket transport is unavailable in wasm32 native stub",
+        ))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let conn = core().get_conn(host_id)?;
+        client_runtime()
+            .spawn(async move {
+                conn.send_rpc(message, idempotent, Duration::from_millis(timeout_ms))
+                    .await
+            })
+            .await
+            .map_err(|err| format!("RPC task join error: {err}"))?
+    }
+}
+
+fn current_wall_ms() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_payload_preserves_reserved_keys() {
+        let mut msg = json!({
+            "type": "send_agent_message_request",
+            "agentId": "agt_real",
+            "urgency": "steer",
+            "text": "",
+        });
+        let caller = json!({
+            "type": "evil_override",
+            "agentId": "agt_other",
+            "sourceAgentId": "src_other",
+            "permissionId": "perm_other",
+            "urgency": "interrupt",
+            "text": "hello world",
+            "clientMessageId": "cm_1",
+        });
+        merge_payload_preserving_reserved(&mut msg, caller, &["type", "agentId", "urgency"]);
+        assert_eq!(msg["type"], "send_agent_message_request");
+        assert_eq!(msg["agentId"], "agt_real");
+        assert_eq!(msg["urgency"], "steer");
+        assert_eq!(msg["text"], "hello world");
+        assert_eq!(msg["clientMessageId"], "cm_1");
+    }
+}

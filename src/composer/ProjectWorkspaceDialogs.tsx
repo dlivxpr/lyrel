@@ -1,0 +1,686 @@
+import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import { FileDialog, isAvailable as isDesktopAvailable } from "nsh/desktop";
+import { t } from "nsh/i18n";
+import type { HostApi } from "lyrel-native";
+import { commandBus } from "../actions";
+import {
+  Badge,
+  Button,
+  Dialog,
+  Field,
+  Icon,
+  Input,
+  Radio,
+  RadioGroup,
+  Select,
+  Spinner,
+  StatusPill,
+  Surface,
+} from "../ui";
+import {
+  parseDirectorySuggestionsResponse,
+  type DirectorySuggestionEntry,
+} from "./suggestions";
+
+export interface ProjectOptionItem {
+  readonly projectId: string;
+  readonly displayName: string;
+  readonly rootPath: string;
+}
+
+export type IsolationMode = "project_directory" | "worktree" | "forge_checkout";
+
+export type WorkspaceCreationPhase =
+  | "idle"
+  | "validating"
+  | "creating"
+  | "syncing"
+  | "created"
+  | "error";
+
+export interface AddProjectDialogProps {
+  /** Controlled open state. */
+  open: boolean;
+  /** HostApi provider for `directorySuggestions` & `addProject`. */
+  getApi: () => HostApi | null;
+  /** When true, calls `api.dispose()` after each request (use when `getApi` allocates a fresh handle). */
+  disposeApi?: boolean;
+  /** Optional initial path pre-filled when the dialog opens (e.g. from native folder picker). */
+  initialPath?: string;
+  /** Root path hint for remote/Web `directorySuggestions`. */
+  defaultBrowseRoot?: string;
+  /** Called when open state changes. */
+  onOpenChange: (open: boolean) => void;
+  /** Called after daemon registers the new project. */
+  onProjectAdded?: (result: { projectId?: string; cwd: string; displayName?: string }) => void;
+}
+
+/**
+ * Add Project flow:
+ * - Desktop (`nsh/desktop.isAvailable`): exposes native `FileDialog.openFolder`.
+ * - Remote / Web (and manual input on all targets): uses `HostApi.directorySuggestions`.
+ * Uses `Dialog` + `Field` + `Input` from `src/ui/` (never `AlertDialog` input).
+ */
+export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
+  const pathDraft = signal("");
+  const suggestions = signal<DirectorySuggestionEntry[]>([]);
+  const loadingSuggestions = signal(false);
+  const submitting = signal(false);
+  const errorMsg = signal<string | null>(null);
+  const successMsg = signal<string | null>(null);
+  let suggestSeq = 0;
+  let popOverlay: (() => void) | null = null;
+
+  const detachOverlay = () => {
+    popOverlay?.();
+    popOverlay = null;
+  };
+
+  cleanup(() => detachOverlay());
+
+  const canUseNativePicker = () => Boolean(isDesktopAvailable);
+
+  const loadSuggestions = async (query: string) => {
+    const api = props.getApi();
+    if (!api) return;
+    const seq = ++suggestSeq;
+    loadingSuggestions.set(true);
+    try {
+      const root = props.defaultBrowseRoot ?? (query.trim() || ".");
+      const raw = await api.directorySuggestions(root, query, {
+        includeFiles: false,
+        includeDirectories: true,
+        limit: 10,
+      });
+      if (seq !== suggestSeq) return;
+      suggestions.set(parseDirectorySuggestionsResponse(raw));
+    } catch {
+      if (seq === suggestSeq) suggestions.set([]);
+    } finally {
+      if (props.disposeApi) api.dispose();
+      if (seq === suggestSeq) loadingSuggestions.set(false);
+    }
+  };
+
+  const handleBrowseNative = async () => {
+    if (!canUseNativePicker()) return;
+    try {
+      const picked = await FileDialog.openFolder({
+        title: t("composerDeep.addProjectTitle"),
+      });
+      if (picked) {
+        pathDraft.set(picked);
+        errorMsg.set(null);
+      }
+    } catch (err) {
+      errorMsg.set(String(err));
+    }
+  };
+
+  const handleSubmit = async () => {
+    if (submitting()) return;
+    const cwd = pathDraft().trim();
+    if (!cwd) {
+      errorMsg.set(t("composerDeep.addProjectPathRequired"));
+      return;
+    }
+    const api = props.getApi();
+    if (!api) {
+      errorMsg.set(t("composer.disconnected"));
+      return;
+    }
+
+    submitting.set(true);
+    errorMsg.set(null);
+    successMsg.set(null);
+    try {
+      const res = (await api.addProject(cwd)) as {
+        payload?: {
+          project?: {
+            projectId?: string;
+            displayName?: string;
+            rootPath?: string;
+          };
+        };
+      };
+      const proj = res?.payload?.project;
+      const name = proj?.displayName ?? cwd;
+      successMsg.set(t("composerDeep.addProjectSuccess", { name }));
+      props.onProjectAdded?.({
+        projectId: proj?.projectId,
+        cwd: proj?.rootPath ?? cwd,
+        displayName: proj?.displayName,
+      });
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      if (props.disposeApi) api.dispose();
+      submitting.set(false);
+    }
+  };
+
+  effect(() => {
+    const isOpen = props.open;
+    const prefill = props.initialPath;
+    if (isOpen) {
+      queueMicrotask(() => {
+        if (props.open && !popOverlay) {
+          popOverlay = commandBus.pushOverlay({
+            id: "add-project-dialog",
+            dismiss: () => props.onOpenChange(false),
+          });
+        }
+        if (prefill) {
+          pathDraft.set(prefill);
+        }
+        errorMsg.set(null);
+        successMsg.set(null);
+        void loadSuggestions(prefill ?? "");
+      });
+    } else {
+      queueMicrotask(() => {
+        if (!props.open) detachOverlay();
+      });
+    }
+  });
+
+  return (
+    <Dialog
+      testID="add-project-dialog"
+      open={props.open}
+      accessibilityLabel={t("composerDeep.addProjectTitle")}
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+    >
+      <View class="gap-3 p-4">
+        <View class="gap-0.5">
+          <Text role="header" class="text-sm font-semibold text-foreground">
+            {t("composerDeep.addProjectTitle")}
+          </Text>
+          <Text class="text-xs text-muted-foreground">
+            {t("composerDeep.addProjectDesc")}
+          </Text>
+        </View>
+
+        <Field
+          label={t("composerDeep.addProjectPathLabel")}
+          error={errorMsg() ?? undefined}
+          required
+        >
+          <View class="flex-row items-center gap-2">
+            <View class="min-w-0 flex-1">
+              <Input
+                testID="add-project-path-input"
+                size="sm"
+                value={pathDraft()}
+                placeholder={t("composerDeep.addProjectPathPlaceholder")}
+                accessibilityLabel={t("composerDeep.addProjectPathLabel")}
+                onChange={({ value }) => {
+                  pathDraft.set(value);
+                  if (errorMsg()) errorMsg.set(null);
+                  void loadSuggestions(value);
+                }}
+              />
+            </View>
+            {canUseNativePicker() ? (
+              <Button
+                testID="add-project-browse-btn"
+                variant="outline"
+                size="sm"
+                disabled={submitting()}
+                onPress={() => void handleBrowseNative()}
+              >
+                {t("composerDeep.addProjectBrowse")}
+              </Button>
+            ) : null}
+          </View>
+        </Field>
+
+        {/* Remote / Web directory suggestions list */}
+        <Surface variant="muted" class="gap-1.5 border border-border p-2">
+          <View class="flex-row items-center justify-between">
+            <Text class="text-xs font-medium text-muted-foreground">
+              {t("composerDeep.addProjectSuggestionsLabel")}
+            </Text>
+            {() => (loadingSuggestions() ? <Spinner size="sm" /> : null)}
+          </View>
+          <Scroll class="max-h-36">
+            <View class="gap-1">
+              {() => {
+                const list = suggestions();
+                if (list.length === 0) {
+                  return (
+                    <Text class="py-1 text-xs text-muted-foreground">
+                      {t("composerDeep.addProjectSuggestionsEmpty")}
+                    </Text>
+                  );
+                }
+                return list.map((entry, idx) => (
+                  <Button
+                    testID={`add-project-suggestion-${idx}`}
+                    variant="ghost"
+                    size="sm"
+                    class="justify-start"
+                    onPress={() => {
+                      const root = props.defaultBrowseRoot?.replace(/[\\/]+$/, "") ?? "";
+                      const full = root ? `${root}/${entry.path}` : entry.path;
+                      pathDraft.set(full);
+                      errorMsg.set(null);
+                    }}
+                  >
+                    <View class="flex-row items-center gap-1.5">
+                      <Icon name="folder" size="sm" tone="muted-foreground" />
+                      <Text class="font-mono text-xs text-foreground">{entry.path}</Text>
+                    </View>
+                  </Button>
+                ));
+              }}
+            </View>
+          </Scroll>
+        </Surface>
+
+        {() =>
+          successMsg() ? (
+            <View testID="add-project-success" class="rounded-sm bg-success/10 px-2.5 py-1.5">
+              <Text class="text-xs text-foreground">{successMsg()}</Text>
+            </View>
+          ) : null
+        }
+
+        <View class="flex-row justify-end gap-2">
+          <Button
+            testID="add-project-cancel-btn"
+            variant="outline"
+            size="sm"
+            onPress={() => props.onOpenChange(false)}
+          >
+            {t("composerDeep.addProjectCancel")}
+          </Button>
+          <Button
+            testID="add-project-submit-btn"
+            variant="primary"
+            size="sm"
+            disabled={submitting()}
+            loading={submitting()}
+            onPress={() => void handleSubmit()}
+          >
+            {submitting()
+              ? t("composerDeep.addProjectPending")
+              : t("composerDeep.addProjectSubmit")}
+          </Button>
+        </View>
+      </View>
+    </Dialog>
+  );
+}
+
+export interface NewWorkspaceDialogProps {
+  /** Controlled open state. */
+  open: boolean;
+  /** Registered projects available on the target host. */
+  projects: readonly ProjectOptionItem[];
+  /** HostApi provider for `createDirectoryWorkspace`. */
+  getApi: () => HostApi | null;
+  /** When true, calls `api.dispose()` after each request (use when `getApi` allocates a fresh handle). */
+  disposeApi?: boolean;
+  /** Called when open state changes. */
+  onOpenChange: (open: boolean) => void;
+  /** Optional shortcut to open Add Project when no project exists yet. */
+  onRequestAddProject?: () => void;
+  /** Called after pure-directory Workspace creation succeeds. */
+  onWorkspaceCreated?: (result: {
+    workspaceId?: string;
+    projectId: string;
+    cwd: string;
+    title?: string | null;
+  }) => void;
+}
+
+/**
+ * New Workspace creation flow featuring the canonical **Isolation** picker:
+ * - `project_directory`: Slice 1 end-to-end creation with visible async progress tracking
+ * - `worktree`: clearly gated with Slice 2 status hint (no crash, no fake success)
+ * - `forge_checkout`: clearly gated with Slice 3 status hint (no crash, no fake success)
+ */
+export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element {
+  const selectedProjectId = signal<string | null>(null);
+  const titleDraft = signal("");
+  const isolation = signal<IsolationMode>("project_directory");
+  const phase = signal<WorkspaceCreationPhase>("idle");
+  const errorMsg = signal<string | null>(null);
+  const createdName = signal<string | null>(null);
+  let retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  let popOverlay: (() => void) | null = null;
+
+  const detachOverlay = () => {
+    popOverlay?.();
+    popOverlay = null;
+  };
+
+  cleanup(() => detachOverlay());
+
+  effect(() => {
+    const isOpen = props.open;
+    if (isOpen) {
+      const firstId = props.projects[0]?.projectId ?? null;
+      queueMicrotask(() => {
+        if (props.open && !popOverlay) {
+          popOverlay = commandBus.pushOverlay({
+            id: "new-workspace-dialog",
+            dismiss: () => props.onOpenChange(false),
+          });
+        }
+        if (!selectedProjectId() && firstId) {
+          selectedProjectId.set(firstId);
+        }
+        if (phase() === "created" || phase() === "error") {
+          phase.set("idle");
+        }
+        errorMsg.set(null);
+        createdName.set(null);
+      });
+    } else {
+      queueMicrotask(() => {
+        if (!props.open) detachOverlay();
+      });
+    }
+  });
+
+  const handleSubmit = async () => {
+    if (phase() === "validating" || phase() === "creating" || phase() === "syncing") {
+      return;
+    }
+
+    const mode = isolation();
+    if (mode !== "project_directory") {
+      errorMsg.set(
+        t("composerDeep.newWorkspaceGatedNotice", {
+          slice:
+            mode === "worktree"
+              ? t("composerDeep.isolationSliceHint2")
+              : t("composerDeep.isolationSliceHint3"),
+        }),
+      );
+      return;
+    }
+
+    const projId = selectedProjectId() ?? props.projects[0]?.projectId ?? null;
+    const project = props.projects.find((p) => p.projectId === projId);
+    if (!project) {
+      errorMsg.set(t("composerDeep.newWorkspaceProjectRequired"));
+      return;
+    }
+
+    const api = props.getApi();
+    if (!api) {
+      errorMsg.set(t("composer.disconnected"));
+      return;
+    }
+
+    errorMsg.set(null);
+    createdName.set(null);
+    phase.set("validating");
+
+    try {
+      phase.set("creating");
+      const trimmedTitle = titleDraft().trim() || null;
+      const res = (await api.createDirectoryWorkspace(
+        project.rootPath,
+        project.projectId,
+        trimmedTitle,
+        retryIdempotencyKey,
+      )) as {
+        payload?: { workspace?: { workspaceId?: string; displayName?: string; title?: string } };
+      };
+      phase.set("syncing");
+      const ws = res?.payload?.workspace;
+      const display = ws?.title ?? ws?.displayName ?? trimmedTitle ?? project.displayName;
+      createdName.set(display);
+      phase.set("created");
+      // Rotate idempotency key after confirmed creation.
+      retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+      titleDraft.set("");
+      props.onWorkspaceCreated?.({
+        workspaceId: ws?.workspaceId,
+        projectId: project.projectId,
+        cwd: project.rootPath,
+        title: trimmedTitle,
+      });
+    } catch (err) {
+      const msg = String(err);
+      errorMsg.set(t("composerDeep.newWorkspaceProgressError", { error: msg }));
+      phase.set("error");
+    } finally {
+      if (props.disposeApi) api.dispose();
+    }
+  };
+
+  return (
+    <Dialog
+      testID="new-workspace-dialog"
+      open={props.open}
+      accessibilityLabel={t("composerDeep.newWorkspaceTitle")}
+      onOpenChange={({ open }) => props.onOpenChange(open)}
+    >
+      <View class="gap-3 p-4">
+        <View class="gap-0.5">
+          <Text role="header" class="text-sm font-semibold text-foreground">
+            {t("composerDeep.newWorkspaceTitle")}
+          </Text>
+          <Text class="text-xs text-muted-foreground">
+            {t("composerDeep.newWorkspaceDesc")}
+          </Text>
+        </View>
+
+        <Field label={t("composerDeep.newWorkspaceProjectLabel")} required>
+          {() => {
+            const list = props.projects;
+            if (list.length === 0) {
+              return (
+                <View class="flex-row items-center justify-between gap-2 rounded-md border border-border bg-muted px-2.5 py-2">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("composerDeep.newWorkspaceProjectRequired")}
+                  </Text>
+                  {props.onRequestAddProject ? (
+                    <Button
+                      testID="new-workspace-add-project-shortcut"
+                      variant="outline"
+                      size="sm"
+                      onPress={() => {
+                        props.onOpenChange(false);
+                        props.onRequestAddProject?.();
+                      }}
+                    >
+                      {t("composerDeep.addProjectButton")}
+                    </Button>
+                  ) : null}
+                </View>
+              );
+            }
+            return (
+              <Select
+                testID="new-workspace-project-select"
+                size="sm"
+                presentation="auto"
+                value={selectedProjectId() ?? list[0].projectId}
+                accessibilityLabel={t("composerDeep.newWorkspaceProjectLabel")}
+                items={list.map((p) => ({
+                  value: p.projectId,
+                  title: `${p.displayName} (${p.rootPath})`,
+                }))}
+                onChange={({ value }) => selectedProjectId.set(value)}
+              />
+            );
+          }}
+        </Field>
+
+        <Field label={t("composerDeep.newWorkspaceTitleLabel")}>
+          <Input
+            testID="new-workspace-title-input"
+            size="sm"
+            value={titleDraft()}
+            placeholder={t("composerDeep.newWorkspaceTitlePlaceholder")}
+            accessibilityLabel={t("composerDeep.newWorkspaceTitleLabel")}
+            onChange={({ value }) => titleDraft.set(value)}
+          />
+        </Field>
+
+        <Field label={t("composerDeep.newWorkspaceIsolationLabel")}>
+          <RadioGroup
+            testID="new-workspace-isolation-group"
+            value={isolation()}
+            onChange={({ value }) => {
+              if (
+                value === "project_directory" ||
+                value === "worktree" ||
+                value === "forge_checkout"
+              ) {
+                isolation.set(value);
+                errorMsg.set(null);
+              }
+            }}
+          >
+            <View class="gap-2">
+              <Surface variant="card" class="border border-border p-2.5">
+                <Radio testID="isolation-option-project_directory" value="project_directory">
+                  <View class="gap-0.5">
+                    <Text class="text-xs font-semibold text-foreground">
+                      {t("composerDeep.isolationProjectDir")}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {t("composerDeep.isolationProjectDirDesc")}
+                    </Text>
+                  </View>
+                </Radio>
+              </Surface>
+
+              <Surface variant="muted" class="border border-border p-2.5">
+                <Radio testID="isolation-option-worktree" value="worktree">
+                  <View class="gap-0.5">
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-xs font-semibold text-foreground">
+                        {t("composerDeep.isolationWorktree")}
+                      </Text>
+                      <Badge variant="warning" size="sm">
+                        {t("composerDeep.isolationSliceHint2")}
+                      </Badge>
+                    </View>
+                    <Text class="text-xs text-muted-foreground">
+                      {t("composerDeep.isolationWorktreeDesc")}
+                    </Text>
+                  </View>
+                </Radio>
+              </Surface>
+
+              <Surface variant="muted" class="border border-border p-2.5">
+                <Radio testID="isolation-option-forge_checkout" value="forge_checkout">
+                  <View class="gap-0.5">
+                    <View class="flex-row items-center gap-1.5">
+                      <Text class="text-xs font-semibold text-foreground">
+                        {t("composerDeep.isolationForge")}
+                      </Text>
+                      <Badge variant="outline" size="sm">
+                        {t("composerDeep.isolationSliceHint3")}
+                      </Badge>
+                    </View>
+                    <Text class="text-xs text-muted-foreground">
+                      {t("composerDeep.isolationForgeDesc")}
+                    </Text>
+                  </View>
+                </Radio>
+              </Surface>
+            </View>
+          </RadioGroup>
+        </Field>
+
+        {/* Slice 2–3 gating notice */}
+        {() => {
+          const mode = isolation();
+          if (mode === "project_directory") return null;
+          return (
+            <View
+              testID="new-workspace-gated-notice"
+              class="rounded-sm bg-warning/10 px-2.5 py-1.5"
+            >
+              <Text class="text-xs text-foreground">
+                {t("composerDeep.newWorkspaceGatedNotice", {
+                  slice:
+                    mode === "worktree"
+                      ? t("composerDeep.isolationSliceHint2")
+                      : t("composerDeep.isolationSliceHint3"),
+                })}
+              </Text>
+            </View>
+          );
+        }}
+
+        {/* Async progress tracker */}
+        {() => {
+          const p = phase();
+          if (p === "idle") return null;
+          const label =
+            p === "validating"
+              ? t("composerDeep.newWorkspaceProgressValidating")
+              : p === "creating"
+                ? t("composerDeep.newWorkspaceProgressCreating")
+                : p === "syncing"
+                  ? t("composerDeep.newWorkspaceProgressSyncing")
+                  : p === "created"
+                    ? t("composerDeep.newWorkspaceProgressCreated", {
+                        name: createdName() ?? "",
+                      })
+                    : (errorMsg() ?? "");
+          return (
+            <View
+              testID="new-workspace-progress"
+              class="flex-row items-center gap-2 rounded-sm border border-border bg-muted px-2.5 py-2"
+            >
+              <StatusPill
+                size="sm"
+                dot
+                tone={p === "created" ? "success" : p === "error" ? "destructive" : "info"}
+              >
+                {label}
+              </StatusPill>
+            </View>
+          );
+        }}
+
+        {() =>
+          errorMsg() && phase() !== "error" ? (
+            <View testID="new-workspace-error" class="rounded-sm bg-destructive/10 px-2.5 py-1.5">
+              <Text class="text-xs text-destructive">{errorMsg()}</Text>
+            </View>
+          ) : null
+        }
+
+        <View class="flex-row justify-end gap-2">
+          <Button
+            testID="new-workspace-cancel-btn"
+            variant="outline"
+            size="sm"
+            onPress={() => props.onOpenChange(false)}
+          >
+            {t("composerDeep.newWorkspaceCancel")}
+          </Button>
+          <Button
+            testID="new-workspace-submit-btn"
+            variant="primary"
+            size="sm"
+            disabled={
+              isolation() !== "project_directory" ||
+              phase() === "validating" ||
+              phase() === "creating" ||
+              phase() === "syncing"
+            }
+            loading={
+              phase() === "validating" || phase() === "creating" || phase() === "syncing"
+            }
+            onPress={() => void handleSubmit()}
+          >
+            {t("composerDeep.newWorkspaceSubmit")}
+          </Button>
+        </View>
+      </View>
+    </Dialog>
+  );
+}

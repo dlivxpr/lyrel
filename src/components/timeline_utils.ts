@@ -1,0 +1,543 @@
+/**
+ * Pure behavioral helpers for `AgentTimeline`, `TimelineCards`, and `BasicComposer`:
+ * - Workspace-relative & `path:line(:col)` link interception
+ * - Safe inline image URL allowlist (`data:image/*` & local proxy only)
+ * - ProseMirror JSON plain-text extraction for `RichEditor`
+ * - Scroll anchor adjustment across `wholeTurns` backward prepending & expand/collapse
+ * - Consecutive same-kind `ToolCallDetail` collapsible grouping
+ * - Permission multi-allow detection, Rewind `unknown` error detection, Fork boundary builder, & turn summaries
+ */
+
+import type { TimelineItemDto } from "lyrel-native";
+
+export type ParsedTimelineLink =
+  | {
+      readonly kind: "workspace_file";
+      readonly path: string;
+      readonly line?: number;
+      readonly column?: number;
+      readonly rawUrl: string;
+    }
+  | { readonly kind: "anchor"; readonly anchor: string; readonly rawUrl: string }
+  | { readonly kind: "external"; readonly url: string; readonly rawUrl: string }
+  | { readonly kind: "blocked"; readonly reason: string; readonly rawUrl: string };
+
+const SAFE_EXTERNAL_SCHEMES = new Set(["http:", "https:", "mailto:"]);
+const SAFE_DATA_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp|bmp);base64,[A-Za-z0-9+/=\s]+$/i;
+const LOCAL_PROXY_HOST_RE = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i;
+const FILE_LOC_RE = /^(.+?):(\d+)(?::(\d+))?$/;
+
+/**
+ * Normalizes a relative path and returns `null` if it attempts directory traversal
+ * above the workspace root (`..`) or starts with an absolute/drive path.
+ */
+function normalizeWorkspaceRelativePath(rawPath: string): string | null {
+  const slashPath = rawPath.replace(/\\/g, "/");
+  if (slashPath.startsWith("/") || /^[A-Za-z]:/.test(slashPath)) {
+    return null;
+  }
+  const parts = slashPath.split("/");
+  const stack: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (stack.length === 0) return null;
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  return stack.length > 0 ? stack.join("/") : null;
+}
+
+/**
+ * Parses a link pressed inside `TextView`.
+ * Intercepts workspace-relative paths (`README.md`, `./src/app.ts`) and
+ * `path:line(:col)` targets (`src/main.rs:42:5`). Rejects unsafe schemes
+ * (`javascript:`, `data:`) and traversal escaping the workspace.
+ */
+export function parseWorkspaceLink(rawUrl: string): ParsedTimelineLink {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { kind: "blocked", reason: "empty_url", rawUrl };
+  }
+  if (trimmed.startsWith("#")) {
+    return { kind: "anchor", anchor: trimmed.slice(1), rawUrl: trimmed };
+  }
+
+  // Scheme check (ignore Windows drive-like `c:` which is rejected below anyway).
+  const schemeMatch = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(trimmed);
+  if (schemeMatch) {
+    const scheme = `${schemeMatch[1].toLowerCase()}:`;
+    if (SAFE_EXTERNAL_SCHEMES.has(scheme)) {
+      return { kind: "external", url: trimmed, rawUrl: trimmed };
+    }
+    // Check if it looks like `path:line(:col)` — e.g. `src/main.rs:42:5` does NOT match `^[A-Za-z]+:`
+    // because of `/` or `.`. A bare single-word scheme like `javascript:` or `data:` is blocked.
+    if (scheme !== "file:") {
+      return { kind: "blocked", reason: `unsupported_scheme:${scheme}`, rawUrl: trimmed };
+    }
+    return { kind: "blocked", reason: "file_scheme_blocked", rawUrl: trimmed };
+  }
+
+  // Split optional fragment/query only after checking `:line(:col)`.
+  let pathPart = trimmed;
+  let line: number | undefined;
+  let column: number | undefined;
+
+  const locMatch = FILE_LOC_RE.exec(trimmed);
+  if (locMatch) {
+    pathPart = locMatch[1];
+    line = Number.parseInt(locMatch[2], 10);
+    if (locMatch[3] !== undefined) {
+      column = Number.parseInt(locMatch[3], 10);
+    }
+  }
+
+  const normalized = normalizeWorkspaceRelativePath(pathPart);
+  if (!normalized) {
+    return { kind: "blocked", reason: "path_escapes_workspace", rawUrl: trimmed };
+  }
+
+  return {
+    kind: "workspace_file",
+    path: normalized,
+    line,
+    column,
+    rawUrl: trimmed,
+  };
+}
+
+/**
+ * Formats a parsed workspace file link for human-readable status notices.
+ */
+export function formatWorkspaceLinkTarget(link: Extract<ParsedTimelineLink, { kind: "workspace_file" }>): string {
+  if (link.line !== undefined && link.column !== undefined) {
+    return `${link.path}:${link.line}:${link.column}`;
+  }
+  if (link.line !== undefined) {
+    return `${link.path}:${link.line}`;
+  }
+  return link.path;
+}
+
+/**
+ * Enforces the safe inline image URL policy:
+ * - Allows safe raster `data:image/(png|jpeg|jpg|gif|webp|bmp);base64,...` URLs
+ *   (explicitly rejects `data:image/svg+xml`).
+ * - Allows local daemon proxy URLs (`/api/files/...`, `http://127.0.0.1:...`,
+ *   `http://localhost:...`, `http://[::1]:...`).
+ * - Blocks all untrusted remote `http(s)://` URLs.
+ */
+export function isSafeInlineImageUrl(rawSrc: string): boolean {
+  const src = rawSrc.trim();
+  if (!src) return false;
+  if (SAFE_DATA_IMAGE_RE.test(src)) return true;
+  if (src.startsWith("/api/files/")) return true;
+  if (LOCAL_PROXY_HOST_RE.test(src)) return true;
+  return false;
+}
+
+interface RichNodeLike {
+  type?: string;
+  text?: string;
+  content?: RichNodeLike[];
+}
+
+/**
+ * Extracts plain text from a ProseMirror JSON document returned by `RichEditor.docJson()`.
+ */
+export function extractPlainTextFromRichDoc(doc: unknown): string {
+  if (!doc || typeof doc !== "object") return "";
+  const root = doc as RichNodeLike;
+  if (!Array.isArray(root.content)) return "";
+
+  const lines: string[] = [];
+  for (const block of root.content) {
+    lines.push(extractInlineText(block));
+  }
+  return lines.join("\n").replace(/\s+$/, "");
+}
+
+function extractInlineText(node: RichNodeLike): string {
+  if (node.type === "text") {
+    return typeof node.text === "string" ? node.text : "";
+  }
+  if (node.type === "hardBreak") {
+    return "\n";
+  }
+  if (!Array.isArray(node.content)) return "";
+  let out = "";
+  for (const child of node.content) {
+    out += extractInlineText(child);
+  }
+  return out;
+}
+
+/**
+ * Computes the adjusted target scroll index after prepending `prependedCount` older items
+ * for `wholeTurns` backward pagination so the previously visible anchor item stays fixed.
+ */
+export function computeAnchorAfterPrepend(
+  prevIndex: number,
+  prevOffset: number,
+  prependedCount: number,
+): { index: number; viewOffset: number } {
+  const safePrev = Math.max(0, prevIndex);
+  const safePrepended = Math.max(0, prependedCount);
+  return {
+    index: safePrev + safePrepended,
+    viewOffset: prevOffset,
+  };
+}
+
+/**
+ * Helper reading a tool call's display summary without throwing on malformed JSON.
+ */
+export function summarizeToolCall(item: Record<string, unknown>): {
+  name: string;
+  title: string;
+  status: string;
+  detailText: string;
+} {
+  const name = typeof item.name === "string" ? item.name : "tool";
+  const title = typeof item.title === "string" ? item.title : name;
+  const status = typeof item.status === "string" ? item.status : "running";
+  let detailText = "";
+  if (item.detail !== undefined && item.detail !== null) {
+    try {
+      detailText = JSON.stringify(item.detail, null, 2);
+    } catch {
+      detailText = String(item.detail);
+    }
+  }
+  return { name, title, status, detailText };
+}
+
+/**
+ * Normalizes a `tool_call` payload into a canonical kind string for consecutive
+ * collapsible grouping. Prefers `detail.kind` when present.
+ */
+export function normalizeToolCallKind(item: Record<string, unknown>): string {
+  const detail = item.detail;
+  if (detail && typeof detail === "object") {
+    const kind = (detail as Record<string, unknown>).kind;
+    if (typeof kind === "string" && kind.trim().length > 0) {
+      return kind.trim().toLowerCase();
+    }
+  }
+  const rawName = typeof item.name === "string" ? item.name.trim().toLowerCase() : "tool";
+  if (rawName === "read_file" || rawName === "read" || rawName === "cat") return "read";
+  if (rawName === "search" || rawName === "grep" || rawName === "glob" || rawName === "find") {
+    return "search";
+  }
+  if (rawName === "edit_file" || rawName === "write_file" || rawName === "edit" || rawName === "patch") {
+    return "edit";
+  }
+  if (rawName === "shell" || rawName === "bash" || rawName === "exec" || rawName === "run_command") {
+    return "shell";
+  }
+  if (rawName === "fetch" || rawName === "http" || rawName === "web_fetch") return "fetch";
+  if (rawName === "subagent" || rawName === "task") return "subagent";
+  return rawName || "tool";
+}
+
+export interface TurnSummary {
+  readonly turnId: string;
+  readonly startSeq: number;
+  readonly endSeq: number;
+  readonly durationMs: number | null;
+  readonly copyText: string;
+  readonly completed: boolean;
+}
+
+export type TimelineDisplayEntry =
+  | { readonly kind: "item"; readonly id: string; readonly item: TimelineItemDto }
+  | {
+      readonly kind: "tool_group";
+      readonly id: string;
+      readonly toolKind: string;
+      readonly items: readonly TimelineItemDto[];
+      readonly runningCount: number;
+      readonly failedCount: number;
+      readonly completedCount: number;
+    }
+  | {
+      readonly kind: "turn_footer";
+      readonly id: string;
+      readonly summary: TurnSummary;
+    };
+
+/**
+ * Collapses consecutive `tool_call` rows sharing the same normalized kind (2+ items)
+ * into a single `tool_group` entry keyed by stable domain ID `group:<firstItemId>`.
+ */
+export function groupTimelineItems(items: readonly TimelineItemDto[]): TimelineDisplayEntry[] {
+  const out: TimelineDisplayEntry[] = [];
+  let i = 0;
+
+  while (i < items.length) {
+    const current = items[i];
+    if (current.itemType !== "tool_call") {
+      out.push({ kind: "item", id: current.id, item: current });
+      i += 1;
+      continue;
+    }
+
+    const payload = (current.item && typeof current.item === "object"
+      ? current.item
+      : {}) as Record<string, unknown>;
+    const toolKind = normalizeToolCallKind(payload);
+    const run: TimelineItemDto[] = [current];
+    let j = i + 1;
+
+    while (j < items.length && items[j].itemType === "tool_call") {
+      const nextPayload = (items[j].item && typeof items[j].item === "object"
+        ? items[j].item
+        : {}) as Record<string, unknown>;
+      if (normalizeToolCallKind(nextPayload) !== toolKind) break;
+      run.push(items[j]);
+      j += 1;
+    }
+
+    if (run.length === 1) {
+      out.push({ kind: "item", id: current.id, item: current });
+    } else {
+      let runningCount = 0;
+      let failedCount = 0;
+      let completedCount = 0;
+      for (const entry of run) {
+        const p = (entry.item && typeof entry.item === "object"
+          ? entry.item
+          : {}) as Record<string, unknown>;
+        const status = typeof p.status === "string" ? p.status : "running";
+        if (status === "running") runningCount += 1;
+        else if (status === "failed") failedCount += 1;
+        else completedCount += 1;
+      }
+      out.push({
+        kind: "tool_group",
+        id: `group:${run[0].id}`,
+        toolKind,
+        items: run,
+        runningCount,
+        failedCount,
+        completedCount,
+      });
+    }
+
+    i = j;
+  }
+
+  return out;
+}
+
+/**
+ * Computes per-turn summaries (plain text for Copy, sequence span, duration, completion status).
+ */
+export function buildTurnSummaries(
+  items: readonly TimelineItemDto[],
+  isRunning: boolean,
+  activeTurnId?: string | null,
+): TurnSummary[] {
+  const groups = new Map<string, TimelineItemDto[]>();
+  const order: string[] = [];
+
+  for (const item of items) {
+    const turnId = item.turnId ?? `seq_${item.seqStart}`;
+    if (!groups.has(turnId)) {
+      groups.set(turnId, []);
+      order.push(turnId);
+    }
+    groups.get(turnId)!.push(item);
+  }
+
+  return order.map((turnId, idx) => {
+    const rows = groups.get(turnId)!;
+    let startSeq = rows[0].seqStart;
+    let endSeq = rows[0].seqEnd;
+    let minMs: number | null = null;
+    let maxMs: number | null = null;
+    const textParts: string[] = [];
+
+    for (const row of rows) {
+      if (row.seqStart < startSeq) startSeq = row.seqStart;
+      if (row.seqEnd > endSeq) endSeq = row.seqEnd;
+      const ts = row.timestamp ? Date.parse(row.timestamp) : Number.NaN;
+      if (Number.isFinite(ts)) {
+        if (minMs === null || ts < minMs) minMs = ts;
+        if (maxMs === null || ts > maxMs) maxMs = ts;
+      }
+      if (row.itemType === "assistant_message" && row.item && typeof row.item === "object") {
+        const text = (row.item as Record<string, unknown>).text;
+        if (typeof text === "string" && text.trim().length > 0) {
+          textParts.push(text);
+        }
+      }
+    }
+
+    const isActive =
+      isRunning && (activeTurnId ? turnId === activeTurnId : idx === order.length - 1);
+
+    return {
+      turnId,
+      startSeq,
+      endSeq,
+      durationMs: minMs !== null && maxMs !== null && maxMs >= minMs ? maxMs - minMs : null,
+      copyText: textParts.join("\n\n"),
+      completed: !isActive,
+    };
+  });
+}
+
+/**
+ * Builds the virtualized `List` display array combining consecutive same-kind tool groups
+ * and optional per-turn footer rows (each keyed by a stable domain ID).
+ */
+export function buildTimelineDisplayEntries(
+  items: readonly TimelineItemDto[],
+  isRunning: boolean,
+  activeTurnId: string | null | undefined,
+  includeTurnFooters: boolean,
+): TimelineDisplayEntry[] {
+  if (!includeTurnFooters) {
+    return groupTimelineItems(items);
+  }
+
+  const summaries = new Map(
+    buildTurnSummaries(items, isRunning, activeTurnId).map((s) => [s.turnId, s]),
+  );
+  const out: TimelineDisplayEntry[] = [];
+  let currentTurnId: string | null = null;
+  let buffer: TimelineItemDto[] = [];
+
+  const flushBuffer = (turnId: string | null): void => {
+    if (buffer.length === 0) return;
+    out.push(...groupTimelineItems(buffer));
+    if (turnId) {
+      const summary = summaries.get(turnId);
+      if (summary) {
+        out.push({
+          kind: "turn_footer",
+          id: `footer:${turnId}`,
+          summary,
+        });
+      }
+    }
+    buffer = [];
+  };
+
+  for (const item of items) {
+    const turnId = item.turnId ?? `seq_${item.seqStart}`;
+    if (currentTurnId !== null && turnId !== currentTurnId) {
+      flushBuffer(currentTurnId);
+    }
+    currentTurnId = turnId;
+    buffer.push(item);
+  }
+  flushBuffer(currentTurnId);
+
+  return out;
+}
+
+export interface ScrollAnchorHandle {
+  measureScrollPosition(): Promise<{ index: number; offset: number } | null>;
+  scrollToIndex(options: { index: number; viewOffset?: number; animated?: boolean }): void;
+}
+
+/**
+ * Holds the user's reading anchor across an expand/collapse mutation by measuring
+ * `measureScrollPosition()` beforehand and restoring via `scrollToIndex` immediately after.
+ */
+export async function preserveScrollAnchor(
+  listRef: ScrollAnchorHandle | null | undefined,
+  mutate: () => void,
+  waitFrame: () => Promise<void> = () => new Promise((r) => setTimeout(r, 0)),
+): Promise<void> {
+  let anchor: { index: number; offset: number } | null = null;
+  if (listRef) {
+    try {
+      anchor = await listRef.measureScrollPosition();
+    } catch {
+      anchor = null;
+    }
+  }
+  mutate();
+  await waitFrame();
+  if (anchor && listRef) {
+    listRef.scrollToIndex({
+      index: anchor.index,
+      viewOffset: anchor.offset,
+      animated: false,
+    });
+  }
+}
+
+export interface PermissionOptionLike {
+  optionId: string;
+  label: string;
+  kind: string;
+  description?: string | null;
+}
+
+/**
+ * Returns `true` when two or more options represent an allow-kind decision.
+ * Callers MUST NEVER auto-approve when this returns `true`.
+ */
+export function isMultiAllowPermission(options: readonly PermissionOptionLike[]): boolean {
+  let allowCount = 0;
+  for (const opt of options) {
+    const kind = opt.kind.toLowerCase();
+    if (kind === "allow_once" || kind === "allow_always" || kind.startsWith("allow")) {
+      allowCount += 1;
+      if (allowCount >= 2) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects post-restart / disconnected unsettled rewind outcomes (`unknown`)
+ * so the UI displays explicit recovery guidance rather than a generic error.
+ */
+export function isRewindUnknownError(errorText: string): boolean {
+  const lower = errorText.toLowerCase();
+  return (
+    lower.includes("agent_request_outcome_unknown") ||
+    lower.includes("outcome_unknown") ||
+    lower.includes('"outcome":"unknown"') ||
+    lower.includes('"outcome": "unknown"') ||
+    lower.includes("daemon_connection_lost") ||
+    lower.includes("outcome is unknown")
+  );
+}
+
+/**
+ * Builds the `agent.fork_context.request` payload:
+ * - Completed turns lock `boundarySeq` (and optional `boundaryEpoch` / `boundaryMessageId`).
+ * - Running turns OMIT all boundary fields so the daemon performs a live mid-run fork.
+ */
+export function buildForkPayload(opts: {
+  completed: boolean;
+  boundarySeq?: number | null;
+  boundaryEpoch?: string | null;
+  boundaryMessageId?: string | null;
+  title?: string;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  if (opts.title !== undefined && opts.title.trim().length > 0) {
+    payload.title = opts.title.trim();
+  }
+  if (opts.completed) {
+    if (opts.boundarySeq !== undefined && opts.boundarySeq !== null) {
+      payload.boundarySeq = opts.boundarySeq;
+    }
+    if (opts.boundaryEpoch) {
+      payload.boundaryEpoch = opts.boundaryEpoch;
+    }
+    if (opts.boundaryMessageId) {
+      payload.boundaryMessageId = opts.boundaryMessageId;
+    }
+  }
+  return payload;
+}

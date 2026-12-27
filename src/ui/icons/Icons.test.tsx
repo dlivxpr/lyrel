@@ -24,7 +24,7 @@ test("pure icon resolvers map extensions, lockfiles, folders, and provider alias
 });
 
 test("Desktop Windows gallery renders all three icon families and blocks malicious SVG sample", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("../gallery/GalleryFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,

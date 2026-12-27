@@ -6,15 +6,37 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 pub mod crypto_dto;
+pub mod desktop_daemon;
+pub mod error;
+pub mod host_runtime;
+pub mod keepalive;
 pub mod protocol_dto;
+pub mod replica_cache;
+pub mod secure_store;
 pub mod svg_sanitize;
+pub mod timeline_reducer;
+pub mod transport;
+
 pub use crypto_dto::{CryptoContract, ProtectedRecordConstantsDto};
+pub use desktop_daemon::{
+    DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, StartManagedDaemonInputDto,
+    VersionReplaceResultDto,
+};
+pub use host_runtime::{
+    AddHostInputDto, CacheStatsDto, HostApi, HostConnectionState, HostListSnapshot, HostRuntime,
+    HostSummaryDto, HostTransportKind, MergedWorkspaceLabelDto, RemoveHostResultDto,
+    ResumeProbeResultDto, RuntimeEventDto, UpdateHostInputDto,
+};
 pub use protocol_dto::{
     CloseCodeInfoDto, NegotiatedCapabilitiesDto, ProtocolContract, ProtocolHelloRejectionMode,
     ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
     ProtocolTransportLocality,
 };
+pub use secure_store::SecureStore;
 pub use svg_sanitize::SvgIcon;
+pub use timeline_reducer::{
+    PaneFindMatchDto, PaneFindResultDto, TimelineBatchDto, TimelineItemDto, TimelineReducer,
+};
 
 /// What the nshm exports to TSX, imported from `lyrel-native`.
 #[native_module("lyrel-native")]
@@ -25,7 +47,12 @@ fn native(registry: &mut Registry) {
         .module::<CryptoContract>()
         .module::<ProtocolContract>()
         .module::<SvgIcon>()
-        .class::<Counter>();
+        .module::<HostRuntime>()
+        .module::<DesktopDaemon>()
+        .module::<SecureStore>()
+        .class::<Counter>()
+        .class::<HostApi>()
+        .class::<TimelineReducer>();
 }
 
 // A component: `<Badge label="…" onPress={…} />`. The function's doc comment

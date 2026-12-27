@@ -4,8 +4,24 @@
   "version": "1.0.0",
   "build": 1,
   "theme": "theme.json",
+  "singleInstance": true,
+  "schemes": ["lyrel", "paseo"],
   "window": {
     "backdrop": "window"
+  },
+  "capabilities": {
+    "network": {
+      "hosts": ["127.0.0.1", "localhost"],
+      "http": [
+        { "host": "127.0.0.1", "methods": ["GET", "POST"] },
+        { "host": "localhost", "methods": ["GET", "POST"] }
+      ]
+    },
+    "clipboard": true,
+    "picker": true,
+    "openUrl": { "schemes": ["https", "http"] },
+    "windows": true,
+    "application": true
   },
   "dependencies": {
     "lyrel-native": {

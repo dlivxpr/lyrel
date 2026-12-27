@@ -1,0 +1,2091 @@
+//! Physical WebSocket transport: keepalive lease isolation, `64 MiB` outbound HWM hard-disconnect,
+//! per-connection FIFO `FrameTransport` (`0x31`) codec offload (`> 256 KiB` on `spawn_blocking`),
+//! Ed25519 challenge-response handshake, 5-step admission, and session RPC dispatch.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket};
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use lyrel_protocol::binary::file_transfer::{
+    FileTransferFrame, FileTransferOpcode, decode_file_transfer_frame,
+};
+use lyrel_protocol::capabilities::{
+    ClientCapabilities, NegotiatedSessionCaps, ServerFeatures, SessionCapsBinding, SourceSocketId,
+    SubscriptionOwnership, TransportLocality,
+};
+use lyrel_protocol::close_codes::DaemonCloseCode;
+use lyrel_protocol::envelope::{
+    SessionPingMessage, SessionPongMessage, SessionPongPayload, WsHelloAuth, WsHelloDevice,
+    WsHelloMessage, WsInboundEnvelope, WsOutboundEnvelope, decode_inbound_envelope,
+};
+use lyrel_protocol::frame_transport::{
+    DeflateRawCodec, FRAME_CODEC_DEFLATE_RAW, FRAME_TRANSPORT_OPCODE, FrameTransport,
+    FrameTransportConfig, TransportFrame,
+};
+use lyrel_protocol::limits::{
+    APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS, APPLICATION_SOCKET_LEASE_MS,
+    ASYNC_CODEC_OFFLOAD_THRESHOLD_BYTES, HELLO_TIMEOUT_MS, MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
+    MAX_WEBSOCKET_MESSAGE_BYTES, WS_PROTOCOL_VERSION,
+};
+use lyrel_protocol::session::checkout_forge::{CheckoutForgeInbound, CheckoutForgeOutbound};
+use lyrel_protocol::session::daemon::{
+    DaemonInbound, DaemonOutbound, RpcErrorPayload, StatusPayload,
+};
+use lyrel_protocol::session::fs::{FsInbound, FsOutbound};
+use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
+use lyrel_protocol::session::sync::{SyncInbound, SyncOutbound};
+use lyrel_protocol::session::workspaces::{WorkspacesInbound, WorkspacesOutbound};
+use lyrel_protocol::session::{SessionInboundMessage, decode_session_inbound_raw};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::access::{
+    AccessTransport, ActiveSessionToken, AdmissionDecision, HelloRejectionSpec, SessionAdmission,
+    close_reason_for_hello_rejection, format_hello_rejected_frame,
+};
+use crate::authorization::{AuthorizationService, InboundOperation, SessionAuthorization};
+use crate::directory_suggestions::{SearchDirectoryEntriesOptions, search_directory_entries};
+use crate::directory_sync::BackgroundVisibility;
+use crate::file_guard::{CODE_PATH_FORBIDDEN, DAEMON_STATE_ACCESS_MESSAGE};
+use crate::file_transfer::{FileTransferError, FileTransferSession};
+use crate::http_server::SharedDaemonState;
+use crate::owned_subscriptions::SourceId;
+use crate::receipts::{
+    CreationKind, CreationPhase, CreationSnapshot, now_epoch_ms as receipt_now_ms,
+};
+use crate::workspaces::WorkspaceRecord;
+use crate::ws_agent_rpc::{
+    handle_agents_timeline_message, handle_providers_usage_message, spawn_agent_event_forwarder,
+    try_handle_lyrel_heartbeat_extension, try_handle_lyrel_queue_extension,
+};
+
+static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Configurable transport timing and watermark limits (defaults match `lyrel_protocol::limits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerTimingConfig {
+    /// Maximum time allowed for completing the `hello` handshake.
+    pub hello_timeout: Duration,
+    /// Physical WebSocket keepalive lease duration (default `45_000ms`).
+    pub lease_duration: Duration,
+    /// Lease expiration sweep interval (default `10_000ms`).
+    pub lease_check_interval: Duration,
+    /// Outbound buffered byte ceiling before immediate hard disconnect (default `64 MiB`).
+    pub max_outbound_buffered_bytes: usize,
+    /// Maximum accepted WebSocket message/frame size (default `100 MiB`).
+    pub max_message_bytes: usize,
+    /// Payload threshold above which `FrameTransport` (`0x31`) offloads to `spawn_blocking` (`256 KiB`).
+    pub async_codec_offload_threshold: usize,
+}
+
+impl Default for ServerTimingConfig {
+    fn default() -> Self {
+        Self {
+            hello_timeout: Duration::from_millis(HELLO_TIMEOUT_MS),
+            lease_duration: Duration::from_millis(APPLICATION_SOCKET_LEASE_MS),
+            lease_check_interval: Duration::from_millis(APPLICATION_SOCKET_LEASE_CHECK_INTERVAL_MS),
+            max_outbound_buffered_bytes: MAX_PHYSICAL_SOCKET_BUFFERED_BYTES,
+            max_message_bytes: MAX_WEBSOCKET_MESSAGE_BYTES,
+            async_codec_offload_threshold: ASYNC_CODEC_OFFLOAD_THRESHOLD_BYTES,
+        }
+    }
+}
+
+/// Outbound queue enforcing the physical socket buffered-byte high-water mark (`64 MiB` default).
+///
+/// If enqueueing a frame would exceed `max_buffered_bytes`, `hard_close` is cancelled immediately
+/// so stalled slow clients are disconnected without unbounded memory growth.
+#[derive(Clone)]
+pub struct OutboundSender {
+    tx: mpsc::UnboundedSender<(WsMessage, usize)>,
+    buffered_bytes: Arc<AtomicUsize>,
+    max_buffered_bytes: usize,
+    hard_close: CancellationToken,
+}
+
+impl OutboundSender {
+    /// Creates a new [`OutboundSender`] backed by an unbounded channel and strict byte accounting.
+    pub fn new(
+        tx: mpsc::UnboundedSender<(WsMessage, usize)>,
+        max_buffered_bytes: usize,
+        hard_close: CancellationToken,
+    ) -> Self {
+        Self {
+            tx,
+            buffered_bytes: Arc::new(AtomicUsize::new(0)),
+            max_buffered_bytes,
+            hard_close,
+        }
+    }
+
+    /// Returns the shared byte counter drained by the socket writer task.
+    pub fn buffered_counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.buffered_bytes)
+    }
+
+    /// Current buffered outbound bytes awaiting socket write completion.
+    pub fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes.load(Ordering::Acquire)
+    }
+
+    /// Enqueues a UTF-8 text frame, hard-closing if buffered bytes exceed the watermark.
+    pub fn send_text(&self, text: String) -> Result<(), OutboundSendError> {
+        let len = text.len();
+        self.enqueue(WsMessage::Text(text.into()), len)
+    }
+
+    /// Enqueues a binary frame, hard-closing if buffered bytes exceed the watermark.
+    pub fn send_binary(&self, data: Bytes) -> Result<(), OutboundSendError> {
+        let len = data.len();
+        self.enqueue(WsMessage::Binary(data), len)
+    }
+
+    /// Enqueues a JSON-serializable envelope as a text frame.
+    pub fn send_json<T: serde::Serialize>(&self, value: &T) -> Result<(), OutboundSendError> {
+        let text = serde_json::to_string(value).map_err(|_| OutboundSendError::Encode)?;
+        self.send_text(text)
+    }
+
+    /// Enqueues an RFC 6455 close frame without counting against the data watermark.
+    pub fn send_close(&self, code: u16, reason: impl Into<String>) {
+        let reason_str: String = reason.into();
+        let _ = self.tx.send((
+            WsMessage::Close(Some(CloseFrame {
+                code,
+                reason: reason_str.into(),
+            })),
+            0,
+        ));
+    }
+
+    fn enqueue(&self, msg: WsMessage, len: usize) -> Result<(), OutboundSendError> {
+        if self.hard_close.is_cancelled() {
+            return Err(OutboundSendError::Closed);
+        }
+        let prev = self.buffered_bytes.fetch_add(len, Ordering::AcqRel);
+        if prev.saturating_add(len) > self.max_buffered_bytes {
+            self.buffered_bytes.fetch_sub(len, Ordering::AcqRel);
+            self.hard_close.cancel();
+            return Err(OutboundSendError::BackpressureOverflow);
+        }
+        if self.tx.send((msg, len)).is_err() {
+            self.buffered_bytes.fetch_sub(len, Ordering::AcqRel);
+            return Err(OutboundSendError::Closed);
+        }
+        Ok(())
+    }
+}
+
+/// Error returned when an outbound WebSocket frame cannot be enqueued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundSendError {
+    /// Physical outbound buffer exceeded the high-water mark (`64 MiB` default); socket hard-closed.
+    BackpressureOverflow,
+    /// Socket writer is already closed.
+    Closed,
+    /// Envelope serialization failed.
+    Encode,
+}
+
+/// Application-layer physical WebSocket lease state.
+///
+/// Unclaimed until the first top-level `{"type":"ping"}` arrives; once claimed, **any** inbound
+/// frame renews the lease. Session-layer RTT `ping`/`pong` does NOT claim an unclaimed lease.
+struct SocketLease {
+    duration: Duration,
+    last_seen: std::sync::Mutex<Option<Instant>>,
+}
+
+impl SocketLease {
+    fn new(duration: Duration) -> Self {
+        Self {
+            duration,
+            last_seen: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn claim_and_renew(&self) {
+        let mut guard = self.last_seen.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(Instant::now());
+    }
+
+    fn renew_if_claimed(&self) {
+        let mut guard = self.last_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_some() {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    fn is_expired(&self, now: Instant) -> bool {
+        let guard = self.last_seen.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|seen| now.duration_since(seen) >= self.duration)
+    }
+}
+
+struct PendingChallenge {
+    hello: WsHelloMessage,
+    nonce: String,
+    device: WsHelloDevice,
+    caps: NegotiatedSessionCaps,
+}
+
+enum HandshakeState {
+    AwaitingHello,
+    AwaitingProof(Box<PendingChallenge>),
+    Admitted {
+        caps: NegotiatedSessionCaps,
+        authz: SessionAuthorization,
+    },
+}
+
+enum InboundItem {
+    Frame(TransportFrame),
+    PeerClosed,
+}
+
+/// Default `ServerFeatures` advertised by Lyrel daemon WebSocket endpoints.
+pub fn default_server_features() -> ServerFeatures {
+    ServerFeatures {
+        owned_subscriptions: Some(true),
+        binary_chunking_v1: Some(true),
+        frame_codecs: Some(vec![FRAME_CODEC_DEFLATE_RAW.to_owned()]),
+        ..ServerFeatures::default()
+    }
+}
+
+/// Drives one upgraded `/ws` connection end-to-end.
+pub async fn handle_ws_connection(
+    socket: WebSocket,
+    state: Arc<SharedDaemonState>,
+    timing: ServerTimingConfig,
+    shutdown: CancellationToken,
+    transport_kind: AccessTransport,
+) {
+    let source_id = SourceId::new(NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed));
+    let (mut ws_sink, mut ws_stream) = socket.split();
+
+    let hard_close = CancellationToken::new();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(WsMessage, usize)>();
+    let sender = OutboundSender::new(
+        out_tx,
+        timing.max_outbound_buffered_bytes,
+        hard_close.clone(),
+    );
+    let buffered_counter = sender.buffered_counter();
+
+    // Writer task drains outbound frames and immediately aborts on hard_close.
+    let writer_hard_close = hard_close.clone();
+    let writer_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = writer_hard_close.cancelled() => break,
+                maybe = out_rx.recv() => {
+                    let Some((msg, byte_len)) = maybe else { break };
+                    let is_close = matches!(msg, WsMessage::Close(_));
+                    let send_res = ws_sink.send(msg).await;
+                    if byte_len > 0 {
+                        buffered_counter.fetch_sub(byte_len, Ordering::AcqRel);
+                    }
+                    if send_res.is_err() || is_close {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = ws_sink.close().await;
+    });
+
+    let lease = Arc::new(SocketLease::new(timing.lease_duration));
+    let lease_expired = CancellationToken::new();
+    let lease_task = {
+        let lease = Arc::clone(&lease);
+        let expired = lease_expired.clone();
+        let stop = hard_close.clone();
+        let interval_dur = timing.lease_check_interval.max(Duration::from_millis(5));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval_dur);
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = ticker.tick() => {
+                        if lease.is_expired(Instant::now()) {
+                            expired.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // Ordered FIFO inbound channel guarantees strict decoding order even when large 0x31 frames
+    // offload to `spawn_blocking`, and flushes every already-received frame before closing.
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<InboundItem>();
+    let reader_hard_close = hard_close.clone();
+    let reader_lease_expired = lease_expired.clone();
+    let reader_shutdown = shutdown.clone();
+    let max_msg_bytes = timing.max_message_bytes;
+    let reader_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = reader_hard_close.cancelled() => break,
+                _ = reader_lease_expired.cancelled() => break,
+                _ = reader_shutdown.cancelled() => break,
+                maybe = ws_stream.next() => {
+                    match maybe {
+                        Some(Ok(WsMessage::Text(text))) => {
+                            if text.len() > max_msg_bytes {
+                                let _ = in_tx.send(InboundItem::PeerClosed);
+                                break;
+                            }
+                            if in_tx.send(InboundItem::Frame(TransportFrame::Text(text.to_string()))).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Binary(bin))) => {
+                            if bin.len() > max_msg_bytes {
+                                let _ = in_tx.send(InboundItem::PeerClosed);
+                                break;
+                            }
+                            if in_tx.send(InboundItem::Frame(TransportFrame::Binary(bin))).is_err() {
+                                break;
+                            }
+                        }
+                        Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
+                            let _ = in_tx.send(InboundItem::PeerClosed);
+                            break;
+                        }
+                        Some(Ok(WsMessage::Ping(_))) | Some(Ok(WsMessage::Pong(_))) => {
+                            // Protocol-level WS ping/pong handled by axum/tungstenite.
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let authz_service = AuthorizationService::new();
+    let mut caps_binding = SessionCapsBinding::new();
+    let mut handshake = HandshakeState::AwaitingHello;
+    let mut file_transfer_session =
+        FileTransferSession::new(state.file_transfer.max_upload_bytes());
+    let mut frame_transport = Some(
+        FrameTransport::new(
+            FrameTransportConfig {
+                max_message_bytes: timing.max_message_bytes,
+                ..FrameTransportConfig::default()
+            },
+            Some(Box::new(DeflateRawCodec)),
+        )
+        .expect("default FrameTransport config is valid"),
+    );
+
+    let hello_deadline = tokio::time::sleep(timing.hello_timeout);
+    tokio::pin!(hello_deadline);
+
+    let mut close_code: Option<(u16, String)> = None;
+    let mut active_session_token: Option<ActiveSessionToken> = None;
+    let mut event_forwarder: Option<tokio::task::JoinHandle<()>> = None;
+
+    loop {
+        let eviction_token = active_session_token.as_ref().map(|t| t.cancel.clone());
+        let is_admitted = matches!(handshake, HandshakeState::Admitted { .. });
+
+        let next_item = tokio::select! {
+            biased;
+            _ = hard_close.cancelled() => {
+                // Immediate hard disconnect (e.g. outbound 64 MiB HWM overflow).
+                break;
+            }
+            _ = shutdown.cancelled() => {
+                close_code = Some((
+                    DaemonCloseCode::ServerShutdown.code(),
+                    DaemonCloseCode::ServerShutdown.reason().to_owned(),
+                ));
+                break;
+            }
+            _ = lease_expired.cancelled() => {
+                close_code = Some((
+                    DaemonCloseCode::PolicyViolation.code(),
+                    "Keepalive lease expired".to_owned(),
+                ));
+                break;
+            }
+            _ = async {
+                match eviction_token {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                close_code = Some((
+                    DaemonCloseCode::DaemonAuthFailed.code(),
+                    "Session evicted".to_owned(),
+                ));
+                break;
+            }
+            _ = &mut hello_deadline, if !is_admitted => {
+                close_code = Some((
+                    DaemonCloseCode::HelloTimeout.code(),
+                    DaemonCloseCode::HelloTimeout.reason().to_owned(),
+                ));
+                break;
+            }
+            item = in_rx.recv() => item,
+        };
+
+        let Some(item) = next_item else {
+            break;
+        };
+
+        match item {
+            InboundItem::PeerClosed => {
+                // Drain/flush any already-queued inbound frames in strict FIFO order before closing.
+                while let Ok(InboundItem::Frame(queued)) = in_rx.try_recv() {
+                    if process_single_frame(
+                        queued,
+                        source_id,
+                        &state,
+                        &authz_service,
+                        &sender,
+                        &lease,
+                        &mut frame_transport,
+                        timing.async_codec_offload_threshold,
+                        &mut caps_binding,
+                        &mut handshake,
+                        &mut file_transfer_session,
+                        &mut active_session_token,
+                        &mut event_forwarder,
+                        transport_kind,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                break;
+            }
+            InboundItem::Frame(raw_frame) => {
+                match process_single_frame(
+                    raw_frame,
+                    source_id,
+                    &state,
+                    &authz_service,
+                    &sender,
+                    &lease,
+                    &mut frame_transport,
+                    timing.async_codec_offload_threshold,
+                    &mut caps_binding,
+                    &mut handshake,
+                    &mut file_transfer_session,
+                    &mut active_session_token,
+                    &mut event_forwarder,
+                    transport_kind,
+                )
+                .await
+                {
+                    Ok(()) => {}
+                    Err(FrameOutcome::Close(code, reason)) => {
+                        close_code = Some((code, reason));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Cleanup session ownership and active session registration.
+    if let Some(fwd) = event_forwarder {
+        fwd.abort();
+    }
+    state.delivery.detach(source_id);
+    if let Some(tok) = active_session_token {
+        state.active_sessions.unregister(tok.session_id);
+    }
+
+    if let Some((code, reason)) = close_code {
+        sender.send_close(code, reason);
+        drop(sender);
+        let _ = tokio::time::timeout(Duration::from_millis(500), writer_task).await;
+    } else {
+        hard_close.cancel();
+        let _ = writer_task.await;
+    }
+
+    hard_close.cancel();
+    reader_task.abort();
+    lease_task.abort();
+}
+
+enum FrameOutcome {
+    Close(u16, String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_single_frame(
+    raw_frame: TransportFrame,
+    source_id: SourceId,
+    state: &Arc<SharedDaemonState>,
+    authz_service: &AuthorizationService,
+    sender: &OutboundSender,
+    lease: &SocketLease,
+    frame_transport: &mut Option<FrameTransport>,
+    offload_threshold: usize,
+    caps_binding: &mut SessionCapsBinding,
+    handshake: &mut HandshakeState,
+    file_transfer_session: &mut FileTransferSession,
+    active_session_token: &mut Option<ActiveSessionToken>,
+    event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    transport_kind: AccessTransport,
+) -> Result<(), FrameOutcome> {
+    // Any inbound frame renews an already-claimed physical lease (does not claim unclaimed lease).
+    lease.renew_if_claimed();
+
+    let is_ft_envelope = matches!(
+        &raw_frame,
+        TransportFrame::Binary(bytes) if bytes.first() == Some(&FRAME_TRANSPORT_OPCODE)
+    );
+
+    let logical_frame = if is_ft_envelope {
+        let should_offload = raw_frame.byte_len() > offload_threshold;
+        let mut ft = frame_transport
+            .take()
+            .expect("frame_transport present during FIFO decode");
+        let decode_res = if should_offload {
+            let (ft_back, res) = tokio::task::spawn_blocking(move || {
+                let out = ft.decode_inbound(raw_frame);
+                (ft, out)
+            })
+            .await
+            .map_err(|_| {
+                FrameOutcome::Close(
+                    DaemonCloseCode::InternalError.code(),
+                    "Frame codec task failed".to_owned(),
+                )
+            })?;
+            *frame_transport = Some(ft_back);
+            res
+        } else {
+            let out = ft.decode_inbound(raw_frame);
+            *frame_transport = Some(ft);
+            out
+        };
+        match decode_res {
+            Ok(Some(complete)) => complete,
+            Ok(None) => return Ok(()), // Wait for remaining fragments in strict FIFO order.
+            Err(err) => {
+                return Err(FrameOutcome::Close(
+                    DaemonCloseCode::ProtocolError.code(),
+                    format!("FrameTransport error: {err}"),
+                ));
+            }
+        }
+    } else {
+        raw_frame
+    };
+
+    match logical_frame {
+        TransportFrame::Text(text) => {
+            handle_text_envelope(
+                &text,
+                source_id,
+                state,
+                authz_service,
+                sender,
+                lease,
+                caps_binding,
+                handshake,
+                active_session_token,
+                event_forwarder,
+                transport_kind,
+            )
+            .await
+        }
+        TransportFrame::Binary(bin) => {
+            let authz = match handshake {
+                HandshakeState::Admitted { authz, .. } => authz,
+                _ => {
+                    return Err(FrameOutcome::Close(
+                        DaemonCloseCode::InvalidHello.code(),
+                        "Binary frame received before hello".to_owned(),
+                    ));
+                }
+            };
+            if let Some(&first) = bin.first()
+                && FileTransferOpcode::from_byte(first).is_some()
+            {
+                handle_binary_file_transfer(
+                    bin,
+                    authz,
+                    authz_service,
+                    state,
+                    sender,
+                    file_transfer_session,
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_text_envelope(
+    text: &str,
+    source_id: SourceId,
+    state: &Arc<SharedDaemonState>,
+    authz_service: &AuthorizationService,
+    sender: &OutboundSender,
+    lease: &SocketLease,
+    caps_binding: &mut SessionCapsBinding,
+    handshake: &mut HandshakeState,
+    active_session_token: &mut Option<ActiveSessionToken>,
+    event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+    transport_kind: AccessTransport,
+) -> Result<(), FrameOutcome> {
+    let envelope = decode_inbound_envelope(text).map_err(|err| {
+        FrameOutcome::Close(
+            DaemonCloseCode::ProtocolError.code(),
+            format!("Invalid envelope: {err}"),
+        )
+    })?;
+
+    match envelope {
+        WsInboundEnvelope::Ping => {
+            // Top-level payloadless ping claims and renews the physical keepalive lease.
+            lease.claim_and_renew();
+            let _ = sender.send_json(&WsOutboundEnvelope::Pong);
+            Ok(())
+        }
+        WsInboundEnvelope::RecordingState(_) => Ok(()),
+        WsInboundEnvelope::TunnelHello(_) => Err(FrameOutcome::Close(
+            DaemonCloseCode::PolicyViolation.code(),
+            "Tunnel handshake not supported on /ws".to_owned(),
+        )),
+        WsInboundEnvelope::Hello(hello) => {
+            if !matches!(handshake, HandshakeState::AwaitingHello) {
+                return Err(FrameOutcome::Close(
+                    DaemonCloseCode::ProtocolError.code(),
+                    "Duplicate hello / renegotiation forbidden".to_owned(),
+                ));
+            }
+
+            let server_features = default_server_features();
+            let client_caps = hello
+                .capabilities
+                .clone()
+                .unwrap_or_else(ClientCapabilities::default);
+            let locality = match transport_kind {
+                AccessTransport::Direct => TransportLocality::Local,
+                AccessTransport::Relay => TransportLocality::Remote,
+            };
+            let caps = NegotiatedSessionCaps::negotiate(
+                SourceSocketId(source_id.get()),
+                locality,
+                &client_caps,
+                &server_features,
+                &[FRAME_CODEC_DEFLATE_RAW],
+                None,
+            );
+            caps_binding.bind_once(caps.clone()).map_err(|_| {
+                FrameOutcome::Close(
+                    DaemonCloseCode::ProtocolError.code(),
+                    "Capabilities already negotiated".to_owned(),
+                )
+            })?;
+
+            // Validate protocol version first.
+            if hello.protocol_version != WS_PROTOCOL_VERSION as i64 {
+                let spec = HelloRejectionSpec {
+                    reason: "incompatible_protocol".to_owned(),
+                    accepts: Vec::new(),
+                    message: Some(format!(
+                        "Expected protocol version {WS_PROTOCOL_VERSION}, got {}",
+                        hello.protocol_version
+                    )),
+                    action: None,
+                };
+                if let Some(frame) = format_hello_rejected_frame(
+                    caps.hello_rejection_mode(),
+                    hello.auth.is_some(),
+                    &spec,
+                ) {
+                    let _ = sender.send_json(&WsOutboundEnvelope::HelloRejected(frame));
+                }
+                return Err(FrameOutcome::Close(
+                    DaemonCloseCode::IncompatibleProtocol.code(),
+                    DaemonCloseCode::IncompatibleProtocol.reason().to_owned(),
+                ));
+            }
+
+            // All network & relay connections (including 127.0.0.1) carrying a device key
+            // MUST complete the Ed25519 challenge before running the 5-step admission check.
+            let has_plugin_auth = matches!(hello.auth, Some(WsHelloAuth::Plugin { .. }));
+            if let Some(device) = hello.device.clone()
+                && !has_plugin_auth
+            {
+                let challenge = state.access.create_challenge().map_err(|_| {
+                    FrameOutcome::Close(
+                        DaemonCloseCode::InternalError.code(),
+                        DaemonCloseCode::InternalError.reason().to_owned(),
+                    )
+                })?;
+                let nonce = challenge.nonce.clone();
+                let _ = sender.send_json(&WsOutboundEnvelope::HelloChallenge(challenge));
+                *handshake = HandshakeState::AwaitingProof(Box::new(PendingChallenge {
+                    hello: *hello,
+                    nonce,
+                    device,
+                    caps,
+                }));
+                return Ok(());
+            }
+
+            finalize_admission(
+                source_id,
+                state,
+                sender,
+                &hello,
+                None,
+                caps,
+                transport_kind,
+                handshake,
+                active_session_token,
+                event_forwarder,
+            )
+            .await
+        }
+        WsInboundEnvelope::HelloProof(proof) => {
+            let pending = match std::mem::replace(handshake, HandshakeState::AwaitingHello) {
+                HandshakeState::AwaitingProof(p) => p,
+                other => {
+                    *handshake = other;
+                    return Err(FrameOutcome::Close(
+                        DaemonCloseCode::InvalidHello.code(),
+                        "Unexpected hello.proof frame".to_owned(),
+                    ));
+                }
+            };
+            if let Err(err) = state.access.verify_challenge_proof(
+                &pending.nonce,
+                &pending.device.public_key_b64,
+                &proof.signature_b64,
+            ) {
+                return Err(FrameOutcome::Close(
+                    DaemonCloseCode::DaemonAuthFailed.code(),
+                    format!("Device proof verification failed: {err}"),
+                ));
+            }
+            finalize_admission(
+                source_id,
+                state,
+                sender,
+                &pending.hello,
+                Some(&pending.device),
+                pending.caps,
+                transport_kind,
+                handshake,
+                active_session_token,
+                event_forwarder,
+            )
+            .await
+        }
+        WsInboundEnvelope::Session { message } => {
+            let (ownership, authz) = match handshake {
+                HandshakeState::Admitted { caps, authz, .. } => {
+                    (caps.subscription_ownership(), authz)
+                }
+                _ => {
+                    return Err(FrameOutcome::Close(
+                        DaemonCloseCode::InvalidHello.code(),
+                        "Session message received before admission".to_owned(),
+                    ));
+                }
+            };
+            handle_session_message(
+                source_id,
+                ownership,
+                authz,
+                authz_service,
+                state,
+                sender,
+                &message,
+            );
+            Ok(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_admission(
+    source_id: SourceId,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+    hello: &WsHelloMessage,
+    proven_device: Option<&WsHelloDevice>,
+    caps: NegotiatedSessionCaps,
+    transport_kind: AccessTransport,
+    handshake: &mut HandshakeState,
+    active_session_token: &mut Option<ActiveSessionToken>,
+    event_forwarder: &mut Option<tokio::task::JoinHandle<()>>,
+) -> Result<(), FrameOutcome> {
+    match state
+        .access
+        .admit_network_hello(hello, transport_kind, proven_device)
+        .await
+    {
+        AdmissionDecision::Throttled => Err(FrameOutcome::Close(
+            DaemonCloseCode::TryAgainLater.code(),
+            "Too many password attempts".to_owned(),
+        )),
+        AdmissionDecision::Rejected(spec) => {
+            if let Some(frame) = format_hello_rejected_frame(
+                caps.hello_rejection_mode(),
+                hello.auth.is_some(),
+                &spec,
+            ) {
+                let _ = sender.send_json(&WsOutboundEnvelope::HelloRejected(frame));
+            }
+            let close_code = if spec.reason == "incompatible_protocol" {
+                DaemonCloseCode::IncompatibleProtocol.code()
+            } else {
+                DaemonCloseCode::DaemonAuthFailed.code()
+            };
+            Err(FrameOutcome::Close(
+                close_code,
+                close_reason_for_hello_rejection(&spec.reason).to_owned(),
+            ))
+        }
+        AdmissionDecision::Admitted(admission) => {
+            state
+                .delivery
+                .attach(source_id, caps.subscription_ownership())
+                .map_err(|err| {
+                    FrameOutcome::Close(DaemonCloseCode::ProtocolError.code(), err.to_string())
+                })?;
+
+            let token = state.active_sessions.register(admission.kind.clone());
+            *active_session_token = Some(token.clone());
+            let authz = SessionAuthorization::from_permissions(admission.permissions.clone());
+            send_server_info(sender, state.access.server_id(), &admission, &caps);
+
+            // Spawn live agent event forwarder only for sessions holding workspace read access.
+            if event_forwarder.is_none()
+                && (authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::WorkspaceRead,
+                    &crate::authorization::ResourceTarget::Global,
+                ) || authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::HubExecute,
+                    &crate::authorization::ResourceTarget::Global,
+                ))
+            {
+                *event_forwarder = Some(spawn_agent_event_forwarder(
+                    Arc::clone(state),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
+
+            *handshake = HandshakeState::Admitted { caps, authz };
+            Ok(())
+        }
+    }
+}
+
+fn send_server_info(
+    sender: &OutboundSender,
+    server_id: &str,
+    admission: &SessionAdmission,
+    caps: &NegotiatedSessionCaps,
+) {
+    let mut extra = serde_json::Map::new();
+    extra.insert("serverId".to_owned(), json!(server_id));
+    extra.insert("accountId".to_owned(), json!(admission.account_id));
+    extra.insert("accountLabel".to_owned(), json!(admission.account_label));
+    extra.insert("permissions".to_owned(), json!(admission.permissions));
+    extra.insert(
+        "subscriptionOwnership".to_owned(),
+        json!(match caps.subscription_ownership() {
+            SubscriptionOwnership::Modern => "modern",
+            SubscriptionOwnership::Legacy => "legacy",
+        }),
+    );
+    extra.insert(
+        "features".to_owned(),
+        serde_json::to_value(default_server_features()).unwrap_or_default(),
+    );
+
+    let msg = DaemonOutbound::Status {
+        payload: StatusPayload {
+            status: "server_info".to_owned(),
+            extra,
+        },
+    };
+    send_session_outbound(sender, &msg);
+}
+
+fn handle_session_message(
+    source_id: SourceId,
+    ownership: SubscriptionOwnership,
+    authz: &SessionAuthorization,
+    authz_service: &AuthorizationService,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+    raw_msg: &serde_json::value::RawValue,
+) {
+    let server_received_at = now_epoch_ms();
+    let parsed_json: serde_json::Value = match serde_json::from_str(raw_msg.get()) {
+        Ok(v) => v,
+        Err(err) => {
+            send_rpc_error(sender, "", None, "invalid_message", &err.to_string());
+            return;
+        }
+    };
+    if try_handle_lyrel_heartbeat_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_queue_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    let request_id = parsed_json
+        .get("requestId")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    let client_subscription_id = parsed_json
+        .get("subscriptionId")
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+
+    let decoded = match decode_session_inbound_raw(raw_msg) {
+        Ok(msg) => msg,
+        Err(err) => {
+            send_rpc_error(
+                sender,
+                request_id.as_deref().unwrap_or(""),
+                None,
+                "invalid_message",
+                &err.to_string(),
+            );
+            return;
+        }
+    };
+
+    // Enforce centralized AuthorizationService strictly on the parsed domain enum.
+    let op = InboundOperation::from(&decoded);
+    if let Err(err) = authz_service.check_inbound(authz, op) {
+        send_rpc_error(
+            sender,
+            request_id.as_deref().unwrap_or(""),
+            Some(decoded.wire_type()),
+            err.code,
+            &err.to_string(),
+        );
+        return;
+    }
+
+    match decoded {
+        SessionInboundMessage::Daemon(inner) => match *inner {
+            DaemonInbound::Ping(SessionPingMessage {
+                request_id,
+                client_sent_at,
+            }) => {
+                let server_sent_at = now_epoch_ms();
+                let pong = DaemonOutbound::Pong(SessionPongMessage {
+                    payload: SessionPongPayload {
+                        request_id,
+                        client_sent_at,
+                        server_received_at,
+                        server_sent_at,
+                    },
+                });
+                send_session_outbound(sender, &pong);
+            }
+            DaemonInbound::SubscriptionReleaseRequest(req) => {
+                let released = state
+                    .delivery
+                    .release_subscription(source_id, &req.subscription_id);
+                let resp = DaemonOutbound::SubscriptionReleaseResponse {
+                    payload: json!({
+                        "requestId": req.request_id,
+                        "released": released,
+                    }),
+                };
+                send_session_outbound(sender, &resp);
+            }
+            DaemonInbound::SessionEventsSetSubscriptionRequest(req) => {
+                if ownership == SubscriptionOwnership::Modern && client_subscription_id.is_some() {
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("session.events.set_subscription.request"),
+                        "invalid_subscription_id",
+                        "Subscription IDs are assigned by the host in Modern mode",
+                    );
+                    return;
+                }
+                let Ok(ctx) =
+                    state
+                        .delivery
+                        .request_context(source_id, Some(req.request_id.clone()), None)
+                else {
+                    return;
+                };
+                let requested = if ownership == SubscriptionOwnership::Legacy {
+                    client_subscription_id.as_deref()
+                } else {
+                    None
+                };
+                match state.delivery.begin_subscription(
+                    &ctx,
+                    "session-events",
+                    requested,
+                    Some("session-events"),
+                    Arc::new(|| true),
+                    Arc::new(|| {}),
+                ) {
+                    Ok(sub) => {
+                        let resp = DaemonOutbound::SessionEventsSetSubscriptionResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "subscriptionId": sub.response_id(),
+                            }),
+                        };
+                        send_session_outbound(sender, &resp);
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("session.events.set_subscription.request"),
+                            "invalid_subscription_id",
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+            other => {
+                send_rpc_error(
+                    sender,
+                    request_id.as_deref().unwrap_or(""),
+                    Some(other.wire_type()),
+                    "not_implemented",
+                    "Operation not implemented in Slice 1 transport layer",
+                );
+            }
+        },
+        SessionInboundMessage::Projects(inner) => {
+            handle_projects_message(*inner, state, sender);
+        }
+        SessionInboundMessage::Workspaces(inner) => {
+            handle_workspaces_message(*inner, state, sender);
+        }
+        SessionInboundMessage::CheckoutForge(inner) => match *inner {
+            CheckoutForgeInbound::DirectorySuggestionsRequest(req) => {
+                handle_directory_suggestions(req.request_id, &req.extra, state, sender);
+            }
+            other => {
+                send_rpc_error(
+                    sender,
+                    request_id.as_deref().unwrap_or(""),
+                    Some(other.wire_type()),
+                    "not_implemented",
+                    "Operation not implemented in Slice 1 transport layer",
+                );
+            }
+        },
+        SessionInboundMessage::Fs(inner) => {
+            handle_fs_message(*inner, state, sender);
+        }
+        SessionInboundMessage::Sync(inner) => {
+            handle_sync_message(*inner, state, sender);
+        }
+        SessionInboundMessage::AgentsTimeline(inner) => {
+            handle_agents_timeline_message(
+                *inner,
+                source_id,
+                ownership,
+                client_subscription_id,
+                state,
+                sender,
+            );
+        }
+        SessionInboundMessage::ProvidersUsage(inner) => {
+            handle_providers_usage_message(*inner, state, sender);
+        }
+        other => {
+            send_rpc_error(
+                sender,
+                request_id.as_deref().unwrap_or(""),
+                Some(other.wire_type()),
+                "not_implemented",
+                "Operation not implemented in Slice 1 transport layer",
+            );
+        }
+    }
+}
+
+fn handle_binary_file_transfer(
+    bin: Bytes,
+    authz: &SessionAuthorization,
+    authz_service: &AuthorizationService,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+    session: &mut FileTransferSession,
+) {
+    if let Err(err) = authz_service.check_inbound(authz, InboundOperation::FileUploadRequest) {
+        send_rpc_error(
+            sender,
+            "",
+            Some("file.upload.request"),
+            err.code,
+            &err.to_string(),
+        );
+        return;
+    }
+    let frame = match decode_file_transfer_frame(bin) {
+        Ok(f) => f,
+        Err(err) => {
+            send_rpc_error(
+                sender,
+                "",
+                Some("file.upload.request"),
+                "invalid_file_transfer",
+                &err.to_string(),
+            );
+            return;
+        }
+    };
+    let req_id = match &frame {
+        FileTransferFrame::Begin { request_id, .. }
+        | FileTransferFrame::Chunk { request_id, .. }
+        | FileTransferFrame::End { request_id } => request_id.clone(),
+    };
+    match session.handle_frame(frame, &state.file_transfer) {
+        Ok(Some(record)) => {
+            let resp = FsOutbound::FileUploadResponse {
+                payload: json!({
+                    "requestId": req_id,
+                    "uploadId": record.upload_id,
+                    "fileName": record.file_name,
+                    "mimeType": record.mime_type,
+                    "size": record.size,
+                    "storedPath": record.stored_path.to_string_lossy(),
+                }),
+            };
+            send_session_json(sender, &resp);
+        }
+        Ok(None) => {}
+        Err(FileTransferError::Forbidden { code, message }) => {
+            send_rpc_error(sender, &req_id, Some("file.upload.request"), code, &message);
+        }
+        Err(FileTransferError::TooLarge { .. }) => {
+            send_rpc_error(
+                sender,
+                &req_id,
+                Some("file.upload.request"),
+                "file_too_large",
+                "Uploaded file exceeds maximum allowed size",
+            );
+        }
+        Err(err) => {
+            send_rpc_error(
+                sender,
+                &req_id,
+                Some("file.upload.request"),
+                "invalid_file_transfer",
+                &err.to_string(),
+            );
+        }
+    }
+}
+
+fn handle_projects_message(
+    msg: ProjectsInbound,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) {
+    match msg {
+        ProjectsInbound::ProjectListRequest(req) => {
+            let cursor_gen = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("generation"))
+                .and_then(Value::as_str);
+            let after_seq = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("afterSeq"))
+                .and_then(Value::as_u64);
+            let snapshot: Vec<Value> = state
+                .projects
+                .list()
+                .into_iter()
+                .filter_map(|p| serde_json::to_value(p).ok())
+                .collect();
+            let synced = state
+                .directory_sync
+                .synchronize_projects(&snapshot, cursor_gen, after_seq);
+            send_session_json(
+                sender,
+                &ProjectsOutbound::ProjectListResponse {
+                    payload: json!({
+                        "requestId": req.request_id,
+                        "projects": synced.projects,
+                        "sync": synced.sync,
+                    }),
+                },
+            );
+        }
+        ProjectsInbound::ProjectAddRequest(req) => {
+            let path = std::path::Path::new(&req.cwd);
+            match state.projects.add_or_open(path) {
+                Ok(project) => {
+                    if let Ok(val) = serde_json::to_value(&project) {
+                        state
+                            .directory_sync
+                            .sequence_project_change(Some(val), &project.project_id);
+                    }
+                    send_session_json(
+                        sender,
+                        &ProjectsOutbound::ProjectAddResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "project": project,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("project.add.request"),
+                    "invalid_directory",
+                    &err.to_string(),
+                ),
+            }
+        }
+        ProjectsInbound::OpenProjectRequest(req) => {
+            let path = std::path::Path::new(&req.cwd);
+            match state.projects.add_or_open(path) {
+                Ok(project) => {
+                    if let Ok(val) = serde_json::to_value(&project) {
+                        state
+                            .directory_sync
+                            .sequence_project_change(Some(val), &project.project_id);
+                    }
+                    send_session_json(
+                        sender,
+                        &ProjectsOutbound::OpenProjectResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "project": project,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("open_project_request"),
+                    "invalid_directory",
+                    &err.to_string(),
+                ),
+            }
+        }
+        ProjectsInbound::ProjectRenameRequest(req) => {
+            match state.projects.rename(&req.project_id, req.custom_name) {
+                Ok(project) => {
+                    if let Ok(val) = serde_json::to_value(&project) {
+                        state
+                            .directory_sync
+                            .sequence_project_change(Some(val), &project.project_id);
+                    }
+                    send_session_json(
+                        sender,
+                        &ProjectsOutbound::ProjectRenameResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "project": project,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("project.rename.request"),
+                    "project_not_found",
+                    &err.to_string(),
+                ),
+            }
+        }
+        ProjectsInbound::ProjectRemoveRequest(req) => {
+            match state.projects.remove(&req.project_id) {
+                Ok(removed) => {
+                    if removed {
+                        state
+                            .directory_sync
+                            .sequence_project_change(None, &req.project_id);
+                    }
+                    send_session_json(
+                        sender,
+                        &ProjectsOutbound::ProjectRemoveResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "removed": removed,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("project.remove.request"),
+                    "project_remove_failed",
+                    &err.to_string(),
+                ),
+            }
+        }
+        other => {
+            send_rpc_error(
+                sender,
+                "",
+                Some(other.wire_type()),
+                "not_implemented",
+                "Operation not implemented in Slice 1 transport layer",
+            );
+        }
+    }
+}
+
+fn handle_workspaces_message(
+    msg: WorkspacesInbound,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) {
+    match msg {
+        WorkspacesInbound::WorkspaceCreateRequest(req) => {
+            let cwd_opt = req
+                .source
+                .get("cwd")
+                .or_else(|| req.source.get("path"))
+                .and_then(Value::as_str);
+            let Some(cwd) = cwd_opt else {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.create.request"),
+                    "invalid_directory",
+                    "workspace source.cwd is required",
+                );
+                return;
+            };
+            let project_id = req
+                .source
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let background = req.background.unwrap_or(false);
+            let internal = req.internal.unwrap_or(false);
+            let desired_id = req
+                .workspace_id
+                .clone()
+                .unwrap_or_else(|| format!("ws_{}", uuid::Uuid::new_v4().simple()));
+
+            // Apply 14-day creation receipt idempotency when client supplies `idempotencyKey`.
+            let now_ms = receipt_now_ms();
+            let admission = if let Some(ref key) = req.idempotency_key {
+                let fp_payload = json!({
+                    "source": req.source,
+                    "title": req.title,
+                    "background": background,
+                    "internal": internal,
+                });
+                match state.creation_receipts.begin_or_lookup(
+                    CreationKind::Workspace,
+                    key,
+                    &fp_payload,
+                    &desired_id,
+                    &[&desired_id],
+                    now_ms,
+                ) {
+                    Ok(adm) => Some(adm),
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("workspace.create.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            if let Some(ref adm) = admission
+                && !adm.is_new()
+            {
+                let existing_ws = adm
+                    .snapshot
+                    .resource_id
+                    .as_deref()
+                    .and_then(|id| state.workspaces.get(id).ok().flatten());
+                send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceCreateResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "workspace": existing_ws,
+                            "replayed": true,
+                        }),
+                    },
+                );
+                return;
+            }
+
+            let target_id = admission
+                .as_ref()
+                .and_then(|a| a.snapshot.resource_id.clone())
+                .unwrap_or(desired_id);
+            match state.workspaces.create_directory_workspace_with_id(
+                Some(target_id),
+                project_id,
+                std::path::Path::new(cwd),
+                req.title,
+                background,
+                internal,
+            ) {
+                Ok(ws) => {
+                    if let Some(adm) = admission {
+                        let _ = state.creation_receipts.complete(
+                            &adm.identity,
+                            CreationSnapshot {
+                                kind: CreationKind::Workspace,
+                                phase: CreationPhase::Completed,
+                                resource_id: Some(ws.workspace_id.clone()),
+                                error_code: None,
+                                error_message: None,
+                            },
+                            receipt_now_ms(),
+                        );
+                    }
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::WorkspaceCreateResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspace": ws,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => {
+                    if let Some(adm) = admission {
+                        let _ = state.creation_receipts.complete(
+                            &adm.identity,
+                            CreationSnapshot {
+                                kind: CreationKind::Workspace,
+                                phase: CreationPhase::Failed,
+                                resource_id: None,
+                                error_code: Some(err.code().to_owned()),
+                                error_message: Some(err.to_string()),
+                            },
+                            receipt_now_ms(),
+                        );
+                    }
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("workspace.create.request"),
+                        err.code(),
+                        &err.to_string(),
+                    );
+                }
+            }
+        }
+        WorkspacesInbound::FetchWorkspacesRequest(req) => {
+            let include_bg = req.include_background.unwrap_or(false);
+            let visibility = if include_bg {
+                BackgroundVisibility::Include
+            } else {
+                BackgroundVisibility::Exclude
+            };
+            let cursor_gen = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("generation"))
+                .and_then(Value::as_str);
+            let after_seq = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("afterSeq"))
+                .and_then(Value::as_u64);
+            match state.workspaces.list(include_bg, false) {
+                Ok(list) => {
+                    let snapshot: Vec<Value> =
+                        list.into_iter().filter_map(workspace_sync_value).collect();
+                    let synced = state
+                        .directory_sync
+                        .synchronize_workspaces(&snapshot, cursor_gen, after_seq, visibility);
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::FetchWorkspacesResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "entries": synced.entries,
+                                "emptyProjects": [],
+                                "pageInfo": { "nextCursor": null, "prevCursor": null, "hasMore": false },
+                                "sync": synced.sync,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("fetch_workspaces_request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::FetchWorkspaceRequest(req) => {
+            match state.workspaces.get(&req.workspace_id) {
+                Ok(Some(ws)) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::FetchWorkspaceResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "workspace": ws,
+                        }),
+                    },
+                ),
+                Ok(None) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("fetch_workspace_request"),
+                    "workspace_not_found",
+                    "Workspace not found",
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("fetch_workspace_request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::ArchiveWorkspaceRequest(req) => {
+            match state.workspaces.archive(&req.workspace_id) {
+                Ok(ws) => {
+                    if let Some(val) = workspace_sync_value(ws.clone())
+                        && let Ok(mut archive) = state.workspace_archive_sync.lock()
+                    {
+                        archive.replace(val);
+                    }
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::ArchiveWorkspaceResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspace": ws,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("archive_workspace_request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceArchiveUndoRequest(req) => {
+            match state.workspaces.unarchive(&req.workspace_id) {
+                Ok(ws) => {
+                    if let Ok(mut archive) = state.workspace_archive_sync.lock() {
+                        archive.remove_with_update(&ws.workspace_id, None);
+                    }
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::WorkspaceArchiveUndoResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "workspace": ws,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.archive.undo.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceArchiveListRequest(req) => {
+            let include_bg = req.include_background.unwrap_or(false);
+            match state
+                .workspaces
+                .list_archived(req.limit as usize, include_bg)
+            {
+                Ok(items) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceArchiveListResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "entries": items,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.archive.list.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceTitleSetRequest(req) => {
+            match state.workspaces.set_title(&req.workspace_id, req.title) {
+                Ok(ws) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceTitleSetResponse {
+                        payload: json!({ "requestId": req.request_id, "workspace": ws }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.title.set.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspacePinSetRequest(req) => {
+            match state.workspaces.set_pin(&req.workspace_id, req.pinned) {
+                Ok(ws) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspacePinSetResponse {
+                        payload: json!({ "requestId": req.request_id, "workspace": ws }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.pin.set.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceLabelListRequest(req) => {
+            let cursor_gen = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("generation"))
+                .and_then(Value::as_str);
+            let after_seq = req
+                .sync
+                .as_ref()
+                .and_then(|s| s.get("afterSeq"))
+                .and_then(Value::as_u64);
+            match state.labels.list() {
+                Ok(snapshot) => {
+                    let synced = state
+                        .labels
+                        .sequence()
+                        .synchronize(&snapshot, cursor_gen, after_seq);
+                    send_session_json(
+                        sender,
+                        &WorkspacesOutbound::WorkspaceLabelListResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "labels": synced.labels,
+                                "sync": {
+                                    "mode": synced.mode,
+                                    "generation": synced.generation,
+                                    "headSeq": synced.head_seq,
+                                    "removals": synced.removals,
+                                },
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.label.list.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceLabelAssignmentSetRequest(req) => {
+            match state
+                .labels
+                .set_assignment(&req.workspace_id, &req.label, req.assigned)
+            {
+                Ok(labels) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceLabelAssignmentSetResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "workspaceId": req.workspace_id,
+                            "labels": labels,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.label.assignment.set.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceLabelUpdateRequest(req) => {
+            match state
+                .labels
+                .update_label(&req.name, req.new_name, req.color)
+            {
+                Ok(label) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceLabelUpdateResponse {
+                        payload: json!({ "requestId": req.request_id, "label": label }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.label.update.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceLabelDeleteInspectRequest(req) => {
+            match state.labels.inspect_delete(&req.name) {
+                Ok(count) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceLabelDeleteInspectResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "name": req.name,
+                            "workspaceCount": count,
+                        }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.label.delete.inspect.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        WorkspacesInbound::WorkspaceLabelDeleteRequest(req) => {
+            match state.labels.delete_label(&req.name) {
+                Ok(()) => send_session_json(
+                    sender,
+                    &WorkspacesOutbound::WorkspaceLabelDeleteResponse {
+                        payload: json!({ "requestId": req.request_id, "deleted": true }),
+                    },
+                ),
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("workspace.label.delete.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        other => {
+            send_rpc_error(
+                sender,
+                "",
+                Some(other.wire_type()),
+                "not_implemented",
+                "Operation not implemented in Slice 1 transport layer",
+            );
+        }
+    }
+}
+
+fn handle_directory_suggestions(
+    request_id: String,
+    fields: &std::collections::BTreeMap<String, Value>,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) {
+    let Some(cwd) = fields.get("cwd").and_then(Value::as_str) else {
+        send_rpc_error(
+            sender,
+            &request_id,
+            Some("directory_suggestions_request"),
+            "invalid_directory",
+            "cwd is required",
+        );
+        return;
+    };
+    let cwd_path = std::path::Path::new(cwd);
+    if state.file_guard.is_path_refused(cwd_path, false) {
+        send_rpc_error(
+            sender,
+            &request_id,
+            Some("directory_suggestions_request"),
+            CODE_PATH_FORBIDDEN,
+            DAEMON_STATE_ACCESS_MESSAGE,
+        );
+        return;
+    }
+    let query = fields
+        .get("query")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let limit = fields
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    let include_files = fields
+        .get("includeFiles")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let include_directories = fields
+        .get("includeDirectories")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let respect_git_ignore = fields
+        .get("respectGitIgnore")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let entries = search_directory_entries(
+        &SearchDirectoryEntriesOptions {
+            root: cwd_path.to_path_buf(),
+            query,
+            include_files,
+            include_directories,
+            respect_git_ignore,
+            limit,
+            ..SearchDirectoryEntriesOptions::default()
+        },
+        &state.file_guard,
+    );
+    send_session_json(
+        sender,
+        &CheckoutForgeOutbound::DirectorySuggestionsResponse {
+            payload: json!({
+                "requestId": request_id,
+                "entries": entries,
+            }),
+        },
+    );
+}
+
+fn handle_fs_message(msg: FsInbound, state: &Arc<SharedDaemonState>, sender: &OutboundSender) {
+    match msg {
+        FsInbound::FileDownloadTokenRequest(req) => {
+            let base = std::path::Path::new(&req.cwd);
+            let target = {
+                let p = std::path::Path::new(&req.path);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    if state.file_guard.is_refused(base, Some(&req.path), false) {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("file_download_token_request"),
+                            CODE_PATH_FORBIDDEN,
+                            DAEMON_STATE_ACCESS_MESSAGE,
+                        );
+                        return;
+                    }
+                    base.join(p)
+                }
+            };
+            match state.file_transfer.issue_download_token(&target) {
+                Ok(token) => send_session_json(
+                    sender,
+                    &FsOutbound::FileDownloadTokenResponse {
+                        payload: json!({
+                            "requestId": req.request_id,
+                            "token": token,
+                            "url": format!("/api/files/download?token={token}"),
+                        }),
+                    },
+                ),
+                Err(FileTransferError::Forbidden { code, message }) => {
+                    send_rpc_error(
+                        sender,
+                        &req.request_id,
+                        Some("file_download_token_request"),
+                        code,
+                        &message,
+                    );
+                }
+                Err(err) => send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("file_download_token_request"),
+                    "download_token_failed",
+                    &err.to_string(),
+                ),
+            }
+        }
+        FsInbound::FileUploadRequest(req) => {
+            if let Err(msg) = crate::file_guard::validate_safe_file_name(&req.file_name) {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("file.upload.request"),
+                    CODE_PATH_FORBIDDEN,
+                    msg,
+                );
+                return;
+            }
+            if req.size > state.file_transfer.max_upload_bytes() as u64 {
+                send_rpc_error(
+                    sender,
+                    &req.request_id,
+                    Some("file.upload.request"),
+                    "file_too_large",
+                    "Uploaded file exceeds maximum allowed size",
+                );
+                return;
+            }
+            send_session_json(
+                sender,
+                &FsOutbound::FileUploadResponse {
+                    payload: json!({
+                        "requestId": req.request_id,
+                        "ready": true,
+                        "transport": "binary",
+                    }),
+                },
+            );
+        }
+        other => {
+            send_rpc_error(
+                sender,
+                "",
+                Some(other.wire_type()),
+                "not_implemented",
+                "Operation not implemented in Slice 1 transport layer",
+            );
+        }
+    }
+}
+
+fn handle_sync_message(msg: SyncInbound, state: &Arc<SharedDaemonState>, sender: &OutboundSender) {
+    match msg {
+        SyncInbound::WorkspaceArchiveSyncRequest(req) => {
+            let payload = state
+                .workspace_archive_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_response(req.request_id, req.sync, None);
+            send_session_json(
+                sender,
+                &SyncOutbound::WorkspaceArchiveSyncResponse { payload },
+            );
+        }
+        SyncInbound::AgentArchiveSyncRequest(req) => {
+            let payload = state
+                .agent_archive_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_response(req.request_id, req.sync, None);
+            send_session_json(sender, &SyncOutbound::AgentArchiveSyncResponse { payload });
+        }
+        SyncInbound::AgentQueueSyncRequest(req) => {
+            let payload = state
+                .agent_queue_sync
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync_response(req.request_id, req.sync, None);
+            send_session_json(sender, &SyncOutbound::AgentQueueSyncResponse { payload });
+        }
+    }
+}
+
+fn workspace_sync_value(ws: WorkspaceRecord) -> Option<Value> {
+    let mut val = serde_json::to_value(ws).ok()?;
+    if let Some(obj) = val.as_object_mut()
+        && let Some(id) = obj.get("workspaceId").cloned()
+    {
+        obj.insert("id".to_owned(), id);
+    }
+    Some(val)
+}
+
+pub(crate) fn send_session_json_pub<T: serde::Serialize>(sender: &OutboundSender, msg: &T) {
+    send_session_json(sender, msg);
+}
+
+pub(crate) fn send_rpc_error_pub(
+    sender: &OutboundSender,
+    request_id: &str,
+    request_type: Option<&str>,
+    code: &str,
+    error: &str,
+) {
+    send_rpc_error(sender, request_id, request_type, code, error);
+}
+
+fn send_session_json<T: serde::Serialize>(sender: &OutboundSender, msg: &T) {
+    if let Ok(json_str) = serde_json::to_string(msg)
+        && let Ok(raw) = serde_json::value::RawValue::from_string(json_str)
+    {
+        let _ = sender.send_json(&WsOutboundEnvelope::Session { message: raw });
+    }
+}
+
+fn send_session_outbound(sender: &OutboundSender, msg: &DaemonOutbound) {
+    send_session_json(sender, msg);
+}
+
+fn send_rpc_error(
+    sender: &OutboundSender,
+    request_id: &str,
+    request_type: Option<&str>,
+    code: &str,
+    error: &str,
+) {
+    let msg = DaemonOutbound::RpcError {
+        payload: RpcErrorPayload {
+            request_id: request_id.to_owned(),
+            request_type: request_type.map(ToOwned::to_owned),
+            error: error.to_owned(),
+            code: Some(code.to_owned()),
+        },
+    };
+    send_session_outbound(sender, &msg);
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

@@ -1,0 +1,513 @@
+import { expect, open, test } from "nsh/test";
+import os from "os";
+import path from "path";
+import process from "process";
+import { DesktopDaemon, HostRuntime } from "lyrel-native";
+
+const FIXTURE_10_KEY = "lyrel.fixture.10";
+
+function daemonBinaryPath(): string {
+  return os.platform() === "windows"
+    ? "target/debug/lyrel-daemon.exe"
+    : "target/debug/lyrel-daemon";
+}
+
+function isolatedTempHome(prefix: string): string {
+  const base = process.env.TEMP || process.env.TMPDIR || process.env.TMP || ".nsh";
+  const sep = os.platform() === "windows" ? "\\" : "/";
+  const suffix = `${Date.now()}-${Math.floor(Math.random() * 1_000_000)}`;
+  return `${base}${sep}${prefix}-${suffix}`;
+}
+
+const TWO_PROVIDER_SNAPSHOT = {
+  payload: {
+    snapshot: {
+      cacheKey: "cwd:/tmp/demo",
+      etag: "etag_1",
+      notModified: false,
+      entries: [
+        {
+          provider: "mock",
+          available: true,
+          catalog: {
+            provider: "mock",
+            available: true,
+            capabilities: {
+              supportsStreaming: true,
+              supportsReasoningStream: true,
+              supportsToolInvocations: true,
+              supportsRewindConversation: true,
+            },
+            models: [
+              {
+                provider: "mock",
+                id: "five-minute-stream",
+                label: "Five minute stream",
+                isDefault: true,
+                isSelectable: true,
+                thinkingOptions: [
+                  { id: "low", label: "Low", isDefault: true },
+                  { id: "high", label: "High" },
+                ],
+                defaultThinkingOptionId: "low",
+              },
+              {
+                provider: "mock",
+                id: "max-only-thinking-stream",
+                label: "Max-only thinking",
+                isSelectable: true,
+                thinkingOptions: [{ id: "max", label: "Max", isDefault: true }],
+                defaultThinkingOptionId: "max",
+              },
+            ],
+            modes: [{ id: "load-test", label: "Load test" }],
+            slashCommands: [
+              {
+                name: "mock",
+                description: "Reply without starting a turn",
+                argumentHint: "handled-command",
+                kind: "command",
+              },
+            ],
+          },
+        },
+        {
+          provider: "alt-daemon",
+          available: true,
+          catalog: {
+            provider: "alt-daemon",
+            available: true,
+            capabilities: {
+              supportsStreaming: true,
+              supportsReasoningStream: false,
+              supportsToolInvocations: true,
+              supportsRewindConversation: false,
+            },
+            models: [
+              {
+                provider: "alt-daemon",
+                id: "alt-fast",
+                label: "Alt Fast",
+                isDefault: true,
+                isSelectable: true,
+                thinkingOptions: [],
+                defaultThinkingOptionId: null,
+              },
+            ],
+            modes: [{ id: "strict", label: "Strict" }],
+            slashCommands: [],
+            controls: [
+              {
+                key: "serviceTier",
+                label: "Service Tier",
+                kind: "select",
+                defaultValue: "standard",
+                options: [
+                  { value: "standard", label: "Standard" },
+                  { value: "priority", label: "Priority" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    },
+  },
+};
+
+test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, long-paste folding, binary upload, fork history, draft switch & idempotency reuse/rotate", async () => {
+  const home = isolatedTempHome("lyrel-e2e-ticket10-desk");
+  const projDir = path.resolve(".");
+  const bin = daemonBinaryPath();
+  const hostId = `e2e_t10_desk_${Date.now()}`;
+  let managedStarted = false;
+
+  try {
+    const probe = await DesktopDaemon.startManaged({
+      home,
+      executable: bin,
+      listen: "127.0.0.1:0",
+      timeoutMs: 15_000,
+    });
+    managedStarted = true;
+    const listen = probe.listen as string;
+
+    await HostRuntime.addHost({
+      hostId,
+      label: "Ticket 10 Daemon",
+      url: `ws://${listen}/ws`,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+
+    const projRes = (await api.addProject(projDir)) as {
+      payload: { project: { projectId: string } };
+    };
+    const wsRes = (await api.createDirectoryWorkspace(
+      projDir,
+      projRes.payload.project.projectId,
+      "Ticket 10 WS",
+      "idem-t10-ws",
+    )) as {
+      payload: { workspace: { workspaceId: string } };
+    };
+    const workspaceId = wsRes.payload.workspace.workspaceId;
+
+    const agentARes = (await api.createAgent({
+      provider: "mock",
+      model: "e2e-fast-stream",
+      cwd: projDir,
+      workspaceId,
+      title: "Agent A",
+    })) as { payload: { agent: { id: string } } };
+    const agentBRes = (await api.createAgent({
+      provider: "mock",
+      model: "e2e-fast-stream",
+      cwd: projDir,
+      workspaceId,
+      title: "Agent B",
+    })) as { payload: { agent: { id: string } } };
+
+    const agentId = agentARes.payload.agent.id;
+    const agentIdB = agentBRes.payload.agent.id;
+
+    const app = await open("./RichComposerFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_10_KEY]: JSON.stringify({
+          mode: "composer-live",
+          hostId,
+          workspaceId,
+          agentId,
+          agentIdB,
+          cwd: projDir,
+          forceDesktop: true,
+        }),
+      },
+    });
+
+    await app.waitFor("id:rich-composer");
+    await app.waitFor("Enter to send · Shift+Enter for newline · @ files · / commands");
+
+    // 1. `@` file mention calls real daemon `directory_suggestions`
+    await app.press("id:fixture-type-at");
+    await app.waitFor("id:composer-mention-popup");
+    await app.waitFor("README.md");
+    await app.press("id:mention-item-0");
+
+    // 2. `/` command menu merges `/mock handled-command` + `/clear`, select `/clear`
+    await app.press("id:fixture-clear-editor");
+    await app.press("id:fixture-type-slash");
+    await app.waitFor("id:composer-slash-popup");
+    await app.waitFor("/mock handled-command");
+    await app.waitFor("/clear");
+    await app.press("/clear");
+    await app.waitFor("Draft and attachments cleared.");
+
+    // 3. Send real `/mock handled-command` out-of-band without starting a turn
+    await app.press("id:fixture-type-slash");
+    await app.waitFor("id:composer-slash-popup");
+    await app.press("/mock handled-command");
+    await app.press("id:composer-send-btn");
+    await app.waitFor("Command handled: /mock handled-command");
+
+    // 4. Long-paste auto-folding -> AttachmentTray chip + preview dialog
+    await app.press("id:fixture-paste-long");
+    await app.waitFor("id:composer-attachment-tray");
+    await app.waitFor("Pasted snippet (30 lines)");
+    await app.press("Pasted snippet (30 lines)");
+    await app.waitFor("id:attachment-snippet-preview-dialog");
+    await app.press("id:attachment-snippet-preview-close");
+
+    // 5. Binary attachment upload (`0x10..=0x12`) + invalid SVG rejection
+    await app.press("id:fixture-upload-png");
+    await app.waitFor("pixel.png");
+    await app.waitFor("Uploaded");
+
+    await app.press("id:fixture-upload-svg-bad");
+    await app.waitFor("Unsupported image MIME type: image/svg+xml");
+
+    // 6. Fork `chat_history` summary chip
+    await app.press("id:fixture-add-fork-history");
+    await app.waitFor("Fork history (8 msgs)");
+
+    // 7. Draft switching preserves Agent A draft across Tab B round-trip
+    await app.press("id:fixture-type-draft-a");
+    await app.press("id:fixture-switch-agent-b");
+    await app.waitFor(`Active: ${agentIdB}`);
+    await app.press("id:fixture-switch-agent-a");
+    await app.waitFor(`Active: ${agentId}`);
+    await app.waitFor("Pasted snippet (30 lines)");
+
+    // 8. Idempotency key REUSE on failure -> ROTATE on confirmed delivery
+    await app.press("id:fixture-arm-fail");
+    await app.press("id:composer-send-btn");
+    await app.waitFor("id:composer-retry-key-notice");
+    const noticeLine = app.texts().find((s) => s.includes("Retry will reuse idempotency key")) ?? "";
+    const reusedKeyMatch = /cmsg_[A-Za-z0-9_]+/.exec(noticeLine);
+    expect(reusedKeyMatch).not.toBeNull();
+    const expectedRetryKey = reusedKeyMatch![0];
+
+    // Retry -> succeeds and MUST send exact same key!
+    await app.press("id:composer-send-btn");
+    await app.waitUntil(
+      () => app.texts().some((s) => s.startsWith("[{") && s.includes(expectedRetryKey)),
+      { timeout: 5000 },
+    );
+
+    // Send another message -> MUST rotate to a different key!
+    await app.press("id:fixture-type-draft-a");
+    await app.press("id:composer-send-btn");
+    await app.waitUntil(() => {
+      const log = app.texts().find((s) => s.startsWith("[{"));
+      if (!log) return false;
+      try {
+        return (JSON.parse(log) as unknown[]).length >= 3;
+      } catch {
+        return false;
+      }
+    }, { timeout: 5000 });
+    const sentLogText = app.texts().find((s) => s.startsWith("[{")) ?? "[]";
+    const parsedLog = JSON.parse(sentLogText) as Array<{ text: string; key: string }>;
+    expect(parsedLog.length).toBeGreaterThanOrEqual(3);
+    const retryEntry = parsedLog[parsedLog.length - 2];
+    const rotatedEntry = parsedLog[parsedLog.length - 1];
+    expect(retryEntry.key).toBe(expectedRetryKey);
+    expect(rotatedEntry.key).not.toBe(expectedRetryKey);
+
+    await HostRuntime.removeHost(hostId, true);
+    api.dispose();
+  } finally {
+    if (managedStarted) {
+      try {
+        DesktopDaemon.stop(home, false);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+});
+
+test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash popup", async () => {
+  const home = isolatedTempHome("lyrel-e2e-ticket10-mob");
+  const projDir = path.resolve(".");
+  const bin = daemonBinaryPath();
+  const hostId = `e2e_t10_mob_${Date.now()}`;
+  let managedStarted = false;
+
+  try {
+    const probe = await DesktopDaemon.startManaged({
+      home,
+      executable: bin,
+      listen: "127.0.0.1:0",
+      timeoutMs: 15_000,
+    });
+    managedStarted = true;
+    const listen = probe.listen as string;
+
+    await HostRuntime.addHost({
+      hostId,
+      label: "Ticket 10 Mobile Daemon",
+      url: `ws://${listen}/ws`,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+
+    const projRes = (await api.addProject(projDir)) as {
+      payload: { project: { projectId: string } };
+    };
+    const wsRes = (await api.createDirectoryWorkspace(
+      projDir,
+      projRes.payload.project.projectId,
+      "Mobile WS",
+      "idem-t10-mob-ws",
+    )) as {
+      payload: { workspace: { workspaceId: string } };
+    };
+    const agentRes = (await api.createAgent({
+      provider: "mock",
+      model: "e2e-fast-stream",
+      cwd: projDir,
+      workspaceId: wsRes.payload.workspace.workspaceId,
+      title: "Mobile Agent",
+    })) as { payload: { agent: { id: string } } };
+
+    const app = await open("./RichComposerFixture.tsx", {
+      platform: "ios",
+      width: 390,
+      height: 844,
+      storage: {
+        [FIXTURE_10_KEY]: JSON.stringify({
+          mode: "composer-live",
+          hostId,
+          workspaceId: wsRes.payload.workspace.workspaceId,
+          agentId: agentRes.payload.agent.id,
+          cwd: projDir,
+          forceDesktop: false,
+        }),
+      },
+    });
+
+    await app.waitFor("Use Send button to submit · @ files · / commands");
+    await app.press("id:fixture-type-slash");
+    await app.waitFor("id:composer-slash-popup");
+    await app.press("/mock handled-command");
+    await app.press("id:composer-send-btn");
+    await app.waitFor("Command handled: /mock handled-command");
+
+    await HostRuntime.removeHost(hostId, true);
+    api.dispose();
+  } finally {
+    if (managedStarted) {
+      try {
+        DesktopDaemon.stop(home, false);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+});
+
+test("DraftOptionsModel provider switch resets incompatible options and AgentProfile CRUD performs one-shot unbind", async () => {
+  const app = await open("./RichComposerFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: {
+      [FIXTURE_10_KEY]: JSON.stringify({
+        mode: "controls-provider-switch",
+        snapshotPayload: TWO_PROVIDER_SNAPSHOT,
+      }),
+    },
+  });
+
+  await app.waitFor("text:provider:mock");
+  await app.waitFor("text:thinking:high");
+
+  // 1. Create an AgentProfile from the current selection (`mock` / `high`).
+  await app.press("id:controls-profiles-btn");
+  await app.waitFor("id:agent-profiles-dialog");
+  await app.press("id:profiles-new-btn");
+  await app.type("id:profiles-name-input", "High Mock Profile");
+  await app.press("id:profiles-save-btn");
+  await app.waitFor("High Mock Profile");
+  await app.press("id:profiles-close-btn");
+
+  // 2. Switch provider `mock` -> `alt-daemon` via Select; verify incompatible fields reset!
+  await app.press("id:controls-provider-select");
+  await app.press("alt-daemon");
+  await app.waitFor("text:provider:alt-daemon");
+  await app.waitFor("text:model:alt-fast");
+  await app.waitFor("text:mode:strict");
+  await app.waitFor("text:thinking:none");
+  await app.waitFor('text:options:{"serviceTier":"standard"}');
+
+  // 3. Open AgentProfile dialog and Apply -> one-shot copy restores mock/high & immediately unbinds!
+  await app.press("id:controls-profiles-btn");
+  await app.waitFor("High Mock Profile");
+  await app.press("Apply");
+  await app.waitFor("Applied 'High Mock Profile' (one-shot, unbound).");
+  await app.waitFor("text:provider:mock");
+  await app.waitFor("text:thinking:high");
+
+  // 4. Subsequent manual tweak shows ZERO drift warning or binding badge.
+  await app.press("id:controls-thinking-select");
+  await app.press("Low");
+  await app.waitFor("text:thinking:low");
+  expect(app.texts().some((s) => s.toLowerCase().includes("drift"))).toBe(false);
+
+  // 5. Delete profile cleanly.
+  await app.press("id:controls-profiles-btn");
+  await app.press("label:Delete High Mock Profile");
+  await app.waitFor("No saved profiles yet.");
+  await app.press("id:profiles-close-btn");
+});
+
+test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace Project directory progress & Slice 2-3 Worktree/Forge gating", async () => {
+  const home = isolatedTempHome("lyrel-e2e-ticket10-ws");
+  const projParent = path.resolve("src");
+  const bin = daemonBinaryPath();
+  const hostId = `e2e_t10_ws_${Date.now()}`;
+  let managedStarted = false;
+
+  try {
+    const probe = await DesktopDaemon.startManaged({
+      home,
+      executable: bin,
+      listen: "127.0.0.1:0",
+      timeoutMs: 15_000,
+    });
+    managedStarted = true;
+    const listen = probe.listen as string;
+
+    await HostRuntime.addHost({
+      hostId,
+      label: "Ticket 10 Workspace Daemon",
+      url: `ws://${listen}/ws`,
+      transport: "directWs",
+    });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+
+    const app = await open("./RichComposerFixture.tsx", {
+      platform: "windows",
+      width: 1280,
+      height: 800,
+      storage: {
+        [FIXTURE_10_KEY]: JSON.stringify({
+          mode: "dialogs-live",
+          hostId,
+          cwd: projParent,
+        }),
+      },
+    });
+
+    // 1. Add Project via remote/Web `directory_suggestions`
+    await app.press("id:fixture-open-add-project");
+    await app.waitFor("id:add-project-dialog");
+    await app.waitFor("composer");
+    await app.press("id:add-project-suggestion-0");
+    await app.press("id:add-project-submit-btn");
+    await app.waitFor("id:add-project-success");
+    await app.press("id:add-project-cancel-btn");
+    await app.waitFor("Projects: 1");
+
+    // 2. New Workspace: verify Worktree (Slice 2) & Forge (Slice 3) are clearly gated!
+    await app.press("id:fixture-open-new-workspace");
+    await app.waitFor("id:new-workspace-dialog");
+    await app.press("id:isolation-option-worktree");
+    await app.waitFor("id:new-workspace-gated-notice");
+    await app.waitFor("Slice 2");
+
+    await app.press("id:isolation-option-forge_checkout");
+    await app.waitFor("Slice 3");
+
+    // 3. Switch back to `Project directory` -> create end-to-end with visible progress!
+    await app.press("id:isolation-option-project_directory");
+    await app.type("id:new-workspace-title-input", "Pure Dir Workspace");
+    await app.press("id:new-workspace-submit-btn");
+    await app.waitFor("id:new-workspace-progress");
+    await app.waitFor("Workspace created: Pure Dir Workspace");
+
+    const wsList = (await api.listWorkspaces(false)) as {
+      payload?: { entries?: Array<{ title?: string }>; workspaces?: Array<{ title?: string }> };
+    };
+    const entries = wsList?.payload?.entries ?? wsList?.payload?.workspaces ?? [];
+    expect(entries.some((w) => w.title === "Pure Dir Workspace")).toBe(true);
+
+    await HostRuntime.removeHost(hostId, true);
+    api.dispose();
+  } finally {
+    if (managedStarted) {
+      try {
+        DesktopDaemon.stop(home, false);
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+});

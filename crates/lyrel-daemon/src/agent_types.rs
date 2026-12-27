@@ -1,0 +1,820 @@
+//! Narrow `ProviderClient` and `AgentSession` traits, lifecycle state machine,
+//! centralized `ToolPolicy`, and legacy option normalization.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+/// Boxed future helper keeping traits object-safe (`dyn ProviderClient`, `dyn AgentSession`).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Agent session lifecycle state: `initializing -> idle <-> running -> error | closed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatus {
+    /// Runtime session is starting or resuming.
+    Initializing,
+    /// Runtime session is ready and not currently executing a turn.
+    Idle,
+    /// Runtime session is actively executing a turn.
+    Running,
+    /// Runtime session encountered a fatal or turn error.
+    Error,
+    /// Runtime session has been closed.
+    Closed,
+}
+
+impl AgentStatus {
+    /// Returns the wire string representation used by `agents.last_status` and events.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Initializing => "initializing",
+            Self::Idle => "idle",
+            Self::Running => "running",
+            Self::Error => "error",
+            Self::Closed => "closed",
+        }
+    }
+
+    /// Parses a persisted status string, falling back to `Closed` on unknown values.
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw {
+            "initializing" => Self::Initializing,
+            "idle" => Self::Idle,
+            "running" => Self::Running,
+            "error" => Self::Error,
+            _ => Self::Closed,
+        }
+    }
+
+    /// Validates legal lifecycle transitions: `initializing -> idle <-> running -> error | closed`.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        if matches!(next, Self::Closed) {
+            return true;
+        }
+        matches!(
+            (self, next),
+            (Self::Initializing, Self::Initializing)
+                | (Self::Initializing, Self::Idle)
+                | (Self::Initializing, Self::Error)
+                | (Self::Idle, Self::Idle)
+                | (Self::Idle, Self::Running)
+                | (Self::Idle, Self::Error)
+                | (Self::Running, Self::Running)
+                | (Self::Running, Self::Idle)
+                | (Self::Running, Self::Error)
+                | (Self::Error, Self::Idle)
+                | (Self::Error, Self::Running)
+                | (Self::Error, Self::Error)
+        )
+    }
+}
+
+/// Capabilities reported by a provider adapter.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentCapabilityFlags {
+    pub supports_streaming: bool,
+    pub supports_session_persistence: bool,
+    pub supports_session_listing: bool,
+    pub supports_dynamic_modes: bool,
+    pub supports_mcp_servers: bool,
+    pub supports_reasoning_stream: bool,
+    pub supports_tool_invocations: bool,
+    pub supports_rewind_conversation: bool,
+    pub supports_rewind_files: bool,
+    pub supports_rewind_both: bool,
+    #[serde(default)]
+    pub supports_steer: bool,
+}
+
+/// Thinking/effort level option on a model definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentThinkingOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+}
+
+/// Provider model descriptor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelDefinition {
+    pub provider: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_selectable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_options: Vec<AgentThinkingOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking_option_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+/// Provider mode descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModeDefinition {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Slash command descriptor advertised by a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSlashCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    pub kind: String,
+}
+
+/// Catalog payload returned by `ProviderClient::fetch_catalog`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderCatalog {
+    pub provider: String,
+    pub available: bool,
+    pub capabilities: AgentCapabilityFlags,
+    pub models: Vec<AgentModelDefinition>,
+    pub modes: Vec<AgentModeDefinition>,
+    pub slash_commands: Vec<AgentSlashCommand>,
+}
+
+/// Provider session persistence handle stored in `agent_provider_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPersistenceHandle {
+    pub provider: String,
+    pub session_id: String,
+    pub is_session_id: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, Value>,
+}
+
+/// Fallback behavior for tool calls not listed in [`ToolPolicy::preapproved`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmatchedToolPolicy {
+    /// Prompt the user for an explicit approval decision.
+    Ask,
+    /// Immediately deny with [`ToolPolicy::deny_message`].
+    Deny,
+    /// Automatically approve unmatched tool calls.
+    Allow,
+}
+
+/// Centralized tool approval policy enforcing deny-reason and subagent-inheritance invariants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolPolicy {
+    /// Exact tool names or prefixes allowed without prompting (NEVER inherited by subagents).
+    #[serde(default)]
+    pub preapproved: Vec<String>,
+    /// Policy applied when a tool call is not in `preapproved`.
+    pub unmatched: UnmatchedToolPolicy,
+    /// Required non-empty message returned when `unmatched == UnmatchedToolPolicy::Deny`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_message: Option<String>,
+}
+
+impl Default for ToolPolicy {
+    fn default() -> Self {
+        Self {
+            preapproved: Vec::new(),
+            unmatched: UnmatchedToolPolicy::Ask,
+            deny_message: None,
+        }
+    }
+}
+
+/// Outcome of evaluating a [`ToolPolicy`] for a specific tool name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolPolicyDecision {
+    Allow,
+    Ask,
+    Deny { message: String },
+}
+
+/// Error returned when a [`ToolPolicy`] violates required invariants.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ToolPolicyError {
+    /// `unmatched: "deny"` requires a non-empty, non-whitespace `denyMessage`.
+    #[error("ToolPolicy with unmatched='deny' must specify a non-empty denyMessage")]
+    MissingDenyMessage,
+}
+
+impl ToolPolicyError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::MissingDenyMessage => "invalid_tool_policy",
+        }
+    }
+}
+
+impl ToolPolicy {
+    /// Validates policy invariants (`unmatched: "deny"` requires a non-empty `deny_message`).
+    pub fn validate(&self) -> Result<(), ToolPolicyError> {
+        if self.unmatched == UnmatchedToolPolicy::Deny {
+            let valid = self
+                .deny_message
+                .as_deref()
+                .is_some_and(|m| !m.trim().is_empty());
+            if !valid {
+                return Err(ToolPolicyError::MissingDenyMessage);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates whether `tool_name` is preapproved, requires approval, or is denied.
+    pub fn evaluate(&self, tool_name: &str) -> Result<ToolPolicyDecision, ToolPolicyError> {
+        self.validate()?;
+        if self.preapproved.iter().any(|p| p == tool_name) {
+            return Ok(ToolPolicyDecision::Allow);
+        }
+        match self.unmatched {
+            UnmatchedToolPolicy::Allow => Ok(ToolPolicyDecision::Allow),
+            UnmatchedToolPolicy::Ask => Ok(ToolPolicyDecision::Ask),
+            UnmatchedToolPolicy::Deny => Ok(ToolPolicyDecision::Deny {
+                message: self
+                    .deny_message
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_owned(),
+            }),
+        }
+    }
+
+    /// Derives the tool policy inherited by a spawned subagent:
+    /// - NEVER inherits `preapproved` entries.
+    /// - If parent has `unmatched: "deny"`, child inherits `unmatched: "deny"` with the same
+    ///   non-empty `deny_message`.
+    /// - Otherwise child defaults to `unmatched: "deny"` with a safe non-empty message if
+    ///   parent is non-interactive, or keeps `Ask` when parent allows interactive prompts.
+    pub fn derive_for_subagent(&self) -> Result<Self, ToolPolicyError> {
+        self.validate()?;
+        let (unmatched, deny_message) = match self.unmatched {
+            UnmatchedToolPolicy::Deny => (
+                UnmatchedToolPolicy::Deny,
+                self.deny_message.as_deref().map(|s| s.trim().to_owned()),
+            ),
+            UnmatchedToolPolicy::Ask | UnmatchedToolPolicy::Allow => (
+                UnmatchedToolPolicy::Deny,
+                Some("Subagent tool execution denied by default policy.".to_owned()),
+            ),
+        };
+        let derived = Self {
+            preapproved: Vec::new(),
+            unmatched,
+            deny_message,
+        };
+        derived.validate()?;
+        Ok(derived)
+    }
+}
+
+/// Ordered kind of a permission approval option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+impl PermissionOptionKind {
+    pub const fn is_allow(self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+}
+
+/// One ordered option presented in a permission approval card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionOption {
+    pub option_id: String,
+    pub label: String,
+    pub kind: PermissionOptionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Pending permission request emitted by an agent session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub permission_id: String,
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input: Value,
+    /// Ordered approval options. Multiple `allow`-kind options MUST NOT auto-approve.
+    pub options: Vec<PermissionOption>,
+    /// True when this permission card represents a multi-step user question prompt.
+    #[serde(default)]
+    pub is_question: bool,
+    /// Optional structured question steps when `is_question == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<QuestionPromptStep>,
+}
+
+/// User response to a permission request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionResponse {
+    pub permission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Structured answers when replying to a question prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<QuestionAnswer>,
+}
+
+/// One selectable option inside a question card step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// One step inside a multi-step question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionPromptStep {
+    pub id: String,
+    pub question: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+}
+
+/// One answered (or skipped) step in a question response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionAnswer {
+    pub id: String,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+/// Normalized `ToolCallDetail` kinds used for consecutive disclosure grouping.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolCallDetail {
+    Read {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+    },
+    Write {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+    },
+    Edit {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+    },
+    Shell {
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    Search {
+        query: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        matches: Vec<String>,
+    },
+    Fetch {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<u16>,
+    },
+    Subagent {
+        subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    Generic {
+        #[serde(default)]
+        data: Value,
+    },
+}
+
+/// Structured Tasks track item emitted during a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTrackItem {
+    pub id: String,
+    pub title: String,
+    /// `"pending"`, `"in_progress"`, `"completed"`, `"failed"`, or `"cancelled"`.
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Prompt input sent to an agent session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentPromptInput {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<Value>,
+}
+
+/// Options controlling an active-turn steer injection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+}
+
+/// Result of attempting to steer an active turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SteerResult {
+    /// Prompt was accepted into the active turn.
+    #[serde(rename_all = "camelCase")]
+    Accepted {
+        turn_id: String,
+        #[serde(default)]
+        denied_blocking_permission: bool,
+    },
+    /// Active turn no longer matches or provider cannot steer right now.
+    Unavailable { reason: String },
+    /// Steering failed due to an error.
+    Failed { reason: String },
+}
+
+/// Scope of a rewind operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RewindScope {
+    Conversation,
+    Files,
+    Both,
+}
+
+/// Outcome of `AgentSession::rewind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RewindResult {
+    #[serde(rename_all = "camelCase")]
+    AtTarget {
+        target_seq: u64,
+        scope: RewindScope,
+    },
+    NotApplied {
+        reason: String,
+    },
+}
+
+/// Result of calling `AgentSession::send_prompt` / turn completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunResult {
+    pub turn_id: String,
+    pub status: AgentStatus,
+    pub interrupted: bool,
+    /// Unread steer messages retracted on interrupt for composer refill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retracted_steer_texts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of handling an out-of-band slash command (e.g. `/mock handled-command`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutOfBandCommandResult {
+    pub command: String,
+    pub message: String,
+}
+
+/// Events emitted by an [`AgentSession`] via broadcast channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentStreamEvent {
+    StatusChanged {
+        status: AgentStatus,
+    },
+    TurnStarted {
+        turn_id: String,
+    },
+    TurnCompleted {
+        turn_id: String,
+        interrupted: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retracted_steer_texts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    TimelineItem {
+        item: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default)]
+        turn_trigger: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_message_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identity: Option<String>,
+    },
+    SubagentTimelineItem {
+        subagent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        item: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        #[serde(default)]
+        retired: bool,
+    },
+    PermissionRequested {
+        request: PermissionRequest,
+    },
+    PermissionResolved {
+        permission_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+        cancelled: bool,
+        auto_denied_for_steer: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    TasksUpdated {
+        items: Vec<TaskTrackItem>,
+    },
+    OutOfBandHandled {
+        command: String,
+        message: String,
+    },
+    HeartbeatTriggered {
+        heartbeat_id: String,
+        prompt: String,
+    },
+    UsageUpdated {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+}
+
+/// Configuration used when creating or resuming a provider session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSessionConfig {
+    pub agent_id: String,
+    pub provider: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_options: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub tool_policy: ToolPolicy,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default)]
+    pub internal: bool,
+}
+
+/// Provider/session errors with stable machine-readable error codes.
+#[derive(Debug, Error)]
+pub enum AgentProviderError {
+    #[error("Provider '{0}' is not available")]
+    Unavailable(String),
+    #[error("Provider '{provider}' does not support sessions: {message}")]
+    Unsupported { provider: String, message: String },
+    #[error("Operation cancelled")]
+    Cancelled,
+    #[error("Malformed legacy option: {0}")]
+    MalformedLegacyOption(String),
+    #[error("Invalid tool policy: {0}")]
+    InvalidToolPolicy(#[from] ToolPolicyError),
+    #[error("Permission request '{0}' not found")]
+    PermissionNotFound(String),
+    #[error("Rewind not applied: {0}")]
+    RewindNotApplied(String),
+    #[error("{code}: {message}")]
+    Other { code: &'static str, message: String },
+}
+
+impl AgentProviderError {
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Unavailable(_) => "provider_unavailable",
+            Self::Unsupported { .. } => "provider_unsupported",
+            Self::Cancelled => "cancelled",
+            Self::MalformedLegacyOption(_) => "malformed_legacy_option",
+            Self::InvalidToolPolicy(err) => err.code(),
+            Self::PermissionNotFound(_) => "permission_not_found",
+            Self::RewindNotApplied(_) => "rewind_not_applied",
+            Self::Other { code, .. } => code,
+        }
+    }
+}
+
+/// Converts legacy provider options into canonical options (matching Paseo `v0.22.4`).
+///
+/// Specifically, for `provider == "codex"`, normalizes `fast_mode`:
+/// - `true`  -> `service_tier: "fast"`
+/// - `false` -> `service_tier: "default"`
+/// - `null`  -> `service_tier: null`
+/// - omitted when `service_tier` is already present (explicit `service_tier` wins).
+/// - non-boolean / non-null returns `AgentProviderError::MalformedLegacyOption`.
+pub fn convert_legacy_options(
+    provider: &str,
+    options: &BTreeMap<String, Value>,
+) -> Result<BTreeMap<String, Value>, AgentProviderError> {
+    if provider != "codex" || !options.contains_key("fast_mode") {
+        return Ok(options.clone());
+    }
+    let mut out = options.clone();
+    let legacy = out.remove("fast_mode");
+    match legacy {
+        None | Some(Value::Null) => {
+            if !out.contains_key("service_tier") {
+                out.insert("service_tier".to_owned(), Value::Null);
+            }
+            Ok(out)
+        }
+        Some(Value::Bool(b)) => {
+            if !out.contains_key("service_tier") {
+                let tier = if b { "fast" } else { "default" };
+                out.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+            }
+            Ok(out)
+        }
+        Some(_) => Err(AgentProviderError::MalformedLegacyOption(
+            "Codex fast_mode must be true, false or null".to_owned(),
+        )),
+    }
+}
+
+/// Narrow provider adapter trait implemented by `mock`, `mock-slow`, and future native providers.
+pub trait ProviderClient: Send + Sync {
+    /// Stable provider identifier (e.g. `"mock"`, `"mock-slow"`).
+    fn provider_id(&self) -> &str;
+
+    /// Capability flags advertised by this provider.
+    fn capabilities(&self) -> AgentCapabilityFlags;
+
+    /// Whether this provider is currently enabled/available.
+    fn is_available(&self) -> BoxFuture<'_, bool>;
+
+    /// Fetches catalog metadata respecting cancellation.
+    fn fetch_catalog(
+        &self,
+        cwd: Option<&str>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ProviderCatalog, AgentProviderError>>;
+
+    /// Returns diagnostic text for troubleshooting.
+    fn diagnostic(&self) -> BoxFuture<'_, String>;
+
+    /// Creates a new live runtime session.
+    fn create_session(
+        &self,
+        config: AgentSessionConfig,
+    ) -> BoxFuture<'_, Result<Arc<dyn AgentSession>, AgentProviderError>>;
+
+    /// Resumes an existing persisted session handle.
+    fn resume_session(
+        &self,
+        handle: AgentPersistenceHandle,
+        config: AgentSessionConfig,
+    ) -> BoxFuture<'_, Result<Arc<dyn AgentSession>, AgentProviderError>>;
+}
+
+/// Narrow live agent session trait managed by `AgentManager`.
+pub trait AgentSession: Send + Sync {
+    /// Provider-assigned session identifier.
+    fn session_id(&self) -> &str;
+
+    /// Current lifecycle state.
+    fn status(&self) -> AgentStatus;
+
+    /// Optional active turn identifier while `status() == Running`.
+    fn active_turn_id(&self) -> Option<String>;
+
+    /// Attempts to handle an out-of-band slash command without starting a turn.
+    fn try_handle_out_of_band(&self, text: &str) -> BoxFuture<'_, Option<OutOfBandCommandResult>>;
+
+    /// Starts a foreground turn and resolves once the turn finishes or is interrupted.
+    fn send_prompt(
+        &self,
+        prompt: AgentPromptInput,
+    ) -> BoxFuture<'_, Result<AgentRunResult, AgentProviderError>>;
+
+    /// Injects steering input into the currently executing turn.
+    fn steer_active_turn(
+        &self,
+        prompt: AgentPromptInput,
+        options: SteerOptions,
+    ) -> BoxFuture<'_, SteerResult>;
+
+    /// Requests immediate interruption/stop of the active turn.
+    /// Returns any unread steer texts retracted for composer refill.
+    fn interrupt(&self) -> BoxFuture<'_, Vec<String>>;
+
+    /// Replies to a pending permission or question prompt.
+    fn respond_permission(
+        &self,
+        response: PermissionResponse,
+    ) -> BoxFuture<'_, Result<(), AgentProviderError>>;
+
+    /// Applies provider-specific options (already normalized via [`convert_legacy_options`]).
+    fn apply_options(
+        &self,
+        options: BTreeMap<String, Value>,
+    ) -> BoxFuture<'_, Result<(), AgentProviderError>>;
+
+    /// Switches the active model.
+    fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>>;
+
+    /// Switches the active mode.
+    fn set_mode(&self, mode: String) -> BoxFuture<'_, Result<(), AgentProviderError>>;
+
+    /// Switches the active thinking/effort option.
+    fn set_thinking(
+        &self,
+        thinking: Option<String>,
+    ) -> BoxFuture<'_, Result<(), AgentProviderError>>;
+
+    /// Rewinds conversation/files to `target_seq`.
+    fn rewind(
+        &self,
+        target_seq: u64,
+        scope: RewindScope,
+    ) -> BoxFuture<'_, Result<RewindResult, AgentProviderError>>;
+
+    /// Returns the provider persistence handle, if resumable.
+    fn describe_persistence(&self) -> Option<AgentPersistenceHandle>;
+
+    /// Whether the 1-hour idle runtime reaper is allowed to stop this runtime.
+    fn can_stop_runtime(&self) -> bool;
+
+    /// Subscribes to live [`AgentStreamEvent`] notifications.
+    fn events(&self) -> broadcast::Receiver<AgentStreamEvent>;
+
+    /// Closes the runtime session cleanly.
+    fn close(&self) -> BoxFuture<'_, ()>;
+}

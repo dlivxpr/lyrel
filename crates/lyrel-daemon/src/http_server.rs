@@ -1,0 +1,944 @@
+//! Shared `tokio` + `axum` HTTP/WS listener enforcing the locked middleware order:
+//! ① DNS-rebinding `Host` check
+//! ② External `/mcp` and `COMPAT` `/mcp/agents` (ANY `Origin` -> `403`; else JSON `404`, never SPA)
+//! ③ Internal `/_internal/mcp/agents` and `/api/terminal-activity` placeholder boundaries
+//! ④ `/ws` WebSocket upgrade (Origin check + keepalive lease + HWM + FIFO `FrameTransport`)
+//! ⑤ `/healthz`, Bearer auth / CORS, and static resource fallback (excluding reserved prefixes).
+
+use std::collections::HashSet;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use axum::Json;
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{Query, Request, State};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, HOST, ORIGIN,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use lyrel_protocol::session::sync::{ARCHIVE_HEAD_LIMIT, AgentQueueMeta};
+use serde::Deserialize;
+use serde_json::json;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::access::{AccessService, AccessTransport, ActiveSessionRegistry};
+use crate::agent_manager::{AgentManager, AgentManagerConfig};
+use crate::agent_queue::AgentMessageQueueStore;
+use crate::database::DaemonDatabase;
+use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
+use crate::file_guard::DaemonStateGuard;
+use crate::file_transfer::{FileTransferError, FileTransferStore};
+use crate::heartbeat::HeartbeatStore;
+use crate::mock_providers::default_mock_providers;
+use crate::owned_subscriptions::SessionDelivery;
+use crate::projects::{ProjectError, ProjectRegistry};
+use crate::provider_snapshots::ProviderSnapshotManager;
+use crate::receipts::{CreationReceiptStore, MessageReceiptStore};
+use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
+use crate::workspaces::WorkspaceRegistry;
+use crate::ws_transport::{ServerTimingConfig, handle_ws_connection};
+
+const RESERVED_NO_SPA_PREFIXES: [&str; 4] = ["/api/", "/mcp/", "/_internal/", "/public/"];
+const RESERVED_NO_SPA_EXACT: [&str; 4] = ["/api", "/mcp", "/_internal", "/public"];
+
+/// Fatal startup error returned before publishing directories or accepting client connections.
+#[derive(Debug, Error)]
+pub enum StartupStateError {
+    /// Label 2PC recovery failed or encountered corrupt/uncertain transaction state.
+    #[error(transparent)]
+    Labels(#[from] WorkspaceLabelError),
+    /// Project registry failed to load.
+    #[error(transparent)]
+    Projects(#[from] ProjectError),
+}
+
+impl StartupStateError {
+    /// Stable error code for supervisor/worker fatal reporting.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::Labels(err) => err.code(),
+            Self::Projects(_) => "project_registry_error",
+        }
+    }
+}
+
+/// Shared runtime services passed into HTTP and WebSocket handlers.
+pub struct SharedDaemonState {
+    /// SQLite database handle.
+    pub database: Arc<DaemonDatabase>,
+    /// Access policy, credentials, invitations, and 5-step admission engine.
+    pub access: Arc<AccessService>,
+    /// Live session registry for immediate password-change eviction.
+    pub active_sessions: Arc<ActiveSessionRegistry>,
+    /// Strongly-typed `owned_subscriptions` registry.
+    pub delivery: Arc<SessionDelivery>,
+    /// Minimal persisted Project registry (`prj_<16 hex>`).
+    pub projects: Arc<ProjectRegistry>,
+    /// Pure-directory Workspace registry (SQLite `workspaces` table).
+    pub workspaces: Arc<WorkspaceRegistry>,
+    /// Two-phase commit Workspace Label store (`256`-entry journal + independent `generation`).
+    pub labels: Arc<WorkspaceLabelStore>,
+    /// Directory Sync coordinator sharing one startup `generation` UUID.
+    pub directory_sync: Arc<DirectorySyncService>,
+    /// Unified `workspace.archive` sync collection.
+    pub workspace_archive_sync: Arc<Mutex<SyncCollectionService>>,
+    /// Unified `agent.archive` sync collection.
+    pub agent_archive_sync: Arc<Mutex<SyncCollectionService>>,
+    /// Unified `agent.queue` sync collection.
+    pub agent_queue_sync: Arc<Mutex<SyncCollectionService<AgentQueueMeta>>>,
+    /// Creation idempotency receipts (14-day retention, 2000-row batch pruning).
+    pub creation_receipts: Arc<CreationReceiptStore>,
+    /// Message delivery receipts (14-day retention, 5000-row batch pruning).
+    pub message_receipts: Arc<MessageReceiptStore>,
+    /// `$LYREL_HOME` secret & traversal path safety guard.
+    pub file_guard: Arc<DaemonStateGuard>,
+    /// Small-file binary upload/download store and opaque token issuer.
+    pub file_transfer: Arc<FileTransferStore>,
+    /// Agent lifecycle, dual-lane scheduler, timeline, queues, snapshots, and heartbeats.
+    pub agents: Arc<AgentManager>,
+}
+
+impl SharedDaemonState {
+    /// Initializes daemon services, executing `workspace-labels` 2PC recovery BEFORE publishing
+    /// any directory/workspace state. Fails closed with `workspace_label_storage_uncertain` on
+    /// corrupt or uncertain transaction files.
+    pub fn initialize(
+        database: Arc<DaemonDatabase>,
+        access: Arc<AccessService>,
+        active_sessions: Arc<ActiveSessionRegistry>,
+        delivery: Arc<SessionDelivery>,
+        lyrel_home: PathBuf,
+    ) -> Result<Self, StartupStateError> {
+        Self::initialize_with_providers(
+            database,
+            access,
+            active_sessions,
+            delivery,
+            lyrel_home,
+            default_mock_providers(false),
+        )
+    }
+
+    /// Initializes daemon services with an explicit provider list (e.g. enabling `mock-slow`
+    /// deterministically in tests without mutating process environment variables).
+    pub fn initialize_with_providers(
+        database: Arc<DaemonDatabase>,
+        access: Arc<AccessService>,
+        active_sessions: Arc<ActiveSessionRegistry>,
+        delivery: Arc<SessionDelivery>,
+        lyrel_home: PathBuf,
+        providers: Vec<Arc<dyn crate::agent_types::ProviderClient>>,
+    ) -> Result<Self, StartupStateError> {
+        let projects = Arc::new(ProjectRegistry::open(lyrel_home.clone())?);
+        let workspaces = Arc::new(WorkspaceRegistry::new(Arc::clone(&database)));
+        let labels = Arc::new(WorkspaceLabelStore::new(
+            lyrel_home.clone(),
+            Arc::clone(&workspaces),
+        ));
+
+        // Mandatory fail-closed 2PC recovery BEFORE publishing directories or workspaces.
+        labels.initialize_and_recover()?;
+
+        let directory_sync = Arc::new(DirectorySyncService::new_random());
+        let epoch = directory_sync.base_generation().to_owned();
+
+        let mut ws_archive = SyncCollectionService::new(epoch.clone(), json!({}));
+        if let Ok(archived) = workspaces.list_archived(ARCHIVE_HEAD_LIMIT, true) {
+            let items: Vec<serde_json::Value> = archived
+                .into_iter()
+                .filter_map(|w| serde_json::to_value(w).ok())
+                .collect();
+            ws_archive.replace_all(&items);
+        }
+
+        let queues = Arc::new(AgentMessageQueueStore::new(Arc::clone(&database)));
+        let mut agent_queue_init =
+            SyncCollectionService::new(epoch.clone(), AgentQueueMeta { held: false });
+        if let Ok(all_queued) = queues.list_all() {
+            let any_held = all_queued.iter().any(|m| m.held);
+            agent_queue_init.set_meta(AgentQueueMeta { held: any_held });
+            let items: Vec<serde_json::Value> = all_queued
+                .iter()
+                .map(AgentMessageQueueStore::to_sync_value)
+                .collect();
+            agent_queue_init.replace_all(&items);
+        }
+
+        let agent_archive_sync = Arc::new(Mutex::new(SyncCollectionService::new(epoch, json!({}))));
+        let agent_queue_sync = Arc::new(Mutex::new(agent_queue_init));
+        let heartbeats = Arc::new(HeartbeatStore::new(Arc::clone(&database)));
+        let snapshots = Arc::new(ProviderSnapshotManager::new(providers));
+        let agents = AgentManager::new(
+            AgentManagerConfig::default(),
+            Arc::clone(&database),
+            snapshots,
+            queues,
+            heartbeats,
+            Arc::clone(&directory_sync),
+            Arc::clone(&agent_archive_sync),
+            Arc::clone(&agent_queue_sync),
+        );
+
+        let creation_receipts = Arc::new(CreationReceiptStore::new(Arc::clone(&database)));
+        let message_receipts = Arc::new(MessageReceiptStore::new(Arc::clone(&database)));
+        let file_guard = Arc::new(DaemonStateGuard::new(lyrel_home.clone()));
+        let file_transfer = Arc::new(FileTransferStore::new(lyrel_home, (*file_guard).clone()));
+
+        Ok(Self {
+            database,
+            access,
+            active_sessions,
+            delivery,
+            projects,
+            workspaces,
+            labels,
+            directory_sync,
+            workspace_archive_sync: Arc::new(Mutex::new(ws_archive)),
+            agent_archive_sync,
+            agent_queue_sync,
+            creation_receipts,
+            message_receipts,
+            file_guard,
+            file_transfer,
+            agents,
+        })
+    }
+}
+
+/// Configuration for [`DaemonHttpServer`].
+#[derive(Debug, Clone)]
+pub struct HttpServerConfig {
+    /// Persisted daemon server ID reported by `/healthz` and `server_info`.
+    pub server_id: String,
+    /// Current worker OS PID reported by `/healthz`.
+    pub worker_pid: u32,
+    /// Extra allowed `Host` patterns in addition to loopback & IP literals (`.suffix` or exact).
+    pub allowed_hosts: HashSet<String>,
+    /// Extra allowed browser `Origin` headers for `/ws` and CORS.
+    pub allowed_origins: HashSet<String>,
+    /// Optional HTTP Bearer token enforced in step ⑤ (excluding `/healthz` and `/api/files/download`).
+    pub bearer_token: Option<String>,
+    /// Optional internal bearer token guarding step ③ (`/_internal/mcp/agents`, `/api/terminal-activity`).
+    pub internal_token: Option<String>,
+    /// WebSocket timing, lease, backpressure, and codec offload settings.
+    pub ws_timing: ServerTimingConfig,
+    /// Optional static web UI root served as SPA fallback in step ⑤.
+    pub static_dir: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct AppContext {
+    state: Arc<SharedDaemonState>,
+    config: Arc<HttpServerConfig>,
+    shutdown: CancellationToken,
+}
+
+/// Running shared HTTP/WS listener backed by `tokio` + `axum`.
+pub struct DaemonHttpServer {
+    local_addr: SocketAddr,
+    shutdown: CancellationToken,
+    task: JoinHandle<()>,
+}
+
+impl DaemonHttpServer {
+    /// Binds and spawns the shared HTTP/WS server on `addr`.
+    pub async fn bind(
+        addr: SocketAddr,
+        state: Arc<SharedDaemonState>,
+        config: HttpServerConfig,
+    ) -> io::Result<Self> {
+        let listener = TcpListener::bind(addr).await?;
+        Self::from_listener(listener, state, config)
+    }
+
+    /// Starts the shared HTTP/WS server on an already-bound [`TcpListener`].
+    pub fn from_listener(
+        listener: TcpListener,
+        state: Arc<SharedDaemonState>,
+        config: HttpServerConfig,
+    ) -> io::Result<Self> {
+        let local_addr = listener.local_addr()?;
+        let shutdown = CancellationToken::new();
+        let ctx = AppContext {
+            state,
+            config: Arc::new(config),
+            shutdown: shutdown.clone(),
+        };
+
+        let app = build_router(ctx);
+        let serve_shutdown = shutdown.clone();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    serve_shutdown.cancelled().await;
+                })
+                .await;
+        });
+
+        Ok(Self {
+            local_addr,
+            shutdown,
+            task,
+        })
+    }
+
+    /// Returns the actual bound socket address.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Triggers graceful shutdown and waits for the HTTP server task to finish.
+    pub async fn shutdown(self) {
+        self.shutdown.cancel();
+        let _ = self.task.await;
+    }
+}
+
+fn build_router(ctx: AppContext) -> Router {
+    Router::new()
+        // ② External /mcp and COMPAT /mcp/agents (ANY Origin -> 403; else JSON 404).
+        .route("/mcp", any(external_mcp_handler))
+        .route("/mcp/{*rest}", any(external_mcp_handler))
+        .route("/mcp/agents", any(external_mcp_handler))
+        .route("/mcp/agents/{*rest}", any(external_mcp_handler))
+        // ③ Internal placeholder boundaries (reject external/unauthenticated cleanly).
+        .route("/_internal/mcp/agents", any(internal_boundary_handler))
+        .route(
+            "/_internal/mcp/agents/{*rest}",
+            any(internal_boundary_handler),
+        )
+        .route("/api/terminal-activity", any(internal_boundary_handler))
+        // File download bypasses step ⑤ Bearer auth (authenticated by short-lived opaque token).
+        .route("/api/files/download", get(file_download_handler))
+        .route(
+            "/api/files/download/{token}",
+            get(file_download_path_handler),
+        )
+        // Small-file upload goes through step ⑤ Bearer auth when configured.
+        .route("/api/files/upload", post(file_upload_handler))
+        // ④ /ws WebSocket upgrade.
+        .route("/ws", get(ws_upgrade_handler))
+        // ⑤ /healthz, Bearer auth / CORS, and static resource fallback.
+        .route("/healthz", get(healthz_handler))
+        .fallback(any(step5_bearer_cors_static_handler))
+        .with_state(ctx.clone())
+        // ① Outermost DNS-rebinding Host validation runs before EVERY route.
+        .layer(middleware::from_fn_with_state(ctx, host_guard_middleware))
+}
+
+async fn host_guard_middleware(
+    State(ctx): State<AppContext>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
+    if !is_hostname_allowed(host, &ctx.config.allowed_hosts) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "host_not_allowed",
+            "Host not allowed",
+        );
+    }
+    next.run(req).await
+}
+
+async fn external_mcp_handler(headers: HeaderMap) -> Response {
+    // Hard-reject ANY Origin header on external /mcp and COMPAT /mcp/agents.
+    if headers.contains_key(ORIGIN) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin header is not permitted on MCP endpoints",
+        );
+    }
+    json_error(
+        StatusCode::NOT_FOUND,
+        "not_found",
+        "MCP endpoint is not enabled",
+    )
+}
+
+async fn internal_boundary_handler(State(ctx): State<AppContext>, headers: HeaderMap) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Internal authentication required",
+        );
+    };
+    let Some(expected) = ctx.config.internal_token.as_deref() else {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Invalid internal credential",
+        );
+    };
+    if !constant_time_eq(expected.as_bytes(), token.as_bytes()) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Invalid internal credential",
+        );
+    }
+    json_error(
+        StatusCode::NOT_FOUND,
+        "not_implemented",
+        "Internal endpoint placeholder not yet enabled",
+    )
+}
+
+#[derive(Deserialize)]
+struct DownloadQuery {
+    token: Option<String>,
+}
+
+async fn file_download_path_handler(
+    State(ctx): State<AppContext>,
+    axum::extract::Path(token): axum::extract::Path<String>,
+) -> Response {
+    serve_file_download(&ctx, Some(token.as_str())).await
+}
+
+async fn file_download_handler(
+    State(ctx): State<AppContext>,
+    Query(query): Query<DownloadQuery>,
+) -> Response {
+    serve_file_download(&ctx, query.token.as_deref()).await
+}
+
+async fn serve_file_download(ctx: &AppContext, raw_token: Option<&str>) -> Response {
+    let Some(token) = raw_token.filter(|t| !t.trim().is_empty()) else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "invalid_token",
+            "Invalid or expired download token",
+        );
+    };
+    let path = match ctx.state.file_transfer.consume_download_token(token) {
+        Ok(p) => p,
+        Err(FileTransferError::Forbidden { code, message }) => {
+            return json_error(StatusCode::FORBIDDEN, code, &message);
+        }
+        Err(FileTransferError::InvalidToken) => {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                "invalid_token",
+                "Invalid or expired download token",
+            );
+        }
+        Err(err) => {
+            return json_error(StatusCode::BAD_REQUEST, "download_failed", &err.to_string());
+        }
+    };
+    let read_path = path.clone();
+    match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
+        Ok(Ok(bytes)) => {
+            let content_type = guess_content_type(&path);
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && let Ok(val) = HeaderValue::from_str(&format!(
+                    "attachment; filename=\"{}\"",
+                    name.replace('"', "")
+                ))
+            {
+                resp.headers_mut().insert(CONTENT_DISPOSITION, val);
+            }
+            resp
+        }
+        _ => json_error(StatusCode::NOT_FOUND, "not_found", "File not found"),
+    }
+}
+
+async fn file_upload_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_origin_allowed_with_scheme(
+            origin,
+            host,
+            forwarded_proto,
+            &ctx.config.allowed_origins,
+        )
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin not allowed",
+        );
+    }
+    if let Some(expected) = ctx.config.bearer_token.as_deref() {
+        let valid = extract_bearer_token(&headers)
+            .is_some_and(|supplied| constant_time_eq(expected.as_bytes(), supplied.as_bytes()));
+        if !valid {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Bearer token required",
+            );
+        }
+    }
+    let file_name = headers
+        .get("x-file-name")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("upload.bin")
+        .to_owned();
+    let mime_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_owned();
+    let limit = ctx.state.file_transfer.max_upload_bytes();
+    let body = match to_bytes(req.into_body(), limit).await {
+        Ok(b) => b,
+        Err(_) => {
+            return json_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                "Uploaded file exceeds maximum allowed size",
+            );
+        }
+    };
+    match ctx
+        .state
+        .file_transfer
+        .save_upload(&file_name, &mime_type, &body)
+    {
+        Ok(record) => (StatusCode::OK, Json(record)).into_response(),
+        Err(FileTransferError::Forbidden { code, message }) => {
+            json_error(StatusCode::FORBIDDEN, code, &message)
+        }
+        Err(FileTransferError::TooLarge { .. }) => json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "file_too_large",
+            "Uploaded file exceeds maximum allowed size",
+        ),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, "upload_failed", &err.to_string()),
+    }
+}
+
+async fn ws_upgrade_handler(
+    State(ctx): State<AppContext>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok())
+        && !is_origin_allowed_with_scheme(
+            origin,
+            host,
+            forwarded_proto,
+            &ctx.config.allowed_origins,
+        )
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "origin_not_allowed",
+            "Origin not allowed",
+        );
+    }
+
+    let state = Arc::clone(&ctx.state);
+    let timing = ctx.config.ws_timing;
+    let shutdown = ctx.shutdown.clone();
+
+    ws.max_message_size(timing.max_message_bytes)
+        .max_frame_size(timing.max_message_bytes)
+        .on_upgrade(move |socket| async move {
+            handle_ws_connection(socket, state, timing, shutdown, AccessTransport::Direct).await;
+        })
+}
+
+async fn healthz_handler(State(ctx): State<AppContext>) -> impl IntoResponse {
+    Json(json!({
+        "status": "ok",
+        "serverId": ctx.config.server_id,
+        "pid": ctx.config.worker_pid,
+    }))
+}
+
+async fn step5_bearer_cors_static_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    let path = req.uri().path().to_owned();
+    let headers = req.headers().clone();
+    let host = headers.get(HOST).and_then(|v| v.to_str().ok());
+    let forwarded_proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok());
+    let origin = headers
+        .get(ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+
+    // Check Bearer authentication when configured.
+    if let Some(expected) = ctx.config.bearer_token.as_deref() {
+        let valid = extract_bearer_token(&headers)
+            .is_some_and(|supplied| constant_time_eq(expected.as_bytes(), supplied.as_bytes()));
+        if !valid {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Bearer token required",
+            );
+        }
+    }
+
+    let mut resp = if is_reserved_no_spa_path(&path) {
+        json_error(StatusCode::NOT_FOUND, "not_found", "Endpoint not found")
+    } else if let Some(static_dir) = &ctx.config.static_dir {
+        serve_static_or_spa(static_dir.clone(), path).await
+    } else {
+        json_error(StatusCode::NOT_FOUND, "not_found", "Not found")
+    };
+
+    if let Some(orig) = origin
+        && is_origin_allowed_with_scheme(&orig, host, forwarded_proto, &ctx.config.allowed_origins)
+        && let Ok(val) = HeaderValue::from_str(&orig)
+    {
+        resp.headers_mut().insert(ACCESS_CONTROL_ALLOW_ORIGIN, val);
+        resp.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type"),
+        );
+        resp.headers_mut().insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
+        );
+    }
+
+    resp
+}
+
+async fn serve_static_or_spa(static_dir: PathBuf, request_path: String) -> Response {
+    let rel = request_path.trim_start_matches('/').to_owned();
+    // Reject traversal components, absolute prefixes, backslashes, and NUL bytes before
+    // touching the filesystem, while still allowing benign filenames like `foo..bar.js`.
+    if rel.contains('\\') || rel.contains('\0') {
+        return json_error(StatusCode::FORBIDDEN, "forbidden", "Invalid path");
+    }
+    if Path::new(&rel).components().any(|c| {
+        matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return json_error(StatusCode::FORBIDDEN, "forbidden", "Invalid path");
+    }
+
+    let read_result = tokio::task::spawn_blocking(move || {
+        let canon_dir = match std::fs::canonicalize(&static_dir) {
+            Ok(p) => p,
+            Err(_) => return Err((StatusCode::NOT_FOUND, "not_found", "Static asset not found")),
+        };
+
+        let candidate = if rel.is_empty() {
+            static_dir.join("index.html")
+        } else {
+            let joined = static_dir.join(&rel);
+            if !joined.starts_with(&static_dir) {
+                return Err((StatusCode::FORBIDDEN, "forbidden", "Invalid path"));
+            }
+            if joined.is_file() {
+                joined
+            } else {
+                static_dir.join("index.html")
+            }
+        };
+
+        // Canonicalize the resolved target so symlinks cannot escape static_dir.
+        let canon_target = match std::fs::canonicalize(&candidate) {
+            Ok(p) => p,
+            Err(_) => return Err((StatusCode::NOT_FOUND, "not_found", "Static asset not found")),
+        };
+        if !canon_target.starts_with(&canon_dir) {
+            return Err((StatusCode::FORBIDDEN, "forbidden", "Invalid path"));
+        }
+
+        match std::fs::read(&canon_target) {
+            Ok(bytes) => Ok((canon_target, bytes)),
+            Err(_) => Err((StatusCode::NOT_FOUND, "not_found", "Static asset not found")),
+        }
+    })
+    .await;
+
+    match read_result {
+        Ok(Ok((canon_target, bytes))) => {
+            let content_type = guess_content_type(&canon_target);
+            let mut resp = Response::new(Body::from(bytes));
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            resp
+        }
+        Ok(Err((status, code, msg))) => json_error(status, code, msg),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "Failed to read static asset",
+        ),
+    }
+}
+
+fn guess_content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "application/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_reserved_no_spa_path(path: &str) -> bool {
+    RESERVED_NO_SPA_EXACT.contains(&path)
+        || RESERVED_NO_SPA_PREFIXES.iter().any(|p| path.starts_with(p))
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty() {
+        Some(token.trim())
+    } else {
+        None
+    }
+}
+
+/// Vite-style hostname allowlist check protecting against DNS-rebinding attacks.
+///
+/// Always allows `localhost`, `*.localhost`, IPv4/IPv6 literals, plus configured exact or
+/// leading-dot suffix patterns (e.g. `.example.com`).
+pub fn is_hostname_allowed(host_header: Option<&str>, extra_hosts: &HashSet<String>) -> bool {
+    let Some(hostname) = host_header.and_then(parse_hostname_from_host_header) else {
+        return false;
+    };
+    if hostname == "localhost" || hostname.ends_with(".localhost") {
+        return true;
+    }
+    if hostname.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    for pattern in extra_hosts {
+        let pat = pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            continue;
+        }
+        if let Some(base) = pat.strip_prefix('.') {
+            if !base.is_empty() && (hostname == base || hostname.ends_with(&format!(".{base}"))) {
+                return true;
+            }
+        } else if hostname == pat {
+            return true;
+        }
+    }
+    false
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_hostname_from_host_header(raw: &str) -> Option<String> {
+    parse_host_and_port(raw, 80).map(|(host, _)| host)
+}
+
+fn parse_host_and_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let host = rest[..end].trim().to_ascii_lowercase();
+        let after = &rest[end + 1..];
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            port_str.trim().parse::<u16>().ok()?
+        } else if after.is_empty() {
+            default_port
+        } else {
+            return None;
+        };
+        return Some((host, port));
+    }
+    match trimmed.split_once(':') {
+        Some((host, port_str)) => {
+            let host = host.trim().to_ascii_lowercase();
+            let port = port_str.trim().parse::<u16>().ok()?;
+            if host.is_empty() {
+                None
+            } else {
+                Some((host, port))
+            }
+        }
+        None => Some((trimmed.to_ascii_lowercase(), default_port)),
+    }
+}
+
+/// Validates browser `Origin` headers against configured allowlist entries or exact
+/// `(scheme, host, port)` match with the request `Host` header (defaulting ports to `80`/`443`).
+pub fn is_origin_allowed_with_scheme(
+    origin: &str,
+    host_header: Option<&str>,
+    forwarded_proto: Option<&str>,
+    allowed: &HashSet<String>,
+) -> bool {
+    let trimmed = origin.trim();
+    if allowed.iter().any(|a| a.eq_ignore_ascii_case(trimmed)) {
+        return true;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let origin_scheme = parsed.scheme().to_ascii_lowercase();
+    if origin_scheme != "http" && origin_scheme != "https" {
+        return false;
+    }
+    let Some(origin_host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    let Some(origin_port) = parsed.port_or_known_default() else {
+        return false;
+    };
+
+    let req_scheme = forwarded_proto
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("https"))
+        .map(|_| "https")
+        .unwrap_or("http");
+    let default_port = if req_scheme == "https" { 443 } else { 80 };
+
+    let Some((req_host, req_port)) = host_header.and_then(|h| parse_host_and_port(h, default_port))
+    else {
+        return false;
+    };
+
+    // Strip brackets from URL::host_str() for IPv6 comparisons (url returns "[::1]").
+    let origin_host_norm = origin_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&origin_host);
+
+    origin_scheme == req_scheme && origin_host_norm == req_host && origin_port == req_port
+}
+
+#[cfg(test)]
+fn is_origin_allowed(origin: &str, host_header: Option<&str>, allowed: &HashSet<String>) -> bool {
+    is_origin_allowed_with_scheme(origin, host_header, None, allowed)
+}
+
+fn json_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": code,
+            "message": message,
+        })),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_compares_bytes_accurately() {
+        assert!(constant_time_eq(b"secret-tok", b"secret-tok"));
+        assert!(!constant_time_eq(b"secret-tok", b"secret-toX"));
+        assert!(!constant_time_eq(b"short", b"longer-value"));
+        assert!(constant_time_eq(b"", b""));
+    }
+
+    #[test]
+    fn origin_check_enforces_scheme_host_and_port_match() {
+        let mut allowed = HashSet::new();
+        allowed.insert("https://trusted.example".to_owned());
+
+        // Exact same origin allowed.
+        assert!(is_origin_allowed(
+            "http://127.0.0.1:8080",
+            Some("127.0.0.1:8080"),
+            &allowed
+        ));
+        // Cross-port rejected.
+        assert!(!is_origin_allowed(
+            "http://127.0.0.1:9999",
+            Some("127.0.0.1:8080"),
+            &allowed
+        ));
+        // Cross-scheme rejected.
+        assert!(!is_origin_allowed(
+            "https://127.0.0.1:8080",
+            Some("127.0.0.1:8080"),
+            &allowed
+        ));
+        // Forwarded HTTPS matches https origin and default port 443.
+        assert!(is_origin_allowed_with_scheme(
+            "https://127.0.0.1",
+            Some("127.0.0.1"),
+            Some("https"),
+            &allowed
+        ));
+        assert!(is_origin_allowed_with_scheme(
+            "https://127.0.0.1:443",
+            Some("127.0.0.1"),
+            Some("https"),
+            &allowed
+        ));
+        // Default HTTP port 80 matches omitted port.
+        assert!(is_origin_allowed(
+            "http://localhost:80",
+            Some("localhost"),
+            &allowed
+        ));
+        // IPv6 host + port match and cross-port reject.
+        assert!(is_origin_allowed(
+            "http://[::1]:6789",
+            Some("[::1]:6789"),
+            &allowed
+        ));
+        assert!(!is_origin_allowed(
+            "http://[::1]:9999",
+            Some("[::1]:6789"),
+            &allowed
+        ));
+        // Configured allowlist origin allowed regardless of Host header.
+        assert!(is_origin_allowed(
+            "https://trusted.example",
+            Some("127.0.0.1:8080"),
+            &allowed
+        ));
+        // Malformed origin rejected.
+        assert!(!is_origin_allowed(
+            "not-a-url",
+            Some("127.0.0.1:8080"),
+            &allowed
+        ));
+    }
+}

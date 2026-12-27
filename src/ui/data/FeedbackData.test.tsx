@@ -195,7 +195,7 @@ test("Skeleton and Spinner honor reducedMotion: true on Mobile", async () => {
 });
 
 test("UI Gallery showcases all 12 feedback, surface, and data controls with bilingual copy and live Toast", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("../gallery/GalleryFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,

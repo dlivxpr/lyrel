@@ -152,15 +152,19 @@ export function Button(props: ButtonProps): JSX.Element {
       activeStyle={controlActiveScaleStyle(reduced())}
     >
       {() => (props.loading ? <Icon name="loader" size={resolveIconSize(size())} tone={resolveButtonIconTone(variant(), Boolean(props.selected))} /> : null)}
-      {() =>
-        typeof props.children === "string" || typeof props.children === "number" ? (
+      {() => {
+        const child =
+          typeof props.children === "function"
+            ? (props.children as () => JSX.Element)()
+            : props.children;
+        return typeof child === "string" || typeof child === "number" ? (
           <Text class={resolveTextClass(variant(), Boolean(props.selected), size())}>
-            {String(props.children)}
+            {String(child)}
           </Text>
         ) : (
-          props.children
-        )
-      }
+          child
+        );
+      }}
     </BaseButton>
   );
 }

@@ -236,7 +236,7 @@ test("Reduced motion disables/simplifies animations cleanly", async () => {
 });
 
 test("UI Gallery showcases all 13 overlay controls in English and Simplified Chinese", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("../gallery/GalleryFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,

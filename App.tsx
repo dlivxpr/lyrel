@@ -1,33 +1,27 @@
-import { mount, signal, Text, View } from "nsh";
-import { Window } from "nsh/desktop";
-import { t } from "nsh/i18n";
-import { Badge, Counter, Format } from "lyrel-native";
-import { Gallery } from "./src/ui";
+import { mount } from "nsh";
+import { isAvailable as desktopAvailable, Window } from "nsh/desktop";
+import { RootShell, saveWindowBounds } from "./src/pages/ShellWindow";
 
-// Its count lives in Rust (`ext/lyrel-native/src/lib.rs`).
-const counter = new Counter();
-
-function App() {
-  const count = signal(counter.count);
-  return (
-    <Gallery
-      footer={
-        <View class="flex-row flex-wrap items-center justify-between gap-3 rounded-(--radius) border border-border bg-card px-4 py-3">
-          <View class="gap-1">
-            <Text class="text-xs font-medium text-muted-foreground">
-              {t("gallery.controls.nativeSmoke")}
-            </Text>
-            <Text class="text-sm font-medium text-foreground">
-              {count()
-                ? t("app.counter.pressed", { times: Format.times(count()) })
-                : t("app.counter.empty")}
-            </Text>
-          </View>
-          <Badge label={t("app.counter.action")} onPress={() => count.set(counter.increment())} />
-        </View>
+mount(() =>
+  desktopAvailable ? (
+    <Window
+      id="main"
+      title="Lyrel"
+      titleBar={{ style: "hidden" }}
+      defaultSize={{ width: 1280, height: 800 }}
+      restoreBounds
+      onBoundsChange={({ bounds }) =>
+        saveWindowBounds({
+          x: bounds.origin.x,
+          y: bounds.origin.y,
+          width: bounds.size.width,
+          height: bounds.size.height,
+        })
       }
-    />
-  );
-}
-
-mount(() => <Window id="main">{App}</Window>);
+    >
+      {RootShell}
+    </Window>
+  ) : (
+    <RootShell />
+  ),
+);

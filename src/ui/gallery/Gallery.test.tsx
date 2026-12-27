@@ -1,7 +1,7 @@
 import { expect, open, test } from "nsh/test";
 
 test("Desktop Windows gallery renders tokens, toggles dark appearance, switches locale, and previews reduced motion", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("./GalleryFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,
@@ -77,7 +77,7 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
 });
 
 test("Desktop macOS gallery honors initial dark appearance and system reducedMotion", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("./GalleryFixture.tsx", {
     platform: "macos",
     width: 1280,
     height: 800,
@@ -93,7 +93,7 @@ test("Desktop macOS gallery honors initial dark appearance and system reducedMot
 });
 
 test("Desktop Linux gallery renders compact pointer density and 12 pt fading edge", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("./GalleryFixture.tsx", {
     platform: "linux",
     width: 1280,
     height: 800,
@@ -108,7 +108,7 @@ test("Desktop Linux gallery renders compact pointer density and 12 pt fading edg
 });
 
 test("Mobile iOS gallery applies 44 pt minimum touch targets and scales body text with fontScale", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("./GalleryFixture.tsx", {
     platform: "ios",
     width: 390,
     height: 844,
@@ -124,7 +124,7 @@ test("Mobile iOS gallery applies 44 pt minimum touch targets and scales body tex
 });
 
 test("Mobile Android gallery applies 48 dp minimum touch targets and >= 16 pt body text", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("./GalleryFixture.tsx", {
     platform: "android",
     width: 412,
     height: 915,

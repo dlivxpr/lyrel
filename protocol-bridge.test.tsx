@@ -10,7 +10,9 @@ test("lyrel-native exposes protocol limits, close-code disambiguation, negotiati
     height: 800,
   });
 
-  // Verify existing counter seam still works.
+  // Verify existing counter seam still works via the UI Gallery debug route.
+  await app.press("id:titlebar-gallery-btn");
+  await app.waitFor("Not pressed yet");
   expect(app.texts()).toContain("Not pressed yet");
   await app.press("Press me");
   expect(app.texts()).toContain("Pressed once");

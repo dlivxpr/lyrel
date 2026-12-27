@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/lyrel-protocol", "crates/lyrel-crypto", "crates/lyrel-workflows"]
+members = [
+    "crates/lyrel-protocol",
+    "crates/lyrel-crypto",
+    "crates/lyrel-workflows",
+    "crates/lyrel-daemon",
+]
 exclude = ["ext/lyrel-native", ".nsh", "paseo"]
 
 [workspace.package]

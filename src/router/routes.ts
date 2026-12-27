@@ -1,0 +1,249 @@
+/**
+ * Cross-platform opaque-ID route definitions, `lyrel://` (and `paseo://` compat)
+ * deep-link parsing/formatting, and untrusted launch argument validation.
+ */
+
+export type AppRoute =
+  | { readonly kind: "home" }
+  | { readonly kind: "workspace"; readonly hostId: string; readonly workspaceId: string }
+  | {
+      readonly kind: "agent";
+      readonly hostId: string;
+      readonly agentId: string;
+      readonly workspaceId?: string;
+    }
+  | { readonly kind: "settings"; readonly section?: string }
+  | { readonly kind: "gallery" };
+
+export interface RouteTitleContext {
+  workspaceTitle?: string;
+  agentTitle?: string;
+}
+
+const MAX_OPAQUE_ID_LEN = 128;
+const ALLOWED_DEEP_LINK_SCHEMES = new Set(["lyrel", "paseo"]);
+
+/**
+ * Validates that an opaque identifier (hostId, workspaceId, agentId, section)
+ * contains no path separators, traversal segments, or control characters.
+ */
+export function isValidOpaqueId(value: string): boolean {
+  if (!value || value.length > MAX_OPAQUE_ID_LEN) return false;
+  if (value === "." || value === "..") return false;
+  if (value.includes("/") || value.includes("\\") || value.includes("..")) return false;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function safeDecodeSegment(raw: string): string | null {
+  try {
+    const decoded = decodeURIComponent(raw);
+    return isValidOpaqueId(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseQueryParams(query: string): Map<string, string> {
+  const map = new Map<string, string>();
+  if (!query) return map;
+  for (const part of query.split("&")) {
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq);
+    const val = part.slice(eq + 1);
+    try {
+      map.set(decodeURIComponent(key), decodeURIComponent(val));
+    } catch {
+      // Ignore malformed query pair.
+    }
+  }
+  return map;
+}
+
+/** Formats an [`AppRoute`] into a canonical opaque-ID path string. */
+export function formatRoutePath(route: AppRoute): string {
+  switch (route.kind) {
+    case "home":
+      return "/";
+    case "workspace":
+      return `/h/${encodeURIComponent(route.hostId)}/workspace/${encodeURIComponent(route.workspaceId)}`;
+    case "agent": {
+      const base = `/h/${encodeURIComponent(route.hostId)}/agent/${encodeURIComponent(route.agentId)}`;
+      return route.workspaceId
+        ? `${base}?workspace=${encodeURIComponent(route.workspaceId)}`
+        : base;
+    }
+    case "settings":
+      return route.section ? `/settings/${encodeURIComponent(route.section)}` : "/settings";
+    case "gallery":
+      return "/debug/gallery";
+  }
+}
+
+/** Formats an [`AppRoute`] into a canonical `lyrel://` deep link. */
+export function formatDeepLink(route: AppRoute): string {
+  const path = formatRoutePath(route);
+  return path === "/" ? "lyrel://" : `lyrel://${path.slice(1)}`;
+}
+
+/** Parses an opaque-ID app path (or returns `null` if invalid/unrecognized). */
+export function parseRoute(rawPath: string): AppRoute | null {
+  if (!rawPath || typeof rawPath !== "string") return null;
+
+  const trimmed = rawPath.trim();
+  const qIdx = trimmed.indexOf("?");
+  const hashIdx = trimmed.indexOf("#");
+  const endPath =
+    qIdx >= 0 && hashIdx >= 0
+      ? Math.min(qIdx, hashIdx)
+      : qIdx >= 0
+        ? qIdx
+        : hashIdx >= 0
+          ? hashIdx
+          : trimmed.length;
+  const pathOnly = trimmed.slice(0, endPath);
+  const queryOnly =
+    qIdx >= 0 ? trimmed.slice(qIdx + 1, hashIdx >= 0 && hashIdx > qIdx ? hashIdx : trimmed.length) : "";
+
+  const normalized = pathOnly.startsWith("/") ? pathOnly : `/${pathOnly}`;
+  if (normalized === "/" || normalized === "") return { kind: "home" };
+
+  const segments = normalized.split("/").filter((s) => s.length > 0);
+  if (segments.length === 0) return { kind: "home" };
+
+  if (segments[0] === "debug" && segments[1] === "gallery" && segments.length === 2) {
+    return { kind: "gallery" };
+  }
+
+  if (segments[0] === "settings") {
+    if (segments.length === 1) return { kind: "settings" };
+    if (segments.length === 2) {
+      const section = safeDecodeSegment(segments[1]);
+      return section ? { kind: "settings", section } : null;
+    }
+    return null;
+  }
+
+  if (segments[0] === "h" && segments.length === 4) {
+    const hostId = safeDecodeSegment(segments[1]);
+    const entity = segments[2];
+    const entityId = safeDecodeSegment(segments[3]);
+    if (!hostId || !entityId) return null;
+
+    if (entity === "workspace") {
+      return { kind: "workspace", hostId, workspaceId: entityId };
+    }
+    if (entity === "agent") {
+      const params = parseQueryParams(queryOnly);
+      const ws = params.get("workspace");
+      if (ws !== undefined && !isValidOpaqueId(ws)) return null;
+      return ws
+        ? { kind: "agent", hostId, agentId: entityId, workspaceId: ws }
+        : { kind: "agent", hostId, agentId: entityId };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Parses a `lyrel://` or backwards-compatible `paseo://` deep link.
+ * Rejects any other scheme (including `javascript:`, `http:`, `https:`) and
+ * rejects traversal or malformed opaque IDs.
+ */
+export function parseDeepLink(rawUrl: string): AppRoute | null {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  const colonIdx = trimmed.indexOf("://");
+  if (colonIdx <= 0) return null;
+
+  const scheme = trimmed.slice(0, colonIdx).toLowerCase();
+  if (!ALLOWED_DEEP_LINK_SCHEMES.has(scheme)) return null;
+
+  const rest = trimmed.slice(colonIdx + 3);
+  if (rest.length === 0) return { kind: "home" };
+  return parseRoute(`/${rest}`);
+}
+
+/**
+ * Extracts a validated target route from untrusted `secondInstance` args.
+ * Supports deep-link positional args (`lyrel://...`, `paseo://...`) and `--route <path>`.
+ */
+export function parseLaunchTarget(args: readonly string[]): AppRoute | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!arg) continue;
+    if (arg === "--route" && i + 1 < args.length) {
+      const parsed = parseRoute(args[i + 1]);
+      if (parsed) return parsed;
+    }
+    if (arg.startsWith("--route=")) {
+      const parsed = parseRoute(arg.slice("--route=".length));
+      if (parsed) return parsed;
+    }
+    const deep = parseDeepLink(arg);
+    if (deep) return deep;
+  }
+  return null;
+}
+
+/** Formats a window / Web `<Head>` document title for a given route. */
+export function formatRouteTitle(route: AppRoute, context?: RouteTitleContext): string {
+  switch (route.kind) {
+    case "home":
+      return "Lyrel";
+    case "gallery":
+      return "UI Gallery — Lyrel";
+    case "settings":
+      return "Settings — Lyrel";
+    case "workspace":
+      return context?.workspaceTitle ? `${context.workspaceTitle} — Lyrel` : "Workspace — Lyrel";
+    case "agent":
+      return context?.agentTitle ? `${context.agentTitle} — Lyrel` : "Agent session — Lyrel";
+  }
+}
+
+/** Deterministic equality check for two [`AppRoute`] values. */
+export function routesEqual(a: AppRoute, b: AppRoute): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "home":
+    case "gallery":
+      return true;
+    case "settings":
+      return a.section === (b as Extract<AppRoute, { kind: "settings" }>).section;
+    case "workspace": {
+      const other = b as Extract<AppRoute, { kind: "workspace" }>;
+      return a.hostId === other.hostId && a.workspaceId === other.workspaceId;
+    }
+    case "agent": {
+      const other = b as Extract<AppRoute, { kind: "agent" }>;
+      return (
+        a.hostId === other.hostId &&
+        a.agentId === other.agentId &&
+        a.workspaceId === other.workspaceId
+      );
+    }
+  }
+}
+
+/** Produces a stable opaque window identifier for "land-on" multi-window deduplication. */
+export function windowIdForRoute(route: AppRoute): string {
+  switch (route.kind) {
+    case "home":
+      return "main";
+    case "gallery":
+      return "win-gallery";
+    case "settings":
+      return route.section ? `win-settings-${route.section}` : "win-settings";
+    case "workspace":
+      return `win-ws-${route.hostId}-${route.workspaceId}`;
+    case "agent":
+      return `win-ag-${route.hostId}-${route.agentId}`;
+  }
+}

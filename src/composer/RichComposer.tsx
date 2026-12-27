@@ -1,0 +1,1407 @@
+import {
+  cleanup,
+  effect,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  type JSX,
+} from "nsh";
+import { t } from "nsh/i18n";
+import type { HostApi } from "lyrel-native";
+import {
+  Badge,
+  Button,
+  createRichEditor,
+  exitSuggestion,
+  Icon,
+  insertMention,
+  replaceSuggestion,
+  RichEditor,
+  RichEditorPlugin,
+  setSuggestionOpen,
+  starterKit,
+  starterSchema,
+  suggestion,
+  Surface,
+  withMention,
+  type RichEditorPastedFiles,
+  type RichEditorRef,
+  type RichNodeJSON,
+  type RichSuggestionState,
+} from "../ui";
+import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
+import { AgentControls } from "./AgentControls";
+import {
+  createForkChatHistoryAttachment,
+  foldLongPasteToAttachment,
+  shouldFoldLongPaste,
+  toDaemonAttachments,
+  validateFileAttachment,
+  validateImageAttachment,
+  type ComposerAttachment,
+} from "./attachments";
+import { AttachmentTray } from "./AttachmentTray";
+import {
+  findProviderCatalog,
+  normalizeDraftOptions,
+  parseProviderSnapshots,
+  type DraftOptionSelection,
+  type ProviderCatalogSnapshot,
+} from "./draft_options";
+import { draftStore, makeDraftKey } from "./draft_store";
+import {
+  DEFAULT_CLIENT_COMMANDS,
+  mergeSlashCommands,
+  parseDirectorySuggestionsResponse,
+  type DirectorySuggestionEntry,
+  type MergedSlashCommand,
+} from "./suggestions";
+import { HeartbeatPill, type HeartbeatDraftInput } from "./HeartbeatPill";
+import { QueueTrack } from "./QueueTrack";
+import { SubagentsTrack } from "./SubagentsTrack";
+import { TasksTrack } from "./TasksTrack";
+import {
+  buildRefillText,
+  isSteerBlockedByPermission,
+  parseSteerResponse,
+  type HeartbeatDto,
+  type QueueItemDto,
+  type SubagentTrackItem,
+  type TaskTrackItemDto,
+} from "./tracks";
+
+const EMPTY_RICH_DOC: RichNodeJSON = {
+  type: "doc",
+  content: [{ type: "paragraph" }],
+};
+
+export interface RichComposerHandle {
+  /** Routes pasted text through the exact same long-paste auto-folding rule. */
+  pasteText(text: string): boolean;
+  /** Validates and uploads a file/image attachment through binary `file-transfer`. */
+  attachFile(input: { name: string; mimeType: string; bytes: Uint8Array }): Promise<void>;
+  /** Adds a Fork `chat_history` summary chip to the AttachmentTray. */
+  addForkHistory(input: {
+    sourceAgentId: string;
+    messageCount: number;
+    summary: string;
+    label?: string;
+  }): void;
+  /** Reloads the active draft from `draftStore` after external switch/hydration. */
+  reloadDraft(): Promise<void>;
+  /** Returns the current draft's idempotency key for inspection/testing. */
+  getCurrentIdempotencyKey(): string;
+}
+
+export interface RichComposerProps {
+  /** Owning workspace identifier used to key drafts `(workspaceId, agentId | draftId)`. */
+  workspaceId?: string;
+  /** Target agent session ID (or omit when composing a new draft using `draftId`). */
+  agentId?: string;
+  /** Draft identifier when no agent session exists yet. */
+  draftId?: string;
+  /** Workspace root directory passed to `HostApi.directorySuggestions` for `@` mentions. */
+  cwd?: string;
+  /** Optional `HostApi` provider for suggestions, uploads, and provider catalog snapshots. */
+  getApi?: () => HostApi | null;
+  /** Optional reactive flag signaling when `getApi()` becomes ready. */
+  apiReady?: boolean;
+  /** Whether the host connection is live and ready to accept prompts. */
+  connected: boolean;
+  /** Whether an agent turn is currently running. */
+  isRunning: boolean;
+  /** Active provider id hint (e.g. `"mock"`) when catalogs finish loading. */
+  initialProvider?: string;
+  /** Optional initial attachments (e.g. Fork `chat_history` summary chip). */
+  initialAttachments?: readonly ComposerAttachment[];
+  /** Sends a prompt string with stable client idempotency key and serialized attachments. */
+  onSend: (
+    text: string,
+    clientMessageId: string,
+    attachments: Array<Record<string, unknown>>,
+    options: DraftOptionSelection,
+  ) => Promise<unknown>;
+  /** Steers an actively running turn (sends `urgency: "steer"`; auto-denies blocking permission if present). */
+  onSteer?: (
+    text: string,
+    clientMessageId: string,
+    attachments: Array<Record<string, unknown>>,
+    options: DraftOptionSelection,
+  ) => Promise<unknown>;
+  /** Stops/interrupts the active turn. */
+  onStop?: () => Promise<void>;
+  /** Optional queued messages for the embedded **Queue track**. */
+  queueItems?: readonly QueueItemDto[];
+  /** True when the session queue is in `held` paused state after Stop/Escape. */
+  queueHeld?: boolean;
+  onEditQueueItem?: (itemId: string, nextText: string) => Promise<void>;
+  onReorderQueueItem?: (itemId: string, direction: "up" | "down") => Promise<void>;
+  onPromoteQueueItem?: (itemId: string) => Promise<void>;
+  onWithdrawQueueItem?: (itemId: string) => Promise<void>;
+  onResumeQueue?: () => Promise<void>;
+  /** Child agents & read-only provider `child_session` scopes (Background agents auto-hidden). */
+  subagents?: readonly SubagentTrackItem[];
+  onOpenSubagentDesktop?: (item: SubagentTrackItem) => void;
+  onOpenSubagentMobile?: (item: SubagentTrackItem) => void;
+  /** Structured task checklist items for **Tasks track**. */
+  tasks?: readonly TaskTrackItemDto[];
+  /** Same-session Heartbeat reminders attached strictly to the current Agent session. */
+  heartbeats?: readonly HeartbeatDto[];
+  onCreateHeartbeat?: (input: HeartbeatDraftInput) => Promise<void>;
+  onUpdateHeartbeat?: (heartbeatId: string, patch: Partial<HeartbeatDraftInput>) => Promise<void>;
+  onDeleteHeartbeat?: (heartbeatId: string) => Promise<void>;
+  onTriggerHeartbeat?: (heartbeatId: string) => Promise<void>;
+  onRefreshHeartbeats?: () => Promise<void>;
+  /** Count of blocking pending permission approvals (excludes pure questions). */
+  pendingPermissionCount?: number;
+  /** Retracted unread steer texts returned on Stop/Escape for one-click composer refill. */
+  retractedSteerTexts?: readonly string[];
+  onDismissRetractedSteers?: () => void;
+  /** Optional explicit override for provider `supportsSteer` capability gate. */
+  supportsSteerOverride?: boolean;
+  /** Optional callback when user switches model/mode/thinking/provider in `AgentControls`. */
+  onOptionsChange?: (options: DraftOptionSelection) => void;
+  /** Optional ref hook for tests or parent focus restoration. */
+  editorRef?: (ref: RichEditorRef) => void;
+  /** Optional imperative handle hook for parent/test integration. */
+  composerHandle?: (handle: RichComposerHandle) => void;
+  /** Optional override for `platform.desktop` (helpful for testing mobile behavior). */
+  forceDesktop?: boolean;
+  /** Optional stable test identifier. */
+  testID?: string;
+}
+
+function docFromPlainText(text: string): RichNodeJSON {
+  if (!text) return EMPTY_RICH_DOC;
+  const lines = text.split(/\r\n|\r|\n/);
+  return {
+    type: "doc",
+    content: lines.map((line) =>
+      line.length > 0
+        ? { type: "paragraph", content: [{ type: "text", text: line }] }
+        : { type: "paragraph" },
+    ),
+  };
+}
+
+function extractClipboardPlainText(clipboard: unknown): string {
+  if (!clipboard || typeof clipboard !== "object") return "";
+  const c = clipboard as Record<string, unknown>;
+  if (typeof c.text === "string") return c.text;
+  if (typeof c.plainText === "string") return c.plainText;
+  return "";
+}
+
+/**
+ * Full unified **RichComposer** (Slice 1 Ticket 10).
+ * Consolidates `RichEditor` + `withMention` + dual `suggestion` (`@` files & `/` commands
+ * with `captureKeys`), desktop Enter-send / mobile button-send, `(workspaceId, agentId | draftId)`
+ * draft keying with idempotency key reuse/rotation, long-paste auto-folding, binary `file-transfer`
+ * attachments, horizontal `AttachmentTray`, daemon-driven `DraftOptionsModel`, and one-shot
+ * unbound `AgentProfiles`.
+ */
+export function RichComposer(props: RichComposerProps): JSX.Element {
+  const isDesktop = () => props.forceDesktop ?? platform.desktop;
+  const resolveDraftKey = () =>
+    makeDraftKey(
+      props.workspaceId ?? "default_ws",
+      props.agentId ?? props.draftId ?? "default_draft",
+    );
+
+  const sending = signal(false);
+  const errorMessage = signal<string | null>(null);
+  const noticeMessage = signal<string | null>(null);
+  const attachments = signal<ComposerAttachment[]>([]);
+  const catalogs = signal<ProviderCatalogSnapshot[]>([]);
+  const options = signal<DraftOptionSelection>({
+    provider: props.initialProvider ?? "",
+    model: null,
+    mode: null,
+    thinking: null,
+    options: {},
+  });
+  const activeIdempotencyKey = signal("");
+  const lastSendFailed = signal(false);
+  const pendingSteerConfirm = signal<{
+    text: string;
+    attachments: Array<Record<string, unknown>>;
+    options: DraftOptionSelection;
+  } | null>(null);
+
+  // Dual suggestion popup state (`@` mention and `/` slash command).
+  const mentionOpen = signal(false);
+  const mentionLoading = signal(false);
+  const mentionQuery = signal("");
+  const mentionItems = signal<DirectorySuggestionEntry[]>([]);
+  const mentionIndex = signal(0);
+
+  const slashOpen = signal(false);
+  const slashQuery = signal("");
+  const slashItems = signal<MergedSlashCommand[]>([]);
+  const slashIndex = signal(0);
+
+  let activeRef: RichEditorRef | null = null;
+  let lastMentionKeyCount = 0;
+  let lastSlashKeyCount = 0;
+  let lastMentionFetchSeq = 0;
+  let currentDraftKey = resolveDraftKey();
+  let lastAppliedDraftKey: string | null = null;
+  let disposed = false;
+
+  const isAnySuggestionOpen = () => mentionOpen() || slashOpen();
+
+  const activeSupportsSteer = (): boolean => {
+    if (typeof props.supportsSteerOverride === "boolean") {
+      return props.supportsSteerOverride;
+    }
+    const cat = findProviderCatalog(catalogs(), options().provider);
+    return Boolean(cat?.capabilities.supportsSteer);
+  };
+
+  // Plugin 1: long-paste auto-folding via native `handlePaste` hook.
+  const pasteFoldPlugin = new RichEditorPlugin("composer-paste-fold");
+  pasteFoldPlugin.handlePaste((_slice, clipboard) => {
+    const pasted = extractClipboardPlainText(clipboard);
+    if (pasted && shouldFoldLongPaste(pasted)) {
+      const chip = foldLongPasteToAttachment(pasted);
+      const next = [...attachments(), chip];
+      attachments.set(next);
+      draftStore.setAttachments(currentDraftKey, next);
+      void draftStore.persistToStorage();
+      const lineCount =
+        typeof chip.metadata?.lineCount === "number" ? chip.metadata.lineCount : 0;
+      noticeMessage.set(
+        t("composerDeep.attachmentFoldedNotice", { lines: lineCount }),
+      );
+      return true;
+    }
+    return false;
+  });
+
+  // Plugin 2: Desktop `Enter` submits (Shift+Enter stays native newline).
+  // Automatically disabled on Mobile and while `@`/`/` suggestion lists are open.
+  const enterSendPlugin = new RichEditorPlugin("composer-desktop-enter");
+  const syncEnterCapturing = () => {
+    try {
+      enterSendPlugin.capturing =
+        isDesktop() && !isAnySuggestionOpen() && props.connected && !sending();
+    } catch {
+      // Disposed plugin guard.
+    }
+  };
+  enterSendPlugin.captureKeys(["Enter"], () => {
+    if (!isDesktop() || isAnySuggestionOpen()) {
+      return false;
+    }
+    void submitDraft();
+    return true;
+  });
+
+  const schema = withMention(starterSchema(), { name: "mention", char: "@" });
+  const session = createRichEditor({
+    schema,
+    content: EMPTY_RICH_DOC,
+    plugins: [
+      starterKit(),
+      suggestion({
+        key: "mention",
+        char: "@",
+        allowSpaces: false,
+        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab"],
+      }),
+      suggestion({
+        key: "slash",
+        char: "/",
+        allowSpaces: true,
+        startOfLine: true,
+        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab"],
+      }),
+      pasteFoldPlugin,
+      enterSendPlugin,
+    ],
+  });
+
+  const applyDraftToUI = async (key: string) => {
+    const draft = draftStore.getDraft(key);
+    attachments.set(
+      draft.attachments.length > 0
+        ? [...draft.attachments]
+        : props.initialAttachments
+          ? [...props.initialAttachments]
+          : [],
+    );
+    activeIdempotencyKey.set(draft.idempotencyKey);
+    lastSendFailed.set(draft.sendStatus === "failed");
+    errorMessage.set(draft.lastError);
+
+    const cats = catalogs();
+    const nextOpts =
+      draft.options.provider
+        ? normalizeDraftOptions(cats, draft.options)
+        : cats.length > 0
+          ? normalizeDraftOptions(cats, {
+              provider: props.initialProvider || cats[0].provider,
+              model: null,
+              mode: null,
+              thinking: null,
+              options: {},
+            })
+          : draft.options;
+    options.set(nextOpts);
+
+    const targetDoc = (draft.doc ?? docFromPlainText(draft.text)) as RichNodeJSON;
+    try {
+      if (activeRef) {
+        await activeRef.setDocJson(targetDoc);
+      } else {
+        session.setContent(targetDoc, "json");
+      }
+    } catch {
+      // Schema mismatch fallback to empty doc.
+      session.setContent(EMPTY_RICH_DOC, "json");
+    }
+  };
+
+  const fetchDaemonCatalogs = async () => {
+    const api = props.getApi?.();
+    if (!api || disposed) return;
+    try {
+      const resp = await api.rawRpc(
+        {
+          type: "get_providers_snapshot_request",
+          cwd: props.cwd ?? undefined,
+        },
+        true,
+        10_000,
+      );
+      if (disposed) return;
+      const parsed = parseProviderSnapshots(resp);
+      catalogs.set(parsed);
+      const current = options();
+      if (parsed.length > 0) {
+        const providerId =
+          current.provider && findProviderCatalog(parsed, current.provider)
+            ? current.provider
+            : props.initialProvider && findProviderCatalog(parsed, props.initialProvider)
+              ? props.initialProvider
+              : parsed[0].provider;
+        const normalized = normalizeDraftOptions(parsed, {
+          ...current,
+          provider: providerId,
+        });
+        options.set(normalized);
+        draftStore.setOptions(currentDraftKey, normalized);
+      }
+    } catch {
+      // Leave catalogs empty when daemon is unreachable (never invent fake local models).
+    }
+  };
+
+  const fetchMentionSuggestions = async (query: string) => {
+    const api = props.getApi?.();
+    const seq = ++lastMentionFetchSeq;
+    mentionLoading.set(true);
+    try {
+      if (!api || !props.cwd) {
+        mentionItems.set([]);
+        session.run(setSuggestionOpen(false, "mention"));
+        return;
+      }
+      const raw = await api.directorySuggestions(props.cwd, query, {
+        includeFiles: true,
+        includeDirectories: true,
+        respectGitIgnore: true,
+        limit: 12,
+      });
+      if (disposed || seq !== lastMentionFetchSeq) return;
+      const entries = parseDirectorySuggestionsResponse(raw);
+      mentionItems.set(entries);
+      mentionIndex.set(0);
+      session.run(setSuggestionOpen(entries.length > 0, "mention"));
+    } catch {
+      if (disposed || seq !== lastMentionFetchSeq) return;
+      mentionItems.set([]);
+      session.run(setSuggestionOpen(false, "mention"));
+    } finally {
+      if (!disposed && seq === lastMentionFetchSeq) {
+        mentionLoading.set(false);
+      }
+    }
+  };
+
+  const refreshSlashItems = (query: string) => {
+    const activeCat = findProviderCatalog(catalogs(), options().provider);
+    const providerCmds = activeCat?.slashCommands ?? [];
+    const merged = mergeSlashCommands(providerCmds, DEFAULT_CLIENT_COMMANDS, query);
+    slashItems.set(merged);
+    slashIndex.set(0);
+    session.run(setSuggestionOpen(merged.length > 0, "slash"));
+  };
+
+  const selectMentionItem = (entry: DirectorySuggestionEntry) => {
+    const st = session.suggestion("mention");
+    if (st && st.active) {
+      session.run(insertMention(st.range, entry.path, entry.path, "mention"));
+    }
+    mentionOpen.set(false);
+    mentionItems.set([]);
+    syncEnterCapturing();
+  };
+
+  const selectSlashItem = async (cmd: MergedSlashCommand) => {
+    if (cmd.id === "client:clear") {
+      session.run(exitSuggestion("slash"));
+      slashOpen.set(false);
+      slashItems.set([]);
+      draftStore.clearDraft(currentDraftKey);
+      attachments.set([]);
+      errorMessage.set(null);
+      lastSendFailed.set(false);
+      if (activeRef) {
+        await activeRef.setDocJson(EMPTY_RICH_DOC);
+      } else {
+        session.setContent(EMPTY_RICH_DOC, "json");
+      }
+      noticeMessage.set(t("composerDeep.commandCleared"));
+      syncEnterCapturing();
+      return;
+    }
+
+    if (cmd.id === "client:help") {
+      session.run(exitSuggestion("slash"));
+      slashOpen.set(false);
+      slashItems.set([]);
+      noticeMessage.set(t("composerDeep.commandHelp"));
+      syncEnterCapturing();
+      return;
+    }
+
+    // Provider slash command (e.g. `/mock handled-command`).
+    session.run(replaceSuggestion(cmd.insertText, "slash"));
+    slashOpen.set(false);
+    slashItems.set([]);
+    syncEnterCapturing();
+  };
+
+  const handleSuggestionUpdate = (
+    key: "mention" | "slash",
+    st: RichSuggestionState | null,
+  ) => {
+    if (!st || !st.active) {
+      if (key === "mention") {
+        if (mentionOpen()) {
+          mentionOpen.set(false);
+          mentionItems.set([]);
+        }
+        lastMentionKeyCount = st?.keyCount ?? 0;
+      } else {
+        if (slashOpen()) {
+          slashOpen.set(false);
+          slashItems.set([]);
+        }
+        lastSlashKeyCount = st?.keyCount ?? 0;
+      }
+      syncEnterCapturing();
+      return;
+    }
+
+    if (key === "mention") {
+      const q = st.query ?? "";
+      const wasOpen = mentionOpen();
+      const queryChanged = q !== mentionQuery() || !wasOpen;
+      mentionOpen.set(true);
+      mentionQuery.set(q);
+      if (queryChanged) {
+        void fetchMentionSuggestions(q);
+      }
+      if (st.keyCount > lastMentionKeyCount && st.lastKey) {
+        const list = mentionItems();
+        if (st.lastKey === "ArrowDown" && list.length > 0) {
+          mentionIndex.update((i) => (i + 1) % list.length);
+        } else if (st.lastKey === "ArrowUp" && list.length > 0) {
+          mentionIndex.update((i) => (i - 1 + list.length) % list.length);
+        } else if ((st.lastKey === "Enter" || st.lastKey === "Tab") && list.length > 0) {
+          const pick = list[Math.min(mentionIndex(), list.length - 1)];
+          if (pick) selectMentionItem(pick);
+        }
+      }
+      lastMentionKeyCount = st.keyCount;
+    } else {
+      const q = st.query ?? "";
+      const wasOpen = slashOpen();
+      const queryChanged = q !== slashQuery() || !wasOpen;
+      slashOpen.set(true);
+      slashQuery.set(q);
+      if (queryChanged || slashItems().length === 0) {
+        refreshSlashItems(q);
+      }
+      if (st.keyCount > lastSlashKeyCount && st.lastKey) {
+        const list = slashItems();
+        if (st.lastKey === "ArrowDown" && list.length > 0) {
+          slashIndex.update((i) => (i + 1) % list.length);
+        } else if (st.lastKey === "ArrowUp" && list.length > 0) {
+          slashIndex.update((i) => (i - 1 + list.length) % list.length);
+        } else if ((st.lastKey === "Enter" || st.lastKey === "Tab") && list.length > 0) {
+          const pick = list[Math.min(slashIndex(), list.length - 1)];
+          if (pick) void selectSlashItem(pick);
+        }
+      }
+      lastSlashKeyCount = st.keyCount;
+    }
+    syncEnterCapturing();
+  };
+
+  const attachAndUploadFile = async (input: {
+    name: string;
+    mimeType: string;
+    bytes: Uint8Array;
+  }): Promise<void> => {
+    const isImage = input.mimeType.trim().toLowerCase().startsWith("image/");
+    const validation = isImage
+      ? validateImageAttachment({
+          name: input.name,
+          mimeType: input.mimeType,
+          sizeBytes: input.bytes.byteLength,
+        })
+      : validateFileAttachment({
+          name: input.name,
+          mimeType: input.mimeType,
+          sizeBytes: input.bytes.byteLength,
+        });
+
+    if (!validation.ok) {
+      errorMessage.set(validation.message);
+      return;
+    }
+
+    const tempId = `att_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+    const pendingChip: ComposerAttachment = {
+      id: tempId,
+      kind: isImage ? "image" : "file",
+      label: input.name,
+      mimeType: input.mimeType,
+      sizeBytes: input.bytes.byteLength,
+      status: "uploading",
+    };
+
+    const withPending = [...attachments(), pendingChip];
+    attachments.set(withPending);
+    draftStore.setAttachments(currentDraftKey, withPending);
+    errorMessage.set(null);
+
+    const api = props.getApi?.();
+    if (!api) {
+      const updated = attachments().map((a) =>
+        a.id === tempId
+          ? { ...a, status: "error" as const, error: t("composer.disconnected") }
+          : a,
+      );
+      attachments.set(updated);
+      draftStore.setAttachments(currentDraftKey, updated);
+      errorMessage.set(t("composer.disconnected"));
+      return;
+    }
+
+    try {
+      const resp = (await api.uploadAttachment(
+        input.name,
+        input.mimeType,
+        input.bytes,
+      )) as {
+        payload?: { uploadId?: string; storedPath?: string; size?: number };
+      };
+      const uploadId = resp?.payload?.uploadId;
+      const storedPath = resp?.payload?.storedPath;
+      const updated = attachments().map((a) =>
+        a.id === tempId
+          ? {
+              ...a,
+              status: "uploaded" as const,
+              uploadId,
+              storedPath,
+            }
+          : a,
+      );
+      attachments.set(updated);
+      draftStore.setAttachments(currentDraftKey, updated);
+      void draftStore.persistToStorage();
+    } catch (err) {
+      const msg = String(err);
+      const updated = attachments().map((a) =>
+        a.id === tempId ? { ...a, status: "error" as const, error: msg } : a,
+      );
+      attachments.set(updated);
+      draftStore.setAttachments(currentDraftKey, updated);
+      errorMessage.set(msg);
+    }
+  };
+
+  const handlePasteFiles = async ({ paste }: { paste: RichEditorPastedFiles }) => {
+    for (const file of paste.files) {
+      await attachAndUploadFile({
+        name: file.name,
+        mimeType: file.mime,
+        bytes: file.data,
+      });
+    }
+    if (paste.tooLarge.length > 0) {
+      errorMessage.set(
+        t("composerDeep.attachmentPasteTooLarge", { name: paste.tooLarge[0].name }),
+      );
+    }
+  };
+
+  const handleDrop = (evt: { value: unknown }) => {
+    const val = evt.value;
+    if (!val || typeof val !== "object") return;
+    const obj = val as Record<string, unknown>;
+    if (
+      typeof obj.name === "string" &&
+      typeof obj.mimeType === "string" &&
+      obj.bytes instanceof Uint8Array
+    ) {
+      void attachAndUploadFile({
+        name: obj.name,
+        mimeType: obj.mimeType,
+        bytes: obj.bytes,
+      });
+    }
+  };
+
+  const submitDraft = async () => {
+    if (sending()) return;
+    if (!props.connected) {
+      errorMessage.set(t("composer.disconnected"));
+      return;
+    }
+
+    let text = "";
+    try {
+      const doc = activeRef ? await activeRef.docJson() : session.getJSON();
+      text = extractPlainTextFromRichDoc(doc).trim();
+    } catch {
+      text = session.getText().trim();
+    }
+
+    const activeAttachments = attachments();
+    if (!text && activeAttachments.length === 0) {
+      errorMessage.set(t("composer.emptyError"));
+      return;
+    }
+
+    // Intercept client-side `/clear` even if typed manually and submitted.
+    if (text === "/clear") {
+      draftStore.clearDraft(currentDraftKey);
+      attachments.set([]);
+      errorMessage.set(null);
+      lastSendFailed.set(false);
+      if (activeRef) {
+        await activeRef.setDocJson(EMPTY_RICH_DOC);
+      } else {
+        session.setContent(EMPTY_RICH_DOC, "json");
+      }
+      noticeMessage.set(t("composerDeep.commandCleared"));
+      return;
+    }
+
+    sending.set(true);
+    syncEnterCapturing();
+    errorMessage.set(null);
+    noticeMessage.set(null);
+
+    const idempotencyKey = draftStore.beginSend(currentDraftKey);
+    activeIdempotencyKey.set(idempotencyKey);
+
+    try {
+      const serializedAttachments = toDaemonAttachments(activeAttachments);
+      const res = (await props.onSend(
+        text,
+        idempotencyKey,
+        serializedAttachments,
+        options(),
+      )) as { payload?: { status?: string; result?: { outOfBand?: { command?: string; message?: string } } } } | null;
+
+      // Confirmed delivery -> clear draft & ROTATE to fresh idempotencyKey.
+      const rotated = draftStore.confirmSent(currentDraftKey);
+      activeIdempotencyKey.set(rotated.idempotencyKey);
+      lastSendFailed.set(false);
+      attachments.set([]);
+      void draftStore.persistToStorage();
+
+      if (activeRef) {
+        await activeRef.setDocJson(EMPTY_RICH_DOC);
+      } else {
+        session.setContent(EMPTY_RICH_DOC, "json");
+      }
+
+      if (res?.payload?.status === "out_of_band") {
+        const cmdLabel = res.payload.result?.outOfBand?.command ?? text;
+        noticeMessage.set(
+          t("composerDeep.commandHandled", { command: cmdLabel }),
+        );
+      } else if (res?.payload?.status === "queued") {
+        noticeMessage.set(t("composerTracks.steerQueuedNotice"));
+      }
+    } catch (err) {
+      const msg = String(err);
+      draftStore.failSend(currentDraftKey, msg);
+      lastSendFailed.set(true);
+      void draftStore.persistToStorage();
+      errorMessage.set(t("composer.sendFailed", { error: msg }));
+    } finally {
+      sending.set(false);
+      syncEnterCapturing();
+    }
+  };
+
+  const executeSteer = async (
+    text: string,
+    serializedAttachments: Array<Record<string, unknown>>,
+    sel: DraftOptionSelection,
+  ) => {
+    if (!props.onSteer || sending()) return;
+    sending.set(true);
+    syncEnterCapturing();
+    errorMessage.set(null);
+    noticeMessage.set(null);
+    pendingSteerConfirm.set(null);
+
+    const idempotencyKey = draftStore.beginSend(currentDraftKey);
+    activeIdempotencyKey.set(idempotencyKey);
+
+    try {
+      const raw = await props.onSteer(text, idempotencyKey, serializedAttachments, sel);
+      const outcome = parseSteerResponse(raw);
+      if (outcome.kind === "accepted") {
+        const rotated = draftStore.confirmSent(currentDraftKey);
+        activeIdempotencyKey.set(rotated.idempotencyKey);
+        lastSendFailed.set(false);
+        attachments.set([]);
+        void draftStore.persistToStorage();
+        if (activeRef) {
+          await activeRef.setDocJson(EMPTY_RICH_DOC);
+        } else {
+          session.setContent(EMPTY_RICH_DOC, "json");
+        }
+        noticeMessage.set(
+          outcome.deniedBlockingPermission
+            ? t("composerTracks.steerAutoDeniedNotice")
+            : t("composerTracks.steerAcceptedNotice"),
+        );
+      } else if (outcome.kind === "queued") {
+        const rotated = draftStore.confirmSent(currentDraftKey);
+        activeIdempotencyKey.set(rotated.idempotencyKey);
+        lastSendFailed.set(false);
+        attachments.set([]);
+        if (activeRef) {
+          await activeRef.setDocJson(EMPTY_RICH_DOC);
+        } else {
+          session.setContent(EMPTY_RICH_DOC, "json");
+        }
+        noticeMessage.set(t("composerTracks.steerQueuedNotice"));
+      } else if (outcome.kind === "unavailable" || outcome.kind === "failed") {
+        draftStore.failSend(currentDraftKey, outcome.reason);
+        lastSendFailed.set(true);
+        errorMessage.set(t("composerTracks.steerFailedNotice", { error: outcome.reason }));
+      }
+    } catch (err) {
+      const msg = String(err);
+      draftStore.failSend(currentDraftKey, msg);
+      lastSendFailed.set(true);
+      errorMessage.set(t("composerTracks.steerFailedNotice", { error: msg }));
+    } finally {
+      sending.set(false);
+      syncEnterCapturing();
+    }
+  };
+
+  const requestSteer = async () => {
+    if (sending() || !props.onSteer) return;
+    if (!props.connected) {
+      errorMessage.set(t("composer.disconnected"));
+      return;
+    }
+    if (!activeSupportsSteer()) {
+      noticeMessage.set(t("composerTracks.steerUnsupportedHint"));
+      return;
+    }
+
+    let text = "";
+    try {
+      const doc = activeRef ? await activeRef.docJson() : session.getJSON();
+      text = extractPlainTextFromRichDoc(doc).trim();
+    } catch {
+      text = session.getText().trim();
+    }
+
+    const activeAttachments = attachments();
+    if (!text && activeAttachments.length === 0) {
+      errorMessage.set(t("composer.emptyError"));
+      return;
+    }
+
+    const serializedAttachments = toDaemonAttachments(activeAttachments);
+    const sel = options();
+
+    // When blocked by a pending permission approval, require explicit confirmation notice
+    // explaining that the blocking permission will be denied before injecting steer.
+    if (isSteerBlockedByPermission(props.pendingPermissionCount ?? 0)) {
+      pendingSteerConfirm.set({
+        text,
+        attachments: serializedAttachments,
+        options: sel,
+      });
+      return;
+    }
+
+    await executeSteer(text, serializedAttachments, sel);
+  };
+
+  const refillRetractedSteers = async () => {
+    const texts = props.retractedSteerTexts ?? [];
+    const combined = buildRefillText(texts);
+    if (!combined) {
+      props.onDismissRetractedSteers?.();
+      return;
+    }
+    let existing = "";
+    try {
+      const doc = activeRef ? await activeRef.docJson() : session.getJSON();
+      existing = extractPlainTextFromRichDoc(doc).trim();
+    } catch {
+      existing = session.getText().trim();
+    }
+    const merged = existing ? `${existing}\n\n${combined}` : combined;
+    const nextDoc = docFromPlainText(merged);
+    if (activeRef) {
+      await activeRef.setDocJson(nextDoc);
+    } else {
+      session.setContent(nextDoc, "json");
+    }
+    draftStore.updateDraft(currentDraftKey, { text: merged, doc: nextDoc });
+    props.onDismissRetractedSteers?.();
+  };
+
+  const handleStop = async () => {
+    try {
+      await props.onStop?.();
+    } catch (err) {
+      errorMessage.set(String(err));
+    }
+  };
+
+  const removeAttachment = (attachmentId: string) => {
+    const next = attachments().filter((a) => a.id !== attachmentId);
+    attachments.set(next);
+    draftStore.setAttachments(currentDraftKey, next);
+    void draftStore.persistToStorage();
+  };
+
+  const handleOptionsChange = (next: DraftOptionSelection) => {
+    options.set(next);
+    draftStore.setOptions(currentDraftKey, next);
+    void draftStore.persistToStorage();
+    props.onOptionsChange?.(next);
+  };
+
+  const pasteTextHelper = (text: string): boolean => {
+    if (shouldFoldLongPaste(text)) {
+      const chip = foldLongPasteToAttachment(text);
+      const next = [...attachments(), chip];
+      attachments.set(next);
+      draftStore.setAttachments(currentDraftKey, next);
+      void draftStore.persistToStorage();
+      const lineCount =
+        typeof chip.metadata?.lineCount === "number" ? chip.metadata.lineCount : 0;
+      noticeMessage.set(
+        t("composerDeep.attachmentFoldedNotice", { lines: lineCount }),
+      );
+      return true;
+    }
+    session.insertContent(text, "text");
+    return false;
+  };
+
+  const bindEditorRef = (ref: RichEditorRef) => {
+    activeRef = ref;
+    props.editorRef?.(ref);
+  };
+
+  const bindComposerHandle = () => {
+    props.composerHandle?.({
+      pasteText: pasteTextHelper,
+      attachFile: attachAndUploadFile,
+      addForkHistory: (input) => {
+        const chip = createForkChatHistoryAttachment(input);
+        const next = [...attachments(), chip];
+        attachments.set(next);
+        draftStore.setAttachments(currentDraftKey, next);
+      },
+      reloadDraft: () => applyDraftToUI(currentDraftKey),
+      getCurrentIdempotencyKey: () => activeIdempotencyKey(),
+    });
+  };
+
+  effect(() => {
+    const nextKey = resolveDraftKey();
+    if (nextKey === lastAppliedDraftKey) return;
+    lastAppliedDraftKey = nextKey;
+    currentDraftKey = nextKey;
+    queueMicrotask(() => {
+      if (disposed || currentDraftKey !== nextKey) return;
+      void applyDraftToUI(nextKey);
+      syncEnterCapturing();
+    });
+  });
+
+  effect(() => {
+    const isConnected = props.connected;
+    const isApiReady = props.apiReady ?? true;
+    queueMicrotask(() => {
+      if (disposed) return;
+      if (isConnected && isApiReady) {
+        void fetchDaemonCatalogs();
+      }
+      syncEnterCapturing();
+    });
+  });
+
+  effect(() => {
+    disposed = false;
+    bindComposerHandle();
+
+    const stopUpdate = session.on("update", () => {
+      if (disposed) return;
+      const doc = session.getJSON();
+      const plain = session.getText();
+      draftStore.updateDraft(currentDraftKey, { text: plain, doc });
+      handleSuggestionUpdate("mention", session.suggestion("mention"));
+      handleSuggestionUpdate("slash", session.suggestion("slash"));
+    });
+
+    const stopSel = session.on("selectionUpdate", () => {
+      if (disposed) return;
+      handleSuggestionUpdate("mention", session.suggestion("mention"));
+      handleSuggestionUpdate("slash", session.suggestion("slash"));
+    });
+
+    cleanup(() => {
+      disposed = true;
+      stopUpdate();
+      stopSel();
+      session.dispose();
+    });
+  });
+
+  return (
+    <View canDrop={() => true} onDrop={handleDrop}>
+      <Surface
+        testID={props.testID ?? "rich-composer"}
+        variant="card"
+        class="gap-2 border-t border-border bg-card p-3"
+      >
+      {/* Floating compact Track pills: Subagents (Background hidden), Tasks, and in-session Heartbeat */}
+      <View
+        testID="composer-tracks-pills-row"
+        class="flex-row flex-wrap items-center gap-2"
+      >
+        <SubagentsTrack
+          items={props.subagents ?? []}
+          forceDesktop={props.forceDesktop}
+          onOpenSubagentDesktop={props.onOpenSubagentDesktop}
+          onOpenSubagentMobile={props.onOpenSubagentMobile}
+        />
+        <TasksTrack items={props.tasks ?? []} />
+        {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
+          <HeartbeatPill
+            heartbeats={props.heartbeats ?? []}
+            disabled={!props.connected}
+            onCreate={props.onCreateHeartbeat}
+            onUpdate={props.onUpdateHeartbeat}
+            onDelete={props.onDeleteHeartbeat}
+            onTrigger={props.onTriggerHeartbeat}
+            onRefresh={props.onRefreshHeartbeats}
+          />
+        ) : null}
+      </View>
+
+      {/* One-click refill banner for retracted unread steers after Stop / Escape */}
+      {() => {
+        const retracted = props.retractedSteerTexts ?? [];
+        if (retracted.length === 0) return null;
+        return (
+          <Surface
+            testID="composer-retracted-steer-banner"
+            variant="muted"
+            class="gap-1.5 border border-warning/60 bg-warning/10 px-2.5 py-2"
+          >
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <View class="min-w-0 flex-1 gap-0.5">
+                <Text role="header" class="text-xs font-semibold text-foreground">
+                  {t("composerTracks.retractedSteerTitle")}
+                </Text>
+                <Text class="text-xs text-muted-foreground">
+                  {t("composerTracks.retractedSteerDesc", { count: retracted.length })}
+                </Text>
+                <Text
+                  testID="composer-retracted-steer-preview"
+                  class="font-mono text-xs text-foreground"
+                >
+                  {buildRefillText(retracted)}
+                </Text>
+              </View>
+              <View class="flex-row items-center gap-1.5">
+                <Button
+                  testID="composer-refill-steer-btn"
+                  variant="primary"
+                  size="sm"
+                  onPress={() => void refillRetractedSteers()}
+                >
+                  {t("composerTracks.retractedSteerRefill")}
+                </Button>
+                <Button
+                  testID="composer-dismiss-steer-btn"
+                  variant="ghost"
+                  size="sm"
+                  onPress={() => props.onDismissRetractedSteers?.()}
+                >
+                  {t("composerTracks.retractedSteerDismiss")}
+                </Button>
+              </View>
+            </View>
+          </Surface>
+        );
+      }}
+
+      {/* Explicit permission-blocked Steer auto-deny confirmation banner */}
+      {() => {
+        const pending = pendingSteerConfirm();
+        if (!pending) return null;
+        return (
+          <Surface
+            testID="composer-steer-permission-banner"
+            variant="muted"
+            class="gap-2 border border-warning/60 bg-warning/10 px-2.5 py-2"
+          >
+            <View class="gap-0.5">
+              <Text role="header" class="text-xs font-semibold text-foreground">
+                {t("composerTracks.steerPermissionNoticeTitle")}
+              </Text>
+              <Text class="text-xs text-foreground">
+                {t("composerTracks.steerPermissionNoticeBody")}
+              </Text>
+            </View>
+            <View class="flex-row flex-wrap items-center justify-end gap-2">
+              <Button
+                testID="composer-steer-permission-cancel"
+                variant="ghost"
+                size="sm"
+                onPress={() => pendingSteerConfirm.set(null)}
+              >
+                {t("composerTracks.steerPermissionCancel")}
+              </Button>
+              <Button
+                testID="composer-steer-permission-confirm"
+                variant="primary"
+                size="sm"
+                loading={sending()}
+                disabled={sending()}
+                onPress={() =>
+                  void executeSteer(pending.text, pending.attachments, pending.options)
+                }
+              >
+                {t("composerTracks.steerPermissionConfirm")}
+              </Button>
+            </View>
+          </Surface>
+        );
+      }}
+
+      {/* Inline error / disconnected / retry-idempotency banner */}
+      {() => {
+        const err = errorMessage();
+        const notice = noticeMessage();
+        if (!err && props.connected && !notice) return null;
+        return (
+          <View class="gap-1">
+            {!err && !props.connected ? (
+              <View
+                testID="composer-error-banner"
+                class="rounded-sm bg-destructive/10 px-2.5 py-1.5"
+              >
+                <Text class="text-xs text-destructive">
+                  {t("composer.disconnected")}
+                </Text>
+              </View>
+            ) : null}
+            {err ? (
+              <View
+                testID="composer-error-banner"
+                class="gap-0.5 rounded-sm bg-destructive/10 px-2.5 py-1.5"
+              >
+                <Text class="text-xs text-destructive">{err}</Text>
+                {lastSendFailed() ? (
+                  <Text
+                    testID="composer-retry-key-notice"
+                    class="font-mono text-xs text-muted-foreground"
+                  >
+                    {t("composerDeep.retryReuseNotice", {
+                      key: activeIdempotencyKey(),
+                    })}
+                  </Text>
+                ) : null}
+              </View>
+            ) : null}
+            {notice ? (
+              <View
+                testID="composer-notice-banner"
+                class="rounded-sm bg-info/10 px-2.5 py-1.5"
+              >
+                <Text class="text-xs text-foreground">{notice}</Text>
+              </View>
+            ) : null}
+          </View>
+        );
+      }}
+
+      {/* Dual suggestion popup (`@` file mention / `/` command list) */}
+      {() => {
+        if (mentionOpen()) {
+          const items = mentionItems();
+          const idx = mentionIndex();
+          return (
+            <Surface
+              testID="composer-mention-popup"
+              variant="card"
+              class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
+            >
+              <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                {mentionLoading()
+                  ? t("composerDeep.mentionLoading")
+                  : t("composerDeep.mentionTitle")}
+              </Text>
+              {items.length === 0 && !mentionLoading() ? (
+                <Text class="px-2 py-2 text-xs text-muted-foreground">
+                  {t("composerDeep.mentionEmpty")}
+                </Text>
+              ) : (
+                <Scroll class="max-h-36">
+                  <View class="gap-0.5">
+                    {items.map((entry, i) => (
+                      <Button
+                        testID={`mention-item-${i}`}
+                        variant={i === idx ? "secondary" : "ghost"}
+                        size="sm"
+                        class="justify-start"
+                        onPress={() => selectMentionItem(entry)}
+                      >
+                        <View class="flex-row items-center gap-2">
+                          <Icon
+                            name={entry.kind === "directory" ? "folder" : "file"}
+                            size="sm"
+                            tone="muted-foreground"
+                          />
+                          <Text class="font-mono text-xs text-foreground">
+                            {entry.path}
+                          </Text>
+                        </View>
+                      </Button>
+                    ))}
+                  </View>
+                </Scroll>
+              )}
+            </Surface>
+          );
+        }
+
+        if (slashOpen()) {
+          const items = slashItems();
+          const idx = slashIndex();
+          return (
+            <Surface
+              testID="composer-slash-popup"
+              variant="card"
+              class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
+            >
+              <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                {t("composerDeep.slashTitle")}
+              </Text>
+              {items.length === 0 ? (
+                <Text class="px-2 py-2 text-xs text-muted-foreground">
+                  {t("composerDeep.slashEmpty")}
+                </Text>
+              ) : (
+                <Scroll class="max-h-36">
+                  <View class="gap-0.5">
+                    {items.map((cmd, i) => (
+                      <Button
+                        testID={`slash-item-${i}`}
+                        variant={i === idx ? "secondary" : "ghost"}
+                        size="sm"
+                        class="justify-between"
+                        onPress={() => void selectSlashItem(cmd)}
+                      >
+                        <View class="flex-1 flex-row items-center justify-between gap-2">
+                          <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                            <Text class="font-mono text-xs font-semibold text-foreground">
+                              {cmd.label}
+                            </Text>
+                            <Text class="text-xs text-muted-foreground">
+                              {cmd.description}
+                            </Text>
+                          </View>
+                          <Badge
+                            variant={cmd.source === "provider" ? "info" : "outline"}
+                            size="sm"
+                          >
+                            {cmd.source === "provider"
+                              ? t("composerDeep.slashSourceProvider")
+                              : t("composerDeep.slashSourceClient")}
+                          </Badge>
+                        </View>
+                      </Button>
+                    ))}
+                  </View>
+                </Scroll>
+              )}
+            </Surface>
+          );
+        }
+
+        return null;
+      }}
+
+      {/* Embedded Queue track directly above AttachmentTray & RichEditor */}
+      {() => {
+        if (!props.onEditQueueItem || !props.onReorderQueueItem || !props.onPromoteQueueItem || !props.onWithdrawQueueItem || !props.onResumeQueue) {
+          return null;
+        }
+        return (
+          <QueueTrack
+            items={props.queueItems ?? []}
+            held={Boolean(props.queueHeld)}
+            disabled={!props.connected}
+            onEditItem={props.onEditQueueItem}
+            onReorderItem={props.onReorderQueueItem}
+            onPromoteItem={props.onPromoteQueueItem}
+            onWithdrawItem={props.onWithdrawQueueItem}
+            onResumeQueue={props.onResumeQueue}
+          />
+        );
+      }}
+
+      {/* Horizontal Attachment tray rendered directly above the composer input */}
+      <AttachmentTray
+        attachments={attachments()}
+        onRemove={removeAttachment}
+      />
+
+      {/* RichEditor input + Stop / Send actions */}
+      <View class="flex-row items-end gap-2">
+        <View
+          class={
+            isDesktop()
+              ? "min-h-12 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1.5"
+              : "min-h-14 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2"
+          }
+        >
+          <RichEditor
+            ref={bindEditorRef}
+            testID="composer-rich-editor"
+            editor={session}
+            editable={props.connected && !sending()}
+            placeholder={t("composer.placeholder")}
+            accessibilityLabel={t("composer.inputLabel")}
+            autoCorrect
+            autoCapitalize="sentences"
+            onPasteFiles={handlePasteFiles}
+            onChange={() => {
+              if (errorMessage()) {
+                errorMessage.set(null);
+              }
+            }}
+          />
+        </View>
+
+        <View class="flex-row flex-wrap items-center gap-1.5">
+          {() =>
+            props.isRunning ? (
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Button
+                  testID="composer-stop-btn"
+                  variant="outline"
+                  size={isDesktop() ? "sm" : "md"}
+                  onPress={() => void handleStop()}
+                >
+                  {t("composer.stop")}
+                </Button>
+                {props.onSteer ? (
+                  <Button
+                    testID="composer-steer-btn"
+                    variant="secondary"
+                    size={isDesktop() ? "sm" : "md"}
+                    disabled={!props.connected || sending() || !activeSupportsSteer()}
+                    accessibilityHint={
+                      !activeSupportsSteer()
+                        ? t("composerTracks.steerUnsupportedHint")
+                        : undefined
+                    }
+                    onPress={() => void requestSteer()}
+                  >
+                    {t("composerTracks.steerAction")}
+                  </Button>
+                ) : null}
+              </View>
+            ) : null
+          }
+          <Button
+            testID="composer-send-btn"
+            variant="primary"
+            size={isDesktop() ? "sm" : "md"}
+            disabled={!props.connected || sending()}
+            loading={sending()}
+            onPress={() => void submitDraft()}
+          >
+            {() =>
+              sending()
+                ? t("composer.sending")
+                : props.isRunning
+                  ? t("composerTracks.addToQueueAction")
+                  : t("composer.send")
+            }
+          </Button>
+        </View>
+      </View>
+
+      {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
+      {() =>
+        props.isRunning && props.onSteer && !activeSupportsSteer() ? (
+          <Text
+            testID="composer-steer-unsupported-hint"
+            class="text-xs text-muted-foreground"
+          >
+            {t("composerTracks.steerUnsupportedHint")}
+          </Text>
+        ) : null
+      }
+
+      {/* Daemon-driven AgentControls + one-shot unbound Profiles + key hint */}
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <AgentControls
+          catalogs={catalogs()}
+          selection={options()}
+          disabled={!props.connected || sending()}
+          onChangeSelection={handleOptionsChange}
+          onRefreshCatalogs={() => void fetchDaemonCatalogs()}
+          onNotice={(msg) => noticeMessage.set(msg)}
+        />
+        <Text testID="composer-key-hint" class="text-xs text-muted-foreground">
+          {isDesktop() ? t("composerDeep.hintDesktop") : t("composerDeep.hintMobile")}
+        </Text>
+      </View>
+      </Surface>
+    </View>
+  );
+}

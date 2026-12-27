@@ -20,6 +20,12 @@ export {
   type DataTableTarget,
 } from "./DataTable";
 export { Empty, type EmptyProps } from "./Empty";
+export {
+  LabelChip,
+  resolveLabelColorToken,
+  type LabelChipProps,
+  type LabelColorToken,
+} from "./LabelChip";
 export { ListItem, type ListItemProps } from "./ListItem";
 export { Separator, type SeparatorOrientation, type SeparatorProps } from "./Separator";
 export { Skeleton, type SkeletonProps, type SkeletonShape } from "./Skeleton";

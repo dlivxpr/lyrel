@@ -269,7 +269,7 @@ test("Select adapts to mobile sheet presentation on iOS and Android", async () =
 });
 
 test("UI Gallery showcases all 12 controls with bilingual copy and interactive state", async () => {
-  const app = await open("../../../App.tsx", {
+  const app = await open("../gallery/GalleryFixture.tsx", {
     platform: "windows",
     width: 1280,
     height: 800,

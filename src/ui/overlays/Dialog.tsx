@@ -108,7 +108,7 @@ export function Dialog(props: DialogProps): JSX.Element {
       grabber={props.grabber}
       backdropClass={backdropClass()}
       backdropStyle={props.backdropStyle}
-      class={`w-full max-w-lg overflow-hidden rounded-(--radius) border border-border bg-popover text-popover-foreground shadow-lg ${props.class ?? ""}`}
+      class={`m-auto w-full max-w-lg overflow-hidden rounded-(--radius) border border-border bg-popover text-popover-foreground shadow-lg ${props.class ?? ""}`}
       style={props.style}
       ios={props.ios}
       android={props.android}

@@ -1,0 +1,35 @@
+/** Canonical domain command IDs shared across buttons, menus, ContextMenu, Command Center, and keymap. */
+export const COMMAND_IDS = {
+  commandCenterOpen: "commandCenter.open",
+  sidebarToggle: "sidebar.toggle",
+  sidebarToggleHostBadges: "sidebar.toggleHostBadges",
+  sidebarSortLastPrompt: "sidebar.sortLastPrompt",
+  sidebarSortUpdated: "sidebar.sortUpdated",
+  windowNew: "window.new",
+  windowOpenRoute: "window.openRoute",
+  workspaceOpen: "workspace.open",
+  workspaceNew: "workspace.new",
+  workspaceOpenFolder: "workspace.openFolder",
+  workspaceCopyDeepLink: "workspace.copyDeepLink",
+  workspaceArchive: "workspace.archive",
+  dockSplitSide: "dock.splitSide",
+  dockToggleZoom: "dock.toggleZoom",
+  dockToggleLeft: "dock.toggleLeft",
+  dockToggleRight: "dock.toggleRight",
+  dockToggleBottom: "dock.toggleBottom",
+  navHome: "nav.home",
+  navSettings: "nav.settings",
+  navGallery: "nav.gallery",
+  themeToggle: "appearance.toggleTheme",
+  localeToggle: "appearance.toggleLocale",
+  mobilePanelSidebar: "mobile.panelSidebar",
+  mobilePanelWorkspace: "mobile.panelWorkspace",
+  mobilePanelInfo: "mobile.panelInfo",
+  mobileSheetOpen: "mobile.sheetOpen",
+  mobileSheetOpenTab: "mobile.sheetOpenTab",
+  paneFind: "pane.find",
+  agentInterrupt: "agent.interrupt",
+} as const;
+
+/** Standard shortcut context predicate for global workspace shortcuts (blocked inside overlays, terminals, and browser guests). */
+export const GLOBAL_NON_OVERLAY_WHEN = "!overlay && !terminal && !browser_guest";
