@@ -78,3 +78,7 @@ Blocked by: 03, 04, 07, 12
 
 1. **Browser 安全与自动化回归**：验证多 Profile Cookie 隔离与清理、远程 SOCKS5 经 `network-tunnel` SSRF 阻断云元数据 IP、OAuth popup `window.opener` 保持与非法 scheme 拦截、guest 键盘隔离不泄向 Composer，以及 23 个自动化工具反向 RPC 契约测试。
 2. **Automation & Workflows 测试**：cron DST 跳变单测、插件启动前不提前触发调度 cutoff 测试、`lyrel-workflows` 环安全性与 `wasm32` 编译测试、以及 Scripts/Services 健康状态切换 UI 测试。
+
+## Comments
+
+- **2026-12-28 — 实施完成并已合入本地 `main`（保持 `resolved`）**：[Slice 6 spec](../../slice-6-in-app-browser-and-automation/spec.md) 全部 12 张实施票据（`01`–`12`）与双轴 `code-review` 修复轮（原集成分支 `feat/slice-6-in-app-browser-and-automation` @ `15fc5f0`，实机修复 `e4b7684`，审查修复 `872538d` / `b86df2d`）已通过本地 squash merge 合入 `main`（提交 `a3152f2`）；`cargo fmt`/`clippy`/`cargo test --workspace`/`wasm32`/`ext/lyrel-native` fmt & clippy & test/`nsh check`/`nsh build`/`nsh package --target web`（17.5 MB）均 exit `0`（全量 `nsh test` `371/374`，3 个并发时序抖动用例单独复跑全部通过：`terminal_pane_e2e` 2/2、`rich_composer_e2e` 4/4；审查修复后定向回归 30/30、`slice6_ticket04_schedules_e2e` 6/6、`redaction_tests` 1/1 通过），Windows 11 实机 `nsh test --target windows src/automation/slice6_visual_capture.test.tsx` 5/5 通过且 14 张 PNG（含 WebView2 双隔离分区加载 `/healthz` `navOk:2` 及 `javascript:alert(1)` 拦截）已高分复核并更新 [DESIGN.md](../../../DESIGN.md)；上游 NSH `0.11.0` 约束见 [upstream-nsh-011-notes.md](../../slice-6-in-app-browser-and-automation/upstream-nsh-011-notes.md)。局部待续项（`BrowserAutomationDispatcher` 22 命令自动接线与 Workspace Scripts 原始日志快照 RPC）及未测平台（`macOS WKWebView`、`Linux WebKitGTK`、`iOS`/`Android` 真机、实时 Web 浏览器视觉、公网站点/OAuth IdP）均已如实标注。相关临时分支、worktree 与会话中间冗余文件已清理；未推送远端、未开 PR。

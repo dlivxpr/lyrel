@@ -249,9 +249,9 @@ nsh package --target web
 - **安全与脱敏红线**：浏览器 Cookie、OAuth 凭证、SOCKS5/隧道认证信息、网页敏感正文与 **Schedule**/**Workflow** 机密参数严禁写入日志、诊断或错误详情；guest 页面零宿主特权访问；`network-tunnel` 持续执行 DNS 后 SSRF/IMDSv2 阻断与 `4401` 实时吊销；`file-transfer` 边界持续硬拒 `$LYREL_HOME` 内部密钥与 `client-keypair.json*`。
 - **Slice 0–5 回归保护**：保留 UI Gallery 调试入口及 Slice 0–5 全部既有协议、加密、工作流、**Daemon**、**Terminal worker**、代码工作流、安全远连、外部 MCP、内置隧道与 **Usage** 测试，确保 Slice 6 零回归。
 
-## Closure Summary (Local Integration Branch `feat/slice-6-in-app-browser-and-automation`)
+## Closure Summary (Squash-Merged into Local `main` as `a3152f2`)
 
-- **状态**：全部 12 张票据已在本地集成分支 `feat/slice-6-in-app-browser-and-automation` 完成实现、双轴 `code-review`、修复合并与结项（未推送远端、未开 PR、未合入 `main`）。
+- **状态**：全部 12 张票据已在原集成分支 `feat/slice-6-in-app-browser-and-automation`（`15fc5f0`）完成实现、双轴 `code-review`、修复合并与结项，并已通过本地 squash merge 合入 `main`（提交 `a3152f2`）；临时分支、worktree 与会话中间冗余文件已清理（未推送远端、未开 PR）。
 - **稳定修复**：`9ba9575`（`hostsMirror` 去重防止关闭打开中的 `Select` popup）、`e4b7684`（Browser Profile Popover 选中对比度 + Windows WebView2 宿主 `HWND` / DirectComposition `outer`/`inner` `SetTransform2`/`SetClip2` + `generation` 保护热切换 + `probe-only` 防孤儿 daemon）、`872538d`（双轴审查修复：OAuth popup 守卫、`keypress` `modifiers`+`keyUp`、`browser_profiles` symlink/canonical 防护、`browser_proxy::is_active`、`schedules` 日志脱敏、`BrowserTabPane` `keymap` 解绑/Web fallback 响应性/错误与 `userinfo@` 脱敏/实时清理通知、`WorkflowGateCard` label、`AppShell` `isRemoteHostUrl` / `browser:` 面板编码 / `DockWorkflowsPanel` 生命周期）。
 - **验证证据**：
   - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo check -p lyrel-protocol -p lyrel-crypto -p lyrel-workflows --target wasm32-unknown-unknown`、`ext/lyrel-native` fmt/clippy/test、`nsh check`、`nsh build`、`nsh package --target web`（17.5 MB）均 exit `0`。
