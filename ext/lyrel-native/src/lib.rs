@@ -5,6 +5,7 @@
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
+pub mod audio_engine;
 pub mod browser_profiles;
 pub mod browser_proxy;
 pub mod browser_rpc;
@@ -16,6 +17,7 @@ pub mod error;
 pub mod file_transfer_client;
 pub mod git_fixture;
 pub mod host_runtime;
+pub mod keep_awake;
 pub mod keepalive;
 pub mod protocol_dto;
 pub mod qr_codec;
@@ -27,12 +29,17 @@ pub mod slice3_dto;
 pub mod slice4_dto;
 pub mod slice5_dto;
 pub mod slice6_dto;
+pub mod slice7_dto;
 pub mod ssh_tunnel;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
 pub mod timeline_reducer;
 pub mod transport;
+pub mod voice_bridge;
 
+pub use audio_engine::{
+    AudioDeviceDto, AudioEngine, AudioEngineStatusDto, AudioLevelDto, AudioProcessingConfigDto,
+};
 pub use crypto_dto::{CryptoContract, ProtectedRecordConstantsDto};
 pub use desktop_daemon::{
     DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, StartManagedDaemonInputDto,
@@ -48,6 +55,7 @@ pub use host_runtime::{
     HostSummaryDto, HostTransportKind, MergedWorkspaceLabelDto, RemoveHostResultDto,
     ResumeProbeResultDto, RuntimeEventDto, UpdateHostInputDto,
 };
+pub use keep_awake::KeepAwake;
 pub use protocol_dto::{
     CloseCodeInfoDto, NegotiatedCapabilitiesDto, ProtocolContract, ProtocolHelloRejectionMode,
     ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
@@ -109,6 +117,12 @@ pub use slice6_dto::{
     WorkflowRunSummaryDto, WorkflowStepAttemptDto, WorkflowTriggerInputDto,
     WorkflowTriggerResultDto, WorkflowValidator, WorkflowYamlValidationDto,
 };
+pub use slice7_dto::{
+    DictationChunkResultDto, DictationStartInputDto, DictationStateDto,
+    LocalSpeechModelActionResultDto, LocalSpeechModelDto, LocalSpeechModelsListResultDto,
+    SpeechConfigDto, SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto,
+    VoiceSessionStateDto, VoiceSpeechEventDto,
+};
 pub use svg_sanitize::SvgIcon;
 pub use terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
@@ -141,9 +155,11 @@ fn native(registry: &mut Registry) {
         .module::<SecureStore>()
         .module::<TestGitFixture>()
         .module::<WorkflowValidator>()
+        .module::<KeepAwake>()
         .class::<Counter>()
         .class::<HostApi>()
-        .class::<TimelineReducer>();
+        .class::<TimelineReducer>()
+        .class::<AudioEngine>();
 }
 
 // A component: `<Badge label="…" onPress={…} />`. The function's doc comment

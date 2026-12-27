@@ -53,6 +53,10 @@ pub const COMPAT_REGISTRY: &[CompatEntry] = &[
         remove_after: "2027-01-17",
     },
     CompatEntry {
+        marker: "speechSettings",
+        remove_after: "2027-04-18",
+    },
+    CompatEntry {
         marker: "legacyExternalMcpPath",
         remove_after: "2027-06-14",
     },

@@ -21,7 +21,7 @@ use crate::agent_queue::{AgentMessageQueueStore, EnqueueMessageInput, QueueError
 use crate::agent_timeline::{
     AgentTimelineBackend, ChildScopeDescriptor, ForkCursorBoundary, SqliteTimelineBackend,
     TimelineAppendInput, TimelineError, TimelineFetchOptions, TimelineFetchPage,
-    TimelineRetirement, TimelineScope, select_fork_context_rows,
+    TimelineRetirement, TimelineRow, TimelineScope, select_fork_context_rows,
 };
 use crate::agent_types::{
     AgentPersistenceHandle, AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession,
@@ -390,6 +390,41 @@ impl AgentManager {
 
     pub fn timeline(&self) -> &Arc<dyn AgentTimelineBackend> {
         &self.timeline
+    }
+
+    /// Appends a timeline item directly to `agent_id`'s root scope and broadcasts it via `AgentStream`.
+    ///
+    /// Used by Realtime Voice to keep user transcriptions and assistant replies bidirectionally
+    /// synchronized with the target **Agent session** Timeline.
+    pub fn append_timeline_item(
+        &self,
+        agent_id: &str,
+        provider: &str,
+        item: Value,
+        turn_id: Option<String>,
+        turn_trigger: bool,
+        client_message_id: Option<String>,
+    ) -> Result<TimelineRow, AgentManagerError> {
+        let row = self.timeline.append(
+            &TimelineScope::root(agent_id),
+            TimelineAppendInput {
+                provider: provider.to_owned(),
+                item,
+                turn_id,
+                turn_trigger,
+                identity: None,
+                client_message_id,
+                timestamp: now_iso(),
+            },
+        )?;
+        self.emit(AgentManagerEvent::AgentStream {
+            agent_id: agent_id.to_owned(),
+            payload: json!({
+                "kind": "timeline_item",
+                "row": row,
+            }),
+        });
+        Ok(row)
     }
 
     pub fn queues(&self) -> &Arc<AgentMessageQueueStore> {

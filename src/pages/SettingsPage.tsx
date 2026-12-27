@@ -14,6 +14,7 @@ import { DevicesGovernanceSection } from "../devices";
 import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { UsageSettingsSection } from "../usage";
+import { SpeechSettingsSection } from "../voice";
 import {
   Button,
   Field,
@@ -276,6 +277,8 @@ export function SettingsPage(): JSX.Element {
         <ProvidersSettingsSection />
 
         <UsageSettingsSection />
+
+        <SpeechSettingsSection />
 
         <BrowserDataSettingsSection />
 

@@ -40,6 +40,8 @@ pub struct HostServerFeaturesDto {
     pub workspace_script_management: bool,
     /// Whether the host supports public tunnels for workspace services (`workspaceScriptTunnels`).
     pub workspace_script_tunnels: bool,
+    /// Whether the host supports speech/voice settings (`speechSettings`, `COMPAT(speechSettings)`).
+    pub speech_settings: bool,
 }
 
 /// Parses `server_info.features` JSON into [`HostServerFeaturesDto`].
@@ -56,6 +58,7 @@ pub fn parse_server_features(server_info: &Value) -> HostServerFeaturesDto {
         provider_usage_list: flag("providerUsageList"),
         workspace_script_management: flag("workspaceScriptManagement"),
         workspace_script_tunnels: flag("workspaceScriptTunnels"),
+        speech_settings: flag("speechSettings"),
     }
 }
 

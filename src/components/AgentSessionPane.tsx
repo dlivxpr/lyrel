@@ -1,4 +1,4 @@
-import { batch, cleanup, effect, List, Scroll, signal, Text, View, type JSX, type ListRef } from "nsh";
+import { batch, cleanup, effect, List, platform, Scroll, signal, Text, View, type JSX, type ListRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -8,6 +8,8 @@ import {
   type TimelineItemDto,
 } from "lyrel-native";
 import { COMMAND_IDS, commandBus, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
+import { pushMobileSheetTab } from "../store";
+import { createHostApiVoiceAdapter, voiceSessionStore } from "../voice";
 import {
   extractRetractedSteerTexts,
   filterVisibleSubagents,
@@ -821,6 +823,9 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           if (evt.kind === "disconnected") {
             connected.set(false);
             statusBanner.set(t("timeline.reconnecting"));
+            if (voiceSessionStore.hostId() === hostId) {
+              void voiceSessionStore.handleHostDisconnect();
+            }
           } else if (evt.kind === "connected" || evt.kind === "subscriptionsRestored") {
             connected.set(true);
             statusBanner.set(t("timeline.resyncComplete"));
@@ -924,6 +929,45 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           ) : null}
         </View>
         <View class="flex-row items-center gap-1">
+          {props.readOnly ? null : (
+            <IconButton
+              testID="agent-session-voice-btn"
+              icon="audio-lines"
+              size="sm"
+              variant="ghost"
+              selected={
+                voiceSessionStore.panelOpen() &&
+                voiceSessionStore.agentId() === props.agentId
+              }
+              accessibilityLabel={t("voice.realtime.entryA11y")}
+              onPress={() => {
+                let adapter: ReturnType<typeof createHostApiVoiceAdapter> | null = null;
+                try {
+                  const voiceApi = HostRuntime.getApi(props.hostId);
+                  adapter = createHostApiVoiceAdapter(voiceApi, { owned: true });
+                } catch {
+                  adapter = null;
+                }
+                if (!platform.desktop) {
+                  pushMobileSheetTab({
+                    id: "realtime-voice",
+                    target: {
+                      kind: "custom",
+                      key: "realtime-voice",
+                      title: t("voice.realtime.sheetTitle"),
+                    },
+                    detents: ["medium", "large"],
+                  });
+                }
+                void voiceSessionStore.openPanel({
+                  hostId: props.hostId,
+                  agentId: props.agentId,
+                  adapter,
+                  autoStart: Boolean(adapter),
+                });
+              }}
+            />
+          )}
           <IconButton
             testID="agent-session-find-btn"
             icon="search"

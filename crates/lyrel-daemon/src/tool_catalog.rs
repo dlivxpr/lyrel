@@ -1015,7 +1015,18 @@ fn tool_def(
 
 fn default_tool_definitions() -> Vec<ToolDefinition> {
     let mut defs = vec![
-        // Voice group
+        // Voice group (internal `speak` for hidden voice background agents; hard-excluded from external /mcp)
+        tool_def(
+            "speak",
+            ToolGroup::Voice,
+            "Speak a message aloud through the active Realtime Voice session.",
+            json!({
+                "type": "object",
+                "properties": { "text": { "type": "string" } },
+                "required": ["text"]
+            }),
+            true,
+        ),
         tool_def(
             "voice_speak",
             ToolGroup::Voice,

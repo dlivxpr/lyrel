@@ -19,6 +19,8 @@
     },
     "clipboard": true,
     "picker": true,
+    "speech": true,
+    "audio": true,
     "openUrl": { "schemes": ["https", "http"] },
     "windows": true,
     "application": true

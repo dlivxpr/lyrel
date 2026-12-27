@@ -864,6 +864,28 @@ pub struct ServerFeatures {
     pub extra: BTreeMap<String, Value>,
 }
 
+/// Voice and dictation runtime capabilities advertised inside `server_info.capabilities.voice`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceCapabilities {
+    /// Whether dictation streaming is available on this daemon.
+    pub dictation: bool,
+    /// Whether realtime voice mode is available on this daemon.
+    pub voice: bool,
+}
+
+/// Top-level `server_info.capabilities` object advertised during handshake.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerCapabilities {
+    /// Optional voice and dictation availability flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<VoiceCapabilities>,
+    /// Forward-compatible unknown server capability keys preserved verbatim.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 /// Physical source socket identifier bound to a negotiated session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceSocketId(pub u64);

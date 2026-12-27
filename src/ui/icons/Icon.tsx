@@ -4,6 +4,7 @@ import alertCircle from "./assets/lucide/alert-circle.svg";
 import alertTriangle from "./assets/lucide/alert-triangle.svg";
 import arrowDown from "./assets/lucide/arrow-down.svg";
 import arrowUp from "./assets/lucide/arrow-up.svg";
+import audioLines from "./assets/lucide/audio-lines.svg";
 import checkCircle from "./assets/lucide/check-circle.svg";
 import check from "./assets/lucide/check.svg";
 import chevronDown from "./assets/lucide/chevron-down.svg";
@@ -12,6 +13,7 @@ import chevronRight from "./assets/lucide/chevron-right.svg";
 import chevronUp from "./assets/lucide/chevron-up.svg";
 import command from "./assets/lucide/command.svg";
 import copy from "./assets/lucide/copy.svg";
+import download from "./assets/lucide/download.svg";
 import externalLink from "./assets/lucide/external-link.svg";
 import eyeOff from "./assets/lucide/eye-off.svg";
 import eye from "./assets/lucide/eye.svg";
@@ -21,17 +23,23 @@ import gitBranch from "./assets/lucide/git-branch.svg";
 import globe from "./assets/lucide/globe.svg";
 import info from "./assets/lucide/info.svg";
 import loader from "./assets/lucide/loader.svg";
+import micOff from "./assets/lucide/mic-off.svg";
+import mic from "./assets/lucide/mic.svg";
 import minus from "./assets/lucide/minus.svg";
 import moon from "./assets/lucide/moon.svg";
 import moreHorizontal from "./assets/lucide/more-horizontal.svg";
+import phoneOff from "./assets/lucide/phone-off.svg";
 import plus from "./assets/lucide/plus.svg";
 import rotateCw from "./assets/lucide/rotate-cw.svg";
 import search from "./assets/lucide/search.svg";
 import settings from "./assets/lucide/settings.svg";
 import sparkles from "./assets/lucide/sparkles.svg";
+import square from "./assets/lucide/square.svg";
 import sun from "./assets/lucide/sun.svg";
 import terminal from "./assets/lucide/terminal.svg";
 import trash from "./assets/lucide/trash.svg";
+import volume2 from "./assets/lucide/volume-2.svg";
+import volumeX from "./assets/lucide/volume-x.svg";
 import x from "./assets/lucide/x.svg";
 
 /** Static Lucide icon registry (single icon family across all GUI surfaces). */
@@ -47,6 +55,7 @@ export const LUCIDE_ICONS = {
   "rotate-cw": rotateCw,
   minus,
   settings,
+  square,
   sun,
   moon,
   globe,
@@ -59,8 +68,11 @@ export const LUCIDE_ICONS = {
   terminal,
   "git-branch": gitBranch,
   loader,
+  mic,
+  "mic-off": micOff,
   "more-horizontal": moreHorizontal,
   copy,
+  download,
   trash,
   "external-link": externalLink,
   eye,
@@ -69,6 +81,10 @@ export const LUCIDE_ICONS = {
   command,
   "arrow-up": arrowUp,
   "arrow-down": arrowDown,
+  "audio-lines": audioLines,
+  "volume-2": volume2,
+  "volume-x": volumeX,
+  "phone-off": phoneOff,
 } satisfies Record<string, ImageAsset>;
 
 /** Supported single-family Lucide icon names. */

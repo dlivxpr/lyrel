@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", target_os = "macos", target_os = "linux")))'.dependencies]
+cpal = "0.18"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "=0.11.0", default-features = false, features = ["webview"] }
 webview2-com = "0.39"
@@ -38,6 +41,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_DirectComposition",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }

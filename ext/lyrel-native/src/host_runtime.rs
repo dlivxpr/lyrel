@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 
+use crate::audio_engine::PCM_FORMAT_MIME;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::browser_profiles::BrowserProfileStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -25,6 +26,7 @@ use crate::error::connection_lost_error;
 #[cfg(target_arch = "wasm32")]
 use crate::error::feature_unavailable_error;
 use crate::error::{CODE_INVALID_ARGUMENT, coded_error};
+use crate::keep_awake::shared_keep_awake;
 use crate::qr_codec::{ParsedPairingLinkDto, parse_pairing_link_dto};
 use crate::replica_cache::{CachedWorkspaceLabel, ReplicaCache};
 use crate::secure_store::shared_secure_store;
@@ -109,6 +111,15 @@ use crate::slice6_dto::{
 use crate::slice6_dto::{
     parse_browser_automation_execute_event, parse_script_status_update, parse_workflow_run_update,
 };
+use crate::slice7_dto::{
+    DictationChunkResultDto, DictationStartInputDto, DictationStateDto,
+    LocalSpeechModelActionResultDto, LocalSpeechModelsListResultDto, SpeechConfigDto,
+    SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto, VoiceSessionStateDto,
+    VoiceSpeechEventDto, build_set_speech_config_request, parse_local_speech_model_action_response,
+    parse_local_speech_models_list_response, parse_set_voice_mode_response,
+    parse_speech_config_from_daemon_config, parse_voice_capabilities, parse_voice_speech_event,
+    voice_runtime_event_kind,
+};
 use crate::terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
     TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
@@ -120,6 +131,7 @@ use crate::timeline_reducer::{
     TimelineBatchDto, TimelineReducerCore,
 };
 use crate::transport::{TransportKind, validate_transport_slot};
+use crate::voice_bridge::VoiceBridge;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -219,6 +231,8 @@ pub struct HostSummaryDto {
     pub keeps_host_password: bool,
     /// Negotiated Slice 5 capability flags learned from `server_info.features` on admission.
     pub server_features: Option<HostServerFeaturesDto>,
+    /// Negotiated Slice 7 voice capabilities learned from `server_info.capabilities.voice`.
+    pub voice_capabilities: Option<VoiceCapabilitiesDto>,
 }
 
 /// Reactive wrapper stored inside `nsh_core::global::<HostListSnapshot>()`.
@@ -319,6 +333,7 @@ type DiffListenerEntry = (String, String, Callback<DiffStreamEventDto>);
 type BrowserAutomationListenerEntry = (String, Callback<BrowserAutomationEventDto>);
 type ScriptStatusListenerEntry = (String, String, Callback<ScriptStatusUpdateDto>);
 type WorkflowRunListenerEntry = (String, Callback<WorkflowRunSummaryDto>);
+type VoiceSpeechListenerEntry = (String, Callback<VoiceSpeechEventDto>);
 
 thread_local! {
     static ENGINE_EVENT_LISTENERS: RefCell<HashMap<u64, Callback<RuntimeEventDto>>> =
@@ -336,6 +351,8 @@ thread_local! {
     static ENGINE_SCRIPT_STATUS_LISTENERS: RefCell<HashMap<u64, ScriptStatusListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_WORKFLOW_RUN_LISTENERS: RefCell<HashMap<u64, WorkflowRunListenerEntry>> =
+        RefCell::new(HashMap::new());
+    static ENGINE_VOICE_SPEECH_LISTENERS: RefCell<HashMap<u64, VoiceSpeechListenerEntry>> =
         RefCell::new(HashMap::new());
     static ENGINE_PUMP_STARTED: RefCell<bool> = const { RefCell::new(false) };
     static ENGINE_MAILBOX_ID: RefCell<Option<u64>> = const { RefCell::new(None) };
@@ -388,6 +405,8 @@ enum PendingEngineDispatch {
         host_id: String,
         run: WorkflowRunSummaryDto,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    VoiceSpeechEvent(VoiceSpeechEventDto),
     SnapshotDirty,
 }
 
@@ -447,7 +466,8 @@ fn maybe_prune_thread_mailbox() {
         && ENGINE_DIFF_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_BROWSER_AUTOMATION_LISTENERS.with(|m| m.borrow().is_empty())
         && ENGINE_SCRIPT_STATUS_LISTENERS.with(|m| m.borrow().is_empty())
-        && ENGINE_WORKFLOW_RUN_LISTENERS.with(|m| m.borrow().is_empty());
+        && ENGINE_WORKFLOW_RUN_LISTENERS.with(|m| m.borrow().is_empty())
+        && ENGINE_VOICE_SPEECH_LISTENERS.with(|m| m.borrow().is_empty());
     if !all_empty {
         return;
     }
@@ -560,6 +580,16 @@ fn drain_pending_engine_dispatches() {
                     }
                 });
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            PendingEngineDispatch::VoiceSpeechEvent(ev) => {
+                ENGINE_VOICE_SPEECH_LISTENERS.with(|map| {
+                    for (sub_host, cb) in map.borrow().values() {
+                        if sub_host == &ev.host_id {
+                            cb.post(ev.clone());
+                        }
+                    }
+                });
+            }
             PendingEngineDispatch::SnapshotDirty => {
                 snapshot_dirty = true;
             }
@@ -632,6 +662,7 @@ struct RuntimeCore {
     timeline_reducer_refs: Mutex<HashMap<(String, String), usize>>,
     diff_mux: Mutex<DirSubscriptionMux>,
     fs_mux: Mutex<DirSubscriptionMux>,
+    voice: VoiceBridge,
     #[cfg(not(target_arch = "wasm32"))]
     browser_profiles: OnceLock<BrowserProfileStore>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -651,6 +682,7 @@ impl RuntimeCore {
             timeline_reducer_refs: Mutex::new(HashMap::new()),
             diff_mux: Mutex::new(DirSubscriptionMux::new()),
             fs_mux: Mutex::new(DirSubscriptionMux::new()),
+            voice: VoiceBridge::with_shared_keep_awake(shared_keep_awake()),
             #[cfg(not(target_arch = "wasm32"))]
             browser_profiles: OnceLock::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -800,6 +832,11 @@ impl RuntimeCore {
             host_id: host_id.to_owned(),
             run,
         });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn emit_voice_speech_event(&self, ev: VoiceSpeechEventDto) {
+        enqueue_dispatch_all(PendingEngineDispatch::VoiceSpeechEvent(ev));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -983,6 +1020,7 @@ impl HostRuntime {
                 .unwrap_or(false),
             keeps_host_password: shared_secure_store().keeps_host_password(),
             server_features: None,
+            voice_capabilities: None,
         };
 
         {
@@ -1132,6 +1170,7 @@ impl HostRuntime {
         let _ = removed_entry;
         rt.clear_dir_muxes(&host_id);
         rt.close_browser_proxy_for_host(&host_id);
+        rt.voice.cleanup_on_disconnect(&host_id);
         let _ = rt.cache.delete_host(&host_id);
         rt.publish_snapshot();
         rt.emit_event("hostRemoved", &host_id, None);
@@ -1229,6 +1268,7 @@ impl HostRuntime {
         let _ = maybe_tunnel;
         rt.clear_dir_muxes(&host_id);
         rt.close_browser_proxy_for_host(&host_id);
+        rt.voice.cleanup_on_disconnect(&host_id);
         rt.publish_snapshot();
         rt.emit_event("disconnected", &host_id, Some("user_disconnect".to_owned()));
         drain_pending_engine_dispatches();
@@ -1506,6 +1546,7 @@ impl HostRuntime {
                                     .unwrap_or(false),
                                 keeps_host_password: shared_secure_store().keeps_host_password(),
                                 server_features: None,
+                                voice_capabilities: None,
                             },
                             conn: None,
                             ssh_tunnel: None,
@@ -1769,6 +1810,7 @@ async fn finish_connected_host(
         entry.summary.server_id = Some(info.server_id);
         entry.summary.subscription_ownership = Some(info.subscription_ownership);
         entry.summary.server_features = Some(parse_server_features(&info.server_info));
+        entry.summary.voice_capabilities = parse_voice_capabilities(&info.server_info);
         entry.summary.last_error = None;
         (entry.summary.clone(), entry.conn_gen, old)
     };
@@ -1979,6 +2021,19 @@ async fn finish_connected_host(
                             _ => {}
                         }
                     }
+                    if let Some(voice_evt) = parse_voice_speech_event(&fwd_host_id, &val) {
+                        // Update Rust-owned dictation/voice state and flush local TTS playback
+                        // queue immediately on barge-in (`interrupted`) BEFORE notifying TSX.
+                        fwd_rt.voice.on_inbound_event(&fwd_host_id, msg_type, &val);
+                        if let Some(kind) = voice_runtime_event_kind(msg_type) {
+                            fwd_rt.emit_event(
+                                kind,
+                                &fwd_host_id,
+                                Some(voice_evt.payload_json.clone()),
+                            );
+                        }
+                        fwd_rt.emit_voice_speech_event(voice_evt);
+                    }
                     fwd_rt.notify_subscribers(&fwd_host_id, val.clone());
                     fwd_rt.emit_event(
                         "notification",
@@ -2009,6 +2064,7 @@ async fn finish_connected_host(
                     if is_current {
                         fwd_rt.clear_dir_muxes(&fwd_host_id);
                         fwd_rt.close_browser_proxy_for_host(&fwd_host_id);
+                        fwd_rt.voice.cleanup_on_disconnect(&fwd_host_id);
                         fwd_rt.emit_event("disconnected", &fwd_host_id, Some(reason));
                     }
                     break;
@@ -6615,6 +6671,417 @@ impl HostApi {
         }))
     }
 
+    // -------------------------------------------------------------------------
+    // Slice 7: Dictation, Realtime Voice, Speech Config, Local Models & Meter
+    // -------------------------------------------------------------------------
+
+    /// Returns voice capabilities learned from `server_info.capabilities.voice` on admission.
+    #[getter]
+    pub fn voice_capabilities(&self) -> VoiceCapabilitiesDto {
+        core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.host_id)
+            .and_then(|e| e.summary.voice_capabilities.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reads secret-redacted effective speech settings via `get_daemon_config_request`.
+    pub async fn get_speech_config(this: Instance<Self>) -> Result<SpeechConfigDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "get_daemon_config_request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        Ok(parse_speech_config_from_daemon_config(&resp))
+    }
+
+    /// Updates speech settings via `set_daemon_config_request` and returns the redacted snapshot.
+    ///
+    /// Set `clearOpenaiApiKey: true` to transmit explicit JSON `null` clearing `speech.openai.apiKey`.
+    pub async fn update_speech_config(
+        this: Instance<Self>,
+        patch: SpeechConfigPatchInputDto,
+    ) -> Result<SpeechConfigDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let msg = build_set_speech_config_request(&patch)?;
+        let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
+        Ok(parse_speech_config_from_daemon_config(&resp))
+    }
+
+    /// Lists local `sherpa-onnx` speech models (`speech.local_models.list.request`).
+    pub async fn list_local_speech_models(
+        this: Instance<Self>,
+    ) -> Result<LocalSpeechModelsListResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let resp = send_host_rpc(
+            &host_id,
+            json!({ "type": "speech.local_models.list.request" }),
+            true,
+            10_000,
+        )
+        .await?;
+        parse_local_speech_models_list_response(&resp)
+    }
+
+    /// Downloads a local speech model by catalog ID (`speech.local_models.download.request`).
+    pub async fn download_local_speech_model(
+        this: Instance<Self>,
+        model_id: String,
+    ) -> Result<LocalSpeechModelActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "modelId must not be empty",
+                false,
+            ));
+        }
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "speech.local_models.download.request",
+                "modelId": trimmed,
+            }),
+            false,
+            120_000,
+        )
+        .await?;
+        parse_local_speech_model_action_response(&resp)
+    }
+
+    /// Deletes a local speech model by catalog ID (`speech.local_models.delete.request`).
+    pub async fn delete_local_speech_model(
+        this: Instance<Self>,
+        model_id: String,
+    ) -> Result<LocalSpeechModelActionResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "modelId must not be empty",
+                false,
+            ));
+        }
+        let resp = send_host_rpc(
+            &host_id,
+            json!({
+                "type": "speech.local_models.delete.request",
+                "modelId": trimmed,
+            }),
+            false,
+            30_000,
+        )
+        .await?;
+        parse_local_speech_model_action_response(&resp)
+    }
+
+    /// Starts a streaming dictation session (`dictation_stream_start`) and acquires `KeepAwake`.
+    pub async fn start_dictation(
+        this: Instance<Self>,
+        input: DictationStartInputDto,
+    ) -> Result<DictationStateDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let dictation_id = input
+            .dictation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let n = core().next_id.fetch_add(1, Ordering::Relaxed);
+                format!("dict_{n}")
+            });
+        let state = core()
+            .voice
+            .begin_dictation(&host_id, dictation_id.clone(), &input);
+        let mut msg = json!({
+            "type": "dictation_stream_start",
+            "dictationId": dictation_id,
+            "format": PCM_FORMAT_MIME,
+        });
+        if let Some(prompt) = input
+            .transcription_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            msg["transcriptionPrompt"] = Value::String(prompt.to_owned());
+        }
+        if let Err(err) = send_host_notification(&host_id, msg) {
+            core().voice.abort_dictation_start(&host_id, &err);
+            return Err(err);
+        }
+        Ok(state)
+    }
+
+    /// Resamples a base64 PCM16LE dictation chunk to 16 kHz mono, updates the native level
+    /// meter, and transmits `dictation_stream_chunk` with a monotonic `seq`.
+    pub async fn send_dictation_pcm_base64(
+        this: Instance<Self>,
+        pcm16le_base64: String,
+        source_rate_hz: Option<u32>,
+    ) -> Result<DictationChunkResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let (dictation_id, seq, chunk) =
+            core()
+                .voice
+                .prepare_dictation_chunk(&host_id, &pcm16le_base64, source_rate_hz)?;
+        let msg = json!({
+            "type": "dictation_stream_chunk",
+            "dictationId": dictation_id,
+            "seq": seq,
+            "audio": chunk.pcm16le_base64,
+            "format": chunk.format,
+        });
+        send_host_notification(&host_id, msg)?;
+        Ok(DictationChunkResultDto {
+            dictation_id,
+            seq,
+            bytes_sent: chunk.byte_len,
+            format: chunk.format.to_owned(),
+            level_rms: chunk.level_rms,
+        })
+    }
+
+    /// Finishes the active dictation stream (`dictation_stream_finish`) and returns updated state.
+    ///
+    /// If zero chunks were sent, cancels cleanly and releases `KeepAwake` immediately so the
+    /// daemon does not stall waiting for chunk `0`.
+    pub async fn finish_dictation(this: Instance<Self>) -> Result<DictationStateDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let (dictation_id, next_seq) = core().voice.mark_dictation_finishing(&host_id)?;
+        if next_seq == 0 {
+            let _ = core().voice.cancel_dictation_local(&host_id);
+            let _ = send_host_notification(
+                &host_id,
+                json!({
+                    "type": "dictation_stream_cancel",
+                    "dictationId": dictation_id,
+                }),
+            );
+            return Ok(core().voice.dictation_state(&host_id));
+        }
+        let final_seq = next_seq.saturating_sub(1);
+        send_host_notification(
+            &host_id,
+            json!({
+                "type": "dictation_stream_finish",
+                "dictationId": dictation_id,
+                "finalSeq": final_seq,
+            }),
+        )?;
+        Ok(core().voice.dictation_state(&host_id))
+    }
+
+    /// Cancels the active dictation stream (`dictation_stream_cancel`), clears buffers, and
+    /// releases its `KeepAwake` lease.
+    pub async fn cancel_dictation(this: Instance<Self>) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        if let Some(dictation_id) = core().voice.cancel_dictation_local(&host_id) {
+            let _ = send_host_notification(
+                &host_id,
+                json!({
+                    "type": "dictation_stream_cancel",
+                    "dictationId": dictation_id,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only snapshot of the Rust-owned dictation stream state.
+    pub fn dictation_state(&self) -> DictationStateDto {
+        core().voice.dictation_state(&self.host_id)
+    }
+
+    /// Enables or disables Realtime Voice mode (`set_voice_mode`).
+    ///
+    /// On `enabled: true` success, acquires a `KeepAwake` lease. On `enabled: false` or error,
+    /// clears playback buffers and releases `KeepAwake`.
+    pub async fn set_voice_mode(
+        this: Instance<Self>,
+        enabled: bool,
+        agent_id: Option<String>,
+        use_synthetic: Option<bool>,
+    ) -> Result<VoiceModeResultDto, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "set_voice_mode",
+            "enabled": enabled,
+        });
+        if let Some(aid) = agent_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            msg["agentId"] = Value::String(aid.to_owned());
+        }
+        match send_host_rpc(&host_id, msg, false, 15_000).await {
+            Ok(resp) => {
+                let parsed = parse_set_voice_mode_response(&resp)?;
+                core()
+                    .voice
+                    .apply_voice_mode_result(&host_id, &parsed, use_synthetic);
+                Ok(parsed)
+            }
+            Err(err) => {
+                if !enabled {
+                    core().voice.suspend_local(&host_id, Some("disable_error"));
+                } else {
+                    let failed = VoiceModeResultDto {
+                        enabled: false,
+                        request_id: None,
+                        agent_id,
+                        error_code: None,
+                        error: Some(err.clone()),
+                    };
+                    core()
+                        .voice
+                        .apply_voice_mode_result(&host_id, &failed, use_synthetic);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Resamples and transmits a Realtime Voice PCM16LE base64 chunk (`voice_audio_chunk`).
+    ///
+    /// Silently drops the chunk without sending when muted.
+    pub async fn send_voice_pcm_base64(
+        this: Instance<Self>,
+        pcm16le_base64: String,
+        source_rate_hz: Option<u32>,
+        is_last: Option<bool>,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let Some(chunk) =
+            core()
+                .voice
+                .prepare_voice_chunk(&host_id, &pcm16le_base64, source_rate_hz)?
+        else {
+            return Ok(());
+        };
+        let msg = json!({
+            "type": "voice_audio_chunk",
+            "audio": chunk.pcm16le_base64,
+            "format": chunk.format,
+            "isLast": is_last.unwrap_or(false),
+        });
+        send_host_notification(&host_id, msg)
+    }
+
+    /// Mutes or unmutes outbound microphone capture for the active Realtime Voice session.
+    pub fn set_voice_muted(&self, muted: bool) {
+        core().voice.set_voice_muted(&self.host_id, muted);
+    }
+
+    /// Aborts the current Realtime Voice assistant turn (`abort_request`) and IMMEDIATELY
+    /// flushes the local TTS playback queue.
+    pub async fn abort_voice_turn(this: Instance<Self>) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        core()
+            .voice
+            .flush_voice_playback(&host_id, Some("interrupted"));
+        send_host_notification(&host_id, json!({ "type": "abort_request" }))
+    }
+
+    /// Acknowledges playback completion of an `audio_output` item (`audio_played`).
+    pub async fn ack_audio_played(this: Instance<Self>, id: String) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(coded_error(
+                CODE_INVALID_ARGUMENT,
+                "audio_played id must not be empty",
+                false,
+            ));
+        }
+        core().voice.ack_audio_played_local(&host_id, trimmed);
+        send_host_notification(&host_id, json!({ "type": "audio_played", "id": trimmed }))
+    }
+
+    /// Suspends active Realtime Voice and Dictation (e.g. background, lock screen, panel close):
+    /// flushes local playback queue, stops level metering, releases `KeepAwake`, and notifies the
+    /// daemon when still connected.
+    pub async fn suspend_voice_session(
+        this: Instance<Self>,
+        reason: Option<String>,
+    ) -> Result<(), String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let (was_voice_active, active_dictation_id) =
+            core().voice.suspend_local(&host_id, reason.as_deref());
+        if let Some(dictation_id) = active_dictation_id {
+            let _ = send_host_notification(
+                &host_id,
+                json!({
+                    "type": "dictation_stream_cancel",
+                    "dictationId": dictation_id,
+                }),
+            );
+        }
+        if was_voice_active {
+            let _ = send_host_notification(
+                &host_id,
+                json!({
+                    "type": "set_voice_mode",
+                    "enabled": false,
+                }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Returns a read-only snapshot of the Rust-owned Realtime Voice session state.
+    pub fn voice_session_state(&self) -> VoiceSessionStateDto {
+        core().voice.voice_session_state(&self.host_id)
+    }
+
+    /// Runs the native RMS level meter pump, pushing normalized levels (`0.0..=1.0`) directly
+    /// into an NSH `AnimatedValue` without per-frame TSX `signal.set()` calls.
+    pub async fn run_voice_level_meter(this: Instance<Self>, target: AnimatedRef) {
+        let host_id = this.with(|s| s.host_id.clone());
+        let (meter, stop) = core().voice.bind_level_meter(&host_id);
+        let mut last = -1.0_f32;
+        while !stop.load(Ordering::Relaxed) {
+            let rms = meter.rms();
+            if (rms - last).abs() > 0.002 {
+                target.set(rms);
+                last = rms;
+            }
+            timer(std::time::Duration::from_millis(16)).await;
+        }
+        target.set(0.0);
+        target.stop();
+    }
+
+    /// Detaches any bound native `AnimatedValue` voice level meter loop for this host.
+    pub fn unbind_voice_level_meter(&self) {
+        core().voice.unbind_level_meter(&self.host_id);
+    }
+
+    /// Subscribes to structured `VoiceSpeech` inbound events (`dictation_stream_*`,
+    /// `voice_input_state`, `transcription_result`, `assistant_chunk`, `audio_output`).
+    pub fn on_voice_speech_event(
+        &self,
+        #[args(event)] listener: Callback<VoiceSpeechEventDto>,
+    ) -> Result<Stop, String> {
+        let _ = current_thread_mailbox_id();
+        let id = core().next_id.fetch_add(1, Ordering::Relaxed);
+        let host_id = self.host_id.clone();
+        ENGINE_VOICE_SPEECH_LISTENERS.with(|map| {
+            map.borrow_mut().insert(id, (host_id, listener));
+        });
+        Ok(Stop::new(move || {
+            ENGINE_VOICE_SPEECH_LISTENERS.with(|map| {
+                map.borrow_mut().remove(&id);
+            });
+            maybe_prune_thread_mailbox();
+        }))
+    }
+
     /// Executes a raw session RPC with explicit idempotency and timeout control.
     pub async fn raw_rpc(
         this: Instance<Self>,
@@ -6698,6 +7165,22 @@ async fn send_host_rpc(
             })
             .await
             .map_err(|err| format!("RPC task join error: {err}"))?
+    }
+}
+
+fn send_host_notification(host_id: &str, message: Value) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (host_id, message);
+        Err(feature_unavailable_error(
+            "HostApi.notification",
+            "native WebSocket transport is unavailable in wasm32 native stub",
+        ))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let conn = core().get_conn(host_id)?;
+        conn.send_session_notification(message)
     }
 }
 

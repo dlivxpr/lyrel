@@ -22,6 +22,18 @@ fn main() {
             }
             return;
         }
+        if first == "--speech-worker" {
+            if let Err(msg) = lyrel_daemon::speech::local_worker::run_speech_worker_cli(&args[1..])
+            {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if first == "speech" {
+            let code = lyrel_daemon::speech::cli::run_speech_cli(&args[1..]);
+            std::process::exit(code);
+        }
     }
     if let Err(msg) = run(&args) {
         eprintln!("{msg}");
@@ -32,7 +44,7 @@ fn main() {
 fn run(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         return Err(
-            "Usage: lyrel-daemon <daemon|status|reload|stop|replace-desktop-managed|--hook|--launch|--serve> [options]"
+            "Usage: lyrel-daemon <daemon|status|reload|stop|replace-desktop-managed|speech|--hook|--launch|--serve|--speech-worker> [options]"
                 .to_owned(),
         );
     };

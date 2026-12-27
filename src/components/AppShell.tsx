@@ -78,6 +78,7 @@ import { BranchSwitcher, EditorPanel } from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
+import { DesktopRealtimeVoiceHost, voiceSessionStore } from "../voice";
 import {
   createHostApiWorkflowClient,
   createWorkflowStore,
@@ -659,6 +660,18 @@ export function openDesktopRouteWindow(
 export function AppShell(props: AppShellProps): JSX.Element {
   let dockRef: DockAreaRef | null = null;
   void hydrateUsagePrefs();
+  const disposeVoiceCallbacks = voiceSessionStore.setCallbacks({
+    onOpenSpeechSettings: () => {
+      void voiceSessionStore.closePanel("panel_closed");
+      navigate({ kind: "settings", section: "speech" });
+    },
+    onOpenTimeline: ({ hostId, agentId }) => {
+      if (!hostId || !agentId) return;
+      navigate({ kind: "agent", hostId, agentId });
+      dockRef?.addPanel(`agent:${hostId}:${agentId}`, "center");
+    },
+  });
+  cleanup(disposeVoiceCallbacks);
   const activeRoute = () => props.windowRoute ?? currentRoute();
   const addProjectOpen = shellAddProjectOpen;
   const newWorkspaceOpen = shellNewWorkspaceOpen;
@@ -1652,6 +1665,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
       <CommandCenter />
       <UsageModal />
+      <DesktopRealtimeVoiceHost />
 
       <AddProjectDialog
         open={addProjectOpen()}

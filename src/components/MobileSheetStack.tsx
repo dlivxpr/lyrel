@@ -15,6 +15,15 @@ import {
   Sheet,
   Surface,
 } from "../ui";
+import { RealtimeVoicePanel, voiceSessionStore } from "../voice";
+
+function isVoiceSheetEntry(entry: MobileSheetEntry): boolean {
+  return (
+    entry.kind === "sheetTab" &&
+    entry.target?.kind === "custom" &&
+    entry.target.key === "realtime-voice"
+  );
+}
 
 /**
  * Renders the single global mobile **Sheet** stack, supporting both regular
@@ -25,6 +34,19 @@ export function MobileSheetStack(): JSX.Element {
   const density = () => currentDensity();
 
   const renderEntryBody = (entry: MobileSheetEntry, index: number): JSX.Element => {
+    if (isVoiceSheetEntry(entry)) {
+      return (
+        <RealtimeVoicePanel
+          testID={`mobile-sheet-content-${entry.id}`}
+          store={voiceSessionStore}
+          variant="sheet"
+          onClose={() => {
+            closeMobileSheet(entry.id);
+            void voiceSessionStore.closePanel("sheet_closed");
+          }}
+        />
+      );
+    }
     const isTab = entry.kind === "sheetTab";
     return (
       <View
@@ -129,7 +151,11 @@ export function MobileSheetStack(): JSX.Element {
             side="bottom"
             detents={entry.detents}
             grabber
-            grabberAccessibilityLabel={t("mobile.sheet.grabberLabel")}
+            grabberAccessibilityLabel={
+              isVoiceSheetEntry(entry)
+                ? t("voice.realtime.sheetGrabberLabel")
+                : t("mobile.sheet.grabberLabel")
+            }
             closeOnEscape
             closeOnBackdropPress
             closeOnSwipe
@@ -138,6 +164,9 @@ export function MobileSheetStack(): JSX.Element {
             onOpenChange={({ open }) => {
               if (!open) {
                 closeMobileSheet(entry.id);
+                if (isVoiceSheetEntry(entry)) {
+                  void voiceSessionStore.closePanel("sheet_closed");
+                }
               }
             }}
           >

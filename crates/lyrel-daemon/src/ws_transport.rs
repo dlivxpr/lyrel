@@ -15,8 +15,9 @@ use lyrel_protocol::binary::file_transfer::{
 use lyrel_protocol::binary::host_route::HOST_ROUTE_OPCODE;
 use lyrel_protocol::binary::terminal::TerminalStreamOpcode;
 use lyrel_protocol::capabilities::{
-    ClientCapabilities, NegotiatedSessionCaps, ServerFeatures, SessionCapsBinding, SourceSocketId,
-    SubscriptionOwnership, TransportLocality,
+    ClientCapabilities, NegotiatedSessionCaps, ServerCapabilities, ServerFeatures,
+    SessionCapsBinding, SourceSocketId, SubscriptionOwnership, TransportLocality,
+    VoiceCapabilities,
 };
 use lyrel_protocol::close_codes::DaemonCloseCode;
 use lyrel_protocol::envelope::{
@@ -43,6 +44,10 @@ use lyrel_protocol::session::fs::FsOutbound;
 use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
 use lyrel_protocol::session::sync::{SyncInbound, SyncOutbound};
 use lyrel_protocol::session::tunnels::{TunnelsInbound, TunnelsOutbound};
+use lyrel_protocol::session::voice_speech::{
+    SpeechLocalModelDeleteResponsePayload, SpeechLocalModelDownloadResponsePayload,
+    SpeechLocalModelsListResponsePayload, VoiceSpeechInbound, VoiceSpeechOutbound,
+};
 use lyrel_protocol::session::workspaces::{WorkspacesInbound, WorkspacesOutbound};
 use lyrel_protocol::session::{SessionInboundMessage, decode_session_inbound_raw};
 use serde_json::{Value, json};
@@ -311,6 +316,7 @@ pub fn default_server_features() -> ServerFeatures {
         mcp_server_oauth: Some(true),
         workspace_script_management: Some(true),
         workspace_script_tunnels: Some(true),
+        speech_settings: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -708,6 +714,8 @@ async fn run_session_loop_inner(
     }
     state.connected_hosts.detach_caller_source(source_id);
     state.terminals.detach_source(source_id.get());
+    state.speech.voice.detach_source(source_id);
+    state.speech.dictation.cleanup_owner(source_id);
     state.delivery.detach(source_id);
     if let Some(tok) = active_session_token {
         state.active_sessions.unregister(tok.session_id);
@@ -1009,6 +1017,7 @@ async fn handle_text_envelope(
                     &token.public_session_id,
                     &admission,
                     &caps,
+                    state.speech.capabilities(),
                 );
                 let tws = Arc::new(TerminalWsState::new(source_id, caps.terminal_replay_mode()));
                 *terminal_ws_state = Some(tws);
@@ -1218,6 +1227,7 @@ async fn finalize_admission(
                 &token.public_session_id,
                 &admission,
                 &caps,
+                state.speech.capabilities(),
             );
 
             // Spawn live agent event forwarder only for sessions holding workspace read access.
@@ -1297,6 +1307,7 @@ fn send_server_info(
     session_id: &str,
     admission: &SessionAdmission,
     caps: &NegotiatedSessionCaps,
+    voice_caps: VoiceCapabilities,
 ) {
     let mut extra = serde_json::Map::new();
     extra.insert("serverId".to_owned(), json!(server_id));
@@ -1314,6 +1325,14 @@ fn send_server_info(
     extra.insert(
         "features".to_owned(),
         serde_json::to_value(default_server_features()).unwrap_or_default(),
+    );
+    let server_caps = ServerCapabilities {
+        voice: Some(voice_caps),
+        ..ServerCapabilities::default()
+    };
+    extra.insert(
+        "capabilities".to_owned(),
+        serde_json::to_value(server_caps).unwrap_or_default(),
     );
 
     let msg = DaemonOutbound::Status {
@@ -1812,6 +1831,174 @@ async fn handle_session_message(
             }
             BrowserAutomationInbound::ExecuteResponse { payload } => {
                 let _ = state.browser_tools.complete_execute(source_id, payload);
+            }
+        },
+        SessionInboundMessage::VoiceSpeech(inner) => match *inner {
+            VoiceSpeechInbound::SpeechLocalModelsListRequest(req) => {
+                let models = state.speech.models.list();
+                send_session_json(
+                    sender,
+                    &VoiceSpeechOutbound::SpeechLocalModelsListResponse {
+                        payload: SpeechLocalModelsListResponsePayload {
+                            request_id: req.request_id,
+                            models,
+                            error: None,
+                        },
+                    },
+                );
+            }
+            VoiceSpeechInbound::SpeechLocalModelsDownloadRequest(req) => {
+                let req_id = req.request_id.clone();
+                let model_id = req.model_id.clone();
+                let models = Arc::clone(&state.speech.models);
+                let result = tokio::task::spawn_blocking(move || models.download(&model_id)).await;
+                match result {
+                    Ok(Ok(model)) => {
+                        send_session_json(
+                            sender,
+                            &VoiceSpeechOutbound::SpeechLocalModelsDownloadResponse {
+                                payload: SpeechLocalModelDownloadResponsePayload {
+                                    request_id: req_id,
+                                    model_id: req.model_id,
+                                    ok: true,
+                                    model: Some(model),
+                                    error: None,
+                                },
+                            },
+                        );
+                    }
+                    Ok(Err(err))
+                        if matches!(
+                            err,
+                            crate::speech::models::SpeechModelError::InvalidModelId(_)
+                                | crate::speech::models::SpeechModelError::PathTraversal
+                        ) =>
+                    {
+                        send_rpc_error(
+                            sender,
+                            &req_id,
+                            Some("speech.local_models.download.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        send_session_json(
+                            sender,
+                            &VoiceSpeechOutbound::SpeechLocalModelsDownloadResponse {
+                                payload: SpeechLocalModelDownloadResponsePayload {
+                                    request_id: req_id,
+                                    model_id: req.model_id,
+                                    ok: false,
+                                    model: None,
+                                    error: Some(err.to_string()),
+                                },
+                            },
+                        );
+                    }
+                    Err(join_err) => {
+                        send_rpc_error(
+                            sender,
+                            &req_id,
+                            Some("speech.local_models.download.request"),
+                            "internal_error",
+                            &format!("model download task failed: {join_err}"),
+                        );
+                    }
+                }
+            }
+            VoiceSpeechInbound::SpeechLocalModelsDeleteRequest(req) => {
+                let req_id = req.request_id.clone();
+                let model_id = req.model_id.clone();
+                let models = Arc::clone(&state.speech.models);
+                let result = tokio::task::spawn_blocking(move || models.delete(&model_id)).await;
+                match result {
+                    Ok(Ok(())) => {
+                        send_session_json(
+                            sender,
+                            &VoiceSpeechOutbound::SpeechLocalModelsDeleteResponse {
+                                payload: SpeechLocalModelDeleteResponsePayload {
+                                    request_id: req_id,
+                                    model_id: req.model_id,
+                                    ok: true,
+                                    error: None,
+                                },
+                            },
+                        );
+                    }
+                    Ok(Err(err))
+                        if matches!(
+                            err,
+                            crate::speech::models::SpeechModelError::InvalidModelId(_)
+                                | crate::speech::models::SpeechModelError::PathTraversal
+                        ) =>
+                    {
+                        send_rpc_error(
+                            sender,
+                            &req_id,
+                            Some("speech.local_models.delete.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        send_session_json(
+                            sender,
+                            &VoiceSpeechOutbound::SpeechLocalModelsDeleteResponse {
+                                payload: SpeechLocalModelDeleteResponsePayload {
+                                    request_id: req_id,
+                                    model_id: req.model_id,
+                                    ok: false,
+                                    error: Some(err.to_string()),
+                                },
+                            },
+                        );
+                    }
+                    Err(join_err) => {
+                        send_rpc_error(
+                            sender,
+                            &req_id,
+                            Some("speech.local_models.delete.request"),
+                            "internal_error",
+                            &format!("model delete task failed: {join_err}"),
+                        );
+                    }
+                }
+            }
+            msg @ (VoiceSpeechInbound::DictationStreamStart(_)
+            | VoiceSpeechInbound::DictationStreamChunk(_)
+            | VoiceSpeechInbound::DictationStreamFinish(_)
+            | VoiceSpeechInbound::DictationStreamCancel(_)) => {
+                let sender_sink = sender.clone();
+                let sink: crate::speech::dictation::DictationEventSink = Arc::new(move |out| {
+                    send_session_json(&sender_sink, &out);
+                });
+                let _ = crate::speech::dictation::handle_dictation_inbound(
+                    msg,
+                    source_id,
+                    Arc::clone(&state.speech.dictation),
+                    sink,
+                )
+                .await;
+            }
+            other => {
+                if let Err(unhandled) = crate::speech::voice_session::handle_voice_inbound(
+                    other,
+                    source_id,
+                    request_id.as_deref(),
+                    state,
+                    sender,
+                )
+                .await
+                {
+                    send_rpc_error(
+                        sender,
+                        request_id.as_deref().unwrap_or(""),
+                        Some(unhandled.wire_type()),
+                        "not_implemented",
+                        "Voice/dictation RPC not implemented yet",
+                    );
+                }
             }
         },
         SessionInboundMessage::LegacySlash(inner) => {

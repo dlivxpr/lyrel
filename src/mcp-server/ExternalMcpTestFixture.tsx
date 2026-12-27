@@ -39,6 +39,7 @@ function ExternalMcpFixtureApp(): JSX.Element {
     providerUsageList: true,
     workspaceScriptManagement: true,
     workspaceScriptTunnels: true,
+    speechSettings: true,
   };
 
   let statusState: McpServerStatusDto = {

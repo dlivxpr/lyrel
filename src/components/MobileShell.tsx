@@ -3,6 +3,7 @@ import {
   createAnimatedValue,
   effect,
   fontScale,
+  lifecycle,
   platform,
   reduceMotion,
   Scroll,
@@ -21,6 +22,7 @@ import { NewWorkspaceDialog } from "../composer";
 import { SchedulesPage } from "../automation/schedules";
 import { ExplorerSidebar } from "../explorer";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
+import { voiceSessionStore } from "../voice";
 import { currentRoute, type AppRoute } from "../router";
 import {
   handleMobileBack,
@@ -854,6 +856,32 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
  */
 export function MobileShell(props: MobileShellProps): JSX.Element {
   void hydrateUsagePrefs();
+  const disposeVoiceCallbacks = voiceSessionStore.setCallbacks({
+    onOpenSpeechSettings: () => {
+      void voiceSessionStore.closePanel("sheet_closed");
+      navigateMobile({ kind: "settings", section: "speech" });
+      setMobilePanel("workspace");
+    },
+    onOpenTimeline: ({ hostId, agentId }) => {
+      void voiceSessionStore.closePanel("sheet_closed");
+      if (!hostId || !agentId) return;
+      navigateMobile({ kind: "agent", hostId, agentId });
+      setMobilePanel("workspace");
+    },
+  });
+  cleanup(disposeVoiceCallbacks);
+  effect(() => {
+    const state = lifecycle();
+    if (state === "background" || state === "inactive") {
+      let alive = true;
+      queueMicrotask(() => {
+        if (alive) void voiceSessionStore.handleLifecycleChange(state);
+      });
+      cleanup(() => {
+        alive = false;
+      });
+    }
+  });
   const quickDraft = signal("");
   const newWorkspaceOpen = signal(false);
   const archivedOpen = signal(false);

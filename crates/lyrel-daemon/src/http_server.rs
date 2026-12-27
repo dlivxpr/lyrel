@@ -78,6 +78,7 @@ use crate::revocation::RevocationBus;
 use crate::schedules::{
     AgentManagerScheduleExecutor, PluginsReadyGate, ScheduleService, execute_schedule_tool,
 };
+use crate::speech::SpeechService;
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
 use crate::tool_catalog::{
@@ -208,6 +209,8 @@ pub struct SharedDaemonState {
     pub usage: Arc<UsageService>,
     /// File-backed persistent **Schedules** engine (`$LYREL_HOME/schedules/<8hex>.json`).
     pub schedules: Arc<ScheduleService>,
+    /// Speech runtime: hot-switch config, local model manager, isolated worker, and OpenAI provider.
+    pub speech: Arc<SpeechService>,
     /// Durable workflow runtime (`lyrel-workflows` persisted non-destructively in `agent_storage_meta`).
     pub workflows: Arc<WorkflowRuntime>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
@@ -253,6 +256,12 @@ impl SharedDaemonState {
             .relay_pairing_url
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = url;
+    }
+
+    /// Returns a copy with `speech` replaced (used by tests injecting offline model fixtures or fake workers).
+    pub fn with_speech(mut self, speech: Arc<SpeechService>) -> Self {
+        self.speech = speech;
+        self
     }
 
     /// Starts any deferred global non-recursive `.git` root watchers inside the active runtime.
@@ -633,6 +642,12 @@ impl SharedDaemonState {
         ));
         mcp_server.install_default_oauth_hook(Arc::clone(&database));
         let proxy_cfg = crate::proxy::resolve_proxy_from_current_env().config;
+        let speech = Arc::new(SpeechService::new(
+            lyrel_home.clone(),
+            Arc::clone(&daemon_config),
+            Arc::clone(&managed_processes),
+            proxy_cfg.clone(),
+        ));
         let usage = Arc::new(UsageService::new(
             Arc::clone(&daemon_config),
             Some(Arc::clone(&provider_instances)),
@@ -716,6 +731,7 @@ impl SharedDaemonState {
             daemon_config,
             usage,
             schedules,
+            speech,
             workflows,
             daemon_shutdown,
             lyrel_home,
@@ -762,6 +778,7 @@ pub struct DaemonHttpServer {
     mcp_server: Arc<McpServerService>,
     workspace_scripts: Arc<WorkspaceScriptManager>,
     tunnels: Arc<TunnelManager>,
+    speech: Arc<SpeechService>,
     task: JoinHandle<()>,
 }
 
@@ -811,6 +828,7 @@ impl DaemonHttpServer {
         mcp_server.start_on_addr(local_addr);
         let tunnels = Arc::clone(&state.tunnels);
         let workspace_scripts = Arc::clone(&state.workspace_scripts);
+        let speech = Arc::clone(&state.speech);
         workspace_scripts.ensure_monitors_started();
         let ctx = AppContext {
             state,
@@ -835,6 +853,7 @@ impl DaemonHttpServer {
             mcp_server,
             workspace_scripts,
             tunnels,
+            speech,
             task,
         })
     }
@@ -851,6 +870,7 @@ impl DaemonHttpServer {
         self.mcp_server.shutdown().await;
         self.workspace_scripts.shutdown().await;
         self.tunnels.shutdown().await;
+        self.speech.shutdown().await;
         let _ = self.task.await;
     }
 }

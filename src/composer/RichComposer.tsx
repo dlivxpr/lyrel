@@ -71,6 +71,13 @@ import {
   type SubagentTrackItem,
   type TaskTrackItemDto,
 } from "./tracks";
+import {
+  createHostApiDictationAdapter,
+  DictationControl,
+  type DictationAdapter,
+  type DictationMode,
+  type DictationPromptContext,
+} from "../voice";
 
 const EMPTY_RICH_DOC: RichNodeJSON = {
   type: "doc",
@@ -104,6 +111,16 @@ export interface RichComposerProps {
   draftId?: string;
   /** Workspace root directory passed to `HostApi.directorySuggestions` for `@` mentions. */
   cwd?: string;
+  /** Optional human-readable Workspace label forwarded into dictation `transcriptionPrompt`. */
+  workspaceLabel?: string;
+  /** Optional domain terms forwarded into dictation `transcriptionPrompt`. */
+  dictationTerms?: readonly string[];
+  /** Optional injectable dictation adapter (defaults to `HostApi` bridge). */
+  dictationAdapter?: DictationAdapter;
+  /** Optional initial dictation gesture mode (`"toggle"` or `"pushToTalk"`). */
+  initialDictationMode?: DictationMode;
+  /** Optional reduced-motion override propagated to composer dictation visuals. */
+  reducedMotion?: boolean;
   /** Optional `HostApi` provider for suggestions, uploads, and provider catalog snapshots. */
   getApi?: () => HostApi | null;
   /** Optional reactive flag signaling when `getApi()` becomes ready. */
@@ -186,6 +203,26 @@ function docFromPlainText(text: string): RichNodeJSON {
   };
 }
 
+function extractMentionPathsFromDoc(doc: RichNodeJSON | null | undefined): string[] {
+  const out: string[] = [];
+  const visit = (node: RichNodeJSON | null | undefined) => {
+    if (!node) return;
+    if (node.type === "mention" && node.attrs && typeof node.attrs === "object") {
+      const attrs = node.attrs as Record<string, unknown>;
+      const id = typeof attrs.id === "string" ? attrs.id : "";
+      const label = typeof attrs.label === "string" ? attrs.label : "";
+      if (id || label) out.push(id || label);
+    }
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) {
+        visit(child);
+      }
+    }
+  };
+  visit(doc);
+  return out;
+}
+
 function extractClipboardPlainText(clipboard: unknown): string {
   if (!clipboard || typeof clipboard !== "object") return "";
   const c = clipboard as Record<string, unknown>;
@@ -252,6 +289,46 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   let disposed = false;
 
   const isAnySuggestionOpen = () => mentionOpen() || slashOpen();
+
+  const dictationAdapter =
+    props.dictationAdapter ??
+    createHostApiDictationAdapter(() => props.getApi?.() ?? null);
+
+  const buildDictationContext = (): DictationPromptContext => {
+    const fileSet: string[] = [];
+    for (const att of attachments()) {
+      if (att.storedPath) {
+        fileSet.push(att.storedPath);
+      } else if (att.label) {
+        fileSet.push(att.label);
+      }
+    }
+    try {
+      for (const mention of extractMentionPathsFromDoc(session.getJSON())) {
+        fileSet.push(mention);
+      }
+    } catch {
+      // Ignore transient doc read errors while composing.
+    }
+    return {
+      workspaceLabel: props.workspaceLabel ?? props.workspaceId,
+      workspacePath: props.cwd,
+      files: fileSet,
+      terms: props.dictationTerms,
+    };
+  };
+
+  const injectDictatedText = (text: string) => {
+    if (!text) return;
+    if (activeRef) {
+      activeRef.insertText(text);
+    } else {
+      session.insertContent(text, "text");
+    }
+    if (errorMessage()) {
+      errorMessage.set(null);
+    }
+  };
 
   const activeSupportsSteer = (): boolean => {
     if (typeof props.supportsSteerOverride === "boolean") {
@@ -1405,20 +1482,31 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         ) : null
       }
 
-      {/* Daemon-driven AgentControls + one-shot unbound Profiles + key hint */}
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <AgentControls
-          catalogs={catalogs()}
-          selection={options()}
+      {/* Daemon-driven AgentControls + key hint, with full-width Dictation controls */}
+      <View class="gap-2">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <AgentControls
+            catalogs={catalogs()}
+            selection={options()}
+            disabled={!props.connected || sending()}
+            refreshing={refreshingCatalogs()}
+            onChangeSelection={handleOptionsChange}
+            onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
+            onNotice={(msg) => noticeMessage.set(msg)}
+          />
+          <Text testID="composer-key-hint" class="text-xs text-muted-foreground">
+            {isDesktop() ? t("composerDeep.hintDesktop") : t("composerDeep.hintMobile")}
+          </Text>
+        </View>
+        <DictationControl
+          adapter={dictationAdapter}
+          getPromptContext={buildDictationContext}
+          onFinalText={injectDictatedText}
           disabled={!props.connected || sending()}
-          refreshing={refreshingCatalogs()}
-          onChangeSelection={handleOptionsChange}
-          onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
-          onNotice={(msg) => noticeMessage.set(msg)}
+          initialMode={props.initialDictationMode}
+          forceDesktop={props.forceDesktop}
+          reducedMotion={props.reducedMotion}
         />
-        <Text testID="composer-key-hint" class="text-xs text-muted-foreground">
-          {isDesktop() ? t("composerDeep.hintDesktop") : t("composerDeep.hintMobile")}
-        </Text>
       </View>
       </Surface>
     </View>

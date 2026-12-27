@@ -126,6 +126,11 @@ pub fn orchestration_skills_dir(home: &Path) -> PathBuf {
     home.join("skills")
 }
 
+/// Directory storing local `sherpa-onnx` speech models (`$LYREL_HOME/speech/models`).
+pub fn speech_models_dir(home: &Path) -> PathBuf {
+    home.join("speech").join("models")
+}
+
 /// Platform `sockaddr_un.sun_path` byte budget excluding trailing NUL.
 pub const fn platform_unix_socket_max_bytes() -> usize {
     #[cfg(any(

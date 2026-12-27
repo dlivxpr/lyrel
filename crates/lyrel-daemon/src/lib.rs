@@ -52,6 +52,7 @@ pub mod relay_transport;
 pub mod revocation;
 pub mod schedules;
 pub mod schema;
+pub mod speech;
 pub mod supervisor;
 pub mod terminal_activity;
 pub mod terminal_hooks;
