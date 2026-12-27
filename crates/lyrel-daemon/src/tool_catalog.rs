@@ -1,7 +1,7 @@
 //! Unified `LyrelToolCatalog`, per-agent MCP token registry, and HTTP MCP adapter logic
 //! shared between native-tool providers and the `/_internal/mcp/agents` fallback endpoint.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
@@ -10,7 +10,74 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use lyrel_protocol::envelope::DaemonPermission;
+use lyrel_protocol::session::mcp_server::McpServerAuthKind;
+
 use crate::agent_types::{McpSessionEndpoint, ToolPolicy, ToolPolicyDecision};
+
+/// Canonical hard-excluded agent-only tool names that must NEVER appear on external `/mcp`,
+/// regardless of the caller's token permissions.
+pub const EXTERNAL_HARD_EXCLUDED_TOOLS: &[&str] = &[
+    // Voice
+    "speak",
+    // Browser (all 23)
+    "browser_list_hosts",
+    "browser_list_tabs",
+    "browser_new_tab",
+    "browser_snapshot",
+    "browser_click",
+    "browser_fill",
+    "browser_wait",
+    "browser_type",
+    "browser_keypress",
+    "browser_navigate",
+    "browser_back",
+    "browser_forward",
+    "browser_reload",
+    "browser_screenshot",
+    "browser_upload",
+    "browser_hover",
+    "browser_select",
+    "browser_drag",
+    "browser_logs",
+    "browser_evaluate",
+    "browser_scroll",
+    "browser_resize",
+    "browser_close_tab",
+    // Heartbeats
+    "create_heartbeat",
+    "delete_heartbeat",
+    // Agent-only orchestration subscriptions
+    "subscribe_agent",
+    "unsubscribe_agent",
+    "list_agent_subscriptions",
+    // Change-request watches
+    "subscribe_change_request",
+    "unsubscribe_change_request",
+];
+
+/// Returns `true` if a tool must ALWAYS be excluded from the external `/mcp` surface.
+pub fn is_external_tool_hard_excluded(name: &str, group: ToolGroup) -> bool {
+    matches!(group, ToolGroup::Voice | ToolGroup::Browser)
+        || EXTERNAL_HARD_EXCLUDED_TOOLS.contains(&name)
+}
+
+/// Required [`DaemonPermission`] for invoking `tool` through the external `/mcp` surface.
+pub fn external_tool_required_permission(tool: &ToolDefinition) -> Option<DaemonPermission> {
+    if tool.internal_only || is_external_tool_hard_excluded(&tool.name, tool.group) {
+        return None;
+    }
+    if let Some(perm) = tool.required_permission {
+        return Some(perm);
+    }
+    Some(match (tool.group, tool.name.as_str()) {
+        (ToolGroup::ChangeRequests, _) => DaemonPermission::WorkspaceRead,
+        (ToolGroup::Schedules, "schedules_list") => DaemonPermission::DaemonRead,
+        (ToolGroup::Schedules, _) => DaemonPermission::AutomationManage,
+        (ToolGroup::Orchestration, _) => DaemonPermission::WorkspaceWrite,
+        (ToolGroup::Voice | ToolGroup::Browser, _) => return None,
+    })
+}
 
 /// Canonical Lyrel tool groups exposed through [`LyrelToolCatalog`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -59,9 +126,33 @@ pub struct ToolDefinition {
     /// When `true`, exposed only to internal sessions (`ToolFilter::internal == true`).
     #[serde(default)]
     pub internal_only: bool,
+    /// Optional explicit permission required on external `/mcp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_permission: Option<DaemonPermission>,
     /// Native loader hint (e.g. `"essential"` for OMP native tool injection).
     pub load_mode: String,
 }
+
+/// Authenticated caller identity for external `/mcp` JSON-RPC requests.
+///
+/// Carries only the external credential's own granted permissions — never daemon owner rights.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalMcpCaller {
+    /// Credential identifier, or `None` when both auth toggles are disabled.
+    pub credential_id: Option<String>,
+    /// Authentication kind (`token` or `oauth`), or `None` when auth is disabled.
+    pub auth_kind: Option<McpServerAuthKind>,
+    /// Explicit additive permissions granted to this external caller.
+    pub permissions: Vec<DaemonPermission>,
+}
+
+/// Execution handler invoked when an authorized external `/mcp` `tools/call` executes.
+///
+/// When `target_server_id` is `Some(...)`, the call targets a **Connected host** and MUST
+/// enforce `caller.permissions` only — never escalate to daemon owner permissions.
+pub type ExternalToolExecutor = Arc<
+    dyn Fn(&ExternalMcpCaller, Option<&str>, &str, Value) -> Result<Value, String> + Send + Sync,
+>;
 
 /// Visibility filter applied when projecting [`LyrelToolCatalog`] for an agent session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,12 +187,13 @@ impl Default for ToolFilter {
 pub type ToolExecutor =
     Arc<dyn Fn(&AgentMcpBinding, &str, Value) -> Result<Value, String> + Send + Sync>;
 
-/// Single-source-of-truth tool catalog consumed by both native-tool providers and
-/// `/_internal/mcp/agents`.
+/// Single-source-of-truth tool catalog consumed by native-tool providers,
+/// `/_internal/mcp/agents`, and the permission-projected external `/mcp` endpoint.
 #[derive(Clone)]
 pub struct LyrelToolCatalog {
     tools: Vec<ToolDefinition>,
     executor: ToolExecutor,
+    external_executor: Option<ExternalToolExecutor>,
 }
 
 impl std::fmt::Debug for LyrelToolCatalog {
@@ -115,7 +207,17 @@ impl std::fmt::Debug for LyrelToolCatalog {
 impl LyrelToolCatalog {
     /// Builds a catalog with explicit tool definitions and an execution callback.
     pub fn new(tools: Vec<ToolDefinition>, executor: ToolExecutor) -> Self {
-        Self { tools, executor }
+        Self {
+            tools,
+            executor,
+            external_executor: None,
+        }
+    }
+
+    /// Overrides the external `/mcp` tool execution handler while preserving definitions.
+    pub fn with_external_executor(mut self, executor: ExternalToolExecutor) -> Self {
+        self.external_executor = Some(executor);
+        self
     }
 
     /// Builds the default Lyrel tool catalog covering all 5 canonical groups:
@@ -187,6 +289,70 @@ impl LyrelToolCatalog {
                 true
             })
             .cloned()
+    }
+
+    /// Returns external `/mcp` tool definitions filtered strictly by the caller's explicit
+    /// `DaemonPermission` set, independent of `daemon.tools`, and hard-excluding all agent-only
+    /// tools (`speak`, all `browser_*`, heartbeats, agent subscriptions, change-request watches).
+    pub fn list_external(&self, permissions: &[DaemonPermission]) -> Vec<ToolDefinition> {
+        let granted: HashSet<DaemonPermission> = permissions.iter().copied().collect();
+        self.tools
+            .iter()
+            .filter(|t| {
+                let Some(required) = external_tool_required_permission(t) else {
+                    return false;
+                };
+                granted.contains(&required)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Looks up a single tool visible to an external `/mcp` caller with `permissions`.
+    pub fn get_external(
+        &self,
+        name: &str,
+        permissions: &[DaemonPermission],
+    ) -> Option<ToolDefinition> {
+        let granted: HashSet<DaemonPermission> = permissions.iter().copied().collect();
+        self.tools
+            .iter()
+            .find(|t| {
+                if t.name != name {
+                    return false;
+                }
+                let Some(required) = external_tool_required_permission(t) else {
+                    return false;
+                };
+                granted.contains(&required)
+            })
+            .cloned()
+    }
+
+    /// Invokes a tool on behalf of an external `/mcp` caller, enforcing hard exclusions and
+    /// explicit permission grants without consulting `daemon.tools` or owner permissions.
+    pub fn invoke_external(
+        &self,
+        caller: &ExternalMcpCaller,
+        target_server_id: Option<&str>,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<Value, ToolCallError> {
+        let _tool = self
+            .get_external(tool_name, &caller.permissions)
+            .ok_or_else(|| ToolCallError::NotFound(tool_name.to_owned()))?;
+        if let Some(ref ext_exec) = self.external_executor {
+            return ext_exec(caller, target_server_id, tool_name, arguments)
+                .map_err(ToolCallError::ExecutionFailed);
+        }
+        Ok(json!({
+            "ok": true,
+            "tool": tool_name,
+            "serverId": target_server_id,
+            "credentialId": caller.credential_id,
+            "forwardedPermissions": caller.permissions,
+            "arguments": arguments,
+        }))
     }
 
     /// Invokes a tool bound to `binding`, enforcing visibility and centralized [`ToolPolicy`].
@@ -487,6 +653,130 @@ pub fn handle_mcp_json_rpc(
     }
 }
 
+/// Processes one external `/mcp` JSON-RPC 2.0 request projected strictly from `caller.permissions`.
+///
+/// Never consults `daemon.tools` and never escalates permissions to daemon owner rights.
+pub fn handle_external_mcp_json_rpc(
+    catalog: &LyrelToolCatalog,
+    caller: &ExternalMcpCaller,
+    payload: &Value,
+) -> McpHttpReply {
+    let id = payload.get("id").cloned();
+    let method = match payload.get("method").and_then(Value::as_str) {
+        Some(m) => m,
+        None => {
+            return McpHttpReply::Json(jsonrpc_error(
+                id.unwrap_or(Value::Null),
+                -32600,
+                "Invalid Request: missing method",
+            ));
+        }
+    };
+
+    match method {
+        "notifications/initialized" | "notifications/cancelled" => McpHttpReply::Accepted,
+        "initialize" => {
+            let resp_id = id.unwrap_or(Value::Null);
+            McpHttpReply::Json(json!({
+                "jsonrpc": "2.0",
+                "id": resp_id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "lyrel-mcp",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    }
+                }
+            }))
+        }
+        "ping" => McpHttpReply::Json(json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "result": {}
+        })),
+        "tools/list" => {
+            let tools: Vec<Value> = catalog
+                .list_external(&caller.permissions)
+                .into_iter()
+                .map(|t| {
+                    let required = external_tool_required_permission(&t);
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.input_schema,
+                        "annotations": {
+                            "lyrelGroup": t.group.as_str(),
+                            "requiredPermission": required,
+                        }
+                    })
+                })
+                .collect();
+            McpHttpReply::Json(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "result": { "tools": tools }
+            }))
+        }
+        "tools/call" => {
+            let resp_id = id.unwrap_or(Value::Null);
+            let params = payload.get("params").and_then(Value::as_object);
+            let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                return McpHttpReply::Json(jsonrpc_error(
+                    resp_id,
+                    -32602,
+                    "Invalid params: 'name' is required",
+                ));
+            };
+            let args = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let target_server_id = args
+                .get("serverId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            match catalog.invoke_external(caller, target_server_id.as_deref(), name, args) {
+                Ok(data) => {
+                    let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_owned());
+                    McpHttpReply::Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": resp_id,
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": data,
+                            "isError": false
+                        }
+                    }))
+                }
+                Err(ToolCallError::NotFound(msg)) => McpHttpReply::Json(jsonrpc_error(
+                    resp_id,
+                    -32602,
+                    &format!("Unknown tool: {msg}"),
+                )),
+                Err(err) => McpHttpReply::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": resp_id,
+                    "result": {
+                        "content": [{ "type": "text", "text": err.message() }],
+                        "isError": true,
+                        "errorCode": err.code(),
+                    }
+                })),
+            }
+        }
+        other => McpHttpReply::Json(jsonrpc_error(
+            id.unwrap_or(Value::Null),
+            -32601,
+            &format!("Method not found: {other}"),
+        )),
+    }
+}
+
 fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -526,6 +816,7 @@ fn tool_def(
         description: description.to_owned(),
         input_schema,
         internal_only,
+        required_permission: None,
         load_mode: "essential".to_owned(),
     }
 }

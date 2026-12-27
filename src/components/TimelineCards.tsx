@@ -12,6 +12,7 @@ import {
   Sheet,
   Surface,
 } from "../ui";
+import { AgentSessionUsageCard } from "../usage";
 import { isMultiAllowPermission, type TurnSummary } from "./timeline_utils";
 
 export interface PermissionOptionDto {
@@ -395,6 +396,8 @@ export interface TurnFooterBarProps {
   copyState?: "idle" | "copied" | "failed";
   /** Externalized mobile Sheet open state keyed by turn ID. */
   usageSheetOpen?: boolean;
+  /** Optional provider/source hint to display linked **Usage report** card. */
+  providerId?: string | null;
   /** True inside read-only provider subagent panes (disables Fork & Rewind). */
   readOnly?: boolean;
   reducedMotion?: boolean;
@@ -489,6 +492,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
           <Text class="text-xs font-medium text-foreground tabular-nums">{durationLabel()}</Text>
         </View>
       ) : null}
+      <AgentSessionUsageCard providerId={props.providerId} />
     </View>
   );
 

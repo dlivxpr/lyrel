@@ -1,0 +1,45 @@
+export {
+  createHostExternalMcpClient,
+  defaultCopyText,
+  type ExternalMcpClient,
+} from "./api";
+export {
+  buildConnectSnippet,
+  buildGenericHttpMcpConfig,
+  CODEX_TOKEN_VARIABLE,
+  CONNECT_CLIENT_ORDER,
+  generateConnectGuides,
+  MAX_PUBLIC_URL_BYTES,
+  MAX_TOKEN_LABEL_BYTES,
+  resolveConnectAuthMode,
+  SERVER_NAME,
+  shellWord,
+  TOKEN_PLACEHOLDER,
+  validatePublicUrl,
+  validateTokenLabel,
+  yamlString,
+  type BuildConnectSnippetInput,
+  type ConnectAuthMode,
+  type ConnectClientId,
+  type ConnectGuide,
+  type PublicUrlErrorReason,
+  type PublicUrlValidation,
+  type TokenLabelErrorReason,
+  type TokenLabelValidation,
+} from "./connect_apps";
+export {
+  ExternalMcpSettingsSection,
+  type ExternalMcpSettingsSectionProps,
+} from "./ExternalMcpSettingsSection";
+export {
+  ALL_DAEMON_PERMISSIONS,
+  expandMcpServerPreset,
+  matchMcpServerPermissionPreset,
+  MCP_SERVER_PERMISSION_PRESET_ORDER,
+  MCP_SERVER_PERMISSION_PRESETS,
+  normalizePermissions,
+  PERMISSION_I18N_KEYS,
+  togglePermission,
+  type DaemonPermission,
+  type McpServerPermissionPreset,
+} from "./permissions";

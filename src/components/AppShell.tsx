@@ -72,6 +72,7 @@ import { DiffReviewPanel } from "../diff";
 import { BranchSwitcher, EditorPanel } from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
+import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { AgentSessionPane, SubagentTimelinePane } from "./AgentSessionPane";
 import { CommandCenter } from "./CommandCenter";
 import {
@@ -550,6 +551,7 @@ export function openDesktopRouteWindow(
  */
 export function AppShell(props: AppShellProps): JSX.Element {
   let dockRef: DockAreaRef | null = null;
+  void hydrateUsagePrefs();
   const activeRoute = () => props.windowRoute ?? currentRoute();
   const addProjectOpen = shellAddProjectOpen;
   const newWorkspaceOpen = shellNewWorkspaceOpen;
@@ -1448,6 +1450,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
       </View>
 
       <CommandCenter />
+      <UsageModal />
 
       <AddProjectDialog
         open={addProjectOpen()}

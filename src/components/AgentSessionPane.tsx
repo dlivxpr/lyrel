@@ -1046,6 +1046,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         activeTurnId={activeTurnId()}
         hasOlder={hasOlder()}
         loadingOlder={loadingOlder()}
+        providerId={props.initialProvider}
         gapResyncing={gapResyncing()}
         statusBanner={statusBanner()}
         inputTokens={inputTokens()}

@@ -9,6 +9,7 @@ import {
   type HostSummaryDto,
   type MergedWorkspaceLabelDto,
 } from "lyrel-native";
+import { applyUsageStreamEvent } from "../usage/store";
 
 export interface DirectoryWorkspaceView {
   readonly hostId: string;
@@ -225,6 +226,13 @@ export async function refreshDirectoryMirror(options?: {
 export async function startDirectorySync(): Promise<() => void> {
   if (!runtimeEventStop) {
     runtimeEventStop = await HostRuntime.onEvent((evt) => {
+      if (
+        (evt.kind === "usageListReportsUpdate" || evt.kind === "usageReportChanged") &&
+        evt.detail
+      ) {
+        applyUsageStreamEvent(evt.kind, evt.detail);
+        return;
+      }
       if (
         evt.kind === "hostAdded" ||
         evt.kind === "hostUpdated" ||

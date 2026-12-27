@@ -63,6 +63,8 @@ export interface AgentTimelineProps {
   /** Optional token usage summary. */
   inputTokens?: number | null;
   outputTokens?: number | null;
+  /** Optional provider/source ID hint for the compact single-agent Usage report card. */
+  providerId?: string | null;
   /** Optional reduced-motion override for previews/tests. */
   reducedMotion?: boolean;
   /** Highlighted item ID (externalized state owned outside recycled rows). */
@@ -336,6 +338,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                 summary={display.summary}
                 inputTokens={props.inputTokens}
                 outputTokens={props.outputTokens}
+                providerId={props.providerId}
                 copyState={copyStateByTurnId()[turnId] ?? "idle"}
                 usageSheetOpen={Boolean(usageSheetOpenByTurnId()[turnId])}
                 readOnly={props.readOnly}

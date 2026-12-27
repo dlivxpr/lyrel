@@ -2092,6 +2092,59 @@ pub fn handle_providers_usage_message(
                 ),
             }
         }
+        ProvidersUsageInbound::UsageListReportsRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let options = crate::usage::service::ListReportsOptions {
+                agent_id: req.agent_id,
+                report_ids: req.report_ids,
+                force_refresh: req.force_refresh.unwrap_or(false),
+            };
+            tokio::spawn(async move {
+                let res = state
+                    .usage
+                    .list_reports(options, |report| {
+                        let payload = json!({
+                            "requestId": request_id,
+                            "report": report,
+                        });
+                        send_session_json_pub(
+                            &sender,
+                            &ProvidersUsageOutbound::UsageListReportsUpdate { payload },
+                        );
+                    })
+                    .await;
+                let error = res.err();
+                send_session_json_pub(
+                    &sender,
+                    &ProvidersUsageOutbound::UsageListReportsResponse {
+                        payload: json!({
+                            "requestId": request_id,
+                            "error": error,
+                        }),
+                    },
+                );
+            });
+        }
+        ProvidersUsageInbound::ProviderUsageListRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            tokio::spawn(async move {
+                let (fetched_at, providers) = state.usage.list_legacy_provider_usage().await;
+                send_session_json_pub(
+                    &sender,
+                    &ProvidersUsageOutbound::ProviderUsageListResponse {
+                        payload: json!({
+                            "requestId": request_id,
+                            "fetchedAt": fetched_at,
+                            "providers": providers,
+                        }),
+                    },
+                );
+            });
+        }
         other => {
             send_rpc_error_pub(
                 sender,

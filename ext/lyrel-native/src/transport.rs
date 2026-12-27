@@ -336,6 +336,30 @@ pub mod native_ws {
         tx: oneshot::Sender<Result<Value, String>>,
     }
 
+    struct PendingStream {
+        update_type: String,
+        update_tx: mpsc::UnboundedSender<Value>,
+        done_tx: oneshot::Sender<Result<Value, String>>,
+    }
+
+    /// Removes a pending stream waiter if the owning future is dropped early (cancellation/timeout).
+    struct StreamCleanupGuard {
+        pending_streams: Arc<Mutex<HashMap<String, PendingStream>>>,
+        req_id: String,
+        armed: bool,
+    }
+
+    impl Drop for StreamCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.pending_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&self.req_id);
+            }
+        }
+    }
+
     /// Outbound event delivered from the connection task to the `HostRuntime`.
     #[derive(Debug, Clone)]
     pub enum ConnectionEvent {
@@ -392,6 +416,7 @@ pub mod native_ws {
         is_routed: bool,
         outbound_tx: mpsc::UnboundedSender<WsMessage>,
         pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
+        pending_streams: Arc<Mutex<HashMap<String, PendingStream>>>,
         routes: RouteMap,
         terminal_bridge: Arc<Mutex<TerminalSlotBridge>>,
         diff_assembler: Arc<Mutex<DiffStreamAssembler>>,
@@ -580,6 +605,117 @@ pub mod native_ws {
                         | InFlightFailureAction::ConnectionLostIdempotent { error } => Err(error),
                     }
                 }
+            }
+        }
+
+        /// Sends a correlated streaming session RPC (such as `usage.list_reports.request`),
+        /// forwarding every frame matching `update_type` immediately to `update_tx` before the
+        /// final response resolves `done_tx`.
+        ///
+        /// Always removes the waiter on completion, `rpc_error`, timeout, disconnect, or future drop.
+        pub async fn send_streaming_rpc(
+            &self,
+            mut message: Value,
+            update_type: &str,
+            timeout: Duration,
+            update_tx: mpsc::UnboundedSender<Value>,
+        ) -> Result<(String, Value), String> {
+            let req_id = match message.get("requestId").and_then(Value::as_str) {
+                Some(existing) if !existing.is_empty() => existing.to_owned(),
+                _ => {
+                    let generated = self.next_request_id("stream");
+                    if let Some(obj) = message.as_object_mut() {
+                        obj.insert("requestId".to_owned(), Value::String(generated.clone()));
+                    }
+                    generated
+                }
+            };
+
+            if !self.is_alive() {
+                return match classify_connection_loss(
+                    &self.server_id,
+                    &req_id,
+                    true,
+                    "connection lost before sending streaming request",
+                ) {
+                    InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                    | InFlightFailureAction::ConnectionLostIdempotent { error }
+                    | InFlightFailureAction::TimeoutKeepConnection { error } => Err(error),
+                };
+            }
+
+            let (done_tx, done_rx) = oneshot::channel();
+            {
+                let mut map = self
+                    .pending_streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.insert(
+                    req_id.clone(),
+                    PendingStream {
+                        update_type: update_type.to_owned(),
+                        update_tx,
+                        done_tx,
+                    },
+                );
+            }
+            let mut guard = StreamCleanupGuard {
+                pending_streams: Arc::clone(&self.pending_streams),
+                req_id: req_id.clone(),
+                armed: true,
+            };
+
+            let envelope = json!({
+                "type": "session",
+                "message": message,
+            });
+            let encoded = serde_json::to_string(&envelope)
+                .map_err(|err| format!("failed to serialize streaming RPC: {err}"))?;
+
+            if self
+                .outbound_tx
+                .send(WsMessage::Text(encoded.into()))
+                .is_err()
+            {
+                return match classify_connection_loss(
+                    &self.server_id,
+                    &req_id,
+                    true,
+                    "socket writer closed during streaming send",
+                ) {
+                    InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                    | InFlightFailureAction::ConnectionLostIdempotent { error }
+                    | InFlightFailureAction::TimeoutKeepConnection { error } => Err(error),
+                };
+            }
+
+            match tokio::time::timeout(timeout, done_rx).await {
+                Ok(Ok(result)) => {
+                    guard.armed = false;
+                    result.map(|val| (req_id, val))
+                }
+                Ok(Err(_)) => {
+                    guard.armed = false;
+                    match classify_connection_loss(
+                        &self.server_id,
+                        &req_id,
+                        true,
+                        "socket disconnected while awaiting streaming response",
+                    ) {
+                        InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                        | InFlightFailureAction::ConnectionLostIdempotent { error }
+                        | InFlightFailureAction::TimeoutKeepConnection { error } => Err(error),
+                    }
+                }
+                Err(_) => match classify_rpc_timeout(
+                    Some(&self.server_id),
+                    &req_id,
+                    timeout.as_millis() as u64,
+                ) {
+                    InFlightFailureAction::TimeoutKeepConnection { error }
+                    | InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                    | InFlightFailureAction::ConnectionLostIdempotent { error } => Err(error),
+                },
             }
         }
 
@@ -1548,6 +1684,8 @@ pub mod native_ws {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<WsMessage>();
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_streams: Arc<Mutex<HashMap<String, PendingStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
@@ -1607,6 +1745,7 @@ pub mod native_ws {
         let reader_parent = parent.clone();
         let reader_route_id = route_id;
         let reader_pending = Arc::clone(&pending);
+        let reader_pending_streams = Arc::clone(&pending_streams);
         let reader_routes = Arc::clone(&routes);
         let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_diff = Arc::clone(&diff_assembler);
@@ -1640,6 +1779,7 @@ pub mod native_ws {
                     raw,
                     &mut frame_transport,
                     &reader_pending,
+                    &reader_pending_streams,
                     &reader_routes,
                     &reader_bridge,
                     &reader_diff,
@@ -1655,6 +1795,7 @@ pub mod native_ws {
             finalize_disconnected(
                 &reader_alive,
                 &reader_pending,
+                &reader_pending_streams,
                 &reader_routes,
                 &reader_bridge,
                 &reader_diff,
@@ -1671,6 +1812,7 @@ pub mod native_ws {
                 is_routed: true,
                 outbound_tx: out_tx,
                 pending,
+                pending_streams,
                 routes,
                 terminal_bridge,
                 diff_assembler,
@@ -1690,6 +1832,7 @@ pub mod native_ws {
         raw: TransportFrame,
         frame_transport: &mut Option<FrameTransport>,
         pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
+        pending_streams: &Arc<Mutex<HashMap<String, PendingStream>>>,
         routes: &RouteMap,
         bridge: &Arc<Mutex<TerminalSlotBridge>>,
         diff: &Arc<Mutex<DiffStreamAssembler>>,
@@ -1835,6 +1978,46 @@ pub mod native_ws {
                     }
 
                     if let Some(rid) = req_id {
+                        // Streaming RPCs deliver zero or more `update_type` frames before
+                        // resolving and removing the pending stream entry on final response.
+                        let stream_update_tx = {
+                            let map = pending_streams.lock().unwrap_or_else(|e| e.into_inner());
+                            map.get(rid).and_then(|s| {
+                                if s.update_type == msg_type {
+                                    Some(s.update_tx.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(tx) = stream_update_tx {
+                            let _ = tx.send(val);
+                            return Ok(());
+                        }
+                        let stream_waiter = pending_streams
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(rid);
+                        if let Some(pending_stream) = stream_waiter {
+                            if msg_type == "rpc_error" {
+                                let payload = val.get("payload").unwrap_or(&val);
+                                let code = payload.get("code").and_then(Value::as_str);
+                                let err_msg = payload
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("daemon RPC error");
+                                let _ = pending_stream.done_tx.send(Err(daemon_rpc_error(
+                                    Some(server_id),
+                                    Some(rid),
+                                    code,
+                                    err_msg,
+                                )));
+                            } else {
+                                let _ = pending_stream.done_tx.send(Ok(val));
+                            }
+                            return Ok(());
+                        }
+
                         let waiter = pending
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1904,6 +2087,7 @@ pub mod native_ws {
     fn finalize_disconnected(
         alive: &Arc<AtomicBool>,
         pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
+        pending_streams: &Arc<Mutex<HashMap<String, PendingStream>>>,
         routes: &RouteMap,
         bridge: &Arc<Mutex<TerminalSlotBridge>>,
         diff: &Arc<Mutex<DiffStreamAssembler>>,
@@ -1930,6 +2114,19 @@ pub mod native_ws {
                 code: "host_offline".to_owned(),
                 message: disconnect_reason.clone(),
             });
+        }
+
+        let drained_streams: Vec<(String, PendingStream)> = {
+            let mut map = pending_streams.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (rid, stream) in drained_streams {
+            let err = match classify_connection_loss(server_id, &rid, true, &disconnect_reason) {
+                InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                | InFlightFailureAction::ConnectionLostIdempotent { error }
+                | InFlightFailureAction::TimeoutKeepConnection { error } => error,
+            };
+            let _ = stream.done_tx.send(Err(err));
         }
 
         let drained: Vec<(String, PendingRpc)> = {
@@ -1965,6 +2162,8 @@ pub mod native_ws {
         let (close_tx, mut close_rx) = oneshot::channel::<()>();
         let (close_code_tx, mut close_code_rx) = oneshot::channel::<(u16, String)>();
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_streams: Arc<Mutex<HashMap<String, PendingStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
@@ -2046,6 +2245,7 @@ pub mod native_ws {
         });
 
         let reader_pending = Arc::clone(&pending);
+        let reader_pending_streams = Arc::clone(&pending_streams);
         let reader_routes = Arc::clone(&routes);
         let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_diff = Arc::clone(&diff_assembler);
@@ -2122,6 +2322,7 @@ pub mod native_ws {
                     raw,
                     &mut frame_transport,
                     &reader_pending,
+                    &reader_pending_streams,
                     &reader_routes,
                     &reader_bridge,
                     &reader_diff,
@@ -2137,6 +2338,7 @@ pub mod native_ws {
             finalize_disconnected(
                 &reader_alive,
                 &reader_pending,
+                &reader_pending_streams,
                 &reader_routes,
                 &reader_bridge,
                 &reader_diff,
@@ -2152,6 +2354,7 @@ pub mod native_ws {
             is_routed: false,
             outbound_tx: out_tx,
             pending,
+            pending_streams,
             routes,
             terminal_bridge,
             diff_assembler,

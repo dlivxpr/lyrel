@@ -39,6 +39,7 @@ use crate::agent_queue::AgentMessageQueueStore;
 use crate::agent_subscriptions::AgentSubscriptionStore;
 use crate::auto_archive::AutoArchiveCoordinator;
 use crate::connected_hosts::{ConnectedHostsConfig, ConnectedHostsService};
+use crate::daemon_config::DaemonConfigStore;
 use crate::database::DaemonDatabase;
 use crate::diff_service::{DiffService, DiffServiceConfig};
 use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
@@ -56,6 +57,9 @@ use crate::hub_controller::{
     HubRetryPolicy, daemon_public_key_fingerprint,
 };
 use crate::managed_processes::ManagedProcessLedger;
+use crate::mcp_server::{
+    EXTERNAL_MCP_PATH, LEGACY_EXTERNAL_MCP_PATH, McpServerService, handle_external_mcp_http_request,
+};
 use crate::mock_providers::default_mock_providers;
 use crate::network_tunnel::{
     NETWORK_TUNNEL_WS_PATH, NetworkTunnelConfig, NetworkTunnelService, handle_tunnel_ws_connection,
@@ -73,6 +77,8 @@ use crate::revocation::RevocationBus;
 use crate::terminal_activity::ActivityError;
 use crate::terminal_service::{TerminalService, TerminalServiceConfig, TerminalServiceError};
 use crate::tool_catalog::{LyrelToolCatalog, McpHttpReply, handle_mcp_json_rpc};
+use crate::tunnels::TunnelManager;
+use crate::usage::service::UsageService;
 use crate::workspace_git_runtime::WorkspaceGitRuntimeStore;
 use crate::workspace_labels::{WorkspaceLabelError, WorkspaceLabelStore};
 use crate::workspaces::WorkspaceRegistry;
@@ -115,6 +121,10 @@ pub struct SharedDaemonState {
     pub revocation: Arc<RevocationBus>,
     /// Built-in binary `network-tunnel` service with SSRF/IMDSv2 blocking and `4401` revocation.
     pub network_tunnel: Arc<NetworkTunnelService>,
+    /// Shared built-in tunnel provider registry and exposure lifecycle manager.
+    pub tunnels: Arc<TunnelManager>,
+    /// External MCP server HTTP runtime, `pmcp_` credential store, and isolated tunnel listener.
+    pub mcp_server: Arc<McpServerService>,
     /// Persistent cross-host `agent_subscriptions` SQLite store.
     pub agent_subscriptions: Arc<AgentSubscriptionStore>,
     /// **Connected host** registry, single-link multiplexer, `0x30` router, and recovery service.
@@ -175,6 +185,10 @@ pub struct SharedDaemonState {
     pub hub: Arc<HubRelationshipController>,
     /// Mapping of **Hub** `executionId` -> local `agentId` for control/event forwarding.
     pub hub_executions: Arc<HubExecutionRegistry>,
+    /// Atomic persisted daemon configuration (`$LYREL_HOME/lyrel.json`, fallback read `paseo.json`).
+    pub daemon_config: Arc<DaemonConfigStore>,
+    /// Streaming read-only **Usage source** service gated by host-wide **Check usage**.
+    pub usage: Arc<UsageService>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
     /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
@@ -237,6 +251,27 @@ impl SharedDaemonState {
         self
     }
 
+    /// Replaces the default [`TunnelManager`] (e.g. to inject fake CLI configs in tests),
+    /// re-binding `mcp_server` to the replacement manager.
+    pub fn with_tunnels(mut self, tunnels: Arc<TunnelManager>) -> Self {
+        self.tunnels = Arc::clone(&tunnels);
+        let mcp_server = Arc::new(McpServerService::new(
+            Arc::clone(&self.database),
+            Arc::clone(&self.daemon_config),
+            tunnels,
+            Arc::clone(&self.tool_catalog),
+        ));
+        mcp_server.install_default_oauth_hook(Arc::clone(&self.database));
+        self.mcp_server = mcp_server;
+        self
+    }
+
+    /// Replaces the default [`McpServerService`] (e.g. for isolated tests).
+    pub fn with_mcp_server(mut self, mcp_server: Arc<McpServerService>) -> Self {
+        self.mcp_server = mcp_server;
+        self
+    }
+
     /// Replaces the default [`HubRelationshipController`] (e.g. with a custom retry policy in tests).
     pub fn with_hub_controller(mut self, hub: Arc<HubRelationshipController>) -> Self {
         self.hub = hub;
@@ -246,6 +281,27 @@ impl SharedDaemonState {
     /// Replaces the default [`ConnectedHostsService`] (e.g. with custom channel limits or backoff in tests).
     pub fn with_connected_hosts(mut self, connected_hosts: Arc<ConnectedHostsService>) -> Self {
         self.connected_hosts = connected_hosts;
+        self
+    }
+
+    /// Replaces the default [`DaemonConfigStore`] (e.g. for isolated tests),
+    /// re-binding `mcp_server` to the replacement store.
+    pub fn with_daemon_config(mut self, daemon_config: Arc<DaemonConfigStore>) -> Self {
+        self.daemon_config = Arc::clone(&daemon_config);
+        let mcp_server = Arc::new(McpServerService::new(
+            Arc::clone(&self.database),
+            daemon_config,
+            Arc::clone(&self.tunnels),
+            Arc::clone(&self.tool_catalog),
+        ));
+        mcp_server.install_default_oauth_hook(Arc::clone(&self.database));
+        self.mcp_server = mcp_server;
+        self
+    }
+
+    /// Replaces the default [`UsageService`] (e.g. to inject isolated fixtures in tests).
+    pub fn with_usage_service(mut self, usage: Arc<UsageService>) -> Self {
+        self.usage = usage;
         self
     }
 
@@ -484,6 +540,9 @@ impl SharedDaemonState {
         access.attach_revocation_bus(Arc::clone(&revocation));
         let network_tunnel =
             NetworkTunnelService::new(Arc::clone(&revocation), NetworkTunnelConfig::default());
+        let tunnels = Arc::new(TunnelManager::with_builtin_providers(Arc::clone(
+            &managed_processes,
+        )));
         let agent_subscriptions = Arc::new(AgentSubscriptionStore::new(Arc::clone(&database)));
         let connected_hosts_label = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
@@ -505,12 +564,36 @@ impl SharedDaemonState {
             Arc::clone(&file_observer),
             Arc::clone(&file_guard),
         ));
+        let daemon_config = Arc::new(DaemonConfigStore::open(&lyrel_home));
+        let mcp_server = Arc::new(McpServerService::new(
+            Arc::clone(&database),
+            Arc::clone(&daemon_config),
+            Arc::clone(&tunnels),
+            Arc::clone(&tool_catalog),
+        ));
+        mcp_server.install_default_oauth_hook(Arc::clone(&database));
+        let proxy_cfg = crate::proxy::resolve_proxy_from_current_env().config;
+        let usage = Arc::new(UsageService::new(
+            Arc::clone(&daemon_config),
+            Some(Arc::clone(&provider_instances)),
+            proxy_cfg,
+        ));
+        let agents_for_usage = Arc::clone(&agents);
+        usage.set_agent_provider_lookup(Arc::new(move |agent_id: &str| {
+            agents_for_usage
+                .get_agent(agent_id)
+                .ok()
+                .flatten()
+                .map(|a| a.provider)
+        }));
         Ok(Self {
             database,
             access,
             active_sessions,
             revocation,
             network_tunnel,
+            tunnels,
+            mcp_server,
             agent_subscriptions,
             connected_hosts,
             delivery,
@@ -541,6 +624,8 @@ impl SharedDaemonState {
             hub_cli_auth,
             hub,
             hub_executions,
+            daemon_config,
+            usage,
             daemon_shutdown,
             lyrel_home,
             relay: Mutex::new(None),
@@ -583,6 +668,8 @@ pub struct DaemonHttpServer {
     local_addr: SocketAddr,
     shutdown: CancellationToken,
     daemon_shutdown: CancellationToken,
+    mcp_server: Arc<McpServerService>,
+    tunnels: Arc<TunnelManager>,
     task: JoinHandle<()>,
 }
 
@@ -621,6 +708,9 @@ impl DaemonHttpServer {
         state.connected_hosts.start_background_tasks();
         let shutdown = CancellationToken::new();
         let daemon_shutdown = state.daemon_shutdown.clone();
+        let mcp_server = Arc::clone(&state.mcp_server);
+        mcp_server.start_on_addr(local_addr);
+        let tunnels = Arc::clone(&state.tunnels);
         let ctx = AppContext {
             state,
             config: Arc::new(config),
@@ -641,6 +731,8 @@ impl DaemonHttpServer {
             local_addr,
             shutdown,
             daemon_shutdown,
+            mcp_server,
+            tunnels,
             task,
         })
     }
@@ -654,17 +746,34 @@ impl DaemonHttpServer {
     pub async fn shutdown(self) {
         self.daemon_shutdown.cancel();
         self.shutdown.cancel();
+        self.mcp_server.shutdown().await;
+        self.tunnels.shutdown().await;
         let _ = self.task.await;
     }
 }
 
 fn build_router(ctx: AppContext) -> Router {
     Router::new()
-        // ② External /mcp and COMPAT /mcp/agents (ANY Origin -> 403; else JSON 404).
-        .route("/mcp", any(external_mcp_handler))
-        .route("/mcp/{*rest}", any(external_mcp_handler))
-        .route("/mcp/agents", any(external_mcp_handler))
-        .route("/mcp/agents/{*rest}", any(external_mcp_handler))
+        // ② External /mcp and COMPAT(legacyExternalMcpPath) /mcp/agents (expiry 2027-06-14)
+        // mounted after DNS-rebinding Host guard and BEFORE global CORS / SPA / daemon Bearer auth.
+        .route(EXTERNAL_MCP_PATH, any(external_mcp_handler))
+        .route("/mcp/{*rest}", any(external_mcp_subpath_handler))
+        .route(LEGACY_EXTERNAL_MCP_PATH, any(external_mcp_handler))
+        .route("/mcp/agents/{*rest}", any(external_mcp_subpath_handler))
+        // Ticket 05 OAuth 2.1 + PKCE discovery and authorization hook routes (JSON 404 until wired).
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth_http_handler),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth_http_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_http_handler),
+        )
+        .route("/oauth/{*rest}", any(oauth_http_handler))
         // ③ Internal agent MCP adapter bound to per-agent token & unified LyrelToolCatalog.
         .route("/_internal/mcp/agents", post(internal_agent_mcp_handler))
         .route(
@@ -703,6 +812,11 @@ async fn host_guard_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    // OAuth discovery/login routes perform their own `knownOrigins -> 421 Misdirected Request`
+    // validation (supporting configured `publicUrl` and returning 421 instead of 403).
+    if is_oauth_path(req.uri().path()) {
+        return next.run(req).await;
+    }
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
     if !is_hostname_allowed(host, &ctx.config.allowed_hosts) {
         return json_error(
@@ -714,20 +828,57 @@ async fn host_guard_middleware(
     next.run(req).await
 }
 
-async fn external_mcp_handler(headers: HeaderMap) -> Response {
-    // Hard-reject ANY Origin header on external /mcp and COMPAT /mcp/agents.
+fn is_oauth_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server"
+    ) || path == "/oauth"
+        || path.starts_with("/oauth/")
+}
+
+async fn external_mcp_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    let request_origin = resolve_request_origin(req.headers());
+    handle_external_mcp_http_request(&ctx.state.mcp_server, req, request_origin.as_deref()).await
+}
+
+async fn external_mcp_subpath_handler(headers: HeaderMap) -> Response {
+    // Hard-reject ANY Origin header on external /mcp/* and COMPAT /mcp/agents/* subpaths.
     if headers.contains_key(ORIGIN) {
         return json_error(
             StatusCode::FORBIDDEN,
-            "origin_not_allowed",
-            "Origin header is not permitted on MCP endpoints",
+            "forbidden",
+            "Browser requests are refused.",
         );
     }
-    json_error(
-        StatusCode::NOT_FOUND,
-        "not_found",
-        "MCP endpoint is not enabled",
-    )
+    json_error(StatusCode::NOT_FOUND, "not_found", "MCP endpoint not found")
+}
+
+async fn oauth_http_handler(State(ctx): State<AppContext>, req: Request) -> Response {
+    ctx.state
+        .mcp_server
+        .handle_oauth_http(req, None, false)
+        .await
+}
+
+fn resolve_request_origin(headers: &HeaderMap) -> Option<String> {
+    let host = headers
+        .get("x-forwarded-host")
+        .or_else(|| headers.get(HOST))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let proto = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(str::trim)
+        .filter(|s| s.eq_ignore_ascii_case("https"))
+        .map(|_| "https")
+        .unwrap_or("http");
+    Some(format!("{proto}://{host}"))
 }
 
 const MAX_INTERNAL_MCP_BODY_BYTES: usize = 1024 * 1024;

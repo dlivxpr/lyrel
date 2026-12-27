@@ -91,6 +91,16 @@ pub fn daemon_log_path(home: &Path) -> PathBuf {
     home.join("daemon.log")
 }
 
+/// Path to the persisted daemon configuration file (`$LYREL_HOME/lyrel.json`).
+pub fn daemon_config_path(home: &Path) -> PathBuf {
+    home.join("lyrel.json")
+}
+
+/// Legacy read-only fallback path (`$LYREL_HOME/paseo.json`) consulted only for missing keys.
+pub fn legacy_daemon_config_path(home: &Path) -> PathBuf {
+    home.join("paseo.json")
+}
+
 /// Directory storing managed child process ledger records (`$LYREL_HOME/runtime/managed-processes`).
 pub fn managed_processes_dir(home: &Path) -> PathBuf {
     home.join("runtime").join("managed-processes")

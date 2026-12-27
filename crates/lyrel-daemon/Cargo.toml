@@ -22,21 +22,25 @@ bytes.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
 getrandom = "0.3"
+httpdate = "1"
 lyrel-crypto = { path = "../lyrel-crypto" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-terminal-worker = { path = "../lyrel-terminal-worker" }
 lyrel-workflows = { path = "../lyrel-workflows" }
 notify = "8"
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "process"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
+webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

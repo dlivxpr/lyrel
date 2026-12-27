@@ -34,7 +34,7 @@ use lyrel_protocol::limits::{
 };
 use lyrel_protocol::session::checkout_forge::{CheckoutForgeInbound, CheckoutForgeOutbound};
 use lyrel_protocol::session::daemon::{
-    DaemonInbound, DaemonOutbound, RpcErrorPayload, StatusPayload,
+    DaemonInbound, DaemonOutbound, RpcErrorPayload, SessionEventSubscription, StatusPayload,
 };
 use lyrel_protocol::session::fs::FsOutbound;
 use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
@@ -291,6 +291,13 @@ pub fn default_server_features() -> ServerFeatures {
         hub_agent_rpc: Some(true),
         connected_hosts: Some(true),
         host_multiplexing: Some(true),
+        usage_setting: Some(true),
+        usage_sources: Some(true),
+        usage_report_updates: Some(true),
+        provider_usage_list: Some(true),
+        tunnel_providers: Some(true),
+        mcp_server: Some(true),
+        mcp_server_oauth: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -1401,15 +1408,91 @@ async fn handle_session_message(
                 } else {
                     None
                 };
+                let want_usage_updates = req
+                    .events
+                    .contains(&SessionEventSubscription::StatusUsageReportChanged);
+                let want_config_updates = req
+                    .events
+                    .contains(&SessionEventSubscription::StatusDaemonConfigChanged);
+                let forward_cancel = CancellationToken::new();
+                let on_release_cancel = forward_cancel.clone();
                 match state.delivery.begin_subscription(
                     &ctx,
                     "session-events",
                     requested,
                     Some("session-events"),
                     Arc::new(|| true),
-                    Arc::new(|| {}),
+                    Arc::new(move || on_release_cancel.cancel()),
                 ) {
                     Ok(sub) => {
+                        if want_usage_updates {
+                            let mut rx = state.usage.subscribe();
+                            let sender_sub = sender.clone();
+                            let stop = forward_cancel.clone();
+                            let sub_stop = session_cancel.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        _ = stop.cancelled() => break,
+                                        _ = sub_stop.cancelled() => break,
+                                        res = rx.recv() => {
+                                            match res {
+                                                Ok(report) => {
+                                                    let mut extra = serde_json::Map::new();
+                                                    if let Ok(val) = serde_json::to_value(&report) {
+                                                        extra.insert("report".to_owned(), val);
+                                                    }
+                                                    send_session_outbound(
+                                                        &sender_sub,
+                                                        &DaemonOutbound::Status {
+                                                            payload: StatusPayload {
+                                                                status: "usage_report_changed".to_owned(),
+                                                                extra,
+                                                            },
+                                                        },
+                                                    );
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                        if want_config_updates {
+                            let mut rx = state.daemon_config.subscribe();
+                            let sender_sub = sender.clone();
+                            let stop = forward_cancel;
+                            let sub_stop = session_cancel.clone();
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        _ = stop.cancelled() => break,
+                                        _ = sub_stop.cancelled() => break,
+                                        res = rx.recv() => {
+                                            match res {
+                                                Ok(config) => {
+                                                    let mut extra = serde_json::Map::new();
+                                                    extra.insert("config".to_owned(), config);
+                                                    send_session_outbound(
+                                                        &sender_sub,
+                                                        &DaemonOutbound::Status {
+                                                            payload: StatusPayload {
+                                                                status: "daemon_config_changed".to_owned(),
+                                                                extra,
+                                                            },
+                                                        },
+                                                    );
+                                                }
+                                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        }
                         let resp = DaemonOutbound::SessionEventsSetSubscriptionResponse {
                             payload: json!({
                                 "requestId": req.request_id,
@@ -1424,6 +1507,39 @@ async fn handle_session_message(
                             &req.request_id,
                             Some("session.events.set_subscription.request"),
                             "invalid_subscription_id",
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+            DaemonInbound::GetDaemonConfigRequest(req) => {
+                let config = state.daemon_config.get();
+                let resp = DaemonOutbound::GetDaemonConfigResponse {
+                    payload: json!({
+                        "requestId": req.request_id,
+                        "config": config,
+                    }),
+                };
+                send_session_outbound(sender, &resp);
+            }
+            DaemonInbound::SetDaemonConfigRequest(req) => {
+                match state.daemon_config.apply_patch(&req.config) {
+                    Ok(config) => {
+                        state.usage.notify_config_changed();
+                        let resp = DaemonOutbound::SetDaemonConfigResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "config": config,
+                            }),
+                        };
+                        send_session_outbound(sender, &resp);
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("set_daemon_config_request"),
+                            err.code(),
                             &err.to_string(),
                         );
                     }
@@ -1524,6 +1640,20 @@ async fn handle_session_message(
                 );
             }
         }
+        SessionInboundMessage::McpServer(inner) => {
+            crate::ws_mcp_rpc::handle_mcp_server_rpc(
+                *inner,
+                crate::ws_mcp_rpc::McpRpcContext {
+                    source_id,
+                    ownership,
+                    client_subscription_id,
+                    caller_permissions: authz.list_permissions(),
+                    session_cancel,
+                    state: Arc::clone(state),
+                    sender: sender.clone(),
+                },
+            );
+        }
         SessionInboundMessage::Tunnels(inner) => match *inner {
             TunnelsInbound::NetworkTunnelCreateTicketRequest(req) => {
                 let (admission, is_password_only, is_unprotected_relay) = match session_token {
@@ -1574,12 +1704,14 @@ async fn handle_session_message(
                 }
             }
             other => {
-                send_rpc_error(
-                    sender,
-                    request_id.as_deref().unwrap_or(""),
-                    Some(other.wire_type()),
-                    "not_implemented",
-                    "Operation not implemented in Slice 4 Ticket 06",
+                crate::ws_tunnel_rpc::handle_tunnels_rpc(
+                    other,
+                    source_id,
+                    ownership,
+                    client_subscription_id,
+                    session_cancel,
+                    Arc::clone(state),
+                    sender.clone(),
                 );
             }
         },

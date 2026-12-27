@@ -12,7 +12,7 @@ export type SidebarSortMode = "lastPrompt" | "updatedAt";
 export type SidebarHeaderItemId = "search" | "newWorkspace" | "hostFilter" | "sort";
 
 /** Configurable Sidebar footer slot IDs. */
-export type SidebarFooterItemId = "settings" | "gallery" | "connectionStatus";
+export type SidebarFooterItemId = "usage" | "settings" | "gallery" | "connectionStatus";
 
 export interface SidebarSlotItem<Id extends string = string> {
   readonly id: Id;
@@ -77,6 +77,7 @@ export const DEFAULT_HEADER_ITEMS: readonly SidebarSlotItem<SidebarHeaderItemId>
 ];
 
 export const DEFAULT_FOOTER_ITEMS: readonly SidebarSlotItem<SidebarFooterItemId>[] = [
+  { id: "usage", visible: true },
   { id: "settings", visible: true },
   { id: "gallery", visible: true },
   { id: "connectionStatus", visible: true },

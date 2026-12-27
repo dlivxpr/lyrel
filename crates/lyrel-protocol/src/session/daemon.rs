@@ -224,6 +224,46 @@ pub struct DaemonAuthPasswordSetRequest {
     pub current_password: Option<String>,
 }
 
+// COMPAT(usageSetting): added in v0.14, remove after 2027-05-01.
+
+/// Host-wide `usage` configuration section governing **Check usage**.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUsageConfig {
+    /// Whether account discovery and vendor quota requests are enabled.
+    /// Defaults to `true` when omitted (including hosts without `usageSetting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl DaemonUsageConfig {
+    /// Returns the effective **Check usage** state (`true` when unset).
+    pub const fn is_enabled(&self) -> bool {
+        match self.enabled {
+            Some(v) => v,
+            None => true,
+        }
+    }
+}
+
+/// Typed patch helper for `set_daemon_config_request` toggling host-wide `usage.enabled`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonUsageConfigPatch {
+    /// Optional `usage` configuration patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<DaemonUsageConfig>,
+}
+
+impl DaemonUsageConfigPatch {
+    /// Returns the effective **Check usage** state implied by this patch (`true` when unset).
+    pub fn usage_enabled(&self) -> bool {
+        self.usage
+            .as_ref()
+            .is_none_or(DaemonUsageConfig::is_enabled)
+    }
+}
+
 /// Request payload for `set_daemon_config_request`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

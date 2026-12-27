@@ -21,6 +21,7 @@ pub mod secure_store;
 pub mod slice2_dto;
 pub mod slice3_dto;
 pub mod slice4_dto;
+pub mod slice5_dto;
 pub mod ssh_tunnel;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
@@ -78,6 +79,19 @@ pub use slice4_dto::{
     HubDisconnectResultDto, HubPermissionsUpdateInputDto, HubStatusDto, NetworkTunnelTicketDto,
     PairAndConnectResultDto, ProjectTriggersValidationDto, RelayConfigInputDto, RelayStatusDto,
     TriggerDiagnosticDto, TriggerValidationItemDto,
+};
+pub use slice5_dto::{
+    DaemonUsageSettingDto, HostServerFeaturesDto, McpServerAccessSnapshotDto,
+    McpServerApprovalCodeCreateResultDto, McpServerApprovalDecideInputDto,
+    McpServerApprovalDecideResultDto, McpServerApprovalDto, McpServerAuthPatchDto,
+    McpServerAuthSettingsDto, McpServerConfigureInputDto, McpServerCredentialDto,
+    McpServerCredentialRevokeResultDto, McpServerStatusDto, McpServerTokenCreateInputDto,
+    McpServerTokenCreateResultDto, McpServerTunnelStatusDto, TunnelExposureCloseResultDto,
+    TunnelExposureDto, TunnelExposureOpenInputDto, TunnelExposureTargetDto,
+    TunnelProviderAvailabilityDto, TunnelProviderInfoDto, UsageBalanceDto, UsageDetailDto,
+    UsageLastSuccessfulDto, UsageListReportsInputDto, UsageListReportsResultDto,
+    UsageLoginErrorDto, UsageProblemDto, UsageProviderInstanceRefDto, UsageRefreshDeferredDto,
+    UsageReportEntryDto, UsageStreamEventDto, UsageWindowDto,
 };
 pub use svg_sanitize::SvgIcon;
 pub use terminal_bridge::{

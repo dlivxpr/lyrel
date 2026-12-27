@@ -70,7 +70,7 @@ test("reorders and shifts sidebar header and footer items cleanly", () => {
   expect(reordered.map((i) => i.id)).toEqual(["sort", "search", "newWorkspace", "hostFilter"]);
 
   const shifted = shiftSlot(DEFAULT_FOOTER_ITEMS, "gallery", -1);
-  expect(shifted.map((i) => i.id)).toEqual(["gallery", "settings", "connectionStatus"]);
+  expect(shifted.map((i) => i.id)).toEqual(["usage", "gallery", "settings", "connectionStatus"]);
 });
 
 test("pop-out placement uses screenPoint when present and centered offset fallback on Linux null", () => {

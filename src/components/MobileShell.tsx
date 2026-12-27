@@ -19,6 +19,7 @@ import { HostRuntime, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { NewWorkspaceDialog } from "../composer";
 import { ExplorerSidebar } from "../explorer";
+import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { currentRoute, type AppRoute } from "../router";
 import {
   handleMobileBack,
@@ -836,6 +837,7 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
  * - Android `BackHandler` popping strictly: top overlay/`Sheet` → center panel → nav stack
  */
 export function MobileShell(props: MobileShellProps): JSX.Element {
+  void hydrateUsagePrefs();
   const quickDraft = signal("");
   const newWorkspaceOpen = signal(false);
   const archivedOpen = signal(false);
@@ -978,6 +980,7 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
 
       <MobileSheetStack />
       <CommandCenter />
+      <UsageModal />
     </View>
   );
 }

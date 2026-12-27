@@ -47,6 +47,7 @@ import {
   StatusPill,
   Switch,
 } from "../ui";
+import { UsageSidebarItem } from "../usage";
 import {
   directoryLoading,
   hostsMirror,
@@ -87,6 +88,8 @@ function headerSlotLabel(id: SidebarHeaderItemId): string {
 
 function footerSlotLabel(id: SidebarFooterItemId): string {
   switch (id) {
+    case "usage":
+      return t("usage.sidebar.title");
     case "settings":
       return t("shell.sidebar.itemSettings");
     case "gallery":
@@ -226,6 +229,8 @@ export function Sidebar(props: SidebarProps): JSX.Element {
 
   const renderFooterSlot = (id: SidebarFooterItemId): JSX.Element => {
     switch (id) {
+      case "usage":
+        return <UsageSidebarItem />;
       case "settings":
         return (
           <Button

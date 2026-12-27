@@ -387,6 +387,7 @@ async fn wait_for_host_status(
 ) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut counter = 0u64;
+    let mut last_seen = Value::Null;
     loop {
         counter += 1;
         send_session(
@@ -408,13 +409,15 @@ async fn wait_for_host_status(
         if let Some(host) = resp["payload"]["directory"]["hosts"]
             .as_array()
             .and_then(|arr| arr.iter().find(|h| h["registrationId"] == registration_id))
-            && host["status"].as_str() == Some(expected_status)
         {
-            return host.clone();
+            if host["status"].as_str() == Some(expected_status) {
+                return host.clone();
+            }
+            last_seen = host.clone();
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "timed out waiting for host {registration_id} status={expected_status}"
+            "timed out waiting for host {registration_id} status={expected_status}; last={last_seen}"
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -863,7 +866,7 @@ async fn single_virtual_channel_overflow_isolates_sibling_session_and_physical_l
     let b = TestDaemon::start_with_hosts_config(
         "srv_b_ovf",
         ConnectedHostsConfig {
-            max_channel_buffered_bytes: 1200, // Small enough for a single large hosts.list response to overflow!
+            max_channel_buffered_bytes: 1500, // Large enough for server_info handshake, small enough for hosts.list to overflow!
             ..ConnectedHostsConfig::default()
         },
     )
@@ -1091,7 +1094,9 @@ async fn permission_intersection_blocks_escalation_and_preserves_routed_provenan
             "owner",
         )
         .expect("create invite on B");
-    let link_url = format!("{}?invite={}", b.ws_url(), inv.token);
+    let mut link_url = url::Url::parse(&b.ws_url()).expect("parse ws url");
+    link_url.query_pairs_mut().append_pair("invite", &inv.token);
+    let link_url = link_url.to_string();
 
     let (mut owner_a, _) = open_owner_session(a.addr, "owner-a").await;
     send_session(

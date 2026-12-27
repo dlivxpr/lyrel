@@ -2591,6 +2591,18 @@ pub fn intersect_permissions(
     a.iter().copied().filter(|p| allowed.contains(p)).collect()
 }
 
+/// Computes the effective permissions forwarded when an external MCP caller invokes a tool or
+/// session routed to a **Connected host**.
+///
+/// Strictly intersects the external token's own grants with the physical link ceiling so external
+/// requests can never escalate to daemon owner permissions.
+pub fn effective_external_route_permissions(
+    external_token_permissions: &[DaemonPermission],
+    physical_link_permissions: &[DaemonPermission],
+) -> Vec<DaemonPermission> {
+    intersect_permissions(external_token_permissions, physical_link_permissions)
+}
+
 /// Rewrites a caller's first tunneled `hello` frame so the caller can never spoof `auth`,
 /// escalate beyond its own `caller_permissions`, or drop provenance.
 fn rewrite_caller_routed_hello(

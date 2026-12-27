@@ -11,6 +11,8 @@ import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import { DevicesGovernanceSection } from "../devices";
 import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
+import { ExternalMcpSettingsSection } from "../mcp-server";
+import { UsageSettingsSection } from "../usage";
 import {
   Button,
   Field,
@@ -268,7 +270,11 @@ export function SettingsPage(): JSX.Element {
 
         <HubAndTriggersPanel />
 
+        <ExternalMcpSettingsSection />
+
         <ProvidersSettingsSection />
+
+        <UsageSettingsSection />
 
         <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
           <View class="gap-1">
