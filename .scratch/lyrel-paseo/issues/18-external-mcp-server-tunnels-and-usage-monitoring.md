@@ -56,3 +56,7 @@ Blocked by: 02, 03, 06, 10
    - MCP Settings 页完整支持开关、令牌管理、审批队列/预授权码、隧道配置与 Claude Code / Codex / 通用 HTTP MCP 接入配置一键复制。
 
 - 已同步在 [DESIGN.md](../../../DESIGN.md) Motion Inventory 登记 `Usage Modal, Sidebar Footer & External MCP Settings` 行。
+
+## Comments
+
+- **2026-12-27 — 实施完成并已合入本地 `main`（保持 `resolved`）**：[Slice 5 spec](../../slice-5-external-mcp-tunnels-and-usage/spec.md) 全部 11 张实施票据（`01`–`11`）与双轴 `code-review` 修复轮（原集成分支 `feat/slice-5-external-mcp-tunnels-and-usage` @ `525de81`，代码验证 HEAD `41ee153`）已通过本地 squash merge 合入 `main`（提交 `a4ce3aa`）；10 项双工作区 / `wasm32` / Web 打包门禁全绿，Windows 11 实机 13 张 PNG 视觉核销并更新 `DESIGN.md`。相关临时分支、worktree 与会话 scratch 临时文件已清理；未推送远端、未开 PR。

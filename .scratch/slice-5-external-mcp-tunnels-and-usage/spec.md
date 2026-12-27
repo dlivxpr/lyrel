@@ -265,7 +265,7 @@ nsh package --target web
 
 ## Comments
 
-- **本地集成完成（未推送远端、未开 PR）**：全部 11 张票据（`01`–`11`）均已在本地集成分支 `feat/slice-5-external-mcp-tunnels-and-usage` 经逐票严格审查、独立验证并标记 `resolved`：
+- **本地集成完成并已合入 `main`（未推送远端、未开 PR）**：全部 11 张票据（`01`–`11`）及双轴 `/code-review` 修复轮原完成于本地集成分支 `feat/slice-5-external-mcp-tunnels-and-usage`（`@ 525de81`，代码验证 HEAD `41ee153`），现已通过本地 squash merge 合入 `main`（提交 `a4ce3aae844d333aa9968d5e05d53fadfe91092f` / `a4ce3aa`）；已删除 `feat/slice-5-external-mcp-tunnels-and-usage` 与全部临时 `slice5/*` 分支/worktree 及本会话 scratch 临时文件（`slice5-exploration.md`、`slice5-screenshots/`）。本 spec、全部 11 张 Slice 5 ticket（`01`–`11`）与规划 issue `18` 均保持 `resolved` 关闭状态。**未执行 `git push`、未开 PR。**
   - `01` 协议契约（`4a58433` → merge `7b48370`）
   - `02` `src/ui/` `nsh/base/plot` 语义图表封装与 Gallery（`77831a8` → merge `436d1db`）
   - `03` 纯 Rust `TunnelManager` / `cloudflared-tunnel` / 前台 `tailscale-funnel` 与 `tunnel.*` RPC（`8c64398` + `e27d4aa` → merge `f62c804`）
