@@ -74,10 +74,39 @@ export interface AddProjectDialogProps {
  * - Remote / Web (and manual input on all targets): uses `HostApi.directorySuggestions`.
  * Uses `Dialog` + `Field` + `Input` from `src/ui/` (never `AlertDialog` input).
  */
+/**
+ * Splits a user-entered local/remote path into a directory root and a separator-free
+ * leaf query for `directory_suggestions` (which rejects `\` and `..` in `query`).
+ */
+export function splitPathForDirectorySuggestions(
+  rawInput: string,
+  defaultBrowseRoot?: string,
+): { root: string; query: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { root: defaultBrowseRoot?.trim() || ".", query: "" };
+  }
+  const lastSlash = Math.max(trimmed.lastIndexOf("\\"), trimmed.lastIndexOf("/"));
+  if (lastSlash >= 0) {
+    const rootPart = trimmed.slice(0, lastSlash + 1);
+    const leaf = trimmed.slice(lastSlash + 1);
+    const safeLeaf = leaf.includes("..") ? "" : leaf;
+    return {
+      root: rootPart || defaultBrowseRoot?.trim() || ".",
+      query: safeLeaf,
+    };
+  }
+  return {
+    root: defaultBrowseRoot?.trim() || ".",
+    query: trimmed.includes("..") ? "" : trimmed,
+  };
+}
+
 export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
   const pathDraft = signal("");
   const suggestions = signal<DirectorySuggestionEntry[]>([]);
   const loadingSuggestions = signal(false);
+  const resolvedSuggestRoot = signal(props.defaultBrowseRoot ?? ".");
   const submitting = signal(false);
   const errorMsg = signal<string | null>(null);
   const successMsg = signal<string | null>(null);
@@ -93,13 +122,17 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 
   const canUseNativePicker = () => Boolean(isDesktopAvailable);
 
-  const loadSuggestions = async (query: string) => {
+  const loadSuggestions = async (input: string) => {
     const api = props.getApi();
     if (!api) return;
     const seq = ++suggestSeq;
     loadingSuggestions.set(true);
     try {
-      const root = props.defaultBrowseRoot ?? (query.trim() || ".");
+      const { root, query } = splitPathForDirectorySuggestions(
+        input,
+        props.defaultBrowseRoot,
+      );
+      resolvedSuggestRoot.set(root);
       const raw = await api.directorySuggestions(root, query, {
         includeFiles: false,
         includeDirectories: true,
@@ -164,6 +197,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
         cwd: proj?.rootPath ?? cwd,
         displayName: proj?.displayName,
       });
+      props.onOpenChange(false);
     } catch (err) {
       errorMsg.set(String(err));
     } finally {
@@ -274,8 +308,17 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                     size="sm"
                     class="justify-start"
                     onPress={() => {
-                      const root = props.defaultBrowseRoot?.replace(/[\\/]+$/, "") ?? "";
-                      const full = root ? `${root}/${entry.path}` : entry.path;
+                      const base = resolvedSuggestRoot();
+                      const sep = base.includes("\\") ? "\\" : "/";
+                      const cleanBase =
+                        base === "." ? "" : base.replace(/[\\/]+$/, "");
+                      const normalizedEntry =
+                        sep === "\\"
+                          ? entry.path.replace(/\//g, "\\")
+                          : entry.path;
+                      const full = cleanBase
+                        ? `${cleanBase}${sep}${normalizedEntry}`
+                        : entry.path;
                       pathDraft.set(full);
                       errorMsg.set(null);
                     }}

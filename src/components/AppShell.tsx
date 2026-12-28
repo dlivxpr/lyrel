@@ -870,7 +870,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
           addProjectOpen.set(open);
           if (!open) shellAddProjectInitialPath.set(undefined);
         }}
-        onProjectAdded={({ displayName, cwd }) => {
+        onProjectAdded={({ projectId, displayName, cwd }) => {
+          addProjectOpen.set(false);
+          if (projectId) {
+            newWorkspaceProjectIdSignal.set(projectId);
+          }
           setShellStatusBanner(
             t("composerDeep.addProjectSuccess", { name: displayName ?? cwd }),
           );

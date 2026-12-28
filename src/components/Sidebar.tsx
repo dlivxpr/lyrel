@@ -98,11 +98,15 @@ export type SidebarFlatRow =
   | {
       readonly kind: "emptyWorkspaces";
       readonly key: string;
+    }
+  | {
+      readonly kind: "emptyFiltered";
+      readonly key: string;
     };
 
 /**
  * Pure flattened row builder for the virtualized Sidebar `<List>`.
- * Keeps collapsed group state strictly keyed by domain `groupId`.
+ * Keeps collapsed group state strictly keyed by `${hostId}:${projectId}` (domain `groupId`).
  */
 export function buildSidebarFlatRows(
   rows: readonly DirectoryWorkspaceView[],
@@ -110,7 +114,11 @@ export function buildSidebarFlatRows(
   grouped: boolean,
   collapsedGroups: Readonly<Record<string, boolean>>,
   noProjectLabel: string,
+  hasActiveFilter = false,
 ): SidebarFlatRow[] {
+  if (rows.length === 0 && hasActiveFilter) {
+    return [{ kind: "emptyFiltered", key: "empty:filtered" }];
+  }
   if (!grouped) {
     if (rows.length === 0) {
       return [{ kind: "emptyWorkspaces", key: "empty:all" }];
@@ -150,12 +158,12 @@ export function buildSidebarFlatRows(
     out.push({
       kind: "groupHeader",
       key: `grp:${p.hostId}:${p.projectId}`,
-      groupId: p.projectId,
+      groupId: pKey,
       title: p.customName ?? p.displayName,
       isNoProject: false,
       projectId: p.projectId,
     });
-    if (!collapsedGroups[p.projectId]) {
+    if (!collapsedGroups[pKey]) {
       for (const ws of pRows) {
         out.push({
           kind: "workspace",
@@ -646,6 +654,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           groupByProject(),
           collapsedGroups(),
           t("shell.sidebar.noProject"),
+          Boolean(sidebarSearch().trim() || hostFilter()),
         )}
       >
         {(item) => {
@@ -653,6 +662,29 @@ export function Sidebar(props: SidebarProps): JSX.Element {
             <View>
               {() => {
                 const row = item();
+                if (row.kind === "emptyFiltered") {
+                  return (
+                    <View
+                      testID="sidebar-empty-filtered"
+                      class="gap-2 px-2 py-4"
+                    >
+                      <Text class="text-xs text-muted-foreground">
+                        {t("shell.sidebar.emptyWorkspaces")}
+                      </Text>
+                      <Button
+                        testID="sidebar-clear-filters-btn"
+                        variant="outline"
+                        size="sm"
+                        onPress={() => {
+                          setSidebarSearch("");
+                          setHostFilter(null);
+                        }}
+                      >
+                        {t("explorer.clearSearch")}
+                      </Button>
+                    </View>
+                  );
+                }
                 if (row.kind === "emptyWorkspaces") {
                   const showQuickStart =
                     projectsMirror().length === 0 && !sidebarSearch().trim();
@@ -665,7 +697,10 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                             variant="ghost"
                             size="sm"
                             class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
-                            onPress={() => props.onAddProject?.()}
+                            onPress={() => {
+                              displayPrefsOpen.set(false);
+                              props.onAddProject?.();
+                            }}
                           >
                             <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
                               <View class="pt-0.5">
