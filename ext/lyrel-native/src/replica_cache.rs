@@ -820,10 +820,10 @@ impl ReplicaRowStore for IndexedDbReplicaRowStore {
         labels: &[CachedWorkspaceLabel],
     ) -> Result<(), String> {
         self.memory.set_host_labels(host_id, labels)?;
-        if self.idb_enabled {
-            if let Ok(json) = serde_json::to_string(labels) {
-                let _ = lyrel_idb_put_fire_and_forget(&format!("labels:{host_id}"), &json);
-            }
+        if self.idb_enabled
+            && let Ok(json) = serde_json::to_string(labels)
+        {
+            let _ = lyrel_idb_put_fire_and_forget(&format!("labels:{host_id}"), &json);
         }
         Ok(())
     }

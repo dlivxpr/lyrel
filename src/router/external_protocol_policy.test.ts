@@ -170,6 +170,58 @@ test("hard-rejects unknown schemes, traversal, backslashes in URLs, control char
   }
 });
 
+test("accepts lyrel://open-project?dir=... and fragment-based #offer=/#connect= pairing links (SPC-05)", () => {
+  const posixOpen = evaluateExternalUrl("lyrel://open-project?dir=%2Ftmp%2Fmy%20repo");
+  expect(posixOpen).toEqual({
+    allowed: true,
+    action: {
+      kind: "open-project",
+      dirPath: "/tmp/my repo",
+      source: "lyrel-url",
+    },
+  });
+
+  const winOpen = evaluateExternalUrl(
+    "lyrel://open-project?dir=%5C%5C%3F%5CC%3A%5CUsers%5Cdev%5Cmy%20repo",
+  );
+  expect(winOpen).toEqual({
+    allowed: true,
+    action: {
+      kind: "open-project",
+      dirPath: "C:\\Users\\dev\\my repo",
+      source: "lyrel-url",
+    },
+  });
+
+  expect(evaluateExternalUrl("paseo://open-project?dir=%2Ftmp%2Frepo").allowed).toBe(false);
+  expect(evaluateExternalUrl("lyrel://open-project?dir=%5C%5Cserver%5Cshare").allowed).toBe(false);
+
+  const lyrelOffer = evaluateExternalUrl("lyrel://pair#offer=eyJvZmZlciI6MX0");
+  expect(lyrelOffer).toEqual({
+    allowed: true,
+    action: {
+      kind: "pair-invite",
+      scheme: "lyrel",
+      rawUrl: "lyrel://pair#offer=eyJvZmZlciI6MX0",
+      inviteCode: "eyJvZmZlciI6MX0",
+      source: "lyrel-url",
+    },
+  });
+
+  const paseoOffer = evaluateExternalUrl("paseo://pair#offer=eyJvZmZlciI6Mn0");
+  expect(paseoOffer.allowed).toBe(true);
+  if (paseoOffer.allowed && paseoOffer.action.kind === "pair-invite") {
+    expect(paseoOffer.action.scheme).toBe("paseo");
+    expect(paseoOffer.action.inviteCode).toBe("eyJvZmZlciI6Mn0");
+  }
+
+  const lyrelConnect = evaluateExternalUrl("lyrel://pair#connect=tok_connect_1");
+  expect(lyrelConnect.allowed).toBe(true);
+  if (lyrelConnect.allowed && lyrelConnect.action.kind === "pair-invite") {
+    expect(lyrelConnect.action.inviteCode).toBe("tok_connect_1");
+  }
+});
+
 test("validates Desktop project directory paths and rejects unsafe inputs", () => {
   expect(validateProjectDirectoryPath("C:\\Users\\dev\\repo")).toEqual({
     ok: true,

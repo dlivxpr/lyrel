@@ -874,3 +874,155 @@ async fn dual_lane_stop_preemption_and_idle_reaper_veto_and_resume_default_false
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn stop_running_turn_allows_immediate_follow_up_send() {
+    let home = TempDir::new().unwrap();
+    let mock = Arc::new(MockProviderClient::new());
+    let (server, state) = start_server_with_mock(&home, Arc::clone(&mock), false).await;
+
+    let agent = state
+        .agents
+        .create_agent(CreateAgentInput {
+            id: None,
+            provider: "mock".to_owned(),
+            cwd: home.path().to_string_lossy().into_owned(),
+            workspace_id: None,
+            title: Some("Stop Then Send Test".to_owned()),
+            model: None,
+            mode: None,
+            thinking: None,
+            provider_options: Default::default(),
+            tool_policy: ToolPolicy::default(),
+            background: false,
+            internal: false,
+            parent_agent_id: None,
+        })
+        .await
+        .unwrap();
+
+    // Start a blocking `[hold]` turn and wait until the runtime session is actually Running.
+    let first = state
+        .agents
+        .send_message(
+            &agent.id,
+            AgentPromptInput {
+                text: "[hold] wait for stop".to_owned(),
+                client_message_id: Some("msg_hold_1".to_owned()),
+                attachments: Vec::new(),
+                source_agent_id: None,
+                author: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first,
+        lyrel_daemon::agent_manager::SendMessageOutcome::Started { .. }
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if state.agents.runtime_status(&agent.id) == Some(AgentStatus::Running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.agents.runtime_status(&agent.id),
+        Some(AgentStatus::Running),
+        "expected mock session to enter Running before stop"
+    );
+
+    let stop = state.agents.interrupt_agent(&agent.id).await.unwrap();
+    assert!(stop.queue_held);
+
+    // Wait briefly for the foreground task drop/settlement.
+    let idle_deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < idle_deadline {
+        if state.agents.runtime_status(&agent.id) == Some(AgentStatus::Idle) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.agents.runtime_status(&agent.id),
+        Some(AgentStatus::Idle),
+        "runtime session status must return to Idle after interrupt"
+    );
+
+    // A fresh follow-up send on the now-idle agent must start immediately, NOT enqueue as held.
+    let second = state
+        .agents
+        .send_message(
+            &agent.id,
+            AgentPromptInput {
+                text: "follow-up after stop".to_owned(),
+                client_message_id: Some("msg_followup_2".to_owned()),
+                attachments: Vec::new(),
+                source_agent_id: None,
+                author: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            second,
+            lyrel_daemon::agent_manager::SendMessageOutcome::Started { .. }
+        ),
+        "expected follow-up send after stop to start immediately, got {second:?}"
+    );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn agent_create_and_send_message_dedup_via_receipts() {
+    let home = TempDir::new().unwrap();
+    let mock = Arc::new(MockProviderClient::new());
+    let (server, _state) = start_server_with_mock(&home, mock, false).await;
+    let mut ws = connect_admitted(server.local_addr()).await;
+
+    let cwd = home.path().to_string_lossy().into_owned();
+    let create_req = |req_id: &str| {
+        json!({
+            "type": "agent.create.request",
+            "requestId": req_id,
+            "config": {
+                "provider": "mock",
+                "cwd": cwd,
+                "title": "Idem Agent",
+                "idempotencyKey": "idem-agent-key-1"
+            }
+        })
+    };
+    let (c1, _) = rpc_wait_response(&mut ws, create_req("req-c1"), "req-c1").await;
+    let id1 = c1["payload"]["agent"]["id"].as_str().unwrap().to_owned();
+    let (c2, _) = rpc_wait_response(&mut ws, create_req("req-c2"), "req-c2").await;
+    let id2 = c2["payload"]["agent"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        id1, id2,
+        "retrying agent.create.request with same idempotencyKey must replay"
+    );
+    assert_eq!(c2["payload"]["replayed"], true);
+
+    let send_req = |req_id: &str| {
+        json!({
+            "type": "send_agent_message_request",
+            "requestId": req_id,
+            "agentId": id1,
+            "text": "hello once",
+            "attachments": [],
+            "clientMessageId": "cid-once-1"
+        })
+    };
+    let (s1, _) = rpc_wait_response(&mut ws, send_req("req-s1"), "req-s1").await;
+    assert_eq!(s1["payload"]["status"], "started");
+    let (s2, _) = rpc_wait_response(&mut ws, send_req("req-s2"), "req-s2").await;
+    assert_eq!(s2["payload"]["status"], "replayed");
+
+    server.shutdown().await;
+}

@@ -859,6 +859,9 @@ pub struct ServerFeatures {
     // COMPAT(independentHostPassword): added in v0.23.0, remove gate after 2027-06-25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub independent_host_password: Option<bool>,
+    /// Whether the host supports `lyrel.workflow.*` durable workflow RPCs (ADR-0001).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<bool>,
     /// Forward-compatible unknown server feature keys preserved verbatim.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

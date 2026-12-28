@@ -65,6 +65,8 @@ const NONE_TUNNEL_VALUE = "__none__";
 
 /** Props for [`ExternalMcpSettingsSection`]. */
 export interface ExternalMcpSettingsSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
   /** Optional explicit client (defaults to connected Host in `hostsMirror()`). */
   client?: ExternalMcpClient;
   /** Optional clipboard writer override for headless tests. */
@@ -323,7 +325,15 @@ export function ExternalMcpSettingsSection(
   // Connect guides tab state.
   const activeGuideClient = signal<ConnectClientId>("claude-code");
 
-  const activeHost = () => hostsMirror().find((h) => h.state === "connected") ?? null;
+  const activeHost = () => {
+    const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target : null;
+    }
+    return hosts.find((h) => h.state === "connected") ?? null;
+  };
   const hasClientSource = () => Boolean(props.client || activeHost());
   const isMobile = () => currentDensity().family === "mobile";
 

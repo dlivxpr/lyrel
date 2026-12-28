@@ -1642,6 +1642,12 @@ impl AgentSession for CodexSession {
                     )
                     .await;
             }
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.status == AgentStatus::Running {
+                    st.status = AgentStatus::Idle;
+                }
+            }
             Vec::new()
         })
     }

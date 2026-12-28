@@ -1,4 +1,4 @@
-import { cleanup, platform, reduceMotion, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, platform, reduceMotion, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
@@ -169,17 +169,19 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
 
   const hasClientSource = () => Boolean(props.client || resolvedHostId());
 
-  const withClient = async <T,>(
+  let loadSeq = 0;
+
+  const withClientForHost = async <T,>(
+    targetHostId: string | null,
     fn: (client: ConnectedHostsClient) => Promise<T>,
   ): Promise<T> => {
     if (props.client) {
       return fn(props.client);
     }
-    const hid = resolvedHostId();
-    if (!hid) {
+    if (!targetHostId) {
       throw new Error(t("hosts.noActiveHost"));
     }
-    const handle = createDefaultClient(hid);
+    const handle = createDefaultClient(targetHostId);
     try {
       return await fn(handle.client);
     } finally {
@@ -187,29 +189,51 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
     }
   };
 
-  const loadDirectory = async () => {
-    if (!hasClientSource() || loading()) return;
+  const withClient = async <T,>(
+    fn: (client: ConnectedHostsClient) => Promise<T>,
+  ): Promise<T> => withClientForHost(resolvedHostId(), fn);
+
+  const loadDirectory = async (explicitHostId?: string | null) => {
+    const targetHostId = explicitHostId !== undefined ? explicitHostId : resolvedHostId();
+    if (!props.client && !targetHostId) {
+      directory.set(null);
+      loading.set(false);
+      return;
+    }
+    const seq = ++loadSeq;
     loading.set(true);
     errorBanner.set(null);
     try {
-      const next = await withClient((c) => c.list(false));
-      if (disposed) return;
+      const next = await withClientForHost(targetHostId, (c) => c.list(false));
+      if (disposed || seq !== loadSeq) return;
       configureMotionLayout("normal", reduceMotion());
       directory.set(next);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== loadSeq) return;
       const parsed = parseClientError(err);
       errorBanner.set(parsed.userDetail);
     } finally {
-      if (!disposed) loading.set(false);
+      if (!disposed && seq === loadSeq) loading.set(false);
     }
   };
 
-  // Trigger initial load once on mount when a client source is ready.
-  queueMicrotask(() => {
-    if (!disposed && hasClientSource()) {
-      void loadDirectory();
-    }
+  // Reload & reset transient form state whenever target host changes (STD-07).
+  effect(() => {
+    const hid = resolvedHostId();
+    const hasInjected = Boolean(props.client);
+    queueMicrotask(() => {
+      if (disposed) return;
+      formOpen.set(false);
+      errorBanner.set(null);
+      noticeBanner.set(null);
+      directory.set(null);
+      if (hasInjected || hid) {
+        void loadDirectory(hid);
+      } else {
+        loadSeq += 1;
+        loading.set(false);
+      }
+    });
   });
 
   const openAddForm = () => {
@@ -350,49 +374,66 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
 
     const hostDisplay = host.label ?? host.registrationId;
     const pinnedDisplay = host.serverId ?? t("hosts.identityConflict.nonePinned");
-    const confirm = await AlertDialog.show({
-      title: t("hosts.identityConflict.confirmTitle"),
-      description: t("hosts.identityConflict.confirmBody", {
-        pinned: pinnedDisplay,
-        label: hostDisplay,
-        target: check.normalized,
-      }),
-      actions: [
-        { id: "cancel", label: t("hosts.cancel"), role: "cancel" },
-        {
-          id: "replace",
-          label: t("hosts.identityConflict.confirmAction"),
-          role: "destructive",
-        },
-      ],
-    });
-    if (confirm.action !== "replace" || disposed) return;
-
+    const capturedHostId = resolvedHostId();
+    const capturedSeq = loadSeq;
+    // Set pending lock BEFORE AlertDialog so duplicate triggers cannot race while open (STD-07).
     saving.set(true);
+    let confirm;
+    try {
+      confirm = await AlertDialog.show({
+        title: t("hosts.identityConflict.confirmTitle"),
+        description: t("hosts.identityConflict.confirmBody", {
+          pinned: pinnedDisplay,
+          label: hostDisplay,
+          target: check.normalized,
+        }),
+        actions: [
+          { id: "cancel", label: t("hosts.cancel"), role: "cancel" },
+          {
+            id: "replace",
+            label: t("hosts.identityConflict.confirmAction"),
+            role: "destructive",
+          },
+        ],
+      });
+    } catch (err) {
+      if (!disposed && capturedSeq === loadSeq) saving.set(false);
+      throw err;
+    }
+    if (
+      confirm.action !== "replace" ||
+      disposed ||
+      capturedSeq !== loadSeq ||
+      resolvedHostId() !== capturedHostId
+    ) {
+      if (!disposed && capturedSeq === loadSeq) saving.set(false);
+      return;
+    }
+
     formError.set(null);
     errorBanner.set(null);
     noticeBanner.set(null);
     try {
-      const updated = await withClient((c) =>
+      const updated = await withClientForHost(capturedHostId, (c) =>
         c.update({
           registrationId: host.registrationId,
           connection: check.normalized,
           replaceIdentity: true,
         }),
       );
-      if (disposed) return;
+      if (disposed || capturedSeq !== loadSeq) return;
       formOpen.set(false);
       noticeBanner.set(
         t("hosts.form.replacedIdentityNotice", {
           label: updated.label ?? updated.registrationId,
         }),
       );
-      await loadDirectory();
-      if (!disposed) props.onChanged?.();
+      await loadDirectory(capturedHostId);
+      if (!disposed && capturedSeq === loadSeq) props.onChanged?.();
     } catch (err) {
-      if (!disposed) formError.set(parseClientError(err).userDetail);
+      if (!disposed && capturedSeq === loadSeq) formError.set(parseClientError(err).userDetail);
     } finally {
-      if (!disposed) saving.set(false);
+      if (!disposed && capturedSeq === loadSeq) saving.set(false);
     }
   };
 
@@ -429,33 +470,50 @@ export function ConnectedHostsPanel(props: ConnectedHostsPanelProps): JSX.Elemen
   const handleRemove = async (host: ConnectedHostSummaryDto) => {
     if (busyId()) return;
     const hostDisplay = host.label ?? host.registrationId;
-    const confirm = await AlertDialog.show({
-      title: t("hosts.removeConfirm.title"),
-      description: t("hosts.removeConfirm.body", { label: hostDisplay }),
-      actions: [
-        { id: "cancel", label: t("hosts.cancel"), role: "cancel" },
-        {
-          id: "remove",
-          label: t("hosts.removeConfirm.action"),
-          role: "destructive",
-        },
-      ],
-    });
-    if (confirm.action !== "remove" || disposed) return;
-
+    const capturedHostId = resolvedHostId();
+    const capturedSeq = loadSeq;
+    // Lock BEFORE AlertDialog so duplicate triggers and host switches cannot race (STD-07).
     busyId.set(host.registrationId);
+    let confirm;
+    try {
+      confirm = await AlertDialog.show({
+        title: t("hosts.removeConfirm.title"),
+        description: t("hosts.removeConfirm.body", { label: hostDisplay }),
+        actions: [
+          { id: "cancel", label: t("hosts.cancel"), role: "cancel" },
+          {
+            id: "remove",
+            label: t("hosts.removeConfirm.action"),
+            role: "destructive",
+          },
+        ],
+      });
+    } catch (err) {
+      if (!disposed && capturedSeq === loadSeq) busyId.set(null);
+      throw err;
+    }
+    if (
+      confirm.action !== "remove" ||
+      disposed ||
+      capturedSeq !== loadSeq ||
+      resolvedHostId() !== capturedHostId
+    ) {
+      if (!disposed && capturedSeq === loadSeq) busyId.set(null);
+      return;
+    }
+
     errorBanner.set(null);
     noticeBanner.set(null);
     try {
-      await withClient((c) => c.remove(host.registrationId));
-      if (disposed) return;
+      await withClientForHost(capturedHostId, (c) => c.remove(host.registrationId));
+      if (disposed || capturedSeq !== loadSeq) return;
       noticeBanner.set(t("hosts.form.removedNotice", { label: hostDisplay }));
-      await loadDirectory();
-      if (!disposed) props.onChanged?.();
+      await loadDirectory(capturedHostId);
+      if (!disposed && capturedSeq === loadSeq) props.onChanged?.();
     } catch (err) {
-      if (!disposed) errorBanner.set(parseClientError(err).userDetail);
+      if (!disposed && capturedSeq === loadSeq) errorBanner.set(parseClientError(err).userDetail);
     } finally {
-      if (!disposed) busyId.set(null);
+      if (!disposed && capturedSeq === loadSeq) busyId.set(null);
     }
   };
 

@@ -222,7 +222,7 @@ impl PtyManager {
             cmd.arg(arg);
         }
         if let Some(ref cwd) = params.cwd {
-            cmd.cwd(cwd);
+            cmd.cwd(normalize_verbatim_prefix(cwd));
         }
         for (key, value) in &params.env {
             cmd.env(key, value);
@@ -524,6 +524,21 @@ fn default_vt_factory() -> VtEngineFactory {
     Arc::new(|cols, rows| Box::new(AlacrittyVtEngine::new(VtConfig::new(cols, rows))))
 }
 
+/// Strips Windows `\\?\` extended-length verbatim prefixes so `cmd.exe` does not treat
+/// drive-letter paths as UNC paths and fall back to `C:\Windows`.
+fn normalize_verbatim_prefix(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
 fn default_shell() -> String {
     #[cfg(windows)]
     {
@@ -538,5 +553,74 @@ fn default_shell() -> String {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/sh".to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_preserves_cwd_when_passed_canonicalized_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canonical = std::fs::canonicalize(tmp.path()).unwrap();
+        let marker_name = "lyrel_cwd_marker.txt";
+        std::fs::write(tmp.path().join(marker_name), "ok").unwrap();
+
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_cb = Arc::clone(&captured);
+        let on_output: OutputCallback = Arc::new(move |frame| {
+            captured_cb
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(&frame.data);
+        });
+        let on_exit: ExitCallback = Arc::new(|_| {});
+
+        let mgr = PtyManager::new(on_output, on_exit);
+        let term = mgr
+            .spawn(SpawnTerminalParams {
+                terminal_id: Some("term-cwd-test".to_owned()),
+                command: None,
+                args: Vec::new(),
+                cwd: Some(canonical.to_string_lossy().into_owned()),
+                env: BTreeMap::new(),
+                cols: 120,
+                rows: 30,
+                title: Some("cwd-test".to_owned()),
+            })
+            .expect("spawn terminal");
+
+        #[cfg(windows)]
+        let probe = format!(
+            "if exist {marker_name} (echo CWD_MATCH_OK) else (echo CWD_MATCH_FAIL) & cd\r\n"
+        );
+        #[cfg(not(windows))]
+        let probe =
+            format!("test -f {marker_name} && echo CWD_MATCH_OK || echo CWD_MATCH_FAIL; pwd\n");
+
+        mgr.write_input_by_slot(term.terminal_slot, probe.as_bytes())
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut combined = String::new();
+        while std::time::Instant::now() < deadline {
+            combined = String::from_utf8_lossy(&captured.lock().unwrap_or_else(|e| e.into_inner()))
+                .into_owned();
+            if combined.contains("CWD_MATCH_OK") || combined.contains("CWD_MATCH_FAIL") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = mgr.kill(&term.terminal_id);
+
+        assert!(
+            !combined.contains("UNC"),
+            "shell rejected verbatim path as UNC: {combined:?}"
+        );
+        assert!(
+            combined.contains("CWD_MATCH_OK"),
+            "expected shell to start in fixture directory, got: {combined:?}"
+        );
     }
 }

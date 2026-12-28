@@ -785,6 +785,11 @@ fn dockerfile_enforces_multistage_non_root_zero_node_and_healthcheck() {
         "runtime stage must expose port 6789"
     );
     assert!(
+        content.contains("ENV LYREL_EMBED_WEB_DIR=/src/web")
+            && content.contains("COPY ${LYREL_WEB_BUNDLE_DIR} /src/web"),
+        "Dockerfile builder stage must embed the packaged NSH Web bundle by default"
+    );
+    assert!(
         runtime_stage.contains("HEALTHCHECK")
             && runtime_stage.contains("lyrel")
             && runtime_stage.contains("status")

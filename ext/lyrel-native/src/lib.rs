@@ -41,6 +41,7 @@ pub mod terminal_bridge;
 pub mod timeline_reducer;
 pub mod transport;
 pub mod voice_bridge;
+pub mod wasm_transport;
 
 pub use audio_engine::{
     AudioDeviceDto, AudioEngine, AudioEngineStatusDto, AudioLevelDto, AudioProcessingConfigDto,

@@ -1187,12 +1187,17 @@ impl TerminalService {
             }
         }
 
+        let normalized_cwd_filter = cwd_filter.map(normalize_verbatim_cwd);
         let out = self
             .terminals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .filter(|m| cwd_filter.is_none_or(|c| m.info.cwd.as_deref() == Some(c)))
+            .filter(|m| {
+                normalized_cwd_filter
+                    .as_deref()
+                    .is_none_or(|c| m.info.cwd.as_deref() == Some(c))
+            })
             .filter(|m| workspace_filter.is_none_or(|ws| m.workspace_id.as_deref() == Some(ws)))
             .map(|m| self.build_daemon_info(m))
             .collect();
@@ -1205,11 +1210,12 @@ impl TerminalService {
         &self,
         params: CreateDaemonTerminalParams,
     ) -> Result<DaemonTerminalInfo, TerminalServiceError> {
+        let normalized_cwd = normalize_verbatim_cwd(&params.cwd);
         let resolved = self.profiles.resolve_launch(
             params.profile_id.as_deref(),
             params.command,
             params.args,
-            Some(params.cwd),
+            Some(normalized_cwd),
             params.name,
         )?;
         let terminal_id = format!("term_{}", uuid::Uuid::new_v4().simple());
@@ -1950,6 +1956,19 @@ pub fn strip_ansi_sequences(input: &str) -> String {
         }
     }
     out
+}
+
+fn normalize_verbatim_cwd(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    path.to_owned()
 }
 
 fn slice_lines(text: &str, start: Option<i64>, end: Option<i64>) -> String {

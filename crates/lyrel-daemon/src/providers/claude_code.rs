@@ -1748,6 +1748,12 @@ impl AgentSession for ClaudeCodeSession {
                     .send_control_request(json!({ "subtype": "interrupt" }), Duration::from_secs(5))
                     .await;
             }
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.status == AgentStatus::Running {
+                    st.status = AgentStatus::Idle;
+                }
+            }
             retracted
         })
     }

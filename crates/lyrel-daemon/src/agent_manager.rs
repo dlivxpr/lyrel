@@ -872,7 +872,13 @@ impl AgentManager {
         updated.updated_at = now;
         self.save_agent_record(&updated)?;
 
-        let is_running = session.status() == AgentStatus::Running;
+        let has_active_foreground_run = self
+            .runtimes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent_id)
+            .is_some_and(|rt| rt.active_run_cancel.is_some());
+        let is_running = session.status() == AgentStatus::Running && has_active_foreground_run;
         if is_running && urgency == Some("steer") {
             let expected_turn = session.active_turn_id();
             let res = session

@@ -1220,6 +1220,25 @@ async fn snapshot_manager_stat_invalidation_concurrency_epoch_and_tiered_refresh
     assert!(cold_snap.entries[0].catalog.is_none());
     assert_eq!(cold_acp.fetch_count.load(Ordering::SeqCst), 0);
 
+    // Targeted single-provider lookup (`list_provider_models_request` / `get_cached_or_refresh_provider`)
+    // MUST refresh the cold OnDemand provider and populate the cache.
+    let targeted = mgr_cold
+        .get_cached_or_refresh_provider("acp-cold", None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(targeted.provider, "acp-cold");
+    assert!(targeted.available);
+    assert!(targeted.catalog.is_some());
+    assert_eq!(cold_acp.fetch_count.load(Ordering::SeqCst), 1);
+
+    // Subsequent targeted lookup hits the cache without re-spawning.
+    let targeted_cached = mgr_cold
+        .get_cached_or_refresh_provider("acp-cold", None, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(targeted_cached.available);
+    assert_eq!(cold_acp.fetch_count.load(Ordering::SeqCst), 1);
+
     // Concurrency cap (4) and epoch-guarded atomic on_published (no stale overwrites).
     struct ConcurrencyEpochProvider {
         active: AtomicUsize,

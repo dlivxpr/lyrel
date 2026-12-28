@@ -1,5 +1,10 @@
-import { platform, signal, Storage } from "nsh";
-import { DesktopDaemon, HostRuntime } from "lyrel-native";
+import { appInfo, platform, signal, Storage } from "nsh";
+import {
+  DesktopDaemon,
+  HostRuntime,
+  type LocalDaemonProbeDto,
+  type VersionReplaceResultDto,
+} from "lyrel-native";
 import { refreshDirectoryMirror } from "../components/directory_state";
 
 export const LOCAL_DAEMON_HOST_ID = "local";
@@ -15,6 +20,7 @@ export type LocalDaemonBootstrapPhase =
 const bootstrapPhaseSignal = signal<LocalDaemonBootstrapPhase>("idle");
 const bootstrapErrorSignal = signal<string | null>(null);
 const bootstrapHomeSignal = signal<string | null>(null);
+const bootstrapWarningSignal = signal<string | null>(null);
 
 let bootstrapInFlight: Promise<boolean> | null = null;
 
@@ -26,8 +32,107 @@ export function localDaemonBootstrapError(): string | null {
   return bootstrapErrorSignal();
 }
 
+export function localDaemonBootstrapWarning(): string | null {
+  return bootstrapWarningSignal();
+}
+
 export function localDaemonHome(): string | null {
   return bootstrapHomeSignal();
+}
+
+export interface LocalDaemonReconcileDeps {
+  readonly development: boolean;
+  readonly expectedVersion: string;
+  readonly defaultHome: () => string;
+  readonly probe: (home: string) => LocalDaemonProbeDto;
+  readonly isAlive: (home: string) => boolean;
+  readonly resolveExecutable: () => string | null;
+  readonly prepareSidecarUpdate: (
+    home: string,
+    expectedVersion: string,
+  ) => Promise<VersionReplaceResultDto>;
+  readonly startManaged: (input: {
+    home: string;
+    executable: string;
+    listen: string;
+    timeoutMs: number;
+  }) => Promise<LocalDaemonProbeDto>;
+  readonly localHostname: () => string;
+  readonly addAndConnectHost: (hostId: string, label: string, url: string) => Promise<void>;
+}
+
+function versionsMismatch(actual: string | null | undefined, expected: string): boolean {
+  const norm = (s: string) => s.trim().replace(/^v/i, "");
+  if (!actual || !expected) return false;
+  return norm(actual) !== norm(expected);
+}
+
+/**
+ * Reconciles a local desktop daemon with the packaged app version before attaching:
+ * - External attach-only daemons are NEVER stopped or replaced (records a warning on mismatch).
+ * - Managed daemons running a mismatched version in production builds coordinate via
+ *   `prepareSidecarUpdate` (keeping detached terminal workers alive) and restart cleanly.
+ */
+export async function reconcileAndConnectLocalDaemon(
+  deps: LocalDaemonReconcileDeps,
+): Promise<{ ok: boolean; warning: string | null; home: string; error?: string }> {
+  const home = deps.defaultHome();
+  let probe = deps.probe(home);
+  let alive = probe.found && deps.isAlive(home);
+  let warning: string | null = null;
+
+  if (alive && !deps.development && versionsMismatch(probe.version, deps.expectedVersion)) {
+    if (probe.desktopManaged) {
+      const prep = await deps.prepareSidecarUpdate(home, deps.expectedVersion);
+      if (prep.action === "attachOnlyRefused") {
+        warning = prep.message;
+      } else {
+        // Managed daemon stopped safely with keep_terminals=true; relaunch updated sidecar.
+        alive = false;
+      }
+    } else {
+      warning = `External daemon v${probe.version ?? "unknown"} does not match client v${deps.expectedVersion}; keeping attach-only connection.`;
+    }
+  }
+
+  if (!alive) {
+    const exe = deps.resolveExecutable();
+    if (!exe) {
+      return {
+        ok: false,
+        warning,
+        home,
+        error: "Local lyrel daemon executable not found; configure a remote host or bundle sidecar/lyrel.",
+      };
+    }
+    try {
+      probe = await deps.startManaged({
+        home,
+        executable: exe,
+        listen: "127.0.0.1:6789",
+        timeoutMs: 12_000,
+      });
+    } catch {
+      probe = await deps.startManaged({
+        home,
+        executable: exe,
+        listen: "127.0.0.1:0",
+        timeoutMs: 12_000,
+      });
+    }
+  }
+
+  const listen = probe.listen;
+  if (!listen) {
+    return {
+      ok: false,
+      warning,
+      home,
+      error: "Local daemon started without reporting a listen address.",
+    };
+  }
+  await deps.addAndConnectHost(LOCAL_DAEMON_HOST_ID, deps.localHostname(), `ws://${listen}/ws`);
+  return { ok: true, warning, home };
 }
 
 /**
@@ -76,55 +181,38 @@ export async function ensureLocalDesktopDaemon(): Promise<boolean> {
   bootstrapInFlight = (async () => {
     bootstrapPhaseSignal.set("starting");
     bootstrapErrorSignal.set(null);
+    bootstrapWarningSignal.set(null);
     try {
-      const home = DesktopDaemon.defaultHome();
-      bootstrapHomeSignal.set(home);
-
-      let probe = DesktopDaemon.probe(home);
-      const alive = probe.found && DesktopDaemon.isAlive(home);
-
-      if (!alive) {
-        const exe = DesktopDaemon.resolveDaemonExecutable();
-        if (!exe) {
-          bootstrapPhaseSignal.set("unavailable");
-          bootstrapErrorSignal.set(
-            "Local lyrel-daemon executable not found; configure a remote host or build lyrel-daemon.",
-          );
-          return false;
-        }
-        try {
-          probe = await DesktopDaemon.startManaged({
-            home,
-            executable: exe,
-            listen: "127.0.0.1:6789",
-            timeoutMs: 12_000,
+      const info = appInfo();
+      const res = await reconcileAndConnectLocalDaemon({
+        development: Boolean(info.development),
+        expectedVersion: info.version ?? "1.0.0",
+        defaultHome: () => DesktopDaemon.defaultHome(),
+        probe: (home) => DesktopDaemon.probe(home),
+        isAlive: (home) => DesktopDaemon.isAlive(home),
+        resolveExecutable: () => DesktopDaemon.resolveDaemonExecutable(),
+        prepareSidecarUpdate: async (home, expectedVersion) =>
+          DesktopDaemon.prepareSidecarUpdate(home, expectedVersion, null, false),
+        startManaged: (input) => DesktopDaemon.startManaged(input),
+        localHostname: () => DesktopDaemon.localHostname(),
+        addAndConnectHost: async (hostId, label, url) => {
+          await HostRuntime.addHost({
+            hostId,
+            label,
+            url,
+            transport: "directWs",
           });
-        } catch {
-          // Port 6789 may already be bound on this machine; fall back cleanly to an ephemeral port.
-          probe = await DesktopDaemon.startManaged({
-            home,
-            executable: exe,
-            listen: "127.0.0.1:0",
-            timeoutMs: 12_000,
-          });
-        }
-      }
-
-      const listen = probe.listen;
-      if (!listen) {
-        throw new Error("Local daemon started without reporting a listen address.");
-      }
-
-      const label = DesktopDaemon.localHostname();
-      const wsUrl = `ws://${listen}/ws`;
-      await HostRuntime.addHost({
-        hostId: LOCAL_DAEMON_HOST_ID,
-        label,
-        url: wsUrl,
-        transport: "directWs",
+          await HostRuntime.connect(hostId);
+          await refreshDirectoryMirror();
+        },
       });
-      await HostRuntime.connect(LOCAL_DAEMON_HOST_ID);
-      await refreshDirectoryMirror();
+      bootstrapHomeSignal.set(res.home);
+      bootstrapWarningSignal.set(res.warning);
+      if (!res.ok) {
+        bootstrapPhaseSignal.set(res.error?.includes("not found") ? "unavailable" : "error");
+        bootstrapErrorSignal.set(res.error ?? "Local daemon startup failed");
+        return false;
+      }
       bootstrapPhaseSignal.set("ready");
       return true;
     } catch (err) {

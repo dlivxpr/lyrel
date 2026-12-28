@@ -1,6 +1,7 @@
-import { signal, Text, View, type JSX } from "nsh";
+import { effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { ParsedPairingLinkDto } from "lyrel-native";
+import { consumePendingExternalAction, pendingExternalAction } from "../router";
 import { parseClientError } from "../runtime/errors";
 import { Badge, Button, Field, Icon, Input, Surface } from "../ui";
 import { defaultPairingClient, type PairingClient } from "./api";
@@ -69,6 +70,19 @@ export function AddHostPairingPanel(props: AddHostPairingPanelProps): JSX.Elemen
       handleFailure(err);
     }
   };
+
+  // Consume validated `lyrel://pair` / `paseo://pair` invitations into the preview form
+  // while keeping enrollment strictly user-confirmed.
+  effect(() => {
+    const pending = pendingExternalAction();
+    if (!pending || pending.kind !== "pair-invite") return;
+    queueMicrotask(() => {
+      const consumed = consumePendingExternalAction();
+      if (!consumed || consumed.kind !== "pair-invite") return;
+      linkDraft.set(consumed.rawUrl);
+      handleInspectLink();
+    });
+  });
 
   const handlePair = async () => {
     if (busy()) return;

@@ -1,6 +1,10 @@
 .git
 .gitignore
-.nsh
+.nsh/*
+!.nsh/out/
+.nsh/out/*
+!.nsh/out/Lyrel/
+!.nsh/out/Lyrel/**
 .scratch
 target
 ext

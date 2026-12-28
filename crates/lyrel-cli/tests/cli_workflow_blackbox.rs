@@ -564,6 +564,11 @@ fn terminal_lifecycle_works_against_real_terminal_worker() {
         String::from_utf8_lossy(&created.stderr)
     );
     let term_json = parse_json_stdout(&created);
+    let term_cwd = term_json["terminal"]["cwd"].as_str().unwrap_or("");
+    assert!(
+        !term_cwd.starts_with(r"\\?\"),
+        "terminal cwd must not carry Windows verbatim prefix: {term_cwd:?}"
+    );
     let term_id = term_json["terminal"]["id"]
         .as_str()
         .or_else(|| term_json["terminal"]["terminalId"].as_str())

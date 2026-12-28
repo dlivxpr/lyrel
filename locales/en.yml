@@ -405,6 +405,7 @@ shell:
     singleWindowMode: "Single-window mode"
   menu:
     file: "File"
+    edit: "Edit"
     view: "View"
     window: "Window"
     newWorkspace: "New Workspace"
@@ -1226,6 +1227,7 @@ diffReview:
   packageToComposerEmpty: "Send to Composer"
   packageAttachmentLabel: "Review (%{count})"
   packagedNotice: "Packaged %{count} review comment(s) across %{files} file(s) into Composer Attachment tray."
+  noTargetComposerNotice: "Open or select an Agent tab in this workspace before packaging review comments."
   fallbackBinaryBadge: "Binary"
   fallbackOmittedBadge: "Omitted"
   fallbackTooLargeBadge: "Too large"
@@ -3088,6 +3090,11 @@ settingsDaemon:
 settingsProviders:
   addProvider: "Provider"
   notInstalled: "Not installed"
+  disabledOptIn: "Disabled (opt-in)"
+  catalogNotProbed: "Installed · Catalog not probed yet"
+  probeError: "Probe error: %{error}"
+  zeroModels: "0 models"
+  refreshCatalog: "Refresh catalog"
   modelsCount: "%{count} models"
   versionAndModels: "%{version} · %{count} models"
   installedReady: "Installed"

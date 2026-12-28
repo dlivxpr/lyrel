@@ -1,6 +1,7 @@
 import {
   cleanup,
   colorScheme,
+  effect,
   locale,
   setColorScheme,
   signal,
@@ -21,12 +22,14 @@ import { SchedulesPage } from "../automation/schedules";
 import { AddProjectDialog, NewWorkspaceDialog } from "../composer";
 import { PluginScreenHost } from "../plugins";
 import {
+  consumePendingExternalAction,
   currentRoute,
   formatDeepLink,
   formatRoutePath,
   formatRouteTitle,
   isMultiWindowSupported,
   navigate,
+  pendingExternalAction,
   windowIdForRoute,
   type AppRoute,
 } from "../router";
@@ -189,7 +192,14 @@ export function registerShellCommands(deps: {
       label: () => t("explorer.popOutSidePane"),
       group: () => t("shell.commandCenter.groupLayout"),
       when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => openWorkspaceSidePaneTab("files"),
+      run: () => {
+        const ref = getActiveDockRef();
+        if (ref) {
+          ref.splitAt(1, "explorer:files", "right");
+        } else {
+          openWorkspaceSidePaneTab("files");
+        }
+      },
     }),
   );
 
@@ -210,7 +220,13 @@ export function registerShellCommands(deps: {
       group: () => t("shell.commandCenter.groupLayout"),
       shortcut: "mod+\\",
       when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => toggleWorkspaceSidePane(),
+      run: () => {
+        if (activeDockSplitCallback) {
+          activeDockSplitCallback();
+        } else {
+          toggleWorkspaceSidePane();
+        }
+      },
     }),
   );
 
@@ -239,7 +255,13 @@ export function registerShellCommands(deps: {
       label: () => t("terminal.openSidePane"),
       group: () => t("shell.commandCenter.groupWorkspace"),
       when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => toggleWorkspaceSidePane(),
+      run: () => {
+        if (activeDockSplitTerminalCallback) {
+          activeDockSplitTerminalCallback();
+        } else {
+          toggleWorkspaceSidePane();
+        }
+      },
     }),
   );
 
@@ -249,7 +271,12 @@ export function registerShellCommands(deps: {
       label: () => t("shell.menu.toggleZoom"),
       group: () => t("shell.commandCenter.groupLayout"),
       when: GLOBAL_NON_OVERLAY_WHEN,
-      run: () => toggleSidebar(),
+      run: () => {
+        const ref = getActiveDockRef();
+        if (ref) {
+          ref.toggleZoom();
+        }
+      },
     }),
   );
 
@@ -493,6 +520,32 @@ export function AppShell(props: AppShellProps): JSX.Element {
       workspaceId: ws.workspaceId,
     });
   };
+
+  // Consume validated `open-project` actions from CLI wake-up / `secondInstance` / `openFiles` (SPC-05).
+  effect(() => {
+    const pending = pendingExternalAction();
+    if (!pending || pending.kind !== "open-project") return;
+    queueMicrotask(() => {
+      const consumed = consumePendingExternalAction();
+      if (!consumed || consumed.kind !== "open-project") return;
+      const norm = (p: string) => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      const targetNorm = norm(consumed.dirPath);
+      const existingWs = workspacesMirror().find(
+        (w) => norm(w.cwd) === targetNorm,
+      );
+      if (existingWs) {
+        setSelectedWorkspaceKey(`${existingWs.hostId}:${existingWs.workspaceId}`);
+        navigate({
+          kind: "workspace",
+          hostId: existingWs.hostId,
+          workspaceId: existingWs.workspaceId,
+        });
+        return;
+      }
+      shellAddProjectInitialPath.set(consumed.dirPath);
+      addProjectOpen.set(true);
+    });
+  });
 
   const handleNewWorkspaceFromSidebar = (projectId?: string | null) => {
     newWorkspaceProjectIdSignal.set(projectId ?? null);
@@ -759,6 +812,15 @@ export function AppShell(props: AppShellProps): JSX.Element {
                               ? "terminal"
                               : matchedHint?.tabKind
                           }
+                          initialTerminalId={
+                            r.kind === "terminal" ? r.terminalId : undefined
+                          }
+                          onDockRefChange={(ref, actions) => {
+                            activeDockRef = ref;
+                            activeDockSplitCallback = actions?.splitActiveSide ?? null;
+                            activeDockSplitTerminalCallback =
+                              actions?.splitTerminalSide ?? null;
+                          }}
                           onToggleSidebar={() => toggleSidebar()}
                           onNewWorkspace={() =>
                             handleNewWorkspaceFromSidebar(activeWs.projectId)
@@ -779,6 +841,10 @@ export function AppShell(props: AppShellProps): JSX.Element {
                         onAddProject={() => {
                           shellAddProjectInitialPath.set(undefined);
                           addProjectOpen.set(true);
+                        }}
+                        onOpenWorktreeDialog={(projectId) => {
+                          newWorkspaceProjectIdSignal.set(projectId);
+                          newWorkspaceOpen.set(true);
                         }}
                         onLaunched={handleNewWorkspaceLaunched}
                       />
@@ -814,6 +880,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
 
       <NewWorkspaceDialog
         open={newWorkspaceOpen()}
+        initialProjectId={newWorkspaceProjectIdSignal()}
         projects={activeProjectsForHost()}
         getApi={resolveActiveHostApi}
         disposeApi
@@ -851,6 +918,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
 }
 
 let activeDockRef: DockAreaRef | null = null;
+let activeDockSplitCallback: (() => void) | null = null;
+let activeDockSplitTerminalCallback: (() => void) | null = null;
 const shellAddProjectOpen = signal(false);
 const shellAddProjectInitialPath = signal<string | undefined>(undefined);
 const shellNewWorkspaceOpen = signal(false);

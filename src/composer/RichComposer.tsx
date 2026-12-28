@@ -516,12 +516,12 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         noticeMessage.set(t("shell.providers.snapshotRefreshed"));
       }
     } catch (err) {
-      if (forceRefresh && !disposed) {
+      if (!disposed) {
         errorMessage.set(
           t("composerDeep.controlsRefreshError", { error: String(err) }),
         );
       }
-      // Leave catalogs unchanged when initial load fails (never invent fake local models).
+      // Leave catalogs unchanged when load fails (never invent fake local models).
     } finally {
       if (forceRefresh && !disposed) {
         refreshingCatalogs.set(false);
@@ -1088,14 +1088,25 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
 
   effect(() => {
     const nextKey = resolveDraftKey();
-    if (nextKey === lastAppliedDraftKey) return;
-    lastAppliedDraftKey = nextKey;
-    currentDraftKey = nextKey;
-    queueMicrotask(() => {
+    if (nextKey !== lastAppliedDraftKey) {
+      lastAppliedDraftKey = nextKey;
+      currentDraftKey = nextKey;
+      queueMicrotask(() => {
+        if (disposed || currentDraftKey !== nextKey) return;
+        void applyDraftToUI(nextKey);
+        syncEnterCapturing();
+      });
+    }
+    const stopDraftSub = draftStore.subscribe(nextKey, (draft) => {
       if (disposed || currentDraftKey !== nextKey) return;
-      void applyDraftToUI(nextKey);
-      syncEnterCapturing();
+      queueMicrotask(() => {
+        if (disposed || currentDraftKey !== nextKey) return;
+        attachments.set([...draft.attachments]);
+      });
     });
+    return () => {
+      stopDraftSub();
+    };
   });
 
   effect(() => {

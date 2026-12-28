@@ -329,6 +329,8 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 export interface NewWorkspaceDialogProps {
   /** Controlled open state. */
   open: boolean;
+  /** Optional project ID to pre-select when opening from a project entry (SPC-02 / UI-02). */
+  initialProjectId?: string | null;
   /** Registered projects available on the target host. */
   projects: readonly ProjectOptionItem[];
   /** HostApi provider for `createDirectoryWorkspace`. */
@@ -398,6 +400,7 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
   let worktreeFetchSeq = 0;
   let forgeSearchSeq = 0;
   let retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+  let lastSubmitFingerprint = "";
   let popOverlay: (() => void) | null = null;
 
   const detachOverlay = () => {
@@ -510,8 +513,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
 
   effect(() => {
     const isOpen = props.open;
+    const preferredId = props.initialProjectId ?? null;
     if (isOpen) {
-      const firstId = props.projects[0]?.projectId ?? null;
+      const firstId = preferredId ?? props.projects[0]?.projectId ?? null;
       queueMicrotask(() => {
         if (props.open && !popOverlay) {
           popOverlay = commandBus.pushOverlay({
@@ -519,7 +523,9 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
             dismiss: () => props.onOpenChange(false),
           });
         }
-        if (!selectedProjectId() && firstId) {
+        if (preferredId) {
+          selectedProjectId.set(preferredId);
+        } else if (!selectedProjectId() && firstId) {
           selectedProjectId.set(firstId);
         }
         if (phase() === "created" || phase() === "error") {
@@ -543,6 +549,23 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
     }
 
     const mode = isolation();
+    const curFingerprint = JSON.stringify({
+      projectId: selectedProjectId(),
+      mode,
+      worktreeSubMode: worktreeSubMode(),
+      branchAction: branchAction(),
+      baseBranch: baseBranch(),
+      newBranchName: newBranchName(),
+      existingWorktreePath: existingWorktreePath(),
+      title: titleDraft(),
+      forgeSelectedNumber: forgeSelectedNumber(),
+      forgeBranchAction: forgeBranchAction(),
+      forgeBranchName: forgeBranchName(),
+    });
+    if (lastSubmitFingerprint && lastSubmitFingerprint !== curFingerprint) {
+      retryIdempotencyKey = `ws_idem_${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+    }
+    lastSubmitFingerprint = curFingerprint;
     const project = activeProject();
     if (!project) {
       errorMsg.set(t("composerDeep.newWorkspaceProjectRequired"));

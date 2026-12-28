@@ -288,6 +288,7 @@ export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
     workspaceScriptManagement: true,
     workspaceScriptTunnels: true,
     speechSettings: true,
+    workflows: true,
   });
 
   const sampleReports = buildSampleUsageReports();

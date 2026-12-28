@@ -36,7 +36,7 @@ export type ExternalProtocolAction =
   | {
       readonly kind: "open-project";
       readonly dirPath: string;
-      readonly source: "second-instance" | "open-files";
+      readonly source: "second-instance" | "open-files" | "lyrel-url";
     };
 
 export type ExternalProtocolDecision =
@@ -174,16 +174,6 @@ export function evaluateExternalUrl(rawUrl: string): ExternalProtocolDecision {
   }
 
   const rest = trimmed.slice(expectedPrefix.length);
-  if (rest.includes("\\") || /%5c/i.test(rest)) {
-    return reject("backslash_in_url", trimmed);
-  }
-
-  const decodedFull = safeDecode(rest);
-  if (decodedFull !== null) {
-    if (hasControlChars(decodedFull)) return reject("control_char", trimmed);
-    if (decodedFull.includes("\\")) return reject("backslash_in_url", trimmed);
-  }
-
   const qIdx = rest.indexOf("?");
   const hashIdx = rest.indexOf("#");
   const endPath =
@@ -199,6 +189,11 @@ export function evaluateExternalUrl(rawUrl: string): ExternalProtocolDecision {
     qIdx >= 0
       ? rest.slice(qIdx + 1, hashIdx >= 0 && hashIdx > qIdx ? hashIdx : rest.length)
       : "";
+  const fragmentPart = hashIdx >= 0 ? rest.slice(hashIdx + 1) : "";
+
+  if (pathPart.includes("\\") || /%5c/i.test(pathPart)) {
+    return reject("backslash_in_url", trimmed);
+  }
 
   const segments = pathPart.split("/").filter((s) => s.length > 0);
   for (const seg of segments) {
@@ -211,12 +206,37 @@ export function evaluateExternalUrl(rawUrl: string): ExternalProtocolDecision {
     }
   }
 
+  const firstSeg = (segments[0] ? safeDecode(segments[0]) ?? "" : "").toLowerCase();
+  const isOpenProjectUrl = scheme === "lyrel" && firstSeg === "open-project";
+
+  // Reject backslashes in query/fragment for all routes except `lyrel://open-project?dir=...`,
+  // which validates the decoded path via `validateProjectDirectoryPath`.
+  if (!isOpenProjectUrl) {
+    if (
+      queryPart.includes("\\") ||
+      /%5c/i.test(queryPart) ||
+      fragmentPart.includes("\\") ||
+      /%5c/i.test(fragmentPart)
+    ) {
+      return reject("backslash_in_url", trimmed);
+    }
+    const decodedFull = safeDecode(rest);
+    if (decodedFull !== null) {
+      if (hasControlChars(decodedFull)) return reject("control_char", trimmed);
+      if (decodedFull.includes("\\")) return reject("backslash_in_url", trimmed);
+    }
+  } else {
+    const decodedQuery = safeDecode(queryPart);
+    if (decodedQuery !== null && hasControlChars(decodedQuery)) {
+      return reject("control_char", trimmed);
+    }
+  }
+
   const queryParams = parseQueryPairs(queryPart);
   if (queryParams === null) {
     return reject("control_char", trimmed);
   }
 
-  const firstSeg = (segments[0] ? safeDecode(segments[0]) ?? "" : "").toLowerCase();
   if (firstSeg && COMMAND_EXEC_PATH_SEGMENTS.has(firstSeg)) {
     if (scheme === "paseo") {
       return reject("disallowed_action", trimmed);
@@ -230,12 +250,28 @@ export function evaluateExternalUrl(rawUrl: string): ExternalProtocolDecision {
     }
   }
 
-  // Pairing invitations are allowed for both `lyrel://` and backwards-compat `paseo://`.
+  // Pairing invitations are allowed for both `lyrel://` and backwards-compat `paseo://`,
+  // supporting query (`?invite=`), path (`/pair/<code>`), and fragment (`#offer=` / `#connect=`).
   if (firstSeg === "pair" || firstSeg === "invite") {
     const pathCode = segments.length >= 2 ? safeDecode(segments[1]) ?? undefined : undefined;
     const queryCode =
       queryParams.get("invite") ?? queryParams.get("code") ?? queryParams.get("token");
+    const fragParams = fragmentPart ? parseQueryPairs(fragmentPart) : null;
+    const fragOffer = fragParams?.get("offer") ?? fragParams?.get("connect") ?? undefined;
     const inviteCode = queryCode || pathCode;
+
+    if (fragOffer && fragOffer.trim().length > 0 && segments.length <= 1) {
+      return {
+        allowed: true,
+        action: {
+          kind: "pair-invite",
+          scheme: scheme as "lyrel" | "paseo",
+          rawUrl: trimmed,
+          inviteCode: fragOffer.trim(),
+          source: scheme === "paseo" ? "paseo-compat" : "lyrel-url",
+        },
+      };
+    }
 
     if (!inviteCode || !isValidOpaqueId(inviteCode) || segments.length > 2) {
       return reject("invalid_pairing_link", trimmed);
@@ -249,6 +285,25 @@ export function evaluateExternalUrl(rawUrl: string): ExternalProtocolDecision {
         rawUrl: trimmed,
         inviteCode,
         source: scheme === "paseo" ? "paseo-compat" : "lyrel-url",
+      },
+    };
+  }
+
+  // `lyrel://open-project?dir=<encoded>` emitted by CLI wake-up (`dispatch_open_project`).
+  if (isOpenProjectUrl) {
+    const rawDir = queryParams.get("dir");
+    if (!rawDir) return reject("invalid_directory", trimmed);
+    const normalizedDir = /^\\\\\?\\[a-zA-Z]:[/\\]/.test(rawDir)
+      ? rawDir.slice(4)
+      : rawDir;
+    const validated = validateProjectDirectoryPath(normalizedDir);
+    if (!validated.ok) return reject(validated.reason, trimmed);
+    return {
+      allowed: true,
+      action: {
+        kind: "open-project",
+        dirPath: validated.path,
+        source: "lyrel-url",
       },
     };
   }

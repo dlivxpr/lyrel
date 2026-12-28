@@ -46,6 +46,8 @@ export interface NewWorkspaceScreenProps {
   onToggleSidebar: () => void;
   /** Called when the user clicks Add Project from the project dropdown. */
   onAddProject: () => void;
+  /** Called when the user chooses New worktree / Existing worktree / Forge checkout isolation (SPC-02 / UI-02). */
+  onOpenWorktreeDialog?: (projectId: string | null) => void;
   /** Called once the new workspace (and optional initial agent) is created. */
   onLaunched: (event: NewWorkspaceLaunchedEvent) => void;
 }
@@ -140,6 +142,32 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
 
   let disposed = false;
   let fetchSeq = 0;
+
+  interface CreationAttemptState {
+    fingerprint: string;
+    workspaceIdemKey: string;
+    createdWorkspaceView: DirectoryWorkspaceView | null;
+    agentIdemKey: string;
+    createdAgentId: string | null;
+    firstClientMessageId: string;
+  }
+  let activeAttempt: CreationAttemptState | null = null;
+
+  const ensureCreationAttempt = (fingerprint: string): CreationAttemptState => {
+    if (activeAttempt && activeAttempt.fingerprint === fingerprint) {
+      return activeAttempt;
+    }
+    const nonce = `${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+    activeAttempt = {
+      fingerprint,
+      workspaceIdemKey: `ws_new_${nonce}`,
+      createdWorkspaceView: null,
+      agentIdemKey: `agt_new_${nonce}`,
+      createdAgentId: null,
+      firstClientMessageId: `msg_init_${nonce}`,
+    };
+    return activeAttempt;
+  };
 
   cleanup(() => {
     disposed = true;
@@ -305,48 +333,68 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         mode === "chat"
           ? deriveWorkspaceTitleFromPrompt(text)
           : proj?.displayName ?? t("terminal.title");
-      const idemKey = `ws_new_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
-
-      const wsResp = (await api.createDirectoryWorkspace(
+      const chosenModel = activeModelOption();
+      const provider = chosenModel?.provider ?? "pi";
+      const model = chosenModel?.modelId;
+      const thinking = selectedThinking() || undefined;
+      const fingerprint = JSON.stringify({
+        hostId: host.hostId,
+        projectId: proj?.projectId ?? null,
         cwd,
-        proj?.projectId ?? null,
+        mode,
         title,
-        idemKey,
-      )) as {
-        payload?: {
-          workspace?: {
-            workspaceId?: string;
-            id?: string;
-            cwd?: string;
-            displayName?: string;
-            title?: string | null;
+        provider,
+        model,
+        thinking,
+        text,
+      });
+      const attempt = ensureCreationAttempt(fingerprint);
+
+      let wsView = attempt.createdWorkspaceView;
+      if (!wsView) {
+        const wsResp = (await api.createDirectoryWorkspace(
+          cwd,
+          proj?.projectId ?? null,
+          title,
+          attempt.workspaceIdemKey,
+        )) as {
+          payload?: {
+            workspace?: {
+              workspaceId?: string;
+              id?: string;
+              cwd?: string;
+              displayName?: string;
+              title?: string | null;
+            };
           };
         };
-      };
 
-      const rawWs = wsResp?.payload?.workspace;
-      const workspaceId = rawWs?.workspaceId ?? rawWs?.id;
-      if (!workspaceId) {
-        throw new Error("Daemon returned no workspaceId");
+        const rawWs = wsResp?.payload?.workspace;
+        const workspaceId = rawWs?.workspaceId ?? rawWs?.id;
+        if (!workspaceId) {
+          throw new Error("Daemon returned no workspaceId");
+        }
+
+        wsView = {
+          hostId: host.hostId,
+          hostLabel: host.label,
+          workspaceId,
+          projectId: proj?.projectId ?? null,
+          displayName: rawWs?.displayName ?? title,
+          title: rawWs?.title ?? title,
+          cwd: rawWs?.cwd ?? cwd,
+          labels: [],
+          pinned: false,
+          fromCache: false,
+          serviceHealth: "idle",
+          updatedAt: new Date().toISOString(),
+          lastUserMessageAt: mode === "chat" ? new Date().toISOString() : null,
+        };
+        attempt.createdWorkspaceView = wsView;
       }
 
-      const wsView: DirectoryWorkspaceView = {
-        hostId: host.hostId,
-        hostLabel: host.label,
-        workspaceId,
-        projectId: proj?.projectId ?? null,
-        displayName: rawWs?.displayName ?? title,
-        title: rawWs?.title ?? title,
-        cwd: rawWs?.cwd ?? cwd,
-        labels: [],
-        pinned: false,
-        fromCache: false,
-        serviceHealth: "idle",
-        updatedAt: new Date().toISOString(),
-        lastUserMessageAt: mode === "chat" ? new Date().toISOString() : null,
-      };
-
       if (mode === "terminal") {
+        activeAttempt = null;
         promptText.set("");
         void refreshDirectoryMirror();
         props.onLaunched({
@@ -356,33 +404,33 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         return;
       }
 
-      const chosenModel = activeModelOption();
-      const provider = chosenModel?.provider ?? "pi";
-      const model = chosenModel?.modelId;
-      const thinking = selectedThinking() || undefined;
-
-      const agentResp = (await api.createAgent({
-        provider,
-        model,
-        thinking,
-        cwd: wsView.cwd,
-        workspaceId: wsView.workspaceId,
-        title,
-      })) as {
-        payload?: { agent?: { id?: string } };
-      };
-      const agentId = agentResp?.payload?.agent?.id;
+      let agentId = attempt.createdAgentId;
       if (!agentId) {
-        throw new Error("Daemon returned no agent id");
+        const agentResp = (await api.createAgent({
+          provider,
+          model,
+          thinking,
+          cwd: wsView.cwd,
+          workspaceId: wsView.workspaceId,
+          title,
+          idempotencyKey: attempt.agentIdemKey,
+        })) as {
+          payload?: { agent?: { id?: string } };
+        };
+        agentId = agentResp?.payload?.agent?.id ?? null;
+        if (!agentId) {
+          throw new Error("Daemon returned no agent id");
+        }
+        attempt.createdAgentId = agentId;
       }
 
-      // Send the initial prompt immediately on the daemon so streaming begins right away!
-      const clientMessageId = `msg_init_${Date.now()}`;
+      // Send the initial prompt with a stable clientMessageId across retries (SPC-03).
       await api.sendPrompt(agentId, {
         text,
-        clientMessageId,
+        clientMessageId: attempt.firstClientMessageId,
       });
 
+      activeAttempt = null;
       promptText.set("");
       void refreshDirectoryMirror();
       props.onLaunched({
@@ -495,6 +543,24 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                     />
                   );
                 }}
+
+                {() =>
+                  props.onOpenWorktreeDialog && selectedProjectId() ? (
+                    <Button
+                      testID="new-workspace-worktree-btn"
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => props.onOpenWorktreeDialog?.(selectedProjectId())}
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="git-branch" size="sm" tone="muted-foreground" />
+                        <Text class="text-xs text-muted-foreground">
+                          {t("composerDeep.newWorkspaceIsolationLabel")}
+                        </Text>
+                      </View>
+                    </Button>
+                  ) : null
+                }
 
                 {() => {
                   const all = hostsMirror();

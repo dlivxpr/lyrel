@@ -15,6 +15,8 @@ import { redactSecretsInMessage } from "../../runtime/errors";
 export type WorkflowsTab = "definitions" | "runs" | "validator";
 
 export interface WorkflowClient {
+  /** Optional capability flag from `server_info.features.workflows` (ADR-0001 / STD-08). */
+  supportsWorkflows?: boolean;
   validateWorkflowYaml(yaml: string, sourcePath?: string | null): WorkflowYamlValidationDto;
   listWorkflowDefinitions(projectRoot?: string | null): Promise<WorkflowDefinitionDto[]>;
   listWorkflowRuns(
@@ -173,6 +175,16 @@ export function createWorkflowStore(): WorkflowStore {
   const refresh = async (): Promise<void> => {
     const client = currentClient;
     if (!client || disposed) return;
+    if (client.supportsWorkflows === false) {
+      batch(() => {
+        loadingSignal.set(false);
+        definitionsSignal.set([]);
+        runsSignal.set([]);
+        selectedRunDetailSignal.set(null);
+        errorSignal.set("Workflows are not advertised by this host (server_info.features.workflows is false). Local YAML validation remains available.");
+      });
+      return;
+    }
     const seq = ++syncSeq;
     batch(() => {
       loadingSignal.set(true);

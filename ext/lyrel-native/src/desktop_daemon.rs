@@ -216,8 +216,11 @@ impl DesktopDaemon {
             let Some(endpoint) = probe.owner_endpoint else {
                 return false;
             };
-            crate::transport::send_local_ipc_json(&endpoint, &serde_json::json!({ "type": "status" }))
-                .is_ok()
+            crate::transport::send_local_ipc_json(
+                &endpoint,
+                &serde_json::json!({ "type": "status" }),
+            )
+            .is_ok()
         }
     }
 
@@ -253,8 +256,7 @@ impl DesktopDaemon {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            resolve_local_daemon_executable_path()
-                .map(|p| p.to_string_lossy().into_owned())
+            resolve_local_daemon_executable_path().map(|p| p.to_string_lossy().into_owned())
         }
     }
 
@@ -275,16 +277,13 @@ impl DesktopDaemon {
             let home = std::path::PathBuf::from(&config.home);
             let existing = probe_local_daemon(&home)?;
             if existing.found {
-                let alive = existing
-                    .owner_endpoint
-                    .as_deref()
-                    .is_some_and(|ep| {
-                        crate::transport::send_local_ipc_json(
-                            ep,
-                            &serde_json::json!({ "type": "status" }),
-                        )
-                        .is_ok()
-                    });
+                let alive = existing.owner_endpoint.as_deref().is_some_and(|ep| {
+                    crate::transport::send_local_ipc_json(
+                        ep,
+                        &serde_json::json!({ "type": "status" }),
+                    )
+                    .is_ok()
+                });
                 if alive {
                     return Ok(existing);
                 }
@@ -728,20 +727,50 @@ pub(crate) const fn sidecar_binary_name() -> &'static str {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn normalize_compare_path(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = if cfg!(windows) {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw)
+    } else {
+        &raw
+    };
+    if cfg!(windows) {
+        stripped.to_ascii_lowercase()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_same_executable(candidate: &std::path::Path, current_exe: &std::path::Path) -> bool {
+    normalize_compare_path(candidate) == normalize_compare_path(current_exe)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBuf> {
+    let cur_exe = std::env::current_exe().ok();
+    resolve_local_daemon_executable_path_with_exe(cur_exe.as_deref())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_local_daemon_executable_path_with_exe(
+    current_exe: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
     let daemon_bin = if cfg!(windows) {
         "lyrel-daemon.exe"
     } else {
         "lyrel-daemon"
     };
     let cli_bin = sidecar_binary_name();
+    let not_self = |p: &std::path::Path| current_exe.is_none_or(|cur| !is_same_executable(p, cur));
 
     for env_key in ["LYREL_DAEMON_EXE", "LYREL_SIDECAR_EXE"] {
         if let Ok(raw) = std::env::var(env_key) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let p = std::path::PathBuf::from(trimmed);
-                if p.is_file() {
+                if p.is_file() && not_self(&p) {
                     return Some(p);
                 }
             }
@@ -749,16 +778,16 @@ pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBu
     }
 
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(cur_exe) = std::env::current_exe()
+    if let Some(cur_exe) = current_exe
         && let Some(parent) = cur_exe.parent()
     {
         for bin in [daemon_bin, cli_bin] {
             for candidate in [
-                parent.join(bin),
                 parent.join("sidecar").join(bin),
                 parent.join("bin").join(bin),
+                parent.join(bin),
             ] {
-                if candidate.is_file() {
+                if candidate.is_file() && not_self(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -767,7 +796,7 @@ pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBu
         if let Some(contents) = parent.parent() {
             for bin in [daemon_bin, cli_bin] {
                 let c = contents.join("Resources").join(bin);
-                if c.is_file() {
+                if c.is_file() && not_self(&c) {
                     return Some(c);
                 }
             }
@@ -792,7 +821,7 @@ pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBu
             root.join("target").join("debug").join(cli_bin),
             root.join("target").join("release").join(cli_bin),
         ] {
-            if sub.is_file() {
+            if sub.is_file() && not_self(&sub) {
                 return Some(sub);
             }
         }
@@ -882,8 +911,25 @@ pub(crate) fn resolve_sidecar_binary(
     explicit_path: Option<&std::path::Path>,
     bundle_dir_override: Option<&std::path::Path>,
 ) -> SidecarResolutionDto {
+    let cur_exe = std::env::current_exe().ok();
+    resolve_sidecar_binary_with_exe(
+        expected_version,
+        explicit_path,
+        bundle_dir_override,
+        cur_exe.as_deref(),
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_sidecar_binary_with_exe(
+    expected_version: &str,
+    explicit_path: Option<&std::path::Path>,
+    bundle_dir_override: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+) -> SidecarResolutionDto {
     let bin_name = sidecar_binary_name();
     let expected_norm = normalize_version_str(expected_version).to_owned();
+    let not_self = |p: &std::path::Path| current_exe.is_none_or(|cur| !is_same_executable(p, cur));
 
     let mut candidates: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
     if let Some(p) = explicit_path {
@@ -896,22 +942,24 @@ pub(crate) fn resolve_sidecar_binary(
         }
     }
     if let Some(bundle_dir) = bundle_dir_override {
-        candidates.push(("bundled", bundle_dir.join(bin_name)));
         candidates.push(("bundled", bundle_dir.join("sidecar").join(bin_name)));
         candidates.push(("bundled", bundle_dir.join("bin").join(bin_name)));
-    } else if let Ok(current) = std::env::current_exe()
+        candidates.push(("bundled", bundle_dir.join(bin_name)));
+    } else if let Some(current) = current_exe
         && let Some(parent) = current.parent()
     {
-        candidates.push(("adjacent", parent.join(bin_name)));
         candidates.push(("bundled", parent.join("sidecar").join(bin_name)));
         candidates.push(("bundled", parent.join("bin").join(bin_name)));
+        candidates.push(("adjacent", parent.join(bin_name)));
         #[cfg(target_os = "macos")]
         if let Some(contents_dir) = parent.parent() {
             candidates.push(("bundled", contents_dir.join("Resources").join(bin_name)));
         }
     }
 
-    let found_entry = candidates.into_iter().find(|(_, path)| path.is_file());
+    let found_entry = candidates
+        .into_iter()
+        .find(|(_, path)| path.is_file() && not_self(path));
 
     let Some((source, path)) = found_entry else {
         return SidecarResolutionDto {
@@ -1359,5 +1407,42 @@ mod tests {
         assert_eq!(res.source, "none");
         assert!(!res.version_matches);
         assert!(res.guidance.contains("not found"));
+    }
+
+    #[test]
+    fn sidecar_resolution_skips_current_exe_and_prefers_sidecar_subdir() {
+        let dir = TempDir::new().unwrap();
+        let gui_name = if cfg!(windows) { "Lyrel.exe" } else { "Lyrel" };
+        let gui_exe = dir.path().join(gui_name);
+        std::fs::write(&gui_exe, b"gui").unwrap();
+
+        // Without sidecar/, self-exe must never be picked even on case-insensitive Windows FS.
+        let none_res = resolve_sidecar_binary_with_exe("0.1.0", None, None, Some(&gui_exe));
+        assert!(!none_res.found);
+        assert_eq!(none_res.source, "none");
+
+        // With sidecar/<bin>, both daemon launcher and sidecar inspector must select sidecar/<bin>.
+        let sidecar_dir = dir.path().join("sidecar");
+        std::fs::create_dir_all(&sidecar_dir).unwrap();
+        let sidecar_bin = sidecar_dir.join(sidecar_binary_name());
+        std::fs::write(&sidecar_bin, b"sidecar").unwrap();
+
+        let daemon_path = resolve_local_daemon_executable_path_with_exe(Some(&gui_exe)).unwrap();
+        assert!(
+            is_same_executable(&daemon_path, &sidecar_bin),
+            "expected sidecar binary {}, got {}",
+            sidecar_bin.display(),
+            daemon_path.display()
+        );
+        let sidecar_res = resolve_sidecar_binary_with_exe("0.1.0", None, None, Some(&gui_exe));
+        assert!(sidecar_res.found);
+        assert_eq!(sidecar_res.source, "bundled");
+        let resolved_path = std::path::PathBuf::from(sidecar_res.path.unwrap());
+        assert!(
+            is_same_executable(&resolved_path, &sidecar_bin),
+            "expected sidecar binary {}, got {}",
+            sidecar_bin.display(),
+            resolved_path.display()
+        );
     }
 }

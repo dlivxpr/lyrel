@@ -65,19 +65,9 @@ export function installRouterUrlSync(
   onDeepLink?: (route: AppRoute) => void,
   onExternalDecision?: (decision: ExternalProtocolDecision) => void,
 ): () => void {
-  const initialRaw = UrlScheme.url();
-  const initial = parseIncomingUrl(initialRaw);
-  if (initial) {
-    syncingFromUrl = true;
-    try {
-      navigate(initial, { skipUrlSync: true });
-    } finally {
-      syncingFromUrl = false;
-    }
-  }
-
-  const stopOpen = UrlScheme.on("open", ({ url }) => {
-    const decision = evaluateExternalUrl(url);
+  const dispatchExternal = (rawUrl: string | null | undefined, isInitial: boolean) => {
+    if (!rawUrl || !rawUrl.trim()) return;
+    const decision = evaluateExternalUrl(rawUrl);
     if (!decision.allowed) {
       onExternalDecision?.(decision);
       return;
@@ -85,16 +75,16 @@ export function installRouterUrlSync(
     syncingFromUrl = true;
     try {
       if (decision.action.kind === "navigate") {
-        if (onDeepLink) {
+        if (!isInitial && onDeepLink) {
           onDeepLink(decision.action.route);
         } else {
           navigate(decision.action.route, { skipUrlSync: true });
         }
+      } else if (onExternalDecision) {
+        onExternalDecision(decision);
       } else {
         recordPendingExternalAction(decision.action);
-        if (onExternalDecision) {
-          onExternalDecision(decision);
-        } else if (decision.action.kind === "pair-invite") {
+        if (decision.action.kind === "pair-invite") {
           const target: AppRoute = { kind: "settings", section: "devices" };
           if (onDeepLink) {
             onDeepLink(target);
@@ -106,6 +96,12 @@ export function installRouterUrlSync(
     } finally {
       syncingFromUrl = false;
     }
+  };
+
+  dispatchExternal(UrlScheme.url(), true);
+
+  const stopOpen = UrlScheme.on("open", ({ url }) => {
+    dispatchExternal(url, false);
   });
 
   const stopChange = UrlScheme.on("change", ({ url }) => {

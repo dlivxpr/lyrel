@@ -42,6 +42,8 @@ pub struct HostServerFeaturesDto {
     pub workspace_script_tunnels: bool,
     /// Whether the host supports speech/voice settings (`speechSettings`, `COMPAT(speechSettings)`).
     pub speech_settings: bool,
+    /// Whether the host supports `lyrel.workflow.*` durable workflow RPCs (`workflows`, ADR-0001).
+    pub workflows: bool,
 }
 
 /// Parses `server_info.features` JSON into [`HostServerFeaturesDto`].
@@ -59,6 +61,7 @@ pub fn parse_server_features(server_info: &Value) -> HostServerFeaturesDto {
         workspace_script_management: flag("workspaceScriptManagement"),
         workspace_script_tunnels: flag("workspaceScriptTunnels"),
         speech_settings: flag("speechSettings"),
+        workflows: flag("workflows"),
     }
 }
 
@@ -1299,6 +1302,7 @@ mod tests {
         assert!(f.usage_sources);
         assert!(f.usage_report_updates);
         assert!(f.provider_usage_list);
+        assert!(!f.workflows);
     }
 
     #[test]

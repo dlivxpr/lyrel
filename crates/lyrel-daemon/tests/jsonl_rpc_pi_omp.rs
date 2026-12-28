@@ -289,10 +289,10 @@ fn main() {
                     thread::sleep(Duration::from_millis(260));
                     let _ = writeln!(out, "{{\"type\":\"agent_end\",\"interrupted\":false}}");
                 } else if message.contains("trigger:wait_interrupt") {
-                    let _ = writeln!(out, "{{\"type\":\"message_update\",\"delta\":\"working...\"}}");
+                    let _ = writeln!(out, "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"working...\"}}}}");
                     let _ = out.flush();
                 } else {
-                    let _ = writeln!(out, "{{\"type\":\"message_update\",\"delta\":\"ok\"}}");
+                    let _ = writeln!(out, "{{\"type\":\"message_update\",\"assistantMessageEvent\":{{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"ok\"}}}}");
                     let _ = writeln!(out, "{{\"type\":\"agent_end\",\"interrupted\":false}}");
                 }
             }
@@ -905,7 +905,7 @@ async fn pi_system_prompt_mcp_ui_interrupt_image_persist_and_import() {
         matches!(
             e,
             AgentStreamEvent::TimelineItem { item, .. }
-                if item.get("delta").and_then(Value::as_str) == Some("working...")
+                if item.get("text").or_else(|| item.get("delta")).and_then(Value::as_str) == Some("working...")
         )
     })
     .await;
@@ -1287,5 +1287,54 @@ async fn daemon_registers_pi_and_default_disabled_omp() {
     assert!(
         !omp.is_available().await,
         "OMP must be disabled by default when registered"
+    );
+    assert!(omp.requires_opt_in());
+    assert!(omp.requires_configuration());
+    assert!(!omp.is_enabled());
+
+    // Opt in via persisted daemon config and confirm a fresh SharedDaemonState boot keeps it enabled.
+    state
+        .daemon_config
+        .set_provider_enabled(OMP_PROVIDER_ID, true)
+        .expect("persist omp enabled");
+    let _ = omp.set_enabled(true);
+    state
+        .agents
+        .snapshots()
+        .invalidate_provider(OMP_PROVIDER_ID);
+    assert!(omp.is_enabled());
+    drop(state);
+
+    let db2 = Arc::new(
+        DaemonDatabase::open(&temp.path().join("lyrel.db")).expect("reopen daemon database"),
+    );
+    let keypair2 =
+        lyrel_daemon::access::DaemonKeyPair::load_or_generate(temp.path()).expect("keypair2");
+    let access2 = Arc::new(AccessService::new(
+        Arc::clone(&db2),
+        temp.path().to_path_buf(),
+        "srv-test-04".to_owned(),
+        keypair2,
+        Arc::new(lyrel_daemon::password_limiter::PasswordAttemptLimiter::new(
+            lyrel_daemon::password_limiter::PasswordAttemptLimiterConfig::default(),
+        )),
+        Arc::new(lyrel_daemon::access::NoopSignInPluginHook),
+    ));
+    let state2 = SharedDaemonState::initialize(
+        db2,
+        access2,
+        Arc::new(lyrel_daemon::access::ActiveSessionRegistry::new()),
+        Arc::new(SessionDelivery::new()),
+        temp.path().to_path_buf(),
+    )
+    .expect("reinitialize daemon state");
+    let omp2 = state2
+        .agents
+        .snapshots()
+        .get_provider(OMP_PROVIDER_ID)
+        .expect("omp registered after restart");
+    assert!(
+        omp2.is_enabled(),
+        "OMP opt-in enablement must persist across daemon restart"
     );
 }

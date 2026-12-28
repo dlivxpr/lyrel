@@ -245,21 +245,25 @@ export function packageReviewDraftsToComposer(
   }
   addComposerAttachment(options.workspaceId, bundle.draftAttachment);
 
-  // 2. Sync into RichComposer's `draftStore` when a target agent/draft id is known.
-  if (options.agentOrDraftId) {
-    const key = makeDraftKey(options.workspaceId, options.agentOrDraftId);
-    const current = draftStore.getDraft(key).attachments;
-    const filtered = replacePrevious
-      ? current.filter((a) => {
-          const metaWs = a.metadata?.workspaceId;
-          return !(a.kind === REVIEW_ATTACHMENT_KIND && metaWs === options.workspaceId);
-        })
-      : current;
-    const next = filtered.some((a) => a.id === bundle.attachment.id)
-      ? filtered
-      : [...filtered, bundle.attachment];
-    draftStore.setAttachments(key, next);
+  // 2. Require an explicit target Composer draft/agent ID so review drafts are never reported
+  // as delivered when no real Composer receives them (STD-06 / SPC-08).
+  if (!options.agentOrDraftId || !options.agentOrDraftId.trim()) {
+    return null;
   }
+
+  const key = makeDraftKey(options.workspaceId, options.agentOrDraftId);
+  const current = draftStore.getDraft(key).attachments;
+  const filtered = replacePrevious
+    ? current.filter((a) => {
+        const metaWs = a.metadata?.workspaceId;
+        return !(a.kind === REVIEW_ATTACHMENT_KIND && metaWs === options.workspaceId);
+      })
+    : current;
+  const next = filtered.some((a) => a.id === bundle.attachment.id)
+    ? filtered
+    : [...filtered, bundle.attachment];
+  draftStore.setAttachments(key, next);
+  void draftStore.persistToStorage();
 
   return bundle;
 }

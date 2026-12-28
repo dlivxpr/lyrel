@@ -17,7 +17,9 @@ import {
 import {
   DesktopDaemon,
   type SidecarUpdateCoordinationDto,
+  type VersionReplaceResultDto,
 } from "lyrel-native";
+import { localDaemonHome } from "../runtime/localDaemonBootstrap";
 
 export type UpdaterUiState =
   | { readonly kind: "idle" }
@@ -48,6 +50,10 @@ export interface AboutUpdaterAdapter {
   installAndRestart(): Promise<void>;
   installOnQuit(): Promise<void>;
   inspectSidecarUpdate(expectedVersion: string): Promise<SidecarUpdateCoordinationDto | null>;
+  prepareSidecarUpdate?(
+    expectedVersion: string,
+    force?: boolean,
+  ): Promise<VersionReplaceResultDto | null>;
 }
 
 /** Returns whether binary install/update actions should be shown for the given runtime. */
@@ -69,11 +75,25 @@ export function computeDownloadPercent(progress: UpdateProgress): number | null 
   return Math.max(0, Math.min(100, Math.round((progress.received / progress.total) * 100)));
 }
 
+export function resolveDefaultLyrelHome(explicit?: string): string {
+  if (explicit && explicit.trim().length > 0) return explicit.trim();
+  const bootstrapped = localDaemonHome();
+  if (bootstrapped && bootstrapped.trim().length > 0) return bootstrapped.trim();
+  if (platform.desktop && platform.os !== "web") {
+    try {
+      return DesktopDaemon.defaultHome();
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
 /** Default production adapter delegating directly to `nsh`, `nsh/updater`, and `DesktopDaemon`. */
 export function createDefaultAboutUpdaterAdapter(options?: {
   lyrelHome?: string;
 }): AboutUpdaterAdapter {
-  const home = options?.lyrelHome ?? "";
+  const resolveHome = () => resolveDefaultLyrelHome(options?.lyrelHome);
   return {
     appInfo: () => appInfo(),
     shellInfo: () => shellInfo(),
@@ -93,8 +113,18 @@ export function createDefaultAboutUpdaterAdapter(options?: {
       expectedVersion: string,
     ): Promise<SidecarUpdateCoordinationDto | null> {
       if (!platform.desktop || platform.os === "web") return null;
+      const home = resolveHome();
       if (!home) return null;
       return DesktopDaemon.inspectSidecarUpdate(home, expectedVersion, null);
+    },
+    async prepareSidecarUpdate(
+      expectedVersion: string,
+      force = false,
+    ): Promise<VersionReplaceResultDto | null> {
+      if (!platform.desktop || platform.os === "web") return null;
+      const home = resolveHome();
+      if (!home) return null;
+      return DesktopDaemon.prepareSidecarUpdate(home, expectedVersion, null, force);
     },
   };
 }

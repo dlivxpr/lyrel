@@ -1404,6 +1404,12 @@ impl AgentSession for PiAgentSession {
                 }
             }
             let _ = self.proc.request(json!({ "type": "abort" })).await;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.status == AgentStatus::Running {
+                    st.status = AgentStatus::Idle;
+                }
+            }
             retracted
         })
     }
@@ -1457,11 +1463,7 @@ impl AgentSession for PiAgentSession {
             if let Some(p) = upstream_provider {
                 req["provider"] = Value::String(p);
             }
-            let resp = self
-                .proc
-                .request(req)
-                .await
-                .map_err(map_rpc_error)?;
+            let resp = self.proc.request(req).await.map_err(map_rpc_error)?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.model = Some(model.clone());
             if let Some(supports) = resp
@@ -1741,12 +1743,7 @@ fn handle_pi_event(
                     .or_else(|| usage.get("inputTokens"))
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
-                    .saturating_add(
-                        usage
-                            .get("cacheRead")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    );
+                    .saturating_add(usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0));
                 let output_tokens = usage
                     .get("output")
                     .or_else(|| usage.get("outputTokens"))
@@ -1760,17 +1757,11 @@ fn handle_pi_event(
                 }
             }
 
-            let Some(ev) = msg
-                .get("assistantMessageEvent")
-                .and_then(Value::as_object)
-            else {
+            let Some(ev) = msg.get("assistantMessageEvent").and_then(Value::as_object) else {
                 return;
             };
             let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
-            let content_idx = ev
-                .get("contentIndex")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let content_idx = ev.get("contentIndex").and_then(Value::as_u64).unwrap_or(0);
 
             match ev_type {
                 "thinking_start" | "thinking_delta" | "thinking_end" => {
@@ -1897,10 +1888,7 @@ fn handle_pi_event(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned();
-            let is_error = msg
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let is_error = msg.get("isError").and_then(Value::as_bool).unwrap_or(false);
             let result_val = msg.get("result").cloned().unwrap_or(Value::Null);
             let (turn_id, prior) = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1921,7 +1909,10 @@ fn handle_pi_event(
                 .as_ref()
                 .map(|p| p.title.clone())
                 .unwrap_or_else(|| tool_name.clone());
-            let args = prior.as_ref().map(|p| p.args.clone()).unwrap_or(Value::Null);
+            let args = prior
+                .as_ref()
+                .map(|p| p.args.clone())
+                .unwrap_or(Value::Null);
             let detail = prior.map(|p| p.detail);
             let status = if is_error { "failed" } else { "completed" };
             let mut item = json!({
@@ -2081,9 +2072,7 @@ fn extract_pi_result_text(val: &Value) -> Option<String> {
     None
 }
 
-fn resolve_pi_thinking_options(
-    item: &Value,
-) -> (Vec<AgentThinkingOption>, Option<String>) {
+fn resolve_pi_thinking_options(item: &Value) -> (Vec<AgentThinkingOption>, Option<String>) {
     let supports_reasoning = item
         .get("reasoning")
         .or_else(|| item.get("thinking"))
@@ -2115,12 +2104,11 @@ fn resolve_pi_thinking_options(
             None => id != "max",
         };
         if allowed {
-            let display_label =
-                if id == "xhigh" && level_map.and_then(|m| m.get("max")).is_none() {
-                    "Max"
-                } else {
-                    label
-                };
+            let display_label = if id == "xhigh" && level_map.and_then(|m| m.get("max")).is_none() {
+                "Max"
+            } else {
+                label
+            };
             options.push(AgentThinkingOption {
                 id: id.to_owned(),
                 label: display_label.to_owned(),
@@ -2190,8 +2178,7 @@ fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
                     Value::String(upstream.to_owned()),
                 );
             }
-            let (thinking_options, default_thinking_option_id) =
-                resolve_pi_thinking_options(item);
+            let (thinking_options, default_thinking_option_id) = resolve_pi_thinking_options(item);
             Some(AgentModelDefinition {
                 provider: PI_PROVIDER_ID.to_owned(),
                 id: id.to_owned(),
@@ -2468,7 +2455,10 @@ mod pi_normalization_tests {
             models[0].default_thinking_option_id.as_deref(),
             Some("medium")
         );
-        assert_eq!(models[0].metadata.get("contextWindow"), Some(&json!(1000000)));
+        assert_eq!(
+            models[0].metadata.get("contextWindow"),
+            Some(&json!(1000000))
+        );
         assert_eq!(
             models[0].metadata.get("upstreamProvider"),
             Some(&json!("kimi-coding"))

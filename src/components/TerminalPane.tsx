@@ -65,6 +65,8 @@ export interface TerminalPaneProps {
   autoCreate?: boolean;
   /** Callback when a relative `path:line(:col)` link in terminal output is clicked. */
   onWorkspaceLinkJump?: (link: { path: string; line?: number; column?: number }) => void;
+  /** Callback fired whenever a live terminal is created or attached (persists `terminalId` onto tabs). */
+  onTerminalAttached?: (terminal: TerminalInfoDto) => void;
   /** Callback when user clicks Close on the pane (when standalone). */
   onClose?: () => void;
   /** Optional hook reporting resize intents sent (`"claim" | "update"`) for verification/telemetry. */
@@ -480,6 +482,7 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       isSubscribed = true;
       subscribedTerminalId = sub.terminal.terminalId;
       activeTerminal.set(sub.terminal);
+      props.onTerminalAttached?.(sub.terminal);
       if (status() === "connecting") {
         status.set("ready");
       }
@@ -620,8 +623,12 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
 
       if (props.initialTerminalId) {
         try {
-          const all = await api.listTerminals(null, props.workspaceId ?? null);
-          const match = all.find((item) => item.terminalId === props.initialTerminalId);
+          const scoped = await api.listTerminals(null, props.workspaceId ?? null);
+          let match = scoped.find((item) => item.terminalId === props.initialTerminalId);
+          if (!match && props.workspaceId) {
+            const all = await api.listTerminals(null, null);
+            match = all.find((item) => item.terminalId === props.initialTerminalId);
+          }
           if (match) {
             await attachTerminal(match);
             return;

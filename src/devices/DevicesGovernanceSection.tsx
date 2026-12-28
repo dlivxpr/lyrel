@@ -43,6 +43,8 @@ import { SecurityRejectionAlert } from "./SecurityRejectionAlert";
 
 /** Props for [`DevicesGovernanceSection`]. */
 export interface DevicesGovernanceSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
   /** Optional explicit governance client (defaults to connected Host in `hostsMirror()`). */
   client?: DevicesGovernanceClient;
   /** Optional pairing client adapter (defaults to live `lyrel-native`, `Clipboard`, and `Picker`). */
@@ -123,7 +125,15 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
   const sessionError = signal<string | null>(null);
 
   const pairingClient = () => props.pairingClient ?? defaultPairingClient;
-  const activeHost = () => hostsMirror().find((h) => h.state === "connected") ?? null;
+  const activeHost = () => {
+    const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target : null;
+    }
+    return hosts.find((h) => h.state === "connected") ?? null;
+  };
   const hasClientSource = () => Boolean(props.client || activeHost());
   const withClient = async <T,>(
     fn: (client: DevicesGovernanceClient) => Promise<T>,

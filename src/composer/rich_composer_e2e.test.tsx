@@ -354,6 +354,11 @@ test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash pop
     });
 
     await app.waitFor("Use Send button to submit · @ files · / commands");
+    // Wait until cold daemon provider snapshot completes before opening `/` menu (batch-flake fix).
+    await app.waitUntil(
+      () => !app.texts().some((txt) => txt.includes("No daemon providers loaded")),
+      { timeout: 15_000 },
+    );
     await app.press("id:fixture-type-slash");
     await app.waitFor("id:composer-slash-popup");
     await app.waitFor("/mock handled-command");
@@ -361,12 +366,20 @@ test("Mobile 390x844 iOS E2E: explicit Send button strategy and daemon slash pop
     await app.press("id:composer-send-btn");
     await app.waitFor("Command handled: /mock handled-command");
 
-    await HostRuntime.removeHost(hostId, true);
     api.dispose();
   } finally {
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } catch {
+      // Best-effort cleanup.
+    }
     if (managedStarted) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }

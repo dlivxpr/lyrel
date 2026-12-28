@@ -1028,6 +1028,26 @@ pub trait ProviderClient: Send + Sync {
         false
     }
 
+    /// Whether this built-in provider is disabled by default and requires explicit user opt-in.
+    fn requires_opt_in(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider is currently enabled in configuration (defaults to `true`).
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    /// Updates the runtime opt-in enablement state for providers that support toggling.
+    fn set_enabled(&self, _enabled: bool) -> Result<(), String> {
+        Err("provider does not support runtime enablement toggling".to_owned())
+    }
+
+    /// Whether the provider's CLI binary/runtime is installed on this host, independent of opt-in.
+    fn is_binary_installed(&self) -> BoxFuture<'_, bool> {
+        self.is_available()
+    }
+
     /// Whether derived multi-instance providers (`extends`) are allowed for this provider.
     fn supports_multi_instance(&self) -> bool {
         true

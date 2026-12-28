@@ -51,11 +51,14 @@ use crate::slice3_dto::{
     CreateWorktreeFromForgeInputDto, DiffSubscribeInputDto, DiffSubscribeResultDto,
     FileDownloadTokenDto, FileUploadResultDto, ForgeDefinitionDto, FsFileReadResultDto,
     FsFileSubscribeResultDto, FsFileWriteInputDto, FsFileWriteResultDto, FsListResultDto,
-    all_forge_definitions, open_native_path, parse_checkout_diff_snapshot,
-    parse_diff_subscribe_result, parse_download_token, parse_file_upload_result,
+    all_forge_definitions, open_native_path, parse_checkout_diff_snapshot, parse_download_token,
     parse_fs_file_read, parse_fs_file_subscribe, parse_fs_file_write, parse_fs_list,
     reveal_native_path,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slice3_dto::{parse_diff_subscribe_result, parse_file_upload_result};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slice4_dto::build_pair_and_connect_result;
 use crate::slice4_dto::{
     AccessAccountDto, AccessAccountRevokeResultDto, AccessAccountUpdateInputDto,
     AccessAccountsListResultDto, AccessCredentialRevokeResultDto, AccessInvitationCreateInputDto,
@@ -67,15 +70,14 @@ use crate::slice4_dto::{
     ConnectedHostUpdateInputDto, HubConnectInputDto, HubDisconnectResultDto,
     HubPermissionsUpdateInputDto, HubStatusDto, NetworkTunnelTicketDto, PairAndConnectResultDto,
     ProjectTriggersValidationDto, RelayConfigInputDto, RelayStatusDto,
-    build_pair_and_connect_result, parse_access_account_revoke_response,
-    parse_access_account_update_response, parse_access_accounts_list_response,
-    parse_access_credential_revoke_response, parse_access_invitation_create_response,
-    parse_access_invitation_list_response, parse_access_invitation_revoke_response,
-    parse_access_policy_set_response, parse_access_session_evict_response,
-    parse_access_session_set_scope_response, parse_access_status_response,
-    parse_hosts_list_response, parse_hosts_single_response, parse_hub_disconnect_response,
-    parse_hub_status_response, parse_network_tunnel_ticket_response, parse_relay_status_response,
-    parse_triggers_validate_response,
+    parse_access_account_revoke_response, parse_access_account_update_response,
+    parse_access_accounts_list_response, parse_access_credential_revoke_response,
+    parse_access_invitation_create_response, parse_access_invitation_list_response,
+    parse_access_invitation_revoke_response, parse_access_policy_set_response,
+    parse_access_session_evict_response, parse_access_session_set_scope_response,
+    parse_access_status_response, parse_hosts_list_response, parse_hosts_single_response,
+    parse_hub_disconnect_response, parse_hub_status_response, parse_network_tunnel_ticket_response,
+    parse_relay_status_response, parse_triggers_validate_response,
 };
 use crate::slice5_dto::{
     DaemonUsageSettingDto, HostServerFeaturesDto, McpServerAccessSnapshotDto,
@@ -84,15 +86,16 @@ use crate::slice5_dto::{
     McpServerCredentialRevokeResultDto, McpServerStatusDto, McpServerTokenCreateInputDto,
     McpServerTokenCreateResultDto, TunnelExposureCloseResultDto, TunnelExposureDto,
     TunnelExposureOpenInputDto, TunnelProviderInfoDto, UsageListReportsInputDto,
-    UsageListReportsResultDto, UsageStreamEventDto, build_mcp_server_approval_decide_request,
+    UsageListReportsResultDto, build_mcp_server_approval_decide_request,
     build_mcp_server_configure_request, parse_daemon_usage_enabled,
     parse_mcp_server_access_snapshot, parse_mcp_server_approval_code_create_response,
     parse_mcp_server_approval_decide_response, parse_mcp_server_credential_revoke_response,
-    parse_mcp_server_status, parse_mcp_server_token_create_response, parse_server_features,
-    parse_tunnel_exposure, parse_tunnel_exposure_close_response,
-    parse_tunnel_exposures_list_response, parse_tunnel_providers_list_response,
-    parse_usage_report_entry,
+    parse_mcp_server_status, parse_mcp_server_token_create_response, parse_tunnel_exposure,
+    parse_tunnel_exposure_close_response, parse_tunnel_exposures_list_response,
+    parse_tunnel_providers_list_response,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slice5_dto::{UsageStreamEventDto, parse_server_features, parse_usage_report_entry};
 use crate::slice6_dto::{
     BrowserAutomationEventDto, BrowserHostRegistrationDto, BrowserProfileDto,
     BrowserProxyStatusDto, ScheduleActionResultDto, ScheduleCreateInputDto,
@@ -121,8 +124,11 @@ use crate::slice7_dto::{
     SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto, VoiceSessionStateDto,
     VoiceSpeechEventDto, build_set_speech_config_request, parse_local_speech_model_action_response,
     parse_local_speech_models_list_response, parse_set_voice_mode_response,
-    parse_speech_config_from_daemon_config, parse_voice_capabilities, parse_voice_speech_event,
-    voice_runtime_event_kind,
+    parse_speech_config_from_daemon_config,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::slice7_dto::{
+    parse_voice_capabilities, parse_voice_speech_event, voice_runtime_event_kind,
 };
 use crate::slice8_dto::{
     AuthenticationAttemptUpdateDto, AuthenticationCancelResultDto,
@@ -1359,22 +1365,62 @@ impl HostRuntime {
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (url, password);
-            let err = feature_unavailable_error(
-                "HostRuntime.connect",
-                "WebSocket runtime transport is not compiled for wasm32 native stub",
-            );
-            if let Some(entry) = rt
-                .hosts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_mut(&host_id)
+            let _ = transport;
+            let rt_cb = Arc::clone(rt);
+            match crate::wasm_transport::client::connect_host(
+                &host_id,
+                &url,
+                password,
+                None,
+                move |hid, inner| {
+                    let detail = serde_json::to_string(&inner).ok();
+                    rt_cb.emit_event("notification", &hid, detail);
+                },
+            )
+            .await
             {
-                entry.summary.state = HostConnectionState::Error;
-                entry.summary.last_error = Some(err.clone());
+                Ok(admitted) => {
+                    let summary = {
+                        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = guard.get_mut(&host_id).ok_or_else(|| {
+                            crate::wasm_transport::client::disconnect(&host_id);
+                            coded_error(
+                                CODE_INVALID_ARGUMENT,
+                                format!("host '{host_id}' was removed during connect"),
+                                false,
+                            )
+                        })?;
+                        entry.summary.state = HostConnectionState::Connected;
+                        entry.summary.server_id = Some(admitted.server_id);
+                        entry.summary.subscription_ownership =
+                            Some(admitted.subscription_ownership);
+                        entry.summary.server_features = Some(
+                            crate::slice5_dto::parse_server_features(&admitted.server_info),
+                        );
+                        entry.summary.voice_capabilities =
+                            crate::slice7_dto::parse_voice_capabilities(&admitted.server_info);
+                        entry.summary.last_error = None;
+                        entry.summary.clone()
+                    };
+                    rt.publish_snapshot();
+                    rt.emit_event("connected", &host_id, None);
+                    drain_pending_engine_dispatches();
+                    Ok(summary)
+                }
+                Err(err) => {
+                    if let Some(entry) = rt
+                        .hosts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get_mut(&host_id)
+                    {
+                        entry.summary.state = HostConnectionState::Error;
+                        entry.summary.last_error = Some(err.clone());
+                    }
+                    rt.publish_snapshot();
+                    Err(err)
+                }
             }
-            rt.publish_snapshot();
-            Err(err)
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1397,6 +1443,8 @@ impl HostRuntime {
                     false,
                 )
             })?;
+            #[cfg(target_arch = "wasm32")]
+            crate::wasm_transport::client::disconnect(&host_id);
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(conn) = entry.conn.take() {
                 conn.close();
@@ -6727,12 +6775,33 @@ impl HostApi {
         validate_workflow_yaml_local(&yaml, source_path.as_deref())
     }
 
+    /// Toggles enablement for an opt-in built-in provider (e.g. `omp`) via
+    /// `lyrel.provider.set_enabled.request`.
+    pub async fn set_provider_enabled(
+        this: Instance<Self>,
+        provider: String,
+        enabled: bool,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.provider.set_enabled.request",
+                "provider": provider,
+                "enabled": enabled,
+            }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
     /// Lists workflow definitions and project triggers (`lyrel.workflow.definitions.list.request`).
     pub async fn list_workflow_definitions(
         this: Instance<Self>,
         project_root: Option<String>,
     ) -> Result<Vec<WorkflowDefinitionDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let mut msg = json!({ "type": "lyrel.workflow.definitions.list.request" });
         if let Some(root) = project_root {
             msg["projectRoot"] = Value::String(root);
@@ -6748,7 +6817,7 @@ impl HostApi {
         status: Option<String>,
         limit: Option<u32>,
     ) -> Result<Vec<WorkflowRunSummaryDto>, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let mut msg = json!({ "type": "lyrel.workflow.runs.list.request" });
         if let Some(wf) = workflow_id {
             msg["workflowId"] = Value::String(wf);
@@ -6768,7 +6837,7 @@ impl HostApi {
         this: Instance<Self>,
         run_id: String,
     ) -> Result<WorkflowRunSummaryDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6787,7 +6856,7 @@ impl HostApi {
         this: Instance<Self>,
         input: WorkflowTriggerInputDto,
     ) -> Result<WorkflowTriggerResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let msg = build_workflow_trigger_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
         parse_workflow_trigger_response(&resp)
@@ -6798,7 +6867,7 @@ impl HostApi {
         this: Instance<Self>,
         run_id: String,
     ) -> Result<WorkflowRunSummaryDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let resp = send_host_rpc(
             &host_id,
             json!({
@@ -6817,7 +6886,7 @@ impl HostApi {
         this: Instance<Self>,
         input: WorkflowGateResolveInputDto,
     ) -> Result<WorkflowGateResolveResultDto, String> {
-        let host_id = this.with(|s| s.host_id.clone());
+        let host_id = require_workflow_feature(&this)?;
         let msg = build_workflow_gate_resolve_request(&input)?;
         let resp = send_host_rpc(&host_id, msg, false, 15_000).await?;
         parse_workflow_gate_resolve_response(&resp)
@@ -8242,6 +8311,27 @@ fn register_owned_subscription(
     }))
 }
 
+fn require_workflow_feature(this: &Instance<HostApi>) -> Result<String, String> {
+    let (host_id, supported) = this.with(|s| {
+        let sup = core()
+            .hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&s.host_id)
+            .and_then(|e| e.summary.server_features.as_ref())
+            .is_some_and(|f| f.workflows);
+        (s.host_id.clone(), sup)
+    });
+    if !supported {
+        return Err(coded_error(
+            "unsupported_capability",
+            "Host does not advertise server_info.features.workflows",
+            false,
+        ));
+    }
+    Ok(host_id)
+}
+
 async fn send_host_rpc(
     host_id: &str,
     message: Value,
@@ -8250,11 +8340,7 @@ async fn send_host_rpc(
 ) -> Result<Value, String> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (host_id, message, idempotent, timeout_ms);
-        Err(feature_unavailable_error(
-            "HostApi.rpc",
-            "native WebSocket transport is unavailable in wasm32 native stub",
-        ))
+        crate::wasm_transport::client::send_rpc(host_id, message, idempotent, timeout_ms).await
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -8272,11 +8358,7 @@ async fn send_host_rpc(
 fn send_host_notification(host_id: &str, message: Value) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (host_id, message);
-        Err(feature_unavailable_error(
-            "HostApi.notification",
-            "native WebSocket transport is unavailable in wasm32 native stub",
-        ))
+        crate::wasm_transport::client::send_notification(host_id, message)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

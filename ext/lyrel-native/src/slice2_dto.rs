@@ -279,6 +279,14 @@ pub struct AvailableProviderDto {
     pub supports_native_paseo_tools: bool,
     /// Whether the provider exposes CLI `inspect` / `checkForUpdates` / `update` hooks.
     pub has_installation_hooks: bool,
+    /// Whether explicit configuration is required before starting sessions.
+    pub requires_configuration: bool,
+    /// Whether this built-in provider is disabled by default and requires explicit opt-in.
+    pub requires_opt_in: bool,
+    /// Whether this provider is currently enabled in configuration.
+    pub enabled: bool,
+    /// Whether the provider's binary/runtime is installed on the host, independent of opt-in.
+    pub installed: bool,
 }
 
 /// Persisted **Provider instance** record returned by `lyrel.provider_instance.*`.
@@ -668,6 +676,23 @@ pub fn parse_available_providers(resp: &Value) -> Vec<AvailableProviderDto> {
                         .get("hasInstallationHooks")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    requires_configuration: item
+                        .get("requiresConfiguration")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    requires_opt_in: item
+                        .get("requiresOptIn")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                    installed: item
+                        .get("installed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| {
+                            item.get("available")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                        }),
                 })
                 .collect()
         })

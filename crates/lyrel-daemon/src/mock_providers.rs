@@ -696,6 +696,30 @@ impl AgentSession for MockAgentSession {
             let steer_wake = Arc::new(Notify::new());
             let current_model: String;
 
+            struct TurnDropGuard<'a> {
+                inner: &'a Mutex<MockSessionInner>,
+                turn_id: String,
+                completed: bool,
+            }
+            impl Drop for TurnDropGuard<'_> {
+                fn drop(&mut self) {
+                    if self.completed {
+                        return;
+                    }
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner
+                        .active_turn
+                        .as_ref()
+                        .is_some_and(|t| t.turn_id == self.turn_id)
+                    {
+                        inner.active_turn.take();
+                    }
+                    if !inner.closed && inner.status == AgentStatus::Running {
+                        inner.status = AgentStatus::Idle;
+                    }
+                }
+            }
+
             // Install active_turn BEFORE awaiting turn_start_delay so Stop/Interrupt can always
             // preempt a turn that is still starting (matching dual-lane preemption contract).
             {
@@ -716,6 +740,11 @@ impl AgentSession for MockAgentSession {
                     steer_wake: Arc::clone(&steer_wake),
                 });
             }
+            let mut turn_guard = TurnDropGuard {
+                inner: &self.inner,
+                turn_id: turn_id.clone(),
+                completed: false,
+            };
 
             self.emit(AgentStreamEvent::StatusChanged {
                 status: AgentStatus::Running,
@@ -1030,6 +1059,7 @@ impl AgentSession for MockAgentSession {
                 }
                 retracted
             };
+            turn_guard.completed = true;
 
             self.emit(AgentStreamEvent::UsageUpdated {
                 input_tokens: 120,
@@ -1135,13 +1165,17 @@ impl AgentSession for MockAgentSession {
         Box::pin(async move {
             let (cancel, retracted, perm) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(ref mut active) = inner.active_turn {
-                    let retracted = active.unread_steer_texts.clone();
-                    let perm = active.pending_permission.take();
-                    (Some(active.cancel.clone()), retracted, perm)
+                let res = if let Some(active) = inner.active_turn.take() {
+                    let retracted = active.unread_steer_texts;
+                    let perm = active.pending_permission;
+                    (Some(active.cancel), retracted, perm)
                 } else {
                     (None, Vec::new(), None)
+                };
+                if !inner.closed && inner.status == AgentStatus::Running {
+                    inner.status = AgentStatus::Idle;
                 }
+                res
             };
             if let Some((req, tx)) = perm {
                 let _ = tx.send(PermissionResponse {

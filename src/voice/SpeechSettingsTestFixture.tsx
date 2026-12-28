@@ -94,6 +94,7 @@ export function SpeechFixtureSurface(props: SpeechFixtureSurfaceProps): JSX.Elem
     workspaceScriptManagement: true,
     workspaceScriptTunnels: true,
     speechSettings: mode() !== "legacy_host",
+    workflows: true,
   });
 
   const mockClient: SpeechSettingsClient = {

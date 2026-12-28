@@ -138,6 +138,7 @@ test("Pure helpers: formatModelSize, validateOpenaiBaseUrl, permission detection
     workspaceScriptManagement: true,
     workspaceScriptTunnels: true,
     speechSettings: false,
+    workflows: true,
   })).toBe(false);
 });
 

@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View, type JSX } from "nsh";
+import { List, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
@@ -17,6 +17,7 @@ import {
   sidebarSearch,
   sidebarSortMode,
   sortWorkspaces,
+  uiFontSize,
 } from "../store";
 import {
   Button,
@@ -76,6 +77,113 @@ export interface SidebarProps {
 }
 
 const NO_PROJECT_GROUP_ID = "__no_project__";
+
+/** Discriminated row item fed to the virtualized Sidebar `<List>` (STD-11). */
+export type SidebarFlatRow =
+  | {
+      readonly kind: "groupHeader";
+      readonly key: string;
+      readonly groupId: string;
+      readonly title: string;
+      readonly isNoProject: boolean;
+      readonly projectId: string | null;
+    }
+  | {
+      readonly kind: "workspace";
+      readonly key: string;
+      readonly ws: DirectoryWorkspaceView;
+      readonly indented: boolean;
+    }
+  | {
+      readonly kind: "emptyWorkspaces";
+      readonly key: string;
+    };
+
+/**
+ * Pure flattened row builder for the virtualized Sidebar `<List>`.
+ * Keeps collapsed group state strictly keyed by domain `groupId`.
+ */
+export function buildSidebarFlatRows(
+  rows: readonly DirectoryWorkspaceView[],
+  projects: readonly DirectoryProjectView[],
+  grouped: boolean,
+  collapsedGroups: Readonly<Record<string, boolean>>,
+  noProjectLabel: string,
+): SidebarFlatRow[] {
+  if (!grouped) {
+    if (rows.length === 0) {
+      return [{ kind: "emptyWorkspaces", key: "empty:all" }];
+    }
+    return rows.map((ws) => ({
+      kind: "workspace",
+      key: `ws:${ws.hostId}:${ws.workspaceId}`,
+      ws,
+      indented: false,
+    }));
+  }
+
+  const projectMap = new Map<string, DirectoryProjectView>();
+  for (const p of projects) {
+    projectMap.set(`${p.hostId}:${p.projectId}`, p);
+  }
+  const byProject = new Map<string, DirectoryWorkspaceView[]>();
+  const noProjectRows: DirectoryWorkspaceView[] = [];
+  for (const ws of rows) {
+    const pKey = ws.projectId ? `${ws.hostId}:${ws.projectId}` : null;
+    if (pKey && projectMap.has(pKey)) {
+      const bucket = byProject.get(pKey) ?? [];
+      bucket.push(ws);
+      byProject.set(pKey, bucket);
+    } else {
+      noProjectRows.push(ws);
+    }
+  }
+
+  const out: SidebarFlatRow[] = [];
+  for (const p of projects) {
+    const pKey = `${p.hostId}:${p.projectId}`;
+    const pRows = byProject.get(pKey) ?? [];
+    out.push({
+      kind: "groupHeader",
+      key: `grp:${p.hostId}:${p.projectId}`,
+      groupId: p.projectId,
+      title: p.customName ?? p.displayName,
+      isNoProject: false,
+      projectId: p.projectId,
+    });
+    if (!collapsedGroups[p.projectId]) {
+      for (const ws of pRows) {
+        out.push({
+          kind: "workspace",
+          key: `ws:${ws.hostId}:${ws.workspaceId}`,
+          ws,
+          indented: true,
+        });
+      }
+    }
+  }
+  if (noProjectRows.length > 0 || projects.length === 0) {
+    out.push({
+      kind: "groupHeader",
+      key: `grp:${NO_PROJECT_GROUP_ID}`,
+      groupId: NO_PROJECT_GROUP_ID,
+      title: noProjectLabel,
+      isNoProject: true,
+      projectId: null,
+    });
+    if (!collapsedGroups[NO_PROJECT_GROUP_ID]) {
+      for (const ws of noProjectRows) {
+        out.push({
+          kind: "workspace",
+          key: `ws:${ws.hostId}:${ws.workspaceId}`,
+          ws,
+          indented: true,
+        });
+      }
+    }
+  }
+  return out;
+}
 
 function formatRelativeTime(iso: string | null | undefined): string {
   if (!iso) return "";
@@ -252,7 +360,8 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               <View class="min-w-0 flex-1 gap-0.5">
                 <View class="min-w-0 flex-row items-center gap-1.5">
                   <Text
-                    class={`min-w-0 flex-1 truncate text-[13px] ${
+                    style={{ fontSize: Math.max(11, uiFontSize() - 1) }}
+                    class={`min-w-0 flex-1 truncate ${
                       selected
                         ? "font-medium text-sidebar-accent-foreground"
                         : "text-sidebar-foreground"
@@ -263,7 +372,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                   {badgeMode === "name" ? (
                     <Text
                       testID={`${rowId}-host-badge`}
-                      class="shrink-0 rounded bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                      class="shrink-0 rounded bg-sidebar-accent px-1.5 py-0.5 text-xs font-medium text-muted-foreground"
                     >
                       {ws.hostLabel}
                     </Text>
@@ -278,7 +387,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                   {pluginBadge ? (
                     <Text
                       testID={`${rowId}-plugin-badge`}
-                      class="shrink-0 rounded bg-sidebar-accent px-1 py-0.5 text-[10px] text-muted-foreground"
+                      class="shrink-0 rounded bg-sidebar-accent px-1 py-0.5 text-xs text-muted-foreground"
                     >
                       {pluginBadge.label}
                     </Text>
@@ -332,64 +441,6 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           </>
         ) : null}
       </ContextMenu>
-    );
-  };
-
-  const renderProjectGroup = (
-    groupId: string,
-    title: string,
-    isNoProject: boolean,
-    projectId: string | null,
-    rows: readonly DirectoryWorkspaceView[],
-  ): JSX.Element => {
-    const collapsed = Boolean(collapsedGroups()[groupId]);
-    return (
-      <View testID={`sidebar-group-${groupId}`} class="gap-0.5 pb-1.5">
-        <View class="flex-row items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-sidebar-accent/40">
-          <Button
-            testID={`sidebar-group-toggle-${groupId}`}
-            variant="ghost"
-            size="sm"
-            class="min-h-6 flex-1 justify-start gap-1.5 px-1 py-0.5"
-            accessibilityLabel={title}
-            onPress={() => toggleGroupCollapsed(groupId)}
-          >
-            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
-              <Icon
-                name={isNoProject ? "folder-dashed" : "folder"}
-                size="sm"
-                tone="muted-foreground"
-              />
-              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
-                {title}
-              </Text>
-            </View>
-          </Button>
-          <View class="flex-row items-center gap-0.5">
-            <IconButton
-              testID={`sidebar-group-new-${groupId}`}
-              icon="plus"
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={`${t("shell.sidebar.itemNewWorkspace")} ${title}`}
-              onPress={() => props.onNewWorkspace?.(projectId)}
-            />
-            <IconButton
-              icon={collapsed ? "chevron-right" : "chevron-down"}
-              size="sm"
-              variant="ghost"
-              accessibilityLabel={title}
-              onPress={() => toggleGroupCollapsed(groupId)}
-            />
-          </View>
-        </View>
-
-        {!collapsed ? (
-          <View class="gap-0.5 pl-1">
-            {rows.map((ws) => renderWorkspaceRow(ws))}
-          </View>
-        ) : null}
-      </View>
     );
   };
 
@@ -575,72 +626,101 @@ export function Sidebar(props: SidebarProps): JSX.Element {
         </Popover>
       </View>
 
-      {/* Scrollable Workspace List grouped by Project (matching Paseo) */}
-      <Scroll class="min-h-0 flex-1 px-2 py-1" fadingEdgeLength={12}>
-        {() => {
-          const rows = filteredWorkspaces();
-          const projects = projectsMirror();
-          const grouped = groupByProject();
-
-          if (!grouped) {
-            if (rows.length === 0) {
-              return (
-                <View class="px-2 py-6">
-                  <Text class="text-xs text-muted-foreground">
-                    {t("shell.sidebar.emptyWorkspaces")}
-                  </Text>
-                </View>
-              );
-            }
-            return <View class="gap-0.5">{rows.map((ws) => renderWorkspaceRow(ws))}</View>;
-          }
-
-          // Build project map + "No project" bucket.
-          const projectMap = new Map<string, DirectoryProjectView>();
-          for (const p of projects) {
-            projectMap.set(`${p.hostId}:${p.projectId}`, p);
-          }
-
-          const byProject = new Map<string, DirectoryWorkspaceView[]>();
-          const noProjectRows: DirectoryWorkspaceView[] = [];
-
-          for (const ws of rows) {
-            const pKey = ws.projectId ? `${ws.hostId}:${ws.projectId}` : null;
-            if (pKey && projectMap.has(pKey)) {
-              const bucket = byProject.get(pKey) ?? [];
-              bucket.push(ws);
-              byProject.set(pKey, bucket);
-            } else {
-              noProjectRows.push(ws);
-            }
-          }
-
+      {/* Virtualized Workspace List grouped by Project (STD-11) */}
+      <List
+        testID="sidebar-workspace-list"
+        class="min-h-0 flex-1 px-2 py-1"
+        fadingEdgeLength={12}
+        estimatedItemSize={36}
+        keyExtractor={(row) => row.key}
+        each={buildSidebarFlatRows(
+          filteredWorkspaces(),
+          projectsMirror(),
+          groupByProject(),
+          collapsedGroups(),
+          t("shell.sidebar.noProject"),
+        )}
+      >
+        {(item) => {
           return (
-            <View class="gap-1">
-              {projects.map((p) => {
-                const key = `${p.hostId}:${p.projectId}`;
-                const pRows = byProject.get(key) ?? [];
-                return renderProjectGroup(
-                  p.projectId,
-                  p.customName ?? p.displayName,
-                  false,
-                  p.projectId,
-                  pRows,
+            <View>
+              {() => {
+                const row = item();
+                if (row.kind === "emptyWorkspaces") {
+                  return (
+                    <View class="px-2 py-6">
+                      <Text class="text-xs text-muted-foreground">
+                        {t("shell.sidebar.emptyWorkspaces")}
+                      </Text>
+                    </View>
+                  );
+                }
+                if (row.kind === "groupHeader") {
+                  const collapsed = Boolean(collapsedGroups()[row.groupId]);
+                  return (
+                    <View
+                      testID={`sidebar-group-${row.groupId}`}
+                      class="flex-row items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-sidebar-accent/40"
+                    >
+                      <Button
+                        testID={`sidebar-group-toggle-${row.groupId}`}
+                        variant="ghost"
+                        size="sm"
+                        class="min-h-6 flex-1 justify-start gap-1.5 px-1 py-0.5"
+                        accessibilityLabel={row.title}
+                        onPress={() => toggleGroupCollapsed(item().kind === "groupHeader" ? (item() as Extract<SidebarFlatRow, { kind: "groupHeader" }>).groupId : row.groupId)}
+                      >
+                        <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                          <Icon
+                            name={row.isNoProject ? "folder-dashed" : "folder"}
+                            size="sm"
+                            tone="muted-foreground"
+                          />
+                          <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                            {row.title}
+                          </Text>
+                        </View>
+                      </Button>
+                      <View class="flex-row items-center gap-0.5">
+                        <IconButton
+                          testID={`sidebar-group-new-${row.groupId}`}
+                          icon="plus"
+                          size="sm"
+                          variant="ghost"
+                          accessibilityLabel={`${t("shell.sidebar.itemNewWorkspace")} ${row.title}`}
+                          onPress={() => {
+                            const cur = item();
+                            props.onNewWorkspace?.(
+                              cur.kind === "groupHeader" ? cur.projectId : row.projectId,
+                            );
+                          }}
+                        />
+                        <IconButton
+                          icon={collapsed ? "chevron-right" : "chevron-down"}
+                          size="sm"
+                          variant="ghost"
+                          accessibilityLabel={row.title}
+                          onPress={() => {
+                            const cur = item();
+                            if (cur.kind === "groupHeader") {
+                              toggleGroupCollapsed(cur.groupId);
+                            }
+                          }}
+                        />
+                      </View>
+                    </View>
+                  );
+                }
+                return (
+                  <View class={row.indented ? "pl-1" : ""}>
+                    {renderWorkspaceRow(row.ws)}
+                  </View>
                 );
-              })}
-              {noProjectRows.length > 0 || projects.length === 0
-                ? renderProjectGroup(
-                    NO_PROJECT_GROUP_ID,
-                    t("shell.sidebar.noProject"),
-                    true,
-                    null,
-                    noProjectRows,
-                  )
-                : null}
+              }}
             </View>
           );
         }}
-      </Scroll>
+      </List>
 
       {/* Optional Plugin sidebar entries */}
       {() => {
@@ -749,7 +829,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                                 <Text class="truncate text-xs font-medium text-foreground">
                                   {h.label}
                                 </Text>
-                                <Text class="truncate text-[11px] text-muted-foreground tabular-nums">
+                                <Text class="truncate text-xs text-muted-foreground tabular-nums">
                                   {h.url}
                                 </Text>
                               </View>

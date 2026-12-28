@@ -368,17 +368,24 @@ pub fn write_branched_session_file(
 /// Pure-Rust **OMP** [`ProviderClient`] driving `omp --mode rpc-ui` (default-disabled built-in).
 pub struct OmpProvider {
     config: OmpConfig,
+    enabled: Arc<AtomicBool>,
 }
 
 impl OmpProvider {
     /// Creates a new OMP provider adapter.
     pub fn new(config: OmpConfig) -> Self {
-        Self { config }
+        let enabled = Arc::new(AtomicBool::new(config.enabled));
+        Self { config, enabled }
     }
 
     /// Returns whether OMP is opted in / enabled.
-    pub const fn is_enabled(&self) -> bool {
-        self.config.enabled
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Updates whether OMP is opted in / enabled at runtime.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     /// Returns default built-in metadata declaring OMP as default-disabled opt-in.
@@ -472,7 +479,7 @@ impl OmpProvider {
         handle: Option<AgentPersistenceHandle>,
         config: AgentSessionConfig,
     ) -> Result<Arc<dyn AgentSession>, AgentProviderError> {
-        if !self.config.enabled {
+        if !self.is_enabled() {
             return Err(AgentProviderError::Unavailable(format!(
                 "{OMP_PROVIDER_ID} (disabled by default; opt in to enable)"
             )));
@@ -614,8 +621,30 @@ impl ProviderClient for OmpProvider {
         self.config.launch_wrap.clone()
     }
 
+    fn requires_configuration(&self) -> bool {
+        true
+    }
+
+    fn requires_opt_in(&self) -> bool {
+        true
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        self.enabled.store(enabled, Ordering::Release);
+        Ok(())
+    }
+
+    fn is_binary_installed(&self) -> BoxFuture<'_, bool> {
+        let cmd = self.config.command.clone();
+        Box::pin(async move { resolve_binary_on_path(&cmd).is_some() })
+    }
+
     fn is_available(&self) -> BoxFuture<'_, bool> {
-        let enabled = self.config.enabled;
+        let enabled = self.is_enabled();
         let cmd = self.config.command.clone();
         Box::pin(async move { enabled && resolve_binary_on_path(&cmd).is_some() })
     }
@@ -627,7 +656,7 @@ impl ProviderClient for OmpProvider {
     ) -> BoxFuture<'_, Result<ProviderCatalog, AgentProviderError>> {
         let cwd_owned = cwd.map(ToOwned::to_owned);
         Box::pin(async move {
-            if !self.config.enabled {
+            if !self.is_enabled() {
                 return Ok(ProviderCatalog {
                     provider: OMP_PROVIDER_ID.to_owned(),
                     available: false,
@@ -1028,6 +1057,12 @@ impl AgentSession for OmpAgentSession {
     fn interrupt(&self) -> BoxFuture<'_, Vec<String>> {
         Box::pin(async move {
             let _ = self.proc.request(json!({ "type": "abort" })).await;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.status == AgentStatus::Running {
+                    st.status = AgentStatus::Idle;
+                }
+            }
             Vec::new()
         })
     }

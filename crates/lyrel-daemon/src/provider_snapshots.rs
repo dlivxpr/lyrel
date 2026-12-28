@@ -322,9 +322,25 @@ impl ProviderSnapshotManager {
         Some(cached)
     }
 
-    /// Returns a valid cached snapshot entry when present. On cache miss, avoids spawning cold
-    /// `OnDemand` providers (returning a lightweight stat-only placeholder instead), while
-    /// refreshing `Background` providers normally.
+    /// Clears cached snapshots for a single provider ID so updated enablement or config
+    /// takes effect immediately on the next query.
+    pub fn invalidate_provider(&self, provider_id: &str) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.retain(|(pid, _), _| pid != provider_id);
+        cache.next_epoch.retain(|(pid, _), _| pid != provider_id);
+        cache
+            .committed_epoch
+            .retain(|(pid, _), _| pid != provider_id);
+        drop(cache);
+        self.persist_disk_cache();
+    }
+
+    /// Returns a valid cached snapshot entry when present. On cache miss, refreshes the targeted
+    /// provider (including `OnDemand` ACP providers requested explicitly via single-provider
+    /// RPCs such as `list_provider_models_request` / `list_provider_modes_request`).
+    ///
+    /// Global `get_snapshot(..., filter_providers: None, force_refresh: false)` continues to skip
+    /// cold uncached `OnDemand` providers so background startup never spawns every CLI.
     pub async fn get_cached_or_refresh_provider(
         &self,
         provider_id: &str,
@@ -337,29 +353,6 @@ impl ProviderSnapshotManager {
         let cache_key = snapshot_cache_key_for_provider(provider.as_ref(), cwd);
         if let Some(cached) = self.get_valid_cached_entry(&provider, &cache_key) {
             return Ok(cached);
-        }
-        if provider.catalog_refresh() == CatalogRefreshPolicy::OnDemand {
-            let pid = provider.provider_id().to_owned();
-            let placeholder_hash = {
-                let digest = Sha256::digest(format!("on_demand:{pid}").as_bytes());
-                let mut hex = String::with_capacity(digest.len() * 2);
-                for b in digest {
-                    use std::fmt::Write;
-                    let _ = write!(&mut hex, "{b:02x}");
-                }
-                hex
-            };
-            return Ok(ProviderSnapshotEntry {
-                provider: pid,
-                cache_key,
-                content_hash: placeholder_hash,
-                fetched_at: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-                available: false,
-                catalog: None,
-                error: None,
-                ref_only: false,
-                binary_fingerprint: provider.binary_fingerprint(),
-            });
         }
         self.refresh_provider(provider_id, cwd, cancel).await
     }

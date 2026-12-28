@@ -21,6 +21,7 @@ import {
   onboardingReopened,
   OnboardingWizard,
 } from "../onboarding";
+import { activateSignedExtensions } from "../plugins/extensions_runtime";
 import {
   createColdStartDeepLinkGuard,
   createNotificationService,
@@ -51,7 +52,53 @@ import { GalleryPage } from "./GalleryPage";
 import { SettingsPage } from "./SettingsPage";
 
 function buildAppMenu() {
+  const macAppMenu =
+    platform.os === "macos"
+      ? [
+          {
+            label: "Lyrel",
+            submenu: [
+              { role: "about" as const },
+              { type: "separator" as const },
+              commandBus.menuItem(COMMAND_IDS.navSettings),
+              { type: "separator" as const },
+              { role: "hide" as const },
+              { role: "hideOthers" as const },
+              { role: "showAll" as const },
+              { type: "separator" as const },
+              { role: "quit" as const },
+            ],
+          },
+        ]
+      : [];
+  const editMenu = {
+    label: t("shell.menu.edit"),
+    submenu: [
+      { role: "undo" as const },
+      { role: "redo" as const },
+      { type: "separator" as const },
+      { role: "cut" as const },
+      { role: "copy" as const },
+      { role: "paste" as const },
+      { role: "selectAll" as const },
+    ],
+  };
+  const windowMenu =
+    platform.os === "macos"
+      ? [
+          {
+            label: t("shell.menu.window"),
+            submenu: [
+              { role: "minimize" as const },
+              { role: "zoom" as const },
+              { type: "separator" as const },
+              { role: "close" as const },
+            ],
+          },
+        ]
+      : [];
   return [
+    ...macAppMenu,
     {
       label: t("shell.menu.file"),
       submenu: [
@@ -62,6 +109,7 @@ function buildAppMenu() {
         commandBus.menuItem(COMMAND_IDS.navSettings),
       ],
     },
+    editMenu,
     {
       label: t("shell.menu.view"),
       submenu: [
@@ -81,6 +129,14 @@ function buildAppMenu() {
         commandBus.menuItem(COMMAND_IDS.localeToggle),
       ],
     },
+    ...windowMenu,
+  ];
+}
+
+function buildDockMenu() {
+  return [
+    commandBus.menuItem(COMMAND_IDS.workspaceNew),
+    commandBus.menuItem(COMMAND_IDS.navSettings),
   ];
 }
 
@@ -207,12 +263,11 @@ export function RootShell(): JSX.Element {
     if (disposed) return;
     notificationService.start();
     void notificationService.hydrate();
-    void ensureLocalDesktopDaemon().then((autoReady) => {
-      if (disposed) return;
-      if (!autoReady) {
-        void hydrateOnboardingOnLaunch();
-      }
-    });
+    // Always check persisted onboarding state even when a healthy local daemon auto-attaches (SPC-10 / UI-01).
+    void hydrateOnboardingOnLaunch();
+    void ensureLocalDesktopDaemon();
+    // Activate installed signed client extensions once at app root (fail-open, SPC-11).
+    void activateSignedExtensions().catch(() => {});
   });
 
   // Flush any queued cold-start notification route as soon as Directory initial sync settles.
@@ -255,7 +310,13 @@ export function RootShell(): JSX.Element {
 
   const stops: Array<() => void> = [];
   if (desktopAvailable) {
-    Menu.setApplicationMenu(buildAppMenu());
+    // Keep native application & Dock menus reactive to locale and checked-state signals (STD-10).
+    effect(() => {
+      Menu.setApplicationMenu(buildAppMenu());
+    });
+    effect(() => {
+      Menu.setDockMenu(buildDockMenu());
+    });
 
     stops.push(
       Application.on("secondInstance", ({ args, cwd }) => {

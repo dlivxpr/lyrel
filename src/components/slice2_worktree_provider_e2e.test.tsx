@@ -109,7 +109,8 @@ test("Desktop 1280x800 E2E: New worktree (Branch off / Check out), Existing work
     await app.press("id:s2-archive-last-created");
     await app.waitUntil(() => app.dialogs().length >= 1, { timeout: 5_000 });
     expect(app.dialogs()[0].title).toBe("Worktree has uncommitted changes");
-    await app.wait(200);
+    // NSH headless runner requires an explicit wait tick to dispatch onDialog for async AlertDialog.show.
+    await app.wait(50);
     await app.waitUntil(
       () => app.texts("id:s2-last-kept-ref")[0].includes("refs/lyrel/kept-commits/"),
       { timeout: 10_000 },
@@ -192,12 +193,20 @@ test("Desktop 1280x800 E2E: New worktree (Branch off / Check out), Existing work
     await app.waitUntil(() => !app.shows("id:provider-instance-row-mock-work"));
 
     api.dispose();
-    await HostRuntime.removeHost(hostId, true);
   } finally {
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } catch {
+      // Best-effort cleanup.
+    }
     TestGitFixture.removeTempDir(gitRepo.repoRoot);
     if (managedStarted) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }
@@ -269,12 +278,20 @@ test("Mobile iOS (390x844) & Android (412x915): Worktree creation, forge gated, 
     }
 
     api.dispose();
-    await HostRuntime.removeHost(hostId, true);
   } finally {
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } catch {
+      // Best-effort cleanup.
+    }
     TestGitFixture.removeTempDir(gitRepo.repoRoot);
     if (managedStarted) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }

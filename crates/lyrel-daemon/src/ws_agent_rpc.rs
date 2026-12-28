@@ -33,6 +33,7 @@ use crate::provider_installation::ProviderUpdateEvent;
 use crate::provider_instances::{
     CreateProviderInstanceInput, ProviderInstanceAdapter, UpdateProviderInstanceInput,
 };
+use crate::receipts::{CreationKind, CreationPhase, CreationSnapshot, ReceiptError, SendAdmission};
 use crate::ws_transport::{OutboundSender, send_rpc_error_pub, send_session_json_pub};
 
 /// Checks and dispatches `lyrel.heartbeat.*` extension tags before standard protocol decoding.
@@ -507,10 +508,155 @@ pub fn handle_agents_timeline_message(
                 parent_agent_id,
             };
 
+            let idempotency_key = src_map
+                .get("idempotencyKey")
+                .or_else(|| req.extra.get("idempotencyKey"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let fp_payload = json!({
+                "provider": input.provider,
+                "cwd": input.cwd,
+                "workspaceId": input.workspace_id,
+                "title": input.title,
+                "model": input.model,
+                "mode": input.mode,
+                "thinking": input.thinking,
+                "providerOptions": input.provider_options,
+                "background": input.background,
+                "internal": input.internal,
+                "parentAgentId": input.parent_agent_id,
+            });
+
             let agents = Arc::clone(&state.agents);
+            let creation_receipts = Arc::clone(&state.creation_receipts);
             let sender = sender.clone();
             let req_id = req.request_id;
             tokio::spawn(async move {
+                if let Some(ref key) = idempotency_key {
+                    let candidate_id = input
+                        .id
+                        .clone()
+                        .unwrap_or_else(|| format!("agt_{}", uuid::Uuid::new_v4().simple()));
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let admitted_identity = match creation_receipts.begin_or_lookup(
+                        CreationKind::Agent,
+                        key,
+                        &fp_payload,
+                        &candidate_id,
+                        &[],
+                        now_ms,
+                    ) {
+                        Ok(admission) => {
+                            if !admission.is_new() {
+                                if admission.snapshot.phase == CreationPhase::Completed
+                                    && let Some(ref existing_id) = admission.snapshot.resource_id
+                                    && let Ok(Some(existing)) = agents.get_agent(existing_id)
+                                {
+                                    send_session_json_pub(
+                                        &sender,
+                                        &AgentsTimelineOutbound::AgentCreateResponse {
+                                            payload: json!({
+                                                "requestId": req_id,
+                                                "agent": existing,
+                                                "replayed": true,
+                                            }),
+                                        },
+                                    );
+                                    return;
+                                }
+                                let code = admission
+                                    .snapshot
+                                    .error_code
+                                    .as_deref()
+                                    .unwrap_or("agent_request_in_progress");
+                                let msg = admission
+                                    .snapshot
+                                    .error_message
+                                    .as_deref()
+                                    .unwrap_or("Duplicate agent creation request");
+                                send_rpc_error_pub(
+                                    &sender,
+                                    &req_id,
+                                    Some("agent.create.request"),
+                                    code,
+                                    msg,
+                                );
+                                return;
+                            }
+                            admission.identity
+                        }
+                        Err(ReceiptError::OutcomeUnknown) => {
+                            send_rpc_error_pub(
+                                &sender,
+                                &req_id,
+                                Some("agent.create.request"),
+                                "agent_request_outcome_unknown",
+                                "Previous agent creation outcome is unknown; verify state before retrying",
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            send_rpc_error_pub(
+                                &sender,
+                                &req_id,
+                                Some("agent.create.request"),
+                                err.code(),
+                                &err.to_string(),
+                            );
+                            return;
+                        }
+                    };
+                    // Bind the candidate ID so retries/receipt lookup point to the exact agent.
+                    let mut input_with_id = input;
+                    input_with_id.id = Some(candidate_id);
+                    match agents.create_agent(input_with_id).await {
+                        Ok(agent) => {
+                            let _ = creation_receipts.complete(
+                                &admitted_identity,
+                                CreationSnapshot {
+                                    kind: CreationKind::Agent,
+                                    phase: CreationPhase::Completed,
+                                    resource_id: Some(agent.id.clone()),
+                                    error_code: None,
+                                    error_message: None,
+                                },
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                            send_session_json_pub(
+                                &sender,
+                                &AgentsTimelineOutbound::AgentCreateResponse {
+                                    payload: json!({
+                                        "requestId": req_id,
+                                        "agent": agent,
+                                    }),
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            let _ = creation_receipts.complete(
+                                &admitted_identity,
+                                CreationSnapshot {
+                                    kind: CreationKind::Agent,
+                                    phase: CreationPhase::Failed,
+                                    resource_id: None,
+                                    error_code: Some(err.code().to_owned()),
+                                    error_message: Some(err.to_string()),
+                                },
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                            send_rpc_error_pub(
+                                &sender,
+                                &req_id,
+                                Some("agent.create.request"),
+                                err.code(),
+                                &err.to_string(),
+                            );
+                        }
+                    }
+                    return;
+                }
                 match agents.create_agent(input).await {
                     Ok(agent) => send_session_json_pub(
                         &sender,
@@ -689,13 +835,67 @@ pub fn handle_agents_timeline_message(
                 author,
             };
             let agents = Arc::clone(&state.agents);
+            let message_receipts = Arc::clone(&state.message_receipts);
             let sender = sender.clone();
             tokio::spawn(async move {
+                let mut admitted_msg: Option<(String, String, String)> = None;
+                if let Some(ref cid) = prompt.client_message_id
+                    && !cid.trim().is_empty()
+                {
+                    let msg_fp = json!({
+                        "agentId": req.agent_id,
+                        "messageId": cid,
+                        "text": prompt.text,
+                        "urgency": urgency,
+                    });
+                    match message_receipts.begin_send(
+                        &req.agent_id,
+                        cid,
+                        &msg_fp,
+                        chrono::Utc::now().timestamp_millis(),
+                    ) {
+                        Ok(SendAdmission::Proceed { fingerprint }) => {
+                            admitted_msg = Some((req.agent_id.clone(), cid.clone(), fingerprint));
+                        }
+                        Ok(SendAdmission::AlreadyDelivered) => {
+                            send_session_json_pub(
+                                &sender,
+                                &AgentsTimelineOutbound::SendAgentMessageResponse {
+                                    payload: json!({
+                                        "requestId": req.request_id,
+                                        "agentId": req.agent_id,
+                                        "status": "replayed",
+                                        "result": { "replayed": true },
+                                    }),
+                                },
+                            );
+                            return;
+                        }
+                        Err(err) => {
+                            send_rpc_error_pub(
+                                &sender,
+                                &req.request_id,
+                                Some("send_agent_message_request"),
+                                err.code(),
+                                &err.to_string(),
+                            );
+                            return;
+                        }
+                    }
+                }
                 match agents
                     .send_message(&req.agent_id, prompt, urgency.as_deref())
                     .await
                 {
                     Ok(outcome) => {
+                        if let Some((aid, cid, fp)) = admitted_msg {
+                            let _ = message_receipts.complete(
+                                &aid,
+                                &cid,
+                                &fp,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
+                        }
                         let (status, extra) = match outcome {
                             SendMessageOutcome::OutOfBand(oob) => {
                                 ("out_of_band", json!({ "outOfBand": oob }))
@@ -722,13 +922,18 @@ pub fn handle_agents_timeline_message(
                             },
                         );
                     }
-                    Err(err) => send_rpc_error_pub(
-                        &sender,
-                        &req.request_id,
-                        Some("send_agent_message_request"),
-                        err.code(),
-                        &err.to_string(),
-                    ),
+                    Err(err) => {
+                        if let Some((aid, cid, _)) = admitted_msg {
+                            let _ = message_receipts.abort_before_dispatch(&aid, &cid);
+                        }
+                        send_rpc_error_pub(
+                            &sender,
+                            &req.request_id,
+                            Some("send_agent_message_request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
                 }
             });
         }
@@ -1784,6 +1989,136 @@ pub fn handle_agents_timeline_message(
     }
 }
 
+/// Checks and dispatches `lyrel.provider.*` built-in provider management extension tags
+/// (e.g. `lyrel.provider.set_enabled.request` for opt-in built-ins such as `omp`).
+pub fn try_handle_lyrel_provider_extension(
+    raw_json: &Value,
+    authz: &SessionAuthorization,
+    state: &Arc<SharedDaemonState>,
+    sender: &OutboundSender,
+) -> bool {
+    let Some(tag) = raw_json.get("type").and_then(Value::as_str) else {
+        return false;
+    };
+    if !tag.starts_with("lyrel.provider.") {
+        return false;
+    }
+    let request_id = raw_json
+        .get("requestId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Err(err) = validate_lyrel_extension_tag(tag) {
+        send_rpc_error_pub(sender, &request_id, Some(tag), "invalid_message", err);
+        return true;
+    }
+    if tag != "lyrel.provider.set_enabled.request" {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "unknown_method",
+            &format!("Unknown provider extension tag '{tag}'"),
+        );
+        return true;
+    }
+    if !authz.allows_permission_for(DaemonPermission::DaemonManage, &ResourceTarget::Global) {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "permission_denied",
+            "Missing required permission (daemon.manage) to toggle provider enablement",
+        );
+        return true;
+    }
+    let Some(provider_id) = raw_json
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+    else {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "invalid_message",
+            "provider is required",
+        );
+        return true;
+    };
+    let Some(enabled) = raw_json.get("enabled").and_then(Value::as_bool) else {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "invalid_message",
+            "enabled boolean is required",
+        );
+        return true;
+    };
+    let snapshots = Arc::clone(state.agents.snapshots());
+    let Some(provider) = snapshots.get_provider(&provider_id) else {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "provider_not_found",
+            &format!("Provider '{provider_id}' not found"),
+        );
+        return true;
+    };
+    if !provider.requires_opt_in() {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "invalid_argument",
+            &format!("Provider '{provider_id}' does not support opt-in enablement toggling"),
+        );
+        return true;
+    }
+    if let Err(err) = state
+        .daemon_config
+        .set_provider_enabled(&provider_id, enabled)
+    {
+        send_rpc_error_pub(
+            sender,
+            &request_id,
+            Some(tag),
+            "config_write_failed",
+            &err.to_string(),
+        );
+        return true;
+    }
+    if let Err(err) = provider.set_enabled(enabled) {
+        send_rpc_error_pub(sender, &request_id, Some(tag), "invalid_argument", &err);
+        return true;
+    }
+    snapshots.invalidate_provider(&provider_id);
+    let sender = sender.clone();
+    tokio::spawn(async move {
+        let installed = provider.is_binary_installed().await;
+        let available = provider.is_available().await;
+        send_session_json_pub(
+            &sender,
+            &json!({
+                "type": "lyrel.provider.set_enabled.response",
+                "payload": {
+                    "requestId": request_id,
+                    "provider": provider_id,
+                    "enabled": enabled,
+                    "installed": installed,
+                    "available": available,
+                    "requiresOptIn": true,
+                }
+            }),
+        );
+    });
+    true
+}
+
 /// Checks and dispatches `lyrel.provider_instance.*` CRUD extension tags.
 /// Returns `true` if the tag belonged to `lyrel.provider_instance.*` and was handled.
 pub fn try_handle_lyrel_provider_instance_extension(
@@ -2028,11 +2363,17 @@ pub fn handle_providers_usage_message(
                 let mut list = Vec::with_capacity(providers.len());
                 for p in providers {
                     let available = p.is_available().await;
+                    let installed = p.is_binary_installed().await;
+                    let enabled = p.is_enabled();
+                    let requires_opt_in = p.requires_opt_in();
                     let id = p.provider_id().to_owned();
                     let inst = instances_by_id.get(&id);
                     list.push(json!({
                         "provider": id,
                         "available": available,
+                        "installed": installed,
+                        "enabled": enabled,
+                        "requiresOptIn": requires_opt_in,
                         "capabilities": p.capabilities(),
                         "declaredCapabilities": p.declared_capabilities(),
                         "catalogRefresh": p.catalog_refresh(),

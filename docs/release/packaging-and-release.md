@@ -28,7 +28,7 @@ Each desktop target must be packaged on its **matching host OS** using `nsh pack
 
 | Target | Host OS Required | Command | Outputs (in `.nsh/out/`) | Backend Sidecar |
 | --- | --- | --- | --- | --- |
-| Windows | Windows | `nsh package --target windows` (`--format msix` optional) | `Lyrel/Lyrel.exe`, `Lyrel/nsh/`, `Lyrel.zip`, `Lyrel.iss`, `Lyrel-setup.exe` | `lyrel.exe` |
+| Windows | Windows | `nsh package --target windows` (`--format msix` optional) | `Lyrel/Lyrel.exe`, `Lyrel/nsh/`, `Lyrel.zip`, `Lyrel.iss`, `Lyrel-setup.exe` | `sidecar/lyrel.exe` |
 | macOS | macOS | `nsh package --target macos` (`--arch universal\|arm64\|x86_64`, `--sign <id>`, `--format pkg` optional) | `<Name>.app` + update archive (when signed) | `lyrel` |
 | Linux | Linux | `nsh package --target linux` (`--format deb\|rpm\|appimage\|flatpak` optional) | Directory + `.tar.gz` (plus chosen package format) | `lyrel` |
 
@@ -41,8 +41,8 @@ Each desktop target must be packaged on its **matching host OS** using `nsh pack
    cargo build --release --locked -p lyrel-cli --bin lyrel
    ```
    (Optionally set `LYREL_EMBED_WEB_DIR` if the bundled desktop sidecar should also embed the self-hosted web bundle.)
-2. Bundle the single `lyrel` binary (`lyrel.exe` on Windows, `lyrel` on macOS/Linux) beside the packaged desktop executable so `DesktopDaemon.resolveSidecar` locates it cleanly without requiring Node.js or separate helper binaries.
-   - Resolution order reported in `SidecarResolutionDto.source`: `"explicit"`, `"env"` (`LYREL_SIDECAR_EXE`), `"bundled"`, `"adjacent"`, or `"none"`.
+2. Bundle the single `lyrel` binary in a dedicated `sidecar/` subdirectory next to the packaged desktop executable (`Lyrel/sidecar/lyrel.exe` on Windows — **never** beside `Lyrel.exe`, because Windows' case-insensitive filesystem treats `lyrel.exe` and `Lyrel.exe` as the same file!; `sidecar/lyrel` or adjacent `lyrel` on macOS/Linux) so `DesktopDaemon.resolveSidecar` locates it cleanly without colliding with the GUI executable or requiring Node.js.
+   - Resolution order reported in `SidecarResolutionDto.source`: `"explicit"`, `"env"` (`LYREL_SIDECAR_EXE`), `"bundled"` (`sidecar/`, `bin/`, macOS `Resources/`), `"adjacent"` (excluding self-executable), or `"none"`.
 3. Verify exact version parity (`lyrel --version` == client `expectedVersion`) before signing or archiving the installer.
 
 ### 3.2 Upgrade Preservation & Windows Executable Lock Avoidance
@@ -93,7 +93,7 @@ Desktop updates integrate `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `pr
 
 The root `Dockerfile` builds a minimal Debian slim runtime image:
 
-- Stage 1 (`rust:1-bookworm`): builds `cargo build --release --locked --bin lyrel`. Pass `--build-arg LYREL_EMBED_WEB_DIR=/src/web` only after copying a prebuilt web bundle into the build context.
+- Stage 1 (`rust:1-bookworm`): copies the pre-packaged NSH Web bundle (`nsh package --target web` → `.nsh/out/Lyrel`) into `/src/web`, sets `ENV LYREL_EMBED_WEB_DIR=/src/web`, and builds `cargo build --release --locked --bin lyrel` so the default image embeds the full NSH Web app rather than the fallback HTML. Pass `--build-arg LYREL_WEB_BUNDLE_DIR=<path>` to override the bundle path at build time, or `--web-dir <path>` at runtime.
 - Stage 2 (`debian:bookworm-slim`): installs only `git` and `ca-certificates` (zero Node.js), creates non-root user `lyrel` (`uid/gid 10001`), sets `LYREL_HOME=/home/lyrel/.lyrel`, declares `VOLUME ["/home/lyrel"]`, exposes `6789`, and configures `HEALTHCHECK` against `lyrel status --host http://127.0.0.1:6789`.
 
 ## 5. Mobile Packaging, Signing & Optional F-Droid Builds

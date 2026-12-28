@@ -156,7 +156,7 @@ pub fn validate_open_project_dir(raw: &str) -> Result<PathBuf, CliError> {
 /// without launching a desktop GUI.
 pub fn dispatch_open_project(raw_dir: &str, out: &OutputContext) -> Result<(), CliError> {
     let canonical = validate_open_project_dir(raw_dir)?;
-    let dir_str = canonical.to_string_lossy().into_owned();
+    let dir_str = normalize_verbatim_cwd(&canonical.to_string_lossy());
     let mut url = Url::parse("lyrel://open-project")
         .map_err(|err| CliError::runtime("URI_ERROR", err.to_string()))?;
     url.query_pairs_mut().append_pair("dir", &dir_str);
@@ -1701,7 +1701,7 @@ pub fn cmd_clone(
             ),
         )
     })?;
-    let cwd = canonical.to_string_lossy().into_owned();
+    let cwd = normalize_verbatim_cwd(&canonical.to_string_lossy());
     let resp = rpc_call(
         home,
         host,
@@ -1732,6 +1732,19 @@ pub fn cmd_clone(
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
+fn normalize_verbatim_cwd(path: &str) -> String {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = path.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
 fn resolve_cwd_string(explicit: Option<&str>) -> Result<String, CliError> {
     match explicit {
         Some(raw) => {
@@ -1744,14 +1757,14 @@ fn resolve_cwd_string(explicit: Option<&str>) -> Result<String, CliError> {
             let p = Path::new(raw);
             if p.exists() {
                 std::fs::canonicalize(p)
-                    .map(|c| c.to_string_lossy().into_owned())
+                    .map(|c| normalize_verbatim_cwd(&c.to_string_lossy()))
                     .map_err(|err| CliError::usage("INVALID_DIRECTORY", err.to_string()))
             } else {
-                Ok(raw.to_owned())
+                Ok(normalize_verbatim_cwd(raw))
             }
         }
         None => std::env::current_dir()
-            .map(|c| c.to_string_lossy().into_owned())
+            .map(|c| normalize_verbatim_cwd(&c.to_string_lossy()))
             .map_err(|err| CliError::runtime("CWD_ERROR", err.to_string())),
     }
 }

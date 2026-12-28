@@ -16,6 +16,8 @@ import {
 } from "./store";
 
 export interface UsageSettingsSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
   /** Optional injected client (defaults to the first connected host). */
   client?: UsageClient;
   /** Optional stable test identifier. */
@@ -34,8 +36,15 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
   const notice = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
 
-  const activeHostId = () =>
-    hostsMirror().find((h) => h.state === "connected")?.hostId ?? null;
+  const activeHostId = () => {
+    const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target.hostId : null;
+    }
+    return hosts.find((h) => h.state === "connected")?.hostId ?? null;
+  };
 
   const withClient = async <T,>(
     fn: (client: UsageClient) => Promise<T>,
@@ -73,6 +82,8 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     if (busy()) return;
     const current = usageSetting();
     if (!current.supported) return;
+    // Optimistically update the switch state; roll back if RPC fails.
+    setUsageSetting({ ...current, enabled: nextChecked });
     busy.set(true);
     errorMsg.set(null);
     notice.set(null);
@@ -97,6 +108,7 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
         }
       });
     } catch (err) {
+      setUsageSetting(current);
       errorMsg.set(
         t("usage.settings.updateFailed", {
           error: redactSecretsInMessage(

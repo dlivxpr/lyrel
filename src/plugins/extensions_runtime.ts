@@ -407,7 +407,13 @@ export async function activateSignedExtensions(
 
   let activations: ExtensionActivation[] = [];
   try {
-    const apiFactoryProxy = createPluginClientApi("lyrel.extensions.host", hostApi);
+    const baseApi = createPluginClientApi("lyrel.extensions.host", hostApi);
+    const apiFactoryProxy = Object.freeze({
+      ...baseApi,
+      forPlugin(pluginId: string): LyrelPluginClientApi {
+        return createPluginClientApi(pluginId, hostApi);
+      },
+    });
     activations = await adapter.activate(apiFactoryProxy);
   } catch (err) {
     const fallbackMessage = err instanceof Error ? err.message : String(err);

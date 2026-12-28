@@ -68,6 +68,8 @@ export function createHostSpeechSettingsClient(hostId: string): {
 
 /** Props for [`SpeechSettingsSection`]. */
 export interface SpeechSettingsSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
   /** Optional explicit client (defaults to the first connected Host in `hostsMirror()`). */
   client?: SpeechSettingsClient;
   /** Optional stable test identifier. */
@@ -201,7 +203,15 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
   const openaiBaseUrlError = signal<string | null>(null);
   const openaiModelError = signal<string | null>(null);
 
-  const activeHost = () => hostsMirror().find((h) => h.state === "connected") ?? null;
+  const activeHost = () => {
+    const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target : null;
+    }
+    return hosts.find((h) => h.state === "connected") ?? null;
+  };
   const hasClientSource = () => Boolean(props.client || activeHost());
 
   const currentFeatures = (): HostServerFeaturesDto | null => {
@@ -344,6 +354,23 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
   const applyPatch = async (patch: SpeechConfigPatchInputDto, customNotice?: string) => {
     if (saving() || !hasClientSource() || !speechConfigSupported()) return;
     const seq = hostSeq;
+    const prevConfig = config();
+    // Optimistically reflect boolean toggle changes immediately, rolling back on RPC error.
+    if (
+      prevConfig &&
+      (typeof patch.dictationEnabled === "boolean" ||
+        typeof patch.voiceEnabled === "boolean")
+    ) {
+      applyConfigSnapshot({
+        ...prevConfig,
+        ...(typeof patch.dictationEnabled === "boolean"
+          ? { dictationEnabled: patch.dictationEnabled }
+          : {}),
+        ...(typeof patch.voiceEnabled === "boolean"
+          ? { voiceEnabled: patch.voiceEnabled }
+          : {}),
+      });
+    }
     saving.set(true);
     saveError.set(null);
     saveNotice.set(null);
@@ -357,6 +384,7 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
       saveNotice.set(customNotice ?? t("voice.settings.savedNotice"));
     } catch (err) {
       if (disposed || seq !== hostSeq) return;
+      if (prevConfig) applyConfigSnapshot(prevConfig);
       saveError.set(t("voice.settings.updateFailed", { error: safeSpeechErrorText(err) }));
     } finally {
       if (!disposed && seq === hostSeq) saving.set(false);

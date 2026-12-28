@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: build the single multi-role `lyrel` release binary.
-# To embed a prebuilt `nsh package --target web` bundle at compile time, place it in the build
-# context, COPY it into `/src/web`, and pass `--build-arg LYREL_EMBED_WEB_DIR=/src/web`.
-# Otherwise `lyrel-daemon` embeds its built-in self-hosted SPA shell fallback automatically.
+# Stage 1: build the single multi-role `lyrel` release binary with the packaged NSH Web bundle
+# embedded by default. Run `nsh package --target web` before `docker build .` (outputs `.nsh/out/Lyrel`),
+# or override with `--build-arg LYREL_WEB_BUNDLE_DIR=<path>`.
 # You can also override the web bundle at runtime with `--web-dir <path>`.
 FROM rust:1-bookworm AS builder
 
@@ -12,8 +11,9 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-ARG LYREL_EMBED_WEB_DIR=""
-ENV LYREL_EMBED_WEB_DIR=${LYREL_EMBED_WEB_DIR}
+ARG LYREL_WEB_BUNDLE_DIR=.nsh/out/Lyrel
+COPY ${LYREL_WEB_BUNDLE_DIR} /src/web
+ENV LYREL_EMBED_WEB_DIR=/src/web
 
 RUN cargo build --release --locked --bin lyrel
 

@@ -52,6 +52,11 @@ function formatProviderName(p: AvailableProviderDto): string {
   return p.provider.charAt(0).toUpperCase() + p.provider.slice(1);
 }
 
+export interface ProvidersSettingsSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
+}
+
 /**
  * Settings section managing:
  * - Registered **Providers**, **Provider instances**, and **Custom command providers** (`extends: "acp"`)
@@ -59,7 +64,7 @@ function formatProviderName(p: AvailableProviderDto): string {
  * - CLI lifecycle: `inspect`, `checkForUpdates`, `update` (per-provider duplicate-submit guard)
  * - **Provider instances** CRUD (`lyrel.provider_instance.{list,create,update,delete}`)
  */
-export function ProvidersSettingsSection(): JSX.Element {
+export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = {}): JSX.Element {
   const providers = signal<AvailableProviderDto[]>([]);
   const snapshotsById = signal<Record<string, ProviderCatalogSnapshot>>({});
   const instances = signal<ProviderInstanceDto[]>([]);
@@ -87,6 +92,11 @@ export function ProvidersSettingsSection(): JSX.Element {
 
   const activeHost = () => {
     const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target : null;
+    }
     return hosts.find((h) => h.state === "connected") ?? null;
   };
 
@@ -171,6 +181,69 @@ export function ProvidersSettingsSection(): JSX.Element {
       });
     }
   });
+
+  const handleRefreshProviderCatalog = async (providerId: string) => {
+    const host = activeHost();
+    const key = `refresh:${providerId}`;
+    if (!host || busyProviderKey()) return;
+    busyProviderKey.set(key);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const snapRaw = await api.refreshProvidersSnapshot(null, [providerId]);
+      const parsed = parseProviderSnapshots(snapRaw);
+      snapshotsById.update((prev) => {
+        const next = { ...prev };
+        for (const entry of parsed) {
+          next[entry.provider] = entry;
+        }
+        return next;
+      });
+      const avail = await api.listAvailableProviders();
+      providers.set(avail);
+      noticeMsg.set(t("shell.providers.snapshotRefreshed"));
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      busyProviderKey.set(null);
+    }
+  };
+
+  const handleToggleProviderEnabled = async (providerId: string, nextEnabled: boolean) => {
+    const host = activeHost();
+    const key = `toggle:${providerId}`;
+    if (!host || busyProviderKey()) return;
+    busyProviderKey.set(key);
+    errorMsg.set(null);
+    noticeMsg.set(null);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      await api.setProviderEnabled(providerId, nextEnabled);
+      const avail = await api.listAvailableProviders();
+      providers.set(avail);
+      if (nextEnabled) {
+        const snapRaw = await api.refreshProvidersSnapshot(null, [providerId]);
+        const parsed = parseProviderSnapshots(snapRaw);
+        snapshotsById.update((prev) => {
+          const next = { ...prev };
+          for (const entry of parsed) {
+            next[entry.provider] = entry;
+          }
+          return next;
+        });
+      }
+      noticeMsg.set(t("shell.providers.snapshotRefreshed"));
+    } catch (err) {
+      errorMsg.set(String(err));
+    } finally {
+      api?.dispose();
+      busyProviderKey.set(null);
+    }
+  };
 
   const handleRefreshSnapshot = async () => {
     const host = activeHost();
@@ -507,8 +580,19 @@ export function ProvidersSettingsSection(): JSX.Element {
                     const info = install();
                     const modelCount = s?.models.length ?? 0;
                     const version = info?.version ?? null;
+                    // Distinguish opt-in disabled providers from missing binaries (UI-11 / RT-07).
+                    if (p.requiresOptIn && !p.enabled) {
+                      return t("settingsProviders.disabledOptIn");
+                    }
                     if (!p.available) {
                       return t("settingsProviders.notInstalled");
+                    }
+                    // Distinguish cold/unprobed, probe error, empty, and loaded catalogs (UI-10).
+                    if (s && s.error) {
+                      return t("settingsProviders.probeError", { error: s.error });
+                    }
+                    if (!s) {
+                      return t("settingsProviders.catalogNotProbed");
                     }
                     if (version && modelCount > 0) {
                       return t("settingsProviders.versionAndModels", {
@@ -521,7 +605,7 @@ export function ProvidersSettingsSection(): JSX.Element {
                         count: modelCount,
                       });
                     }
-                    return t("settingsProviders.installedReady");
+                    return t("settingsProviders.zeroModels");
                   };
 
                   return (
@@ -548,6 +632,17 @@ export function ProvidersSettingsSection(): JSX.Element {
                           </View>
 
                           <View class="shrink-0 flex-row items-center gap-2">
+                            {p.requiresOptIn ? (
+                              <Switch
+                                testID={`provider-opt-in-switch-${p.provider}`}
+                                checked={p.enabled}
+                                disabled={Boolean(busyProviderKey())}
+                                accessibilityLabel={`${formatProviderName(p)} opt-in`}
+                                onChange={({ checked }) =>
+                                  void handleToggleProviderEnabled(p.provider, checked)
+                                }
+                              />
+                            ) : null}
                             {p.available ? (
                               <View class="size-2 rounded-full bg-status-dot-success" />
                             ) : null}
@@ -575,6 +670,19 @@ export function ProvidersSettingsSection(): JSX.Element {
                               >
                                 {s.error}
                               </Text>
+                            ) : null}
+
+                            {p.enabled && p.available ? (
+                              <Button
+                                testID={`provider-refresh-catalog-${p.provider}`}
+                                variant="outline"
+                                size="sm"
+                                disabled={Boolean(busyProviderKey())}
+                                loading={isBusy("refresh")}
+                                onPress={() => void handleRefreshProviderCatalog(p.provider)}
+                              >
+                                {t("settingsProviders.refreshCatalog")}
+                              </Button>
                             ) : null}
 
                             {p.hasInstallationHooks ? (

@@ -176,8 +176,34 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   const handleInstallAndRestart = async () => {
     const cur = updaterState();
     if (cur.kind !== "readyToInstall") return;
+    const version = info().version ?? "1.0.0";
     updaterState.set({ kind: "installing", update: cur.update });
     try {
+      const coord = await adapter().inspectSidecarUpdate(version);
+      if (coord) {
+        if (!disposed) {
+          sidecarInfo.set(coord);
+          sidecarChecked.set(true);
+        }
+        if (coord.action === "sidecarMissing" || coord.action === "sidecarMismatch") {
+          if (!disposed) {
+            updaterState.set({
+              kind: "error",
+              message: coord.guidance || t("about.sidecarMismatch"),
+            });
+          }
+          return;
+        }
+      }
+      if (adapter().prepareSidecarUpdate) {
+        const prep = await adapter().prepareSidecarUpdate!(version, false);
+        if (prep && prep.action === "attachOnlyRefused") {
+          // External attach-only daemon is never killed or replaced; surface guidance and continue.
+          if (!disposed) {
+            sidecarChecked.set(true);
+          }
+        }
+      }
       await adapter().installAndRestart();
     } catch (err) {
       if (!disposed) {
@@ -189,7 +215,25 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   const handleInstallOnQuit = async () => {
     const cur = updaterState();
     if (cur.kind !== "readyToInstall") return;
+    const version = info().version ?? "1.0.0";
     try {
+      // Inspect only (never stop a live managed daemon while the user keeps working).
+      const coord = await adapter().inspectSidecarUpdate(version);
+      if (coord) {
+        if (!disposed) {
+          sidecarInfo.set(coord);
+          sidecarChecked.set(true);
+        }
+        if (coord.action === "sidecarMissing" || coord.action === "sidecarMismatch") {
+          if (!disposed) {
+            updaterState.set({
+              kind: "error",
+              message: coord.guidance || t("about.sidecarMismatch"),
+            });
+          }
+          return;
+        }
+      }
       await adapter().installOnQuit();
       if (!disposed) {
         updaterState.set({ kind: "scheduledQuit", update: cur.update });
@@ -203,7 +247,24 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
 
   const handlePromptUpdate = async () => {
     if (!canInstall()) return;
+    const version = info().version ?? "1.0.0";
     try {
+      const coord = await adapter().inspectSidecarUpdate(version);
+      if (coord) {
+        if (!disposed) {
+          sidecarInfo.set(coord);
+          sidecarChecked.set(true);
+        }
+        if (coord.action === "sidecarMissing" || coord.action === "sidecarMismatch") {
+          if (!disposed) {
+            updaterState.set({
+              kind: "error",
+              message: coord.guidance || t("about.sidecarMismatch"),
+            });
+          }
+          return;
+        }
+      }
       await adapter().promptForUpdate({ quiet: false });
     } catch (err) {
       if (!disposed) {

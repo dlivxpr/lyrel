@@ -118,13 +118,13 @@ test("windows desktop: About renders appInfo, shellInfo, Changelog, and nsh/upda
   expect(hasText(app, "Sidecar mismatch")).toBe(true);
   expect(hasText(app, "Active Terminal worker may be interrupted")).toBe(true);
 
-  // Download -> ready to install -> Install on quit.
+  // Download -> ready to install -> Install on quit is now blocked by sidecarMismatch guard (STD-02 / SPC-12).
   await app.press("id:settings-about-section-download-update-btn");
   await app.waitFor("id:settings-about-section-install-restart-btn");
   await app.waitFor("id:settings-about-section-install-quit-btn");
   await app.press("id:settings-about-section-install-quit-btn");
-  await app.waitUntil(() => hasText(app, "action=install_on_quit"));
-  expect(hasText(app, "next time Lyrel quits")).toBe(true);
+  await app.waitUntil(() => hasText(app, "Replace the bundled sidecar binary before upgrading."));
+  expect(hasText(app, "action=install_on_quit")).toBe(false);
 
   // Reopen Onboarding button invokes callback cleanly.
   await app.press("id:settings-about-section-reopen-onboarding-btn");

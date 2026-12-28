@@ -491,6 +491,10 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
   const handlePackageToComposer = () => {
     const count = getReviewDrafts(props.workspaceId).length;
     if (count === 0) return;
+    if (!props.agentOrDraftId || !props.agentOrDraftId.trim()) {
+      noticeMessage.set(t("diffReview.noTargetComposerNotice"));
+      return;
+    }
     const bundle = packageReviewDraftsToComposer({
       workspaceId: props.workspaceId,
       agentOrDraftId: props.agentOrDraftId,

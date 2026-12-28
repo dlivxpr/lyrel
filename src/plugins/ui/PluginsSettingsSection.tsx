@@ -67,6 +67,8 @@ import {
 } from "./plugin_ui_client";
 
 export interface PluginsSettingsSectionProps {
+  /** Optional explicit host ID selected in Settings (STD-04). When set and offline, never falls back to another host. */
+  hostId?: string | null;
   /** Optional explicit client (defaults to the first connected Host in `hostsMirror()`). */
   client?: PluginsUiClient;
   /** Optional host key override used to trigger fresh reloads and discard stale responses. */
@@ -161,8 +163,16 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   // Bounded live log viewer drawer/Sheet
   const logsPluginId = signal<string | null>(null);
 
-  const activeHost = () => hostsMirror().find((h) => h.state === "connected") ?? null;
-  const resolvedHostKey = () => props.hostKey ?? activeHost()?.hostId ?? "";
+  const activeHost = () => {
+    const hosts = hostsMirror();
+    if (props.hostId !== undefined) {
+      if (!props.hostId) return null;
+      const target = hosts.find((h) => h.hostId === props.hostId);
+      return target && target.state === "connected" ? target : null;
+    }
+    return hosts.find((h) => h.state === "connected") ?? null;
+  };
+  const resolvedHostKey = () => props.hostKey ?? props.hostId ?? activeHost()?.hostId ?? "";
   const hasSource = () => Boolean(props.client || activeHost());
 
   const isMobile = () => !platform.desktop;
@@ -170,11 +180,13 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   const btnSize = () => (isMobile() ? "md" : "sm");
   const testBase = () => props.testID ?? "plugins-settings";
 
-  const withClient = async <T,>(
+  const withClientForHost = async <T,>(
+    targetHostId: string | null,
     fn: (client: PluginsUiClient) => Promise<T>,
   ): Promise<T | null> => {
     if (props.client) return fn(props.client);
-    const host = activeHost();
+    if (!targetHostId) return null;
+    const host = hostsMirror().find((h) => h.hostId === targetHostId && h.state === "connected");
     if (!host) return null;
     let handle: { client: PluginsUiClient; dispose: () => void };
     try {
@@ -188,6 +200,10 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       handle.dispose();
     }
   };
+
+  const withClient = async <T,>(
+    fn: (client: PluginsUiClient) => Promise<T>,
+  ): Promise<T | null> => withClientForHost(activeHost()?.hostId ?? null, fn);
 
   // Adapter passed to child drawers/directory views so they always target the current host.
   const childClient: PluginsUiClient = {
@@ -318,68 +334,93 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   const handleTogglePluginsEnabled = async (nextChecked: boolean) => {
     if (trustBusy()) return;
     trustError.set(null);
+    const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
+    const capturedSeq = hostSeq;
+    // Lock BEFORE AlertDialog so re-entrant clicks cannot race while open (STD-09).
+    trustBusy.set(true);
 
     if (nextChecked) {
-      // Mandatory explicit trusted-code confirmation AlertDialog before enabling.
-      const choice = await AlertDialog.show({
-        title: t("plugins.settings.trustConfirmTitle"),
-        description: t("plugins.settings.trustConfirmDesc"),
-        closeOnEscape: true,
-        closeOnBackdropPress: false,
-        actions: [
-          { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
-          { id: "confirm", label: t("plugins.settings.trustConfirmAction"), role: "destructive" },
-        ],
-      });
-      if (disposed || choice.action !== "confirm") {
-        // Explicitly preserve `false` when cancelled or dismissed.
-        pluginsEnabled.set(false);
+      let choice;
+      try {
+        // Mandatory explicit trusted-code confirmation AlertDialog before enabling.
+        choice = await AlertDialog.show({
+          title: t("plugins.settings.trustConfirmTitle"),
+          description: `${t("plugins.settings.trustConfirmDesc")} (${capturedHostLabel})`,
+          closeOnEscape: true,
+          closeOnBackdropPress: false,
+          actions: [
+            { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
+            { id: "confirm", label: t("plugins.settings.trustConfirmAction"), role: "destructive" },
+          ],
+        });
+      } catch (err) {
+        if (!disposed && capturedSeq === hostSeq) trustBusy.set(false);
+        throw err;
+      }
+      if (disposed || capturedSeq !== hostSeq || choice.action !== "confirm") {
+        // Explicitly preserve `false` when cancelled, dismissed, or host switched.
+        if (!disposed && capturedSeq === hostSeq) {
+          pluginsEnabled.set(false);
+          trustBusy.set(false);
+        }
         return;
       }
     }
 
-    trustBusy.set(true);
     try {
-      const effective = await withClient((c) => c.setPluginsEnabled(nextChecked));
-      if (disposed || effective === null) return;
+      const effective = await withClientForHost(capturedHostId, (c) =>
+        c.setPluginsEnabled(nextChecked),
+      );
+      if (disposed || capturedSeq !== hostSeq || effective === null) return;
       pluginsEnabled.set(effective);
       await refreshAll();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || capturedSeq !== hostSeq) return;
       if (isPluginPermissionDeniedError(err)) {
         permissionDenied.set(true);
       }
       trustError.set(t("plugins.settings.trustToggleFailed", { error: safePluginErrorText(err) }));
     } finally {
-      if (!disposed) trustBusy.set(false);
+      if (!disposed && capturedSeq === hostSeq) trustBusy.set(false);
     }
   };
 
   const handleToggleEnabled = async (plugin: PluginSummaryDto) => {
     if (rowBusyId() !== null) return;
+    const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
+    const capturedSeq = hostSeq;
+    rowBusyId.set(plugin.id);
     if (!plugin.enabled) {
-      // Explicit per-plugin trusted-code confirmation matching global pluginsEnabled gate.
-      const choice = await AlertDialog.show({
-        title: t("plugins.settings.pluginEnableConfirmTitle", { pluginId: plugin.id }),
-        description: t("plugins.settings.pluginEnableConfirmDesc"),
-        closeOnEscape: true,
-        closeOnBackdropPress: false,
-        actions: [
-          { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
-          { id: "confirm", label: t("plugins.settings.pluginEnableConfirmAction"), role: "destructive" },
-        ],
-      });
-      if (disposed || choice.action !== "confirm") {
+      let choice;
+      try {
+        // Explicit per-plugin trusted-code confirmation bound to captured host (STD-09).
+        choice = await AlertDialog.show({
+          title: t("plugins.settings.pluginEnableConfirmTitle", { pluginId: plugin.id }),
+          description: `${t("plugins.settings.pluginEnableConfirmDesc")} (${capturedHostLabel})`,
+          closeOnEscape: true,
+          closeOnBackdropPress: false,
+          actions: [
+            { id: "cancel", label: t("plugins.settings.trustConfirmCancel"), role: "cancel" },
+            { id: "confirm", label: t("plugins.settings.pluginEnableConfirmAction"), role: "destructive" },
+          ],
+        });
+      } catch (err) {
+        if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+        throw err;
+      }
+      if (disposed || capturedSeq !== hostSeq || choice.action !== "confirm") {
+        if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
         return;
       }
     }
-    rowBusyId.set(plugin.id);
     clearRowMessage(plugin.id);
     try {
       const res = plugin.enabled
-        ? await withClient((c) => c.disablePlugin(plugin.id))
-        : await withClient((c) => c.enablePlugin(plugin.id));
-      if (disposed || !res) return;
+        ? await withClientForHost(capturedHostId, (c) => c.disablePlugin(plugin.id))
+        : await withClientForHost(capturedHostId, (c) => c.enablePlugin(plugin.id));
+      if (disposed || capturedSeq !== hostSeq || !res) return;
       if (!res.ok) {
         const msg = res.error ? safePluginErrorText(res.error.message) : "Request rejected";
         if (res.error && isPluginPermissionDeniedError(res.error)) {
@@ -394,11 +435,11 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
         await refreshAll();
       }
     } catch (err) {
-      if (disposed) return;
+      if (disposed || capturedSeq !== hostSeq) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
       setRowMessage(plugin.id, "destructive", t("plugins.settings.actionFailed", { pluginId: plugin.id, error: safePluginErrorText(err) }));
     } finally {
-      if (!disposed) rowBusyId.set(null);
+      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
     }
   };
 
@@ -477,24 +518,36 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
 
   const handleRemove = async (plugin: PluginSummaryDto) => {
     if (rowBusyId() !== null) return;
+    const capturedHostId = activeHost()?.hostId ?? null;
+    const capturedHostLabel = activeHost()?.label ?? capturedHostId ?? "Host";
+    const capturedSeq = hostSeq;
     const dataDir = resolvePluginDataDirDisplay(plugin.id, plugin.dataDir);
-    const choice = await AlertDialog.show({
-      title: t("plugins.settings.removeConfirmTitle", { pluginId: plugin.id }),
-      description: t("plugins.settings.removeConfirmDesc", { dataDir }),
-      closeOnEscape: true,
-      closeOnBackdropPress: false,
-      actions: [
-        { id: "cancel", label: t("plugins.settings.removeConfirmCancel"), role: "cancel" },
-        { id: "remove", label: t("plugins.settings.removeConfirmAction"), role: "destructive" },
-      ],
-    });
-    if (disposed || choice.action !== "remove") return;
-
     rowBusyId.set(plugin.id);
+    let choice;
+    try {
+      choice = await AlertDialog.show({
+        title: t("plugins.settings.removeConfirmTitle", { pluginId: plugin.id }),
+        description: `${t("plugins.settings.removeConfirmDesc", { dataDir })} (${capturedHostLabel})`,
+        closeOnEscape: true,
+        closeOnBackdropPress: false,
+        actions: [
+          { id: "cancel", label: t("plugins.settings.removeConfirmCancel"), role: "cancel" },
+          { id: "remove", label: t("plugins.settings.removeConfirmAction"), role: "destructive" },
+        ],
+      });
+    } catch (err) {
+      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+      throw err;
+    }
+    if (disposed || capturedSeq !== hostSeq || choice.action !== "remove") {
+      if (!disposed && capturedSeq === hostSeq) rowBusyId.set(null);
+      return;
+    }
+
     clearRowMessage(plugin.id);
     try {
-      const res = await withClient((c) => c.removePlugin(plugin.id));
-      if (disposed || !res) return;
+      const res = await withClientForHost(capturedHostId, (c) => c.removePlugin(plugin.id));
+      if (disposed || capturedSeq !== hostSeq || !res) return;
       if (!res.removed) {
         const msg = res.error ? safePluginErrorText(res.error.message) : "Remove failed";
         if (res.error && isPluginPermissionDeniedError(res.error)) permissionDenied.set(true);
@@ -504,7 +557,7 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       plugins.update((prev) => prev.filter((p) => p.id !== plugin.id));
       if (expandedSettingsId() === plugin.id) expandedSettingsId.set(null);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || capturedSeq !== hostSeq) return;
       if (isPluginPermissionDeniedError(err)) permissionDenied.set(true);
       setRowMessage(plugin.id, "destructive", t("plugins.settings.actionFailed", { pluginId: plugin.id, error: safePluginErrorText(err) }));
     } finally {

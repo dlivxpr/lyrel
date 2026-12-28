@@ -1,3 +1,4 @@
+import { signal } from "nsh";
 import { expect, test } from "nsh/test";
 import { CommandBus, evaluateWhen, formatShortcutLabel, OverlayStack } from "./index";
 

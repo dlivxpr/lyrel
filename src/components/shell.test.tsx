@@ -128,12 +128,19 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     await app.waitFor("Ticket06 Alpha");
     await app.press("id:workspace-toggle-side-pane-btn");
     await app.waitFor("id:side-pane-header-bar");
-
-    await HostRuntime.removeHost(hostId, true);
   } finally {
+    try {
+      await HostRuntime.removeHost(hostId, true);
+    } catch {
+      // Best-effort cleanup.
+    }
     if (managedStarted) {
       try {
         DesktopDaemon.stop(home, false);
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline && DesktopDaemon.isAlive(home)) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
       } catch {
         // Best-effort cleanup.
       }

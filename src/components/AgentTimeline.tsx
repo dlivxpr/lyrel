@@ -2,7 +2,7 @@ import { cleanup, computed, effect, Image, List, signal, Text, View, type JSX, t
 import { t } from "nsh/i18n";
 import type { PaneFindMatchDto, TimelineItemDto } from "lyrel-native";
 import { commandBus } from "../actions";
-import { contentColumnMaxWidth } from "../store";
+import { codeFontSize, contentColumnMaxWidth, contentFontSize } from "../store";
 import {
   Badge,
   Button,
@@ -459,6 +459,12 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                   <TextView
                     testID={`timeline-markdown-${entry.id}`}
                     markdown={markdown}
+                    styles={{
+                      root: { fontSize: contentFontSize() },
+                      paragraph: { fontSize: contentFontSize() },
+                      code: { fontSize: codeFontSize() },
+                      codeBlock: { fontSize: codeFontSize() },
+                    }}
                     options={{
                       streaming: true,
                       math: true,

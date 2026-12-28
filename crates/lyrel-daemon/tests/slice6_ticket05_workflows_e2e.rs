@@ -1474,6 +1474,10 @@ states:
         recv_session_matching(&mut auto_ws, |m| m["payload"]["requestId"] == "a-gate").await;
     assert_eq!(a_gate_ok["type"], "lyrel.workflow.gate.resolve.response");
     assert_eq!(a_gate_ok["payload"]["run"]["status"], "done");
+    assert_eq!(
+        lyrel_daemon::ws_transport::default_server_features().workflows,
+        Some(true)
+    );
 
     server.shutdown().await;
 }

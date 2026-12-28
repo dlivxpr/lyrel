@@ -405,6 +405,7 @@ shell:
     singleWindowMode: "单窗模式"
   menu:
     file: "文件"
+    edit: "编辑"
     view: "视图"
     window: "窗口"
     newWorkspace: "新建工作区"
@@ -1226,6 +1227,7 @@ diffReview:
   packageToComposerEmpty: "注入 Composer"
   packageAttachmentLabel: "Review（%{count}）"
   packagedNotice: "已将 %{files} 个文件中的 %{count} 条评审草稿打包为 Attachment 送入 Composer 的 Attachment tray。"
+  noTargetComposerNotice: "请先在此工作区打开或选择一个 Agent 标签页，再打包注入评审草稿。"
   fallbackBinaryBadge: "二进制"
   fallbackOmittedBadge: "已省略"
   fallbackTooLargeBadge: "超大差异"
@@ -3088,6 +3090,11 @@ settingsDaemon:
 settingsProviders:
   addProvider: "提供商"
   notInstalled: "未安装"
+  disabledOptIn: "已禁用（按需启用）"
+  catalogNotProbed: "已安装 · 目录未探测"
+  probeError: "探测错误：%{error}"
+  zeroModels: "0 个模型"
+  refreshCatalog: "刷新目录"
   modelsCount: "%{count} 个模型"
   versionAndModels: "%{version} · %{count} 个模型"
   installedReady: "已安装"

@@ -184,11 +184,24 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         const sel = props.selection;
 
         if (cats.length === 0) {
+          const hasHydrated =
+            Boolean(sel.provider || sel.model || sel.thinking);
           return (
             <View class="flex-row items-center gap-1.5">
-              <Text class="text-xs text-muted-foreground">
-                {t("composerDeep.controlsNoProviders")}
-              </Text>
+              {hasHydrated ? (
+                <Text
+                  testID="controls-hydrated-fallback"
+                  class="text-xs text-foreground"
+                >
+                  {[sel.provider, sel.model, sel.thinking]
+                    .filter((part): part is string => Boolean(part))
+                    .join(" · ")}
+                </Text>
+              ) : (
+                <Text class="text-xs text-muted-foreground">
+                  {t("composerDeep.controlsNoProviders")}
+                </Text>
+              )}
               {props.onRefreshCatalogs ? (
                 <Button
                   testID="controls-refresh-btn"

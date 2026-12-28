@@ -17,6 +17,8 @@ import { commandBus, evaluateWhen, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
 import {
   addComposerAttachment,
   closeWorkspaceTab,
+  codeFontSize,
+  contentFontSize,
   getWorkspaceTabs,
   openWorkspaceTab,
   pinWorkspaceTab,
@@ -1617,6 +1619,12 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                     <TextView
                       testID="editor-markdown-textview"
                       markdown={activeBuffer()?.draftContent ?? ""}
+                      styles={{
+                        root: { fontSize: contentFontSize() },
+                        paragraph: { fontSize: contentFontSize() },
+                        code: { fontSize: codeFontSize() },
+                        codeBlock: { fontSize: codeFontSize() },
+                      }}
                       selectable
                     />
                   </Scroll>
@@ -1638,6 +1646,10 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                     folding
                     search={searchConfig()}
                     reducedMotion={reduced()}
+                    styles={{
+                      content: { fontSize: codeFontSize() },
+                      lineNumber: { fontSize: codeFontSize() },
+                    }}
                     onChange={({ value }) => handleEditorChange(value)}
                     onFocus={() => {
                       stopSaveKey?.();

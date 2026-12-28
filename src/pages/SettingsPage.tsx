@@ -213,7 +213,11 @@ export function SettingsPage(): JSX.Element {
     try {
       const id = `host_${Date.now()}`;
       await HostRuntime.addHost({ hostId: id, label, url, transport: "directWs" });
-      await HostRuntime.connect(id).catch(() => {});
+      try {
+        await HostRuntime.connect(id);
+      } catch (connErr) {
+        hostError.set(String(connErr));
+      }
       await refreshDirectoryMirror();
     } catch (err) {
       hostError.set(String(err));
@@ -798,13 +802,16 @@ export function SettingsPage(): JSX.Element {
           </View>
         );
       case "providers":
-        return <ProvidersSettingsSection />;
+        return <ProvidersSettingsSection hostId={activeHostId()} />;
       case "projects":
         return (
           <SettingsGroupCard title={t("settingsNav.projects")}>
             <View class="gap-2 p-4">
               {() => {
-                const list = projectsMirror();
+                const targetHost = activeHostId();
+                const list = targetHost
+                  ? projectsMirror().filter((p) => p.hostId === targetHost)
+                  : [];
                 if (list.length === 0) {
                   return (
                     <Text class="text-xs text-muted-foreground">
@@ -848,15 +855,15 @@ export function SettingsPage(): JSX.Element {
           </SettingsGroupCard>
         );
       case "speech":
-        return <SpeechSettingsSection />;
+        return <SpeechSettingsSection hostId={activeHostId()} />;
       case "usage":
-        return <UsageSettingsSection />;
+        return <UsageSettingsSection hostId={activeHostId()} />;
       case "plugins":
-        return <PluginsSettingsSection />;
+        return <PluginsSettingsSection hostId={activeHostId()} />;
       case "devices":
-        return <DevicesGovernanceSection />;
+        return <DevicesGovernanceSection hostId={activeHostId()} />;
       case "mcp-server":
-        return <ExternalMcpSettingsSection />;
+        return <ExternalMcpSettingsSection hostId={activeHostId()} />;
       case "daemon":
         return renderDaemonSection();
       case "agent-profiles":

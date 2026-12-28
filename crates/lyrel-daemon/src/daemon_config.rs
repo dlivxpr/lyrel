@@ -86,6 +86,33 @@ impl DaemonConfigStore {
         plugins_enabled_in_value(&guard)
     }
 
+    /// Returns the persisted opt-in enablement override for a built-in provider
+    /// (`providers.<provider_id>.enabled`), or `None` when unset.
+    pub fn provider_enabled(&self, provider_id: &str) -> Option<bool> {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get("providers")
+            .and_then(|p| p.get(provider_id))
+            .and_then(|entry| entry.get("enabled"))
+            .and_then(Value::as_bool)
+    }
+
+    /// Persists the opt-in enablement toggle for a built-in provider under
+    /// `providers.<provider_id>.enabled` in `$LYREL_HOME/lyrel.json`.
+    pub fn set_provider_enabled(
+        &self,
+        provider_id: &str,
+        enabled: bool,
+    ) -> Result<Value, DaemonConfigError> {
+        self.apply_patch(&json!({
+            "providers": {
+                provider_id: {
+                    "enabled": enabled
+                }
+            }
+        }))
+    }
+
     /// Returns configured additional allowed hostnames (`hostnames` / `daemon.hostnames`).
     pub fn allowed_hostnames(&self) -> HashSet<String> {
         let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());

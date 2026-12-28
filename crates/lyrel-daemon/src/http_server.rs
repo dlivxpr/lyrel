@@ -532,6 +532,14 @@ impl SharedDaemonState {
         let agent_queue_sync = Arc::new(Mutex::new(agent_queue_init));
         let heartbeats = Arc::new(HeartbeatStore::new(Arc::clone(&database)));
         let snapshot_cache = provider_snapshots_cache_path(&lyrel_home);
+        let daemon_config = Arc::new(DaemonConfigStore::open(&lyrel_home));
+        for p in &providers {
+            if p.requires_opt_in()
+                && let Some(enabled) = daemon_config.provider_enabled(p.provider_id())
+            {
+                let _ = p.set_enabled(enabled);
+            }
+        }
         let snapshots =
             Arc::new(ProviderSnapshotManager::new(providers).with_disk_cache(snapshot_cache));
         let provider_instances = Arc::new(ProviderInstanceStore::new(
@@ -642,7 +650,6 @@ impl SharedDaemonState {
             Arc::clone(&file_observer),
             Arc::clone(&file_guard),
         ));
-        let daemon_config = Arc::new(DaemonConfigStore::open(&lyrel_home));
         let mcp_server = Arc::new(McpServerService::new(
             Arc::clone(&database),
             Arc::clone(&daemon_config),

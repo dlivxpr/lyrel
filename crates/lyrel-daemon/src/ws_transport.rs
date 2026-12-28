@@ -89,8 +89,8 @@ use crate::worktrees::{
 use crate::ws_access_rpc::{AccessCallerContext, handle_access_message};
 use crate::ws_agent_rpc::{
     handle_agents_timeline_message, handle_providers_usage_message, spawn_agent_event_forwarder,
-    try_handle_lyrel_heartbeat_extension, try_handle_lyrel_provider_instance_extension,
-    try_handle_lyrel_queue_extension,
+    try_handle_lyrel_heartbeat_extension, try_handle_lyrel_provider_extension,
+    try_handle_lyrel_provider_instance_extension, try_handle_lyrel_queue_extension,
 };
 use crate::ws_hub_rpc::{HostsRpcContext, handle_hosts_hub_message};
 use crate::ws_terminal_rpc::{
@@ -319,6 +319,7 @@ pub fn default_server_features() -> ServerFeatures {
         workspace_script_management: Some(true),
         workspace_script_tunnels: Some(true),
         speech_settings: Some(true),
+        workflows: Some(true),
         ..ServerFeatures::default()
     }
 }
@@ -1434,6 +1435,9 @@ async fn handle_session_message(
         return;
     }
     if try_handle_lyrel_queue_extension(&parsed_json, authz, state, sender) {
+        return;
+    }
+    if try_handle_lyrel_provider_extension(&parsed_json, authz, state, sender) {
         return;
     }
     if try_handle_lyrel_provider_instance_extension(&parsed_json, authz, state, sender) {

@@ -68,6 +68,8 @@ export interface DraftStore {
   confirmSent(key: string): ComposerDraft;
   /** Clears draft text/attachments/error without rotating key (used by `/clear`). */
   clearDraft(key: string): ComposerDraft;
+  /** Subscribes to external updates for a specific draft key. */
+  subscribe(key: string, listener: (draft: ComposerDraft) => void): () => void;
   serialize(): string;
   hydrate(raw: string | null): void;
   persistToStorage(): Promise<void>;
@@ -77,6 +79,15 @@ export interface DraftStore {
 
 export function createDraftStore(): DraftStore {
   const drafts = new Map<string, ComposerDraft>();
+  const listeners = new Map<string, Set<(draft: ComposerDraft) => void>>();
+
+  const notify = (key: string, draft: ComposerDraft) => {
+    const subs = listeners.get(key);
+    if (!subs) return;
+    for (const fn of subs) {
+      fn(draft);
+    }
+  };
 
   const ensure = (key: string): ComposerDraft => {
     const existing = drafts.get(key);
@@ -109,6 +120,7 @@ export function createDraftStore(): DraftStore {
         updatedAt: Date.now(),
       };
       drafts.set(key, next);
+      notify(key, next);
       return next;
     },
     setOptions(key, options) {
@@ -170,7 +182,20 @@ export function createDraftStore(): DraftStore {
         updatedAt: Date.now(),
       };
       drafts.set(key, next);
+      notify(key, next);
       return next;
+    },
+    subscribe(key, listener) {
+      let set = listeners.get(key);
+      if (!set) {
+        set = new Set();
+        listeners.set(key, set);
+      }
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (set.size === 0) listeners.delete(key);
+      };
     },
     serialize() {
       const record: Record<string, ComposerDraft> = {};

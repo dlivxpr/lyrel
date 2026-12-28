@@ -1093,13 +1093,14 @@ impl AgentSession for MuseMspSession {
                     CancellationToken::new(),
                 )
                 .await;
-            if let Some(cancel) = self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_cancel
-                .clone()
-            {
+            let cancel = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.status == AgentStatus::Running {
+                    guard.status = AgentStatus::Idle;
+                }
+                guard.active_turn_cancel.take()
+            };
+            if let Some(cancel) = cancel {
                 cancel.cancel();
             }
             Vec::new()

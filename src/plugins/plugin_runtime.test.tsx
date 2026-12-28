@@ -107,6 +107,39 @@ test("Layer 1 nsh/extensions enforces API version gating, trial failure rollback
   expect(badInProc.state).toBe("failed");
   expect(badInProc.rolledBack).toBe(true);
   expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.inproc-trial")).toBe(false);
+
+  // Verify `forPlugin(id)` scopes registrations per extension so trial rollback cleans only the failing plugin.
+  let seenGood = false;
+  const scopedAdapter: ExtensionsModule = {
+    list: () => [
+      { id: "ext.scoped-good", version: "1.0.0", build: 1, api: "1.0", state: "running" },
+      { id: "ext.scoped-trial", version: "1.0.0", build: 1, api: "1.0", state: "trial" },
+    ],
+    activate: async (rawApi: unknown): Promise<ExtensionActivation[]> => {
+      const factory = rawApi as { forPlugin: (id: string) => ReturnType<typeof createPluginClientApi> };
+      factory.forPlugin("ext.scoped-good").slots.registerSidebarView({
+        id: "kept",
+        title: "Kept",
+        render: () => null as never,
+      });
+      factory.forPlugin("ext.scoped-trial").slots.registerSidebarView({
+        id: "rolled-back",
+        title: "Rolled Back",
+        render: () => null as never,
+      });
+      seenGood = true;
+      return [
+        { id: "ext.scoped-good", ok: true },
+        { id: "ext.scoped-trial", ok: false, error: new Error("scoped fail") },
+      ];
+    },
+    install: async () => ({ id: "ext.stub", ok: true }),
+    uninstall: async () => {},
+  };
+  await activateSignedExtensions({ adapter: scopedAdapter, hostApiVersion: "1.0" });
+  expect(seenGood).toBe(true);
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.scoped-good")).toBe(true);
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.scoped-trial")).toBe(false);
   resetAll();
 });
 
