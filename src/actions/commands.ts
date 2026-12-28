@@ -30,6 +30,7 @@ export const COMMAND_IDS = {
   mobileSheetOpen: "mobile.sheetOpen",
   mobileSheetOpenTab: "mobile.sheetOpenTab",
   paneFind: "pane.find",
+  composerFocus: "composer.focus",
   agentInterrupt: "agent.interrupt",
   terminalNewTab: "terminal.newTab",
   terminalNewSidePane: "terminal.newSidePane",

@@ -1,4 +1,4 @@
-import { Scroll, Text, View, type JSX } from "nsh";
+import { Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type {
   WorkflowDiagnosticDto,
@@ -9,6 +9,7 @@ import {
   Button,
   Field,
   Icon,
+  Input,
   StatusPill,
   Surface,
   Textarea,
@@ -56,6 +57,8 @@ export interface WorkflowYamlValidatorProps {
   onLoadSample?: () => void;
   /** Optional callback to clear the editor. */
   onClear?: () => void;
+  /** Optional callback to save validated YAML to `.lyrel/triggers/<filename>` (`DIV-024`). */
+  onSave?: (filename: string, yaml: string) => Promise<void> | void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -119,11 +122,33 @@ function DiagnosticRow(props: { diag: WorkflowDiagnosticDto }): JSX.Element {
  * engine (`WorkflowValidator.validateYaml`, zero daemon round-trip).
  */
 export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.Element {
+  const filenameDraft = signal("custom-workflow.yaml");
+  const saving = signal(false);
+  const saveFeedback = signal<{ ok: boolean; text: string } | null>(null);
   const validation = () => props.validation;
   const allDiagnostics = () => {
     const v = validation();
     if (!v) return [];
     return [...v.errors, ...v.warnings];
+  };
+
+  const handleSave = async () => {
+    if (!props.onSave || saving()) return;
+    const fname = filenameDraft().trim();
+    if (!fname || (!fname.endsWith(".yml") && !fname.endsWith(".yaml"))) {
+      saveFeedback.set({ ok: false, text: "Filename must end with .yml or .yaml" });
+      return;
+    }
+    saving.set(true);
+    saveFeedback.set(null);
+    try {
+      await props.onSave(fname, props.yaml);
+      saveFeedback.set({ ok: true, text: `Saved to .lyrel/triggers/${fname}` });
+    } catch (err) {
+      saveFeedback.set({ ok: false, text: String(err) });
+    } finally {
+      saving.set(false);
+    }
   };
 
   return (
@@ -169,6 +194,48 @@ export function WorkflowYamlValidator(props: WorkflowYamlValidatorProps): JSX.El
             </Button>
           </View>
         </View>
+
+        {props.onSave ? (
+          <View class="flex-row flex-wrap items-end gap-2">
+            <View class="min-w-44 flex-1">
+              <Field label="File name (.lyrel/triggers/)">
+                <Input
+                  testID="workflow-yaml-filename-input"
+                  size="sm"
+                  value={filenameDraft()}
+                  placeholder="my-workflow.yaml"
+                  onChange={({ value }) => {
+                    filenameDraft.set(value);
+                    if (saveFeedback()) saveFeedback.set(null);
+                  }}
+                />
+              </Field>
+            </View>
+            <Button
+              testID="workflow-yaml-save-btn"
+              variant="primary"
+              size="sm"
+              loading={saving()}
+              disabled={saving() || !validation()?.valid}
+              onPress={() => void handleSave()}
+            >
+              Save Workflow
+            </Button>
+          </View>
+        ) : null}
+
+        {() => {
+          const fb = saveFeedback();
+          if (!fb) return null;
+          return (
+            <Text
+              testID="workflow-yaml-save-feedback"
+              class={`text-xs ${fb.ok ? "text-success" : "text-destructive"}`}
+            >
+              {fb.text}
+            </Text>
+          );
+        }}
 
         <Field
           label={t("workflows.validator.editorLabel")}

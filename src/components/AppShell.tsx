@@ -18,7 +18,11 @@ import {
   GLOBAL_NON_OVERLAY_WHEN,
 } from "../actions";
 import { SchedulesPage } from "../automation/schedules";
-import { AddProjectDialog, NewWorkspaceDialog } from "../composer";
+import {
+  AddProjectDialog,
+  focusActiveComposer,
+  NewWorkspaceDialog,
+} from "../composer";
 import { PluginScreenHost } from "../plugins";
 import {
   consumePendingExternalAction,
@@ -68,6 +72,7 @@ import {
   workspacesMirror,
   type DirectoryWorkspaceView,
 } from "./directory_state";
+import { ImportSessionSheet } from "./ImportSessionSheet";
 import { NewWorkspaceScreen, type NewWorkspaceLaunchedEvent } from "./NewWorkspaceScreen";
 import { Sidebar } from "./Sidebar";
 import {
@@ -95,7 +100,13 @@ export interface AppShellProps {
 }
 
 const sidebarWidthSignal = signal(300);
+const importSessionOpenSignal = signal(false);
 const newWorkspaceProjectIdSignal = signal<string | null>(null);
+
+/** Opens the dedicated Import Session sheet (`DIV-005`). */
+export function openImportSessionSheet(): void {
+  importSessionOpenSignal.set(true);
+}
 const newWorkspaceHostIdSignal = signal<string | null>(null);
 const launchedAgentHintSignal = signal<{
   workspaceKey: string;
@@ -125,6 +136,19 @@ export function registerShellCommands(deps: {
       shortcut: "mod+k",
       when: "!terminal && !browser_guest",
       run: () => setCommandCenterOpen(true),
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.composerFocus,
+      label: () => "Focus Composer",
+      group: () => t("shell.commandCenter.groupNavigation"),
+      shortcut: "mod+l",
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        focusActiveComposer();
+      },
     }),
   );
 
@@ -888,7 +912,18 @@ export function AppShell(props: AppShellProps): JSX.Element {
       <AddProjectDialog
         open={addProjectOpen()}
         initialPath={shellAddProjectInitialPath()}
+        hosts={hostsMirror().map((h) => ({
+          hostId: h.hostId,
+          label: h.label,
+          connected: h.state === "connected",
+        }))}
+        initialHostId={
+          hostsMirror().find((h) => h.state === "connected")?.hostId ??
+          hostsMirror()[0]?.hostId ??
+          null
+        }
         getApi={resolveActiveHostApi}
+        getApiForHost={(hid) => resolveActiveHostApi(hid)}
         disposeApi
         onOpenChange={(open) => {
           addProjectOpen.set(open);
@@ -903,6 +938,27 @@ export function AppShell(props: AppShellProps): JSX.Element {
             t("composerDeep.addProjectSuccess", { name: displayName ?? cwd }),
           );
           void refreshDirectoryMirror();
+        }}
+      />
+
+      <ImportSessionSheet
+        open={importSessionOpenSignal()}
+        getApi={resolveActiveHostApi}
+        disposeApi
+        onOpenChange={(open) => importSessionOpenSignal.set(open)}
+        onImported={({ workspaceId, provider, sessionId }) => {
+          importSessionOpenSignal.set(false);
+          setShellStatusBanner(`Imported ${provider} session (${sessionId})`);
+          void refreshDirectoryMirror();
+          const host = resolveTargetHost(null);
+          if (host && workspaceId) {
+            setSelectedWorkspaceKey(`${host.hostId}:${workspaceId}`);
+            navigate({
+              kind: "workspace",
+              hostId: host.hostId,
+              workspaceId,
+            });
+          }
         }}
       />
 

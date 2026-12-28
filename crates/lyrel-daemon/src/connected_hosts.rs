@@ -366,6 +366,12 @@ fn parse_host_connection(raw: &str) -> Result<ParsedHostTarget, ConnectedHostErr
             }
             ParsedPairingLink::Relay { offer, password } => build_relay_target(offer, password),
             ParsedPairingLink::Offer { offer, .. } => build_relay_target(offer, None),
+            ParsedPairingLink::InviteCode { .. } => {
+                return Err(ConnectedHostError::custom(
+                    "invalid_url",
+                    "short invite codes require a relay offer (#offer= or #connect=) to establish a direct host connection",
+                ));
+            }
         };
     }
 

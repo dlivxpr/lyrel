@@ -1,5 +1,13 @@
 export { AgentControls, type AgentControlsProps } from "./AgentControls";
 export {
+  ModelBrowserPopover,
+  type ModelBrowserPopoverProps,
+} from "./ModelBrowserPopover";
+export {
+  focusActiveComposer,
+  registerActiveComposerFocus,
+} from "./RichComposer";
+export {
   ALLOWED_IMAGE_MIME_TYPES,
   attachmentIconContract,
   createForkChatHistoryAttachment,

@@ -16,8 +16,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lyrel_protocol::compat::validate_lyrel_extension_tag;
 use lyrel_protocol::envelope::DaemonPermission;
 use lyrel_protocol::session::workflows::{
-    WorkflowConflictPolicy, WorkflowDefinitionSource, WorkflowDefinitionSummary,
-    WorkflowDefinitionsListResponsePayload, WorkflowDiagnostic, WorkflowDiagnosticSeverity,
+    WorkflowConflictPolicy, WorkflowDefinitionSaveResponsePayload, WorkflowDefinitionSource,
+    WorkflowDefinitionSummary, WorkflowDefinitionsListResponsePayload, WorkflowDiagnostic, WorkflowDiagnosticSeverity,
     WorkflowGateChoice, WorkflowGateResolveResponsePayload, WorkflowGateStatus,
     WorkflowGateSummary, WorkflowRunCancelResponsePayload, WorkflowRunInspectResponsePayload,
     WorkflowRunStatus, WorkflowRunSummary, WorkflowRunTriggerResponsePayload,
@@ -1723,6 +1723,157 @@ pub fn try_handle_lyrel_workflow_extension(
                     &err.to_string(),
                 ),
             }
+        }
+        WorkflowsInbound::DefinitionSaveRequest(req) => {
+            if !allows_workflow_manage(authz) {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "permission_denied",
+                    "automation.manage permission is required to save workflow definitions",
+                );
+                return true;
+            }
+            let raw_root = req.project_root.trim();
+            if raw_root.is_empty() || raw_root.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "invalid_trigger_path",
+                    "projectRoot is required and must not contain control characters",
+                );
+                return true;
+            }
+            let filename = req.filename.trim();
+            if validate_trigger_file_name(filename).is_err() {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "invalid_trigger_path",
+                    "filename must be a safe single segment ending in .yml or .yaml",
+                );
+                return true;
+            }
+            if req.yaml.len() > MAX_TRIGGER_YAML_BYTES {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "trigger_too_large",
+                    &format!("workflow YAML exceeds {MAX_TRIGGER_YAML_BYTES} bytes"),
+                );
+                return true;
+            }
+            let compiled = match compile_workflow_yaml(&req.yaml) {
+                Ok(c) => c,
+                Err(diags) => {
+                    let msg = diags
+                        .first()
+                        .map(|d| d.message.clone())
+                        .unwrap_or_else(|| "invalid workflow YAML".to_owned());
+                    send_rpc_error_pub(
+                        sender,
+                        &req.request_id,
+                        Some(tag),
+                        "invalid_workflow_yaml",
+                        &msg,
+                    );
+                    return true;
+                }
+            };
+            let root_path = Path::new(raw_root);
+            let paseo_home = user_paseo_home();
+            if is_forbidden_trigger_project_root(
+                root_path,
+                &state.file_guard,
+                &state.lyrel_home,
+                paseo_home.as_deref(),
+            ) || !root_path.is_dir()
+            {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    CODE_PATH_FORBIDDEN,
+                    "projectRoot must be an existing allowed project directory",
+                );
+                return true;
+            }
+            let triggers_dir = root_path.join(".lyrel").join("triggers");
+            if let Err(err) = fs::create_dir_all(&triggers_dir) {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "io_error",
+                    &err.to_string(),
+                );
+                return true;
+            }
+            let target_path = triggers_dir.join(filename);
+            if let Ok(meta) = fs::symlink_metadata(&target_path) {
+                if meta.file_type().is_symlink() {
+                    send_rpc_error_pub(
+                        sender,
+                        &req.request_id,
+                        Some(tag),
+                        CODE_PATH_FORBIDDEN,
+                        "refusing to write through a symlink in .lyrel/triggers",
+                    );
+                    return true;
+                }
+                if !req.overwrite {
+                    send_rpc_error_pub(
+                        sender,
+                        &req.request_id,
+                        Some(tag),
+                        "already_exists",
+                        &format!("Workflow file '{filename}' already exists"),
+                    );
+                    return true;
+                }
+            }
+            if let Err(err) = fs::write(&target_path, req.yaml.as_bytes()) {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(tag),
+                    "io_error",
+                    &err.to_string(),
+                );
+                return true;
+            }
+            let rel_path = format!(".lyrel/triggers/{filename}");
+            let summary = WorkflowDefinitionSummary {
+                id: compiled.ir.id.clone(),
+                name: Some(compiled.ir.id.clone()),
+                source: WorkflowDefinitionSource::LyrelTriggers,
+                source_path: Some(rel_path.clone()),
+                on_conflict: compiled
+                    .ir
+                    .subject
+                    .as_ref()
+                    .map(|s| map_conflict_policy(s.on_conflict)),
+                valid: true,
+                diagnostics: compiled
+                    .warnings
+                    .into_iter()
+                    .map(project_diagnostic)
+                    .collect(),
+            };
+            let _ = state.workflows.list_definitions(Some(root_path));
+            send_session_json_pub(
+                sender,
+                &WorkflowsOutbound::DefinitionSaveResponse {
+                    payload: WorkflowDefinitionSaveResponsePayload {
+                        request_id: req.request_id,
+                        definition: summary,
+                    },
+                },
+            );
         }
         WorkflowsInbound::YamlValidateRequest(req) => {
             if !allows_workflow_read(authz) {

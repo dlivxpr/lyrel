@@ -577,6 +577,19 @@ export function WorkflowsPanel(props: WorkflowsPanelProps): JSX.Element {
                 onClear={() => {
                   props.store.clearYamlDraft();
                 }}
+                onSave={
+                  props.projectRoot && props.client?.saveWorkflowDefinition
+                    ? async (filename, yaml) => {
+                        await props.client!.saveWorkflowDefinition!(
+                          props.projectRoot!,
+                          filename,
+                          yaml,
+                          true,
+                        );
+                        await props.store.refresh();
+                      }
+                    : undefined
+                }
               />
             );
           }

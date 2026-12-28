@@ -118,6 +118,13 @@ pub enum ParsedPairingLink {
     },
     /// Direct `tcp://` pairing URI.
     Direct(DirectConnectionUri),
+    /// Short invitation deep link (`lyrel://pair?invite=...`, `lyrel://pair/<code>`, `paseo://invite/<code>`).
+    InviteCode {
+        /// Normalized lowercase URI scheme.
+        scheme: String,
+        /// Validated opaque invitation code.
+        invite: String,
+    },
 }
 
 /// Parses `host:port` or `[ipv6]:port`, rejecting unbracketed IPv6, control chars, and invalid ports.
@@ -591,9 +598,15 @@ pub fn parse_pairing_link(input: &str) -> Result<ParsedPairingLink, ConnectionOf
                     password: parsed.password,
                 });
             }
+            if let Some((validated_scheme, invite)) = parse_invite_code_deep_link(trimmed)? {
+                return Ok(ParsedPairingLink::InviteCode {
+                    scheme: validated_scheme,
+                    invite,
+                });
+            }
             Err(ConnectionOfferError::new(
                 ConnectionOfferErrorCode::MissingField,
-                "pairing URL must contain #offer= or #connect=",
+                "pairing URL must contain #offer=, #connect=, or an invite token",
             ))
         }
         _ => Err(ConnectionOfferError::new(
@@ -719,6 +732,70 @@ fn split_uri_parts(input: &str) -> Result<UriParts<'_>, ConnectionOfferError> {
         ));
     }
     Ok((scheme, authority, path, query, fragment))
+}
+
+/// Parses short invitation deep links:
+/// - `lyrel://pair?invite=<code>` / `paseo://pair?invite=<code>` / `https://.../pair?invite=<code>`
+/// - `lyrel://pair/<code>` / `paseo://invite/<code>` / `lyrel://invite/<code>`
+fn parse_invite_code_deep_link(
+    input: &str,
+) -> Result<Option<(String, String)>, ConnectionOfferError> {
+    let (scheme, authority, path, query, fragment) = split_uri_parts(input)?;
+    if fragment.is_some() || authority.contains('@') {
+        return Ok(None);
+    }
+    if scheme == "http" && !is_loopback_authority(authority) {
+        return Err(ConnectionOfferError::new(
+            ConnectionOfferErrorCode::InvalidUrl,
+            "http:// pairing links are only permitted on loopback hosts",
+        ));
+    }
+    let auth_lower = authority.to_ascii_lowercase();
+    let is_custom_scheme = scheme == "lyrel" || scheme == "paseo";
+    let mut candidate: Option<String> = None;
+
+    if let Some(q) = query {
+        let params = parse_query_params(q)?;
+        if let Some(inv) = read_single_param(&params, "invite")? {
+            let trimmed = inv.trim();
+            if !trimmed.is_empty() {
+                candidate = Some(trimmed.to_owned());
+            }
+        }
+    }
+
+    if candidate.is_none() && is_custom_scheme && (auth_lower == "invite" || auth_lower == "pair") {
+        let trimmed_path = path.trim_matches('/');
+        if !trimmed_path.is_empty() && !trimmed_path.contains('/') {
+            candidate = Some(percent_decode_component(trimmed_path)?);
+        }
+    }
+
+    let Some(code) = candidate else {
+        return Ok(None);
+    };
+    let valid_token = !code.is_empty()
+        && code.len() <= 256
+        && !code.contains("..")
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !valid_token {
+        return Err(ConnectionOfferError::new(
+            ConnectionOfferErrorCode::InvalidUrl,
+            "invalid pairing invite token",
+        ));
+    }
+    Ok(Some((scheme, code)))
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 fn parse_query_params(query: &str) -> Result<Vec<(String, String)>, ConnectionOfferError> {

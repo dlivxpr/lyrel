@@ -16,6 +16,8 @@ import {
   Spinner,
   StatusPill,
   Surface,
+  Tab,
+  Tabs,
 } from "../ui";
 import {
   getChangeRequestAbbrev,
@@ -51,11 +53,23 @@ export type WorkspaceCreationPhase =
   | "created"
   | "error";
 
+export interface AddProjectHostOption {
+  readonly hostId: string;
+  readonly label: string;
+  readonly connected: boolean;
+}
+
 export interface AddProjectDialogProps {
   /** Controlled open state. */
   open: boolean;
   /** HostApi provider for `directorySuggestions` & `addProject`. */
   getApi: () => HostApi | null;
+  /** Optional multi-host list for selecting the target Host inside the dialog. */
+  hosts?: readonly AddProjectHostOption[];
+  /** Optional initial selected hostId when `hosts` is supplied. */
+  initialHostId?: string | null;
+  /** Optional host-specific API resolver when `hosts` is supplied. */
+  getApiForHost?: (hostId: string) => HostApi | null;
   /** When true, calls `api.dispose()` after each request (use when `getApi` allocates a fresh handle). */
   disposeApi?: boolean;
   /** Optional initial path pre-filled when the dialog opens (e.g. from native folder picker). */
@@ -103,7 +117,14 @@ export function splitPathForDirectorySuggestions(
 }
 
 export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
+  const activeTab = signal<"existing" | "clone" | "new_folder">("existing");
+  const selectedHostId = signal<string | null>(props.initialHostId ?? null);
   const pathDraft = signal("");
+  const cloneRepoDraft = signal("");
+  const cloneTargetDraft = signal("");
+  const cloneProtocol = signal<"https" | "ssh">("https");
+  const newFolderParentDraft = signal(props.defaultBrowseRoot ?? "");
+  const newFolderNameDraft = signal("");
   const suggestions = signal<DirectorySuggestionEntry[]>([]);
   const loadingSuggestions = signal(false);
   const resolvedSuggestRoot = signal(props.defaultBrowseRoot ?? ".");
@@ -122,8 +143,16 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 
   const canUseNativePicker = () => Boolean(isDesktopAvailable);
 
+  const resolveApi = (): HostApi | null => {
+    const targetHost = selectedHostId();
+    if (targetHost && props.getApiForHost) {
+      return props.getApiForHost(targetHost);
+    }
+    return props.getApi();
+  };
+
   const loadSuggestions = async (input: string) => {
-    const api = props.getApi();
+    const api = resolveApi();
     if (!api) return;
     const seq = ++suggestSeq;
     loadingSuggestions.set(true);
@@ -148,14 +177,20 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
     }
   };
 
-  const handleBrowseNative = async () => {
+  const handleBrowseNative = async (target: "existing" | "clone" | "new_folder" = "existing") => {
     if (!canUseNativePicker()) return;
     try {
       const picked = await FileDialog.openFolder({
         title: t("composerDeep.addProjectTitle"),
       });
       if (picked) {
-        pathDraft.set(picked);
+        if (target === "clone") {
+          cloneTargetDraft.set(picked);
+        } else if (target === "new_folder") {
+          newFolderParentDraft.set(picked);
+        } else {
+          pathDraft.set(picked);
+        }
         errorMsg.set(null);
       }
     } catch (err) {
@@ -165,22 +200,39 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 
   const handleSubmit = async () => {
     if (submitting()) return;
-    const cwd = pathDraft().trim();
-    if (!cwd) {
-      errorMsg.set(t("composerDeep.addProjectPathRequired"));
-      return;
-    }
-    const api = props.getApi();
+    const mode = activeTab();
+    const api = resolveApi();
     if (!api) {
       errorMsg.set(t("composer.disconnected"));
       return;
+    }
+
+    if (mode === "existing") {
+      const cwd = pathDraft().trim();
+      if (!cwd) {
+        errorMsg.set(t("composerDeep.addProjectPathRequired"));
+        if (props.disposeApi) api.dispose();
+        return;
+      }
+    } else if (mode === "clone") {
+      if (!cloneRepoDraft().trim() || !cloneTargetDraft().trim()) {
+        errorMsg.set("Repository and target directory are required.");
+        if (props.disposeApi) api.dispose();
+        return;
+      }
+    } else if (mode === "new_folder") {
+      if (!newFolderParentDraft().trim() || !newFolderNameDraft().trim()) {
+        errorMsg.set("Parent directory and folder name are required.");
+        if (props.disposeApi) api.dispose();
+        return;
+      }
     }
 
     submitting.set(true);
     errorMsg.set(null);
     successMsg.set(null);
     try {
-      const res = (await api.addProject(cwd)) as {
+      let res: {
         payload?: {
           project?: {
             projectId?: string;
@@ -189,12 +241,28 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
           };
         };
       };
+      let fallbackPath = pathDraft().trim();
+      if (mode === "clone") {
+        fallbackPath = cloneTargetDraft().trim();
+        res = (await api.cloneGithubProject(
+          cloneRepoDraft().trim(),
+          fallbackPath,
+          cloneProtocol(),
+        )) as typeof res;
+      } else if (mode === "new_folder") {
+        const parent = newFolderParentDraft().trim();
+        const folderName = newFolderNameDraft().trim();
+        fallbackPath = `${parent}/${folderName}`;
+        res = (await api.createProjectDirectory(parent, folderName)) as typeof res;
+      } else {
+        res = (await api.addProject(fallbackPath)) as typeof res;
+      }
       const proj = res?.payload?.project;
-      const name = proj?.displayName ?? cwd;
+      const name = proj?.displayName ?? fallbackPath;
       successMsg.set(t("composerDeep.addProjectSuccess", { name }));
       props.onProjectAdded?.({
         projectId: proj?.projectId,
-        cwd: proj?.rootPath ?? cwd,
+        cwd: proj?.rootPath ?? fallbackPath,
         displayName: proj?.displayName,
       });
       props.onOpenChange(false);
@@ -239,100 +307,259 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
       onOpenChange={({ open }) => props.onOpenChange(open)}
     >
       <View class="gap-3 p-4">
-        <View class="gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("composerDeep.addProjectTitle")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("composerDeep.addProjectDesc")}
-          </Text>
-        </View>
-
-        <Field
-          label={t("composerDeep.addProjectPathLabel")}
-          error={errorMsg() ?? undefined}
-          required
-        >
-          <View class="flex-row items-center gap-2">
-            <View class="min-w-0 flex-1">
-              <Input
-                testID="add-project-path-input"
+        <View class="flex-row items-center justify-between gap-2">
+          <View class="min-w-0 flex-1 gap-0.5">
+            <Text role="header" class="text-sm font-semibold text-foreground">
+              {t("composerDeep.addProjectTitle")}
+            </Text>
+            <Text class="text-xs text-muted-foreground">
+              {t("composerDeep.addProjectDesc")}
+            </Text>
+          </View>
+          {() => {
+            const hostOpts = props.hosts ?? [];
+            if (hostOpts.length <= 1) return null;
+            return (
+              <Select
+                testID="add-project-host-select"
                 size="sm"
-                value={pathDraft()}
-                placeholder={t("composerDeep.addProjectPathPlaceholder")}
-                accessibilityLabel={t("composerDeep.addProjectPathLabel")}
+                presentation="auto"
+                value={selectedHostId() ?? hostOpts[0]?.hostId ?? null}
+                accessibilityLabel={t("shell.sidebar.hostsLabel")}
+                items={hostOpts.map((h) => ({
+                  value: h.hostId,
+                  title: h.connected ? h.label : `${h.label} (${t("shell.sidebar.disconnected")})`,
+                }))}
                 onChange={({ value }) => {
-                  pathDraft.set(value);
-                  if (errorMsg()) errorMsg.set(null);
-                  void loadSuggestions(value);
+                  if (value) {
+                    selectedHostId.set(value);
+                    void loadSuggestions(pathDraft());
+                  }
                 }}
               />
-            </View>
-            {canUseNativePicker() ? (
-              <Button
-                testID="add-project-browse-btn"
-                variant="outline"
-                size="sm"
-                disabled={submitting()}
-                onPress={() => void handleBrowseNative()}
-              >
-                {t("composerDeep.addProjectBrowse")}
-              </Button>
-            ) : null}
-          </View>
-        </Field>
+            );
+          }}
+        </View>
 
-        {/* Remote / Web directory suggestions list */}
-        <Surface variant="muted" class="gap-1.5 border border-border p-2">
-          <View class="flex-row items-center justify-between">
-            <Text class="text-xs font-medium text-muted-foreground">
-              {t("composerDeep.addProjectSuggestionsLabel")}
-            </Text>
-            {() => (loadingSuggestions() ? <Spinner size="sm" /> : null)}
-          </View>
-          <Scroll class="max-h-36">
-            <View class="gap-1">
-              {() => {
-                const list = suggestions();
-                if (list.length === 0) {
-                  return (
-                    <Text class="py-1 text-xs text-muted-foreground">
-                      {t("composerDeep.addProjectSuggestionsEmpty")}
-                    </Text>
-                  );
-                }
-                return list.map((entry, idx) => (
-                  <Button
-                    testID={`add-project-suggestion-${idx}`}
-                    variant="ghost"
+        <Tabs
+          testID="add-project-mode-tabs"
+          value={activeTab()}
+          onChange={({ value }) => {
+            if (value === "existing" || value === "clone" || value === "new_folder") {
+              activeTab.set(value);
+              errorMsg.set(null);
+              successMsg.set(null);
+            }
+          }}
+        >
+          <Tab testID="add-project-tab-existing" value="existing">
+            Existing
+          </Tab>
+          <Tab testID="add-project-tab-clone" value="clone">
+            Clone
+          </Tab>
+          <Tab testID="add-project-tab-new-folder" value="new_folder">
+            New folder
+          </Tab>
+        </Tabs>
+
+        {() => {
+          const mode = activeTab();
+          if (mode === "clone") {
+            return (
+              <View testID="add-project-clone-form" class="gap-3">
+                <Field label="Repository (owner/repo or Git URL)" error={errorMsg() ?? undefined} required>
+                  <Input
+                    testID="add-project-clone-repo-input"
                     size="sm"
-                    class="justify-start"
-                    onPress={() => {
-                      const base = resolvedSuggestRoot();
-                      const sep = base.includes("\\") ? "\\" : "/";
-                      const cleanBase =
-                        base === "." ? "" : base.replace(/[\\/]+$/, "");
-                      const normalizedEntry =
-                        sep === "\\"
-                          ? entry.path.replace(/\//g, "\\")
-                          : entry.path;
-                      const full = cleanBase
-                        ? `${cleanBase}${sep}${normalizedEntry}`
-                        : entry.path;
-                      pathDraft.set(full);
-                      errorMsg.set(null);
+                    value={cloneRepoDraft()}
+                    placeholder="owner/repo or https://github.com/owner/repo.git"
+                    onChange={({ value }) => {
+                      cloneRepoDraft.set(value);
+                      if (errorMsg()) errorMsg.set(null);
                     }}
-                  >
-                    <View class="flex-row items-center gap-1.5">
-                      <Icon name="folder" size="sm" tone="muted-foreground" />
-                      <Text class="font-mono text-xs text-foreground">{entry.path}</Text>
+                  />
+                </Field>
+                <Field label="Protocol">
+                  <Select
+                    testID="add-project-clone-protocol"
+                    size="sm"
+                    presentation="auto"
+                    value={cloneProtocol()}
+                    items={[
+                      { value: "https", title: "HTTPS" },
+                      { value: "ssh", title: "SSH" },
+                    ]}
+                    onChange={({ value }) => {
+                      if (value === "https" || value === "ssh") cloneProtocol.set(value);
+                    }}
+                  />
+                </Field>
+                <Field label="Target directory" required>
+                  <View class="flex-row items-center gap-2">
+                    <View class="min-w-0 flex-1">
+                      <Input
+                        testID="add-project-clone-target-input"
+                        size="sm"
+                        value={cloneTargetDraft()}
+                        placeholder={t("composerDeep.addProjectPathPlaceholder")}
+                        onChange={({ value }) => {
+                          cloneTargetDraft.set(value);
+                          if (errorMsg()) errorMsg.set(null);
+                        }}
+                      />
                     </View>
-                  </Button>
-                ));
-              }}
+                    {canUseNativePicker() ? (
+                      <Button
+                        testID="add-project-clone-browse-btn"
+                        variant="outline"
+                        size="sm"
+                        disabled={submitting()}
+                        onPress={() => void handleBrowseNative("clone")}
+                      >
+                        {t("composerDeep.addProjectBrowse")}
+                      </Button>
+                    ) : null}
+                  </View>
+                </Field>
+              </View>
+            );
+          }
+          if (mode === "new_folder") {
+            return (
+              <View testID="add-project-new-folder-form" class="gap-3">
+                <Field label="Parent directory" error={errorMsg() ?? undefined} required>
+                  <View class="flex-row items-center gap-2">
+                    <View class="min-w-0 flex-1">
+                      <Input
+                        testID="add-project-new-folder-parent-input"
+                        size="sm"
+                        value={newFolderParentDraft()}
+                        placeholder={t("composerDeep.addProjectPathPlaceholder")}
+                        onChange={({ value }) => {
+                          newFolderParentDraft.set(value);
+                          if (errorMsg()) errorMsg.set(null);
+                        }}
+                      />
+                    </View>
+                    {canUseNativePicker() ? (
+                      <Button
+                        testID="add-project-new-folder-browse-btn"
+                        variant="outline"
+                        size="sm"
+                        disabled={submitting()}
+                        onPress={() => void handleBrowseNative("new_folder")}
+                      >
+                        {t("composerDeep.addProjectBrowse")}
+                      </Button>
+                    ) : null}
+                  </View>
+                </Field>
+                <Field label="Folder name" required>
+                  <Input
+                    testID="add-project-new-folder-name-input"
+                    size="sm"
+                    value={newFolderNameDraft()}
+                    placeholder="my-project"
+                    onChange={({ value }) => {
+                      newFolderNameDraft.set(value);
+                      if (errorMsg()) errorMsg.set(null);
+                    }}
+                  />
+                </Field>
+              </View>
+            );
+          }
+          return (
+            <View class="gap-3">
+              <Field
+                label={t("composerDeep.addProjectPathLabel")}
+                error={errorMsg() ?? undefined}
+                required
+              >
+                <View class="flex-row items-center gap-2">
+                  <View class="min-w-0 flex-1">
+                    <Input
+                      testID="add-project-path-input"
+                      size="sm"
+                      value={pathDraft()}
+                      placeholder={t("composerDeep.addProjectPathPlaceholder")}
+                      accessibilityLabel={t("composerDeep.addProjectPathLabel")}
+                      onChange={({ value }) => {
+                        pathDraft.set(value);
+                        if (errorMsg()) errorMsg.set(null);
+                        void loadSuggestions(value);
+                      }}
+                    />
+                  </View>
+                  {canUseNativePicker() ? (
+                    <Button
+                      testID="add-project-browse-btn"
+                      variant="outline"
+                      size="sm"
+                      disabled={submitting()}
+                      onPress={() => void handleBrowseNative("existing")}
+                    >
+                      {t("composerDeep.addProjectBrowse")}
+                    </Button>
+                  ) : null}
+                </View>
+              </Field>
+
+              {/* Remote / Web directory suggestions list */}
+              <Surface variant="muted" class="gap-1.5 border border-border p-2">
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-xs font-medium text-muted-foreground">
+                    {t("composerDeep.addProjectSuggestionsLabel")}
+                  </Text>
+                  {() => (loadingSuggestions() ? <Spinner size="sm" /> : null)}
+                </View>
+                <Scroll class="max-h-36">
+                  <View class="gap-1">
+                    {() => {
+                      const list = suggestions();
+                      if (list.length === 0) {
+                        return (
+                          <Text class="py-1 text-xs text-muted-foreground">
+                            {t("composerDeep.addProjectSuggestionsEmpty")}
+                          </Text>
+                        );
+                      }
+                      return list.map((entry, idx) => (
+                        <Button
+                          testID={`add-project-suggestion-${idx}`}
+                          variant="ghost"
+                          size="sm"
+                          class="justify-start"
+                          onPress={() => {
+                            const base = resolvedSuggestRoot();
+                            const sep = base.includes("\\") ? "\\" : "/";
+                            const cleanBase =
+                              base === "." ? "" : base.replace(/[\\/]+$/, "");
+                            const normalizedEntry =
+                              sep === "\\"
+                                ? entry.path.replace(/\//g, "\\")
+                                : entry.path;
+                            const full = cleanBase
+                              ? `${cleanBase}${sep}${normalizedEntry}`
+                              : entry.path;
+                            pathDraft.set(full);
+                            errorMsg.set(null);
+                          }}
+                        >
+                          <View class="flex-row items-center gap-1.5">
+                            <Icon name="folder" size="sm" tone="muted-foreground" />
+                            <Text class="font-mono text-xs text-foreground">{entry.path}</Text>
+                          </View>
+                        </Button>
+                      ));
+                    }}
+                  </View>
+                </Scroll>
+              </Surface>
             </View>
-          </Scroll>
-        </Surface>
+          );
+        }}
 
         {() =>
           successMsg() ? (

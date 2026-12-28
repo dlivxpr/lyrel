@@ -43,7 +43,12 @@ export function parseOnboardingState(raw: string | null): OnboardingState {
 }
 
 /** Returns `true` when onboarding should open automatically on launch. */
-export function shouldShowOnboardingOnLaunch(state: OnboardingState): boolean {
+export function shouldShowOnboardingOnLaunch(
+  state: OnboardingState,
+  opts?: { hasProjects?: boolean; isMobile?: boolean },
+): boolean {
+  if (opts?.isMobile) return false;
+  if (opts?.hasProjects) return false;
   return state.status === "pending";
 }
 
@@ -85,15 +90,25 @@ export function onboardingReopened(): boolean {
   return onboardingReopenedSignal();
 }
 
-/** Hydrates persisted onboarding state and auto-opens only when `"pending"`. */
-export async function hydrateOnboardingOnLaunch(): Promise<OnboardingState> {
+/** Hydrates persisted onboarding state and auto-opens only when `"pending"` and not gated. */
+export async function hydrateOnboardingOnLaunch(opts?: {
+  hasProjects?: boolean;
+  isMobile?: boolean;
+}): Promise<OnboardingState> {
   const loaded = await loadOnboardingState();
   onboardingStateSignal.set(loaded);
-  if (shouldShowOnboardingOnLaunch(loaded)) {
+  if (shouldShowOnboardingOnLaunch(loaded, opts)) {
     onboardingReopenedSignal.set(false);
     onboardingOpenSignal.set(true);
   }
   return loaded;
+}
+
+/** Auto-closes an auto-launched onboarding modal if initial host sync discovers existing projects. */
+export function dismissOnboardingIfProjectsHydrated(hasProjects: boolean): void {
+  if (hasProjects && onboardingOpenSignal() && !onboardingReopenedSignal()) {
+    onboardingOpenSignal.set(false);
+  }
 }
 
 /** Re-opens the Onboarding wizard from Settings (starting at Step 1). */

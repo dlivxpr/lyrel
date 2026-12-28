@@ -372,6 +372,22 @@ pub fn parse_pairing_link_dto(raw: &str) -> Result<ParsedPairingLinkDto, String>
                 password,
             })
         }
+        ParsedPairingLink::InviteCode { scheme, invite } => Ok(ParsedPairingLinkDto {
+            kind: "invite".to_owned(),
+            scheme,
+            recommended_transport: "relay".to_owned(),
+            connect_url: raw.trim().to_owned(),
+            server_id: None,
+            daemon_public_key_b64: None,
+            endpoint: None,
+            route_id: None,
+            use_tls: None,
+            minimum_security_mode: None,
+            has_invite: true,
+            has_password: false,
+            invite: Some(invite),
+            password: None,
+        }),
     }
 }
 

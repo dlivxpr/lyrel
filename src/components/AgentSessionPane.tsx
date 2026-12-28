@@ -103,6 +103,10 @@ export interface AgentSessionPaneProps {
   composerHandle?: (handle: RichComposerHandle) => void;
   /** Optional desktop keyboard override for testing mobile behavior. */
   forceDesktopComposer?: boolean;
+  /** Optional workspace diff stat summary (`+X -Y`) for the above-composer diff pill. */
+  diffStats?: { additions: number; deletions: number; files?: number } | null;
+  /** Opens the Changes panel when clicking the above-composer diff stat pill. */
+  onOpenChanges?: () => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -158,6 +162,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const lastForkNotice = signal<string | null>(null);
 
   let listRef: ListRef | null = null;
+  let composerHandleRef: import("../composer").RichComposerHandle | null = null;
   let activeApi: HostApi | null = null;
   const apiReady = signal(false);
   let currentDisplayEntries: readonly TimelineDisplayEntry[] = [];
@@ -505,6 +510,32 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
       });
       rewindUnknownDetail.set(null);
       await runGapResync();
+    } catch (err) {
+      const msg = String(err);
+      if (isRewindUnknownError(msg)) {
+        rewindUnknownDetail.set(msg);
+      } else {
+        statusBanner.set(t("timelineDeep.rewindFailed", { error: msg }));
+      }
+    }
+  };
+
+  const handleUserRewind = async (input: {
+    seq: number;
+    text: string;
+    scope: "conversation" | "files" | "both";
+  }): Promise<void> => {
+    if (props.readOnly || !activeApi) return;
+    try {
+      await activeApi.rewindAgent(props.agentId, {
+        retireFromSeq: input.seq,
+        scope: input.scope,
+      });
+      rewindUnknownDetail.set(null);
+      await runGapResync();
+      if (input.text) {
+        composerHandleRef?.setText(input.text);
+      }
     } catch (err) {
       const msg = String(err);
       if (isRewindUnknownError(msg)) {
@@ -1155,6 +1186,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         }}
         onLoadOlder={() => void loadOlderTurns()}
         onRequestRewind={(summary) => void handleRequestRewind(summary)}
+        onRequestUserRewind={(input) => void handleUserRewind(input)}
         onFork={(summary, target) => void handleFork(summary, target)}
         onWorkspaceLinkJump={props.onWorkspaceLinkJump}
       />
@@ -1200,6 +1232,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           initialThinking={hydratedThinking()}
           contextInputTokens={inputTokens()}
           contextOutputTokens={outputTokens()}
+          diffStats={props.diffStats}
+          onOpenChanges={props.onOpenChanges}
           paseoCompact={props.hideHeader}
           connected={connected()}
           isRunning={isRunning()}
@@ -1255,7 +1289,10 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           }}
           onOptionsChange={handleOptionsChange}
           editorRef={props.editorRef}
-          composerHandle={props.composerHandle}
+          composerHandle={(h) => {
+            composerHandleRef = h;
+            props.composerHandle?.(h);
+          }}
           forceDesktop={props.forceDesktopComposer}
         />
       )}
@@ -1272,6 +1309,10 @@ export interface SubagentTimelinePaneProps {
   subagentId: string;
   /** Optional display title. */
   title?: string;
+  /** Optional workspace diff stat summary (`+X -Y`) for the above-composer diff pill. */
+  diffStats?: { additions: number; deletions: number; files?: number } | null;
+  /** Opens the Changes panel when clicking the above-composer diff stat pill. */
+  onOpenChanges?: () => void;
   /** Optional stable test identifier. */
   testID?: string;
 }

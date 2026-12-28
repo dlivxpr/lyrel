@@ -13,6 +13,7 @@ use crate::validation::WireDecodeError;
 /// Lyrel extension inbound wire tags owned by [`WorkflowsInbound`].
 pub const INBOUND_TAGS: &[&str] = &[
     "lyrel.workflow.definitions.list.request",
+    "lyrel.workflow.definition.save.request",
     "lyrel.workflow.yaml.validate.request",
     "lyrel.workflow.runs.list.request",
     "lyrel.workflow.runs.inspect.request",
@@ -24,6 +25,7 @@ pub const INBOUND_TAGS: &[&str] = &[
 /// Lyrel extension outbound wire tags owned by [`WorkflowsOutbound`].
 pub const OUTBOUND_TAGS: &[&str] = &[
     "lyrel.workflow.definitions.list.response",
+    "lyrel.workflow.definition.save.response",
     "lyrel.workflow.yaml.validate.response",
     "lyrel.workflow.runs.list.response",
     "lyrel.workflow.runs.inspect.response",
@@ -442,13 +444,43 @@ pub struct WorkflowRunUpdatePayload {
     pub run: WorkflowRunSummary,
 }
 
-/// Inbound `lyrel.workflow.*` extension Session RPC messages (`7` variants).
+/// Payload for `lyrel.workflow.definition.save.request`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionSaveRequest {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Project root directory whose `.lyrel/triggers/` directory will receive the file.
+    pub project_root: String,
+    /// Trigger YAML filename (single segment ending in `.yml` or `.yaml`).
+    pub filename: String,
+    /// Workflow YAML source text.
+    pub yaml: String,
+    /// Whether an existing file may be overwritten.
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+/// Payload for `lyrel.workflow.definition.save.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionSaveResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Saved workflow definition summary.
+    pub definition: WorkflowDefinitionSummary,
+}
+
+/// Inbound `lyrel.workflow.*` extension Session RPC messages (`8` variants).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum WorkflowsInbound {
     /// `lyrel.workflow.definitions.list.request`
     #[serde(rename = "lyrel.workflow.definitions.list.request")]
     DefinitionsListRequest(WorkflowDefinitionsListRequest),
+    /// `lyrel.workflow.definition.save.request`
+    #[serde(rename = "lyrel.workflow.definition.save.request")]
+    DefinitionSaveRequest(WorkflowDefinitionSaveRequest),
     /// `lyrel.workflow.yaml.validate.request`
     #[serde(rename = "lyrel.workflow.yaml.validate.request")]
     YamlValidateRequest(WorkflowYamlValidateRequest),
@@ -474,6 +506,7 @@ impl WorkflowsInbound {
     pub const fn wire_type(&self) -> &'static str {
         match self {
             Self::DefinitionsListRequest(_) => "lyrel.workflow.definitions.list.request",
+            Self::DefinitionSaveRequest(_) => "lyrel.workflow.definition.save.request",
             Self::YamlValidateRequest(_) => "lyrel.workflow.yaml.validate.request",
             Self::RunsListRequest(_) => "lyrel.workflow.runs.list.request",
             Self::RunsInspectRequest(_) => "lyrel.workflow.runs.inspect.request",
@@ -493,6 +526,12 @@ pub enum WorkflowsOutbound {
     DefinitionsListResponse {
         /// Response payload.
         payload: WorkflowDefinitionsListResponsePayload,
+    },
+    /// `lyrel.workflow.definition.save.response`
+    #[serde(rename = "lyrel.workflow.definition.save.response")]
+    DefinitionSaveResponse {
+        /// Response payload.
+        payload: WorkflowDefinitionSaveResponsePayload,
     },
     /// `lyrel.workflow.yaml.validate.response`
     #[serde(rename = "lyrel.workflow.yaml.validate.response")]
@@ -543,6 +582,7 @@ impl WorkflowsOutbound {
     pub const fn wire_type(&self) -> &'static str {
         match self {
             Self::DefinitionsListResponse { .. } => "lyrel.workflow.definitions.list.response",
+            Self::DefinitionSaveResponse { .. } => "lyrel.workflow.definition.save.response",
             Self::YamlValidateResponse { .. } => "lyrel.workflow.yaml.validate.response",
             Self::RunsListResponse { .. } => "lyrel.workflow.runs.list.response",
             Self::RunsInspectResponse { .. } => "lyrel.workflow.runs.inspect.response",

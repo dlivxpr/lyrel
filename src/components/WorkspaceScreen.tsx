@@ -1,7 +1,19 @@
-import { batch, cleanup, effect, signal, Text, untracked, View, type JSX, type Point } from "nsh";
+import {
+  batch,
+  cleanup,
+  Clipboard,
+  effect,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+  type Point,
+} from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type HostApi, type TerminalProfileDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
+import { openImportSessionSheet } from "./AppShell";
 import { WorkspaceScriptsPanel } from "../automation/scripts";
 import {
   createHostApiWorkflowClient,
@@ -1027,6 +1039,26 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             initialThinking={tab.thinkingId}
             title={tab.title}
             hideHeader
+            diffStats={(() => {
+              const snap = getGitDiff(
+                resolveServerId(),
+                ws.cwd || ".",
+                activeCompareKey(),
+              );
+              if (!snap || snap.files.length === 0) return null;
+              let additions = 0;
+              let deletions = 0;
+              for (const f of snap.files) {
+                for (const h of f.hunks) {
+                  for (const line of h.lines) {
+                    if (line.kind === "add") additions += 1;
+                    else if (line.kind === "remove") deletions += 1;
+                  }
+                }
+              }
+              return { additions, deletions, files: snap.files.length };
+            })()}
+            onOpenChanges={() => openWorkspaceSidePaneTab("changes")}
             onForkAgent={handleForkAgent}
             onOpenSubagentDesktop={(item) =>
               openSubagentTab(tab.agentId ?? "", item)
@@ -1212,6 +1244,23 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                 {props.workspace.title ?? props.workspace.displayName}
               </Text>
 
+              {(() => {
+                const projLabel =
+                  props.workspace.displayName &&
+                  props.workspace.displayName !== props.workspace.title
+                    ? props.workspace.displayName
+                    : props.workspace.cwd.split(/[\\/]/).filter(Boolean).pop();
+                if (!projLabel) return null;
+                return (
+                  <Text
+                    testID="workspace-header-project-badge"
+                    class="shrink-0 truncate text-xs text-muted-foreground"
+                  >
+                    {projLabel}
+                  </Text>
+                );
+              })()}
+
               <Menu
                 testID="workspace-actions-menu-btn"
                 trigger={
@@ -1223,6 +1272,37 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                   </View>
                 }
               >
+                <MenuItem
+                  testID="workspace-menu-copy-path"
+                  icon="copy"
+                  onSelect={() => {
+                    void Clipboard.writeText(props.workspace.cwd).catch(() => {});
+                    setShellStatusBanner(`Copied path: ${props.workspace.cwd}`);
+                  }}
+                >
+                  Copy Workspace Path
+                </MenuItem>
+                {props.workspace.branch ? (
+                  <MenuItem
+                    testID="workspace-menu-copy-branch"
+                    icon="git-branch"
+                    onSelect={() => {
+                      if (!props.workspace.branch) return;
+                      void Clipboard.writeText(props.workspace.branch).catch(() => {});
+                      setShellStatusBanner(`Copied branch: ${props.workspace.branch}`);
+                    }}
+                  >
+                    Copy Branch Name
+                  </MenuItem>
+                ) : null}
+                <MenuItem
+                  testID="workspace-menu-import-session"
+                  icon="download"
+                  onSelect={() => openImportSessionSheet()}
+                >
+                  {t("newWorkspace.importSession")}
+                </MenuItem>
+                <MenuSeparator />
                 <MenuItem
                   onSelect={() => openUtilityTab("scripts", t("scripts.toggleButton"))}
                 >
@@ -1289,30 +1369,87 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               </Menu>
             </View>
 
-            {/* Right: Open in Editor split control + Toggle Side Pane */}
-            <View class="shrink-0 flex-row items-center gap-1">
-              <Menu
-                testID="workspace-open-editor-btn"
-                trigger={
-                  <View
-                    accessibilityLabel={t("workspaceHeader.openInEditor")}
-                    class="h-7 flex-row items-center gap-1 rounded-md border border-border bg-surface-1 px-2 hover:bg-accent/60"
-                  >
-                    <Icon name="code-2" size="sm" tone="info" />
-                    <Icon name="chevron-down" size="sm" tone="muted-foreground" />
-                  </View>
-                }
+            {/* Right: Open-in-Folder/Editor split button + Commit split button + Toggle Side Pane */}
+            <View class="shrink-0 flex-row items-center gap-1.5">
+              <View
+                testID="workspace-open-split-group"
+                class="h-7 flex-row items-center overflow-hidden rounded-md border border-border bg-surface-1"
               >
-                <MenuItem onSelect={() => openEditorTab(null)}>
-                  {t("shell.workspaceView.openEditor")}
-                </MenuItem>
-                <MenuItem onSelect={() => openTerminalTab()}>
-                  {t("terminal.openTab")}
-                </MenuItem>
-                <MenuItem onSelect={() => openWorkspaceSidePaneTab("files")}>
-                  {t("explorer.title")}
-                </MenuItem>
-              </Menu>
+                <Button
+                  testID="workspace-open-primary-btn"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 rounded-none px-2 hover:bg-accent/60"
+                  accessibilityLabel={t("workspaceHeader.openInEditor")}
+                  onPress={() => openWorkspaceSidePaneTab("files")}
+                >
+                  <Icon name="folder" size="sm" tone="foreground" />
+                </Button>
+                <View class="h-4 w-px bg-border" />
+                <Menu
+                  testID="workspace-open-editor-btn"
+                  trigger={
+                    <View
+                      accessibilityLabel="Choose open target"
+                      class="h-7 w-6 items-center justify-center hover:bg-accent/60"
+                    >
+                      <Icon name="chevron-down" size="sm" tone="muted-foreground" />
+                    </View>
+                  }
+                >
+                  <MenuItem onSelect={() => openWorkspaceSidePaneTab("files")}>
+                    {t("explorer.title")}
+                  </MenuItem>
+                  <MenuItem onSelect={() => openEditorTab(null)}>
+                    {t("shell.workspaceView.openEditor")}
+                  </MenuItem>
+                  <MenuItem onSelect={() => openTerminalTab()}>
+                    {t("terminal.openTab")}
+                  </MenuItem>
+                </Menu>
+              </View>
+
+              <View
+                testID="workspace-git-commit-split-group"
+                class="h-7 flex-row items-center overflow-hidden rounded-md border border-border bg-surface-1"
+              >
+                <Button
+                  testID="workspace-header-commit-btn"
+                  variant="ghost"
+                  size="sm"
+                  class="h-7 gap-1.5 rounded-none px-2.5 text-xs font-medium text-foreground hover:bg-accent/60"
+                  onPress={() => openWorkspaceSidePaneTab("changes")}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="git-branch" size="sm" tone="muted-foreground" />
+                    <Text class="text-xs font-medium text-foreground">
+                      {t("editorPanel.branchSwitcher.commitButton")}
+                    </Text>
+                  </View>
+                </Button>
+                <View class="h-4 w-px bg-border" />
+                <Menu
+                  testID="workspace-header-git-menu-btn"
+                  trigger={
+                    <View
+                      accessibilityLabel="Git actions"
+                      class="h-7 w-6 items-center justify-center hover:bg-accent/60"
+                    >
+                      <Icon name="chevron-down" size="sm" tone="muted-foreground" />
+                    </View>
+                  }
+                >
+                  <MenuItem onSelect={() => openWorkspaceSidePaneTab("changes")}>
+                    {t("editorPanel.branchSwitcher.commitButton")}
+                  </MenuItem>
+                  <MenuItem onSelect={() => openUtilityTab("branches", t("shell.dock.branchesTab"))}>
+                    {t("shell.workspaceView.openBranches")}
+                  </MenuItem>
+                  <MenuItem onSelect={() => openUtilityTab("forge", t("shell.dock.forgeTab"))}>
+                    {t("shell.workspaceView.openForge")}
+                  </MenuItem>
+                </Menu>
+              </View>
 
               <IconButton
                 testID="workspace-toggle-side-pane-btn"
@@ -1411,7 +1548,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                           {renderTabIcon(tab)}
                           <Text
-                            class={`truncate text-xs ${
+                            class={`min-w-0 flex-1 truncate text-xs ${
                               active
                                 ? "font-medium text-foreground"
                                 : "text-muted-foreground"
@@ -1425,6 +1562,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           icon="x"
                           size="sm"
                           variant="ghost"
+                          class="size-5 shrink-0"
                           accessibilityLabel={`${t("shell.dock.closeTab")} ${tab.title}`}
                           onPress={() => closeTab(tab.id)}
                         />

@@ -15,6 +15,7 @@ import {
   Button,
   createRichEditor,
   exitSuggestion,
+  HoverCard,
   Icon,
   IconButton,
   insertMention,
@@ -96,7 +97,30 @@ const EMPTY_RICH_DOC: RichNodeJSON = {
   content: [{ type: "paragraph" }],
 };
 
+let activeComposerFocusCallback: (() => void) | null = null;
+
+/** Focuses whichever composer (`RichComposer` or `NewWorkspaceScreen`) is currently active (`mod+l`). */
+export function focusActiveComposer(): boolean {
+  if (!activeComposerFocusCallback) return false;
+  activeComposerFocusCallback();
+  return true;
+}
+
+/** Registers a composer focus handler while mounted; returns cleanup disposer. */
+export function registerActiveComposerFocus(fn: () => void): () => void {
+  activeComposerFocusCallback = fn;
+  return () => {
+    if (activeComposerFocusCallback === fn) {
+      activeComposerFocusCallback = null;
+    }
+  };
+}
+
 export interface RichComposerHandle {
+  /** Focuses the composer input (`Ctrl+L` / `⌘L`). */
+  focus(): void;
+  /** Replaces the composer text programmatically (e.g. after Rewind). */
+  setText(text: string): void;
   /** Routes pasted text through the exact same long-paste auto-folding rule. */
   pasteText(text: string): boolean;
   /** Validates and uploads a file/image attachment through binary `file-transfer`. */
@@ -151,6 +175,12 @@ export interface RichComposerProps {
   contextInputTokens?: number | null;
   /** Latest session output token count for compact context display. */
   contextOutputTokens?: number | null;
+  /** Maximum context window tokens for circular ring ratio calculation. */
+  contextMaxTokens?: number | null;
+  /** Floating above-composer diff stat pill (`+X -Y`) matching Paseo. */
+  diffStats?: { additions: number; deletions: number; files?: number } | null;
+  /** Opens the Changes panel when clicking the above-composer diff stat pill. */
+  onOpenChanges?: () => void;
   /** Enables Paseo's ultra-clean single-row desktop composer layout inside `WorkspaceScreen`. */
   paseoCompact?: boolean;
   /** Optional initial attachments (e.g. Fork `chat_history` summary chip). */
@@ -418,7 +448,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         key: "slash",
         char: "/",
         allowSpaces: true,
-        startOfLine: true,
+        startOfLine: false,
         captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"],
       }),
       pasteFoldPlugin,
@@ -1089,8 +1119,33 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     props.editorRef?.(ref);
   };
 
+  const focusEditor = () => {
+    try {
+      activeRef?.focus();
+    } catch {
+      // Ignore focus errors when unmounted.
+    }
+  };
+
+  const setDraftTextProgrammatically = (text: string) => {
+    const nextDoc = docFromPlainText(text);
+    if (activeRef) {
+      void activeRef.setDocJson(nextDoc);
+    } else {
+      session.setContent(nextDoc, "json");
+    }
+    draftStore.updateDraft(currentDraftKey, { text, doc: nextDoc });
+    draftTextMirror.set(text);
+    focusEditor();
+  };
+
+  const unregisterComposerFocus = registerActiveComposerFocus(focusEditor);
+  cleanup(() => unregisterComposerFocus());
+
   const bindComposerHandle = () => {
     props.composerHandle?.({
+      focus: focusEditor,
+      setText: setDraftTextProgrammatically,
       pasteText: pasteTextHelper,
       attachFile: attachAndUploadFile,
       addForkHistory: (input) => {
@@ -1578,8 +1633,37 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         );
       }}
 
+      {/* Above-composer floating Diff Stat Pill (+X -Y) matching Paseo */}
+      {() => {
+        const ds = props.diffStats;
+        if (!props.paseoCompact || !ds || (ds.additions === 0 && ds.deletions === 0)) {
+          return null;
+        }
+        return (
+          <View class="flex-row items-center pb-1">
+            <Button
+              testID="composer-diff-stat-pill"
+              variant="outline"
+              size="sm"
+              class="h-6 rounded-full px-2.5"
+              accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
+              onPress={() => props.onOpenChanges?.()}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Text class="font-mono text-[11px] font-medium text-success tabular-nums">
+                  {`+${ds.additions}`}
+                </Text>
+                <Text class="font-mono text-[11px] font-medium text-destructive tabular-nums">
+                  {`-${ds.deletions}`}
+                </Text>
+              </View>
+            </Button>
+          </View>
+        );
+      }}
+
       {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
-      <View class="min-w-0">
+      <View class="min-w-0 flex-row items-start gap-2">
         <View
           class={
             isDesktop()
@@ -1609,6 +1693,14 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             }}
           />
         </View>
+        {props.paseoCompact && isDesktop() ? (
+          <Text
+            testID="composer-focus-hint"
+            class="shrink-0 pt-1 text-[11px] text-muted-foreground/70 tabular-nums"
+          >
+            {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
+          </Text>
+        ) : null}
       </View>
 
       {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
@@ -1634,25 +1726,94 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             refreshing={refreshingCatalogs()}
             onChangeSelection={handleOptionsChange}
             onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
+            onAttachFile={
+              isDesktop()
+                ? () => {
+                    void (async () => {
+                      try {
+                        const desktop = await import("nsh/desktop");
+                        const picked = await desktop.FileDialog.openFile({
+                          title: t("composerDeep.attachFileButton"),
+                        });
+                        const path = Array.isArray(picked) ? picked[0] : picked;
+                        if (typeof path === "string" && path.trim()) {
+                          const fsPromises = await import("fs/promises");
+                          const rawBytes = await fsPromises.readFile(path);
+                          const bytes =
+                            rawBytes instanceof Uint8Array
+                              ? rawBytes
+                              : new Uint8Array(rawBytes);
+                          const name = path.split(/[\\/]/).pop() ?? "file";
+                          await attachAndUploadFile({
+                            name,
+                            mimeType: "application/octet-stream",
+                            bytes,
+                          });
+                        }
+                      } catch (err) {
+                        errorMessage.set(String(err));
+                      }
+                    })();
+                  }
+                : undefined
+            }
             onNotice={(msg) => noticeMessage.set(msg)}
           />
 
           <View class="flex-row flex-wrap items-center gap-1.5">
             {() => {
+              if (!props.paseoCompact) return null;
               const inTok = props.contextInputTokens ?? 0;
-              if (!props.paseoCompact || inTok <= 0) return null;
-              const formatted =
-                inTok >= 1000 ? `${(inTok / 1000).toFixed(1)}k` : `${inTok}`;
+              const outTok = props.contextOutputTokens ?? 0;
+              const used = inTok + outTok;
+              const maxTok = props.contextMaxTokens ?? 200_000;
+              const pct = maxTok > 0 ? Math.min(100, Math.round((used / maxTok) * 100)) : 0;
+              const ringBorderClass =
+                pct >= 90
+                  ? "border-destructive"
+                  : pct >= 70
+                    ? "border-warning"
+                    : used > 0
+                      ? "border-foreground/60"
+                      : "border-muted-foreground/40";
+              const fmt = (n: number) =>
+                n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
               return (
-                <View
-                  testID="composer-context-usage"
-                  class="flex-row items-center gap-1 rounded-full px-1.5 py-0.5"
+                <HoverCard
+                  openDelay={120}
+                  closeDelay={180}
+                  reducedMotion={props.reducedMotion}
+                  testID="composer-context-hovercard"
+                  trigger={
+                    <View
+                      testID="composer-context-usage"
+                      accessibilityLabel={`Context window ${pct}% (${fmt(used)} tokens)`}
+                      class="size-7 items-center justify-center rounded-full hover:bg-accent/60"
+                    >
+                      <View
+                        class={`size-4 items-center justify-center rounded-full border-2 ${ringBorderClass}`}
+                      />
+                    </View>
+                  }
                 >
-                  <Icon name="gauge" size="sm" tone="muted-foreground" />
-                  <Text class="text-[11px] text-muted-foreground tabular-nums">
-                    {formatted}
-                  </Text>
-                </View>
+                  <View class="min-w-44 gap-1.5 p-1">
+                    <Text role="header" class="text-xs font-semibold text-foreground">
+                      Context Window
+                    </Text>
+                    <View class="flex-row items-center justify-between gap-4">
+                      <Text class="text-xs text-muted-foreground">Used</Text>
+                      <Text class="font-mono text-xs font-medium text-foreground tabular-nums">
+                        {`${fmt(used)} / ${fmt(maxTok)} (${pct}%)`}
+                      </Text>
+                    </View>
+                    <View class="flex-row items-center justify-between gap-4">
+                      <Text class="text-xs text-muted-foreground">Input / Output</Text>
+                      <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                        {`${fmt(inTok)} / ${fmt(outTok)}`}
+                      </Text>
+                    </View>
+                  </View>
+                </HoverCard>
               );
             }}
 
