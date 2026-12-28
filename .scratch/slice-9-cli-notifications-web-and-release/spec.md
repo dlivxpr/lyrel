@@ -264,9 +264,9 @@ nsh package --target web
 - 读取、修改、重启或干扰本机 `~/.paseo` 与端口 `6767`。
 - 在单一 `lyrel` 二进制或 Docker 运行镜像中重新引入 Node.js 运行时。
 
-## Closure Summary (Local Integration Branch `feat/slice-9-cli-notifications-web-and-release`, Code HEAD `a5ca2ec`)
+## Closure Summary (Squash-Merged into Local `main` as `7c25ffd`)
 
-- **状态**：全部 11 张票据（`01`–`11`）已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release`（代码验证 HEAD `a5ca2ec`）完成实现、逐票预合并审查与合入、Windows 11 实机浅/深色 × Normal/Reduced Motion 截图目视核验（14 张 PNG，修复 2 项真实缺陷）、双轴 `code-review`（`Standards` ∥ `Spec`，对比 `main` `688c562` → `3e4f92a`）、统一修复提交（`010a22f`，合入 `a5ca2ec`）以及本地 `.scratch/` 结项；未推送远端、未开 PR、未合入 `main`。
+- **状态**：全部 11 张票据（`01`–`11`）已在原集成分支 `feat/slice-9-cli-notifications-web-and-release`（`8226160`，代码验证 HEAD `a5ca2ec`）完成实现、逐票预合并审查与合入、Windows 11 实机浅/深色 × Normal/Reduced Motion 截图目视核验（14 张 PNG，修复 2 项真实缺陷）、双轴 `code-review`（`Standards` ∥ `Spec`，对比 `main` `688c562` → `3e4f92a`）、统一修复提交（`010a22f`，合入 `a5ca2ec`），并已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。
 - **关键提交记录**：
   - `cc51b7d` (`f33ca89`) — Ticket 01：`crates/lyrel-cli` 单一多角色 `lyrel` 二进制、每 Host Ed25519 密钥、`daemon`/5 快捷别名/`onboard`/fail-open `hooks`
   - `38f2b23` (`68a52ea`) — Ticket 02：`agent`（16）+ 11 顶级别名、`workspace`/hidden `worktree`（`2027-01-17`）、`project`/`terminal`/`script`/`clone`/隐式 `<dir>`，补齐 5 个 `AuthorizationService` 门控 Daemon RPC 及自拷贝 `--serve`/`--launch` 快速路径

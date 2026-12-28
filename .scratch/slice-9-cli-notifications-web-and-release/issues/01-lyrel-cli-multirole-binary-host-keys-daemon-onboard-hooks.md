@@ -15,4 +15,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `f33ca89 (merge cc51b7d)`）：完成 crates/lyrel-cli 单一多角色 lyrel 二进制、每 Host 0600 原子密钥存储、全局参数与 0/1/2/3/4/130 退出码、daemon/5 快捷别名/onboard/fail-open hooks 及 9 项黑盒测试。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `f33ca89 (merge cc51b7d)`）：完成 crates/lyrel-cli 单一多角色 lyrel 二进制、每 Host 0600 原子密钥存储、全局参数与 0/1/2/3/4/130 退出码、daemon/5 快捷别名/onboard/fail-open hooks 及 9 项黑盒测试。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

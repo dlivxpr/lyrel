@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `146a0bb (merge 9a07ea7, fix 010a22f)`）：先行登记 DESIGN.md Motion Inventory 行、补齐 nsh.json notifications: true（保持 com.example.lyrel 不变）、交付 PermissionGuidance 与 external-protocol-policy；code-review 对齐 errors.ts pmcp_>=8 正则。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `146a0bb (merge 9a07ea7, fix 010a22f)`）：先行登记 DESIGN.md Motion Inventory 行、补齐 nsh.json notifications: true（保持 com.example.lyrel 不变）、交付 PermissionGuidance 与 external-protocol-policy；code-review 对齐 errors.ts pmcp_>=8 正则。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

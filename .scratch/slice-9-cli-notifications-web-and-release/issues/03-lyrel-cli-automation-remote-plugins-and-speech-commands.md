@@ -15,4 +15,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `a79c981 (merge b886db3, fix 010a22f)`）：完成 schedule/heartbeat(LYREL_AGENT_ID|PASEO_AGENT_ID+归属校验)/provider/usage/host/hub/access/auth/permit/plugin(12)/speech；code-review 修复 extended_rpc.rs 严格 requestId 匹配。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `a79c981 (merge b886db3, fix 010a22f)`）：完成 schedule/heartbeat(LYREL_AGENT_ID|PASEO_AGENT_ID+归属校验)/provider/usage/host/hub/access/auth/permit/plugin(12)/speech；code-review 修复 extended_rpc.rs 严格 requestId 匹配。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

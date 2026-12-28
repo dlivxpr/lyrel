@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `68217f2 (merge 8839147, fix cbfe906 & 010a22f)`）：完成可跳过 3 步 Onboarding 向导、一键双层脱敏诊断中心、Settings about/Changelog 与 nsh/updater 集成；Ticket 11 修复滚动区域裁剪，code-review 补齐 push-tokens.json* 脱敏披露标签。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `68217f2 (merge 8839147, fix cbfe906 & 010a22f)`）：完成可跳过 3 步 Onboarding 向导、一键双层脱敏诊断中心、Settings about/Changelog 与 nsh/updater 集成；Ticket 11 修复滚动区域裁剪，code-review 补齐 push-tokens.json* 脱敏披露标签。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

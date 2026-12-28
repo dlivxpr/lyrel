@@ -18,4 +18,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `14095eb (merge c5db516, fix 010a22f)`）：完成 compute_notification_plan、PRESENCE_THRESHOLD_MS=180_000、Focus 抑制、单在线投递、push-tokens.json 文件守卫、hidePreviews、插件过滤、batch=100、loopback Mock Push 自动吊销与 agent_stream 零门控；code-review 修复仅在投递/入队时记录 notified_finished。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `14095eb (merge c5db516, fix 010a22f)`）：完成 compute_notification_plan、PRESENCE_THRESHOLD_MS=180_000、Focus 抑制、单在线投递、push-tokens.json 文件守卫、hidePreviews、插件过滤、batch=100、loopback Mock Push 自动吊销与 agent_stream 零门控；code-review 修复仅在投递/入队时记录 notified_finished。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

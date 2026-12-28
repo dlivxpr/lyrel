@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `ac53280 (merge 2e7812c, fix cbfe906 & 010a22f)`）：完成 fail-open client_heartbeat、Desktop Notifications/setBadge/可选 Tray、Mobile PushBridge 同步与 fcmDisabled 降级、冷启动等待 Directory 深链守卫与 Web 降级；Ticket 11 修复 ERR_ACCESS_DENIED 状态胶囊同步，code-review 改用 HostApi.sendNotification。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `ac53280 (merge 2e7812c, fix cbfe906 & 010a22f)`）：完成 fail-open client_heartbeat、Desktop Notifications/setBadge/可选 Tray、Mobile PushBridge 同步与 fcmDisabled 降级、冷启动等待 Directory 深链守卫与 Web 降级；Ticket 11 修复 ERR_ACCESS_DENIED 状态胶囊同步，code-review 改用 HostApi.sendNotification。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

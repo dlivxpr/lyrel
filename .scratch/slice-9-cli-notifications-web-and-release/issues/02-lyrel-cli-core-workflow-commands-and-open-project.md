@@ -15,4 +15,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `68a52ea (merge 38f2b23)`）：完成 agent(16)+11 顶级别名、workspace/hidden worktree(2027-01-17)、project/terminal/script/clone 与隐式 <dir>；补齐 5 个 AuthorizationService 门控 Daemon RPC 及自拷贝 --serve/--launch 快速路径，合并时同步将 Ticket 03 11 组命令纳入 KNOWN_TOP_LEVEL_COMMANDS。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `68a52ea (merge 38f2b23)`）：完成 agent(16)+11 顶级别名、workspace/hidden worktree(2027-01-17)、project/terminal/script/clone 与隐式 <dir>；补齐 5 个 AuthorizationService 门控 Daemon RPC 及自拷贝 --serve/--launch 快速路径，合并时同步将 Ticket 03 11 组命令纳入 KNOWN_TOP_LEVEL_COMMANDS。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `fa49d62 (merge 27e99fd, fix 010a22f)`）：完成 diagnostics.request 双层脱敏、build.rs 默认内嵌 Web/--web-dir 覆盖与多阶段非 root 零 Node.js Dockerfile（实测 75.2MB Linux 容器冒烟通过）；code-review 补齐 webmanifest MIME、过滤冗余 .br/.gz 并对齐 .env*/secure-store.json*/id_*/JWT/Cookie 脱敏。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `fa49d62 (merge 27e99fd, fix 010a22f)`）：完成 diagnostics.request 双层脱敏、build.rs 默认内嵌 Web/--web-dir 覆盖与多阶段非 root 零 Node.js Dockerfile（实测 75.2MB Linux 容器冒烟通过）；code-review 补齐 webmanifest MIME、过滤冗余 .br/.gz 并对齐 .env*/secure-store.json*/id_*/JWT/Cookie 脱敏。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `23b5fbb (merge 549f5a7)`）：完成真实 nsh package --target web ↔ lyrel daemon 双模式 13/13 联调、Windows 实包验证（Lyrel.exe+Lyrel-setup.exe，保留 com.example.lyrel）、docs/release/ 文档与 F-Droid 模板、中英文同步 README 与零密钥审计。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `23b5fbb (merge 549f5a7)`）：完成真实 nsh package --target web ↔ lyrel daemon 双模式 13/13 联调、Windows 实包验证（Lyrel.exe+Lyrel-setup.exe，保留 com.example.lyrel）、docs/release/ 文档与 F-Droid 模板、中英文同步 README 与零密钥审计。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

@@ -13,4 +13,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `cbfe906 (merge 3e4f92a, review fix 010a22f / a5ca2ec)`）：10 项强制门禁全部 exit 0（含修复后复跑 nsh test 532/532）、红线审计全绿、Windows 11 实机 14 张 PNG 验收并核销 DESIGN.md；macOS/Linux/iOS/Android/实时 Web 浏览器/真实 APNs/FCM/公网更新器如实标未测。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `cbfe906 (merge 3e4f92a, review fix 010a22f / a5ca2ec)`）：10 项强制门禁全部 exit 0（含修复后复跑 nsh test 532/532）、红线审计全绿、Windows 11 实机 14 张 PNG 验收并核销 DESIGN.md；macOS/Linux/iOS/Android/实时 Web 浏览器/真实 APNs/FCM/公网更新器如实标未测。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

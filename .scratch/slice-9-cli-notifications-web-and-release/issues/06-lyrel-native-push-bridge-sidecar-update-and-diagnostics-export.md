@@ -14,4 +14,4 @@
 
 ## Comments
 
-- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `9aa72c8 (merge 1bf1c6a, fix 010a22f)`）：完成 PushBridge、DesktopDaemon sidecar 更新协同与 DiagnosticsExporter 双层脱敏导出；code-review 暴露 HostApi.sendNotification、对齐 push-tokens.json* 与 pmcp_>=8、修复 Unix 0600 临时文件创建时机。 未推送远端、未开 PR、未合入 `main`。
+- 已在本地集成分支 `feat/slice-9-cli-notifications-web-and-release` 完成并验证（提交 `9aa72c8 (merge 1bf1c6a, fix 010a22f)`）：完成 PushBridge、DesktopDaemon sidecar 更新协同与 DiagnosticsExporter 双层脱敏导出；code-review 暴露 HostApi.sendNotification、对齐 push-tokens.json* 与 pmcp_>=8、修复 Unix 0600 临时文件创建时机。 已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。

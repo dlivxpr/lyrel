@@ -35,3 +35,7 @@ Blocked by: 07, 08, 09, 13, 14, 15, 16, 17, 18, 19, 20, 21
 3. **性能基线与资源预算**：锁定 Terminal（本地回显 p95 `< 16ms`、`5ms` coalescer、`64 KiB` 分片、`10k` 行/`16 MiB` VT、`4 MiB` 背压）、Agent Timeline（`16–32ms` 合并、`>= 60 fps`、`nsh test --trace`、`1,000+` 行平滑滚动、`64/256 KiB` 真实 UTF-8 截断）与存储/连接（`64 MiB` 出站高水位、`100 MiB` 路由帧上限、`128 MiB` `ReplicaCache`、Desktop 冷启动 `< 1.5s`）初始预算，高负载调优在实施期基准中校准。
 4. **视觉、无障碍与跨端 QA 证据标准**：每个 UI 切片须核销 [DESIGN.md](../../../DESIGN.md) Motion Inventory 并采集浅/深色实机截图、通过 NSH Design Guides Finishing Checklist 与无障碍检查；未实测平台必须显式标明未测，严禁以 headless 替代视觉验收；上游 `longbridge/nsh` 实测缺陷按最小复现记入实施期追踪表。
 5. **分支、PR、版本治理与收口交付**：遵循 `AGENTS.md`（并行 feature 分支、单 PR 仅 squash and merge 线性历史、英文代码文档/提交/PR、简体中文 `.scratch/`、中英同步 README、先英后中 Release Notes）；已清空 [map.md](../map.md) `## Not yet specified` 并落盘完整 [spec.md](../spec.md)。
+
+## Comments
+
+- **2026-12-28 — Phase 1（Slice 0–9）全部垂直切片已合入本地 `main`（保持 `resolved`）**：收官切片 [Slice 9 spec](../../slice-9-cli-notifications-web-and-release/spec.md)（11 张票据 `01`–`11` + 双轴 `code-review` 修复轮）已通过本地 squash merge 合入 `main`（提交 `7c25ffd`）；至此 Slice 0–9 全部按线性历史合入本地 `main`。Slice 9 最终全部 10 项双工作区 / `wasm32` / Web 打包门禁 exit `0`（`nsh test` **532/532**），Windows 11 实机浅/深色 × Normal/Reduced Motion 验收已核销 [DESIGN.md](../../../DESIGN.md) 全部 Motion Inventory 行。跨宿主未测项（`macOS`/`Linux`/`iOS`/`Android` 真机打包签名与实机视觉、真实公网 APNs/FCM/Expo/Updater 网关、实时 Web 浏览器视觉及各切片 `upstream-nsh-011-notes.md` 边界）已如实保留披露；未推送远端、未开 PR。
