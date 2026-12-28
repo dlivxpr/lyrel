@@ -918,6 +918,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
     let active = true;
     let subscriptionId: string | null = null;
+    let subscribeInFlight = false;
     let api: HostApi | null = null;
     let stopDiffEvents: (() => void) | null = null;
     try {
@@ -928,9 +929,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         applyDiffStreamEvent(ev);
         activeCompareKey.set(ev.compareKey);
       });
+      subscribeInFlight = true;
       void apiRef
         .diffSubscribe(subInput)
         .then(async (sub) => {
+          subscribeInFlight = false;
           if (!active) {
             try {
               await apiRef.diffUnsubscribe(sub.subscriptionId, wsId);
@@ -954,9 +957,13 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           }
         })
         .catch(() => {
-          // Non-git directory renders clean empty state.
+          subscribeInFlight = false;
+          if (!active) {
+            apiRef.dispose();
+          }
         });
     } catch {
+      subscribeInFlight = false;
       api?.dispose();
     }
     return () => {
@@ -970,14 +977,10 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             .diffUnsubscribe(subToClose, wsId)
             .catch(() => {})
             .finally(() => apiToClose.dispose());
-        } else {
-          // If diffSubscribe is still in flight, its `.then` handles unsubscribe + dispose.
-          queueMicrotask(() => {
-            if (!subscriptionId) {
-              apiToClose.dispose();
-            }
-          });
+        } else if (!subscribeInFlight) {
+          apiToClose.dispose();
         }
+        // When subscribeInFlight is true, `.then`/`.catch` above performs unsubscribe + dispose.
       }
     };
   });

@@ -150,9 +150,19 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     const snap = props.snapshot;
     return snap ? `${snap.revision}:${snap.headSha}:${snap.baseSha}` : "none";
   };
-  const selectedFilePath = linkedSignal<string | null>(() => {
-    void revisionKey();
-    return null;
+  const selectedFilePath = signal<string | null>(null);
+  effect(() => {
+    const snap = props.snapshot;
+    const current = selectedFilePath();
+    if (!current || !snap) return;
+    const stillPresent = snap.files.some((f) => f.path === current);
+    if (!stillPresent) {
+      queueMicrotask(() => {
+        if (selectedFilePath() === current) {
+          selectedFilePath.set(null);
+        }
+      });
+    }
   });
   const stats = signal<DiffStats>({ added: 0, deleted: 0, hunks: 0 });
   const hunkBounds = signal<DiffHunkBounds[]>([]);
