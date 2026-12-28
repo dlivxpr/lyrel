@@ -1,6 +1,7 @@
 import {
   Clipboard,
   cleanup,
+  computed,
   effect,
   keymap,
   openUrl,
@@ -607,12 +608,11 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         const list = await api.listTerminalProfiles();
         if (!disposed) {
           profiles.set(list);
-          if (!selectedProfileId() && list.length > 0) {
-            const preferred =
-              platform.os === "windows"
-                ? list.find((p) => p.id === "powershell")
-                : list.find((p) => p.id === "zsh" || p.id === "bash");
-            selectedProfileId.set((preferred ?? list[0]).id);
+          // Only pre-select a profile when explicitly requested via `initialProfileId`;
+          // otherwise let default terminals launch the daemon's OS default shell (`COMSPEC`/`$SHELL`)
+          // and prevent shell profile args (e.g. PowerShell `-NoLogo`) from leaking onto `autoCreateCommand`.
+          if (props.initialProfileId && list.some((p) => p.id === props.initialProfileId)) {
+            selectedProfileId.set(props.initialProfileId);
           }
         }
       } catch {
@@ -633,8 +633,14 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
             await attachTerminal(match);
             return;
           }
+          if (!disposed) {
+            status.set("error");
+            errorMessage.set(`Terminal ${props.initialTerminalId} is no longer running.`);
+          }
+          return;
         } catch (err) {
           if (!disposed) errorMessage.set(String(err));
+          return;
         }
       }
 
@@ -697,6 +703,13 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   });
 
   const isDesktop = () => platform.desktop;
+
+  const showTerminalViewport = computed(
+    () =>
+      Boolean(activeTerminal()) ||
+      status() === "creating" ||
+      status() === "connecting",
+  );
 
   return (
     <View
@@ -955,41 +968,41 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
         class="min-h-0 flex-1 bg-background p-2"
       >
         {() =>
-          activeTerminal() || status() === "creating" || status() === "connecting" ? (
-            <Terminal
-              ref={(ref) => {
-                termRef = ref;
-                flushPendingWrites();
-              }}
-              testID="terminal-view"
-              class="min-h-0 flex-1"
-              scrollback={10_000}
-              accessibilityLabel={t("terminal.accessibilityLabel")}
-              onData={({ data }) => sendInputBytes(data)}
-              onResize={({ cols, rows }) => {
-                lastCols = Math.max(1, cols);
-                lastRows = Math.max(1, rows);
-                // Passive resize ALWAYS sends `intent: "update"` so it never steals ownership.
-                sendResize(lastRows, lastCols, "update");
-              }}
-              onTitleChange={({ title }) => {
-                const current = activeTerminal();
-                if (current && title && title !== current.title) {
-                  activeTerminal.set({ ...current, title });
-                }
-              }}
-            />
-          ) : (
-            <View class="flex-1 items-center justify-center">
-              <Empty
-                icon="terminal"
-                title={t("terminal.emptyTitle")}
-                description={t("terminal.emptyDesc")}
-                action={
-                  <Button
-                    testID="terminal-empty-create-btn"
-                    variant="primary"
-                    size={isDesktop() ? "sm" : "md"}
+          showTerminalViewport() ? (
+              <Terminal
+                ref={(ref) => {
+                  termRef = ref;
+                  flushPendingWrites();
+                }}
+                testID="terminal-view"
+                class="min-h-0 flex-1"
+                scrollback={10_000}
+                accessibilityLabel={t("terminal.accessibilityLabel")}
+                onData={({ data }) => sendInputBytes(data)}
+                onResize={({ cols, rows }) => {
+                  lastCols = Math.max(1, cols);
+                  lastRows = Math.max(1, rows);
+                  // Passive resize ALWAYS sends `intent: "update"` so it never steals ownership.
+                  sendResize(lastRows, lastCols, "update");
+                }}
+                onTitleChange={({ title }) => {
+                  const current = activeTerminal();
+                  if (current && title && title !== current.title) {
+                    activeTerminal.set({ ...current, title });
+                  }
+                }}
+              />
+            ) : (
+              <View class="flex-1 items-center justify-center">
+                <Empty
+                  icon="terminal"
+                  title={t("terminal.emptyTitle")}
+                  description={t("terminal.emptyDesc")}
+                  action={
+                    <Button
+                      testID="terminal-empty-create-btn"
+                      variant="primary"
+                      size={isDesktop() ? "sm" : "md"}
                     onPress={() => void createAndAttachTerminal(selectedProfileId())}
                   >
                     {t("terminal.createAction")}

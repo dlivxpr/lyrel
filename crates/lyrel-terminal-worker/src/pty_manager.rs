@@ -221,8 +221,9 @@ impl PtyManager {
         for arg in &params.args {
             cmd.arg(arg);
         }
-        if let Some(ref cwd) = params.cwd {
-            cmd.cwd(normalize_verbatim_prefix(cwd));
+        let normalized_cwd = params.cwd.as_deref().map(normalize_verbatim_prefix);
+        if let Some(ref cwd) = normalized_cwd {
+            cmd.cwd(cwd);
         }
         for (key, value) in &params.env {
             cmd.env(key, value);
@@ -261,7 +262,7 @@ impl PtyManager {
             title: Mutex::new(title),
             pid,
             dims: Mutex::new((cols, rows)),
-            cwd: params.cwd,
+            cwd: normalized_cwd,
             created_at: now_iso8601(),
             alive: AtomicBool::new(true),
             exit_code: Mutex::new(None),

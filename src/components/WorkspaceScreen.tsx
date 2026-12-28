@@ -1051,6 +1051,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             cwd={ws.cwd}
             initialTerminalId={tab.terminalId}
             initialProfileId={tab.profileId}
+            autoCreate={!tab.terminalId}
             autoCreateCommand={tab.autoCreateCommand}
             autoCreateArgs={tab.autoCreateArgs ? [...tab.autoCreateArgs] : undefined}
             onTerminalAttached={(term) =>

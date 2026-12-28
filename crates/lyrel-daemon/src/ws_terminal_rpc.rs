@@ -39,12 +39,29 @@ struct ListFilter {
 }
 
 impl ListFilter {
+    fn normalize_cwd(raw: &str) -> &str {
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            rest
+        } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            rest
+        } else {
+            raw
+        }
+    }
+
     fn matches(&self, cwd: Option<&str>, workspace_id: Option<&str>) -> bool {
-        self.cwd.as_deref().is_none_or(|c| cwd == Some(c))
-            && self
-                .workspace_id
-                .as_deref()
-                .is_none_or(|ws| workspace_id == Some(ws))
+        self.cwd.as_deref().is_none_or(|c| {
+            cwd.is_some_and(|actual| {
+                if cfg!(windows) {
+                    Self::normalize_cwd(actual).eq_ignore_ascii_case(Self::normalize_cwd(c))
+                } else {
+                    actual == c
+                }
+            })
+        }) && self
+            .workspace_id
+            .as_deref()
+            .is_none_or(|ws| workspace_id == Some(ws))
     }
 }
 
