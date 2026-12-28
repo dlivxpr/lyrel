@@ -22,6 +22,12 @@ import {
   type TextViewMath,
   type TextViewRange,
 } from "../ui";
+import {
+  applyPluginTimelineTransformers,
+  hasAnyPluginCodeBlockRenderer,
+  PluginCodeBlock,
+  TimelinePluginCard,
+} from "../plugins";
 import { TurnFooterBar } from "./TimelineCards";
 import {
   buildTimelineDisplayEntries,
@@ -145,16 +151,17 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
 
   cleanup(() => detachPreviewOverlay());
 
-  const displayEntries = computed<TimelineDisplayEntry[]>(() =>
-    props.groupToolCalls === false
-      ? props.items.map((item): TimelineDisplayEntry => ({ kind: "item", id: item.id, item }))
+  const displayEntries = computed<TimelineDisplayEntry[]>(() => {
+    const transformedItems = applyPluginTimelineTransformers(props.items);
+    return props.groupToolCalls === false
+      ? transformedItems.map((item): TimelineDisplayEntry => ({ kind: "item", id: item.id, item }))
       : buildTimelineDisplayEntries(
-          props.items,
+          transformedItems,
           props.isRunning,
           props.activeTurnId,
           props.showTurnFooters ?? true,
-        ),
-  );
+        );
+  });
 
   effect(() => {
     props.onDisplayEntriesChange?.(displayEntries());
@@ -469,7 +476,17 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     }
                     codeBlockActions={[{ id: "copy", label: t("timeline.copyCode") }]}
                     renderImage={renderSafeImage}
-                    renderCodeBlock={props.renderCodeBlock}
+                    renderCodeBlock={
+                      props.renderCodeBlock || hasAnyPluginCodeBlockRenderer()
+                        ? (value) => (
+                            <PluginCodeBlock
+                              value={value}
+                              phase={entry.streaming ? "streaming" : "complete"}
+                              fallback={props.renderCodeBlock}
+                            />
+                          )
+                        : undefined
+                    }
                     renderMath={props.renderMath}
                     renderCustom={props.renderCustom}
                     onLinkPress={(e) => handleLinkPress(e.url)}
@@ -554,16 +571,23 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             );
           }
 
+          if (entry.itemType === "plugin") {
+            return (
+              <TimelinePluginCard
+                itemId={entry.id}
+                payload={entry.item}
+              />
+            );
+          }
+
           return (
             <Surface variant="muted" class="px-3 py-1.5">
               <Text class="text-xs text-muted-foreground">
                 {entry.itemType === "compaction"
                   ? t("timeline.compactionTitle")
-                  : entry.itemType === "plugin"
-                    ? t("timeline.pluginCardTitle")
-                    : entry.itemType === "provider_switch"
-                      ? t("timeline.providerSwitchTitle")
-                      : entry.itemType}
+                  : entry.itemType === "provider_switch"
+                    ? t("timeline.providerSwitchTitle")
+                    : entry.itemType}
               </Text>
             </Surface>
           );

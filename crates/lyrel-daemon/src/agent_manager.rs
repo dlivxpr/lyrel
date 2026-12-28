@@ -32,8 +32,12 @@ use crate::agent_types::{
 use crate::database::{DaemonDatabase, DatabaseError};
 use crate::directory_sync::{BackgroundVisibility, DirectorySyncService, SyncCollectionService};
 use crate::heartbeat::HeartbeatStore;
+use crate::plugins::hooks::{
+    PluginHookDispatcher, PluginHookError, ensure_provider_supports_launch_wrap,
+};
 use crate::provider_snapshots::ProviderSnapshotManager;
 use crate::tool_catalog::{ToolCatalogTokenRegistry, ToolFilter};
+use lyrel_plugin_sdk::hooks::PluginHookName;
 
 /// Default `resumeOnStartup` setting (`false`).
 pub const DEFAULT_RESUME_ON_STARTUP: bool = false;
@@ -222,10 +226,12 @@ pub enum AgentManagerError {
     Database(#[from] DatabaseError),
     #[error("Agent serialization error: {0}")]
     Serialization(String),
+    #[error(transparent)]
+    Hook(#[from] PluginHookError),
 }
 
 impl AgentManagerError {
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::NotFound(_) => "agent_not_found",
             Self::Provider(e) => e.code(),
@@ -234,6 +240,7 @@ impl AgentManagerError {
             Self::Queue(e) => e.code(),
             Self::Database(_) => "agent_database_error",
             Self::Serialization(_) => "agent_serialization_error",
+            Self::Hook(e) => e.code(),
         }
     }
 }
@@ -283,6 +290,7 @@ pub struct AgentManager {
     pending_permissions: Arc<Mutex<HashMap<String, HashMap<String, PermissionRequest>>>>,
     mcp_tokens: Arc<ToolCatalogTokenRegistry>,
     mcp_endpoint_url: Mutex<Option<String>>,
+    plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
     next_run_id: Mutex<u64>,
     events_tx: broadcast::Sender<AgentManagerEvent>,
 }
@@ -351,9 +359,22 @@ impl AgentManager {
             pending_permissions: Arc::new(Mutex::new(HashMap::new())),
             mcp_tokens: Arc::new(ToolCatalogTokenRegistry::new()),
             mcp_endpoint_url: Mutex::new(None),
+            plugin_hooks: std::sync::RwLock::new(None),
             next_run_id: Mutex::new(1),
             events_tx,
         })
+    }
+
+    /// Attaches the plugin lifecycle hook dispatcher for `agent.*` hooks.
+    pub fn set_plugin_hooks(&self, hooks: Arc<PluginHookDispatcher>) {
+        *self.plugin_hooks.write().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+    }
+
+    fn plugin_hooks(&self) -> Option<Arc<PluginHookDispatcher>> {
+        self.plugin_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Exposes the per-agent MCP token registry shared with `/_internal/mcp/agents`.
@@ -502,6 +523,18 @@ impl AgentManager {
 
         // Mark agent running optimistically and spawn turn driver outside the foreground lane.
         self.update_status(agent_id, AgentStatus::Running)?;
+        let hooks_for_turn = self.plugin_hooks();
+        if let Some(ref hooks) = hooks_for_turn {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AgentTurnBefore,
+                json!({
+                    "agentId": agent_id,
+                    "turnId": turn_id_hint,
+                    "runId": run_id,
+                    "text": prompt.text,
+                }),
+            );
+        }
         let this = Arc::clone(self);
         let aid = agent_id.to_owned();
         let prompt_for_task = prompt.clone();
@@ -544,12 +577,33 @@ impl AgentManager {
             }
             match res {
                 Ok(run) => {
+                    if let Some(ref hooks) = hooks_for_turn {
+                        hooks.emit_fire_and_forget(
+                            PluginHookName::AgentTurnAfter,
+                            json!({
+                                "agentId": aid,
+                                "turnId": run.turn_id,
+                                "status": run.status.as_str(),
+                                "interrupted": run.interrupted,
+                            }),
+                        );
+                    }
                     let _ = this.update_status(&aid, run.status);
                     if !run.interrupted && run.status == AgentStatus::Idle {
                         let _ = this.drain_next_if_idle(&aid).await;
                     }
                 }
                 Err(err) => {
+                    if let Some(ref hooks) = hooks_for_turn {
+                        hooks.emit_fire_and_forget(
+                            PluginHookName::AgentTurnAfter,
+                            json!({
+                                "agentId": aid,
+                                "status": "error",
+                                "error": err.to_string(),
+                            }),
+                        );
+                    }
                     let _ = this.timeline.append(
                         &TimelineScope::root(&aid),
                         TimelineAppendInput {
@@ -595,6 +649,25 @@ impl AgentManager {
         let id = input
             .id
             .unwrap_or_else(|| format!("agt_{}", Uuid::new_v4().simple()));
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks
+                .run_blocking(
+                    PluginHookName::AgentCreateBefore,
+                    json!({
+                        "agentId": id,
+                        "provider": input.provider,
+                        "cwd": input.cwd,
+                        "workspaceId": input.workspace_id,
+                        "title": input.title,
+                        "model": input.model,
+                        "mode": input.mode,
+                        "background": input.background,
+                        "internal": input.internal,
+                    }),
+                    None,
+                )
+                .await?;
+        }
         let now = now_iso();
         let record = AgentRecord {
             id: id.clone(),
@@ -643,6 +716,18 @@ impl AgentManager {
             .await?;
 
         self.sync_agent_directory_entry(&created);
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AgentCreateAfter,
+                json!({
+                    "agentId": created.id,
+                    "provider": created.provider,
+                    "cwd": created.cwd,
+                    "workspaceId": created.workspace_id,
+                    "title": created.title,
+                }),
+            );
+        }
         Ok(created)
     }
 
@@ -734,6 +819,22 @@ impl AgentManager {
                 code: "session_closed",
                 message: "Agent session is closed".to_owned(),
             }));
+        }
+
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks
+                .run_blocking(
+                    PluginHookName::AgentMessageBefore,
+                    json!({
+                        "agentId": agent_id,
+                        "provider": record.provider,
+                        "text": prompt.text,
+                        "urgency": urgency,
+                        "clientMessageId": prompt.client_message_id,
+                    }),
+                    None,
+                )
+                .await?;
         }
 
         // Handle out-of-band slash commands without starting a turn.
@@ -870,7 +971,35 @@ impl AgentManager {
         let Some(session) = session_opt else {
             return Err(AgentManagerError::NotFound(agent_id.to_owned()));
         };
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks
+                .run_blocking(
+                    PluginHookName::AgentPermissionBefore,
+                    json!({
+                        "agentId": agent_id,
+                        "permissionId": response.permission_id,
+                        "optionId": response.option_id,
+                        "cancelled": response.cancelled,
+                    }),
+                    None,
+                )
+                .await?;
+        }
+        let permission_id = response.permission_id.clone();
+        let option_id = response.option_id.clone();
+        let cancelled = response.cancelled;
         session.respond_permission(response).await?;
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AgentPermissionAfter,
+                json!({
+                    "agentId": agent_id,
+                    "permissionId": permission_id,
+                    "optionId": option_id,
+                    "cancelled": cancelled,
+                }),
+            );
+        }
         Ok(())
     }
 
@@ -1101,6 +1230,16 @@ impl AgentManager {
             self.emit(AgentManagerEvent::AgentUpdated {
                 agent: Box::new(record.clone()),
             });
+            if let Some(hooks) = self.plugin_hooks() {
+                hooks.emit_fire_and_forget(
+                    PluginHookName::AgentArchiveAfter,
+                    json!({
+                        "agentId": record.id,
+                        "provider": record.provider,
+                        "workspaceId": record.workspace_id,
+                    }),
+                );
+            }
             Ok(record)
         })
         .await
@@ -1143,6 +1282,14 @@ impl AgentManager {
                     agent_id: agent_id.to_owned(),
                     status: AgentStatus::Closed,
                 });
+            }
+            if let Some(hooks) = self.plugin_hooks() {
+                hooks.emit_fire_and_forget(
+                    PluginHookName::AgentCloseAfter,
+                    json!({
+                        "agentId": agent_id,
+                    }),
+                );
             }
             Ok(())
         })
@@ -1479,6 +1626,36 @@ impl AgentManager {
                 )
             })
         };
+        let base_wrap = provider.launch_wrap();
+        let (launch_wrap, open_patch) = if let Some(hooks) = self.plugin_hooks() {
+            let outcome = hooks
+                .run_blocking(
+                    PluginHookName::AgentOpenBefore,
+                    json!({
+                        "agentId": record.id,
+                        "provider": record.provider,
+                        "cwd": record.cwd,
+                        "workspaceId": record.workspace_id,
+                        "model": record.model,
+                        "mode": record.mode,
+                        "resuming": handle.is_some(),
+                    }),
+                    base_wrap,
+                )
+                .await?;
+            ensure_provider_supports_launch_wrap(
+                provider.provider_id(),
+                provider.capabilities().supports_launch_wrap,
+                &outcome.wrap,
+            )?;
+            let has_patch = !outcome.open_patch.env.is_empty()
+                || !outcome.open_patch.tools.is_empty()
+                || !outcome.open_patch.mcp_servers.is_empty()
+                || outcome.open_patch.append_system_prompt.is_some();
+            (outcome.wrap, has_patch.then_some(outcome.open_patch))
+        } else {
+            (base_wrap, None)
+        };
         let config = AgentSessionConfig {
             agent_id: record.id.clone(),
             provider: record.provider.clone(),
@@ -1490,9 +1667,10 @@ impl AgentManager {
             tool_policy: record.tool_policy.clone(),
             background: record.background,
             internal: record.internal,
-            launch_wrap: provider.launch_wrap(),
+            launch_wrap,
             credentials_dir: provider.credentials_dir().map(ToOwned::to_owned),
             mcp_endpoint,
+            open_patch,
         };
         let session = match handle {
             Some(h) => provider.resume_session(h, config).await?,

@@ -55,9 +55,19 @@ import {
   DEFAULT_CLIENT_COMMANDS,
   mergeSlashCommands,
   parseDirectorySuggestionsResponse,
+  type ClientSlashCommand,
   type DirectorySuggestionEntry,
   type MergedSlashCommand,
 } from "./suggestions";
+import {
+  AttachmentSourcesPluginList,
+  ComposerPluginSlotsBar,
+  createControlledComposerDraftHandle,
+  listPluginAttachmentSources,
+  listPluginMarkdownMatchers,
+  listPluginSlashCommands,
+  matchPluginMarkdownText,
+} from "../plugins";
 import { HeartbeatPill, type HeartbeatDraftInput } from "./HeartbeatPill";
 import { QueueTrack } from "./QueueTrack";
 import { SubagentsTrack } from "./SubagentsTrack";
@@ -529,7 +539,19 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const refreshSlashItems = (query: string) => {
     const activeCat = findProviderCatalog(catalogs(), options().provider);
     const providerCmds = activeCat?.slashCommands ?? [];
-    const merged = mergeSlashCommands(providerCmds, DEFAULT_CLIENT_COMMANDS, query);
+    const scope = props.agentId ? "agent" : "workspace";
+    const pluginCmds: ClientSlashCommand[] = listPluginSlashCommands(scope).map((cmd) => ({
+      id: `plugin:${cmd.pluginId}:${cmd.id}`,
+      name: cmd.name,
+      description: cmd.description,
+      insertText: cmd.argumentHint ? `/${cmd.name} ${cmd.argumentHint}` : `/${cmd.name}`,
+      immediate: Boolean(cmd.immediate),
+    }));
+    const merged = mergeSlashCommands(
+      providerCmds,
+      [...DEFAULT_CLIENT_COMMANDS, ...pluginCmds],
+      query,
+    );
     slashItems.set(merged);
     slashIndex.set(0);
     session.run(setSuggestionOpen(merged.length > 0, "slash"));
@@ -1090,6 +1112,28 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     });
   });
 
+  const draftTextMirror = signal("");
+
+  const pluginDraftHandle = createControlledComposerDraftHandle({
+    get text() {
+      return draftTextMirror();
+    },
+    onChange: (snap) => {
+      draftTextMirror.set(snap.text);
+      const nextDoc: RichNodeJSON = {
+        type: "doc",
+        content: snap.text
+          ? [{ type: "paragraph", content: [{ type: "text", text: snap.text }] }]
+          : [{ type: "paragraph" }],
+      };
+      if (activeRef) {
+        void activeRef.setDocJson(nextDoc);
+      } else {
+        session.setContent(nextDoc, "json");
+      }
+    },
+  });
+
   return (
     <View canDrop={() => true} onDrop={handleDrop}>
       <Surface
@@ -1097,6 +1141,10 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         variant="card"
         class="gap-2 border-t border-border bg-card p-3"
       >
+      <ComposerPluginSlotsBar
+        draft={pluginDraftHandle}
+        disabled={!props.connected || sending()}
+      />
       {/* Floating compact Track pills: Subagents (Background hidden), Tasks, and in-session Heartbeat */}
       <View
         testID="composer-tracks-pills-row"
@@ -1393,6 +1441,51 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         onRemove={removeAttachment}
       />
 
+      {() => {
+        if (listPluginAttachmentSources().length === 0) return null;
+        return (
+          <AttachmentSourcesPluginList
+            disabled={!props.connected || sending()}
+            onAttach={(attachment) => {
+              const chip: ComposerAttachment = {
+                id: `patt_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+                kind: attachment.content !== undefined ? "text_snippet" : "file",
+                label: attachment.label,
+                mimeType: attachment.mimeType,
+                sizeBytes: attachment.sizeBytes,
+                status: "ready",
+                content: attachment.content,
+                metadata: attachment.metadata,
+              };
+              const next = [...attachments(), chip];
+              attachments.set(next);
+              draftStore.setAttachments(currentDraftKey, next);
+            }}
+          />
+        );
+      }}
+
+      {() => {
+        const text = draftTextMirror();
+        if (!text || listPluginMarkdownMatchers().length === 0) return null;
+        const matches = matchPluginMarkdownText(text);
+        if (matches.length === 0) return null;
+        return (
+          <View
+            testID="composer-plugin-markdown-matches"
+            class="flex-row flex-wrap items-center gap-1.5"
+          >
+            {matches.map((m) => {
+              try {
+                return m.render(m);
+              } catch {
+                return null;
+              }
+            })}
+          </View>
+        );
+      }}
+
       {/* RichEditor input + Stop / Send actions */}
       <View class="flex-row items-end gap-2">
         <View
@@ -1413,6 +1506,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             autoCapitalize="sentences"
             onPasteFiles={handlePasteFiles}
             onChange={() => {
+              try {
+                draftTextMirror.set(session.getText());
+              } catch {
+                // Keep existing mirror if editor state is mid-transition.
+              }
               if (errorMessage()) {
                 errorMessage.set(null);
               }

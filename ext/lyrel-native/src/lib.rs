@@ -19,6 +19,8 @@ pub mod git_fixture;
 pub mod host_runtime;
 pub mod keep_awake;
 pub mod keepalive;
+pub mod plugin_bridge;
+pub mod plugin_bundle_cache;
 pub mod protocol_dto;
 pub mod qr_codec;
 pub mod qr_scanner;
@@ -30,6 +32,7 @@ pub mod slice4_dto;
 pub mod slice5_dto;
 pub mod slice6_dto;
 pub mod slice7_dto;
+pub mod slice8_dto;
 pub mod ssh_tunnel;
 pub mod svg_sanitize;
 pub mod terminal_bridge;
@@ -56,6 +59,7 @@ pub use host_runtime::{
     ResumeProbeResultDto, RuntimeEventDto, UpdateHostInputDto,
 };
 pub use keep_awake::KeepAwake;
+pub use plugin_bundle_cache::PluginBundleCache;
 pub use protocol_dto::{
     CloseCodeInfoDto, NegotiatedCapabilitiesDto, ProtocolContract, ProtocolHelloRejectionMode,
     ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
@@ -123,7 +127,27 @@ pub use slice7_dto::{
     SpeechConfigDto, SpeechConfigPatchInputDto, VoiceCapabilitiesDto, VoiceModeResultDto,
     VoiceSessionStateDto, VoiceSpeechEventDto,
 };
-pub use svg_sanitize::SvgIcon;
+pub use slice8_dto::{
+    AuthenticationAttemptDto, AuthenticationAttemptUpdateDto, AuthenticationCancelResultDto,
+    AuthenticationDisconnectResultDto, AuthenticationInputDto, AuthenticationInputResultDto,
+    AuthenticationListSourcesResultDto, AuthenticationMethodDto,
+    AuthenticationObserveAttemptResultDto, AuthenticationPromptDto, AuthenticationRevokeResultDto,
+    AuthenticationSourceDto, AuthenticationSourcesUpdateDto, AuthenticationStartInputDto,
+    AuthenticationStartResultDto, AuthenticationWireErrorDto, PluginActionResultDto,
+    PluginBundleCacheEntryDto, PluginCatalogEntryDto, PluginCatalogGetResultDto,
+    PluginClientBundleRefDto, PluginDirectoryInspectResultDto, PluginDirectoryInspectionDto,
+    PluginDirectoryInstallInputDto, PluginListResultDto, PluginLogEntryDto, PluginLogsGetResultDto,
+    PluginNotificationDto, PluginRegistryDetailDto, PluginRegistryGetResultDto,
+    PluginRegistryItemDto, PluginRegistryListResultDto, PluginRegistrySummaryDto,
+    PluginRemoveResultDto, PluginRpcClosedDto, PluginRpcEventDto, PluginRpcInvokeInputDto,
+    PluginRpcInvokeResultDto, PluginRpcSubscribeResultDto, PluginSetRequiredResultDto,
+    PluginSourceInstallInputDto, PluginSourceStatusDto, PluginSourceStatusResultDto,
+    PluginSourceUpdateApplyInputDto, PluginSourceUpdateApplyResultDto,
+    PluginSourceUpdatePreviewInputDto, PluginSourceUpdatePreviewResultDto,
+    PluginSourceUpdateResultDto, PluginSummaryDto, PluginSvgValidationResultDto,
+    PluginUpdateOutcomeDto, PluginUpdateProposalDto, PluginWireErrorDto,
+};
+pub use svg_sanitize::{PluginSvgCache, SvgIcon};
 pub use terminal_bridge::{
     CreateTerminalInputDto, TerminalActivityDto, TerminalInfoDto, TerminalProfileDto,
     TerminalResizeIntentKind, TerminalStreamEventDto, TerminalSubscribeResultDto,
@@ -150,6 +174,8 @@ fn native(registry: &mut Registry) {
         .module::<QrCodec>()
         .module::<QrScanner>()
         .module::<SvgIcon>()
+        .module::<PluginSvgCache>()
+        .module::<PluginBundleCache>()
         .module::<HostRuntime>()
         .module::<DesktopDaemon>()
         .module::<SecureStore>()

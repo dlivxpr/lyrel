@@ -8,8 +8,7 @@ use lyrel_daemon::owned_subscriptions::{
 };
 use lyrel_protocol::capabilities::SubscriptionOwnership;
 use lyrel_protocol::session::SessionOutboundMessage;
-use lyrel_protocol::session::plugins::PluginsOutbound;
-use serde_json::json;
+use lyrel_protocol::session::plugins::{PluginRpcClosedPayload, PluginsOutbound};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -244,10 +243,12 @@ async fn permission_revocation_emits_close_notification_via_terminal_bypass() {
 
     let revoked_count = delivery.release_disallowed(Some("plugin-rpc"), |owner| {
         let close_msg = SessionOutboundMessage::Plugins(Box::new(PluginsOutbound::RpcClosed {
-            payload: json!({
-                "subscriptionId": owner.response_id,
-                "reason": "permission_revoked",
-            }),
+            payload: PluginRpcClosedPayload {
+                subscription_id: owner.response_id.to_owned(),
+                reason: Some("permission_revoked".to_owned()),
+                code: None,
+                message: None,
+            },
         }));
         let bypass_proof = owner.issue_terminal_bypass_proof();
         assert!(
@@ -270,7 +271,7 @@ async fn permission_revocation_emits_close_notification_via_terminal_bypass() {
     assert_eq!(sent[0].1.wire_type(), "plugin.rpc.closed");
     if let SessionOutboundMessage::Plugins(inner) = &sent[0].1 {
         if let PluginsOutbound::RpcClosed { payload } = inner.as_ref() {
-            assert_eq!(payload["subscriptionId"], sub_id);
+            assert_eq!(payload.subscription_id, sub_id);
         } else {
             panic!("expected RpcClosed");
         }

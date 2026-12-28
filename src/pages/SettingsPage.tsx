@@ -2,7 +2,7 @@ import { colorScheme, locale, Scroll, setColorScheme, signal, Text, View, type J
 import { setLocale, t } from "nsh/i18n";
 import { HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
-import { isMultiWindowSupported, navigate, parseDeepLink } from "../router";
+import { currentRoute, isMultiWindowSupported, navigate, parseDeepLink } from "../router";
 import {
   hostsMirror,
   refreshDirectoryMirror,
@@ -15,6 +15,7 @@ import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
+import { PluginsSettingsSection } from "../plugins/ui";
 import {
   Button,
   Field,
@@ -279,6 +280,15 @@ export function SettingsPage(): JSX.Element {
         <UsageSettingsSection />
 
         <SpeechSettingsSection />
+
+        <PluginsSettingsSection
+          initialTab={(() => {
+            const route = currentRoute();
+            return route.kind === "settings" && route.section === "plugins-directory"
+              ? "directory"
+              : "manage";
+          })()}
+        />
 
         <BrowserDataSettingsSection />
 

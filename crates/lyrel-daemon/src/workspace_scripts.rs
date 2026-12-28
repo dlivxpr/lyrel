@@ -29,9 +29,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::managed_processes::ManagedProcessLedger;
+use crate::plugins::hooks::PluginHookDispatcher;
 use crate::project_config::{read_project_config, resolve_active_config_file, split_command_argv};
 use crate::tunnels::{TunnelError, TunnelManager};
 use crate::workspaces::{WorkspaceRecord, WorkspaceRegistry};
+use lyrel_plugin_sdk::hooks::PluginHookName;
 
 /// Production default health poll interval (`3_000ms`).
 pub const DEFAULT_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(3_000);
@@ -119,11 +121,19 @@ pub enum ScriptError {
     /// Underlying tunnel provider error.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
+    /// Blocked or failed `command.run.before` lifecycle hook / `launchWrap` validation.
+    #[error("{code}: {message}")]
+    Hook {
+        /// Stable machine-readable error code.
+        code: String,
+        /// Human-readable diagnostic message.
+        message: String,
+    },
 }
 
 impl ScriptError {
     /// Stable snake_case error code surfaced in RPC errors.
-    pub const fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::WorkspaceNotFound(_) => "workspace_not_found",
             Self::ScriptNotFound(_) => "script_not_found",
@@ -135,6 +145,7 @@ impl ScriptError {
             Self::PortAllocationFailed(_) => "port_allocation_failed",
             Self::SpawnFailed(_) => "script_spawn_failed",
             Self::Tunnel(err) => err.code(),
+            Self::Hook { code, .. } => code.as_str(),
         }
     }
 }
@@ -291,6 +302,7 @@ pub struct WorkspaceScriptManager {
     events_tx: broadcast::Sender<ScriptStatusUpdatePayload>,
     shutdown: CancellationToken,
     monitors_started: AtomicBool,
+    plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
 }
 
 impl WorkspaceScriptManager {
@@ -314,7 +326,20 @@ impl WorkspaceScriptManager {
             events_tx,
             shutdown: CancellationToken::new(),
             monitors_started: AtomicBool::new(false),
+            plugin_hooks: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Attaches the plugin lifecycle hook dispatcher for `command.run.before`.
+    pub fn set_plugin_hooks(&self, hooks: Arc<PluginHookDispatcher>) {
+        *self.plugin_hooks.write().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+    }
+
+    fn plugin_hooks(&self) -> Option<Arc<PluginHookDispatcher>> {
+        self.plugin_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Returns the configured [`HealthMonitorConfig`].
@@ -491,12 +516,50 @@ impl WorkspaceScriptManager {
             )));
         };
 
-        let mut std_cmd = self.ledger.build_command(program, args);
+        let (final_program, final_args, hook_env) = if let Some(hooks) = self.plugin_hooks() {
+            let outcome = hooks
+                .run_blocking(
+                    PluginHookName::CommandRunBefore,
+                    serde_json::json!({
+                        "workspaceId": workspace_id,
+                        "scriptName": script_name,
+                        "command": program,
+                        "args": args,
+                        "cwd": loaded.cwd,
+                    }),
+                    None,
+                )
+                .await
+                .map_err(|err| {
+                    self.release_port_if_owned(&key);
+                    ScriptError::Hook {
+                        code: err.code,
+                        message: err.message,
+                    }
+                })?;
+            if let Some(wrap) = outcome.wrap {
+                let mut wrapped_args = wrap.args;
+                wrapped_args.push(program.clone());
+                wrapped_args.extend(args.iter().cloned());
+                (wrap.program, wrapped_args, outcome.open_patch.env)
+            } else {
+                (program.clone(), args.to_vec(), outcome.open_patch.env)
+            }
+        } else {
+            (
+                program.clone(),
+                args.to_vec(),
+                std::collections::BTreeMap::new(),
+            )
+        };
+
+        let mut std_cmd = self.ledger.build_command(&final_program, &final_args);
         std_cmd
             .current_dir(&loaded.cwd)
             .env("LYREL_WORKSPACE_ID", workspace_id)
             .env("LYREL_WORKTREE_PATH", &loaded.cwd)
             .env("LYREL_SCRIPT_NAME", script_name)
+            .envs(hook_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

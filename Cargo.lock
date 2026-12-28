@@ -1026,6 +1026,7 @@ dependencies = [
  "httpdate",
  "libc",
  "lyrel-crypto",
+ "lyrel-plugin-sdk",
  "lyrel-protocol",
  "lyrel-terminal-worker",
  "lyrel-workflows",
@@ -1045,6 +1046,16 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lyrel-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "lyrel-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

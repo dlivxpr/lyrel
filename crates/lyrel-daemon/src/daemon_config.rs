@@ -78,6 +78,13 @@ impl DaemonConfigStore {
         browser_tools_enabled_in_value(&guard)
     }
 
+    /// Returns the effective host-wide third-party **Plugin** trust gate (`pluginsEnabled` /
+    /// `daemon.pluginsEnabled`), defaulting to `false` (fail-closed).
+    pub fn plugins_enabled(&self) -> bool {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        plugins_enabled_in_value(&guard)
+    }
+
     /// Deep-merges `patch` into the current configuration, writes atomically to `lyrel.json`,
     /// and notifies subscribers. Preserves unknown sibling keys.
     pub fn apply_patch(&self, patch: &Value) -> Result<Value, DaemonConfigError> {
@@ -184,4 +191,18 @@ fn browser_tools_enabled_in_value(value: &Value) -> bool {
         return enabled;
     }
     true
+}
+
+fn plugins_enabled_in_value(value: &Value) -> bool {
+    if let Some(enabled) = value.get("pluginsEnabled").and_then(Value::as_bool) {
+        return enabled;
+    }
+    if let Some(enabled) = value
+        .get("daemon")
+        .and_then(|d| d.get("pluginsEnabled"))
+        .and_then(Value::as_bool)
+    {
+        return enabled;
+    }
+    false
 }

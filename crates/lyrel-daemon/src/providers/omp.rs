@@ -407,6 +407,7 @@ impl OmpProvider {
             supports_rewind_both: false,
             supports_steer: true,
             per_task_stop_affordance: false,
+            supports_launch_wrap: true,
         }
     }
 

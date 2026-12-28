@@ -141,6 +141,9 @@ pub struct WorkspaceRecord {
     /// Set to `true` when archiving preserved a managed directory/worktree on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory_left_behind: Option<bool>,
+    /// Owning plugin identifier when this workspace's worktree was created by a plugin `WorktreeManager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_manager_plugin_id: Option<String>,
     /// Optional recovery snapshot allowing `workspace.recovery.*` and `workspace.archive.undo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<WorkspaceRecoveryMeta>,
@@ -265,6 +268,7 @@ impl WorkspaceRegistry {
             branch: None,
             base_ref: None,
             directory_left_behind: None,
+            worktree_manager_plugin_id: None,
             recovery: None,
         };
         self.insert_record(rec)

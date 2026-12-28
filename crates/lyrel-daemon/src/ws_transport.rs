@@ -13,6 +13,7 @@ use lyrel_protocol::binary::file_transfer::{
     FileTransferFrame, FileTransferOpcode, decode_file_transfer_frame,
 };
 use lyrel_protocol::binary::host_route::HOST_ROUTE_OPCODE;
+use lyrel_protocol::binary::plugin::{PLUGIN_OPCODE_RESERVED_END, PLUGIN_OPCODE_RESERVED_START};
 use lyrel_protocol::binary::terminal::TerminalStreamOpcode;
 use lyrel_protocol::capabilities::{
     ClientCapabilities, NegotiatedSessionCaps, ServerCapabilities, ServerFeatures,
@@ -81,9 +82,8 @@ use crate::workflows_runtime::{
 };
 use crate::workspaces::WorkspaceRecord;
 use crate::worktrees::{
-    BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, archive_workspace_safe,
-    create_workspace, discover_worktrees, inspect_archive, inspect_workspace_recovery,
-    restore_workspace_recovery,
+    BranchAction, CreateWorkspaceOptions, WorkspaceIsolation, create_workspace, discover_worktrees,
+    inspect_archive, inspect_workspace_recovery,
 };
 use crate::ws_access_rpc::{AccessCallerContext, handle_access_message};
 use crate::ws_agent_rpc::{
@@ -96,6 +96,7 @@ use crate::ws_terminal_rpc::{
     TerminalWsState, handle_binary_terminal_frame, handle_terminals_message,
     spawn_terminal_event_forwarder, try_handle_lyrel_terminal_extension,
 };
+use lyrel_plugin_sdk::hooks::PluginHookName;
 
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -716,9 +717,23 @@ async fn run_session_loop_inner(
     state.terminals.detach_source(source_id.get());
     state.speech.voice.detach_source(source_id);
     state.speech.dictation.cleanup_owner(source_id);
+    state.plugins.auth_sources().detach_source(source_id);
+    state.plugins.rpc().detach_source(source_id);
     state.delivery.detach(source_id);
     if let Some(tok) = active_session_token {
+        let account_id = state
+            .active_sessions
+            .session_account_id(&tok.public_session_id);
         state.active_sessions.unregister(tok.session_id);
+        state.plugins.hooks().emit_fire_and_forget(
+            PluginHookName::AccessSessionCloseAfter,
+            json!({
+                "sessionId": tok.public_session_id,
+                "accountId": account_id,
+                "closeCode": close_code.as_ref().map(|(c, _)| *c),
+                "closeReason": close_code.as_ref().map(|(_, r)| r.as_str()),
+            }),
+        );
     }
 
     if let Some((code, reason)) = close_code {
@@ -865,6 +880,17 @@ async fn process_single_frame(
                         file_transfer_session,
                     )
                     .await;
+                } else if (PLUGIN_OPCODE_RESERVED_START..=PLUGIN_OPCODE_RESERVED_END)
+                    .contains(&first)
+                {
+                    crate::ws_plugin_rpc::handle_binary_plugin_frame(
+                        bin,
+                        source_id,
+                        authz,
+                        authz_service,
+                        Arc::clone(state),
+                        sender.clone(),
+                    );
                 }
             }
             Ok(())
@@ -973,6 +999,15 @@ async fn handle_text_envelope(
             // admit strictly under `parent_permissions ∩ hello.session_permissions` and preserve
             // `route:<principal>:<serverId>:<producer>` provenance.
             if let Some(rctx) = routed_ctx {
+                if crate::access::is_reserved_plugin_principal(&rctx.parent_principal_id)
+                    || crate::access::is_reserved_plugin_principal(&hello.client_id)
+                {
+                    return Err(FrameOutcome::Close(
+                        DaemonCloseCode::DaemonAuthFailed.code(),
+                        "Reserved 'plugin:<id>' identity cannot connect as a routed session"
+                            .to_owned(),
+                    ));
+                }
                 let effective_perms = match hello.session_permissions.as_deref() {
                     Some(requested) => intersect_permissions(&rctx.parent_permissions, requested),
                     None => rctx.parent_permissions.clone(),
@@ -1139,6 +1174,7 @@ async fn handle_text_envelope(
                 caller,
                 routed_source_id,
                 routed_ctx.is_some(),
+                transport_kind,
                 active_session_token.as_ref(),
                 &session_cancel,
                 authz_service,
@@ -1288,6 +1324,19 @@ async fn finalize_admission(
                     token.cancel.clone(),
                 ));
             }
+            if AuthorizationService::new()
+                .check_outbound(
+                    &authz,
+                    crate::authorization::OutboundOperation::PluginNotification,
+                )
+                .is_ok()
+            {
+                drop(spawn_plugin_notification_forwarder(
+                    Arc::clone(state),
+                    sender.clone(),
+                    token.cancel.clone(),
+                ));
+            }
             *terminal_ws_state = Some(tws);
 
             *handshake = HandshakeState::Admitted {
@@ -1352,6 +1401,7 @@ async fn handle_session_message(
     caller: &AccessCallerContext,
     routed_source_id: Option<&str>,
     is_routed: bool,
+    transport_kind: AccessTransport,
     session_token: Option<&ActiveSessionToken>,
     session_cancel: &CancellationToken,
     authz_service: &AuthorizationService,
@@ -1451,7 +1501,11 @@ async fn handle_session_message(
             DaemonInbound::SubscriptionReleaseRequest(req) => {
                 let released = state
                     .delivery
-                    .release_subscription(source_id, &req.subscription_id);
+                    .release_subscription(source_id, &req.subscription_id)
+                    || state
+                        .plugins
+                        .rpc()
+                        .unsubscribe(source_id, &req.subscription_id);
                 let resp = DaemonOutbound::SubscriptionReleaseResponse {
                     payload: json!({
                         "requestId": req.request_id,
@@ -2001,6 +2055,32 @@ async fn handle_session_message(
                 }
             }
         },
+        SessionInboundMessage::Authentication(inner) => {
+            let ctx = crate::ws_authentication_rpc::AuthenticationRpcContext {
+                source_id,
+                ownership,
+                client_subscription_id,
+                server_is_local: !is_routed && transport_kind == AccessTransport::Direct,
+                session_cancel,
+            };
+            crate::ws_authentication_rpc::handle_authentication_message(
+                *inner,
+                ctx,
+                Arc::clone(state),
+                sender.clone(),
+            );
+        }
+        SessionInboundMessage::Plugins(inner) => {
+            crate::ws_plugin_rpc::handle_plugins_message(
+                *inner,
+                source_id,
+                caller,
+                transport_kind,
+                is_routed,
+                Arc::clone(state),
+                sender.clone(),
+            );
+        }
         SessionInboundMessage::LegacySlash(inner) => {
             let wire_tag = inner.wire_type();
             if !crate::schedules::handle_legacy_slash_schedule_message(
@@ -2016,15 +2096,6 @@ async fn handle_session_message(
                     "Legacy slash operation not implemented",
                 );
             }
-        }
-        other => {
-            send_rpc_error(
-                sender,
-                request_id.as_deref().unwrap_or(""),
-                Some(other.wire_type()),
-                "not_implemented",
-                "Operation not implemented in Slice 1 transport layer",
-            );
         }
     }
 }
@@ -2717,27 +2788,204 @@ fn handle_workspaces_message(
             let request_id = req.request_id;
             let title = req.title;
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    create_workspace(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
-                        CreateWorkspaceOptions {
-                            explicit_id: Some(target_id),
-                            project_id,
-                            isolation,
-                            title,
-                            background,
-                            internal,
-                        },
+                let is_new_worktree = matches!(isolation, WorkspaceIsolation::NewWorktree { .. });
+                if let Err(err) = state
+                    .plugins
+                    .hooks()
+                    .run_blocking(
+                        PluginHookName::WorkspaceCreateBefore,
+                        json!({
+                            "workspaceId": target_id,
+                            "projectId": project_id,
+                            "title": title,
+                            "isWorktree": is_new_worktree,
+                            "background": background,
+                            "internal": internal,
+                        }),
+                        None,
                     )
-                })
-                .await;
+                    .await
+                {
+                    if let Some(adm) = admission {
+                        let _ = state.creation_receipts.complete(
+                            &adm.identity,
+                            CreationSnapshot {
+                                kind: CreationKind::Workspace,
+                                phase: CreationPhase::Failed,
+                                resource_id: None,
+                                error_code: Some(err.code.clone()),
+                                error_message: Some(err.message.clone()),
+                            },
+                            receipt_now_ms(),
+                        );
+                    }
+                    send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace_create_request"),
+                        &err.code,
+                        &err.message,
+                    );
+                    return;
+                }
+                if is_new_worktree
+                    && let Err(err) = state
+                        .plugins
+                        .hooks()
+                        .run_blocking(
+                            PluginHookName::WorktreeCreateBefore,
+                            json!({
+                                "workspaceId": target_id,
+                                "projectId": project_id,
+                                "title": title,
+                            }),
+                            None,
+                        )
+                        .await
+                {
+                    if let Some(adm) = admission {
+                        let _ = state.creation_receipts.complete(
+                            &adm.identity,
+                            CreationSnapshot {
+                                kind: CreationKind::Workspace,
+                                phase: CreationPhase::Failed,
+                                resource_id: None,
+                                error_code: Some(err.code.clone()),
+                                error_message: Some(err.message.clone()),
+                            },
+                            receipt_now_ms(),
+                        );
+                    }
+                    send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace_create_request"),
+                        &err.code,
+                        &err.message,
+                    );
+                    return;
+                }
+                let res: Result<
+                    Result<crate::worktrees::CreateWorkspaceOutcome, (String, String)>,
+                    tokio::task::JoinError,
+                > = if is_new_worktree && state.plugins.worktree_managers().has_active_manager() {
+                    match isolation {
+                        WorkspaceIsolation::NewWorktree {
+                            repo_root,
+                            base_ref,
+                            branch_action,
+                            branch_name,
+                        } => Ok(state
+                            .plugins
+                            .worktree_managers()
+                            .create_worktree(
+                                &state.workspaces,
+                                crate::plugins::PluginWorktreeCreateRequest {
+                                    workspace_id: target_id,
+                                    project_id,
+                                    repo_root,
+                                    base_ref,
+                                    branch_action,
+                                    branch_name,
+                                    title,
+                                    background,
+                                    internal,
+                                },
+                                None,
+                            )
+                            .await
+                            .map_err(|e| (e.code, e.message))),
+                        other => {
+                            let state_blocking = Arc::clone(&state);
+                            tokio::task::spawn_blocking(move || {
+                                create_workspace(
+                                    state_blocking.file_guard.lyrel_home(),
+                                    &state_blocking.workspaces,
+                                    CreateWorkspaceOptions {
+                                        explicit_id: Some(target_id),
+                                        project_id,
+                                        isolation: other,
+                                        title,
+                                        background,
+                                        internal,
+                                    },
+                                )
+                                .map_err(|e| (e.code().to_owned(), e.to_string()))
+                            })
+                            .await
+                        }
+                    }
+                } else {
+                    let state_blocking = Arc::clone(&state);
+                    tokio::task::spawn_blocking(move || {
+                        create_workspace(
+                            state_blocking.file_guard.lyrel_home(),
+                            &state_blocking.workspaces,
+                            CreateWorkspaceOptions {
+                                explicit_id: Some(target_id),
+                                project_id,
+                                isolation,
+                                title,
+                                background,
+                                internal,
+                            },
+                        )
+                        .map_err(|e| (e.code().to_owned(), e.to_string()))
+                    })
+                    .await
+                };
                 match res {
                     Ok(Ok(outcome)) => {
                         state.git_runtime_store.register_workspace(
                             &outcome.workspace.workspace_id,
                             std::path::Path::new(&outcome.workspace.cwd),
+                        );
+                        if is_new_worktree
+                            && let Err(err) = state
+                                .plugins
+                                .hooks()
+                                .run_blocking(
+                                    PluginHookName::WorktreeCreateAfter,
+                                    json!({
+                                        "workspaceId": outcome.workspace.workspace_id,
+                                        "projectId": outcome.workspace.project_id,
+                                        "cwd": outcome.workspace.cwd,
+                                        "branch": outcome.workspace.branch,
+                                    }),
+                                    None,
+                                )
+                                .await
+                        {
+                            if let Some(adm) = admission {
+                                let _ = state.creation_receipts.complete(
+                                    &adm.identity,
+                                    CreationSnapshot {
+                                        kind: CreationKind::Workspace,
+                                        phase: CreationPhase::Failed,
+                                        resource_id: Some(outcome.workspace.workspace_id.clone()),
+                                        error_code: Some(err.code.clone()),
+                                        error_message: Some(err.message.clone()),
+                                    },
+                                    receipt_now_ms(),
+                                );
+                            }
+                            send_rpc_error(
+                                &sender,
+                                &request_id,
+                                Some("workspace_create_request"),
+                                &err.code,
+                                &err.message,
+                            );
+                            return;
+                        }
+                        state.plugins.hooks().emit_fire_and_forget(
+                            PluginHookName::WorkspaceCreateAfter,
+                            json!({
+                                "workspaceId": outcome.workspace.workspace_id,
+                                "projectId": outcome.workspace.project_id,
+                                "cwd": outcome.workspace.cwd,
+                                "kind": outcome.workspace.kind,
+                            }),
                         );
                         if let Some(adm) = admission {
                             let _ = state.creation_receipts.complete(
@@ -2764,7 +3012,7 @@ fn handle_workspaces_message(
                             },
                         );
                     }
-                    Ok(Err(err)) => {
+                    Ok(Err((code, message))) => {
                         if let Some(adm) = admission {
                             let _ = state.creation_receipts.complete(
                                 &adm.identity,
@@ -2772,8 +3020,8 @@ fn handle_workspaces_message(
                                     kind: CreationKind::Workspace,
                                     phase: CreationPhase::Failed,
                                     resource_id: None,
-                                    error_code: Some(err.code().to_owned()),
-                                    error_message: Some(err.to_string()),
+                                    error_code: Some(code.clone()),
+                                    error_message: Some(message.clone()),
                                 },
                                 receipt_now_ms(),
                             );
@@ -2782,8 +3030,8 @@ fn handle_workspaces_message(
                             &sender,
                             &request_id,
                             Some("workspace.create.request"),
-                            err.code(),
-                            &err.to_string(),
+                            &code,
+                            &message,
                         );
                     }
                     Err(join_err) => {
@@ -2891,18 +3139,44 @@ fn handle_workspaces_message(
             let request_id = req.request_id;
             let workspace_id = req.workspace_id;
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    archive_workspace_safe(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
+                let warnings = match state
+                    .plugins
+                    .hooks()
+                    .run_blocking(
+                        PluginHookName::WorkspaceArchiveBefore,
+                        json!({
+                            "workspaceId": workspace_id,
+                            "force": force,
+                        }),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(hook_outcome) => hook_outcome.warnings,
+                    Err(err) => {
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("archive_workspace_request"),
+                            &err.code,
+                            &err.message,
+                        );
+                        return;
+                    }
+                };
+                let res = state
+                    .plugins
+                    .worktree_managers()
+                    .archive_with_fallback(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
                         &workspace_id,
                         force,
                     )
-                })
-                .await;
+                    .await
+                    .map(|r| r.outcome);
                 match res {
-                    Ok(Ok(outcome)) => {
+                    Ok(outcome) => {
                         state
                             .git_runtime_store
                             .unregister_workspace_by_id(&outcome.workspace.workspace_id);
@@ -2911,6 +3185,14 @@ fn handle_workspaces_message(
                         {
                             archive.replace(val);
                         }
+                        state.plugins.hooks().emit_fire_and_forget(
+                            PluginHookName::WorkspaceArchiveAfter,
+                            json!({
+                                "workspaceId": outcome.workspace.workspace_id,
+                                "directoryRemoved": outcome.directory_removed,
+                                "directoryLeftBehind": outcome.directory_left_behind,
+                            }),
+                        );
                         send_session_json(
                             &sender,
                             &WorkspacesOutbound::ArchiveWorkspaceResponse {
@@ -2922,23 +3204,17 @@ fn handle_workspaces_message(
                                     "leftBehindReason": outcome.left_behind_reason,
                                     "keptRef": outcome.kept_ref,
                                     "teardownResults": outcome.teardown_results,
+                                    "warnings": warnings,
                                 }),
                             },
                         );
                     }
-                    Ok(Err(err)) => send_rpc_error(
+                    Err(err) => send_rpc_error(
                         &sender,
                         &request_id,
                         Some("archive_workspace_request"),
                         err.code(),
                         &err.to_string(),
-                    ),
-                    Err(join_err) => send_rpc_error(
-                        &sender,
-                        &request_id,
-                        Some("archive_workspace_request"),
-                        "internal_error",
-                        &join_err.to_string(),
                     ),
                 }
             });
@@ -2990,17 +3266,18 @@ fn handle_workspaces_message(
             let request_id = req.request_id;
             let workspace_id = req.workspace_id;
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    restore_workspace_recovery(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
+                let res = state
+                    .plugins
+                    .worktree_managers()
+                    .restore_with_fallback(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
                         &workspace_id,
                     )
-                })
-                .await;
+                    .await
+                    .map(|r| r.workspace);
                 match res {
-                    Ok(Ok(ws)) => {
+                    Ok(ws) => {
                         state
                             .git_runtime_store
                             .register_workspace(&ws.workspace_id, std::path::Path::new(&ws.cwd));
@@ -3017,19 +3294,12 @@ fn handle_workspaces_message(
                             },
                         );
                     }
-                    Ok(Err(err)) => send_rpc_error(
+                    Err(err) => send_rpc_error(
                         &sender,
                         &request_id,
                         Some("workspace.archive.undo.request"),
                         err.code(),
                         &err.to_string(),
-                    ),
-                    Err(join_err) => send_rpc_error(
-                        &sender,
-                        &request_id,
-                        Some("workspace.archive.undo.request"),
-                        "internal_error",
-                        &join_err.to_string(),
                     ),
                 }
             });
@@ -3077,17 +3347,18 @@ fn handle_workspaces_message(
             let request_id = req.request_id;
             let workspace_id = req.workspace_id;
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    restore_workspace_recovery(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
+                let res = state
+                    .plugins
+                    .worktree_managers()
+                    .restore_with_fallback(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
                         &workspace_id,
                     )
-                })
-                .await;
+                    .await
+                    .map(|r| r.workspace);
                 match res {
-                    Ok(Ok(ws)) => {
+                    Ok(ws) => {
                         state
                             .git_runtime_store
                             .register_workspace(&ws.workspace_id, std::path::Path::new(&ws.cwd));
@@ -3104,19 +3375,12 @@ fn handle_workspaces_message(
                             },
                         );
                     }
-                    Ok(Err(err)) => send_rpc_error(
+                    Err(err) => send_rpc_error(
                         &sender,
                         &request_id,
                         Some("workspace.recovery.restore.request"),
                         err.code(),
                         &err.to_string(),
-                    ),
-                    Err(join_err) => send_rpc_error(
-                        &sender,
-                        &request_id,
-                        Some("workspace.recovery.restore.request"),
-                        "internal_error",
-                        &join_err.to_string(),
                     ),
                 }
             });
@@ -3541,6 +3805,34 @@ fn handle_workspaces_message(
     }
 }
 
+fn spawn_plugin_notification_forwarder(
+    state: Arc<SharedDaemonState>,
+    sender: OutboundSender,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = state.plugins.notifications().subscribe();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                evt = rx.recv() => match evt {
+                    Ok(payload) => {
+                        send_session_json(
+                            &sender,
+                            &lyrel_protocol::session::plugins::PluginsOutbound::Notification {
+                                payload,
+                            },
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    })
+}
+
 fn spawn_script_status_forwarder(
     state: Arc<SharedDaemonState>,
     sender: OutboundSender,
@@ -3908,27 +4200,158 @@ fn handle_checkout_forge_message(
             let sender = sender.clone();
             let request_id = req.request_id;
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    create_workspace(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
-                        CreateWorkspaceOptions {
-                            explicit_id: None,
-                            project_id,
-                            isolation,
-                            title,
-                            background: false,
-                            internal: false,
-                        },
+                if let Err(err) = state
+                    .plugins
+                    .hooks()
+                    .run_blocking(
+                        PluginHookName::WorkspaceCreateBefore,
+                        json!({
+                            "projectId": project_id,
+                            "title": title,
+                            "isWorktree": true,
+                        }),
+                        None,
                     )
-                })
-                .await;
+                    .await
+                {
+                    send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("create_paseo_worktree_request"),
+                        &err.code,
+                        &err.message,
+                    );
+                    return;
+                }
+                if let Err(err) = state
+                    .plugins
+                    .hooks()
+                    .run_blocking(
+                        PluginHookName::WorktreeCreateBefore,
+                        json!({
+                            "projectId": project_id,
+                            "title": title,
+                        }),
+                        None,
+                    )
+                    .await
+                {
+                    send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("create_paseo_worktree_request"),
+                        &err.code,
+                        &err.message,
+                    );
+                    return;
+                }
+                let res: Result<
+                    Result<crate::worktrees::CreateWorkspaceOutcome, (String, String)>,
+                    tokio::task::JoinError,
+                > = if state.plugins.worktree_managers().has_active_manager() {
+                    match isolation {
+                        WorkspaceIsolation::NewWorktree {
+                            repo_root,
+                            base_ref,
+                            branch_action,
+                            branch_name,
+                        } => Ok(state
+                            .plugins
+                            .worktree_managers()
+                            .create_worktree(
+                                &state.workspaces,
+                                crate::plugins::PluginWorktreeCreateRequest {
+                                    workspace_id: format!("ws_{}", uuid::Uuid::new_v4().simple()),
+                                    project_id,
+                                    repo_root,
+                                    base_ref,
+                                    branch_action,
+                                    branch_name,
+                                    title,
+                                    background: false,
+                                    internal: false,
+                                },
+                                None,
+                            )
+                            .await
+                            .map_err(|e| (e.code, e.message))),
+                        other => {
+                            let state_blocking = Arc::clone(&state);
+                            tokio::task::spawn_blocking(move || {
+                                create_workspace(
+                                    state_blocking.file_guard.lyrel_home(),
+                                    &state_blocking.workspaces,
+                                    CreateWorkspaceOptions {
+                                        explicit_id: None,
+                                        project_id,
+                                        isolation: other,
+                                        title,
+                                        background: false,
+                                        internal: false,
+                                    },
+                                )
+                                .map_err(|e| (e.code().to_owned(), e.to_string()))
+                            })
+                            .await
+                        }
+                    }
+                } else {
+                    let state_blocking = Arc::clone(&state);
+                    tokio::task::spawn_blocking(move || {
+                        create_workspace(
+                            state_blocking.file_guard.lyrel_home(),
+                            &state_blocking.workspaces,
+                            CreateWorkspaceOptions {
+                                explicit_id: None,
+                                project_id,
+                                isolation,
+                                title,
+                                background: false,
+                                internal: false,
+                            },
+                        )
+                        .map_err(|e| (e.code().to_owned(), e.to_string()))
+                    })
+                    .await
+                };
                 match res {
                     Ok(Ok(outcome)) => {
                         state.git_runtime_store.register_workspace(
                             &outcome.workspace.workspace_id,
                             std::path::Path::new(&outcome.workspace.cwd),
+                        );
+                        if let Err(err) = state
+                            .plugins
+                            .hooks()
+                            .run_blocking(
+                                PluginHookName::WorktreeCreateAfter,
+                                json!({
+                                    "workspaceId": outcome.workspace.workspace_id,
+                                    "projectId": outcome.workspace.project_id,
+                                    "cwd": outcome.workspace.cwd,
+                                    "branch": outcome.workspace.branch,
+                                }),
+                                None,
+                            )
+                            .await
+                        {
+                            send_rpc_error(
+                                &sender,
+                                &request_id,
+                                Some("create_paseo_worktree_request"),
+                                &err.code,
+                                &err.message,
+                            );
+                            return;
+                        }
+                        state.plugins.hooks().emit_fire_and_forget(
+                            PluginHookName::WorkspaceCreateAfter,
+                            json!({
+                                "workspaceId": outcome.workspace.workspace_id,
+                                "projectId": outcome.workspace.project_id,
+                                "cwd": outcome.workspace.cwd,
+                                "kind": outcome.workspace.kind,
+                            }),
                         );
                         send_session_json(
                             &sender,
@@ -3942,12 +4365,12 @@ fn handle_checkout_forge_message(
                             },
                         );
                     }
-                    Ok(Err(err)) => send_rpc_error(
+                    Ok(Err((code, message))) => send_rpc_error(
                         &sender,
                         &request_id,
                         Some("create_paseo_worktree_request"),
-                        err.code(),
-                        &err.to_string(),
+                        &code,
+                        &message,
                     ),
                     Err(join_err) => send_rpc_error(
                         &sender,
@@ -3980,18 +4403,44 @@ fn handle_checkout_forge_message(
             let request_id = req.request_id;
             let workspace_id = workspace_id.to_owned();
             tokio::spawn(async move {
-                let state_blocking = Arc::clone(&state);
-                let res = tokio::task::spawn_blocking(move || {
-                    archive_workspace_safe(
-                        state_blocking.file_guard.lyrel_home(),
-                        &state_blocking.workspaces,
+                let warnings = match state
+                    .plugins
+                    .hooks()
+                    .run_blocking(
+                        PluginHookName::WorkspaceArchiveBefore,
+                        json!({
+                            "workspaceId": workspace_id,
+                            "force": force,
+                        }),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(hook_outcome) => hook_outcome.warnings,
+                    Err(err) => {
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("paseo_worktree_archive_request"),
+                            &err.code,
+                            &err.message,
+                        );
+                        return;
+                    }
+                };
+                let res = state
+                    .plugins
+                    .worktree_managers()
+                    .archive_with_fallback(
+                        state.file_guard.lyrel_home(),
+                        &state.workspaces,
                         &workspace_id,
                         force,
                     )
-                })
-                .await;
+                    .await
+                    .map(|r| r.outcome);
                 match res {
-                    Ok(Ok(outcome)) => {
+                    Ok(outcome) => {
                         state
                             .git_runtime_store
                             .unregister_workspace_by_id(&outcome.workspace.workspace_id);
@@ -4000,6 +4449,14 @@ fn handle_checkout_forge_message(
                         {
                             archive.replace(val);
                         }
+                        state.plugins.hooks().emit_fire_and_forget(
+                            PluginHookName::WorkspaceArchiveAfter,
+                            json!({
+                                "workspaceId": outcome.workspace.workspace_id,
+                                "directoryRemoved": outcome.directory_removed,
+                                "directoryLeftBehind": outcome.directory_left_behind,
+                            }),
+                        );
                         send_session_json(
                             &sender,
                             &CheckoutForgeOutbound::PaseoWorktreeArchiveResponse {
@@ -4011,23 +4468,17 @@ fn handle_checkout_forge_message(
                                     "leftBehindReason": outcome.left_behind_reason,
                                     "keptRef": outcome.kept_ref,
                                     "teardownResults": outcome.teardown_results,
+                                    "warnings": warnings,
                                 }),
                             },
                         );
                     }
-                    Ok(Err(err)) => send_rpc_error(
+                    Err(err) => send_rpc_error(
                         &sender,
                         &request_id,
                         Some("paseo_worktree_archive_request"),
                         err.code(),
                         &err.to_string(),
-                    ),
-                    Err(join_err) => send_rpc_error(
-                        &sender,
-                        &request_id,
-                        Some("paseo_worktree_archive_request"),
-                        "internal_error",
-                        &join_err.to_string(),
                     ),
                 }
             });

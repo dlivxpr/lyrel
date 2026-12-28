@@ -580,6 +580,7 @@ pub fn create_workspace(
                 branch,
                 base_ref: None,
                 directory_left_behind: None,
+                worktree_manager_plugin_id: None,
                 recovery: None,
             };
             let saved = registry.insert_record(rec)?;
@@ -638,6 +639,7 @@ pub fn create_workspace(
                 branch: info.branch,
                 base_ref: None,
                 directory_left_behind: None,
+                worktree_manager_plugin_id: None,
                 recovery: None,
             };
             let saved = registry.insert_record(rec)?;
@@ -797,6 +799,7 @@ pub fn create_workspace(
                 branch: effective_branch,
                 base_ref: Some(base.to_owned()),
                 directory_left_behind: None,
+                worktree_manager_plugin_id: None,
                 recovery: None,
             };
             let saved = registry.insert_record(rec)?;
@@ -1760,6 +1763,7 @@ mod tests {
                 branch: Some("main".to_owned()),
                 base_ref: Some("main".to_owned()),
                 directory_left_behind: Some(false),
+                worktree_manager_plugin_id: None,
                 recovery: Some(WorkspaceRecoveryMeta {
                     repo_root: repo.to_string_lossy().into_owned(),
                     worktree_path: tmp

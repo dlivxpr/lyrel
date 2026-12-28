@@ -78,6 +78,8 @@ pub enum ProviderInstanceError {
     ParentNotFound(String),
     #[error("Provider instance '{0}' cannot extend another provider instance")]
     NestedExtends(String),
+    #[error("Parent provider '{0}' does not support multiple instances")]
+    MultiInstanceUnsupported(String),
     #[error("Invalid credentials directory '{0}'")]
     InvalidCredentialsDir(String),
     #[error("Corrupt provider instances config at '{path}': {reason}")]
@@ -98,6 +100,7 @@ impl ProviderInstanceError {
             Self::NotFound(_) => "provider_instance_not_found",
             Self::ParentNotFound(_) => "parent_provider_not_found",
             Self::NestedExtends(_) => "nested_provider_instance_forbidden",
+            Self::MultiInstanceUnsupported(_) => "provider_multi_instance_unsupported",
             Self::InvalidCredentialsDir(_) => "invalid_credentials_dir",
             Self::CorruptConfig { .. } => "corrupt_provider_instances_config",
             Self::Database(_) => "provider_instance_database_error",
@@ -174,6 +177,11 @@ impl ProviderInstanceStore {
             .ok_or_else(|| ProviderInstanceError::ParentNotFound(input.extends.clone()))?;
         if parent.parent_provider_id().is_some() {
             return Err(ProviderInstanceError::NestedExtends(input.extends));
+        }
+        if !parent.supports_multi_instance() {
+            return Err(ProviderInstanceError::MultiInstanceUnsupported(
+                input.extends,
+            ));
         }
 
         let mut file = self.load_config_file()?;
@@ -524,6 +532,26 @@ impl ProviderClient for ProviderInstanceAdapter {
 
     fn credentials_dir(&self) -> Option<&str> {
         self.record.credentials_dir.as_deref()
+    }
+
+    fn declared_capabilities(&self) -> Vec<String> {
+        self.parent.declared_capabilities()
+    }
+
+    fn requires_configuration(&self) -> bool {
+        self.parent.requires_configuration()
+    }
+
+    fn supports_multi_instance(&self) -> bool {
+        self.parent.supports_multi_instance()
+    }
+
+    fn custom_cache_key(&self) -> Option<&str> {
+        self.parent.custom_cache_key()
+    }
+
+    fn plugin_owner_id(&self) -> Option<&str> {
+        self.parent.plugin_owner_id()
     }
 
     fn is_available(&self) -> BoxFuture<'_, bool> {

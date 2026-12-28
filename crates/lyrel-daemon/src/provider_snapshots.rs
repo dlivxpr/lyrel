@@ -93,6 +93,19 @@ pub fn snapshot_cache_key(cwd: Option<&str>) -> String {
     }
 }
 
+/// Computes the deterministic `cacheKey` scoped by a provider's optional custom cache key.
+pub fn snapshot_cache_key_for_provider(provider: &dyn ProviderClient, cwd: Option<&str>) -> String {
+    let base = snapshot_cache_key(cwd);
+    match provider
+        .custom_cache_key()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => format!("{base}|key:{custom}"),
+        None => base,
+    }
+}
+
 /// Computes the SHA-256 `contentHash` over a catalog payload strictly **excluding** `fetchedAt`.
 pub fn compute_catalog_content_hash(catalog: &ProviderCatalog) -> String {
     // Canonical serialization of catalog fields (fetchedAt is never part of ProviderCatalog).
@@ -321,7 +334,7 @@ impl ProviderSnapshotManager {
         let provider = self
             .get_provider(provider_id)
             .ok_or_else(|| AgentProviderError::Unavailable(provider_id.to_owned()))?;
-        let cache_key = snapshot_cache_key(cwd);
+        let cache_key = snapshot_cache_key_for_provider(provider.as_ref(), cwd);
         if let Some(cached) = self.get_valid_cached_entry(&provider, &cache_key) {
             return Ok(cached);
         }
@@ -362,7 +375,7 @@ impl ProviderSnapshotManager {
         let provider = self
             .get_provider(provider_id)
             .ok_or_else(|| AgentProviderError::Unavailable(provider_id.to_owned()))?;
-        let cache_key = snapshot_cache_key(cwd);
+        let cache_key = snapshot_cache_key_for_provider(provider.as_ref(), cwd);
         let key = (provider_id.to_owned(), cache_key.clone());
 
         // Assign monotonic epoch BEFORE invoking the provider probe so late responses lose.
@@ -509,13 +522,14 @@ impl ProviderSnapshotManager {
             }
             res = async {
                 let futs = target_providers.into_iter().map(|provider| {
-                    let cache_key = cache_key.clone();
                     let refresh_cancel = refresh_cancel.clone();
                     async move {
+                        let entry_cache_key =
+                            snapshot_cache_key_for_provider(provider.as_ref(), cwd);
                         let cached = if force_refresh {
                             None
                         } else {
-                            self.get_valid_cached_entry(&provider, &cache_key)
+                            self.get_valid_cached_entry(&provider, &entry_cache_key)
                         };
                         match cached {
                             Some(entry) => Ok(entry),
@@ -541,7 +555,7 @@ impl ProviderSnapshotManager {
                                     };
                                     Ok(ProviderSnapshotEntry {
                                         provider: pid,
-                                        cache_key,
+                                        cache_key: entry_cache_key,
                                         content_hash: placeholder_hash,
                                         fetched_at: Utc::now()
                                             .to_rfc3339_opts(SecondsFormat::Millis, true),
@@ -620,7 +634,8 @@ impl ProviderSnapshotManager {
             }
             let pid = provider.provider_id().to_owned();
             // Always force: false so valid cached entries (unchanged stat fingerprint) are kept.
-            if self.get_valid_cached_entry(&provider, "global").is_none() {
+            let cache_key = snapshot_cache_key_for_provider(provider.as_ref(), None);
+            if self.get_valid_cached_entry(&provider, &cache_key).is_none() {
                 let _ = self.refresh_provider(&pid, None, cancel.clone()).await;
             }
             checked.push(pid);

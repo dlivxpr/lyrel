@@ -21,6 +21,7 @@ import { COMMAND_IDS, commandBus } from "../actions";
 import { NewWorkspaceDialog } from "../composer";
 import { SchedulesPage } from "../automation/schedules";
 import { ExplorerSidebar } from "../explorer";
+import { PluginScreenHost } from "../plugins";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { voiceSessionStore } from "../voice";
 import { currentRoute, type AppRoute } from "../router";
@@ -360,6 +361,15 @@ function MobileWorkspaceBody(props: MobileWorkspaceBodyProps): JSX.Element {
             />
           );
         }
+        if (route.kind === "plugin") {
+          return (
+            <PluginScreenHost
+              pluginId={route.pluginId}
+              screenId={route.screenId}
+              rawQuery={route.query}
+            />
+          );
+        }
         if (route.kind === "terminal") {
           const ws = route.workspaceId
             ? findWorkspaceByIds(route.hostId, route.workspaceId)
@@ -680,6 +690,7 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
     const route = currentRoute();
     if (route.kind === "settings") return t("shell.settings.title");
     if (route.kind === "gallery") return t("shell.titleBar.gallery");
+    if (route.kind === "plugin") return route.pluginId;
     return t("mobile.panels.workspace");
   };
 

@@ -4,9 +4,319 @@
 //! cancellation, disconnection, and credential revocation.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::validation::WireDecodeError;
+
+/// Connection status of an authentication source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticationSourceStatus {
+    /// Source has valid credentials connected.
+    Connected,
+    /// Source is currently disconnected.
+    Disconnected,
+    /// Source requires interactive attention or re-authentication.
+    NeedsAttention,
+    /// Source credentials were revoked.
+    Revoked,
+    /// Status could not be determined.
+    Unknown,
+}
+
+/// Interactive sign-in method kind advertised by an authentication source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticationMethodKind {
+    /// Browser OAuth flow.
+    Oauth,
+    /// Device authorization code flow.
+    DeviceCode,
+    /// Direct API key entry.
+    ApiKey,
+    /// Multi-step interactive prompt flow.
+    Interactive,
+    /// External CLI or system login flow.
+    External,
+    /// Bearer or personal access token flow.
+    Token,
+}
+
+/// One selectable login method exposed by an authentication source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationMethod {
+    /// Method identifier unique within its source.
+    pub id: String,
+    /// Human-readable method label.
+    pub label: String,
+    /// Method flow kind.
+    pub kind: AuthenticationMethodKind,
+    /// Optional helper description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Whether this method must be started from a local client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_local_client: Option<bool>,
+}
+
+/// Descriptor for an authentication source registered by a plugin or built-in module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationSource {
+    /// Unique authentication source identifier.
+    pub id: String,
+    /// Owning plugin or built-in module identifier.
+    pub plugin_id: String,
+    /// Human-readable display label.
+    pub label: String,
+    /// Current connection status.
+    pub status: AuthenticationSourceStatus,
+    /// Optional source description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional connected account display label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    /// Available interactive sign-in methods.
+    pub methods: Vec<AuthenticationMethod>,
+    /// Optional RFC-3339 last-updated timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Lifecycle state of an interactive authentication attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticationAttemptState {
+    /// Waiting for user input or external browser completion.
+    Waiting,
+    /// Attempt is actively progressing.
+    Pending,
+    /// Attempt completed and credentials are stored.
+    Succeeded,
+    /// Attempt failed with an error.
+    Failed,
+    /// Attempt was cancelled by the user or host.
+    Cancelled,
+    /// Attempt expired before completion.
+    Expired,
+}
+
+/// Interactive prompt kind emitted during an authentication attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthenticationPromptKind {
+    /// Plain text prompt.
+    Text,
+    /// Masked secret/password/API-key prompt.
+    Secret,
+    /// Verification or device code display/entry.
+    Code,
+    /// Boolean confirmation prompt.
+    Confirm,
+    /// External URL to open in a browser.
+    Url,
+}
+
+/// Prompt details attached to a waiting authentication attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationPrompt {
+    /// Prompt identifier echoed back in `authentication.input.request`.
+    pub id: String,
+    /// Prompt kind.
+    pub kind: AuthenticationPromptKind,
+    /// Short field or action label.
+    pub label: String,
+    /// Optional explanatory instruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional verification or OAuth URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Optional user code for device authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_code: Option<String>,
+    /// Optional input placeholder text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
+    /// Optional RFC-3339 prompt expiry timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Snapshot of an interactive authentication attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationAttempt {
+    /// Unique attempt identifier.
+    pub id: String,
+    /// Current attempt state.
+    pub state: AuthenticationAttemptState,
+    /// Optional owning authentication source identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
+    /// Optional selected method identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_id: Option<String>,
+    /// Optional active prompt when `state` is [`AuthenticationAttemptState::Waiting`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<AuthenticationPrompt>,
+    /// Optional status message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Optional error message when `state` is [`AuthenticationAttemptState::Failed`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Optional RFC-3339 last-updated timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Recoverable structured error returned inside `Authentication` wire responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationWireError {
+    /// Stable machine-readable error code.
+    pub code: String,
+    /// Human-readable error message.
+    pub message: String,
+    /// Optional hint indicating whether retrying may succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
+}
+
+/// Response payload for `authentication.list_sources.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationListSourcesResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Registered authentication sources.
+    pub sources: Vec<AuthenticationSource>,
+    /// Optional subscription identifier when `subscribe: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.start.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationStartResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Created attempt snapshot when accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AuthenticationAttempt>,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.observe_attempt.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationObserveAttemptResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Current attempt snapshot if found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AuthenticationAttempt>,
+    /// Optional subscription identifier for `authentication.attempt.update`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.input.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationInputResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target attempt identifier.
+    pub attempt_id: String,
+    /// Whether the input was accepted.
+    pub accepted: bool,
+    /// Optional updated attempt snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<AuthenticationAttempt>,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.cancel.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationCancelResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target attempt identifier.
+    pub attempt_id: String,
+    /// Whether cancellation succeeded.
+    pub cancelled: bool,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.disconnect.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationDisconnectResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target source identifier.
+    pub source_id: String,
+    /// Whether disconnection succeeded.
+    pub disconnected: bool,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Response payload for `authentication.revoke.response`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationRevokeResponsePayload {
+    /// Correlating request identifier.
+    pub request_id: String,
+    /// Target source identifier.
+    pub source_id: String,
+    /// Whether revocation succeeded.
+    pub revoked: bool,
+    /// Optional structured error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<AuthenticationWireError>,
+}
+
+/// Update event payload for `authentication.sources.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationSourcesUpdatePayload {
+    /// Optional owning subscription identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Updated authentication source list.
+    pub sources: Vec<AuthenticationSource>,
+}
+
+/// Update event payload for `authentication.attempt.update`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthenticationAttemptUpdatePayload {
+    /// Optional owning subscription identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_id: Option<String>,
+    /// Updated attempt snapshot.
+    pub attempt: AuthenticationAttempt,
+}
 
 /// Exact Paseo `v0.22.4` inbound wire tags owned by [`AuthenticationInbound`].
 pub const INBOUND_TAGS: &[&str] = &[
@@ -162,55 +472,55 @@ pub enum AuthenticationOutbound {
     #[serde(rename = "authentication.list_sources.response")]
     ListSourcesResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationListSourcesResponsePayload,
     },
     /// `authentication.start.response`
     #[serde(rename = "authentication.start.response")]
     StartResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationStartResponsePayload,
     },
     /// `authentication.observe_attempt.response`
     #[serde(rename = "authentication.observe_attempt.response")]
     ObserveAttemptResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationObserveAttemptResponsePayload,
     },
     /// `authentication.input.response`
     #[serde(rename = "authentication.input.response")]
     InputResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationInputResponsePayload,
     },
     /// `authentication.cancel.response`
     #[serde(rename = "authentication.cancel.response")]
     CancelResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationCancelResponsePayload,
     },
     /// `authentication.disconnect.response`
     #[serde(rename = "authentication.disconnect.response")]
     DisconnectResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationDisconnectResponsePayload,
     },
     /// `authentication.revoke.response`
     #[serde(rename = "authentication.revoke.response")]
     RevokeResponse {
         /// Response payload.
-        payload: Value,
+        payload: AuthenticationRevokeResponsePayload,
     },
     /// `authentication.sources.update`
     #[serde(rename = "authentication.sources.update")]
     SourcesUpdate {
         /// Update payload.
-        payload: Value,
+        payload: AuthenticationSourcesUpdatePayload,
     },
     /// `authentication.attempt.update`
     #[serde(rename = "authentication.attempt.update")]
     AttemptUpdate {
         /// Update payload.
-        payload: Value,
+        payload: AuthenticationAttemptUpdatePayload,
     },
 }
 

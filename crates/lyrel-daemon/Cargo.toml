@@ -25,6 +25,7 @@ futures-util = "0.3"
 getrandom = "0.3"
 httpdate = "1"
 lyrel-crypto = { path = "../lyrel-crypto" }
+lyrel-plugin-sdk = { path = "../lyrel-plugin-sdk" }
 lyrel-protocol = { path = "../lyrel-protocol" }
 lyrel-terminal-worker = { path = "../lyrel-terminal-worker" }
 lyrel-workflows = { path = "../lyrel-workflows" }

@@ -50,6 +50,12 @@ import {
 import { UsageSidebarItem } from "../usage";
 import { workspaceServiceHealthSummary } from "../automation/scripts";
 import {
+  activeHostForPlugin,
+  dedupedSidebarEntries,
+  resolveWorkspaceRowPluginBadge,
+  translatePlugin,
+} from "../plugins";
+import {
   directoryLoading,
   hostsMirror,
   mergedLabelsMirror,
@@ -552,6 +558,30 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               }
               trailing={
                 <View class="flex-row items-center gap-1">
+                  {() => {
+                    const pluginBadge = resolveWorkspaceRowPluginBadge({
+                      hostId: ws().hostId,
+                      workspaceId: ws().workspaceId,
+                      cwd: ws().cwd,
+                      labels: ws().labels,
+                    });
+                    if (!pluginBadge) return null;
+                    return (
+                      <Badge
+                        testID={`${rowId()}-plugin-badge`}
+                        variant={
+                          pluginBadge.tone === "destructive"
+                            ? "destructive"
+                            : pluginBadge.tone === "muted"
+                              ? "outline"
+                              : "secondary"
+                        }
+                        size="sm"
+                      >
+                        {pluginBadge.label}
+                      </Badge>
+                    );
+                  }}
                   {() =>
                     ws().subagentCount && ws().subagentCount! > 0 ? (
                       <Badge
@@ -648,6 +678,40 @@ export function Sidebar(props: SidebarProps): JSX.Element {
     );
   };
 
+  const renderSidebarPluginSlot = (
+    slot: "header" | "view" | "footer",
+    testID: string,
+    containerClass: string,
+  ): JSX.Element => (
+    <>
+      {() => {
+        const entries = dedupedSidebarEntries(slot);
+        if (entries.length === 0) return null;
+        const rendered = entries
+          .map((entry) => {
+            try {
+              return entry.contribution.render({
+                pluginId: entry.pluginId,
+                hostIds: entry.hostIds,
+                activeHostId: activeHostForPlugin(entry.pluginId),
+                t: (k, p) => translatePlugin(entry.pluginId, k, p),
+              });
+            } catch {
+              // Isolate throwing plugin sidebar contributions so Sidebar stays healthy.
+              return null;
+            }
+          })
+          .filter((node): node is JSX.Element => node !== null && node !== undefined);
+        if (rendered.length === 0) return null;
+        return (
+          <View testID={testID} class={containerClass}>
+            {rendered}
+          </View>
+        );
+      }}
+    </>
+  );
+
   return (
     <View testID="sidebar-panel" class="flex-1 bg-sidebar text-sidebar-foreground">
       <View class="gap-2 border-b border-sidebar-border px-2.5 py-2">
@@ -700,6 +764,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                 </View>
               ))
           }
+          {renderSidebarPluginSlot("header", "sidebar-plugin-header-slots", "gap-1")}
         </View>
       </View>
 
@@ -750,6 +815,12 @@ export function Sidebar(props: SidebarProps): JSX.Element {
         }}
       </View>
 
+      {renderSidebarPluginSlot(
+        "view",
+        "sidebar-plugin-views",
+        "gap-1 border-t border-sidebar-border px-2 py-1.5",
+      )}
+
       <View class="border-t border-sidebar-border px-2 pt-2">
         <Button
           testID="sidebar-schedules-btn"
@@ -789,6 +860,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               </View>
             ))
         }
+        {renderSidebarPluginSlot("footer", "sidebar-plugin-footer-slots", "gap-1 pt-0.5")}
       </View>
     </View>
   );

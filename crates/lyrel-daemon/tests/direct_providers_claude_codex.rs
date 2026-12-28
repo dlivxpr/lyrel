@@ -352,6 +352,7 @@ fn base_session_config(provider: &str, cwd: &Path) -> AgentSessionConfig {
         launch_wrap: None,
         credentials_dir: None,
         mcp_endpoint: None,
+        open_patch: None,
     }
 }
 

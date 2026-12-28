@@ -667,11 +667,34 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
         static_dir: None,
     };
 
-    let http_server = rt.block_on(DaemonHttpServer::bind(
+    let http_server = match rt.block_on(DaemonHttpServer::bind(
         bind_addr,
         Arc::clone(&shared_state),
         http_config,
-    ))?;
+    )) {
+        Ok(server) => server,
+        Err(err) => {
+            let (code, reason) = if let Some(fatal) = shared_state.plugins.fatal_reason() {
+                ("REQUIRED_PLUGIN_FAILED".to_owned(), fatal.reason)
+            } else {
+                ("HTTP_BIND_FAILED".to_owned(), err.to_string())
+            };
+            append_daemon_log(
+                &config.home,
+                "error",
+                "Worker failed to start",
+                json!({ "pid": worker_pid, "code": code, "reason": reason }),
+            );
+            let _ = ipc.write_json(&WorkerToSupervisor::Fatal {
+                code: Some(code.clone()),
+                reason: reason.clone(),
+            });
+            return Err(SupervisorError::WorkerFatal {
+                code: Some(code),
+                reason,
+            });
+        }
+    };
     let bound_addr = http_server.local_addr().to_string();
 
     ipc.write_json(&WorkerToSupervisor::Ready {
@@ -694,39 +717,15 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
         }),
     );
 
-    // Wait for supervisor lifecycle frames.
-    loop {
-        match ipc.read_json::<SupervisorToWorker>() {
-            Ok(SupervisorToWorker::Heartbeat) => {}
-            Ok(SupervisorToWorker::GracefulShutdown {
-                reason,
-                keep_terminals,
-            }) => {
-                shared_state.terminals.shutdown(keep_terminals);
-                append_daemon_log(
-                    &config.home,
-                    "info",
-                    "Worker graceful shutdown",
-                    json!({
-                        "pid": worker_pid,
-                        "reason": reason,
-                        "keepTerminals": keep_terminals,
-                    }),
-                );
-                break;
-            }
-            Err(_) => {
-                shared_state.terminals.shutdown(true);
-                append_daemon_log(
-                    &config.home,
-                    "warn",
-                    "Supervisor IPC lost; worker exiting cleanly",
-                    json!({ "pid": worker_pid }),
-                );
-                break;
-            }
-        }
-    }
+    // Wait for supervisor lifecycle frames OR runtime required-plugin fatal shutdown.
+    let fatal_rx = shared_state.plugins.fatal_rx();
+    let worker_fatal = await_worker_runtime_exit(
+        &config.home,
+        worker_pid,
+        &mut ipc,
+        fatal_rx,
+        &shared_state.terminals,
+    );
 
     shared_state.active_sessions.evict_all();
     pruner_shutdown.cancel();
@@ -736,7 +735,81 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
     rt.block_on(http_server.shutdown());
     drop(rt);
     let _ = database.close();
+
+    if let Some((code, reason)) = worker_fatal {
+        return Err(SupervisorError::WorkerFatal {
+            code: Some(code),
+            reason,
+        });
+    }
     Ok(())
+}
+
+/// Monitors both supervisor IPC frames and the runtime `fatal_rx` watch channel so a
+/// crashing `required: true` plugin immediately emits `WorkerToSupervisor::Fatal`,
+/// logs to `daemon.log`, and triggers worker exit instead of hanging on a blocking IPC read.
+fn await_worker_runtime_exit(
+    home: &Path,
+    worker_pid: u32,
+    ipc: &mut IpcStream,
+    fatal_rx: tokio::sync::watch::Receiver<Option<crate::plugins::PluginFatalShutdown>>,
+    terminals: &crate::terminal_service::TerminalService,
+) -> Option<(String, String)> {
+    const IPC_POLL_INTERVAL: Duration = Duration::from_millis(25);
+    loop {
+        if let Some(fatal) = fatal_rx.borrow().clone() {
+            let code = "REQUIRED_PLUGIN_FAILED".to_owned();
+            terminals.shutdown(true);
+            append_daemon_log(
+                home,
+                "error",
+                "Worker exiting fatally after required plugin failure",
+                json!({
+                    "pid": worker_pid,
+                    "code": code,
+                    "pluginId": fatal.plugin_id,
+                    "reason": fatal.reason,
+                }),
+            );
+            let _ = ipc.write_json(&WorkerToSupervisor::Fatal {
+                code: Some(code.clone()),
+                reason: fatal.reason.clone(),
+            });
+            return Some((code, fatal.reason));
+        }
+
+        match ipc.read_json_timeout::<SupervisorToWorker>(IPC_POLL_INTERVAL) {
+            Ok(None) => continue,
+            Ok(Some(SupervisorToWorker::Heartbeat)) => {}
+            Ok(Some(SupervisorToWorker::GracefulShutdown {
+                reason,
+                keep_terminals,
+            })) => {
+                terminals.shutdown(keep_terminals);
+                append_daemon_log(
+                    home,
+                    "info",
+                    "Worker graceful shutdown",
+                    json!({
+                        "pid": worker_pid,
+                        "reason": reason,
+                        "keepTerminals": keep_terminals,
+                    }),
+                );
+                return None;
+            }
+            Err(_) => {
+                terminals.shutdown(true);
+                append_daemon_log(
+                    home,
+                    "warn",
+                    "Supervisor IPC lost; worker exiting cleanly",
+                    json!({ "pid": worker_pid }),
+                );
+                return None;
+            }
+        }
+    }
 }
 
 /// Appends a structured JSON line to `$LYREL_HOME/daemon.log` with private permissions (best-effort).
@@ -768,5 +841,62 @@ pub fn append_daemon_log(home: &Path, level: &str, msg: &str, fields: serde_json
             }
             let _ = file.write_all(line.as_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::PluginFatalShutdown;
+    use crate::terminal_service::{TerminalService, TerminalServiceConfig};
+
+    #[test]
+    fn runtime_required_plugin_fatal_emits_ipc_fatal_and_exits_worker() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let listener = IpcListener::bind(tmp.path(), "worker-fatal-test").expect("bind ipc");
+        let endpoint = listener.endpoint().to_owned();
+        let (fatal_tx, fatal_rx) = tokio::sync::watch::channel::<Option<PluginFatalShutdown>>(None);
+
+        let sup_thread = thread::spawn(move || {
+            let mut conn = listener.accept().expect("accept worker ipc");
+            conn.read_json::<WorkerToSupervisor>()
+                .expect("read fatal frame")
+        });
+
+        let mut worker_ipc = connect_ipc(&endpoint, Duration::from_secs(5)).expect("connect ipc");
+        let terminals =
+            TerminalService::initialize(TerminalServiceConfig::new(tmp.path().to_path_buf()));
+
+        let fire_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            let _ = fatal_tx.send(Some(PluginFatalShutdown {
+                plugin_id: "crit-plugin".to_owned(),
+                reason: "required plugin 'crit-plugin' exited unexpectedly".to_owned(),
+            }));
+        });
+
+        let outcome =
+            await_worker_runtime_exit(tmp.path(), 4242, &mut worker_ipc, fatal_rx, &terminals);
+        fire_thread.join().expect("fire thread");
+        let sent = sup_thread.join().expect("supervisor thread");
+
+        assert_eq!(
+            outcome,
+            Some((
+                "REQUIRED_PLUGIN_FAILED".to_owned(),
+                "required plugin 'crit-plugin' exited unexpectedly".to_owned()
+            ))
+        );
+        assert_eq!(
+            sent,
+            WorkerToSupervisor::Fatal {
+                code: Some("REQUIRED_PLUGIN_FAILED".to_owned()),
+                reason: "required plugin 'crit-plugin' exited unexpectedly".to_owned(),
+            }
+        );
+
+        let log_text = std::fs::read_to_string(daemon_log_path(tmp.path())).expect("daemon.log");
+        assert!(log_text.contains("REQUIRED_PLUGIN_FAILED"));
+        assert!(log_text.contains("crit-plugin"));
     }
 }

@@ -25,6 +25,7 @@ use crate::http_server::SharedDaemonState;
 use crate::owned_subscriptions::SourceId;
 use crate::revocation::RevocationEvent;
 use crate::ws_transport::{OutboundSender, send_rpc_error_pub, send_session_json_pub};
+use lyrel_plugin_sdk::hooks::PluginHookName;
 
 const DEFAULT_INVITATION_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_INVITATION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -132,6 +133,29 @@ pub async fn handle_access_message(
                     return;
                 }
             };
+            if let Err(err) = state
+                .plugins
+                .hooks()
+                .run_blocking(
+                    PluginHookName::AccessPolicyBefore,
+                    json!({
+                        "accountId": caller.account_id,
+                        "mode": parsed_mode.map(|m| m.as_str()),
+                        "relayRequiresAuth": req.relay_requires_auth,
+                    }),
+                    None,
+                )
+                .await
+            {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(wire_tag),
+                    &err.code,
+                    &err.message,
+                );
+                return;
+            }
             let applied = match state
                 .access
                 .set_policy_with_info(parsed_mode, req.relay_requires_auth)
@@ -718,6 +742,30 @@ pub async fn handle_access_message(
                 }
             };
 
+            if let Err(err) = state
+                .plugins
+                .hooks()
+                .run_blocking(
+                    PluginHookName::AccessInvitationBefore,
+                    json!({
+                        "action": "create",
+                        "accountId": caller.account_id,
+                        "targetKind": req.target_kind,
+                        "ttlMs": ttl_ms,
+                    }),
+                    None,
+                )
+                .await
+            {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(wire_tag),
+                    &err.code,
+                    &err.message,
+                );
+                return;
+            }
             let expires_at = Utc::now() + ChronoDuration::milliseconds(ttl_ms);
             let created =
                 match state
@@ -801,6 +849,29 @@ pub async fn handle_access_message(
             }
         },
         AccessInbound::InvitationRevokeRequest(req) => {
+            if let Err(err) = state
+                .plugins
+                .hooks()
+                .run_blocking(
+                    PluginHookName::AccessInvitationBefore,
+                    json!({
+                        "action": "revoke",
+                        "accountId": caller.account_id,
+                        "invitationId": req.invitation_id,
+                    }),
+                    None,
+                )
+                .await
+            {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some(wire_tag),
+                    &err.code,
+                    &err.message,
+                );
+                return;
+            }
             match state.access.revoke_invitation_checked(&req.invitation_id) {
                 Ok(revoked) => {
                     send_session_json_pub(

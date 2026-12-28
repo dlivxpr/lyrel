@@ -131,6 +131,22 @@ pub fn speech_models_dir(home: &Path) -> PathBuf {
     home.join("speech").join("models")
 }
 
+/// Directory storing installed plugins and registry metadata (`$LYREL_HOME/plugins`).
+pub fn plugins_dir(home: &Path) -> PathBuf {
+    home.join("plugins")
+}
+
+/// Path to the persisted plugin registry file (`$LYREL_HOME/plugins/registry.json`).
+pub fn plugins_registry_path(home: &Path) -> PathBuf {
+    plugins_dir(home).join("registry.json")
+}
+
+/// Persistent per-plugin data directory retained across `reload`, `disable`, and `remove`
+/// (`$LYREL_HOME/plugin-data/<pluginId>`).
+pub fn plugin_data_dir(home: &Path, plugin_id: &str) -> PathBuf {
+    home.join("plugin-data").join(plugin_id)
+}
+
 /// Platform `sockaddr_un.sun_path` byte budget excluding trailing NUL.
 pub const fn platform_unix_socket_max_bytes() -> usize {
     #[cfg(any(

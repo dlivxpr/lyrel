@@ -34,7 +34,17 @@ use crate::password_limiter::{
     PasswordAttemptLimiter, PasswordHashError, PasswordVerifyOutcome, hash_password_blocking,
     verify_password_blocking,
 };
+use crate::plugins::hooks::PluginHookDispatcher;
 use crate::revocation::{RevocationBus, RevocationEvent};
+use lyrel_plugin_sdk::hooks::PluginHookName;
+use serde_json::json;
+
+fn transport_label(transport: AccessTransport) -> &'static str {
+    match transport {
+        AccessTransport::Direct => "direct",
+        AccessTransport::Relay => "relay",
+    }
+}
 
 const DAEMON_KEYPAIR_FILE: &str = "daemon-keypair.json";
 const HOST_PASSWORD_FILE: &str = "host-password.json";
@@ -49,6 +59,19 @@ const LEGACY_HELLO_REJECTED_REASONS: [&str; 3] = [
     "incompatible_protocol",
 ];
 
+/// Reserved principal prefix assigned exclusively to running server-side plugin subprocesses.
+pub const PLUGIN_SERVICE_ACCOUNT_PREFIX: &str = "plugin:";
+
+/// Returns `true` when `principal_id` uses the reserved `plugin:<id>` service-account namespace.
+pub fn is_reserved_plugin_principal(principal_id: &str) -> bool {
+    principal_id.starts_with(PLUGIN_SERVICE_ACCOUNT_PREFIX)
+}
+
+/// Formats the reserved service account identity for `plugin_id` (`plugin:<id>`).
+pub fn plugin_service_account(plugin_id: &str) -> String {
+    format!("{PLUGIN_SERVICE_ACCOUNT_PREFIX}{plugin_id}")
+}
+
 /// Persisted daemon access mode stored in `access_policy.mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,7 +83,7 @@ pub enum AccessMode {
 }
 
 impl AccessMode {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Open => "open",
             Self::Protected => "protected",
@@ -378,6 +401,11 @@ pub trait SignInPluginHook: Send + Sync {
         hello: &WsHelloMessage,
         transport: AccessTransport,
     ) -> Pin<Box<dyn Future<Output = SignInPluginOutcome> + Send + '_>>;
+
+    /// Returns `true` only for the default placeholder [`NoopSignInPluginHook`].
+    fn is_noop(&self) -> bool {
+        false
+    }
 }
 
 /// Default no-op plugin hook that abstains from every connection.
@@ -391,6 +419,10 @@ impl SignInPluginHook for NoopSignInPluginHook {
         _transport: AccessTransport,
     ) -> Pin<Box<dyn Future<Output = SignInPluginOutcome> + Send + '_>> {
         Box::pin(async { SignInPluginOutcome::None })
+    }
+
+    fn is_noop(&self) -> bool {
+        true
     }
 }
 
@@ -777,9 +809,10 @@ pub struct AccessService {
     keypair: DaemonKeyPair,
     password_state: Mutex<PasswordState>,
     password_limiter: Arc<PasswordAttemptLimiter>,
-    sign_in_plugin: Arc<dyn SignInPluginHook>,
+    sign_in_plugin: std::sync::RwLock<Arc<dyn SignInPluginHook>>,
     change_tx: broadcast::Sender<AccessChangeEvent>,
     revocation_bus: Mutex<Option<Arc<RevocationBus>>>,
+    plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
 }
 
 impl AccessService {
@@ -801,10 +834,23 @@ impl AccessService {
             keypair,
             password_state: Mutex::new(initial_pw),
             password_limiter,
-            sign_in_plugin,
+            sign_in_plugin: std::sync::RwLock::new(sign_in_plugin),
             change_tx,
             revocation_bus: Mutex::new(None),
+            plugin_hooks: std::sync::RwLock::new(None),
         }
+    }
+
+    /// Attaches the plugin lifecycle hook dispatcher for `access.*` hooks.
+    pub fn set_plugin_hooks(&self, hooks: Arc<PluginHookDispatcher>) {
+        *self.plugin_hooks.write().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+    }
+
+    fn plugin_hooks(&self) -> Option<Arc<PluginHookDispatcher>> {
+        self.plugin_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Attaches a shared [`RevocationBus`] so password changes also publish revocation events.
@@ -813,6 +859,22 @@ impl AccessService {
             .revocation_bus
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(bus);
+    }
+
+    /// Replaces the Step ② [`SignInPluginHook`] only when it is still [`NoopSignInPluginHook`].
+    ///
+    /// Preserves custom hooks injected directly into [`Self::new`] (e.g. unit/security tests).
+    pub fn install_default_sign_in_plugin_hook(&self, hook: Arc<dyn SignInPluginHook>) -> bool {
+        let mut guard = self
+            .sign_in_plugin
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.is_noop() {
+            *guard = hook;
+            true
+        } else {
+            false
+        }
     }
 
     /// Subscribes to live access directory change notifications.
@@ -907,6 +969,99 @@ impl AccessService {
         transport: AccessTransport,
         proven_device: Option<&WsHelloDevice>,
     ) -> AdmissionDecision {
+        let decision = self
+            .admit_network_hello_inner(hello, transport, proven_device)
+            .await;
+        let hooks = self.plugin_hooks();
+        match decision {
+            AdmissionDecision::Admitted(admission) => {
+                if let Some(ref h) = hooks {
+                    let check = h
+                        .run_blocking(
+                            PluginHookName::AccessAdmitBefore,
+                            json!({
+                                "accountId": admission.account_id,
+                                "accountLabel": admission.account_label,
+                                "clientId": hello.client_id,
+                                "transport": transport_label(transport),
+                            }),
+                            None,
+                        )
+                        .await;
+                    if let Err(err) = check {
+                        let spec = HelloRejectionSpec {
+                            reason: err.code.clone(),
+                            accepts: self.accepted_methods(),
+                            message: Some(err.message.clone()),
+                            action: None,
+                        };
+                        h.emit_fire_and_forget(
+                            PluginHookName::AccessDeniedAfter,
+                            json!({
+                                "clientId": hello.client_id,
+                                "accountId": admission.account_id,
+                                "reason": err.code,
+                                "message": err.message,
+                                "transport": transport_label(transport),
+                            }),
+                        );
+                        return AdmissionDecision::Rejected(spec);
+                    }
+                    h.emit_fire_and_forget(
+                        PluginHookName::AccessAdmitAfter,
+                        json!({
+                            "accountId": admission.account_id,
+                            "accountLabel": admission.account_label,
+                            "clientId": hello.client_id,
+                            "transport": transport_label(transport),
+                        }),
+                    );
+                }
+                AdmissionDecision::Admitted(admission)
+            }
+            AdmissionDecision::Rejected(spec) => {
+                if let Some(ref h) = hooks {
+                    h.emit_fire_and_forget(
+                        PluginHookName::AccessDeniedAfter,
+                        json!({
+                            "clientId": hello.client_id,
+                            "reason": spec.reason,
+                            "message": spec.message,
+                            "transport": transport_label(transport),
+                        }),
+                    );
+                }
+                AdmissionDecision::Rejected(spec)
+            }
+            AdmissionDecision::Throttled => AdmissionDecision::Throttled,
+        }
+    }
+
+    async fn admit_network_hello_inner(
+        &self,
+        hello: &WsHelloMessage,
+        transport: AccessTransport,
+        proven_device: Option<&WsHelloDevice>,
+    ) -> AdmissionDecision {
+        // Hard-reject external clients attempting to claim the reserved `plugin:<id>` namespace.
+        if is_reserved_plugin_principal(&hello.client_id)
+            || matches!(
+                &hello.auth,
+                Some(WsHelloAuth::LocalCredential { token })
+                    if is_reserved_plugin_principal(token)
+            )
+        {
+            return AdmissionDecision::Rejected(HelloRejectionSpec {
+                reason: "reserved_identity".to_owned(),
+                accepts: self.accepted_methods(),
+                message: Some(
+                    "The 'plugin:<id>' service account identity is reserved for internal plugin subprocesses"
+                        .to_owned(),
+                ),
+                action: None,
+            });
+        }
+
         let has_plugin_auth = matches!(hello.auth, Some(WsHelloAuth::Plugin { .. }));
         let use_invite_step = hello.invite.is_some() && !has_plugin_auth;
         let sent_password = match (&hello.auth, use_invite_step) {
@@ -929,12 +1084,28 @@ impl AccessService {
         }
 
         // Step ②: Sign-in plugin extension hook.
-        match self.sign_in_plugin.authenticate(hello, transport).await {
+        let sign_in_plugin = self
+            .sign_in_plugin
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match sign_in_plugin.authenticate(hello, transport).await {
             SignInPluginOutcome::Allow {
                 account_id,
                 label,
                 permissions,
             } => {
+                if is_reserved_plugin_principal(&account_id) {
+                    return AdmissionDecision::Rejected(HelloRejectionSpec {
+                        reason: "reserved_identity".to_owned(),
+                        accepts: self.accepted_methods(),
+                        message: Some(
+                            "Sign-in plugins may not impersonate reserved 'plugin:<id>' accounts"
+                                .to_owned(),
+                        ),
+                        action: None,
+                    });
+                }
                 return AdmissionDecision::Admitted(SessionAdmission {
                     account_id: account_id.clone(),
                     account_label: label,
@@ -952,6 +1123,17 @@ impl AccessService {
         if let Some(device) = proven_device {
             match self.lookup_device_credential(&device.public_key_b64) {
                 Ok(DeviceLookup::FoundActive(admission)) => {
+                    if is_reserved_plugin_principal(&admission.account_id) {
+                        return AdmissionDecision::Rejected(HelloRejectionSpec {
+                            reason: "reserved_identity".to_owned(),
+                            accepts: self.accepted_methods(),
+                            message: Some(
+                                "Reserved 'plugin:<id>' identity cannot authenticate over network WS"
+                                    .to_owned(),
+                            ),
+                            action: None,
+                        });
+                    }
                     return AdmissionDecision::Admitted(admission);
                 }
                 Ok(DeviceLookup::RevokedCredential) => {
@@ -1097,6 +1279,15 @@ impl AccessService {
                 relay_requires_auth: next_relay,
             })
         })?;
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AccessPolicyChangeAfter,
+                json!({
+                    "mode": next.mode.as_str(),
+                    "relayRequiresAuth": next.relay_requires_auth,
+                }),
+            );
+        }
         Ok(next)
     }
 
@@ -1160,6 +1351,16 @@ impl AccessService {
                 },
             })
         })?;
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AccessPolicyChangeAfter,
+                json!({
+                    "previousMode": applied.previous.mode.as_str(),
+                    "mode": applied.current.mode.as_str(),
+                    "relayRequiresAuth": applied.current.relay_requires_auth,
+                }),
+            );
+        }
         Ok(applied)
     }
 
@@ -1342,6 +1543,16 @@ impl AccessService {
         match updated {
             Ok(entry) => {
                 self.emit_accounts_changed();
+                if let Some(hooks) = self.plugin_hooks() {
+                    hooks.emit_fire_and_forget(
+                        PluginHookName::AccessAccountChangeAfter,
+                        json!({
+                            "action": "updated",
+                            "accountId": entry.id,
+                            "label": entry.label,
+                        }),
+                    );
+                }
                 Ok(entry)
             }
             Err(DatabaseError::Open(msg)) if msg.starts_with("NOT_FOUND:") => {
@@ -1484,6 +1695,16 @@ impl AccessService {
         match result {
             Ok(entry) => {
                 self.emit_accounts_changed();
+                if let Some(hooks) = self.plugin_hooks() {
+                    hooks.emit_fire_and_forget(
+                        PluginHookName::AccessAccountChangeAfter,
+                        json!({
+                            "action": "updated",
+                            "accountId": entry.id,
+                            "label": entry.label,
+                        }),
+                    );
+                }
                 Ok(entry)
             }
             Err(DatabaseError::Open(msg)) if msg.starts_with("REVOKED:") => Err(
@@ -1669,6 +1890,15 @@ impl AccessService {
         })?;
 
         self.emit_accounts_changed();
+        if let Some(hooks) = self.plugin_hooks() {
+            hooks.emit_fire_and_forget(
+                PluginHookName::AccessInvitationChangeAfter,
+                json!({
+                    "action": "created",
+                    "invitationId": id,
+                }),
+            );
+        }
         Ok(CreatedInvitation {
             id,
             token,
@@ -1711,6 +1941,15 @@ impl AccessService {
             Some(newly_revoked) => {
                 if newly_revoked {
                     self.emit_accounts_changed();
+                    if let Some(hooks) = self.plugin_hooks() {
+                        hooks.emit_fire_and_forget(
+                            PluginHookName::AccessInvitationChangeAfter,
+                            json!({
+                                "action": "revoked",
+                                "invitationId": invitation_id,
+                            }),
+                        );
+                    }
                 }
                 Ok(newly_revoked)
             }
@@ -1802,6 +2041,15 @@ impl AccessService {
             Some(newly_revoked) => {
                 if newly_revoked {
                     self.emit_accounts_changed();
+                    if let Some(hooks) = self.plugin_hooks() {
+                        hooks.emit_fire_and_forget(
+                            PluginHookName::AccessAccountChangeAfter,
+                            json!({
+                                "action": "revoked",
+                                "accountId": account_id,
+                            }),
+                        );
+                    }
                 }
                 Ok(newly_revoked)
             }

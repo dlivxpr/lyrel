@@ -1240,6 +1240,7 @@ impl AcpProviderSpec {
                 supports_rewind_both: false,
                 supports_steer: false,
                 per_task_stop_affordance: false,
+                supports_launch_wrap: true,
             },
             max_line_bytes: DEFAULT_ACP_MAX_LINE_BYTES,
             request_timeout: DEFAULT_ACP_REQUEST_TIMEOUT,

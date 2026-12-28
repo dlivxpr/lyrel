@@ -105,6 +105,7 @@ fn muse_capabilities() -> AgentCapabilityFlags {
         supports_rewind_both: false,
         supports_steer: false,
         per_task_stop_affordance: false,
+        supports_launch_wrap: true,
     }
 }
 

@@ -77,6 +77,7 @@ import { DiffReviewPanel } from "../diff";
 import { BranchSwitcher, EditorPanel } from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
+import { findPluginPanel, PluginPanelHost, PluginScreenHost } from "../plugins";
 import { hydrateUsagePrefs, UsageModal } from "../usage";
 import { DesktopRealtimeVoiceHost, voiceSessionStore } from "../voice";
 import {
@@ -149,6 +150,14 @@ function panelTitle(panelId: string): string {
   }
   if (panelId.startsWith("workflows:")) {
     return t("workflows.panel.title");
+  }
+  if (panelId.startsWith("plugin:")) {
+    const parts = panelId.slice(7).split(":");
+    const pid = safeDecodeSegment(parts[0] ?? "");
+    const subId = safeDecodeSegment(parts[1] ?? "");
+    const found = findPluginPanel(pid, subId);
+    if (found && typeof found.title === "string") return found.title;
+    return subId || pid || panelId;
   }
   if (panelId.startsWith("ws:")) {
     const rest = panelId.slice(3);
@@ -1330,6 +1339,21 @@ export function AppShell(props: AppShellProps): JSX.Element {
       );
     }
 
+    if (id.startsWith("plugin:")) {
+      const parts = id.slice(7).split(":");
+      const pluginId = safeDecodeSegment(parts[0] ?? "");
+      const subPanelId = safeDecodeSegment(parts[1] ?? "");
+      const tabId = safeDecodeSegment(parts.slice(2).join(":") || "default");
+      return (
+        <PluginPanelHost
+          testID={`dock-panel-${id}`}
+          pluginId={pluginId}
+          panelId={subPanelId}
+          tabId={tabId}
+        />
+      );
+    }
+
     if (id.startsWith("ws:")) {
       const rest = id.slice(3);
       const sep = rest.indexOf(":");
@@ -1627,6 +1651,15 @@ export function AppShell(props: AppShellProps): JSX.Element {
                 onOpenHostSettings={() =>
                   navigate({ kind: "settings", section: "hosts" })
                 }
+              />
+            );
+          }
+          if (route.kind === "plugin") {
+            return (
+              <PluginScreenHost
+                pluginId={route.pluginId}
+                screenId={route.screenId}
+                rawQuery={route.query}
               />
             );
           }

@@ -186,6 +186,21 @@ impl IpcStream {
         Ok(serde_json::from_str(line.trim_end())?)
     }
 
+    /// Reads one JSON frame if available before `timeout`, returning `Ok(None)` on timeout.
+    ///
+    /// Keeps the underlying writer usable immediately after timeout (no blocked `ReadFile`
+    /// competing with synchronous `WriteFile` on Windows Named Pipes).
+    pub fn read_json_timeout<T: for<'de> Deserialize<'de>>(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<T>, IpcError> {
+        if !self.reader.buffer().is_empty() || self.reader.get_ref().has_pending_input(timeout)? {
+            self.read_json().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Sends a single JSON frame and waits for one JSON reply.
     pub fn request_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
         &mut self,
@@ -290,6 +305,26 @@ impl PlatformStream {
         Ok(Self {
             stream: self.stream.try_clone()?,
         })
+    }
+
+    fn has_pending_input(&self, timeout: Duration) -> io::Result<bool> {
+        use std::os::unix::io::AsRawFd;
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to a valid single `pollfd` describing our open Unix stream fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(rc > 0)
     }
 }
 
@@ -410,7 +445,7 @@ mod win_pipe {
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
     };
 
     use crate::win_security::{
@@ -453,6 +488,40 @@ mod win_pipe {
             Ok(Self {
                 inner: Arc::clone(&self.inner),
             })
+        }
+
+        pub fn has_pending_input(&self, timeout: Duration) -> io::Result<bool> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let mut avail: u32 = 0;
+                // SAFETY: `self.inner.handle` is a valid duplex pipe handle; `PeekNamedPipe`
+                // never blocks competing synchronous `WriteFile` calls.
+                let ok = unsafe {
+                    PeekNamedPipe(
+                        self.inner.handle,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut avail,
+                        ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    let err = io::Error::last_os_error();
+                    // ERROR_BROKEN_PIPE (109) means EOF is ready to be observed by read_json().
+                    if err.raw_os_error() == Some(109) {
+                        return Ok(true);
+                    }
+                    return Err(err);
+                }
+                if avail > 0 {
+                    return Ok(true);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 

@@ -117,6 +117,13 @@ impl TunnelError {
 /// Lifecycle update emitted by a running [`TunnelSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TunnelUpdate {
+    /// Tunnel connection is being established (optional stability marker known upfront).
+    Connecting {
+        /// Address stability (`ephemeral` or `stable`), when declared by the provider.
+        stability: Option<TunnelStability>,
+        /// Optional human-readable detail.
+        detail: Option<String>,
+    },
     /// Public URL is live and forwarding traffic.
     Ready {
         /// Public HTTPS URL assigned by the provider.
@@ -694,6 +701,40 @@ impl TunnelManager {
         guard.push(provider);
     }
 
+    /// Unregisters a tunnel provider by ID and immediately closes any active exposures owned by it.
+    ///
+    /// Returns the IDs of exposures that were closed.
+    pub async fn unregister_provider(&self, provider_id: &str) -> Vec<String> {
+        {
+            let mut guard = self.providers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|p| p.id() != provider_id);
+        }
+        let target_ids: Vec<String> = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .exposures
+                .values()
+                .filter(|exp| {
+                    exp.provider_id == provider_id
+                        && matches!(
+                            exp.state,
+                            TunnelExposureState::Connecting
+                                | TunnelExposureState::Ready
+                                | TunnelExposureState::Reconnecting
+                        )
+                })
+                .map(|exp| exp.id.clone())
+                .collect()
+        };
+        let mut closed = Vec::with_capacity(target_ids.len());
+        for id in target_ids {
+            if self.close_exposure(&id).await.unwrap_or(false) {
+                closed.push(id);
+            }
+        }
+        closed
+    }
+
     /// Lists all registered tunnel providers with live availability checks.
     pub async fn list_providers(&self) -> Vec<TunnelProviderInfo> {
         let providers: Vec<Arc<dyn TunnelProvider>> = self
@@ -798,6 +839,15 @@ impl TunnelManager {
         let deadline = tokio::time::Instant::now() + ready_timeout;
         let ready_update = loop {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(TunnelUpdate::Connecting { stability, detail })) => {
+                    self.update_exposure(&exposure_id, |exp| {
+                        exp.state = TunnelExposureState::Connecting;
+                        if stability.is_some() {
+                            exp.stability = stability;
+                        }
+                        exp.detail = detail;
+                    });
+                }
                 Ok(Some(TunnelUpdate::Ready {
                     url,
                     stability,
@@ -840,6 +890,15 @@ impl TunnelManager {
         let monitor = tokio::spawn(async move {
             while let Some(update) = rx.recv().await {
                 match update {
+                    TunnelUpdate::Connecting { stability, detail } => {
+                        mgr.update_if_not_closed(&mon_id, |exp| {
+                            exp.state = TunnelExposureState::Connecting;
+                            if stability.is_some() {
+                                exp.stability = stability;
+                            }
+                            exp.detail = detail;
+                        });
+                    }
                     TunnelUpdate::Ready {
                         url,
                         stability,

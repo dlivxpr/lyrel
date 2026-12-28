@@ -99,6 +99,9 @@ pub struct AgentCapabilityFlags {
     /// detached background subagents (e.g. Claude Code).
     #[serde(default)]
     pub per_task_stop_affordance: bool,
+    /// True when the provider supports single-valued `launchWrap` (`session.launch_wrap`).
+    #[serde(default)]
+    pub supports_launch_wrap: bool,
 }
 
 /// Thinking/effort level option on a model definition.
@@ -844,6 +847,24 @@ pub trait ProviderInstallationHooks: Send + Sync {
     ) -> BoxFuture<'_, Result<ProviderUpdateOutcome, AgentProviderError>>;
 }
 
+/// Structured contributions merged across `agent.open.before` plugin hooks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOpenPatch {
+    /// Additional environment variables merged in plugin-ID order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Additional tool descriptors appended in plugin-ID order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    /// Additional MCP server descriptors merged by server name in plugin-ID order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mcp_servers: BTreeMap<String, Value>,
+    /// Additional system prompt text joined in plugin-ID order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_system_prompt: Option<String>,
+}
+
 /// Configuration used when creating or resuming a provider session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -874,6 +895,9 @@ pub struct AgentSessionConfig {
     /// Per-agent HTTP MCP bridge endpoint; omitted for providers with native Lyrel tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_endpoint: Option<McpSessionEndpoint>,
+    /// Merged `agent.open.before` plugin hook contributions, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_patch: Option<AgentOpenPatch>,
 }
 
 /// Provider/session errors with stable machine-readable error codes.
@@ -991,6 +1015,31 @@ pub trait ProviderClient: Send + Sync {
 
     /// Isolated credentials directory bound to this provider instance, if any.
     fn credentials_dir(&self) -> Option<&str> {
+        None
+    }
+
+    /// Exact declared standard capability wire names (e.g. the 21 plugin `AgentProvider` strings).
+    fn declared_capabilities(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Whether explicit user configuration is required before sessions can start.
+    fn requires_configuration(&self) -> bool {
+        false
+    }
+
+    /// Whether derived multi-instance providers (`extends`) are allowed for this provider.
+    fn supports_multi_instance(&self) -> bool {
+        true
+    }
+
+    /// Optional custom cache key declared by a plugin provider to scope snapshot entries.
+    fn custom_cache_key(&self) -> Option<&str> {
+        None
+    }
+
+    /// Owning plugin ID when this provider was registered by a third-party plugin.
+    fn plugin_owner_id(&self) -> Option<&str> {
         None
     }
 

@@ -5,13 +5,24 @@
 //! closing bypasses such as `<script/>`, uppercase tags, XML character entities,
 //! comments hiding markup, and DTD/entity expansion attacks.
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 use nsh_core::prelude::*;
 use roxmltree::{Document, Node, ParsingOptions};
 
+use crate::plugin_bundle_cache::compute_sha256_hex;
+use crate::slice8_dto::PluginSvgValidationResultDto;
+
 /// Maximum allowed UTF-8 byte length for untrusted inline SVG icons (64 KiB).
 pub const PLUGIN_SVG_ICON_MAX_BYTES: usize = 64 * 1024;
+
+/// Maximum number of cached SVG validation outcomes kept in memory.
+pub const MAX_SVG_CACHE_ENTRIES: usize = 256;
+
+/// Safe generic placeholder SVG icon returned whenever untrusted markup is rejected.
+pub const PLUGIN_SVG_FALLBACK_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><circle cx="12" cy="12" r="3"/></svg>"#;
 
 /// Maximum number of XML nodes allowed while parsing an untrusted SVG icon.
 const MAX_SVG_NODES: u32 = 4096;
@@ -43,6 +54,128 @@ impl SvgIcon {
     /// and any non-whitelisted markup.
     pub fn sanitize(raw: String) -> Result<String, String> {
         sanitize_svg_icon(&raw)
+    }
+}
+
+/// Bounded LRU cache keyed by raw content SHA-256 for plugin SVG icon validation.
+pub struct PluginSvgCacheCore {
+    max_entries: usize,
+    entries: HashMap<String, PluginSvgValidationResultDto>,
+    order: VecDeque<String>,
+}
+
+impl PluginSvgCacheCore {
+    /// Creates a new bounded SVG validation cache with capacity `max_entries` (minimum `1`).
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    /// Validates and sanitizes `raw`, returning a cached result on SHA-256 hit or falling
+    /// back safely to [`PLUGIN_SVG_FALLBACK_ICON`] when rejected or oversized.
+    pub fn validate_and_sanitize(&mut self, raw: &str) -> PluginSvgValidationResultDto {
+        let sha256 = compute_sha256_hex(raw.as_bytes());
+        if let Some(existing) = self.entries.get(&sha256).cloned() {
+            self.touch(&sha256);
+            return existing;
+        }
+
+        let result = match sanitize_svg_icon(raw) {
+            Ok(sanitized_svg) => PluginSvgValidationResultDto {
+                valid: true,
+                sanitized_svg,
+                sha256: sha256.clone(),
+                reason: None,
+                used_fallback: false,
+            },
+            Err(reason) => PluginSvgValidationResultDto {
+                valid: false,
+                sanitized_svg: PLUGIN_SVG_FALLBACK_ICON.to_owned(),
+                sha256: sha256.clone(),
+                reason: Some(reason),
+                used_fallback: true,
+            },
+        };
+
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(sha256.clone());
+        self.entries.insert(sha256, result.clone());
+        result
+    }
+
+    /// Removes all cached SVG validation entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Returns the number of cached SVG validation entries currently retained.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when the cache holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.to_owned());
+        }
+    }
+}
+
+fn shared_svg_cache() -> &'static Mutex<PluginSvgCacheCore> {
+    static CACHE: OnceLock<Mutex<PluginSvgCacheCore>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PluginSvgCacheCore::new(MAX_SVG_CACHE_ENTRIES)))
+}
+
+/// Content SHA-256 cached SVG icon validator & sanitizer exposed to TSX.
+#[module]
+pub struct PluginSvgCache;
+
+#[module]
+impl PluginSvgCache {
+    /// Validates and sanitizes an untrusted plugin SVG icon with bounded SHA-256 caching.
+    ///
+    /// Never throws/panics: any invalid, DTD, scripted, external-ref, or oversized (`> 64 KiB`)
+    /// markup returns `{ valid: false, usedFallback: true, sanitizedSvg: fallbackIcon, reason }`.
+    pub fn validate_cached(raw: String) -> PluginSvgValidationResultDto {
+        shared_svg_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .validate_and_sanitize(&raw)
+    }
+
+    /// Returns the safe generic placeholder SVG markup used on fallback.
+    pub fn fallback_icon() -> String {
+        PLUGIN_SVG_FALLBACK_ICON.to_owned()
+    }
+
+    /// Returns the current number of entries held in the bounded SVG validation cache.
+    pub fn size() -> u32 {
+        shared_svg_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len() as u32
+    }
+
+    /// Clears all entries from the bounded SVG validation cache.
+    pub fn clear() {
+        shared_svg_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -618,5 +751,50 @@ mod tests {
             sanitized.contains(r#"<path d="M0 0h1v1z"/>"#),
             "safe path child lost: {sanitized}"
         );
+    }
+
+    #[test]
+    fn svg_cache_caches_by_sha256_falls_back_safely_and_enforces_lru_bound() {
+        let mut cache = PluginSvgCacheCore::new(2);
+        let valid_a = r#"<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>"#;
+        let bad_script = "<svg><script>alert(1)</script></svg>";
+        let valid_b = r#"<svg viewBox="0 0 24 24"><rect width="8" height="8"/></svg>"#;
+
+        let res_a1 = cache.validate_and_sanitize(valid_a);
+        assert!(res_a1.valid);
+        assert!(!res_a1.used_fallback);
+        assert_eq!(res_a1.reason, None);
+        assert_eq!(res_a1.sha256, compute_sha256_hex(valid_a.as_bytes()));
+
+        let res_a2 = cache.validate_and_sanitize(valid_a);
+        assert_eq!(res_a1, res_a2);
+        assert_eq!(cache.len(), 1);
+
+        let res_bad = cache.validate_and_sanitize(bad_script);
+        assert!(!res_bad.valid);
+        assert!(res_bad.used_fallback);
+        assert_eq!(res_bad.sanitized_svg, PLUGIN_SVG_FALLBACK_ICON);
+        assert_eq!(
+            res_bad.reason.as_deref(),
+            Some("script elements are not allowed")
+        );
+        assert_eq!(cache.len(), 2);
+
+        // Touch valid_a so bad_script becomes least-recently-used and is evicted when valid_b arrives.
+        let _ = cache.validate_and_sanitize(valid_a);
+        let res_b = cache.validate_and_sanitize(valid_b);
+        assert!(res_b.valid);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.entries.contains_key(&res_a1.sha256));
+        assert!(cache.entries.contains_key(&res_b.sha256));
+        assert!(!cache.entries.contains_key(&res_bad.sha256));
+
+        // Oversized payload falls back safely without panicking.
+        let oversized = format!("<svg>{}</svg>", " ".repeat(PLUGIN_SVG_ICON_MAX_BYTES));
+        let res_big = cache.validate_and_sanitize(&oversized);
+        assert!(!res_big.valid);
+        assert!(res_big.used_fallback);
+        assert_eq!(res_big.sanitized_svg, PLUGIN_SVG_FALLBACK_ICON);
+        assert_eq!(res_big.reason.as_deref(), Some("exceeds 64 KiB"));
     }
 }

@@ -1702,6 +1702,7 @@ dependencies = [
  "httpdate",
  "libc",
  "lyrel-crypto",
+ "lyrel-plugin-sdk",
  "lyrel-protocol",
  "lyrel-terminal-worker",
  "lyrel-workflows",
@@ -1745,6 +1746,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.28.0",
@@ -1753,6 +1755,16 @@ dependencies = [
  "webview2-com",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "lyrel-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "lyrel-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

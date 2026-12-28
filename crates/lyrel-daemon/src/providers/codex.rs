@@ -354,6 +354,7 @@ fn codex_capabilities() -> AgentCapabilityFlags {
         supports_rewind_both: false,
         supports_steer: true,
         per_task_stop_affordance: false,
+        supports_launch_wrap: true,
     }
 }
 
@@ -432,6 +433,7 @@ impl ProviderClient for CodexProvider {
                 launch_wrap: self.config.launch_wrap.clone(),
                 credentials_dir: None,
                 mcp_endpoint: None,
+                open_patch: None,
             };
             let args = self.build_app_server_args(&temp_cfg);
             let (child, stdin, stdout, ledger_id) = self.spawn_app_server(

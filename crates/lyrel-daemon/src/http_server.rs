@@ -67,6 +67,7 @@ use crate::network_tunnel::{
 };
 use crate::owned_subscriptions::SessionDelivery;
 use crate::paths::provider_snapshots_cache_path;
+use crate::plugins::{PluginRuntimeConfig, PluginRuntimeService};
 use crate::projects::{ProjectError, ProjectRegistry};
 use crate::provider_installation::ProviderInstallationService;
 use crate::provider_instances::{ProviderInstanceAdapter, ProviderInstanceStore};
@@ -213,6 +214,8 @@ pub struct SharedDaemonState {
     pub speech: Arc<SpeechService>,
     /// Durable workflow runtime (`lyrel-workflows` persisted non-destructively in `agent_storage_meta`).
     pub workflows: Arc<WorkflowRuntime>,
+    /// Server-side **Plugin** subprocess runtime, `required: true` gate, and redacted logs.
+    pub plugins: Arc<PluginRuntimeService>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
     /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
@@ -665,6 +668,40 @@ impl SharedDaemonState {
             lyrel_home.clone(),
             Arc::new(AgentManagerScheduleExecutor::new(Arc::clone(&agents))),
         ));
+        let plugins_host_name = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "lyrel-host".to_owned());
+        let plugins = PluginRuntimeService::new(
+            PluginRuntimeConfig::new(
+                lyrel_home.clone(),
+                access.server_id().to_owned(),
+                plugins_host_name,
+            ),
+            Arc::clone(&daemon_config),
+            Arc::clone(&managed_processes),
+            Arc::clone(&revocation),
+            Arc::clone(&active_sessions),
+            daemon_shutdown.clone(),
+        );
+        let plugin_hooks = Arc::clone(plugins.hooks());
+        agents.set_plugin_hooks(Arc::clone(&plugin_hooks));
+        terminals.set_plugin_hooks(Arc::clone(&plugin_hooks));
+        workspace_scripts.set_plugin_hooks(Arc::clone(&plugin_hooks));
+        access.set_plugin_hooks(plugin_hooks);
+        plugins
+            .providers()
+            .bind_snapshots(Arc::clone(agents.snapshots()));
+        plugins
+            .tunnel_providers()
+            .bind_tunnels(Arc::clone(&tunnels));
+        // Replace default NoopSignInPluginHook with plugin-backed AccessAuthenticators
+        // (preserving custom hooks injected directly into AccessService::new).
+        access
+            .install_default_sign_in_plugin_hook(Arc::clone(plugins.access_authenticators())
+                as Arc<dyn crate::access::SignInPluginHook>);
+        // Bridge plugin-registered read-only UsageSources into UsageService (gated by Check usage).
+        usage.set_dynamic_source_provider(Arc::clone(plugins.usage_sources())
+            as Arc<dyn crate::plugins::usage_sources::DynamicUsageSourceProvider>);
         let schedules_for_tools = Arc::clone(&schedules);
         tool_catalog.set_schedule_executor(Arc::new(move |tool_name, args| {
             execute_schedule_tool(&schedules_for_tools, tool_name, args)
@@ -733,6 +770,7 @@ impl SharedDaemonState {
             schedules,
             speech,
             workflows,
+            plugins,
             daemon_shutdown,
             lyrel_home,
             relay: Mutex::new(None),
@@ -779,6 +817,7 @@ pub struct DaemonHttpServer {
     workspace_scripts: Arc<WorkspaceScriptManager>,
     tunnels: Arc<TunnelManager>,
     speech: Arc<SpeechService>,
+    plugins: Arc<PluginRuntimeService>,
     task: JoinHandle<()>,
 }
 
@@ -789,16 +828,38 @@ impl DaemonHttpServer {
         state: Arc<SharedDaemonState>,
         config: HttpServerConfig,
     ) -> io::Result<Self> {
+        // Start all enabled `required: true` plugins and release Schedules::PluginsReadyGate
+        // BEFORE accepting client traffic. Any required plugin failure fails closed.
+        state
+            .plugins
+            .startup_plugins_and_release_gate(&state.schedules)
+            .await
+            .map_err(|err| io::Error::other(err.to_string()))?;
         let listener = TcpListener::bind(addr).await?;
         Self::from_listener(listener, state, config)
     }
 
     /// Starts the shared HTTP/WS server on an already-bound [`TcpListener`].
+    ///
+    /// Note: callers that bypass [`Self::bind`] are responsible for invoking
+    /// `state.plugins.startup_plugins_and_release_gate(&state.schedules)` beforehand.
+    /// If enabled `required: true` plugins are not yet running, this method emits a
+    /// diagnostic warning to `daemon.log` and leaves `PluginsReadyGate` gated until
+    /// startup completes.
     pub fn from_listener(
         listener: TcpListener,
         state: Arc<SharedDaemonState>,
         config: HttpServerConfig,
     ) -> io::Result<Self> {
+        let missing_required = state.plugins.enabled_required_not_running();
+        if !missing_required.is_empty() {
+            crate::supervisor::append_daemon_log(
+                &state.lyrel_home,
+                "warn",
+                "DaemonHttpServer::from_listener invoked before required plugins started; PluginsReadyGate remains gated",
+                json!({ "plugins": missing_required }),
+            );
+        }
         let local_addr = listener.local_addr()?;
         state.agents.set_mcp_endpoint_url(format!(
             "http://127.0.0.1:{}/_internal/mcp/agents",
@@ -829,6 +890,21 @@ impl DaemonHttpServer {
         let tunnels = Arc::clone(&state.tunnels);
         let workspace_scripts = Arc::clone(&state.workspace_scripts);
         let speech = Arc::clone(&state.speech);
+        let plugins = Arc::clone(&state.plugins);
+        // If a running `required: true` plugin exits unexpectedly, fail closed by cancelling
+        // both `daemon_shutdown` and the HTTP server shutdown token.
+        let mut fatal_rx = plugins.fatal_rx();
+        let fatal_shutdown = shutdown.clone();
+        let fatal_daemon_shutdown = daemon_shutdown.clone();
+        tokio::spawn(async move {
+            while fatal_rx.borrow_and_update().is_none() {
+                if fatal_rx.changed().await.is_err() {
+                    return;
+                }
+            }
+            fatal_daemon_shutdown.cancel();
+            fatal_shutdown.cancel();
+        });
         workspace_scripts.ensure_monitors_started();
         let ctx = AppContext {
             state,
@@ -854,6 +930,7 @@ impl DaemonHttpServer {
             workspace_scripts,
             tunnels,
             speech,
+            plugins,
             task,
         })
     }
@@ -867,6 +944,7 @@ impl DaemonHttpServer {
     pub async fn shutdown(self) {
         self.daemon_shutdown.cancel();
         self.shutdown.cancel();
+        self.plugins.shutdown_all().await;
         self.mcp_server.shutdown().await;
         self.workspace_scripts.shutdown().await;
         self.tunnels.shutdown().await;

@@ -12,6 +12,7 @@ pub mod forge_manifest;
 pub mod frame_transport;
 pub mod invite_links;
 pub mod limits;
+pub mod plugin_manifest;
 pub mod project_config;
 pub mod session;
 pub mod validation;

@@ -30,6 +30,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+use crate::plugins::hooks::PluginHookDispatcher;
 use crate::terminal_activity::{
     ActivityError, ActivityTransition, TerminalActivitySnapshot, TerminalActivityTracker,
 };
@@ -37,6 +38,8 @@ use crate::terminal_hooks::build_terminal_hook_env;
 use crate::terminal_profiles::{
     TerminalDaemonConfig, TerminalProfile, TerminalProfileError, TerminalProfileStore,
 };
+use lyrel_plugin_sdk::hooks::PluginHookName;
+use serde_json::json;
 
 const WORKER_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -810,6 +813,7 @@ pub struct TerminalService {
     events_tx: broadcast::Sender<TerminalDaemonEvent>,
     launch_lock: tokio::sync::Mutex<()>,
     incompatible_worker_error: Mutex<Option<String>>,
+    plugin_hooks: std::sync::RwLock<Option<Arc<PluginHookDispatcher>>>,
     self_weak: Mutex<std::sync::Weak<TerminalService>>,
 }
 
@@ -828,12 +832,25 @@ impl TerminalService {
             events_tx,
             launch_lock: tokio::sync::Mutex::new(()),
             incompatible_worker_error: Mutex::new(None),
+            plugin_hooks: std::sync::RwLock::new(None),
             self_weak: Mutex::new(std::sync::Weak::new()),
         });
         *svc.self_weak.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&svc);
         // Best-effort adoption on startup (instant when no records directory exists).
         let _ = svc.adopt_existing_workers();
         svc
+    }
+
+    /// Attaches the plugin lifecycle hook dispatcher for `terminal.create.before`.
+    pub fn set_plugin_hooks(&self, hooks: Arc<PluginHookDispatcher>) {
+        *self.plugin_hooks.write().unwrap_or_else(|e| e.into_inner()) = Some(hooks);
+    }
+
+    fn plugin_hooks(&self) -> Option<Arc<PluginHookDispatcher>> {
+        self.plugin_hooks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Sets the HTTP endpoint URL used for `LYREL_TERMINAL_ACTIVITY_URL` injection.
@@ -1195,11 +1212,53 @@ impl TerminalService {
             Some(params.cwd),
             params.name,
         )?;
-        let worker = self.ensure_current_worker().await?;
         let terminal_id = format!("term_{}", uuid::Uuid::new_v4().simple());
+        let mut env = resolved.env;
+
+        let (command, args) = if let Some(hooks) = self.plugin_hooks() {
+            let outcome = hooks
+                .run_blocking(
+                    PluginHookName::TerminalCreateBefore,
+                    json!({
+                        "terminalId": terminal_id,
+                        "workspaceId": params.workspace_id,
+                        "agentId": params.agent_id,
+                        "command": resolved.command,
+                        "args": resolved.args,
+                        "cwd": resolved.cwd,
+                    }),
+                    None,
+                )
+                .await
+                .map_err(|err| TerminalServiceError::Worker {
+                    code: err.code,
+                    message: err.message,
+                })?;
+            for (k, v) in outcome.open_patch.env {
+                env.insert(k, v);
+            }
+            if let Some(wrap) = outcome.wrap {
+                let Some(inner_cmd) = resolved.command else {
+                    return Err(TerminalServiceError::Worker {
+                        code: crate::plugins::hooks::ERR_LAUNCH_WRAP_UNSUPPORTED.to_owned(),
+                        message: "cannot apply launchWrap without an explicit terminal command"
+                            .to_owned(),
+                    });
+                };
+                let mut wrapped_args = wrap.args;
+                wrapped_args.push(inner_cmd);
+                wrapped_args.extend(resolved.args);
+                (Some(wrap.program), wrapped_args)
+            } else {
+                (resolved.command, resolved.args)
+            }
+        } else {
+            (resolved.command, resolved.args)
+        };
+
+        let worker = self.ensure_current_worker().await?;
         let token = self.activity.register_or_get_token(&terminal_id);
 
-        let mut env = resolved.env;
         if self.daemon_config().enable_terminal_agent_hooks {
             let activity_url = self.activity_url().unwrap_or_default();
             let hook_cli = resolve_hook_cli();
@@ -1216,8 +1275,8 @@ impl TerminalService {
             .rpc(
                 ControlMessage::CreateTerminal {
                     terminal_id: Some(terminal_id.clone()),
-                    command: resolved.command,
-                    args: resolved.args,
+                    command,
+                    args,
                     cwd: resolved.cwd.clone(),
                     env,
                     cols: params.cols.max(1),

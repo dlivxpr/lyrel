@@ -811,6 +811,7 @@ async fn safe_archive_3_classes_dirty_unborn_nested_ownership_kept_commits_and_r
             branch: None,
             base_ref: None,
             directory_left_behind: None,
+            worktree_manager_plugin_id: None,
             recovery: None,
         })
         .unwrap();

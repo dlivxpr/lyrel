@@ -757,6 +757,7 @@ fn claude_capabilities() -> AgentCapabilityFlags {
         supports_rewind_both: false,
         supports_steer: true,
         per_task_stop_affordance: true,
+        supports_launch_wrap: true,
     }
 }
 

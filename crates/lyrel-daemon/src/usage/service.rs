@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 
 use crate::daemon_config::DaemonConfigStore;
+use crate::plugins::usage_sources::{DynamicUsageSource, DynamicUsageSourceProvider};
 use crate::provider_instances::ProviderInstanceStore;
 use crate::proxy::ProxyConfig;
 use crate::usage::http::UsageHttpClient;
@@ -53,6 +54,7 @@ struct CachedReport {
 /// Central daemon service managing registered **Usage sources**, caching, backoff, and streaming.
 pub struct UsageService {
     sources: Vec<Arc<dyn UsageSource>>,
+    dynamic_sources: Mutex<Option<Arc<dyn DynamicUsageSourceProvider>>>,
     http: UsageHttpClient,
     config: Arc<DaemonConfigStore>,
     provider_instances: Option<Arc<ProviderInstanceStore>>,
@@ -94,6 +96,7 @@ impl UsageService {
         let (updates_tx, _) = broadcast::channel(128);
         Self {
             sources,
+            dynamic_sources: Mutex::new(None),
             http,
             config,
             provider_instances,
@@ -109,6 +112,16 @@ impl UsageService {
     /// Attaches an optional callback resolving `agent_id` -> `provider` for filtered queries.
     pub fn set_agent_provider_lookup(&self, lookup: AgentProviderLookup) {
         *self.agent_lookup.lock().unwrap_or_else(|e| e.into_inner()) = Some(lookup);
+    }
+
+    /// Attaches a dynamic read-only **Usage source** provider (e.g. plugin-registered sources).
+    ///
+    /// Queried exclusively when host **Check usage** is enabled (`usage.enabled = true`).
+    pub fn set_dynamic_source_provider(&self, provider: Arc<dyn DynamicUsageSourceProvider>) {
+        *self
+            .dynamic_sources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(provider);
     }
 
     /// Registers an additional [`UsageSource`] (e.g. Ticket 07 standalone/embedded sources).
@@ -300,7 +313,11 @@ impl UsageService {
                     .active_retry_at(&account.locator_key, now_ms)
                 {
                     let meta = UsageEntryMeta {
-                        source: source.as_ref(),
+                        source_id: source.id(),
+                        source_label: source.label(),
+                        icon: source.icon(),
+                        default_enabled: source.default_enabled(),
+                        refresh_policy: source.refresh_policy(),
                         account: &account,
                         report_id: &report_id,
                         now_ms,
@@ -333,12 +350,149 @@ impl UsageService {
                     let raw = src.fetch(&account, &fetch_ctx).await;
                     let entry = finalize_entry(
                         UsageEntryMeta {
-                            source: src.as_ref(),
+                            source_id: src.id(),
+                            source_label: src.label(),
+                            icon: src.icon(),
+                            default_enabled: src.default_enabled(),
+                            refresh_policy: src.refresh_policy(),
                             account: &account,
                             report_id: &report_id,
                             now_ms,
                             cached: cached.as_ref(),
                             provider_instances: inst_opt,
+                            login_errors: login_errs,
+                        },
+                        raw,
+                        &rate_limiter,
+                    );
+                    Some((entry, now_ms))
+                });
+            }
+        }
+
+        // Dynamic plugin-registered read-only usage sources (strictly gated by Check usage,
+        // never triggering lifecycle hooks).
+        let dynamic_snapshot: Vec<Arc<dyn DynamicUsageSource>> = {
+            let guard = self
+                .dynamic_sources
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard
+                .as_ref()
+                .map(|provider| provider.sources())
+                .unwrap_or_default()
+        };
+        for source in dynamic_snapshot {
+            if !self.is_enabled() {
+                join_set.abort_all();
+                return Ok(());
+            }
+            if let Some(target_base) = agent_base_provider
+                && !source.id().eq_ignore_ascii_case(target_base)
+            {
+                continue;
+            }
+            let discovery = source.discover(&scope).await;
+            let login_errors: Option<Vec<UsageLoginError>> = (!discovery.login_errors.is_empty())
+                .then(|| {
+                    discovery
+                        .login_errors
+                        .into_iter()
+                        .map(|e| UsageLoginError {
+                            harness: e.harness,
+                            report: e.report,
+                        })
+                        .collect()
+                });
+            for account in discovery.accounts {
+                let report_id = compose_report_id(source.id(), &account.account_key);
+                if let Some(filter) = &report_filter
+                    && !filter.contains(&report_id)
+                {
+                    continue;
+                }
+                let cached = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&report_id)
+                    .cloned();
+                if source.refresh_policy() == UsageRefresh::Manual && !options.force_refresh {
+                    let entry = match cached {
+                        Some(prev) => prev.entry,
+                        None => UsageReportEntry {
+                            id: report_id,
+                            account: UsageAccount {
+                                label: account.label.clone(),
+                            },
+                            fetched_at: format_iso_ms(now_ms),
+                            source_id: source.id().to_owned(),
+                            source_label: source.label().to_owned(),
+                            icon: Some(source.icon().to_owned()),
+                            default_enabled: Some(source.default_enabled()),
+                            provider_instances: None,
+                            refresh: Some(UsageRefresh::Manual),
+                            report: UsageEntryReport::NotFetched,
+                            successful_at: None,
+                            refresh_deferred: None,
+                            last_successful: None,
+                            login_errors: login_errors.clone(),
+                        },
+                    };
+                    self.store_and_emit(&entry, now_ms, false);
+                    on_update(entry);
+                    continue;
+                }
+                if let Some(retry_at_ms) = self
+                    .rate_limiter
+                    .active_retry_at(&account.locator_key, now_ms)
+                {
+                    let meta = UsageEntryMeta {
+                        source_id: source.id(),
+                        source_label: source.label(),
+                        icon: source.icon(),
+                        default_enabled: source.default_enabled(),
+                        refresh_policy: source.refresh_policy(),
+                        account: &account,
+                        report_id: &report_id,
+                        now_ms,
+                        cached: cached.as_ref(),
+                        provider_instances: None,
+                        login_errors: login_errors.clone(),
+                    };
+                    let entry = self.build_backoff_entry(
+                        meta,
+                        retry_at_ms,
+                        "Rate limited.".to_owned(),
+                        "rate_limited".to_owned(),
+                    );
+                    self.store_and_emit(&entry, now_ms, true);
+                    on_update(entry);
+                    continue;
+                }
+                let src = Arc::clone(&source);
+                let fetch_ctx = ctx.clone();
+                let login_errs = login_errors.clone();
+                let config_ref = Arc::clone(&self.config);
+                let rate_limiter = Arc::clone(&self.rate_limiter);
+                join_set.spawn(async move {
+                    // Re-verify Check usage immediately before plugin fetch.
+                    if !config_ref.usage_enabled() {
+                        return None;
+                    }
+                    let raw = src.fetch(&account, &fetch_ctx).await;
+                    let entry = finalize_entry(
+                        UsageEntryMeta {
+                            source_id: src.id(),
+                            source_label: src.label(),
+                            icon: src.icon(),
+                            default_enabled: src.default_enabled(),
+                            refresh_policy: src.refresh_policy(),
+                            account: &account,
+                            report_id: &report_id,
+                            now_ms,
+                            cached: cached.as_ref(),
+                            provider_instances: None,
                             login_errors: login_errs,
                         },
                         raw,
@@ -405,7 +559,11 @@ impl UsageService {
         deferred_reason: String,
     ) -> UsageReportEntry {
         let UsageEntryMeta {
-            source,
+            source_id,
+            source_label,
+            icon,
+            default_enabled,
+            refresh_policy,
             account,
             report_id,
             now_ms,
@@ -414,8 +572,7 @@ impl UsageService {
             login_errors,
         } = meta;
         let retry_at = format_iso_ms(retry_at_ms);
-        let refresh =
-            (source.refresh_policy() == UsageRefresh::Manual).then_some(UsageRefresh::Manual);
+        let refresh = (refresh_policy == UsageRefresh::Manual).then_some(UsageRefresh::Manual);
         if let Some(prev) = cached
             && let (Some(ok_ms), Some(last_ok)) =
                 (prev.last_successful_ms, prev.last_successful.clone())
@@ -427,10 +584,10 @@ impl UsageService {
                         label: account.label.clone(),
                     },
                     fetched_at: format_iso_ms(now_ms),
-                    source_id: source.id().to_owned(),
-                    source_label: source.label().to_owned(),
-                    icon: Some(source.icon().to_owned()),
-                    default_enabled: Some(source.default_enabled()),
+                    source_id: source_id.to_owned(),
+                    source_label: source_label.to_owned(),
+                    icon: Some(icon.to_owned()),
+                    default_enabled: Some(default_enabled),
                     provider_instances,
                     refresh,
                     report: UsageEntryReport::Available(last_ok.report.clone()),
@@ -449,10 +606,10 @@ impl UsageService {
                     label: account.label.clone(),
                 },
                 fetched_at: format_iso_ms(now_ms),
-                source_id: source.id().to_owned(),
-                source_label: source.label().to_owned(),
-                icon: Some(source.icon().to_owned()),
-                default_enabled: Some(source.default_enabled()),
+                source_id: source_id.to_owned(),
+                source_label: source_label.to_owned(),
+                icon: Some(icon.to_owned()),
+                default_enabled: Some(default_enabled),
                 provider_instances,
                 refresh,
                 report: UsageEntryReport::Error {
@@ -472,10 +629,10 @@ impl UsageService {
                 label: account.label.clone(),
             },
             fetched_at: format_iso_ms(now_ms),
-            source_id: source.id().to_owned(),
-            source_label: source.label().to_owned(),
-            icon: Some(source.icon().to_owned()),
-            default_enabled: Some(source.default_enabled()),
+            source_id: source_id.to_owned(),
+            source_label: source_label.to_owned(),
+            icon: Some(icon.to_owned()),
+            default_enabled: Some(default_enabled),
             provider_instances,
             refresh,
             report: UsageEntryReport::Error {
@@ -544,7 +701,11 @@ impl UsageService {
 }
 
 struct UsageEntryMeta<'a> {
-    source: &'a dyn UsageSource,
+    source_id: &'a str,
+    source_label: &'a str,
+    icon: &'a str,
+    default_enabled: bool,
+    refresh_policy: UsageRefresh,
     account: &'a UsageAccountRef,
     report_id: &'a str,
     now_ms: i64,
@@ -559,7 +720,11 @@ fn finalize_entry(
     rate_limiter: &RateLimitTracker,
 ) -> UsageReportEntry {
     let UsageEntryMeta {
-        source,
+        source_id,
+        source_label,
+        icon,
+        default_enabled,
+        refresh_policy,
         account,
         report_id,
         now_ms,
@@ -568,7 +733,7 @@ fn finalize_entry(
         login_errors,
     } = meta;
     let fetched_at = format_iso_ms(now_ms);
-    let refresh = (source.refresh_policy() == UsageRefresh::Manual).then_some(UsageRefresh::Manual);
+    let refresh = (refresh_policy == UsageRefresh::Manual).then_some(UsageRefresh::Manual);
 
     match raw {
         UsageReport::Available(avail) => {
@@ -579,10 +744,10 @@ fn finalize_entry(
                     label: account.label.clone(),
                 },
                 fetched_at: fetched_at.clone(),
-                source_id: source.id().to_owned(),
-                source_label: source.label().to_owned(),
-                icon: Some(source.icon().to_owned()),
-                default_enabled: Some(source.default_enabled()),
+                source_id: source_id.to_owned(),
+                source_label: source_label.to_owned(),
+                icon: Some(icon.to_owned()),
+                default_enabled: Some(default_enabled),
                 provider_instances,
                 refresh,
                 report: UsageEntryReport::Available(avail.clone()),
@@ -604,10 +769,10 @@ fn finalize_entry(
                     label: account.label.clone(),
                 },
                 fetched_at,
-                source_id: source.id().to_owned(),
-                source_label: source.label().to_owned(),
-                icon: Some(source.icon().to_owned()),
-                default_enabled: Some(source.default_enabled()),
+                source_id: source_id.to_owned(),
+                source_label: source_label.to_owned(),
+                icon: Some(icon.to_owned()),
+                default_enabled: Some(default_enabled),
                 provider_instances,
                 refresh,
                 report: UsageEntryReport::Unavailable { problem },
@@ -630,10 +795,10 @@ fn finalize_entry(
                         label: account.label.clone(),
                     },
                     fetched_at,
-                    source_id: source.id().to_owned(),
-                    source_label: source.label().to_owned(),
-                    icon: Some(source.icon().to_owned()),
-                    default_enabled: Some(source.default_enabled()),
+                    source_id: source_id.to_owned(),
+                    source_label: source_label.to_owned(),
+                    icon: Some(icon.to_owned()),
+                    default_enabled: Some(default_enabled),
                     provider_instances,
                     refresh,
                     report: UsageEntryReport::Available(last_ok.report.clone()),
@@ -652,10 +817,10 @@ fn finalize_entry(
                     label: account.label.clone(),
                 },
                 fetched_at,
-                source_id: source.id().to_owned(),
-                source_label: source.label().to_owned(),
-                icon: Some(source.icon().to_owned()),
-                default_enabled: Some(source.default_enabled()),
+                source_id: source_id.to_owned(),
+                source_label: source_label.to_owned(),
+                icon: Some(icon.to_owned()),
+                default_enabled: Some(default_enabled),
                 provider_instances,
                 refresh,
                 report: UsageEntryReport::Error { error, retry_at },

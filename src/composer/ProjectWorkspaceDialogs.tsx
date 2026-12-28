@@ -24,6 +24,11 @@ import {
   type ForgeSearchItem,
 } from "../forge/registry";
 import {
+  createControlledNewWorkspaceHandle,
+  listPluginNewWorkspaceItems,
+  NewWorkspacePluginItems,
+} from "../plugins";
+import {
   parseDirectorySuggestionsResponse,
   type DirectorySuggestionEntry,
 } from "./suggestions";
@@ -359,6 +364,13 @@ export interface NewWorkspaceDialogProps {
 export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element {
   const selectedProjectId = signal<string | null>(null);
   const titleDraft = signal("");
+  const pluginNewWorkspaceHandle = createControlledNewWorkspaceHandle({
+    onChange: (snap) => {
+      if (snap.title !== titleDraft()) {
+        titleDraft.set(snap.title);
+      }
+    },
+  });
   const isolation = signal<IsolationMode>("project_directory");
   const worktreeSubMode = signal<WorktreeSubMode>("new_worktree");
   const branchAction = signal<WorktreeBranchActionMode>("branchOff");
@@ -828,6 +840,20 @@ export function NewWorkspaceDialog(props: NewWorkspaceDialogProps): JSX.Element 
               onChange={({ value }) => titleDraft.set(value)}
             />
           </Field>
+
+          {() => {
+            if (listPluginNewWorkspaceItems().length === 0) return null;
+            return (
+              <NewWorkspacePluginItems
+                handle={pluginNewWorkspaceHandle}
+                disabled={
+                  phase() === "validating" ||
+                  phase() === "creating" ||
+                  phase() === "syncing"
+                }
+              />
+            );
+          }}
 
           <Field label={t("composerDeep.newWorkspaceIsolationLabel")}>
             <RadioGroup

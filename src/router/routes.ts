@@ -20,6 +20,12 @@ export type AppRoute =
     }
   | { readonly kind: "settings"; readonly section?: string }
   | { readonly kind: "schedules" }
+  | {
+      readonly kind: "plugin";
+      readonly pluginId: string;
+      readonly screenId?: string;
+      readonly query?: Readonly<Record<string, string>>;
+    }
   | { readonly kind: "gallery" };
 
 export interface RouteTitleContext {
@@ -96,6 +102,18 @@ export function formatRoutePath(route: AppRoute): string {
       return route.section ? `/settings/${encodeURIComponent(route.section)}` : "/settings";
     case "schedules":
       return "/schedules";
+    case "plugin": {
+      const base = route.screenId
+        ? `/plugin/${encodeURIComponent(route.pluginId)}/${encodeURIComponent(route.screenId)}`
+        : `/plugin/${encodeURIComponent(route.pluginId)}`;
+      if (!route.query) return base;
+      const entries = Object.entries(route.query);
+      if (entries.length === 0) return base;
+      const qs = entries
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
+        .join("&");
+      return `${base}?${qs}`;
+    }
     case "gallery":
       return "/debug/gallery";
   }
@@ -147,6 +165,23 @@ export function parseRoute(rawPath: string): AppRoute | null {
 
   if (segments[0] === "schedules") {
     return segments.length === 1 ? { kind: "schedules" } : null;
+  }
+
+  if (segments[0] === "plugin" && (segments.length === 2 || segments.length === 3)) {
+    const pluginId = safeDecodeSegment(segments[1]);
+    const screenId = segments.length === 3 ? safeDecodeSegment(segments[2]) : undefined;
+    if (!pluginId || (segments.length === 3 && !screenId)) return null;
+    const params = parseQueryParams(queryOnly);
+    const query: Record<string, string> = {};
+    for (const [k, v] of params.entries()) {
+      query[k] = v;
+    }
+    return {
+      kind: "plugin",
+      pluginId,
+      ...(screenId ? { screenId } : {}),
+      ...(Object.keys(query).length > 0 ? { query } : {}),
+    };
   }
 
   if (segments[0] === "h" && segments.length === 4) {
@@ -235,6 +270,8 @@ export function formatRouteTitle(route: AppRoute, context?: RouteTitleContext): 
       return "Settings — Lyrel";
     case "schedules":
       return "Schedules — Lyrel";
+    case "plugin":
+      return `${route.pluginId} — Lyrel`;
     case "workspace":
       return context?.workspaceTitle ? `${context.workspaceTitle} — Lyrel` : "Workspace — Lyrel";
     case "agent":
@@ -254,6 +291,16 @@ export function routesEqual(a: AppRoute, b: AppRoute): boolean {
       return true;
     case "settings":
       return a.section === (b as Extract<AppRoute, { kind: "settings" }>).section;
+    case "plugin": {
+      const other = b as Extract<AppRoute, { kind: "plugin" }>;
+      if (a.pluginId !== other.pluginId || a.screenId !== other.screenId) return false;
+      const qa = a.query ?? {};
+      const qb = other.query ?? {};
+      const ka = Object.keys(qa);
+      const kb = Object.keys(qb);
+      if (ka.length !== kb.length) return false;
+      return ka.every((k) => qa[k] === qb[k]);
+    }
     case "workspace": {
       const other = b as Extract<AppRoute, { kind: "workspace" }>;
       return a.hostId === other.hostId && a.workspaceId === other.workspaceId;
@@ -288,6 +335,10 @@ export function windowIdForRoute(route: AppRoute): string {
       return route.section ? `win-settings-${route.section}` : "win-settings";
     case "schedules":
       return "win-schedules";
+    case "plugin":
+      return route.screenId
+        ? `win-plugin-${route.pluginId}-${route.screenId}`
+        : `win-plugin-${route.pluginId}`;
     case "workspace":
       return `win-ws-${route.hostId}-${route.workspaceId}`;
     case "agent":

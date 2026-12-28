@@ -286,6 +286,10 @@ pub mod native_ws {
     use lyrel_protocol::binary::host_route::{
         HOST_ROUTE_OPCODE, decode_host_route_frame, encode_host_route_frame,
     };
+    use lyrel_protocol::binary::plugin::{
+        PluginFrame, PluginFrameOpcode, PluginValue, assert_plugin_wire_value, decode_plugin_frame,
+        encode_plugin_frame,
+    };
     use lyrel_protocol::binary::terminal::{
         TerminalResizeIntent, TerminalStreamOpcode, decode_terminal_stream_frame,
     };
@@ -306,7 +310,8 @@ pub mod native_ws {
     use super::parse_relay_target;
     use crate::diff_assembler::{DiffSlotMeta, DiffStreamAssembler, DiffStreamEventDto};
     use crate::error::{
-        CODE_AUTH_REJECTED, coded_error, connection_lost_error, daemon_rpc_error, relay_close_error,
+        CODE_AUTH_REJECTED, CODE_INVALID_ARGUMENT, coded_error, connection_lost_error,
+        daemon_rpc_error, relay_close_error,
     };
     use crate::file_transfer_client::encode_upload_frames;
     use crate::keepalive::{
@@ -360,6 +365,15 @@ pub mod native_ws {
         }
     }
 
+    /// Outcome of a `0x22 Input` binary plugin RPC invocation.
+    #[derive(Debug, Clone)]
+    pub enum PluginRpcWireResult {
+        /// Daemon answered with a JSON `plugin.rpc.invoke.response`.
+        Json(Value),
+        /// Daemon answered with a zero-copy `0x21 Output` binary frame.
+        Binary(Bytes),
+    }
+
     /// Outbound event delivered from the connection task to the `HostRuntime`.
     #[derive(Debug, Clone)]
     pub enum ConnectionEvent {
@@ -369,6 +383,13 @@ pub mod native_ws {
         TerminalStream(TerminalStreamEventDto),
         /// Reassembled binary diff stream event (`0x40`–`0x42`).
         DiffStream(DiffStreamEventDto),
+        /// Zero-copy `0x20 Event` plugin binary subscription frame.
+        PluginBinaryEvent {
+            /// Owning subscription identifier.
+            subscription_id: String,
+            /// Raw binary payload (never logged).
+            payload: Bytes,
+        },
         /// Physical socket disconnected unexpectedly.
         Disconnected {
             /// Disconnect reason string.
@@ -408,6 +429,8 @@ pub mod native_ws {
     }
 
     type RouteMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<RoutedInbound>>>>;
+    type PendingPluginRpcMap =
+        Arc<Mutex<HashMap<String, oneshot::Sender<Result<PluginRpcWireResult, String>>>>>;
 
     /// Live handle to one authenticated WebSocket (or routed virtual) connection.
     #[derive(Clone)]
@@ -417,6 +440,7 @@ pub mod native_ws {
         outbound_tx: mpsc::UnboundedSender<WsMessage>,
         pending: Arc<Mutex<HashMap<String, PendingRpc>>>,
         pending_streams: Arc<Mutex<HashMap<String, PendingStream>>>,
+        pending_plugin_rpc: PendingPluginRpcMap,
         routes: RouteMap,
         terminal_bridge: Arc<Mutex<TerminalSlotBridge>>,
         diff_assembler: Arc<Mutex<DiffStreamAssembler>>,
@@ -778,6 +802,79 @@ pub mod native_ws {
                 )),
                 Err(_) => {
                     self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
+                    match classify_rpc_timeout(
+                        Some(&self.server_id),
+                        &req_id,
+                        timeout.as_millis() as u64,
+                    ) {
+                        InFlightFailureAction::TimeoutKeepConnection { error }
+                        | InFlightFailureAction::ConnectionLostUnknownOutcome { error, .. }
+                        | InFlightFailureAction::ConnectionLostIdempotent { error } => Err(error),
+                    }
+                }
+            }
+        }
+
+        /// Sends a zero-copy `0x22 Input` plugin RPC frame enforcing the top-level-only byte rule.
+        ///
+        /// Resolves on either a raw `0x21 Output` binary frame or a JSON
+        /// `plugin.rpc.invoke.response` / `rpc_error` with the matching `requestId`.
+        pub async fn send_plugin_binary_rpc(
+            &self,
+            plugin_id: &str,
+            method: &str,
+            payload: Bytes,
+            timeout: Duration,
+        ) -> Result<PluginRpcWireResult, String> {
+            assert_plugin_wire_value(&PluginValue::Bytes(payload.clone()), "input").map_err(
+                |err| coded_error("plugin_nested_bytes_forbidden", err.to_string(), false),
+            )?;
+            let req_id = self.next_request_id("prpc");
+            if !self.is_alive() {
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    Some(&req_id),
+                    "connection closed before plugin binary RPC",
+                ));
+            }
+            let encoded = encode_plugin_frame(&PluginFrame::Input {
+                request_id: req_id.clone(),
+                plugin_id: plugin_id.to_owned(),
+                method: method.to_owned(),
+                payload,
+            })
+            .map_err(|err| coded_error(CODE_INVALID_ARGUMENT, err.to_string(), false))?;
+
+            let (tx, rx) = oneshot::channel();
+            self.pending_plugin_rpc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(req_id.clone(), tx);
+
+            if self.outbound_tx.send(WsMessage::Binary(encoded)).is_err() {
+                self.pending_plugin_rpc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                return Err(connection_lost_error(
+                    &self.server_id,
+                    Some(&req_id),
+                    "socket writer closed during plugin binary RPC",
+                ));
+            }
+
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(connection_lost_error(
+                    &self.server_id,
+                    Some(&req_id),
+                    "socket disconnected during plugin binary RPC",
+                )),
+                Err(_) => {
+                    self.pending_plugin_rpc
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&req_id);
@@ -1710,6 +1807,7 @@ pub mod native_ws {
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_streams: Arc<Mutex<HashMap<String, PendingStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_plugin_rpc: PendingPluginRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
@@ -1770,6 +1868,7 @@ pub mod native_ws {
         let reader_route_id = route_id;
         let reader_pending = Arc::clone(&pending);
         let reader_pending_streams = Arc::clone(&pending_streams);
+        let reader_pending_plugin_rpc = Arc::clone(&pending_plugin_rpc);
         let reader_routes = Arc::clone(&routes);
         let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_diff = Arc::clone(&diff_assembler);
@@ -1804,6 +1903,7 @@ pub mod native_ws {
                     &mut frame_transport,
                     &reader_pending,
                     &reader_pending_streams,
+                    &reader_pending_plugin_rpc,
                     &reader_routes,
                     &reader_bridge,
                     &reader_diff,
@@ -1820,6 +1920,7 @@ pub mod native_ws {
                 &reader_alive,
                 &reader_pending,
                 &reader_pending_streams,
+                &reader_pending_plugin_rpc,
                 &reader_routes,
                 &reader_bridge,
                 &reader_diff,
@@ -1837,6 +1938,7 @@ pub mod native_ws {
                 outbound_tx: out_tx,
                 pending,
                 pending_streams,
+                pending_plugin_rpc,
                 routes,
                 terminal_bridge,
                 diff_assembler,
@@ -1857,6 +1959,7 @@ pub mod native_ws {
         frame_transport: &mut Option<FrameTransport>,
         pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
         pending_streams: &Arc<Mutex<HashMap<String, PendingStream>>>,
+        pending_plugin_rpc: &PendingPluginRpcMap,
         routes: &RouteMap,
         bridge: &Arc<Mutex<TerminalSlotBridge>>,
         diff: &Arc<Mutex<DiffStreamAssembler>>,
@@ -2042,6 +2145,30 @@ pub mod native_ws {
                             return Ok(());
                         }
 
+                        let plugin_waiter = pending_plugin_rpc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(rid);
+                        if let Some(tx) = plugin_waiter {
+                            if msg_type == "rpc_error" {
+                                let payload = val.get("payload").unwrap_or(&val);
+                                let code = payload.get("code").and_then(Value::as_str);
+                                let err_msg = payload
+                                    .get("error")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("daemon RPC error");
+                                let _ = tx.send(Err(daemon_rpc_error(
+                                    Some(server_id),
+                                    Some(rid),
+                                    code,
+                                    err_msg,
+                                )));
+                            } else {
+                                let _ = tx.send(Ok(PluginRpcWireResult::Json(val)));
+                            }
+                            return Ok(());
+                        }
+
                         let waiter = pending
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -2085,6 +2212,33 @@ pub mod native_ws {
                         let _ = tx.send(RoutedInbound::Binary(decoded.payload));
                     }
                 }
+            } else if PluginFrameOpcode::from_byte(op_byte).is_some() {
+                if let Ok(frame) = decode_plugin_frame(bytes) {
+                    match frame {
+                        PluginFrame::Event {
+                            subscription_id,
+                            payload,
+                        } => {
+                            let _ = event_tx.send(ConnectionEvent::PluginBinaryEvent {
+                                subscription_id,
+                                payload,
+                            });
+                        }
+                        PluginFrame::Output {
+                            request_id,
+                            payload,
+                        } => {
+                            let waiter = pending_plugin_rpc
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&request_id);
+                            if let Some(tx) = waiter {
+                                let _ = tx.send(Ok(PluginRpcWireResult::Binary(payload)));
+                            }
+                        }
+                        PluginFrame::Input { .. } => {}
+                    }
+                }
             } else if TerminalStreamOpcode::from_byte(op_byte).is_some() {
                 if let Ok(frame) = decode_terminal_stream_frame(bytes) {
                     let events = bridge
@@ -2112,6 +2266,7 @@ pub mod native_ws {
         alive: &Arc<AtomicBool>,
         pending: &Arc<Mutex<HashMap<String, PendingRpc>>>,
         pending_streams: &Arc<Mutex<HashMap<String, PendingStream>>>,
+        pending_plugin_rpc: &PendingPluginRpcMap,
         routes: &RouteMap,
         bridge: &Arc<Mutex<TerminalSlotBridge>>,
         diff: &Arc<Mutex<DiffStreamAssembler>>,
@@ -2153,6 +2308,21 @@ pub mod native_ws {
             let _ = stream.done_tx.send(Err(err));
         }
 
+        let drained_plugin_rpcs: Vec<(
+            String,
+            oneshot::Sender<Result<PluginRpcWireResult, String>>,
+        )> = {
+            let mut map = pending_plugin_rpc.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (rid, tx) in drained_plugin_rpcs {
+            let _ = tx.send(Err(connection_lost_error(
+                server_id,
+                Some(&rid),
+                &disconnect_reason,
+            )));
+        }
+
         let drained: Vec<(String, PendingRpc)> = {
             let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().collect()
@@ -2188,6 +2358,7 @@ pub mod native_ws {
         let pending: Arc<Mutex<HashMap<String, PendingRpc>>> = Arc::new(Mutex::new(HashMap::new()));
         let pending_streams: Arc<Mutex<HashMap<String, PendingStream>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let pending_plugin_rpc: PendingPluginRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
         let terminal_bridge = Arc::new(Mutex::new(TerminalSlotBridge::new(host_id.to_owned())));
         let diff_assembler = Arc::new(Mutex::new(DiffStreamAssembler::new(host_id.to_owned())));
@@ -2270,6 +2441,7 @@ pub mod native_ws {
 
         let reader_pending = Arc::clone(&pending);
         let reader_pending_streams = Arc::clone(&pending_streams);
+        let reader_pending_plugin_rpc = Arc::clone(&pending_plugin_rpc);
         let reader_routes = Arc::clone(&routes);
         let reader_bridge = Arc::clone(&terminal_bridge);
         let reader_diff = Arc::clone(&diff_assembler);
@@ -2347,6 +2519,7 @@ pub mod native_ws {
                     &mut frame_transport,
                     &reader_pending,
                     &reader_pending_streams,
+                    &reader_pending_plugin_rpc,
                     &reader_routes,
                     &reader_bridge,
                     &reader_diff,
@@ -2363,6 +2536,7 @@ pub mod native_ws {
                 &reader_alive,
                 &reader_pending,
                 &reader_pending_streams,
+                &reader_pending_plugin_rpc,
                 &reader_routes,
                 &reader_bridge,
                 &reader_diff,
@@ -2379,6 +2553,7 @@ pub mod native_ws {
             outbound_tx: out_tx,
             pending,
             pending_streams,
+            pending_plugin_rpc,
             routes,
             terminal_bridge,
             diff_assembler,
