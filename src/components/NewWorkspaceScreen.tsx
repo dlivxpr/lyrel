@@ -3,11 +3,14 @@ import { t } from "nsh/i18n";
 import { DesktopDaemon, HostRuntime, type HostApi } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import {
+  ModelBrowserPopover,
   parseProviderSnapshots,
+  registerActiveComposerFocus,
   resolveAvailableModels,
   resolveAvailableThinkingOptions,
   type ProviderCatalogSnapshot,
 } from "../composer";
+import { openImportSessionSheet } from "./AppShell";
 import { localDaemonBootstrapError, localDaemonBootstrapPhase } from "../runtime/localDaemonBootstrap";
 import { navigate } from "../router";
 import {
@@ -20,6 +23,9 @@ import {
   Button,
   Icon,
   IconButton,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   ProviderIcon,
   Select,
   Spinner,
@@ -696,18 +702,50 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               {/* Bottom toolbar inside Composer card */}
               <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
                 <View class="flex-row flex-wrap items-center gap-1.5">
-                  <IconButton
+                  <Menu
                     testID="new-workspace-attach-btn"
-                    icon="plus"
-                    size="sm"
-                    variant="ghost"
-                    accessibilityLabel={t("composerDeep.attachFileButton")}
-                    onPress={() => props.onAddProject()}
-                  />
+                    trigger={
+                      <View
+                        accessibilityLabel={t("settingsProviders.moreComposerActions")}
+                        class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                      >
+                        <Icon name="plus" size="sm" tone="muted-foreground" />
+                      </View>
+                    }
+                  >
+                    <MenuItem
+                      icon="download"
+                      onSelect={() => openImportSessionSheet()}
+                    >
+                      {t("newWorkspace.importSession")}
+                    </MenuItem>
+                    <MenuItem
+                      icon="folder-plus"
+                      onSelect={() => props.onAddProject()}
+                    >
+                      {t("composerDeep.addProjectTitle")}
+                    </MenuItem>
+                    {props.onOpenWorktreeDialog && selectedProjectId() ? (
+                      <>
+                        <MenuSeparator />
+                        <MenuItem
+                          icon="git-branch"
+                          onSelect={() =>
+                            props.onOpenWorktreeDialog?.(
+                              selectedProjectId(),
+                              activeHost()?.hostId ?? null,
+                            )
+                          }
+                        >
+                          {t("composerDeep.newWorkspaceIsolationLabel")}
+                        </MenuItem>
+                      </>
+                    ) : null}
+                  </Menu>
 
                   {() => {
+                    const cats = catalogs();
                     const opts = flatModels();
-                    const active = activeModelOption();
                     if (loadingCatalogs() && opts.length === 0) {
                       return (
                         <View class="flex-row items-center gap-1.5 px-2">
@@ -718,7 +756,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         </View>
                       );
                     }
-                    if (opts.length === 0) {
+                    if (cats.length === 0 || opts.length === 0) {
                       const host = activeHost();
                       const labelKey =
                         host && host.state === "connected"
@@ -738,24 +776,27 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         </Button>
                       );
                     }
+                    const active = activeModelOption();
                     return (
-                      <Select
+                      <ModelBrowserPopover
                         testID="new-workspace-model-select"
-                        variant="ghost"
-                        size="sm"
-                        presentation="auto"
-                        leadingIcon={
-                          active ? (
-                            <ProviderIcon provider={active.provider} size="sm" />
-                          ) : undefined
-                        }
-                        value={active?.key ?? null}
-                        accessibilityLabel={t("composerDeep.controlsModel")}
-                        items={opts.map((o) => ({
-                          value: o.key,
-                          title: o.modelLabel,
-                        }))}
-                        onChange={({ value }) => handleSelectModel(value)}
+                        catalogs={cats}
+                        selection={{
+                          provider: active?.provider ?? "",
+                          model: active?.modelId ?? null,
+                          mode: null,
+                          thinking: selectedThinking() || null,
+                          options: {},
+                        }}
+                        disabled={submitting()}
+                        onChangeSelection={(next) => {
+                          if (next.provider && next.model) {
+                            handleSelectModel(`${next.provider}::${next.model}`);
+                          }
+                          if (next.thinking !== undefined) {
+                            selectedThinking.set(next.thinking ?? "");
+                          }
+                        }}
                       />
                     );
                   }}
@@ -847,9 +888,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                 variant="outline"
                 size="sm"
                 class="rounded-full px-3.5"
-                onPress={() =>
-                  void commandBus.execute(COMMAND_IDS.commandCenterOpen, "button")
-                }
+                onPress={() => openImportSessionSheet()}
               >
                 <View class="flex-row items-center gap-1.5">
                   <Icon name="download" size="sm" tone="muted-foreground" />

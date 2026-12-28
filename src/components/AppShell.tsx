@@ -18,7 +18,11 @@ import {
   GLOBAL_NON_OVERLAY_WHEN,
 } from "../actions";
 import { SchedulesPage } from "../automation/schedules";
-import { AddProjectDialog, NewWorkspaceDialog } from "../composer";
+import {
+  AddProjectDialog,
+  focusActiveComposer,
+  NewWorkspaceDialog,
+} from "../composer";
 import { PluginScreenHost } from "../plugins";
 import {
   consumePendingExternalAction,
@@ -132,6 +136,19 @@ export function registerShellCommands(deps: {
       shortcut: "mod+k",
       when: "!terminal && !browser_guest",
       run: () => setCommandCenterOpen(true),
+    }),
+  );
+
+  stops.push(
+    commandBus.registerCommand({
+      id: COMMAND_IDS.composerFocus,
+      label: () => "Focus Composer",
+      group: () => t("shell.commandCenter.groupNavigation"),
+      shortcut: "mod+l",
+      when: GLOBAL_NON_OVERLAY_WHEN,
+      run: () => {
+        focusActiveComposer();
+      },
     }),
   );
 

@@ -1,4 +1,16 @@
-import { cleanup, computed, effect, Image, List, signal, Text, View, type JSX, type ListRef } from "nsh";
+import {
+  cleanup,
+  Clipboard,
+  computed,
+  effect,
+  Image,
+  List,
+  signal,
+  Text,
+  View,
+  type JSX,
+  type ListRef,
+} from "nsh";
 import { t } from "nsh/i18n";
 import type { PaneFindMatchDto, TimelineItemDto } from "lyrel-native";
 import { commandBus } from "../actions";
@@ -10,6 +22,8 @@ import {
   Empty,
   Icon,
   IconButton,
+  Menu,
+  MenuItem,
   RunningIndicator,
   StatusPill,
   StatusRing,
@@ -95,6 +109,14 @@ export interface AgentTimelineProps {
   onLoadOlder?: () => void;
   /** Called when user presses Rewind on a completed turn footer. */
   onRequestRewind?: (summary: TurnSummary) => void;
+  /** Called when user selects a multi-scope Rewind directly from a user message bubble (`DIV-013`). */
+  onRequestUserRewind?: (input: {
+    seq: number;
+    text: string;
+    scope: "conversation" | "files" | "both";
+  }) => void;
+  /** Called when user presses Retry on an error timeline card. */
+  onRetry?: () => void;
   /** Called when user selects a Fork target from a turn footer menu. */
   onFork?: (summary: TurnSummary, target: "tab" | "workspace") => void;
   /** Called when a workspace-relative or `path:line(:col)` link is pressed. */
@@ -273,52 +295,52 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     const open = isExpanded(entry.id);
     const running = summary.status === "running";
     const failed = summary.status === "failed";
+    const toolIconName = open
+      ? "chevron-down"
+      : failed
+        ? "alert-circle"
+        : "terminal";
     return (
-      <Surface variant="card" class="gap-1.5 px-3 py-2">
-        <View class="flex-row items-center justify-between gap-2">
-          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-            <StatusRing
-              active={running}
+      <View testID={`timeline-tool-row-${entry.id}`} class="gap-1 py-0.5">
+        <Button
+          testID={`timeline-tool-toggle-${entry.id}`}
+          variant="ghost"
+          size="sm"
+          class="h-6 self-start rounded-md px-1.5 py-0 hover:bg-accent/50"
+          onPress={() => toggleExpandedWithAnchor(entry.id)}
+        >
+          <View class="flex-row items-center gap-1.5">
+            <Icon
+              name={toolIconName}
               size="sm"
-              reducedMotion={props.reducedMotion}
+              tone={failed ? "destructive" : "muted-foreground"}
             />
-            <Text class="text-xs font-medium text-foreground">
+            <Text
+              class={`text-xs ${
+                failed
+                  ? "font-medium text-destructive"
+                  : "text-muted-foreground"
+              }`}
+            >
               {summary.title}
             </Text>
             {running ? (
               <ToolShimmer
                 testID={`timeline-tool-shimmer-${entry.id}`}
                 reducedMotion={props.reducedMotion}
-                widthClass="w-14"
+                widthClass="w-12"
               />
-            ) : (
-              <Badge
-                variant={failed ? "destructive" : "secondary"}
-                size="sm"
-              >
-                {failed
-                  ? t("timeline.toolFailed")
-                  : t("timeline.toolCompleted")}
-              </Badge>
-            )}
+            ) : null}
           </View>
-          <Button
-            testID={`timeline-tool-toggle-${entry.id}`}
-            variant="ghost"
-            size="sm"
-            onPress={() => toggleExpandedWithAnchor(entry.id)}
-          >
-            {open ? t("timeline.toolDetailsHide") : t("timeline.toolDetailsShow")}
-          </Button>
-        </View>
+        </Button>
         {open && summary.detailText ? (
-          <View class="rounded-sm bg-muted p-2">
+          <View class="ml-2 rounded-md border-l-2 border-border/70 bg-muted/40 px-3 py-2">
             <Text class="font-mono text-xs text-muted-foreground">
               {summary.detailText}
             </Text>
           </View>
         ) : null}
-      </Surface>
+      </View>
     );
   };
 
@@ -437,7 +459,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const text = typeof payload.text === "string" ? payload.text : "";
             const steered = Boolean(payload.steered);
             return (
-              <View class="items-end pt-2">
+              <View class="items-end gap-1 pt-2">
                 <View class="max-w-4/5 gap-1 rounded-2xl rounded-tr-sm bg-surface-2 px-4 py-2.5">
                   {steered ? (
                     <Badge variant="info" size="sm">
@@ -445,6 +467,74 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     </Badge>
                   ) : null}
                   <Text class="text-sm leading-relaxed text-foreground">{text}</Text>
+                </View>
+                <View
+                  testID={`user-msg-actions-${entry.id}`}
+                  class="flex-row items-center gap-0.5 pr-1 opacity-75 hover:opacity-100"
+                >
+                  {text ? (
+                    <IconButton
+                      testID={`user-msg-copy-${entry.id}`}
+                      icon="copy"
+                      size="sm"
+                      variant="ghost"
+                      accessibilityLabel={t("timelineDeep.turnCopy")}
+                      onPress={() => {
+                        void Clipboard.writeText(text).catch(() => {});
+                      }}
+                    />
+                  ) : null}
+                  {!props.readOnly && props.onRequestUserRewind ? (
+                    <Menu
+                      testID={`user-msg-rewind-menu-${entry.id}`}
+                      trigger={
+                        <View
+                          accessibilityLabel="Rewind message"
+                          class="size-6 items-center justify-center rounded-md hover:bg-accent/60"
+                        >
+                          <Icon name="rotate-ccw" size="sm" tone="muted-foreground" />
+                        </View>
+                      }
+                    >
+                      <MenuItem
+                        testID={`user-msg-rewind-conversation-${entry.id}`}
+                        onSelect={() =>
+                          props.onRequestUserRewind?.({
+                            seq: entry.seqStart,
+                            text,
+                            scope: "conversation",
+                          })
+                        }
+                      >
+                        Rewind conversation only
+                      </MenuItem>
+                      <MenuItem
+                        testID={`user-msg-rewind-files-${entry.id}`}
+                        onSelect={() =>
+                          props.onRequestUserRewind?.({
+                            seq: entry.seqStart,
+                            text,
+                            scope: "files",
+                          })
+                        }
+                      >
+                        Rewind files only
+                      </MenuItem>
+                      <MenuItem
+                        testID={`user-msg-rewind-both-${entry.id}`}
+                        destructive
+                        onSelect={() =>
+                          props.onRequestUserRewind?.({
+                            seq: entry.seqStart,
+                            text,
+                            scope: "both",
+                          })
+                        }
+                      >
+                        Rewind conversation & files
+                      </MenuItem>
+                    </Menu>
+                  ) : null}
                 </View>
               </View>
             );
@@ -534,7 +624,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                   testID={`timeline-reasoning-toggle-${entry.id}`}
                   variant="ghost"
                   size="sm"
-                  class="self-start px-1 py-0.5"
+                  class="h-6 self-start px-1 py-0"
                   onPress={() => toggleExpandedWithAnchor(entry.id)}
                 >
                   <View class="flex-row items-center gap-1.5">
@@ -542,6 +632,12 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     <Text class="text-xs font-medium text-muted-foreground">
                       {t("timeline.reasoningTitle")}
                     </Text>
+                    {entry.streaming ? (
+                      <ToolShimmer
+                        reducedMotion={props.reducedMotion}
+                        widthClass="w-10"
+                      />
+                    ) : null}
                   </View>
                 </Button>
                 {open ? (
@@ -573,10 +669,22 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
 
           if (entry.itemType === "error") {
             return (
-              <Surface variant="card" class="border border-destructive/40 px-3 py-2">
-                <Text class="text-xs font-semibold text-destructive">
-                  {t("timeline.errorTitle")}
-                </Text>
+              <Surface variant="card" class="gap-2 border border-destructive/40 px-3 py-2">
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs font-semibold text-destructive">
+                    {t("timeline.errorTitle")}
+                  </Text>
+                  {props.onRetry ? (
+                    <Button
+                      testID={`timeline-error-retry-${entry.id}`}
+                      variant="outline"
+                      size="sm"
+                      onPress={() => props.onRetry?.()}
+                    >
+                      Retry
+                    </Button>
+                  ) : null}
+                </View>
                 <Text class="text-xs text-foreground">
                   {typeof payload.message === "string" ? payload.message : ""}
                 </Text>

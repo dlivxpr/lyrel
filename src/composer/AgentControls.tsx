@@ -34,6 +34,7 @@ import {
   applyProfileOneShot,
   type AgentProfile,
 } from "./profiles";
+import { ModelBrowserPopover } from "./ModelBrowserPopover";
 
 export interface AgentControlsProps {
   /** Authoritative daemon provider catalogs (empty when disconnected/loading). */
@@ -48,6 +49,8 @@ export interface AgentControlsProps {
   onChangeSelection: (next: DraftOptionSelection) => void;
   /** Called to refresh the catalog snapshot from daemon. */
   onRefreshCatalogs?: () => void;
+  /** Optional handler to attach a local file/image from the `+` menu. */
+  onAttachFile?: () => void;
   /** True while a manual snapshot refresh is in flight. */
   refreshing?: boolean;
   /** Optional status callback (e.g. one-shot profile applied confirmation). */
@@ -264,6 +267,18 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                   </View>
                 }
               >
+                {props.onAttachFile ? (
+                  <>
+                    <MenuItem
+                      testID="composer-plus-attach-file"
+                      icon="file"
+                      onSelect={() => props.onAttachFile?.()}
+                    >
+                      {t("composerDeep.attachFileButton")}
+                    </MenuItem>
+                    <MenuSeparator />
+                  </>
+                ) : null}
                 <MenuItem onSelect={openProfilesDialog}>
                   {t("composerDeep.profilesButton")}
                 </MenuItem>
@@ -304,48 +319,14 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 ) : null}
               </Menu>
 
-              {modelItems.length > 0 ? (
-                <Select
-                  testID="controls-model-select"
-                  variant="ghost"
-                  size="sm"
-                  presentation="auto"
-                  disabled={props.disabled}
-                  leadingIcon={
-                    sel.provider ? (
-                      <ProviderIcon provider={sel.provider} size="sm" />
-                    ) : undefined
-                  }
-                  value={sel.model}
-                  placeholder={sel.provider || t("composerDeep.controlsModel")}
-                  accessibilityLabel={t("composerDeep.controlsModel")}
-                  items={modelItems}
-                  onChange={({ value }) => {
-                    props.onChangeSelection(switchModel(cats, sel, value));
-                  }}
-                />
-              ) : (
-                <Select
-                  testID="controls-provider-select"
-                  variant="ghost"
-                  size="sm"
-                  presentation="auto"
-                  disabled={props.disabled}
-                  leadingIcon={
-                    sel.provider ? (
-                      <ProviderIcon provider={sel.provider} size="sm" />
-                    ) : undefined
-                  }
-                  value={sel.provider || null}
-                  placeholder={t("composerDeep.controlsProvider")}
-                  accessibilityLabel={t("composerDeep.controlsProvider")}
-                  items={providerItems}
-                  onChange={({ value }) => {
-                    if (!value) return;
-                    props.onChangeSelection(switchProvider(cats, sel, value));
-                  }}
-                />
-              )}
+              <ModelBrowserPopover
+                catalogs={cats}
+                selection={sel}
+                disabled={props.disabled}
+                onChangeSelection={props.onChangeSelection}
+                onOpenProfilesDialog={openProfilesDialog}
+                onNotice={props.onNotice}
+              />
 
               {thinkingItems.length > 0 ? (
                 <Select
