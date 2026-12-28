@@ -4,6 +4,7 @@ import { HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { isMultiWindowSupported, navigate } from "../router";
 import { reopenOnboarding } from "../onboarding";
+import { openImportSessionSheet } from "./AppShell";
 import {
   getHostBadgeMode,
   hostFilter,
@@ -721,12 +722,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                             variant="ghost"
                             size="sm"
                             class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
-                            onPress={() =>
-                              void commandBus.execute(
-                                COMMAND_IDS.commandCenterOpen,
-                                "button",
-                              )
-                            }
+                            onPress={() => openImportSessionSheet()}
                           >
                             <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
                               <View class="pt-0.5">

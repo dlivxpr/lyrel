@@ -11,11 +11,13 @@ import {
 } from "../components/AppShell";
 import {
   directoryInitialSyncSettled,
+  projectsMirror,
   startDirectorySync,
 } from "../components/directory_state";
 import { MobileShell } from "../components/MobileShell";
 import {
   closeOnboarding,
+  dismissOnboardingIfProjectsHydrated,
   hydrateOnboardingOnLaunch,
   onboardingOpen,
   onboardingReopened,
@@ -263,8 +265,11 @@ export function RootShell(): JSX.Element {
     if (disposed) return;
     notificationService.start();
     void notificationService.hydrate();
-    // Always check persisted onboarding state even when a healthy local daemon auto-attaches (SPC-10 / UI-01).
-    void hydrateOnboardingOnLaunch();
+    // Check persisted onboarding state respecting mobile & existing-projects gate (DIV-001).
+    void hydrateOnboardingOnLaunch({
+      hasProjects: projectsMirror().length > 0,
+      isMobile: platform.os === "ios" || platform.os === "android",
+    });
     void ensureLocalDesktopDaemon();
     // Activate installed signed client extensions once at app root (fail-open, SPC-11).
     void activateSignedExtensions().catch(() => {});
@@ -272,9 +277,14 @@ export function RootShell(): JSX.Element {
 
   // Flush any queued cold-start notification route as soon as Directory initial sync settles.
   effect(() => {
-    if (directoryInitialSyncSettled()) {
+    const settled = directoryInitialSyncSettled();
+    const hasProjects = projectsMirror().length > 0;
+    if (settled) {
       queueMicrotask(() => {
-        if (!disposed) deepLinkGuard.flushIfReady();
+        if (!disposed) {
+          deepLinkGuard.flushIfReady();
+          dismissOnboardingIfProjectsHydrated(hasProjects);
+        }
       });
     }
   });

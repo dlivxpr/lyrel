@@ -733,12 +733,12 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
                           </View>
 
                           <View class="shrink-0 flex-row items-center gap-2">
-                            {p.requiresOptIn ? (
+                            {p.installed || p.requiresOptIn ? (
                               <Switch
                                 testID={`provider-opt-in-switch-${p.provider}`}
                                 checked={p.enabled}
                                 disabled={Boolean(busyProviderKey())}
-                                accessibilityLabel={`${formatProviderName(p)} opt-in`}
+                                accessibilityLabel={`${formatProviderName(p)} enabled`}
                                 onChange={({ checked }) =>
                                   void handleToggleProviderEnabled(p.provider, checked)
                                 }

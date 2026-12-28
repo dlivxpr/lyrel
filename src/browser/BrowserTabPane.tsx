@@ -13,7 +13,7 @@ import {
   type NativeComponentRef,
 } from "nsh";
 import { t } from "nsh/i18n";
-import type { BrowserProfileDto } from "lyrel-native";
+import { HostRuntime, type BrowserProfileDto, type HostApi } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
 import {
   Badge,
@@ -324,6 +324,105 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const activeProfileId = () => tab()?.profileId ?? "default";
   const activeProfileLabel = () => formatProfileLabel(activeProfile(), activeProfileId());
   const proxyStatus = () => (hostId ? getBrowserProxyStatus(hostId) : null);
+
+  // DIV-023: Register this desktop WebView2 tab as a daemon Browser Automation Host (fail-closed command set).
+  const IMPLEMENTED_WEBVIEW_COMMANDS = [
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "clearProfileData",
+    "keypress",
+    "evaluate",
+    "snapshot",
+    "screenshot",
+  ];
+  let automationHostApi: HostApi | null = null;
+  let automationSubId: string | null = null;
+  let unsubAutomationReq: (() => void) | null = null;
+
+  if (hostId && !props.client) {
+    queueMicrotask(() => {
+      if (disposed) return;
+      try {
+        const api = HostRuntime.getApi(hostId);
+        automationHostApi = api;
+        void api
+          .registerBrowserHost(
+            "desktop_webview",
+            "Lyrel Desktop Browser",
+            props.tabId,
+            "main",
+            null,
+            IMPLEMENTED_WEBVIEW_COMMANDS,
+          )
+          .then((res) => {
+            if (disposed) {
+              if (res?.subscriptionId) {
+                void api.unregisterBrowserHost(res.subscriptionId).catch(() => {});
+              }
+              return;
+            }
+            automationSubId = res?.subscriptionId ?? null;
+          })
+          .catch(() => {});
+        unsubAutomationReq = api.onBrowserAutomationRequest((evt) => {
+          if (disposed || !nativeRef) return;
+          const payload = evt as unknown as {
+            requestId?: string;
+            command?: string;
+            args?: Record<string, unknown>;
+          };
+          if (!payload.requestId || !payload.command) return;
+          if (!IMPLEMENTED_WEBVIEW_COMMANDS.includes(payload.command)) {
+            try {
+              api.sendBrowserAutomationResponse(
+                JSON.stringify({
+                  requestId: payload.requestId,
+                  ok: false,
+                  error: `Unsupported command: ${payload.command}`,
+                }),
+              );
+            } catch {
+              // Ignore disconnected response channel.
+            }
+            return;
+          }
+          try {
+            nativeRef.command(payload.command, {
+              requestId: payload.requestId,
+              ...(payload.args ?? {}),
+            });
+          } catch (err) {
+            try {
+              api.sendBrowserAutomationResponse(
+                JSON.stringify({
+                  requestId: payload.requestId,
+                  ok: false,
+                  error: String(err),
+                }),
+              );
+            } catch {
+              // Ignore disconnected response channel.
+            }
+          }
+        });
+      } catch {
+        // Fail-open when HostApi is unavailable in headless/stubbed tests.
+      }
+    });
+  }
+
+  cleanup(() => {
+    unsubAutomationReq?.();
+    unsubAutomationReq = null;
+    if (automationHostApi && automationSubId) {
+      void automationHostApi.unregisterBrowserHost(automationSubId).catch(() => {});
+    }
+    automationHostApi?.dispose();
+    automationHostApi = null;
+    automationSubId = null;
+  });
 
   const sendCommand = (name: string, args?: Record<string, unknown>) => {
     try {
@@ -761,6 +860,15 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
             );
           }}
           onShellShortcut={(event) => handleShellShortcut(event.shortcut)}
+          onCommandResult={(event) => {
+            if (automationHostApi && event.requestId && !event.requestId.startsWith("ui-")) {
+              try {
+                automationHostApi.sendBrowserAutomationResponse(JSON.stringify(event));
+              } catch {
+                // Ignore disconnected response channel.
+              }
+            }
+          }}
           onError={(event) => {
             updateBrowserTab(props.tabId, {
               loading: false,

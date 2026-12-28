@@ -19,6 +19,12 @@ export interface WorkflowClient {
   supportsWorkflows?: boolean;
   validateWorkflowYaml(yaml: string, sourcePath?: string | null): WorkflowYamlValidationDto;
   listWorkflowDefinitions(projectRoot?: string | null): Promise<WorkflowDefinitionDto[]>;
+  saveWorkflowDefinition?(
+    projectRoot: string,
+    filename: string,
+    yaml: string,
+    overwrite?: boolean,
+  ): Promise<unknown>;
   listWorkflowRuns(
     workflowId?: string | null,
     status?: string | null,
@@ -38,6 +44,8 @@ export function createHostApiWorkflowClient(api: HostApi): WorkflowClient {
       WorkflowValidator.validateYaml(yaml, sourcePath ?? null),
     listWorkflowDefinitions: (projectRoot) =>
       api.listWorkflowDefinitions(projectRoot ?? null),
+    saveWorkflowDefinition: (projectRoot, filename, yaml, overwrite) =>
+      api.saveWorkflowDefinition(projectRoot, filename, yaml, overwrite ?? true),
     listWorkflowRuns: (workflowId, status, limit) =>
       api.listWorkflowRuns(workflowId ?? null, status ?? null, limit ?? null),
     inspectWorkflowRun: (runId) => api.inspectWorkflowRun(runId),

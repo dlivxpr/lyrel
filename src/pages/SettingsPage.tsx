@@ -10,6 +10,11 @@ import {
   projectsMirror,
   refreshDirectoryMirror,
 } from "../components/directory_state";
+import {
+  AgentProfilesSettingsSection,
+  TerminalsSettingsSection,
+  ToolsSettingsSection,
+} from "../components/HostSettingsSections";
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import { DevicesGovernanceSection } from "../devices";
@@ -1197,19 +1202,11 @@ export function SettingsPage(): JSX.Element {
       case "daemon":
         return renderDaemonSection();
       case "agent-profiles":
+        return <AgentProfilesSettingsSection />;
       case "tools":
+        return <ToolsSettingsSection hostId={activeHostId()} />;
       case "terminals":
-        return (
-          <SettingsGroupCard title={renderSectionTitle(sec)}>
-            <View class="p-4">
-              <Text class="text-xs text-muted-foreground">
-                {t("settingsNav.hostSectionReady", {
-                  host: resolvedHost()?.label ?? t("shell.sidebar.disconnected"),
-                })}
-              </Text>
-            </View>
-          </SettingsGroupCard>
-        );
+        return <TerminalsSettingsSection hostId={activeHostId()} />;
     }
   };
 
