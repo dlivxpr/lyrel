@@ -1,4 +1,4 @@
-import { cleanup, List, platform, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, List, platform, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type ScheduleRecordDto } from "lyrel-native";
 import { commandBus } from "../../actions";
@@ -152,10 +152,27 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
     void withClient((client) => loadSchedules(client));
   };
 
-  // Component body runs once: trigger initial load when a host client is available.
-  if (hasHost()) {
-    refreshList();
-  }
+  // Reactively load schedules whenever a connected host becomes available.
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
+  let lastLoadedHostKey = "";
+  effect(() => {
+    const hostKey =
+      props.client !== undefined
+        ? props.client
+          ? "__injected__"
+          : ""
+        : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+    if (!hostKey || hostKey === lastLoadedHostKey) return;
+    lastLoadedHostKey = hostKey;
+    queueMicrotask(() => {
+      if (!disposed && hasHost()) {
+        refreshList();
+      }
+    });
+  });
 
   const closeForm = () => {
     detachFormOverlay();

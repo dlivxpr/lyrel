@@ -248,6 +248,34 @@ test("validates Desktop project directory paths and rejects unsafe inputs", () =
 });
 
 test("evaluates secondInstance and openFiles args through centralized policy", () => {
+  // J10-F01: Rust url::form_urlencoded encodes spaces as '+' in lyrel://open-project?dir=...
+  const plusEncoded = evaluateExternalUrl(
+    "lyrel://open-project?dir=C%3A%5CTemp%5Cmy+repo",
+  );
+  expect(plusEncoded).toEqual({
+    allowed: true,
+    action: {
+      kind: "open-project",
+      dirPath: "C:\\Temp\\my repo",
+      source: "lyrel-url",
+    },
+  });
+
+  // J10-F01: Skip Windows argv[0] executable path when forwarded to secondInstance
+  expect(
+    evaluateSecondInstance([
+      "C:\\Program Files\\Lyrel\\lyrel.exe",
+      "C:\\Users\\dev\\my repo",
+    ]),
+  ).toEqual({
+    allowed: true,
+    action: {
+      kind: "open-project",
+      dirPath: "C:\\Users\\dev\\my repo",
+      source: "second-instance",
+    },
+  });
+
   expect(evaluateSecondInstance(["C:\\Users\\dev\\my-project"])).toEqual({
     allowed: true,
     action: {
