@@ -451,6 +451,14 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
     }
     return null;
   };
+  const turnTokensLabel = () => {
+    if (!props.summary.completed) return null;
+    const total = (props.inputTokens ?? 0) + (props.outputTokens ?? 0);
+    if (total <= 0) return null;
+    const formatted =
+      total >= 1000 ? `${(total / 1000).toFixed(total >= 10_000 ? 0 : 1)}k` : String(total);
+    return t("timelineDeep.turnTokensShort", { count: formatted });
+  };
 
   const handleCopy = (): void => {
     const text = props.summary.copyText;
@@ -630,6 +638,15 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
           }
           onPress={() => props.onRequestRewind?.(props.summary)}
         />
+      ) : null}
+
+      {turnTokensLabel() ? (
+        <Text
+          testID={`turn-stats-${props.summary.turnId}`}
+          class="pl-1 text-xs text-muted-foreground tabular-nums"
+        >
+          {turnTokensLabel()}
+        </Text>
       ) : null}
 
       {durationLabel() ? (

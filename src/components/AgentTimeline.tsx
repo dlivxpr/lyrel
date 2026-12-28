@@ -2,7 +2,7 @@ import { cleanup, computed, effect, Image, List, signal, Text, View, type JSX, t
 import { t } from "nsh/i18n";
 import type { PaneFindMatchDto, TimelineItemDto } from "lyrel-native";
 import { commandBus } from "../actions";
-import { codeFontSize, contentColumnMaxWidth, contentFontSize } from "../store";
+import { codeFontFamily, codeFontSize, contentColumnMaxWidth, contentFontSize } from "../store";
 import {
   Badge,
   Button,
@@ -462,8 +462,14 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     styles={{
                       root: { fontSize: contentFontSize() },
                       paragraph: { fontSize: contentFontSize() },
-                      code: { fontSize: codeFontSize() },
-                      codeBlock: { fontSize: codeFontSize() },
+                      code: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
+                      codeBlock: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
                     }}
                     options={{
                       streaming: true,

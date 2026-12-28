@@ -1,16 +1,24 @@
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
+import type { AvailableProviderDto } from "lyrel-native";
 import { draftStore, makeDraftKey } from "../composer/draft_store";
 import { packageReviewDraftsToComposer } from "../diff/review_handoff";
 import { addReviewDraft, clearReviewDrafts } from "../store/code_workflow_store";
 import { createWorkflowStore } from "../automation/workflows/store";
 import {
+  codeFontFamily,
   codeFontSize,
   contentFontSize,
+  setCodeFontFamily,
   setCodeFontSize,
   setContentFontSize,
+  setSyntaxTheme,
+  setUiFontFamily,
   setUiFontSize,
+  syntaxTheme,
+  uiFontFamily,
   uiFontSize,
 } from "../store/appearance_store";
+import { sortProvidersForDisplay } from "./ProvidersSettingsSection";
 import {
   buildSidebarFlatRows,
 } from "./Sidebar";
@@ -178,17 +186,86 @@ test("STD-08: WorkflowStore degrades cleanly when supportsWorkflows is false and
   store.dispose();
 });
 
-test("UI-08: appearance font size signals update reactively", () => {
+test("UI-08: appearance font size, font family, and syntax theme signals update reactively", () => {
   const prevUi = uiFontSize();
   const prevContent = contentFontSize();
   const prevCode = codeFontSize();
+  const prevUiFam = uiFontFamily();
+  const prevCodeFam = codeFontFamily();
+  const prevSyntax = syntaxTheme();
   setUiFontSize(16);
   setContentFontSize(17);
   setCodeFontSize(14);
+  setUiFontFamily("Inter");
+  setCodeFontFamily("JetBrains Mono");
+  setSyntaxTheme("tokyo-night");
   expect(uiFontSize()).toBe(16);
   expect(contentFontSize()).toBe(17);
   expect(codeFontSize()).toBe(14);
+  expect(uiFontFamily()).toBe("Inter");
+  expect(codeFontFamily()).toBe("JetBrains Mono");
+  expect(syntaxTheme()).toBe("tokyo-night");
   setUiFontSize(prevUi);
   setContentFontSize(prevContent);
   setCodeFontSize(prevCode);
+  setUiFontFamily(prevUiFam);
+  setCodeFontFamily(prevCodeFam);
+  setSyntaxTheme(prevSyntax);
+});
+
+test("UI-09: sortProvidersForDisplay orders real providers canonically and places mock last", () => {
+  const mk = (provider: string, available: boolean): AvailableProviderDto => ({
+    provider,
+    available,
+    displayName: provider,
+    hasInstallationHooks: false,
+    supportsNativePaseoTools: false,
+    requiresConfiguration: false,
+    requiresOptIn: false,
+    enabled: true,
+    installed: available,
+  });
+  const sorted = sortProvidersForDisplay([
+    mk("mock", true),
+    mk("pi", true),
+    mk("claude", false),
+    mk("opencode", true),
+    mk("codex", false),
+    mk("zebra", false),
+  ]);
+  expect(sorted.map((p) => p.provider)).toEqual([
+    "claude",
+    "codex",
+    "opencode",
+    "pi",
+    "zebra",
+    "mock",
+  ]);
+});
+
+test("UI-04 / UI-05 / UI-06 / UI-07 / UI-08: empty sidebar cards, focus hint, and appearance preview render", async () => {
+  const app = await open("../../App.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+  });
+  await app.waitFor("id:sidebar-empty-add-project-card");
+  expect(app.shows("id:sidebar-empty-import-session-card")).toBe(true);
+  expect(app.shows("id:new-workspace-focus-hint")).toBe(true);
+  if (app.shows("Skip setup")) {
+    await app.press("Skip setup");
+  }
+
+  await app.press("id:sidebar-settings-btn");
+  await app.waitFor("id:settings-nav-appearance");
+  await app.press("id:settings-nav-appearance");
+  await app.waitFor("id:settings-ui-font-family");
+  expect(app.shows("id:settings-code-font-family")).toBe(true);
+  expect(app.shows("id:settings-syntax-theme-select")).toBe(true);
+  expect(app.shows("id:settings-appearance-live-preview")).toBe(true);
+
+  await app.press("id:settings-syntax-theme-select");
+  await app.press("Tokyo Night");
+  await app.waitUntil(() => app.texts("id:settings-appearance-live-preview").some((t) => t.includes("Tokyo Night")));
 });

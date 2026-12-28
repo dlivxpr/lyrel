@@ -45,6 +45,49 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   muse: "Muse Code",
 };
 
+const CANONICAL_PROVIDER_ORDER: readonly string[] = [
+  "claude",
+  "codex",
+  "copilot",
+  "opencode",
+  "pi",
+  "omp",
+  "kimi",
+  "cursor",
+  "goose",
+  "kiro",
+  "antigravity",
+  "vibe",
+  "mistral-vibe",
+  "muse",
+  "muse-code",
+  "trae",
+  "fx",
+  "hermes",
+  "hoplite",
+];
+
+/**
+ * Sorts providers into a stable canonical order matching Paseo while always
+ * keeping the synthetic `mock` test fixture at the bottom (UI-09).
+ */
+export function sortProvidersForDisplay(
+  list: readonly AvailableProviderDto[],
+): AvailableProviderDto[] {
+  const rank = (id: string): number => {
+    const lower = id.toLowerCase();
+    if (lower === "mock") return 10_000;
+    const idx = CANONICAL_PROVIDER_ORDER.indexOf(lower);
+    return idx >= 0 ? idx : 1_000;
+  };
+  return [...list].sort((a, b) => {
+    const ra = rank(a.provider);
+    const rb = rank(b.provider);
+    if (ra !== rb) return ra - rb;
+    return formatProviderName(a).localeCompare(formatProviderName(b));
+  });
+}
+
 function formatProviderName(p: AvailableProviderDto): string {
   const mapped = PROVIDER_DISPLAY_NAMES[p.provider.toLowerCase()];
   if (mapped) return mapped;
@@ -125,6 +168,46 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
       if (!instExtendsDraft() && avail.length > 0) {
         const base = avail.find((p) => !p.extends) ?? avail[0];
         instExtendsDraft.set(base.provider);
+      }
+      // Opportunistically fetch CLI version info for installed real providers (UI-09).
+      const inspectTargets = sortProvidersForDisplay(avail)
+        .filter(
+          (p) =>
+            p.provider !== "mock" &&
+            p.available &&
+            p.enabled &&
+            p.hasInstallationHooks &&
+            !installById()[p.provider],
+        )
+        .slice(0, 6);
+      if (inspectTargets.length > 0) {
+        void (async () => {
+          let inspectApi: HostApi | null = null;
+          try {
+            inspectApi = HostRuntime.getApi(hostId);
+            const results = await Promise.all(
+              inspectTargets.map((p) =>
+                inspectApi!
+                  .inspectProviderInstallation(p.provider)
+                  .then((info) => ({ id: p.provider, info }))
+                  .catch(() => null),
+              ),
+            );
+            if (disposed || (expectedSeq !== undefined && expectedSeq !== loadSeq)) return;
+            if (activeHost()?.hostId !== hostId) return;
+            const updates: Record<string, ProviderInstallationInfoDto> = {};
+            for (const item of results) {
+              if (item) updates[item.id] = item.info;
+            }
+            if (Object.keys(updates).length > 0) {
+              installById.update((prev) => ({ ...prev, ...updates }));
+            }
+          } catch {
+            // Version probe is best-effort metadata; keep row state clean on failure.
+          } finally {
+            inspectApi?.dispose();
+          }
+        })();
       }
     } catch (err) {
       if (disposed || (expectedSeq !== undefined && expectedSeq !== loadSeq)) return;
@@ -549,11 +632,8 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         const visibleList = hasReal
           ? rawList.filter((p) => p.provider !== "mock" || p.available)
           : rawList;
-        // Sort installed/available providers near top while keeping Paseo's clean scannability.
-        const sortedList = [...visibleList].sort((a, b) => {
-          if (a.available !== b.available) return a.available ? -1 : 1;
-          return formatProviderName(a).localeCompare(formatProviderName(b));
-        });
+        // Sort providers into stable canonical order with `mock` fixture always last (UI-09).
+        const sortedList = sortProvidersForDisplay(visibleList);
 
         return (
           <View class="gap-5">

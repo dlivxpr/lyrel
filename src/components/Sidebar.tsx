@@ -17,6 +17,7 @@ import {
   sidebarSearch,
   sidebarSortMode,
   sortWorkspaces,
+  uiFontFamily,
   uiFontSize,
 } from "../store";
 import {
@@ -139,6 +140,9 @@ export function buildSidebarFlatRows(
     }
   }
 
+  if (rows.length === 0 && projects.length === 0) {
+    return [{ kind: "emptyWorkspaces", key: "empty:all" }];
+  }
   const out: SidebarFlatRow[] = [];
   for (const p of projects) {
     const pKey = `${p.hostId}:${p.projectId}`;
@@ -360,7 +364,10 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               <View class="min-w-0 flex-1 gap-0.5">
                 <View class="min-w-0 flex-row items-center gap-1.5">
                   <Text
-                    style={{ fontSize: Math.max(11, uiFontSize() - 1) }}
+                    style={{
+                      fontSize: Math.max(11, uiFontSize() - 1),
+                      ...(uiFontFamily() ? { fontFamily: uiFontFamily() } : {}),
+                    }}
                     class={`min-w-0 flex-1 truncate ${
                       selected
                         ? "font-medium text-sidebar-accent-foreground"
@@ -647,9 +654,62 @@ export function Sidebar(props: SidebarProps): JSX.Element {
               {() => {
                 const row = item();
                 if (row.kind === "emptyWorkspaces") {
+                  const showQuickStart =
+                    projectsMirror().length === 0 && !sidebarSearch().trim();
                   return (
-                    <View class="px-2 py-6">
-                      <Text class="text-xs text-muted-foreground">
+                    <View class="gap-2 px-1 py-3">
+                      {showQuickStart ? (
+                        <>
+                          <Button
+                            testID="sidebar-empty-add-project-card"
+                            variant="ghost"
+                            size="sm"
+                            class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
+                            onPress={() => props.onAddProject?.()}
+                          >
+                            <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
+                              <View class="pt-0.5">
+                                <Icon name="folder-plus" size="sm" tone="foreground" />
+                              </View>
+                              <View class="min-w-0 flex-1 gap-0.5">
+                                <Text class="text-xs font-medium text-foreground">
+                                  {t("shell.sidebar.emptyAddProjectTitle")}
+                                </Text>
+                                <Text class="text-xs text-muted-foreground">
+                                  {t("shell.sidebar.emptyAddProjectDesc")}
+                                </Text>
+                              </View>
+                            </View>
+                          </Button>
+                          <Button
+                            testID="sidebar-empty-import-session-card"
+                            variant="ghost"
+                            size="sm"
+                            class="h-auto w-full justify-start rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-left hover:bg-sidebar-accent/60"
+                            onPress={() =>
+                              void commandBus.execute(
+                                COMMAND_IDS.commandCenterOpen,
+                                "button",
+                              )
+                            }
+                          >
+                            <View class="min-w-0 flex-1 flex-row items-start gap-2.5">
+                              <View class="pt-0.5">
+                                <Icon name="download" size="sm" tone="foreground" />
+                              </View>
+                              <View class="min-w-0 flex-1 gap-0.5">
+                                <Text class="text-xs font-medium text-foreground">
+                                  {t("newWorkspace.importSession")}
+                                </Text>
+                                <Text class="text-xs text-muted-foreground">
+                                  {t("shell.sidebar.emptyImportSessionDesc")}
+                                </Text>
+                              </View>
+                            </View>
+                          </Button>
+                        </>
+                      ) : null}
+                      <Text class="px-1.5 pt-1 text-xs text-muted-foreground">
                         {t("shell.sidebar.emptyWorkspaces")}
                       </Text>
                     </View>

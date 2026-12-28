@@ -94,7 +94,7 @@ export interface AppShellProps {
   windowRoute?: AppRoute;
 }
 
-const sidebarWidthSignal = signal(260);
+const sidebarWidthSignal = signal(300);
 const newWorkspaceProjectIdSignal = signal<string | null>(null);
 const launchedAgentHintSignal = signal<{
   workspaceKey: string;
@@ -679,7 +679,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
             <ResizablePanel
               testID="app-shell-sidebar-panel"
               size={sidebarWidthSignal()}
-              minSize={200}
+              minSize={220}
               maxSize={420}
               fixed
               visible={sidebarOpen()}

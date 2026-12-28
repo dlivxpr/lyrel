@@ -21,21 +21,29 @@ import { PluginsSettingsSection } from "../plugins/ui";
 import { currentRoute, navigate } from "../router";
 import { localDaemonBootstrapPhase, localDaemonHome } from "../runtime/localDaemonBootstrap";
 import {
+  codeFontFamily,
   codeFontSize,
   contentFontSize,
   contentWidthPreset,
+  setCodeFontFamily,
   setCodeFontSize,
   setContentFontSize,
   setContentWidthPreset,
   setShowHostBadges,
   setSidebarSortMode,
+  setSyntaxTheme,
   setThemePreset,
+  setUiFontFamily,
   setUiFontSize,
   showHostBadges,
   sidebarSortMode,
+  SYNTAX_THEME_OPTIONS,
+  syntaxTheme,
   themePreset,
+  uiFontFamily,
   uiFontSize,
   type ContentWidthPreset,
+  type SyntaxThemeId,
 } from "../store";
 import {
   Button,
@@ -367,33 +375,47 @@ export function SettingsPage(): JSX.Element {
                     style={{ backgroundColor: opt.preview.canvas }}
                   >
                     <View
-                      class="h-full w-6 gap-1 p-1.5"
+                      class="h-full w-7 gap-1 p-1.5"
                       style={{ backgroundColor: opt.preview.sidebar }}
                     >
                       <View
-                        class="h-1 w-3 rounded-full"
+                        class="h-1 w-4 rounded-full"
+                        style={{ backgroundColor: opt.preview.line1 }}
+                      />
+                      <View
+                        class="h-1 w-3.5 rounded-full"
                         style={{ backgroundColor: opt.preview.line2 }}
                       />
                       <View
-                        class="h-1 w-2.5 rounded-full"
+                        class="h-1 w-3 rounded-full"
                         style={{ backgroundColor: opt.preview.line2 }}
                       />
                     </View>
                     <View class="flex-1 justify-between p-1.5">
                       <View class="gap-1">
                         <View
-                          class="h-1 w-11 rounded-full"
+                          class="h-1 w-12 rounded-full"
                           style={{ backgroundColor: opt.preview.line1 }}
                         />
                         <View
-                          class="h-1 w-8 rounded-full"
+                          class="h-1 w-9 rounded-full"
+                          style={{ backgroundColor: opt.preview.line2 }}
+                        />
+                        <View
+                          class="h-1 w-10 rounded-full"
                           style={{ backgroundColor: opt.preview.line2 }}
                         />
                       </View>
-                      <View
-                        class="h-1.5 w-6 self-end rounded-full"
-                        style={{ backgroundColor: opt.preview.accent }}
-                      />
+                      <View class="flex-row items-center justify-between">
+                        <View
+                          class="h-1.5 w-8 rounded-sm"
+                          style={{ backgroundColor: opt.preview.sidebar }}
+                        />
+                        <View
+                          class="h-1.5 w-5 rounded-full"
+                          style={{ backgroundColor: opt.preview.accent }}
+                        />
+                      </View>
                     </View>
                   </View>
                   <Text class="px-0.5 text-xs font-medium text-foreground">
@@ -451,8 +473,41 @@ export function SettingsPage(): JSX.Element {
           }
         />
         <SettingsRowItem
+          title={t("appearance.uiFontFamilyTitle")}
+          description={t("appearance.uiFontFamilyDesc")}
+          divider
+          control={
+            <Input
+              testID="settings-ui-font-family"
+              size="sm"
+              class="w-44"
+              value={uiFontFamily()}
+              placeholder={t("appearance.uiFontFamilyPlaceholder")}
+              accessibilityLabel={t("appearance.uiFontFamilyTitle")}
+              onChange={({ value }) => setUiFontFamily(value)}
+            />
+          }
+        />
+        <SettingsRowItem
+          title={t("appearance.codeFontFamilyTitle")}
+          description={t("appearance.codeFontFamilyDesc")}
+          divider
+          control={
+            <Input
+              testID="settings-code-font-family"
+              size="sm"
+              class="w-44"
+              value={codeFontFamily()}
+              placeholder={t("appearance.codeFontFamilyPlaceholder")}
+              accessibilityLabel={t("appearance.codeFontFamilyTitle")}
+              onChange={({ value }) => setCodeFontFamily(value)}
+            />
+          }
+        />
+        <SettingsRowItem
           title={t("appearance.codeFontSizeTitle")}
           description={t("appearance.codeFontSizeDesc")}
+          divider
           control={
             <View class="flex-row items-center gap-1.5">
               <Input
@@ -469,6 +524,79 @@ export function SettingsPage(): JSX.Element {
             </View>
           }
         />
+        <SettingsRowItem
+          title={t("appearance.syntaxThemeTitle")}
+          description={t("appearance.syntaxThemeDesc")}
+          control={
+            <Select
+              testID="settings-syntax-theme-select"
+              size="sm"
+              presentation="auto"
+              value={syntaxTheme()}
+              accessibilityLabel={t("appearance.syntaxThemeTitle")}
+              items={SYNTAX_THEME_OPTIONS.map((opt) => ({
+                value: opt.id,
+                title: t(opt.labelKey as Parameters<typeof t>[0]),
+              }))}
+              onChange={({ value }) => {
+                if (value) setSyntaxTheme(value as SyntaxThemeId);
+              }}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      {/* Live typography & syntax preview card */}
+      <SettingsGroupCard title={t("appearance.previewHeading")}>
+        <View
+          testID="settings-appearance-live-preview"
+          class="gap-3 p-4"
+        >
+          <Text
+            style={{
+              fontSize: uiFontSize(),
+              ...(uiFontFamily() ? { fontFamily: uiFontFamily() } : {}),
+            }}
+            class="font-medium text-foreground"
+          >
+            {t("appearance.previewUiSample")}
+          </Text>
+          <Text
+            style={{ fontSize: contentFontSize() }}
+            class="text-muted-foreground"
+          >
+            {t("appearance.previewProseSample")}
+          </Text>
+          <View class="gap-1.5 rounded-lg border border-border bg-background px-3 py-2.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-xs font-medium text-muted-foreground">
+                {t("appearance.previewCodeLabel")}
+              </Text>
+              {() => {
+                const found = SYNTAX_THEME_OPTIONS.find(
+                  (o) => o.id === syntaxTheme(),
+                );
+                const label = found
+                  ? t(found.labelKey as Parameters<typeof t>[0])
+                  : syntaxTheme();
+                return (
+                  <StatusPill size="sm" tone="info">
+                    {label}
+                  </StatusPill>
+                );
+              }}
+            </View>
+            <Text
+              style={{
+                fontSize: codeFontSize(),
+                ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+              }}
+              class="font-mono text-foreground"
+            >
+              {"const ready = await host.connect(endpoint);\nreturn ready ? { ok: true } : { ok: false };"}
+            </Text>
+          </View>
+        </View>
       </SettingsGroupCard>
 
       {/* Content width */}
@@ -889,7 +1017,7 @@ export function SettingsPage(): JSX.Element {
       class="min-h-0 flex-1 flex-row bg-background text-foreground"
     >
       {/* Left Settings Navigation Sidebar (matches Paseo 04-settings.png) */}
-      <View class="min-h-0 w-60 shrink-0 border-r border-sidebar-border bg-sidebar">
+      <View class="min-h-0 w-72 shrink-0 border-r border-sidebar-border bg-sidebar">
         <WindowDragBar
           safeLeft
           class="border-b border-sidebar-border/60 px-2.5"
@@ -923,7 +1051,7 @@ export function SettingsPage(): JSX.Element {
                   variant="ghost"
                   size="sm"
                   selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1.5 ${
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${
                     selected()
                       ? "bg-sidebar-accent text-sidebar-accent-foreground"
                       : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
@@ -991,7 +1119,7 @@ export function SettingsPage(): JSX.Element {
                   variant="ghost"
                   size="sm"
                   selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1.5 ${
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${
                     selected()
                       ? "bg-sidebar-accent text-sidebar-accent-foreground"
                       : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
@@ -1027,7 +1155,7 @@ export function SettingsPage(): JSX.Element {
         <Scroll class="min-h-0 flex-1" fadingEdgeLength={12}>
           <View class="w-full items-center px-8 pt-2 pb-16">
             <View class="w-full max-w-[700px] gap-6">
-              <Text role="header" class="text-2xl font-semibold text-foreground">
+              <Text role="header" class="text-xl font-medium text-foreground">
                 {() => renderSectionTitle(activeSection())}
               </Text>
 

@@ -17,6 +17,7 @@ import { commandBus, evaluateWhen, GLOBAL_NON_OVERLAY_WHEN } from "../actions";
 import {
   addComposerAttachment,
   closeWorkspaceTab,
+  codeFontFamily,
   codeFontSize,
   contentFontSize,
   getWorkspaceTabs,
@@ -1622,8 +1623,14 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                       styles={{
                         root: { fontSize: contentFontSize() },
                         paragraph: { fontSize: contentFontSize() },
-                        code: { fontSize: codeFontSize() },
-                        codeBlock: { fontSize: codeFontSize() },
+                        code: {
+                          fontSize: codeFontSize(),
+                          ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                        },
+                        codeBlock: {
+                          fontSize: codeFontSize(),
+                          ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                        },
                       }}
                       selectable
                     />
@@ -1647,8 +1654,14 @@ export function EditorPanel(props: EditorPanelProps): JSX.Element {
                     search={searchConfig()}
                     reducedMotion={reduced()}
                     styles={{
-                      content: { fontSize: codeFontSize() },
-                      lineNumber: { fontSize: codeFontSize() },
+                      content: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
+                      lineNumber: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
                     }}
                     onChange={({ value }) => handleEditorChange(value)}
                     onFocus={() => {
