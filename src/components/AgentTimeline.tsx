@@ -347,11 +347,15 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
 
           if (display.kind === "turn_footer") {
             const turnId = display.summary.turnId;
+            const footers = displayEntries().filter((d) => d.kind === "turn_footer");
+            const isLatestFooter =
+              footers.length === 0 ||
+              footers[footers.length - 1]?.id === display.id;
             return (
               <TurnFooterBar
                 summary={display.summary}
-                inputTokens={props.inputTokens}
-                outputTokens={props.outputTokens}
+                inputTokens={isLatestFooter ? props.inputTokens : null}
+                outputTokens={isLatestFooter ? props.outputTokens : null}
                 providerId={props.providerId}
                 copyState={copyStateByTurnId()[turnId] ?? "idle"}
                 usageSheetOpen={Boolean(usageSheetOpenByTurnId()[turnId])}

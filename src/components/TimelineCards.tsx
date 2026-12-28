@@ -202,6 +202,20 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
   const draftSingle = signal("");
   const draftMulti = signal<string[]>([]);
 
+  let lastPermissionId = props.request.permissionId;
+  effect(() => {
+    const nextId = props.request.permissionId;
+    if (nextId !== lastPermissionId) {
+      lastPermissionId = nextId;
+      queueMicrotask(() => {
+        stepIndex.set(0);
+        answersById.set({});
+        draftSingle.set("");
+        draftMulti.set([]);
+      });
+    }
+  });
+
   const currentStep = (): QuestionPromptStepDto | null => {
     const list = steps();
     return list[stepIndex()] ?? null;
@@ -460,15 +474,29 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
     return t("timelineDeep.turnTokensShort", { count: formatted });
   };
 
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+  cleanup(() => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+  });
+
   const handleCopy = (): void => {
     const text = props.summary.copyText;
     if (!text) return;
+    const turnId = props.summary.turnId;
     void Clipboard.writeText(text)
       .then(() => {
-        props.onCopyStateChange?.(props.summary.turnId, "copied");
+        props.onCopyStateChange?.(turnId, "copied");
+        if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+        copyResetTimer = setTimeout(() => {
+          copyResetTimer = null;
+          props.onCopyStateChange?.(turnId, "idle");
+        }, 2000);
       })
       .catch(() => {
-        props.onCopyStateChange?.(props.summary.turnId, "failed");
+        props.onCopyStateChange?.(turnId, "failed");
       });
   };
 

@@ -23,12 +23,19 @@ export interface WindowDragBarProps {
  * on whichever column actually touches the window's top-left or top-right corner.
  */
 export function WindowDragBar(props: WindowDragBarProps): JSX.Element {
-  const area = desktopAvailable ? titleBar() : { height: 40, left: 0, right: 0 };
-  const height = Math.max(40, area.height || 40);
-  const minLeft = props.minPaddingLeft ?? 16;
-  const minRight = props.minPaddingRight ?? 12;
-  const padLeft = props.safeLeft ? Math.max(minLeft, area.left) : minLeft;
-  const padRight = props.safeRight ? Math.max(minRight, area.right) : minRight;
+  const resolveLayoutStyle = (): ViewStyle => {
+    const area = desktopAvailable ? titleBar() : { height: 40, left: 0, right: 0 };
+    const height = Math.max(40, area.height || 40);
+    const minLeft = props.minPaddingLeft ?? 16;
+    const minRight = props.minPaddingRight ?? 12;
+    const padLeft = props.safeLeft ? Math.max(minLeft, area.left) : minLeft;
+    const padRight = props.safeRight ? Math.max(minRight, area.right) : minRight;
+    return {
+      height,
+      paddingLeft: padLeft,
+      paddingRight: padRight,
+    };
+  };
 
   return (
     <View
@@ -36,14 +43,7 @@ export function WindowDragBar(props: WindowDragBarProps): JSX.Element {
       accessibilityLabel={props.accessibilityLabel}
       desktop={desktopAvailable ? { windowDrag: true } : undefined}
       class={`shrink-0 flex-row items-center ${props.class ?? ""}`}
-      style={[
-        {
-          height,
-          paddingLeft: padLeft,
-          paddingRight: padRight,
-        },
-        props.style,
-      ]}
+      style={[resolveLayoutStyle(), props.style]}
     >
       {props.children}
     </View>

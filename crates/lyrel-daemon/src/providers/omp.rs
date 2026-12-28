@@ -611,7 +611,7 @@ impl ProviderClient for OmpProvider {
     }
 
     fn binary_fingerprint(&self) -> Option<BinaryFingerprint> {
-        if !self.config.enabled {
+        if !self.is_enabled() {
             return None;
         }
         resolve_binary_on_path(&self.config.command).and_then(|p| stat_binary_fingerprint(&p))

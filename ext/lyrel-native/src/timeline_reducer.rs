@@ -636,6 +636,29 @@ impl TimelineReducerCore {
         timestamp: &str,
         now_ms: u64,
     ) -> bool {
+        self.ingest_text_delta_with_type(
+            seq,
+            item_id,
+            "assistant_message",
+            turn_id,
+            delta,
+            timestamp,
+            now_ms,
+        )
+    }
+
+    /// Ingests an incremental streaming delta with an explicit `item_type` (e.g. `"reasoning"`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_text_delta_with_type(
+        &mut self,
+        seq: u64,
+        item_id: &str,
+        item_type: &str,
+        turn_id: Option<&str>,
+        delta: &str,
+        timestamp: &str,
+        now_ms: u64,
+    ) -> bool {
         self.total_ingested_events += 1;
         self.mark_dirty(now_ms);
 
@@ -676,14 +699,19 @@ impl TimelineReducerCore {
             return false;
         }
 
+        let resolved_type = if item_type.is_empty() {
+            "assistant_message"
+        } else {
+            item_type
+        };
         let dto = TimelineItemDto {
             id: item_id.to_owned(),
             seq_start: seq,
             seq_end: seq,
             provider: "stream".to_owned(),
-            item_type: "assistant_message".to_owned(),
+            item_type: resolved_type.to_owned(),
             item: json!({
-                "type": "assistant_message",
+                "type": resolved_type,
                 "messageId": item_id,
                 "text": delta,
             }),
@@ -766,7 +794,7 @@ impl TimelineReducerCore {
                     self.ingest_row(row, now_ms);
                 }
             }
-            "text_delta" | "timeline_delta" => {
+            "text_delta" | "timeline_delta" | "reasoning_delta" => {
                 let seq = event.get("seq").and_then(Value::as_u64).unwrap_or(0);
                 let item_id = event
                     .get("itemId")
@@ -778,10 +806,20 @@ impl TimelineReducerCore {
                     .or_else(|| event.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                let item_type = if kind == "reasoning_delta" {
+                    "reasoning"
+                } else {
+                    event
+                        .get("itemType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("assistant_message")
+                };
                 let turn_id = event.get("turnId").and_then(Value::as_str);
                 let ts = event.get("timestamp").and_then(Value::as_str).unwrap_or("");
                 if seq > 0 {
-                    self.ingest_text_delta(seq, item_id, turn_id, delta, ts, now_ms);
+                    self.ingest_text_delta_with_type(
+                        seq, item_id, item_type, turn_id, delta, ts, now_ms,
+                    );
                 }
             }
             "turn_started" => {
@@ -1383,5 +1421,28 @@ mod tests {
         assert_eq!(overridden.matches[1].item_id, "a_tail");
         assert_eq!(overridden.matches[1].start, 6);
         assert_eq!(overridden.matches[1].end, 12);
+    }
+
+    #[test]
+    fn reasoning_delta_creates_reasoning_item_type() {
+        let mut r = TimelineReducer::new("agt_1".to_owned(), Some(16));
+        r.inner.ingest_stream_event(
+            &json!({
+                "kind": "reasoning_delta",
+                "seq": 1,
+                "itemId": "reason_1",
+                "turnId": "turn_1",
+                "delta": "thinking step 1",
+                "timestamp": "2026-12-28T00:00:00Z"
+            }),
+            100,
+        );
+        let items = r.snapshot();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_type, "reasoning");
+        assert_eq!(
+            items[0].item.get("text").and_then(Value::as_str),
+            Some("thinking step 1")
+        );
     }
 }

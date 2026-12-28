@@ -251,6 +251,10 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
   });
 
   const handleSkip = () => {
+    if (props.reopened) {
+      props.onOpenChange?.(false);
+      return;
+    }
     const current = step();
     void skipOnboarding(current).then(() => {
       props.onOpenChange?.(false);

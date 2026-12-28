@@ -354,8 +354,16 @@ impl TerminalProfileStore {
             .ok_or_else(|| TerminalProfileError::NotFound(pid.to_owned()))?;
 
         let explicit_non_profile_cmd = explicit_command.filter(|c| !c.starts_with("profile:"));
+        let has_explicit_cmd = explicit_non_profile_cmd.is_some();
         let command = Some(explicit_non_profile_cmd.unwrap_or_else(|| profile.command.clone()));
-        let args = explicit_args.unwrap_or_else(|| profile.args.clone());
+        // Never leak shell-profile flags (e.g. PowerShell `-NoLogo`) onto an explicit command override.
+        let args = explicit_args.unwrap_or_else(|| {
+            if has_explicit_cmd {
+                Vec::new()
+            } else {
+                profile.args.clone()
+            }
+        });
         let cwd = explicit_cwd.filter(|c| !c.is_empty()).or(profile.cwd);
         let title = explicit_title.or(Some(profile.label));
 
@@ -367,5 +375,31 @@ impl TerminalProfileStore {
             cwd,
             title,
         })
+    }
+}
+
+#[cfg(test)]
+mod j07_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_command_does_not_inherit_profile_args() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = TerminalProfileStore::open(tmp.path());
+        let resolved = store
+            .resolve_launch(
+                Some("powershell"),
+                Some("claude".to_owned()),
+                None,
+                Some("C:\\Temp".to_owned()),
+                None,
+            )
+            .expect("resolve");
+        assert_eq!(resolved.command.as_deref(), Some("claude"));
+        assert!(
+            resolved.args.is_empty(),
+            "expected no leaked profile args, got {:?}",
+            resolved.args
+        );
     }
 }

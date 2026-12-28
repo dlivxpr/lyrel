@@ -47,7 +47,7 @@ export interface NewWorkspaceScreenProps {
   /** Called when the user clicks Add Project from the project dropdown. */
   onAddProject: () => void;
   /** Called when the user chooses New worktree / Existing worktree / Forge checkout isolation (SPC-02 / UI-02). */
-  onOpenWorktreeDialog?: (projectId: string | null) => void;
+  onOpenWorktreeDialog?: (projectId: string | null, hostId?: string | null) => void;
   /** Called once the new workspace (and optional initial agent) is created. */
   onLaunched: (event: NewWorkspaceLaunchedEvent) => void;
 }
@@ -128,6 +128,26 @@ function defaultNoProjectWorkspaceCwd(hostUrl: string): string {
  * - Floating rounded Composer card with Provider/Model picker, Thinking selector, Mic, and Send
  * - `导入会话` pill button below
  */
+/**
+ * Resolves the default thinking option id for a model, preferring
+ * `model.defaultThinkingOptionId` before `ThinkingOptionSnapshot.isDefault`.
+ */
+export function resolveDefaultThinkingId(
+  catalogs: readonly ProviderCatalogSnapshot[],
+  provider: string,
+  modelId: string,
+): string {
+  const tOpts = resolveAvailableThinkingOptions(catalogs, provider, modelId);
+  if (tOpts.length === 0) return "";
+  const cat = catalogs.find((c) => c.provider === provider);
+  const model = cat?.models.find((m) => m.id === modelId);
+  const byModel = model?.defaultThinkingOptionId;
+  if (byModel && tOpts.some((o) => o.id === byModel)) {
+    return byModel;
+  }
+  return tOpts.find((o) => o.isDefault)?.id ?? tOpts[0]?.id ?? "";
+}
+
 export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element {
   const promptText = signal("");
   const selectedProjectId = signal<string | null>(props.initialProjectId ?? null);
@@ -174,14 +194,15 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     fetchSeq += 1;
   });
 
-  // Sync initialProjectId prop updates.
+  // Sync initialProjectId prop updates (including explicit resets back to null).
+  let lastInitialProjectId: string | null | undefined = undefined;
   effect(() => {
     const incoming = props.initialProjectId ?? null;
-    if (incoming !== null) {
-      queueMicrotask(() => {
-        if (!disposed) selectedProjectId.set(incoming);
-      });
-    }
+    if (lastInitialProjectId === incoming) return;
+    lastInitialProjectId = incoming;
+    queueMicrotask(() => {
+      if (!disposed) selectedProjectId.set(incoming);
+    });
   });
 
   // Automatically pick the first connected host when hosts list updates.
@@ -232,14 +253,9 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
             const def = pickDefaultModelOption(flat);
             if (def) {
               selectedModelKey.set(def.key);
-              const tOpts = resolveAvailableThinkingOptions(
-                parsed,
-                def.provider,
-                def.modelId,
+              selectedThinking.set(
+                resolveDefaultThinkingId(parsed, def.provider, def.modelId),
               );
-              const defThink =
-                tOpts.find((o) => o.isDefault)?.id ?? tOpts[0]?.id ?? "";
-              selectedThinking.set(defThink);
             }
           }
         })
@@ -296,8 +312,9 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     );
     const curValid = tOpts.some((o) => o.id === selectedThinking());
     if (!curValid) {
-      const def = tOpts.find((o) => o.isDefault)?.id ?? tOpts[0]?.id ?? "";
-      selectedThinking.set(def);
+      selectedThinking.set(
+        resolveDefaultThinkingId(catalogs(), chosen.provider, chosen.modelId),
+      );
     }
   };
 
@@ -550,7 +567,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                       testID="new-workspace-worktree-btn"
                       variant="ghost"
                       size="sm"
-                      onPress={() => props.onOpenWorktreeDialog?.(selectedProjectId())}
+                      onPress={() =>
+                        props.onOpenWorktreeDialog?.(
+                          selectedProjectId(),
+                          activeHost()?.hostId ?? null,
+                        )
+                      }
                     >
                       <View class="flex-row items-center gap-1">
                         <Icon name="git-branch" size="sm" tone="muted-foreground" />

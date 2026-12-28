@@ -455,7 +455,7 @@ shell:
     hostBadgeIcon: "图标"
     hostBadgeHidden: "隐藏"
     sortLabel: "排序"
-    sortLastPrompt: "Last prompt"
+    sortLastPrompt: "最近提示"
     sortUpdated: "更新时间"
     serviceHealthy: "Service 槽位"
     serviceIdle: "暂无运行中的 Service"

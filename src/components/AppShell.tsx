@@ -3,7 +3,6 @@ import {
   colorScheme,
   effect,
   locale,
-  setColorScheme,
   signal,
   Text,
   View,
@@ -41,6 +40,7 @@ import {
   setShowHostBadges,
   setSidebarOpen,
   setSidebarSortMode,
+  setThemePreset,
   shellStatusBanner,
   showHostBadges,
   sidebarOpen,
@@ -96,6 +96,7 @@ export interface AppShellProps {
 
 const sidebarWidthSignal = signal(300);
 const newWorkspaceProjectIdSignal = signal<string | null>(null);
+const newWorkspaceHostIdSignal = signal<string | null>(null);
 const launchedAgentHintSignal = signal<{
   workspaceKey: string;
   agentId: string | null;
@@ -381,7 +382,7 @@ export function registerShellCommands(deps: {
       id: COMMAND_IDS.themeToggle,
       label: () => t("gallery.controls.appearance"),
       group: () => t("shell.commandCenter.groupAppearance"),
-      run: () => setColorScheme(colorScheme() === "dark" ? "light" : "dark"),
+      run: () => setThemePreset(colorScheme() === "dark" ? "light" : "dark"),
     }),
   );
 
@@ -493,9 +494,17 @@ export function AppShell(props: AppShellProps): JSX.Element {
     name: string;
   } | null>(null);
 
-  const resolveActiveHostApi = (): HostApi | null => {
+  const resolveTargetHost = (preferredHostId?: string | null) => {
     const hosts = hostsMirror();
-    const target = hosts.find((h) => h.state === "connected") ?? hosts[0] ?? null;
+    if (preferredHostId) {
+      const exact = hosts.find((h) => h.hostId === preferredHostId);
+      if (exact) return exact;
+    }
+    return hosts.find((h) => h.state === "connected") ?? hosts[0] ?? null;
+  };
+
+  const resolveActiveHostApi = (preferredHostId?: string | null): HostApi | null => {
+    const target = resolveTargetHost(preferredHostId);
     if (!target) return null;
     try {
       return HostRuntime.getApi(target.hostId);
@@ -504,9 +513,8 @@ export function AppShell(props: AppShellProps): JSX.Element {
     }
   };
 
-  const activeProjectsForHost = () => {
-    const hosts = hostsMirror();
-    const target = hosts.find((h) => h.state === "connected") ?? hosts[0] ?? null;
+  const activeProjectsForHost = (preferredHostId?: string | null) => {
+    const target = resolveTargetHost(preferredHostId);
     if (!target) return [];
     return projectsMirror().filter((p) => p.hostId === target.hostId);
   };
@@ -520,6 +528,21 @@ export function AppShell(props: AppShellProps): JSX.Element {
       workspaceId: ws.workspaceId,
     });
   };
+
+  // Keep sidebar active workspace selection synchronized with route changes (deep links, history, cold start).
+  effect(() => {
+    const r = currentRoute();
+    if (
+      (r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal") &&
+      r.hostId &&
+      r.workspaceId
+    ) {
+      const nextKey = `${r.hostId}:${r.workspaceId}`;
+      queueMicrotask(() => {
+        setSelectedWorkspaceKey(nextKey);
+      });
+    }
+  });
 
   // Consume validated `open-project` actions from CLI wake-up / `secondInstance` / `openFiles` (SPC-05).
   effect(() => {
@@ -842,8 +865,9 @@ export function AppShell(props: AppShellProps): JSX.Element {
                           shellAddProjectInitialPath.set(undefined);
                           addProjectOpen.set(true);
                         }}
-                        onOpenWorktreeDialog={(projectId) => {
+                        onOpenWorktreeDialog={(projectId, hostId) => {
                           newWorkspaceProjectIdSignal.set(projectId);
+                          newWorkspaceHostIdSignal.set(hostId ?? null);
                           newWorkspaceOpen.set(true);
                         }}
                         onLaunched={handleNewWorkspaceLaunched}
@@ -870,7 +894,11 @@ export function AppShell(props: AppShellProps): JSX.Element {
           addProjectOpen.set(open);
           if (!open) shellAddProjectInitialPath.set(undefined);
         }}
-        onProjectAdded={({ displayName, cwd }) => {
+        onProjectAdded={({ projectId, displayName, cwd }) => {
+          addProjectOpen.set(false);
+          if (projectId) {
+            newWorkspaceProjectIdSignal.set(projectId);
+          }
           setShellStatusBanner(
             t("composerDeep.addProjectSuccess", { name: displayName ?? cwd }),
           );
@@ -881,20 +909,31 @@ export function AppShell(props: AppShellProps): JSX.Element {
       <NewWorkspaceDialog
         open={newWorkspaceOpen()}
         initialProjectId={newWorkspaceProjectIdSignal()}
-        projects={activeProjectsForHost()}
-        getApi={resolveActiveHostApi}
+        projects={activeProjectsForHost(newWorkspaceHostIdSignal())}
+        getApi={() => resolveActiveHostApi(newWorkspaceHostIdSignal())}
         disposeApi
         onOpenChange={(open) => newWorkspaceOpen.set(open)}
         onRequestAddProject={() => {
           shellAddProjectInitialPath.set(undefined);
           addProjectOpen.set(true);
         }}
-        onWorkspaceCreated={({ title, cwd }) => {
+        onWorkspaceCreated={({ workspaceId, title, cwd }) => {
+          const targetHost = resolveTargetHost(newWorkspaceHostIdSignal());
+          newWorkspaceOpen.set(false);
           setShellStatusBanner(
             t("composerDeep.newWorkspaceProgressCreated", {
               name: title ?? cwd,
             }),
           );
+          if (targetHost && workspaceId) {
+            setSelectedWorkspaceKey(`${targetHost.hostId}:${workspaceId}`);
+            launchedAgentHintSignal.set(null);
+            navigate({
+              kind: "workspace",
+              hostId: targetHost.hostId,
+              workspaceId,
+            });
+          }
           void refreshDirectoryMirror();
         }}
       />

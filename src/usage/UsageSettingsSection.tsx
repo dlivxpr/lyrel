@@ -1,4 +1,4 @@
-import { effect, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { hostsMirror } from "../components/directory_state";
 import { redactSecretsInMessage } from "../runtime/errors";
@@ -35,6 +35,10 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
   const busy = signal(false);
   const notice = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
+  let disposed = false;
+  cleanup(() => {
+    disposed = true;
+  });
 
   const activeHostId = () => {
     const hosts = hostsMirror();
@@ -82,6 +86,7 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     if (busy()) return;
     const current = usageSetting();
     if (!current.supported) return;
+    const targetHostId = props.client ? null : activeHostId();
     // Optimistically update the switch state; roll back if RPC fails.
     setUsageSetting({ ...current, enabled: nextChecked });
     busy.set(true);
@@ -90,6 +95,7 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     try {
       await withClient(async (client) => {
         const updated = await client.usageSetEnabled(nextChecked);
+        if (disposed || (!props.client && activeHostId() !== targetHostId)) return;
         const features = client.getServerFeatures();
         const effective = resolveEffectiveUsageSetting(features, updated);
         setUsageSetting(effective);
@@ -99,25 +105,27 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
           } catch {
             // Non-fatal.
           }
+          if (disposed || (!props.client && activeHostId() !== targetHostId)) return;
           setUsageLoading(false);
           notice.set(t("usage.settings.disabledNotice"));
         } else {
           notice.set(t("usage.settings.enabledNotice"));
-          const hostId = props.client ? undefined : activeHostId();
-          await syncHostUsage(client, { hostId });
+          await syncHostUsage(client, { hostId: targetHostId ?? undefined });
         }
       });
     } catch (err) {
-      setUsageSetting(current);
-      errorMsg.set(
-        t("usage.settings.updateFailed", {
-          error: redactSecretsInMessage(
-            err instanceof Error ? err.message : String(err),
-          ),
-        }),
-      );
+      if (!disposed && (props.client || activeHostId() === targetHostId)) {
+        setUsageSetting(current);
+        errorMsg.set(
+          t("usage.settings.updateFailed", {
+            error: redactSecretsInMessage(
+              err instanceof Error ? err.message : String(err),
+            ),
+          }),
+        );
+      }
     } finally {
-      busy.set(false);
+      if (!disposed) busy.set(false);
     }
   };
 

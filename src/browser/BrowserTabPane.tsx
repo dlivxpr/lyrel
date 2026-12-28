@@ -268,7 +268,14 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   let urlInputRef: InputRef | null = null;
   let disposed = false;
 
-  const ownedHandle = props.client || !hostId ? null : createHostBrowserClient(hostId);
+  let ownedHandle: ReturnType<typeof createHostBrowserClient> | null = null;
+  if (!props.client && hostId) {
+    try {
+      ownedHandle = createHostBrowserClient(hostId);
+    } catch {
+      ownedHandle = null;
+    }
+  }
   const resolvedClient = props.client ?? ownedHandle?.client ?? null;
 
   const profilePopoverOpen = signal(false);

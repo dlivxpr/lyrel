@@ -187,6 +187,37 @@ export function SettingsPage(): JSX.Element {
   const selectedHostId = signal<string>("");
   const pluginAutoRun = signal(false);
   const daemonLogs = signal<string[]>([]);
+  const uiFontDraft = signal(String(uiFontSize()));
+  const contentFontDraft = signal(String(contentFontSize()));
+  const codeFontDraft = signal(String(codeFontSize()));
+
+  const commitFontDraft = (
+    draft: { (): string; set: (v: string) => void },
+    min: number,
+    max: number,
+    current: () => number,
+    setter: (px: number) => void,
+  ) => {
+    const raw = draft().trim();
+    const n = Number(raw);
+    if (raw.length > 0 && Number.isFinite(n)) {
+      setter(Math.max(min, Math.min(max, Math.round(n))));
+    }
+    draft.set(String(current()));
+  };
+
+  const SYNTAX_PREVIEW_PALETTES: Record<
+    SyntaxThemeId,
+    { bg: string; keyword: string; ident: string; literal: string; punct: string } | null
+  > = {
+    auto: null,
+    github: { bg: "#ffffff", keyword: "#cf222e", ident: "#0550ae", literal: "#0a3069", punct: "#24292f" },
+    "one-dark": { bg: "#282c34", keyword: "#c678dd", ident: "#61afef", literal: "#98c379", punct: "#abb2bf" },
+    nord: { bg: "#2e3440", keyword: "#81a1c1", ident: "#88c0d0", literal: "#a3be8c", punct: "#d8dee9" },
+    "tokyo-night": { bg: "#1a1b26", keyword: "#bb9af7", ident: "#7aa2f7", literal: "#9ece6a", punct: "#c0caf5" },
+    dracula: { bg: "#282a36", keyword: "#ff79c6", ident: "#8be9fd", literal: "#50fa7b", punct: "#f8f8f2" },
+    solarized: { bg: "#002b36", keyword: "#859900", ident: "#268bd2", literal: "#2aa198", punct: "#839496" },
+  };
 
   const activeSection = (): SettingsSectionId => {
     const r = currentRoute();
@@ -370,54 +401,97 @@ export function SettingsPage(): JSX.Element {
               >
                 <View class="w-full gap-1.5">
                   {/* Mini window preview thumbnail */}
-                  <View
-                    class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
-                    style={{ backgroundColor: opt.preview.canvas }}
-                  >
+                  {opt.preview.isSplitSystem ? (
                     <View
-                      class="h-full w-7 gap-1 p-1.5"
-                      style={{ backgroundColor: opt.preview.sidebar }}
+                      testID="settings-theme-card-system-split"
+                      class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
                     >
                       <View
-                        class="h-1 w-4 rounded-full"
-                        style={{ backgroundColor: opt.preview.line1 }}
-                      />
-                      <View
-                        class="h-1 w-3.5 rounded-full"
-                        style={{ backgroundColor: opt.preview.line2 }}
-                      />
-                      <View
-                        class="h-1 w-3 rounded-full"
-                        style={{ backgroundColor: opt.preview.line2 }}
-                      />
-                    </View>
-                    <View class="flex-1 justify-between p-1.5">
-                      <View class="gap-1">
+                        class="h-full flex-1 flex-row"
+                        style={{ backgroundColor: "#ffffff" }}
+                      >
                         <View
-                          class="h-1 w-12 rounded-full"
+                          class="h-full w-4 gap-1 p-1"
+                          style={{ backgroundColor: "#f4f4f5" }}
+                        >
+                          <View class="h-1 w-2 rounded-full" style={{ backgroundColor: "#18181b" }} />
+                          <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
+                        </View>
+                        <View class="flex-1 gap-1 p-1.5">
+                          <View class="h-1 w-6 rounded-full" style={{ backgroundColor: "#18181b" }} />
+                          <View class="h-1 w-4 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
+                        </View>
+                      </View>
+                      <View
+                        class="h-full flex-1 flex-row"
+                        style={{ backgroundColor: opt.preview.canvas }}
+                      >
+                        <View
+                          class="h-full w-4 gap-1 p-1"
+                          style={{ backgroundColor: opt.preview.sidebar }}
+                        >
+                          <View class="h-1 w-2 rounded-full" style={{ backgroundColor: opt.preview.line1 }} />
+                          <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: opt.preview.line2 }} />
+                        </View>
+                        <View class="flex-1 justify-between p-1.5">
+                          <View class="gap-1">
+                            <View class="h-1 w-6 rounded-full" style={{ backgroundColor: opt.preview.line1 }} />
+                            <View class="h-1 w-4 rounded-full" style={{ backgroundColor: opt.preview.line2 }} />
+                          </View>
+                          <View class="h-1.5 w-3 self-end rounded-full" style={{ backgroundColor: opt.preview.accent }} />
+                        </View>
+                      </View>
+                    </View>
+                  ) : (
+                    <View
+                      class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
+                      style={{ backgroundColor: opt.preview.canvas }}
+                    >
+                      <View
+                        class="h-full w-7 gap-1 p-1.5"
+                        style={{ backgroundColor: opt.preview.sidebar }}
+                      >
+                        <View
+                          class="h-1 w-4 rounded-full"
                           style={{ backgroundColor: opt.preview.line1 }}
                         />
                         <View
-                          class="h-1 w-9 rounded-full"
+                          class="h-1 w-3.5 rounded-full"
                           style={{ backgroundColor: opt.preview.line2 }}
                         />
                         <View
-                          class="h-1 w-10 rounded-full"
+                          class="h-1 w-3 rounded-full"
                           style={{ backgroundColor: opt.preview.line2 }}
                         />
                       </View>
-                      <View class="flex-row items-center justify-between">
-                        <View
-                          class="h-1.5 w-8 rounded-sm"
-                          style={{ backgroundColor: opt.preview.sidebar }}
-                        />
-                        <View
-                          class="h-1.5 w-5 rounded-full"
-                          style={{ backgroundColor: opt.preview.accent }}
-                        />
+                      <View class="flex-1 justify-between p-1.5">
+                        <View class="gap-1">
+                          <View
+                            class="h-1 w-12 rounded-full"
+                            style={{ backgroundColor: opt.preview.line1 }}
+                          />
+                          <View
+                            class="h-1 w-9 rounded-full"
+                            style={{ backgroundColor: opt.preview.line2 }}
+                          />
+                          <View
+                            class="h-1 w-10 rounded-full"
+                            style={{ backgroundColor: opt.preview.line2 }}
+                          />
+                        </View>
+                        <View class="flex-row items-center justify-between">
+                          <View
+                            class="h-1.5 w-8 rounded-sm"
+                            style={{ backgroundColor: opt.preview.sidebar }}
+                          />
+                          <View
+                            class="h-1.5 w-5 rounded-full"
+                            style={{ backgroundColor: opt.preview.accent }}
+                          />
+                        </View>
                       </View>
                     </View>
-                  </View>
+                  )}
                   <Text class="px-0.5 text-xs font-medium text-foreground">
                     {t(opt.labelKey as Parameters<typeof t>[0])}
                   </Text>
@@ -440,11 +514,20 @@ export function SettingsPage(): JSX.Element {
                 testID="settings-ui-font-size"
                 size="sm"
                 class="w-16"
-                value={String(uiFontSize())}
+                value={uiFontDraft()}
                 onChange={({ value }) => {
-                  const n = Number(value);
-                  if (Number.isFinite(n) && n >= 11 && n <= 22) setUiFontSize(n);
+                  uiFontDraft.set(value);
+                  const n = Number(value.trim());
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 11 && n <= 22) {
+                    setUiFontSize(n);
+                  }
                 }}
+                onBlur={() =>
+                  commitFontDraft(uiFontDraft, 11, 22, uiFontSize, setUiFontSize)
+                }
+                onSubmit={() =>
+                  commitFontDraft(uiFontDraft, 11, 22, uiFontSize, setUiFontSize)
+                }
               />
               <Text class="text-xs text-muted-foreground">px</Text>
             </View>
@@ -460,13 +543,32 @@ export function SettingsPage(): JSX.Element {
                 testID="settings-content-font-size"
                 size="sm"
                 class="w-16"
-                value={String(contentFontSize())}
+                value={contentFontDraft()}
                 onChange={({ value }) => {
-                  const n = Number(value);
-                  if (Number.isFinite(n) && n >= 12 && n <= 24) {
+                  contentFontDraft.set(value);
+                  const n = Number(value.trim());
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 12 && n <= 24) {
                     setContentFontSize(n);
                   }
                 }}
+                onBlur={() =>
+                  commitFontDraft(
+                    contentFontDraft,
+                    12,
+                    24,
+                    contentFontSize,
+                    setContentFontSize,
+                  )
+                }
+                onSubmit={() =>
+                  commitFontDraft(
+                    contentFontDraft,
+                    12,
+                    24,
+                    contentFontSize,
+                    setContentFontSize,
+                  )
+                }
               />
               <Text class="text-xs text-muted-foreground">px</Text>
             </View>
@@ -514,11 +616,32 @@ export function SettingsPage(): JSX.Element {
                 testID="settings-code-font-size"
                 size="sm"
                 class="w-16"
-                value={String(codeFontSize())}
+                value={codeFontDraft()}
                 onChange={({ value }) => {
-                  const n = Number(value);
-                  if (Number.isFinite(n) && n >= 10 && n <= 20) setCodeFontSize(n);
+                  codeFontDraft.set(value);
+                  const n = Number(value.trim());
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 20) {
+                    setCodeFontSize(n);
+                  }
                 }}
+                onBlur={() =>
+                  commitFontDraft(
+                    codeFontDraft,
+                    10,
+                    20,
+                    codeFontSize,
+                    setCodeFontSize,
+                  )
+                }
+                onSubmit={() =>
+                  commitFontDraft(
+                    codeFontDraft,
+                    10,
+                    20,
+                    codeFontSize,
+                    setCodeFontSize,
+                  )
+                }
               />
               <Text class="text-xs text-muted-foreground">px</Text>
             </View>
@@ -567,35 +690,114 @@ export function SettingsPage(): JSX.Element {
           >
             {t("appearance.previewProseSample")}
           </Text>
-          <View class="gap-1.5 rounded-lg border border-border bg-background px-3 py-2.5">
-            <View class="flex-row items-center justify-between gap-2">
-              <Text class="text-xs font-medium text-muted-foreground">
-                {t("appearance.previewCodeLabel")}
-              </Text>
-              {() => {
-                const found = SYNTAX_THEME_OPTIONS.find(
-                  (o) => o.id === syntaxTheme(),
-                );
-                const label = found
-                  ? t(found.labelKey as Parameters<typeof t>[0])
-                  : syntaxTheme();
-                return (
-                  <StatusPill size="sm" tone="info">
-                    {label}
-                  </StatusPill>
-                );
-              }}
-            </View>
-            <Text
-              style={{
-                fontSize: codeFontSize(),
-                ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
-              }}
-              class="font-mono text-foreground"
-            >
-              {"const ready = await host.connect(endpoint);\nreturn ready ? { ok: true } : { ok: false };"}
-            </Text>
-          </View>
+          {() => {
+            const palette = SYNTAX_PREVIEW_PALETTES[syntaxTheme()];
+            const codeStyle = {
+              fontSize: codeFontSize(),
+              ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+            };
+            return (
+              <View
+                testID="settings-syntax-preview-code"
+                class="gap-1.5 rounded-lg border border-border bg-background px-3 py-2.5"
+                style={palette ? { backgroundColor: palette.bg } : undefined}
+              >
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text
+                    class="text-xs font-medium text-muted-foreground"
+                    style={palette ? { color: palette.punct } : undefined}
+                  >
+                    {t("appearance.previewCodeLabel")}
+                  </Text>
+                  {() => {
+                    const found = SYNTAX_THEME_OPTIONS.find(
+                      (o) => o.id === syntaxTheme(),
+                    );
+                    const label = found
+                      ? t(found.labelKey as Parameters<typeof t>[0])
+                      : syntaxTheme();
+                    return (
+                      <StatusPill size="sm" tone="info">
+                        {label}
+                      </StatusPill>
+                    );
+                  }}
+                </View>
+                <View class="gap-0.5">
+                  <View class="flex-row flex-wrap">
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
+                    >
+                      {"const "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.ident } : undefined]}
+                    >
+                      {"ready"}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
+                    >
+                      {" = "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
+                    >
+                      {"await "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.ident } : undefined]}
+                    >
+                      {"host.connect(endpoint);"}
+                    </Text>
+                  </View>
+                  <View class="flex-row flex-wrap">
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.keyword } : undefined]}
+                    >
+                      {"return "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
+                    >
+                      {"ready ? { ok: "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.literal } : undefined]}
+                    >
+                      {"true"}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
+                    >
+                      {" } : { ok: "}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.literal } : undefined]}
+                    >
+                      {"false"}
+                    </Text>
+                    <Text
+                      class="font-mono text-foreground"
+                      style={[codeStyle, palette ? { color: palette.punct } : undefined]}
+                    >
+                      {" };"}
+                    </Text>
+                  </View>
+                </View>
+              </View>
+            );
+          }}
         </View>
       </SettingsGroupCard>
 

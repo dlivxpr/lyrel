@@ -138,8 +138,8 @@ function parseQueryPairs(queryPart: string): Map<string, string> | null {
     const eq = part.indexOf("=");
     const rawKey = eq >= 0 ? part.slice(0, eq) : part;
     const rawVal = eq >= 0 ? part.slice(eq + 1) : "";
-    const key = safeDecode(rawKey);
-    const val = safeDecode(rawVal);
+    const key = safeDecode(rawKey.replace(/\+/g, " "));
+    const val = safeDecode(rawVal.replace(/\+/g, " "));
     if (key === null || val === null) return null;
     if (hasControlChars(key) || hasControlChars(val)) return null;
     out.set(key, val);
@@ -436,6 +436,10 @@ export function evaluateSecondInstance(
     }
 
     const trimmed = arg.trim();
+    // Skip Windows executable argv[0] when OS forwards full command line to secondInstance.
+    if (i === 0 && /\.exe$/i.test(trimmed) && args.length > 1) {
+      continue;
+    }
     if (!WINDOWS_DRIVE_RE.test(trimmed) && URL_SCHEME_PREFIX_RE.test(trimmed)) {
       return evaluateExternalUrl(trimmed);
     }
