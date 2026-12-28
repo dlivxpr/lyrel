@@ -681,10 +681,18 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     }
   };
 
+  let lastAppliedOptions: DraftOptionSelection | null = null;
+
   const handleOptionsChange = (next: DraftOptionSelection): void => {
     if (!activeApi || !connected()) return;
     const api = activeApi;
-    if (next.model) {
+    const prev = lastAppliedOptions;
+    lastAppliedOptions = {
+      ...next,
+      options: next.options ? { ...next.options } : {},
+    };
+
+    if (next.model && (!prev || prev.model !== next.model)) {
       void api
         .rawRpc(
           { type: "set_agent_model_request", agentId: props.agentId, model: next.model },
@@ -695,7 +703,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           if (!disposed) statusBanner.set(String(err));
         });
     }
-    if (next.mode) {
+    if (next.mode && (!prev || prev.mode !== next.mode)) {
       void api
         .rawRpc(
           { type: "set_agent_mode_request", agentId: props.agentId, mode: next.mode },
@@ -706,22 +714,30 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           if (!disposed) statusBanner.set(String(err));
         });
     }
-    if (next.thinking !== null) {
-      void api
-        .rawRpc(
-          {
-            type: "set_agent_thinking_request",
-            agentId: props.agentId,
-            thinking: next.thinking,
-          },
-          false,
-          10_000,
-        )
-        .catch((err) => {
-          if (!disposed) statusBanner.set(String(err));
-        });
+    if (!prev || prev.thinking !== next.thinking) {
+      if (next.thinking !== null || prev !== null) {
+        void api
+          .rawRpc(
+            {
+              type: "set_agent_thinking_request",
+              agentId: props.agentId,
+              thinking: next.thinking,
+            },
+            false,
+            10_000,
+          )
+          .catch((err) => {
+            if (!disposed) statusBanner.set(String(err));
+          });
+      }
     }
-    if (next.options && Object.keys(next.options).length > 0) {
+    const prevOptsJson = JSON.stringify(prev?.options ?? {});
+    const nextOptsJson = JSON.stringify(next.options ?? {});
+    if (
+      next.options &&
+      Object.keys(next.options).length > 0 &&
+      prevOptsJson !== nextOptsJson
+    ) {
       void api
         .rawRpc(
           {

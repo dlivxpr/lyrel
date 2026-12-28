@@ -148,7 +148,10 @@ pub fn search_directory_entries(
         return Vec::new();
     }
     let root = resolve_best_effort(&canon_root);
-    let query = options.query.trim();
+    let raw_query = options.query.trim();
+    // Normalize Windows backslash separators so `@src\index.ts` matches `src/index.ts`.
+    let normalized_query = raw_query.replace('\\', "/");
+    let query = normalized_query.as_str();
 
     // 1. Retrieval path: caller named an exact relative path. Apply NO ignore/hidden filtering;
     //    only enforce root containment and DaemonStateGuard secret denial.
@@ -157,7 +160,7 @@ pub fn search_directory_entries(
             return vec![exact];
         }
         // Reject traversal queries outright without walking.
-        if query.contains("..") || query.contains('\\') || query.contains('\0') {
+        if query.contains("..") || query.contains('\0') {
             return Vec::new();
         }
     }
@@ -445,4 +448,31 @@ fn is_simple_gitignored(rel_path: &str, kind: SuggestionKind, rules: &[String]) 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_backslash_query_matches_relative_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("index.ts"), "export const x = 1;").unwrap();
+
+        let guard = DaemonStateGuard::new(tmp.path().join(".lyrel-state"));
+        let opts = SearchDirectoryEntriesOptions {
+            root: tmp.path().to_path_buf(),
+            query: r"src\index.ts".to_string(),
+            include_files: true,
+            include_directories: false,
+            ..Default::default()
+        };
+        let results = search_directory_entries(&opts, &guard);
+        assert!(
+            results.iter().any(|r| r.path == "src/index.ts"),
+            "expected src/index.ts in results, got {results:?}"
+        );
+    }
 }

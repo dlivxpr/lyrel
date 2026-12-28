@@ -349,6 +349,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     } else {
       session.insertContent(text, "text");
     }
+    draftTextMirror.set(extractPlainTextFromRichDoc(session.getJSON()));
     if (errorMessage()) {
       errorMessage.set(null);
     }
@@ -411,14 +412,14 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         key: "mention",
         char: "@",
         allowSpaces: false,
-        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab"],
+        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"],
       }),
       suggestion({
         key: "slash",
         char: "/",
         allowSpaces: true,
         startOfLine: true,
-        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab"],
+        captureKeys: ["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"],
       }),
       pasteFoldPlugin,
       enterSendPlugin,
@@ -463,6 +464,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     options.set(nextOpts);
 
     const targetDoc = (draft.doc ?? docFromPlainText(draft.text)) as RichNodeJSON;
+    draftTextMirror.set(draft.text);
     try {
       if (activeRef) {
         await activeRef.setDocJson(targetDoc);
@@ -659,6 +661,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         void fetchMentionSuggestions(q);
       }
       if (st.keyCount > lastMentionKeyCount && st.lastKey) {
+        if (st.lastKey === "Escape") {
+          mentionOpen.set(false);
+          mentionItems.set([]);
+          lastMentionKeyCount = st.keyCount;
+          syncEnterCapturing();
+          return;
+        }
         const list = mentionItems();
         if (st.lastKey === "ArrowDown" && list.length > 0) {
           mentionIndex.update((i) => (i + 1) % list.length);
@@ -680,6 +689,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         refreshSlashItems(q);
       }
       if (st.keyCount > lastSlashKeyCount && st.lastKey) {
+        if (st.lastKey === "Escape") {
+          slashOpen.set(false);
+          slashItems.set([]);
+          lastSlashKeyCount = st.keyCount;
+          syncEnterCapturing();
+          return;
+        }
         const list = slashItems();
         if (st.lastKey === "ArrowDown" && list.length > 0) {
           slashIndex.update((i) => (i + 1) % list.length);
@@ -870,6 +886,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       activeIdempotencyKey.set(rotated.idempotencyKey);
       lastSendFailed.set(false);
       attachments.set([]);
+      draftTextMirror.set("");
       void draftStore.persistToStorage();
 
       if (activeRef) {
@@ -1023,6 +1040,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       session.setContent(nextDoc, "json");
     }
     draftStore.updateDraft(currentDraftKey, { text: merged, doc: nextDoc });
+    draftTextMirror.set(merged);
     props.onDismissRetractedSteers?.();
   };
 
