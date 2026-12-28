@@ -260,6 +260,12 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         providers.set([]);
         instances.set([]);
         snapshotsById.set({});
+        installById.set({});
+        updateCheckById.set({});
+        updateOutcomeById.set({});
+        expandedProviderId.set(null);
+        errorMsg.set(null);
+        noticeMsg.set(null);
         loading.set(false);
       });
     }
@@ -269,13 +275,15 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
     const host = activeHost();
     const key = `refresh:${providerId}`;
     if (!host || busyProviderKey()) return;
+    const targetHostId = host.hostId;
     busyProviderKey.set(key);
     errorMsg.set(null);
     noticeMsg.set(null);
     let api: HostApi | null = null;
     try {
-      api = HostRuntime.getApi(host.hostId);
+      api = HostRuntime.getApi(targetHostId);
       const snapRaw = await api.refreshProvidersSnapshot(null, [providerId]);
+      if (disposed || activeHost()?.hostId !== targetHostId) return;
       const parsed = parseProviderSnapshots(snapRaw);
       snapshotsById.update((prev) => {
         const next = { ...prev };
@@ -285,13 +293,16 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         return next;
       });
       const avail = await api.listAvailableProviders();
+      if (disposed || activeHost()?.hostId !== targetHostId) return;
       providers.set(avail);
       noticeMsg.set(t("shell.providers.snapshotRefreshed"));
     } catch (err) {
-      errorMsg.set(String(err));
+      if (!disposed && activeHost()?.hostId === targetHostId) {
+        errorMsg.set(String(err));
+      }
     } finally {
       api?.dispose();
-      busyProviderKey.set(null);
+      if (!disposed) busyProviderKey.set(null);
     }
   };
 
@@ -299,17 +310,21 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
     const host = activeHost();
     const key = `toggle:${providerId}`;
     if (!host || busyProviderKey()) return;
+    const targetHostId = host.hostId;
     busyProviderKey.set(key);
     errorMsg.set(null);
     noticeMsg.set(null);
     let api: HostApi | null = null;
     try {
-      api = HostRuntime.getApi(host.hostId);
+      api = HostRuntime.getApi(targetHostId);
       await api.setProviderEnabled(providerId, nextEnabled);
+      if (disposed || activeHost()?.hostId !== targetHostId) return;
       const avail = await api.listAvailableProviders();
+      if (disposed || activeHost()?.hostId !== targetHostId) return;
       providers.set(avail);
       if (nextEnabled) {
         const snapRaw = await api.refreshProvidersSnapshot(null, [providerId]);
+        if (disposed || activeHost()?.hostId !== targetHostId) return;
         const parsed = parseProviderSnapshots(snapRaw);
         snapshotsById.update((prev) => {
           const next = { ...prev };
@@ -321,10 +336,12 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
       }
       noticeMsg.set(t("shell.providers.snapshotRefreshed"));
     } catch (err) {
-      errorMsg.set(String(err));
+      if (!disposed && activeHost()?.hostId === targetHostId) {
+        errorMsg.set(String(err));
+      }
     } finally {
       api?.dispose();
-      busyProviderKey.set(null);
+      if (!disposed) busyProviderKey.set(null);
     }
   };
 
@@ -671,8 +688,10 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
                     if (s && s.error) {
                       return t("settingsProviders.probeError", { error: s.error });
                     }
-                    if (!s) {
-                      return t("settingsProviders.catalogNotProbed");
+                    if (!s || (!s.available && modelCount === 0)) {
+                      return version
+                        ? `${version} · ${t("settingsProviders.catalogNotProbed")}`
+                        : t("settingsProviders.catalogNotProbed");
                     }
                     if (version && modelCount > 0) {
                       return t("settingsProviders.versionAndModels", {
@@ -685,7 +704,9 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
                         count: modelCount,
                       });
                     }
-                    return t("settingsProviders.zeroModels");
+                    return version
+                      ? `${version} · ${t("settingsProviders.zeroModels")}`
+                      : t("settingsProviders.zeroModels");
                   };
 
                   return (

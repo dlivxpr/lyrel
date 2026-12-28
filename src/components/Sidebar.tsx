@@ -163,7 +163,7 @@ export function buildSidebarFlatRows(
       isNoProject: false,
       projectId: p.projectId,
     });
-    if (!collapsedGroups[pKey]) {
+    if (!collapsedGroups[pKey] && !collapsedGroups[p.projectId]) {
       for (const ws of pRows) {
         out.push({
           kind: "workspace",

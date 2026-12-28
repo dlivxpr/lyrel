@@ -257,6 +257,7 @@ export function DevicesGovernanceSection(props: DevicesGovernanceSectionProps): 
         if (!disposed) void refreshAll();
       });
     } else {
+      loadSeq += 1;
       queueMicrotask(() => {
         if (disposed) return;
         relayStatus.set(null);
