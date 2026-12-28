@@ -3,7 +3,6 @@ import {
   colorScheme,
   effect,
   locale,
-  setColorScheme,
   signal,
   Text,
   View,
@@ -41,6 +40,7 @@ import {
   setShowHostBadges,
   setSidebarOpen,
   setSidebarSortMode,
+  setThemePreset,
   shellStatusBanner,
   showHostBadges,
   sidebarOpen,
@@ -381,7 +381,7 @@ export function registerShellCommands(deps: {
       id: COMMAND_IDS.themeToggle,
       label: () => t("gallery.controls.appearance"),
       group: () => t("shell.commandCenter.groupAppearance"),
-      run: () => setColorScheme(colorScheme() === "dark" ? "light" : "dark"),
+      run: () => setThemePreset(colorScheme() === "dark" ? "light" : "dark"),
     }),
   );
 
