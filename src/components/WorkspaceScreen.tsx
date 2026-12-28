@@ -130,8 +130,99 @@ export function filterAgentsForWorkspace(
       a.workspaceId === workspaceId &&
       a.background !== true &&
       a.internal !== true &&
-      !a.archivedAt,
+      !a.archivedAt &&
+      !(typeof a.parentAgentId === "string" && a.parentAgentId.trim().length > 0),
   );
+}
+
+type DockNode = NonNullable<DockAreaLayout["center"]>;
+
+/**
+ * Reconciles an existing `DockAreaLayout` against the latest `tabIds` and `activeId`
+ * WITHOUT clobbering user splits, split sizes, zoom state, or tab ordering.
+ */
+export function reconcileDockLayout(
+  existing: DockAreaLayout | undefined,
+  tabIds: readonly string[],
+  activeId: string,
+): DockAreaLayout {
+  const buildFallback = (): DockAreaLayout => {
+    const idx = Math.max(0, tabIds.indexOf(activeId));
+    return {
+      center: {
+        type: "split",
+        id: 1,
+        axis: "horizontal",
+        children: [
+          {
+            type: "tabs",
+            id: 2,
+            panels: [...tabIds],
+            activeIndex: tabIds.length > 0 ? idx : 0,
+          },
+        ],
+      },
+    };
+  };
+
+  if (!existing?.center) return buildFallback();
+
+  const validSet = new Set(tabIds);
+  const presentSet = new Set<string>();
+
+  const pruneNode = (node: DockNode): DockNode | null => {
+    if (node.type === "tabs") {
+      const kept = node.panels.filter((p) => validSet.has(p));
+      for (const p of kept) presentSet.add(p);
+      if (kept.length === 0) return null;
+      const activeIdx = kept.indexOf(activeId);
+      return {
+        ...node,
+        panels: kept,
+        activeIndex:
+          activeIdx >= 0
+            ? activeIdx
+            : Math.min(node.activeIndex ?? 0, Math.max(0, kept.length - 1)),
+      };
+    }
+    const nextChildren = node.children
+      .map((child) => pruneNode(child))
+      .filter((child): child is DockNode => child !== null);
+    if (nextChildren.length === 0) return null;
+    return { ...node, children: nextChildren };
+  };
+
+  const pruned = pruneNode(existing.center);
+  if (!pruned) return buildFallback();
+
+  const missing = tabIds.filter((id) => !presentSet.has(id));
+  if (missing.length === 0) {
+    return { ...existing, center: pruned };
+  }
+
+  let inserted = false;
+  const appendMissing = (node: DockNode): DockNode => {
+    if (inserted) return node;
+    if (node.type === "tabs") {
+      inserted = true;
+      const merged = [...node.panels, ...missing];
+      const activeIdx = merged.indexOf(activeId);
+      return {
+        ...node,
+        panels: merged,
+        activeIndex: activeIdx >= 0 ? activeIdx : node.activeIndex ?? 0,
+      };
+    }
+    return {
+      ...node,
+      children: node.children.map((c) => appendMissing(c)),
+    };
+  };
+
+  return {
+    ...existing,
+    center: appendMissing(pruned),
+  };
 }
 
 /**
@@ -212,10 +303,11 @@ export interface WorkspaceScreenProps {
   onArchiveWorkspace?: (ws: DirectoryWorkspaceView) => void;
 }
 
-// Per-workspace tab & side-pane state persisted in memory across workspace switches.
+// Per-workspace tab, dock layout, & side-pane state persisted in memory across workspace switches.
 const tabsByWorkspace = signal<Record<string, WorkspaceTabItem[]>>({});
 const activeTabByWorkspace = signal<Record<string, string>>({});
 const closedTabsByWorkspace = signal<Record<string, WorkspaceTabItem[]>>({});
+const dockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
 const sidePaneOpenSignal = signal(false);
 const sidePaneSizeSignal = signal(360);
 const sidePaneTabSignal = signal<SidePaneTabKind>("changes");
@@ -252,7 +344,6 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   const creatingTab = signal(false);
   const activeCompareKey = signal<string | undefined>(undefined);
   const terminalProfiles = signal<TerminalProfileDto[]>([]);
-  const dockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
 
   let disposed = false;
   let hydratedKey = "";
@@ -288,7 +379,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   const syncDockLayout = (key: string, tabs: WorkspaceTabItem[], activeId: string) => {
     dockLayoutByWorkspace.update((prev) => ({
       ...prev,
-      [key]: buildSingleGroupLayout(tabs, activeId),
+      [key]: reconcileDockLayout(
+        prev[key],
+        tabs.map((item) => item.id),
+        activeId,
+      ),
     }));
   };
 
@@ -1230,7 +1325,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
           {/* Main Workspace DockArea (split, reorder, zoom, keep-alive, drag-out pop-out — SPC-04) */}
           <View class="min-h-0 flex-1 bg-background">
             {() => {
-              if (loadingAgents() || creatingTab()) {
+              if (loadingAgents() && currentTabs().length === 0) {
                 return (
                   <View class="flex-1 items-center justify-center gap-2">
                     <Spinner size="md" />

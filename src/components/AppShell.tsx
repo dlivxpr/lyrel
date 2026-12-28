@@ -529,6 +529,21 @@ export function AppShell(props: AppShellProps): JSX.Element {
     });
   };
 
+  // Keep sidebar active workspace selection synchronized with route changes (deep links, history, cold start).
+  effect(() => {
+    const r = currentRoute();
+    if (
+      (r.kind === "workspace" || r.kind === "agent" || r.kind === "terminal") &&
+      r.hostId &&
+      r.workspaceId
+    ) {
+      const nextKey = `${r.hostId}:${r.workspaceId}`;
+      queueMicrotask(() => {
+        setSelectedWorkspaceKey(nextKey);
+      });
+    }
+  });
+
   // Consume validated `open-project` actions from CLI wake-up / `secondInstance` / `openFiles` (SPC-05).
   effect(() => {
     const pending = pendingExternalAction();
