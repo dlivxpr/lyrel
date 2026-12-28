@@ -982,40 +982,8 @@ pub fn handle_agents_timeline_message(
                 );
                 return;
             };
-            let permission_id = req
-                .extra
-                .get("permissionId")
-                .or_else(|| req.extra.get("requestId"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let option_id = req
-                .extra
-                .get("optionId")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let cancelled = req
-                .extra
-                .get("cancelled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let message = req
-                .extra
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
-            let answers: Vec<QuestionAnswer> = req
-                .extra
-                .get("answers")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
-            let resp = PermissionResponse {
-                permission_id: permission_id.clone(),
-                option_id,
-                cancelled,
-                message,
-                answers,
-            };
+            let resp = parse_permission_response_payload(&req.extra);
+            let permission_id = resp.permission_id.clone();
             let agents = Arc::clone(&state.agents);
             let sender = sender.clone();
             tokio::spawn(async move {
@@ -1977,6 +1945,87 @@ pub fn handle_agents_timeline_message(
                 );
             });
         }
+        AgentsTimelineInbound::FetchRecentProviderSessionsRequest(req) => {
+            let provider_filter = req
+                .extra
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let query = req
+                .extra
+                .get("query")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let limit = req
+                .extra
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(50)
+                .clamp(1, 200) as usize;
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            let req_id = req.request_id;
+            tokio::spawn(async move {
+                match agents.list_agents(false, false) {
+                    Ok(entries) => {
+                        let mut sessions: Vec<Value> = entries
+                            .into_iter()
+                            .filter(|entry| {
+                                if let Some(ref pf) = provider_filter
+                                    && !entry.provider.eq_ignore_ascii_case(pf)
+                                {
+                                    return false;
+                                }
+                                if let Some(ref q) = query {
+                                    let hay = format!(
+                                        "{} {} {} {}",
+                                        entry.title.as_deref().unwrap_or(""),
+                                        entry.provider,
+                                        entry.cwd,
+                                        entry.id
+                                    )
+                                    .to_ascii_lowercase();
+                                    return hay.contains(q);
+                                }
+                                true
+                            })
+                            .map(|entry| {
+                                json!({
+                                    "sessionId": entry.id,
+                                    "provider": entry.provider,
+                                    "title": entry.title.unwrap_or_else(|| entry.id.clone()),
+                                    "cwd": entry.cwd,
+                                    "workspaceId": entry.workspace_id,
+                                    "model": entry.model,
+                                    "updatedAt": entry.updated_at,
+                                    "status": entry.status,
+                                })
+                            })
+                            .collect();
+                        sessions.truncate(limit);
+                        send_session_json_pub(
+                            &sender,
+                            &AgentsTimelineOutbound::FetchRecentProviderSessionsResponse {
+                                payload: json!({
+                                    "requestId": req_id,
+                                    "sessions": sessions,
+                                }),
+                            },
+                        );
+                    }
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req_id,
+                        Some("fetch_recent_provider_sessions_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
         other => {
             send_rpc_error_pub(
                 sender,
@@ -2069,16 +2118,6 @@ pub fn try_handle_lyrel_provider_extension(
         );
         return true;
     };
-    if !provider.requires_opt_in() {
-        send_rpc_error_pub(
-            sender,
-            &request_id,
-            Some(tag),
-            "invalid_argument",
-            &format!("Provider '{provider_id}' does not support opt-in enablement toggling"),
-        );
-        return true;
-    }
     if let Err(err) = state
         .daemon_config
         .set_provider_enabled(&provider_id, enabled)
@@ -2092,15 +2131,13 @@ pub fn try_handle_lyrel_provider_extension(
         );
         return true;
     }
-    if let Err(err) = provider.set_enabled(enabled) {
-        send_rpc_error_pub(sender, &request_id, Some(tag), "invalid_argument", &err);
-        return true;
-    }
+    let _ = provider.set_enabled(enabled);
+    let requires_opt_in = provider.requires_opt_in();
     snapshots.invalidate_provider(&provider_id);
     let sender = sender.clone();
     tokio::spawn(async move {
         let installed = provider.is_binary_installed().await;
-        let available = provider.is_available().await;
+        let available = enabled && provider.is_available().await;
         send_session_json_pub(
             &sender,
             &json!({
@@ -2111,7 +2148,7 @@ pub fn try_handle_lyrel_provider_extension(
                     "enabled": enabled,
                     "installed": installed,
                     "available": available,
-                    "requiresOptIn": true,
+                    "requiresOptIn": requires_opt_in,
                 }
             }),
         );
@@ -2358,15 +2395,18 @@ pub fn handle_providers_usage_message(
                 .into_iter()
                 .map(|i| (i.instance_id.clone(), i))
                 .collect();
+            let daemon_config = Arc::clone(&state.daemon_config);
             let sender = sender.clone();
             tokio::spawn(async move {
                 let mut list = Vec::with_capacity(providers.len());
                 for p in providers {
-                    let available = p.is_available().await;
-                    let installed = p.is_binary_installed().await;
-                    let enabled = p.is_enabled();
-                    let requires_opt_in = p.requires_opt_in();
                     let id = p.provider_id().to_owned();
+                    let installed = p.is_binary_installed().await;
+                    let enabled = daemon_config
+                        .provider_enabled(&id)
+                        .unwrap_or_else(|| p.is_enabled());
+                    let available = enabled && p.is_available().await;
+                    let requires_opt_in = p.requires_opt_in();
                     let inst = instances_by_id.get(&id);
                     list.push(json!({
                         "provider": id,
@@ -2959,5 +2999,113 @@ fn parse_string_map(raw: Option<&Value>) -> Option<BTreeMap<String, String>> {
             Some(out)
         }
         _ => None,
+    }
+}
+
+/// Parses both Lyrel flat `{ permissionId, optionId, cancelled, message, answers }` and Paseo
+/// nested `{ response: { behavior: "allow" | "deny", updatedInput?: { answers }, message } }`
+/// payloads into a normalized [`PermissionResponse`].
+fn parse_permission_response_payload(extra: &BTreeMap<String, Value>) -> PermissionResponse {
+    let permission_id = extra
+        .get("permissionId")
+        .or_else(|| extra.get("requestId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let nested_resp = extra.get("response").and_then(Value::as_object);
+    let behavior = nested_resp
+        .and_then(|o| o.get("behavior"))
+        .or_else(|| extra.get("behavior"))
+        .and_then(Value::as_str);
+    let option_id = extra
+        .get("optionId")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let cancelled = extra
+        .get("cancelled")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| behavior.is_some_and(|b| b.eq_ignore_ascii_case("deny")));
+    let message = extra
+        .get("message")
+        .or_else(|| nested_resp.and_then(|o| o.get("message")))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let mut answers: Vec<QuestionAnswer> = extra
+        .get("answers")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    if answers.is_empty() {
+        let updated_answers = nested_resp
+            .and_then(|o| o.get("updatedInput"))
+            .or_else(|| extra.get("updatedInput"))
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("answers"))
+            .and_then(Value::as_object);
+        if let Some(map) = updated_answers {
+            for (question, val) in map {
+                let answer = val
+                    .as_str()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| val.to_string());
+                answers.push(QuestionAnswer {
+                    id: question.clone(),
+                    value: if answer.is_empty() {
+                        None
+                    } else {
+                        Some(answer)
+                    },
+                    values: Vec::new(),
+                    skipped: false,
+                });
+            }
+        }
+    }
+    PermissionResponse {
+        permission_id,
+        option_id,
+        cancelled,
+        message,
+        answers,
+    }
+}
+
+#[cfg(test)]
+mod parity_wire_tests {
+    use super::*;
+
+    #[test]
+    fn parses_paseo_nested_question_allow_and_deny_payloads() {
+        let mut allow_map = BTreeMap::new();
+        allow_map.insert("permissionId".to_owned(), json!("perm_1"));
+        allow_map.insert(
+            "response".to_owned(),
+            json!({
+                "behavior": "allow",
+                "updatedInput": {
+                    "answers": {
+                        "Pick mode": "Fast"
+                    }
+                }
+            }),
+        );
+        let parsed = parse_permission_response_payload(&allow_map);
+        assert_eq!(parsed.permission_id, "perm_1");
+        assert!(!parsed.cancelled);
+        assert_eq!(parsed.answers.len(), 1);
+        assert_eq!(parsed.answers[0].id, "Pick mode");
+        assert_eq!(parsed.answers[0].value.as_deref(), Some("Fast"));
+
+        let mut deny_map = BTreeMap::new();
+        deny_map.insert("permissionId".to_owned(), json!("perm_2"));
+        deny_map.insert(
+            "response".to_owned(),
+            json!({
+                "behavior": "deny",
+                "message": "Dismissed by user"
+            }),
+        );
+        let denied = parse_permission_response_payload(&deny_map);
+        assert!(denied.cancelled);
+        assert_eq!(denied.message.as_deref(), Some("Dismissed by user"));
     }
 }

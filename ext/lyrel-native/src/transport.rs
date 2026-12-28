@@ -74,7 +74,7 @@ pub fn parse_relay_target(raw: &str) -> Result<ParsedRelayTarget, String> {
     let (offer, password) = match parsed {
         ParsedPairingLink::Relay { offer, password } => (offer, password),
         ParsedPairingLink::Offer { offer, .. } => (offer, None),
-        ParsedPairingLink::Direct(_) => {
+        ParsedPairingLink::Direct(_) | ParsedPairingLink::InviteCode { .. } => {
             return Err(relay_close_error(
                 CODE_AUTH_REJECTED,
                 handshake_close,

@@ -3565,7 +3565,8 @@ impl HostApi {
         .await
     }
 
-    /// Replies to a pending permission approval request (`agent_permission_response` flat wire contract).
+    /// Replies to a pending permission approval request (`agent_permission_response` wire contract,
+    /// carrying both Lyrel flat fields and Paseo-compatible `response.behavior`).
     pub async fn reply_permission(
         this: Instance<Self>,
         agent_id: String,
@@ -3580,10 +3581,28 @@ impl HostApi {
             "cancelled": false,
         });
         merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "permissionId"]);
+        if msg.get("response").is_none() {
+            let cancelled = msg
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut compat = serde_json::Map::new();
+            compat.insert(
+                "behavior".to_owned(),
+                Value::String(if cancelled { "deny" } else { "allow" }.to_owned()),
+            );
+            if let Some(m) = msg.get("message").and_then(Value::as_str) {
+                compat.insert("message".to_owned(), Value::String(m.to_owned()));
+            }
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("response".to_owned(), Value::Object(compat));
+            }
+        }
         send_host_rpc(&host_id, msg, false, 10_000).await
     }
 
-    /// Replies to a pending structured question prompt (`agent_permission_response` flat wire contract; supports skip vs `cancelled: true`).
+    /// Replies to a pending structured question prompt (`agent_permission_response` wire contract,
+    /// carrying both Lyrel `answers` and Paseo-compatible `response: { behavior, updatedInput }`).
     pub async fn reply_question(
         this: Instance<Self>,
         agent_id: String,
@@ -3598,7 +3617,125 @@ impl HostApi {
             "cancelled": false,
         });
         merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "permissionId"]);
+        if msg.get("response").is_none() {
+            let cancelled = msg
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut compat = serde_json::Map::new();
+            compat.insert(
+                "behavior".to_owned(),
+                Value::String(if cancelled { "deny" } else { "allow" }.to_owned()),
+            );
+            if cancelled {
+                let reason = msg
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Dismissed by user");
+                compat.insert("message".to_owned(), Value::String(reason.to_owned()));
+            } else if let Some(arr) = msg.get("answers").and_then(Value::as_array) {
+                let mut answer_map = serde_json::Map::new();
+                for item in arr {
+                    if let Some(obj) = item.as_object() {
+                        let skipped = obj.get("skipped").and_then(Value::as_bool).unwrap_or(false);
+                        if skipped {
+                            continue;
+                        }
+                        let key = obj
+                            .get("id")
+                            .or_else(|| obj.get("question"))
+                            .and_then(Value::as_str);
+                        let val_str = obj
+                            .get("value")
+                            .or_else(|| obj.get("answer"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .or_else(|| {
+                                obj.get("values").and_then(Value::as_array).map(|vs| {
+                                    vs.iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                            });
+                        if let (Some(q), Some(a)) = (key, val_str) {
+                            answer_map.insert(q.to_owned(), Value::String(a));
+                        }
+                    }
+                }
+                compat.insert(
+                    "updatedInput".to_owned(),
+                    json!({ "answers": Value::Object(answer_map) }),
+                );
+            }
+            if let Some(obj) = msg.as_object_mut() {
+                obj.insert("response".to_owned(), Value::Object(compat));
+            }
+        }
         send_host_rpc(&host_id, msg, false, 10_000).await
+    }
+
+    /// Creates a new project directory under `parent_path` and registers it as a project (`project.create_directory.request`).
+    pub async fn create_project_directory(
+        this: Instance<Self>,
+        parent_path: String,
+        name: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "project.create_directory.request",
+                "parentPath": parent_path,
+                "name": name,
+            }),
+            false,
+            15_000,
+        )
+        .await
+    }
+
+    /// Clones a GitHub/Git repository into `target_directory` and registers it as a project (`project.github.clone.request`).
+    pub async fn clone_github_project(
+        this: Instance<Self>,
+        repo: String,
+        target_directory: String,
+        clone_protocol: Option<String>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "project.github.clone.request",
+            "repo": repo,
+            "targetDirectory": target_directory,
+        });
+        if let Some(proto) = clone_protocol {
+            msg["cloneProtocol"] = Value::String(proto);
+        }
+        send_host_rpc(&host_id, msg, false, 60_000).await
+    }
+
+    /// Lists recent provider sessions available for import (`fetch_recent_provider_sessions_request`).
+    pub async fn fetch_recent_provider_sessions(
+        this: Instance<Self>,
+        payload: Option<Value>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "fetch_recent_provider_sessions_request" });
+        if let Some(p) = payload {
+            merge_payload_preserving_reserved(&mut msg, p, &["type"]);
+        }
+        send_host_rpc(&host_id, msg, false, 15_000).await
+    }
+
+    /// Imports an existing provider session into a workspace (`import_agent_request`).
+    pub async fn import_agent(
+        this: Instance<Self>,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "import_agent_request" });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
+        send_host_rpc(&host_id, msg, false, 20_000).await
     }
 
     /// Rewinds an agent timeline (append-only retirement via `agent.rewind.request` flat wire contract).
@@ -4037,6 +4174,92 @@ impl HostApi {
         )
         .await?;
         Ok(parse_terminal_profiles(&resp))
+    }
+
+    /// Creates or updates a **Terminal profile** (`lyrel.terminal_profile.upsert.request`).
+    pub async fn upsert_terminal_profile(
+        this: Instance<Self>,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "lyrel.terminal_profile.upsert.request" });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
+        send_host_rpc(&host_id, msg, true, 10_000).await
+    }
+
+    /// Deletes a custom **Terminal profile** (`lyrel.terminal_profile.delete.request`).
+    pub async fn delete_terminal_profile(
+        this: Instance<Self>,
+        profile_id: String,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.terminal_profile.delete.request",
+                "profileId": profile_id,
+            }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Reads the host's persisted **Terminal profile** defaults (`lyrel.terminal_profile.config.get.request`).
+    pub async fn get_terminal_profile_config(
+        this: Instance<Self>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "lyrel.terminal_profile.config.get.request" }),
+            true,
+            10_000,
+        )
+        .await
+    }
+
+    /// Updates the host's persisted **Terminal profile** defaults (`lyrel.terminal_profile.config.set.request`).
+    pub async fn set_terminal_profile_config(
+        this: Instance<Self>,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({ "type": "lyrel.terminal_profile.config.set.request" });
+        merge_payload_preserving_reserved(&mut msg, payload, &["type"]);
+        send_host_rpc(&host_id, msg, true, 10_000).await
+    }
+
+    /// Reads the host's persisted daemon config JSON (`get_daemon_config_request`).
+    pub async fn get_daemon_config(
+        this: Instance<Self>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "get_daemon_config_request" }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Patches the host's persisted daemon config JSON (`set_daemon_config_request`).
+    pub async fn set_daemon_config(
+        this: Instance<Self>,
+        config: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "set_daemon_config_request",
+                "config": config,
+            }),
+            false,
+            10_000,
+        )
+        .await
     }
 
     /// Marks a **Terminal** focused, clearing any `finished` or `needs_input` attention state.
@@ -6808,6 +7031,31 @@ impl HostApi {
         }
         let resp = send_host_rpc(&host_id, msg, true, 15_000).await?;
         parse_workflow_definitions_list_response(&resp)
+    }
+
+    /// Saves a validated workflow YAML file into `<project_root>/.lyrel/triggers/<filename>`
+    /// (`lyrel.workflow.definition.save.request`).
+    pub async fn save_workflow_definition(
+        this: Instance<Self>,
+        project_root: String,
+        filename: String,
+        yaml: String,
+        overwrite: Option<bool>,
+    ) -> Result<Value, String> {
+        let host_id = require_workflow_feature(&this)?;
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "lyrel.workflow.definition.save.request",
+                "projectRoot": project_root,
+                "filename": filename,
+                "yaml": yaml,
+                "overwrite": overwrite.unwrap_or(false),
+            }),
+            true,
+            15_000,
+        )
+        .await
     }
 
     /// Lists durable workflow runs (`lyrel.workflow.runs.list.request`).

@@ -2695,6 +2695,203 @@ fn handle_projects_message(
                 }
             });
         }
+        ProjectsInbound::ProjectCreateDirectoryRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let parent_path = req.parent_path;
+            let name = req.name;
+            let trimmed_name = name.trim();
+            if trimmed_name.is_empty()
+                || trimmed_name == "."
+                || trimmed_name == ".."
+                || trimmed_name.contains('/')
+                || trimmed_name.contains('\\')
+                || trimmed_name.chars().any(char::is_control)
+            {
+                send_rpc_error(
+                    &sender,
+                    &request_id,
+                    Some("project.create_directory.request"),
+                    "invalid_argument",
+                    "Directory name must be a single path segment without slashes or traversal",
+                );
+                return;
+            }
+            let dir_name = trimmed_name.to_owned();
+            tokio::spawn(async move {
+                let state_blocking = Arc::clone(&state);
+                let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let parent = std::path::PathBuf::from(parent_path.trim());
+                    if !parent.is_dir() {
+                        return Err(format!(
+                            "Parent directory does not exist: {}",
+                            parent.display()
+                        ));
+                    }
+                    let target = parent.join(&dir_name);
+                    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+                    state_blocking
+                        .projects
+                        .add_or_open(&target)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+                match res {
+                    Ok(Ok(project)) => {
+                        state.git_root_watcher.watch_project_root(
+                            &project.project_id,
+                            std::path::Path::new(&project.root_path),
+                        );
+                        if let Ok(val) = serde_json::to_value(&project) {
+                            state
+                                .directory_sync
+                                .sequence_project_change(Some(val), &project.project_id);
+                        }
+                        send_session_json(
+                            &sender,
+                            &ProjectsOutbound::ProjectCreateDirectoryResponse {
+                                payload: json!({
+                                    "requestId": request_id,
+                                    "project": project,
+                                }),
+                            },
+                        );
+                    }
+                    Ok(Err(err)) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.create_directory.request"),
+                        "invalid_directory",
+                        &err,
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.create_directory.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
+        ProjectsInbound::ProjectGithubCloneRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let repo = req.repo.trim().to_owned();
+            let target_directory = req.target_directory.trim().to_owned();
+            let clone_protocol = req.clone_protocol.unwrap_or_else(|| "https".to_owned());
+            if repo.is_empty()
+                || repo.starts_with('-')
+                || repo.chars().any(char::is_control)
+                || target_directory.is_empty()
+                || target_directory.chars().any(char::is_control)
+            {
+                send_rpc_error(
+                    &sender,
+                    &request_id,
+                    Some("project.github.clone.request"),
+                    "invalid_argument",
+                    "Repository and targetDirectory are required and must be valid",
+                );
+                return;
+            }
+            let clone_url = if repo.starts_with("https://")
+                || repo.starts_with("http://")
+                || repo.starts_with("git@")
+                || repo.starts_with("ssh://")
+            {
+                repo.clone()
+            } else if clone_protocol.eq_ignore_ascii_case("ssh") {
+                format!("git@github.com:{repo}.git")
+            } else {
+                format!("https://github.com/{repo}.git")
+            };
+            tokio::spawn(async move {
+                let target_path = std::path::PathBuf::from(&target_directory);
+                if let Some(parent) = target_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let output = tokio::process::Command::new("git")
+                    .arg("clone")
+                    .arg("--")
+                    .arg(&clone_url)
+                    .arg(&target_path)
+                    .env("GIT_TERMINAL_PROMPT", "0")
+                    .output()
+                    .await;
+                match output {
+                    Ok(out) if out.status.success() => {
+                        let state_blocking = Arc::clone(&state);
+                        let target_for_add = target_path.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            state_blocking.projects.add_or_open(&target_for_add)
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(project)) => {
+                                state.git_root_watcher.watch_project_root(
+                                    &project.project_id,
+                                    std::path::Path::new(&project.root_path),
+                                );
+                                if let Ok(val) = serde_json::to_value(&project) {
+                                    state
+                                        .directory_sync
+                                        .sequence_project_change(Some(val), &project.project_id);
+                                }
+                                send_session_json(
+                                    &sender,
+                                    &ProjectsOutbound::ProjectGithubCloneResponse {
+                                        payload: json!({
+                                            "requestId": request_id,
+                                            "project": project,
+                                        }),
+                                    },
+                                );
+                            }
+                            Ok(Err(err)) => send_rpc_error(
+                                &sender,
+                                &request_id,
+                                Some("project.github.clone.request"),
+                                "invalid_directory",
+                                &err.to_string(),
+                            ),
+                            Err(join_err) => send_rpc_error(
+                                &sender,
+                                &request_id,
+                                Some("project.github.clone.request"),
+                                "internal_error",
+                                &join_err.to_string(),
+                            ),
+                        }
+                    }
+                    Ok(out) => {
+                        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("project.github.clone.request"),
+                            "clone_failed",
+                            if stderr.is_empty() {
+                                "git clone failed"
+                            } else {
+                                &stderr
+                            },
+                        );
+                    }
+                    Err(err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("project.github.clone.request"),
+                        "clone_failed",
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
         other => {
             send_rpc_error(
                 sender,
