@@ -2,18 +2,45 @@
 
 This document defines the release engineering workflow for **Lyrel** (NSH `0.11.0` client + single multi-role pure-Rust `lyrel` binary). All release builds follow **ADR-0002** (one NSH client paired with one `lyrel` backend sidecar) and **ADR-0005** (strict isolation between the root Cargo workspace and `ext/lyrel-native`).
 
-## 1. Mandatory Pre-Release Gate: Placeholder Application ID
+## 1. Confirmed Application ID & Unified Version
 
-> [!CAUTION]
-> `nsh.json` currently keeps `"id": "com.example.lyrel"` during development and automated verification.
-> **Never** ship, submit, or publicly distribute a release package using `com.example.lyrel` — apps sharing an ID share OS data directories, keychain scopes, and update channels.
+`nsh.json` uses the confirmed reverse-domain Application ID **`io.github.dlivxpr.lyrel`** and unified version **`0.1.0`** (matching the root Cargo workspace and `ext/lyrel-native/Cargo.toml`).
 
-Before cutting any formal release:
+- Keep client (`nsh.json`) and backend sidecar (`crates/lyrel-cli` / workspace) versions strictly aligned on every release; `DesktopDaemon.inspectSidecarUpdate` refuses mismatched sidecars (`sidecarMismatch`).
+- If the Application ID ever migrates in the future, list earlier IDs under `updater.replaces` in `nsh.json` and update `docs/release/fdroid-metadata.template.yml`.
+- Verify `nsh build` and `nsh package --target <target>` emit zero placeholder-ID warnings.
 
-1. Obtain **explicit maintainer confirmation** for the final reverse-domain Application ID (recommended template: `dev.lyrel.app`).
-2. Update `"id"` in `nsh.json` (and align any platform store/signing configs and `docs/release/fdroid-metadata.template.yml`).
-3. Verify `nsh build` and `nsh package --target <target>` emit zero placeholder-ID warnings.
-4. Confirm the `lyrel` backend version (`crates/lyrel-cli` / workspace) matches the intended client release version before bundling the sidecar.
+### 1.1 Zero-Cost Unsigned Open-Source Distribution & Ed25519 Auto-Update
+
+Lyrel ships **without paid OS code-signing certificates** while keeping in-app auto-updates cryptographically verified through NSH's built-in Ed25519 updater (`nsh/updater`):
+
+- **`nsh.json` configuration:**
+  ```json
+  "updater": {
+    "github": "dlivxpr/lyrel",
+    "publicKey": "<contents of updater.pub>"
+  }
+  ```
+  `nsh/updater` polls `releases/latest/download/latest.json` from GitHub Releases (no API rate limits) and strictly rejects manifests that lack a valid signature matching `publicKey`. Keep the corresponding `.secret` private key strictly offline outside this repository (never commit it).
+- **Generating signed update manifests (`nsh update-manifest`):**
+  1. Package each platform's desktop app, bundle `sidecar/lyrel.exe` (Windows) or `sidecar/lyrel` (macOS/Linux), and archive as `<Name>-<version>-<os>-<arch>.<ext>` (for example `Lyrel-0.1.0-windows-x86_64.zip`).
+  2. Run:
+     ```sh
+     nsh update-manifest Lyrel-0.1.0-windows-x86_64.zip \
+       --notes CHANGES.md \
+       --key <outside-repo>/updater.secret \
+       --base-url https://github.com/dlivxpr/lyrel/releases/download/v0.1.0 \
+       -o dist/manifest
+     ```
+     (Optional: pass `--previous <prev-archive>` to emit zstd delta patches alongside the manifest.)
+  3. Upload the archives, `SHA256SUMS.txt`, `latest.json`, and `latest.json.sig` together to the matching GitHub Release tag.
+- **Per-platform behavior without paid OS certificates:**
+  - **Windows:** portable `.zip` with `sidecar/lyrel.exe`; full in-app auto-update (SmartScreen may prompt on first run of a new unsigned binary: *More info → Run anyway*).
+  - **Linux:** `.tar.gz`, `AppImage`, `.deb`, `.rpm`, or Flatpak; full in-app auto-update where user-writable.
+  - **macOS:** `nsh package --target macos --sign -` (free ad-hoc signature; Gatekeeper requires `xattr -dr com.apple.quarantine` or right-click Open). Note: `nsh package` does not emit a macOS update archive without a paid Developer ID certificate; manually archive the `.app` if including macOS in `latest.json`.
+  - **Android:** free local self-signed release keystore `.apk` (never commit the keystore) with `REQUEST_INSTALL_PACKAGES` or F-Droid official signing (`LYREL_DISABLE_FCM=1`).
+  - **Web / Docker:** no OS code signing required; deploy updated container or static bundle.
+  - **iOS:** local Xcode developer/simulator builds only (no public `.ipa` without an Apple Developer account).
 
 ## 2. Isolation Boundary
 
@@ -86,8 +113,8 @@ Desktop updates integrate `nsh/updater` (`checkForUpdate`, `downloadUpdate`, `pr
    - Traversal attempts (e.g. `/%2e%2e/Cargo.toml`) return JSON `403` (`{"error":"forbidden","message":"Invalid path"}`).
 
 > **Observed NSH `0.11.0` Packaging Notes (2026-12-28):**
-> - `.nsh/out/Lyrel/manifest.webmanifest` is currently served with `Content-Type: application/octet-stream` because `.webmanifest` is not mapped in `guess_content_type` (`crates/lyrel-daemon/src/http_server.rs`). Consider adding `"webmanifest" => "application/manifest+json"` in a future maintenance patch.
-> - `nsh package --target web` outputs 220 files totaling 31.07 MB on disk (including 48 `.br` and 48 `.gz` precompressed siblings alongside ~18.3 MB of raw assets). `build.rs` embeds all non-symlink files verbatim; optional `.br`/`.gz` filtering or `Content-Encoding` negotiation is a future optimization.
+> - `nsh package --target web` outputs 220 files totaling ~31 MB on disk (including precompressed `.br`/`.gz` siblings alongside raw assets). `build.rs` embeds all non-symlink files verbatim; optional `.br`/`.gz` filtering or `Content-Encoding` negotiation is a future optimization.
+> - `.webmanifest` is mapped to `application/manifest+json` in `guess_content_type` (`crates/lyrel-daemon/src/http_server.rs`).
 
 ### 4.1 Docker Deployment
 
@@ -110,7 +137,7 @@ For open-source F-Droid distribution without proprietary Google Firebase Cloud M
 - Template metadata lives at [fdroid-metadata.template.yml](fdroid-metadata.template.yml).
 - Build with `LYREL_DISABLE_FCM=1` and verify no `google-services.json` or proprietary FCM artifacts are bundled.
 - In no-FCM builds, `PushBridge` (`ext/lyrel-native/src/push_bridge.rs`) reports `availability: "fcmDisabled"` and `fcmDisabled: true`, so the client gracefully degrades to live-connection local notifications without crashing or blocking startup.
-- Wait until `com.example.lyrel` has been confirmed and replaced before submitting any F-Droid metadata.
+- All release metadata uses confirmed Application ID `io.github.dlivxpr.lyrel` and unified version `0.1.0`.
 
 ## 6. Unified Symbol Archival Checklist
 
@@ -131,7 +158,7 @@ Run before every release tag and PR touching packaging or signing:
 - [ ] **Zero signing/secret files tracked in git:** `.p12`, `.pfx`, `.keystore`, `.jks`, `.mobileprovision`, `.cer`, `.crt`, `.pem`, `.key`, `.asc`, `.p8`, `.env` (except `.env.example`), `id_rsa`, `id_ed25519`.
 - [ ] **Zero credentials embedded in source:** scan `git grep` for private key headers, cloud access keys, GitHub/Slack/AI tokens, Apple notarization credentials, updater private keys, and real `pmcp_` tokens (excluding clearly synthetic test fixtures).
 - [ ] **Zero build/symbol artifacts committed:** `.nsh/`, `target/`, `*.map`, `*.pdb`, `*.dSYM`, `*.exe`, `*.dll`, `*.apk`, `*.aab`, `*.ipa`, `*.msi`, `*.dmg`.
-- [ ] **Placeholder ID gate verified:** `com.example.lyrel` remains untouched during development and is replaced only after explicit maintainer approval for formal release.
+- [ ] **Application ID & version parity verified:** `nsh.json` uses `io.github.dlivxpr.lyrel` and matches the Cargo workspace / `ext/lyrel-native` release version (`0.1.0`).
 - [ ] **CI/local verification gates green:** `nsh check`, `nsh build`, `nsh test`, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `wasm32-unknown-unknown` check on `lyrel-protocol`, `lyrel-crypto`, and `lyrel-workflows`.
 
 ## 8. Documentation & Release Notes Policy

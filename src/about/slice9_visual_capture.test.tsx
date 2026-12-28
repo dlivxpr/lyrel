@@ -248,6 +248,6 @@ test("Visual capture: About / Changelog / nsh/updater & sidecar parity mismatch"
     await app.waitFor("id:settings-about-section-download-update-btn");
     await captureIfGraphical(app, c.file);
     expect(app.shows("id:settings-about-section-sidecar-card")).toBe(true);
-    expect(app.shows("id:settings-about-section-changelog-1.0.0")).toBe(true);
+    expect(app.shows("id:settings-about-section-changelog-0.1.0")).toBe(true);
   }
 });

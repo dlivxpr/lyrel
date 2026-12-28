@@ -87,14 +87,14 @@ export function AboutDiagnosticsFixture(): JSX.Element {
 
   const updaterAdapter: AboutUpdaterAdapter = {
     appInfo: () => ({
-      id: "com.example.lyrel",
+      id: "io.github.dlivxpr.lyrel",
       name: "Lyrel",
-      version: "1.0.0",
+      version: "0.1.0",
       build: 100,
       development: mode() === "desktop_dev",
     }),
     shellInfo: () => ({
-      version: "1.0.0",
+      version: "0.1.0",
       build: 100,
       nshVersion: "0.11.0",
       packages: true,
@@ -104,9 +104,9 @@ export function AboutDiagnosticsFixture(): JSX.Element {
         ? { desktop: false, os: "web" }
         : { desktop: platform.desktop, os: platform.os },
     checkForUpdate: async () => ({
-      version: "1.1.0",
+      version: "0.2.0",
       notes: "Improved Terminal worker reconnection and faster Diagnostics export.",
-      url: "https://example.invalid/lyrel-1.1.0",
+      url: "https://example.invalid/lyrel-0.2.0",
       canInstall: true,
       shell: false,
     }),
@@ -190,8 +190,8 @@ export function AboutDiagnosticsFixture(): JSX.Element {
         terminalWorkerRoot: "C:\\Users\\test\\.lyrel\\terminal-worker",
         activeWorkerCopies: [
           {
-            dirName: "1.0.0-def456",
-            path: "C:\\Users\\test\\.lyrel\\terminal-worker\\1.0.0-def456",
+            dirName: "0.1.0-def456",
+            path: "C:\\Users\\test\\.lyrel\\terminal-worker\\0.1.0-def456",
             executableExists: true,
             hasShellIntegration: true,
             referencedByRecord: true,
@@ -208,7 +208,7 @@ export function AboutDiagnosticsFixture(): JSX.Element {
     canSaveToFile: () => mode() !== "web_mode" && platform.desktop && platform.os !== "web",
     buildClientSummaryJson: () =>
       JSON.stringify({
-        app: { name: "Lyrel", version: "1.0.0" },
+        app: { name: "Lyrel", version: "0.1.0" },
         note: `Authorization: Bearer ${ADVERSARIAL_SECRETS.bearer}`,
       }),
     fetchDaemonDiagnostics: async () => {

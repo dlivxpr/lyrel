@@ -1,11 +1,15 @@
 {
   "name": "Lyrel",
-  "id": "com.example.lyrel",
-  "version": "1.0.0",
+  "id": "io.github.dlivxpr.lyrel",
+  "version": "0.1.0",
   "build": 1,
   "theme": "theme.json",
   "singleInstance": true,
   "schemes": ["lyrel", "paseo"],
+  "updater": {
+    "github": "dlivxpr/lyrel",
+    "publicKey": "qKEKxrWxUcdZijTE6IRCC77LZfNe49EfTk08jX0pf/o="
+  },
   "window": {
     "backdrop": "window"
   },

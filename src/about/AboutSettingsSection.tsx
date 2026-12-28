@@ -96,7 +96,7 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   const baseId = () => props.testID ?? "settings-about-section";
 
   const refreshSidecar = async () => {
-    const version = info().version ?? "1.0.0";
+    const version = info().version ?? "0.1.0";
     try {
       const coord = await adapter().inspectSidecarUpdate(version);
       if (!disposed) {
@@ -176,7 +176,7 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   const handleInstallAndRestart = async () => {
     const cur = updaterState();
     if (cur.kind !== "readyToInstall") return;
-    const version = info().version ?? "1.0.0";
+    const version = info().version ?? "0.1.0";
     updaterState.set({ kind: "installing", update: cur.update });
     try {
       const coord = await adapter().inspectSidecarUpdate(version);
@@ -215,7 +215,7 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
   const handleInstallOnQuit = async () => {
     const cur = updaterState();
     if (cur.kind !== "readyToInstall") return;
-    const version = info().version ?? "1.0.0";
+    const version = info().version ?? "0.1.0";
     try {
       // Inspect only (never stop a live managed daemon while the user keeps working).
       const coord = await adapter().inspectSidecarUpdate(version);
@@ -247,7 +247,7 @@ export function AboutSettingsSection(props: AboutSettingsSectionProps): JSX.Elem
 
   const handlePromptUpdate = async () => {
     if (!canInstall()) return;
-    const version = info().version ?? "1.0.0";
+    const version = info().version ?? "0.1.0";
     try {
       const coord = await adapter().inspectSidecarUpdate(version);
       if (coord) {

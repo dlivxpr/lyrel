@@ -13,7 +13,7 @@ export interface ChangelogEntry {
 
 export const CHANGELOG_ENTRIES: readonly ChangelogEntry[] = [
   {
-    version: "1.0.0",
+    version: "0.1.0",
     date: "2026-12-28",
     title: "Phase 1 Release — Unified CLI, Notifications, Web & Diagnostics",
     summary:
@@ -27,7 +27,7 @@ export const CHANGELOG_ENTRIES: readonly ChangelogEntry[] = [
     ],
   },
   {
-    version: "0.9.0",
+    version: "0.0.9",
     date: "2026-12-27",
     title: "Plugin System, Voice & Code Workflows",
     summary:

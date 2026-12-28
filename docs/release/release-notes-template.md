@@ -13,7 +13,7 @@ Follow AGENTS.md language policy:
 ### Lyrel vX.Y.Z — <Short Release Title>
 
 **Release Date:** YYYY-MM-DD  
-**Application ID:** `<confirmed-app-id>` (must replace placeholder `com.example.lyrel` before formal release)  
+**Application ID:** `io.github.dlivxpr.lyrel`  
 **Backend Binary:** `lyrel` vX.Y.Z (single multi-role Rust binary: CLI, Daemon, Terminal worker, Speech worker, Hooks)  
 **NSH Toolchain:** 0.11.0  
 
@@ -31,6 +31,7 @@ Follow AGENTS.md language policy:
 #### Security & Supply Chain
 
 - Tracked repository secret/key audit passed (zero signing certs, notarization credentials, updater private keys, or API/push keys committed).
+- Updates use zero-cost Ed25519 manifest signing (`latest.json` + `latest.json.sig` via `nsh update-manifest`) hosted on GitHub Releases alongside `SHA256SUMS.txt`. Unsigned desktop binaries may trigger OS first-run warnings (Windows SmartScreen / macOS Gatekeeper).
 - Archive checksums, `<Name>-<target>.map` symbol maps, and Rust debug symbols stored privately for release vX.Y.Z.
 
 #### Artifacts & Verification Matrix
@@ -56,7 +57,7 @@ Follow AGENTS.md language policy:
 ### Lyrel vX.Y.Z — <简短发布标题>
 
 **发布日期：** YYYY-MM-DD  
-**Application ID：** `<confirmed-app-id>`（正式发布前必须替换占位符 `com.example.lyrel`）  
+**Application ID：** `io.github.dlivxpr.lyrel`  
 **后端二进制：** `lyrel` vX.Y.Z（单一多角色 Rust 二进制：CLI、Daemon、Terminal worker、Speech worker、Hooks）  
 **NSH 工具链：** 0.11.0  
 
@@ -74,6 +75,7 @@ Follow AGENTS.md language policy:
 #### 安全与供应链说明
 
 - 已通过仓库跟踪文件密钥/证书审计（零签名证书、公证凭据、更新器私钥或 API/Push 密钥入仓）。
+- 更新分发采用零成本 Ed25519 清单签名（通过 `nsh update-manifest` 生成 `latest.json` + `latest.json.sig`），与 `SHA256SUMS.txt` 一并托管于 GitHub Releases。无付费 OS 证书的桌面安装包首次运行可能触发系统提示（Windows SmartScreen / macOS Gatekeeper）。
 - 本次发布的校验和、`<Name>-<target>.map` 映射文件与 Rust 调试符号已独立归档保存。
 
 #### 产物与验收矩阵

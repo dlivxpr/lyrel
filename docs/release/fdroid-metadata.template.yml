@@ -1,9 +1,7 @@
 # F-Droid Metadata Template for Lyrel (Android, optional no-FCM source build)
 #
 # Status: TEMPLATE ONLY — do NOT submit until:
-#   1. The placeholder Application ID `com.example.lyrel` in `nsh.json` has been
-#      explicitly confirmed and replaced with the real reverse-domain ID (recommended
-#      template: `dev.lyrel.app`).
+#   1. Confirmed Application ID `io.github.dlivxpr.lyrel` is set in `nsh.json`.
 #   2. A tagged public release exists with verified reproducible source build flags.
 #   3. The repository contains zero proprietary binaries, signing keys, or FCM config.
 #
@@ -20,10 +18,10 @@ Categories:
   - Connectivity
 License: Apache-2.0
 AuthorName: Lyrel Maintainers
-WebSite: https://example.org/lyrel
-SourceCode: https://github.com/<org>/lyrel
-IssueTracker: https://github.com/<org>/lyrel/issues
-Changelog: https://github.com/<org>/lyrel/blob/main/CHANGELOG.md
+WebSite: https://github.com/dlivxpr/lyrel
+SourceCode: https://github.com/dlivxpr/lyrel
+IssueTracker: https://github.com/dlivxpr/lyrel/issues
+Changelog: https://github.com/dlivxpr/lyrel/blob/main/CHANGELOG.md
 
 AutoName: Lyrel
 Summary: Agentic development environment client and daemon companion
@@ -38,12 +36,12 @@ Description: |-
   live-connection local notifications.
 
 RepoType: git
-Repo: https://github.com/<org>/lyrel.git
+Repo: https://github.com/dlivxpr/lyrel.git
 
 Builds:
-  - versionName: '1.0.0'
+  - versionName: '0.1.0'
     versionCode: 1
-    commit: v1.0.0
+    commit: v0.1.0
     subdir: .
     # Optional flags for reproducible offline/source builds once the Android host
     # and NSH toolchain versions are pinned in CI.
@@ -57,12 +55,12 @@ Builds:
     build:
       - # Pin NSH CLI and Rust toolchain matching `ext/lyrel-native/Cargo.toml` (0.11.0).
       - # Example build command once Android SDK, NDK, and `nsh` are installed:
-      - nsh package --target android --format apk --id <confirmed-app-id> --app-version $$VERSION$$ --build $$VERCODE$$ --abi arm64-v8a
+      - nsh package --target android --format apk --id io.github.dlivxpr.lyrel --app-version $$VERSION$$ --build $$VERCODE$$ --abi arm64-v8a
     # Note: Verify the exact output path inside `.nsh/out/` for the pinned NSH version
     # and archive `<Name>-android.map` alongside Rust debug symbols during release builds.
     output: .nsh/out/<Name>-android.apk
 
 AutoUpdateMode: None
 UpdateCheckMode: None
-CurrentVersion: '1.0.0'
+CurrentVersion: '0.1.0'
 CurrentVersionCode: 1

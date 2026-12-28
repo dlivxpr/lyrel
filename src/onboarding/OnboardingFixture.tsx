@@ -106,7 +106,7 @@ export function OnboardingFixture(): JSX.Element {
         listen,
         serverId: "srv_local_onboard",
         ownerEndpoint: "pipe://lyrel-test",
-        version: "1.0.0",
+        version: "0.1.0",
       };
       daemonState.set(started);
       return started;

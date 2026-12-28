@@ -4,7 +4,7 @@
 
 Lyrel 是基于 [NSH](https://nsh.dev)（`0.11.0`）与纯 Rust（edition `2024`、Cargo `resolver = "3"`）重构的跨平台 Agentic Development Environment（ADE）。项目将统一的 TSX + Rust `nshm` 客户端（桌面端、移动端与自托管 `web`）与单一纯 Rust 多角色后端二进制（`lyrel`）配对协同。
 
-> **占位 Application ID 提示：** 开发与验证阶段 `nsh.json` 保留 `"id": "com.example.lyrel"` 占位符。在维护者明确确认并替换为正式反向域名 ID（推荐模板：`dev.lyrel.app`）之前，**严禁**执行正式发布或分发。详见 [打包与发布指南](docs/release/packaging-and-release.md)。
+> **发布元数据与自动更新：** `nsh.json` 已采用正式 Application ID `io.github.dlivxpr.lyrel` 与统一版本号 `0.1.0`（与 Cargo workspace 及 `ext/lyrel-native` 一致）。发布包采用零成本无 OS 代码签名证书方案，并通过托管于 GitHub Releases（`dlivxpr/lyrel`）的 Ed25519 签名 `nsh/updater` 清单（`latest.json` + `latest.json.sig`）提供应用内自动更新。详见 [打包与发布指南](docs/release/packaging-and-release.md)。
 
 ## 架构与目录布局
 
@@ -105,7 +105,7 @@ docker run -d --name lyrel \
 
 ## 发布与治理文档
 
-- [打包与发布指南（英文）](docs/release/packaging-and-release.md) — 桌面/移动分宿主打包、`lyrel` sidecar 更新协同、`$LYREL_HOME/terminal-worker/<ver>-<hash>/` 防锁保活、符号表归档、密钥审计与 `com.example.lyrel` 人工确认门禁。
+- [打包与发布指南（英文）](docs/release/packaging-and-release.md) — 桌面/移动分宿主打包、零成本 Ed25519 `nsh/updater` 自动更新、`lyrel` sidecar 更新协同、`$LYREL_HOME/terminal-worker/<ver>-<hash>/` 防锁保活、符号表归档与密钥审计。
 - [Release Notes 模板（先英后中）](docs/release/release-notes-template.md) — 严格遵循英文在前、简体中文在后的双语规范。
 - [F-Droid 元数据模板（英文）](docs/release/fdroid-metadata.template.yml) — 可选 Android 无 FCM 可复现源码构建模板。
 - [术语表](GLOSSARY.md)、[设计规范](DESIGN.md) 与 [ADR 决策记录](docs/adr/)。

@@ -91,7 +91,7 @@ No standalone TSX formatter or linter is configured, and there are no `package.j
 - TSX runs on QuickJS in native targets and on the browser engine on the web; there is no DOM, Node, or npm UI environment. Use only NSH standard modules and declared nshm modules; do not import Node dependencies such as `@getpaseo/client` directly into TSX.
 - `.nsh/` and `target/` are generated artifacts; in a clean environment, run `nsh check` first to generate declarations. Do not copy `.nsh/` across machines or edit its runners, tsconfig, or declarations.
 - Select platform targets explicitly per feature and verify their prerequisite toolchains; each desktop target can only be packaged on its corresponding host. When adding network, clipboard, or similar capabilities, configure a minimal `capabilities` allowlist in `nsh.json` and handle `ERR_ACCESS_DENIED`.
-- `com.example.lyrel` in `nsh.json` is a placeholder id; change it deliberately before packaging or publishing, and do not change metadata incidentally during unrelated refactoring.
+- `io.github.dlivxpr.lyrel` in `nsh.json` is the confirmed Application ID (unified version `0.1.0`); do not change metadata incidentally during unrelated refactoring.
 - The README recommends the optional `huacnlee/cargo` caching tool, but standard Cargo works as well. Do not automatically execute remote installation scripts, replace the global Cargo binary, or install/upgrade toolchains.
 - If a task involves an external Paseo checkout or daemon, use an isolated data directory and port for verification. Without explicit authorization, do not connect to, restart, or interrupt the user's existing daemon.
 

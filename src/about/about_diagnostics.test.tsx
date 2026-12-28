@@ -106,15 +106,15 @@ test("windows desktop: About renders appInfo, shellInfo, Changelog, and nsh/upda
   });
 
   await app.waitFor("id:settings-about-section-version-card");
-  expect(app.texts("id:settings-about-section-app-version")).toEqual(["1.0.0"]);
+  expect(app.texts("id:settings-about-section-app-version")).toEqual(["0.1.0"]);
   expect(app.texts("id:settings-about-section-nsh-version")).toEqual(["0.11.0"]);
-  expect(app.shows("id:settings-about-section-changelog-1.0.0")).toBe(true);
+  expect(app.shows("id:settings-about-section-changelog-0.1.0")).toBe(true);
 
   // Check for updates -> available + sidecarMismatch warning.
   await app.press("id:settings-about-section-check-updates-btn");
   await app.waitFor("id:settings-about-section-download-update-btn");
   await app.waitFor("id:settings-about-section-sidecar-card");
-  expect(hasText(app, "Update 1.1.0 is available.")).toBe(true);
+  expect(hasText(app, "Update 0.2.0 is available.")).toBe(true);
   expect(hasText(app, "Sidecar mismatch")).toBe(true);
   expect(hasText(app, "Active Terminal worker may be interrupted")).toBe(true);
 
@@ -165,7 +165,7 @@ test("ios (390x844) and android (412x915) hide Desktop updater install controls 
     });
     await app.waitFor("id:settings-about-section-updater-mobile-notice");
     expect(app.shows("id:settings-about-section-check-updates-btn")).toBe(false);
-    expect(app.shows("id:settings-about-section-changelog-1.0.0")).toBe(true);
+    expect(app.shows("id:settings-about-section-changelog-0.1.0")).toBe(true);
     expect(app.shows("id:settings-about-section-diagnostics-disclosure")).toBe(true);
   }
 });

@@ -186,7 +186,7 @@ export async function ensureLocalDesktopDaemon(): Promise<boolean> {
       const info = appInfo();
       const res = await reconcileAndConnectLocalDaemon({
         development: Boolean(info.development),
-        expectedVersion: info.version ?? "1.0.0",
+        expectedVersion: info.version ?? "0.1.0",
         defaultHome: () => DesktopDaemon.defaultHome(),
         probe: (home) => DesktopDaemon.probe(home),
         isAlive: (home) => DesktopDaemon.isAlive(home),

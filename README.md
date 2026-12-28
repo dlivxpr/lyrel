@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.11.0`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
 
-> **Placeholder Application ID:** `nsh.json` currently keeps `"id": "com.example.lyrel"` during development and verification. Do **not** publish or distribute a formal release build until a maintainer confirms and replaces it with the final reverse-domain ID (recommended template: `dev.lyrel.app`). See [Packaging & Release Guide](docs/release/packaging-and-release.md).
+> **Release Metadata & Auto-Updates:** `nsh.json` uses the confirmed Application ID `io.github.dlivxpr.lyrel` and unified version `0.1.0` (matching the Cargo workspace and `ext/lyrel-native`). Releases distribute unsigned desktop packages with zero-cost Ed25519-signed `nsh/updater` manifests (`latest.json` + `latest.json.sig`) hosted on GitHub Releases (`dlivxpr/lyrel`). See [Packaging & Release Guide](docs/release/packaging-and-release.md).
 
 ## Architecture & Layout
 
@@ -106,7 +106,7 @@ Run from the repository root:
 
 ## Release & Governance Docs
 
-- [Packaging & Release Guide](docs/release/packaging-and-release.md) — per-host desktop/mobile packaging, `lyrel` sidecar update coordination, `$LYREL_HOME/terminal-worker/<ver>-<hash>/` lock avoidance, symbol archival, secret audit, and the `com.example.lyrel` confirmation gate.
+- [Packaging & Release Guide](docs/release/packaging-and-release.md) — per-host desktop/mobile packaging, zero-cost Ed25519 `nsh/updater` auto-updates, `lyrel` sidecar update coordination, `$LYREL_HOME/terminal-worker/<ver>-<hash>/` lock avoidance, symbol archival, and secret audit.
 - [Release Notes Template](docs/release/release-notes-template.md) — bilingual template (English first, Simplified Chinese second).
 - [F-Droid Metadata Template](docs/release/fdroid-metadata.template.yml) — optional reproducible no-FCM Android source build metadata template.
 - [Glossary](GLOSSARY.md) & [Design System](DESIGN.md) & [ADRs](docs/adr/).
