@@ -304,9 +304,10 @@ fn is_inside_user_content_dir(relative_to_home: &str) -> bool {
 /// Returns the forward-slash relative path of `target` inside `root`, or `None` if outside.
 pub fn relative_inside_root(root: &Path, target: &Path) -> Option<String> {
     let rel = if cfg!(windows) {
-        let root_str = root.to_string_lossy().to_ascii_lowercase();
-        let target_str = target.to_string_lossy().to_ascii_lowercase();
-        let root_norm = root_str.trim_end_matches(['\\', '/']);
+        let root_str = root.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+        let target_raw = target.to_string_lossy().replace('/', "\\");
+        let target_str = target_raw.to_ascii_lowercase();
+        let root_norm = root_str.trim_end_matches('\\');
         if target_str == root_norm {
             return Some(String::new());
         }
@@ -314,12 +315,11 @@ pub fn relative_inside_root(root: &Path, target: &Path) -> Option<String> {
         if !target_str.starts_with(root_norm) {
             return None;
         }
-        let rest = target.to_string_lossy();
-        let after = rest.get(prefix_len..)?;
-        if !after.starts_with(['\\', '/']) {
+        let after = target_raw.get(prefix_len..)?;
+        if !after.starts_with('\\') {
             return None;
         }
-        after.trim_start_matches(['\\', '/']).replace('\\', "/")
+        after.trim_start_matches('\\').replace('\\', "/")
     } else {
         target
             .strip_prefix(root)
@@ -328,4 +328,20 @@ pub fn relative_inside_root(root: &Path, target: &Path) -> Option<String> {
             .replace('\\', "/")
     };
     Some(rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn relative_inside_root_handles_windows_mixed_slashes() {
+        let root = Path::new(r"C:\Temp\demo-repo");
+        let target = Path::new("C:/Temp/demo-repo/src/index.ts");
+        assert_eq!(
+            relative_inside_root(root, target).as_deref(),
+            Some("src/index.ts")
+        );
+    }
 }

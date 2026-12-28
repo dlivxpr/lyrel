@@ -47,7 +47,7 @@ export interface NewWorkspaceScreenProps {
   /** Called when the user clicks Add Project from the project dropdown. */
   onAddProject: () => void;
   /** Called when the user chooses New worktree / Existing worktree / Forge checkout isolation (SPC-02 / UI-02). */
-  onOpenWorktreeDialog?: (projectId: string | null) => void;
+  onOpenWorktreeDialog?: (projectId: string | null, hostId?: string | null) => void;
   /** Called once the new workspace (and optional initial agent) is created. */
   onLaunched: (event: NewWorkspaceLaunchedEvent) => void;
 }
@@ -174,14 +174,15 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     fetchSeq += 1;
   });
 
-  // Sync initialProjectId prop updates.
+  // Sync initialProjectId prop updates (including explicit resets back to null).
+  let lastInitialProjectId: string | null | undefined = undefined;
   effect(() => {
     const incoming = props.initialProjectId ?? null;
-    if (incoming !== null) {
-      queueMicrotask(() => {
-        if (!disposed) selectedProjectId.set(incoming);
-      });
-    }
+    if (lastInitialProjectId === incoming) return;
+    lastInitialProjectId = incoming;
+    queueMicrotask(() => {
+      if (!disposed) selectedProjectId.set(incoming);
+    });
   });
 
   // Automatically pick the first connected host when hosts list updates.
@@ -550,7 +551,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                       testID="new-workspace-worktree-btn"
                       variant="ghost"
                       size="sm"
-                      onPress={() => props.onOpenWorktreeDialog?.(selectedProjectId())}
+                      onPress={() =>
+                        props.onOpenWorktreeDialog?.(
+                          selectedProjectId(),
+                          activeHost()?.hostId ?? null,
+                        )
+                      }
                     >
                       <View class="flex-row items-center gap-1">
                         <Icon name="git-branch" size="sm" tone="muted-foreground" />
