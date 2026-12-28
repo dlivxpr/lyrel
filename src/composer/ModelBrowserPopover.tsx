@@ -55,7 +55,27 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
 
   const visibleCatalogs = () => {
     const nonMock = props.catalogs.filter((c) => c.provider !== "mock");
+    const withModelsOrAvailable = nonMock.filter(
+      (c) => c.available || c.models.length > 0 || c.provider === props.selection.provider,
+    );
+    if (withModelsOrAvailable.length > 0) return withModelsOrAvailable;
     return nonMock.length > 0 ? nonMock : [...props.catalogs];
+  };
+
+  const formatProviderLabel = (c: ProviderCatalogSnapshot): string => {
+    if (c.displayName && c.displayName.trim()) return c.displayName;
+    const map: Record<string, string> = {
+      pi: "Pi",
+      claude: "Claude Code",
+      codex: "Codex",
+      opencode: "OpenCode",
+      antigravity: "Antigravity",
+      omp: "OMP",
+      kimi: "Kimi",
+      cursor: "Cursor",
+      copilot: "Copilot",
+    };
+    return map[c.provider.toLowerCase()] ?? c.provider;
   };
 
   const resolvedRail = (): string => {
@@ -115,33 +135,29 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
       onOpenChange={({ open: nextOpen }) => handleOpenChange(nextOpen)}
       placement="top"
       align="start"
+      popupClass="p-0"
       trigger={
-        <Button
+        <View
           testID="controls-model-select"
-          variant="ghost"
-          size="sm"
-          hasPopup
-          disabled={props.disabled}
           accessibilityLabel={t("composerDeep.controlsModel")}
-          class="h-7 gap-1.5 rounded-md px-2 text-xs font-medium text-foreground hover:bg-accent/60"
+          class="h-7 flex-row items-center gap-1.5 rounded-md px-2 hover:bg-accent/60"
         >
-          <View class="flex-row items-center gap-1.5">
-            {() =>
-              props.selection.provider ? (
-                <ProviderIcon provider={props.selection.provider} size="sm" />
-              ) : null
-            }
-            <Text class="max-w-44 truncate text-xs font-medium text-foreground">
-              {currentModelLabel()}
-            </Text>
-            <Icon name="chevron-down" size="sm" tone="muted-foreground" />
-          </View>
-        </Button>
+          {() =>
+            props.selection.provider ? (
+              <ProviderIcon provider={props.selection.provider} size="sm" />
+            ) : null
+          }
+          <Text class="max-w-44 truncate text-xs font-medium text-foreground">
+            {currentModelLabel()}
+          </Text>
+          <Icon name="chevron-down" size="sm" tone="muted-foreground" />
+        </View>
       }
     >
       <View
         testID="model-browser-pane"
-        class="w-[520px] gap-0 overflow-hidden rounded-lg bg-popover"
+        style={{ width: 520 }}
+        class="gap-0 overflow-hidden rounded-lg bg-popover"
       >
         {/* Top search input matching Paseo */}
         <View class="flex-row items-center gap-2 border-b border-border px-3 py-2">
@@ -323,7 +339,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                                   : "text-foreground/90"
                               }`}
                             >
-                              {c.displayName ?? c.provider}
+                              {formatProviderLabel(c)}
                             </Text>
                           </View>
                           {!c.available ? (
@@ -394,14 +410,14 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                   <View class="flex-1">
                     <View class="flex-row items-center justify-between border-b border-border/50 px-3 py-1.5">
                       <Text class="text-xs font-medium text-muted-foreground">
-                        {activeCat.displayName ?? activeCat.provider}
+                        {formatProviderLabel(activeCat)}
                       </Text>
                       <IconButton
                         testID={`model-browser-edit-provider-${activeCat.provider}`}
                         icon="pencil"
                         size="sm"
                         variant="ghost"
-                        accessibilityLabel={`Configure ${activeCat.displayName ?? activeCat.provider}`}
+                        accessibilityLabel={`Configure ${formatProviderLabel(activeCat)}`}
                         onPress={() => {
                           open.set(false);
                           navigate({ kind: "settings", section: "providers" });
@@ -422,32 +438,53 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                               props.selection.provider === activeCat.provider &&
                               props.selection.model === m.id;
                             return (
-                              <Button
-                                testID={`model-browser-item-${activeCat.provider}-${m.id}`}
-                                variant="ghost"
-                                size="sm"
-                                class={`w-full justify-start px-2.5 py-1.5 ${
-                                  isSelected ? "bg-accent" : ""
-                                }`}
-                                onPress={() => selectModel(activeCat.provider, m.id)}
-                              >
-                                <View class="w-full flex-row items-center justify-between gap-2">
-                                  <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                                    <ProviderIcon provider={activeCat.provider} size="sm" />
-                                    <Text class="truncate text-xs font-medium text-foreground">
-                                      {m.label}
-                                    </Text>
-                                    {m.id !== m.label ? (
-                                      <Text class="truncate font-mono text-[11px] text-muted-foreground">
-                                        {m.id}
+                              <View class="flex-row items-center gap-0.5">
+                                <Button
+                                  testID={`model-browser-item-${activeCat.provider}-${m.id}`}
+                                  variant="ghost"
+                                  size="sm"
+                                  class={`min-w-0 flex-1 justify-start px-2.5 py-1.5 ${
+                                    isSelected ? "bg-accent" : ""
+                                  }`}
+                                  onPress={() => selectModel(activeCat.provider, m.id)}
+                                >
+                                  <View class="w-full flex-row items-center justify-between gap-2">
+                                    <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                                      <ProviderIcon provider={activeCat.provider} size="sm" />
+                                      <Text class="truncate text-xs font-medium text-foreground">
+                                        {m.label}
                                       </Text>
+                                      {m.id !== m.label ? (
+                                        <Text class="truncate font-mono text-[11px] text-muted-foreground">
+                                          {m.id}
+                                        </Text>
+                                      ) : null}
+                                    </View>
+                                    {isSelected ? (
+                                      <Icon name="check" size="sm" tone="foreground" />
                                     ) : null}
                                   </View>
-                                  {isSelected ? (
-                                    <Icon name="check" size="sm" tone="foreground" />
-                                  ) : null}
-                                </View>
-                              </Button>
+                                </Button>
+                                <IconButton
+                                  testID={`model-browser-create-profile-${activeCat.provider}-${m.id}`}
+                                  icon="layers"
+                                  size="sm"
+                                  variant="ghost"
+                                  accessibilityLabel="从此模型创建配置文件"
+                                  onPress={() => {
+                                    agentProfileStore.create({
+                                      name: m.label,
+                                      provider: activeCat.provider,
+                                      model: m.id,
+                                      mode: props.selection.mode,
+                                      thinking: props.selection.thinking,
+                                    });
+                                    profiles.set(agentProfileStore.list());
+                                    void agentProfileStore.persistToStorage();
+                                    props.onNotice?.(`Saved profile: ${m.label}`);
+                                  }}
+                                />
+                              </View>
                             );
                           })
                         )}

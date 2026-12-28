@@ -1548,7 +1548,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                           {renderTabIcon(tab)}
                           <Text
-                            class={`truncate text-xs ${
+                            class={`min-w-0 flex-1 truncate text-xs ${
                               active
                                 ? "font-medium text-foreground"
                                 : "text-muted-foreground"
@@ -1562,6 +1562,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                           icon="x"
                           size="sm"
                           variant="ghost"
+                          class="size-5 shrink-0"
                           accessibilityLabel={`${t("shell.dock.closeTab")} ${tab.title}`}
                           onPress={() => closeTab(tab.id)}
                         />

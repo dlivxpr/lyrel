@@ -1663,17 +1663,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       }}
 
       {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
-      <View class="min-w-0">
-        {props.paseoCompact && isDesktop() ? (
-          <View class="flex-row items-center justify-end pb-0.5">
-            <Text
-              testID="composer-focus-hint"
-              class="text-[11px] text-muted-foreground/70 tabular-nums"
-            >
-              {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
-            </Text>
-          </View>
-        ) : null}
+      <View class="min-w-0 flex-row items-start gap-2">
         <View
           class={
             isDesktop()
@@ -1703,6 +1693,14 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             }}
           />
         </View>
+        {props.paseoCompact && isDesktop() ? (
+          <Text
+            testID="composer-focus-hint"
+            class="shrink-0 pt-1 text-[11px] text-muted-foreground/70 tabular-nums"
+          >
+            {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
+          </Text>
+        ) : null}
       </View>
 
       {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}

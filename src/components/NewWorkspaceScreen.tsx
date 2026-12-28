@@ -673,31 +673,33 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               testID="new-workspace-composer-card"
               class="gap-2 rounded-2xl border border-border bg-card px-4 pt-3.5 pb-3"
             >
-              <View class="flex-row items-center justify-end">
+              <View class="flex-row items-start gap-2">
+                <View class="min-w-0 flex-1">
+                  <Textarea
+                    testID="new-workspace-prompt-input"
+                    value={promptText()}
+                    placeholder={t("composer.placeholder")}
+                    accessibilityLabel={t("composer.inputLabel")}
+                    disabled={submitting()}
+                    class="min-h-16 border-0 bg-transparent px-0 py-0 text-sm text-foreground"
+                    onChange={({ value }) => {
+                      promptText.set(value);
+                      if (errorText()) errorText.set(null);
+                    }}
+                    onSubmit={() => {
+                      if (launchMode() === "chat" && promptText().trim().length > 0) {
+                        void handleCreate();
+                      }
+                    }}
+                  />
+                </View>
                 <Text
                   testID="new-workspace-focus-hint"
-                  class="text-xs text-muted-foreground/70 tabular-nums"
+                  class="shrink-0 pt-0.5 text-xs text-muted-foreground/70 tabular-nums"
                 >
                   {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
                 </Text>
               </View>
-              <Textarea
-                testID="new-workspace-prompt-input"
-                value={promptText()}
-                placeholder={t("composer.placeholder")}
-                accessibilityLabel={t("composer.inputLabel")}
-                disabled={submitting()}
-                class="min-h-16 border-0 bg-transparent px-0 py-0 text-sm text-foreground"
-                onChange={({ value }) => {
-                  promptText.set(value);
-                  if (errorText()) errorText.set(null);
-                }}
-                onSubmit={() => {
-                  if (launchMode() === "chat" && promptText().trim().length > 0) {
-                    void handleCreate();
-                  }
-                }}
-              />
 
               {/* Bottom toolbar inside Composer card */}
               <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
