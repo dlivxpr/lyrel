@@ -62,6 +62,10 @@ export interface SelectProps {
   disabled?: boolean;
   /** Marks the select as invalid. */
   invalid?: boolean;
+  /** Visual style variant (`"default"` bordered box or `"ghost"` borderless Paseo inline trigger). */
+  variant?: "default" | "ghost";
+  /** Optional leading icon/element rendered inside the trigger before the selected label. */
+  leadingIcon?: JSX.Element;
   /** Density-aware trigger sizing. Defaults to `"md"`. */
   size?: ControlSize;
   /** Overlay presentation mode. Defaults to `"auto"` (popover on desktop, sheet on mobile). */
@@ -128,10 +132,16 @@ export function Select(props: SelectProps): JSX.Element {
     return match ? match.title : val;
   };
 
-  const triggerBorderClass = () =>
-    isInvalid()
-      ? "border-destructive focus-visible:border-destructive focus-visible:ring-2 focus-visible:ring-destructive"
-      : "border-input focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring";
+  const triggerSurfaceClass = () => {
+    if (props.variant === "ghost") {
+      return isInvalid()
+        ? "border-transparent bg-transparent hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-destructive"
+        : "border-transparent bg-transparent hover:bg-accent/60 focus-visible:ring-2 focus-visible:ring-ring";
+    }
+    return isInvalid()
+      ? "border-destructive bg-background hover:bg-accent/40 focus-visible:border-destructive focus-visible:ring-2 focus-visible:ring-destructive"
+      : "border-input bg-background hover:bg-accent/40 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring";
+  };
 
   const defaultRenderItem = (entry: SelectEntry): JSX.Element => (
     <View class="flex-1 flex-row items-center justify-between gap-2">
@@ -187,26 +197,29 @@ export function Select(props: SelectProps): JSX.Element {
       trigger={
         <View
           accessibilityState={{ invalid: isInvalid() }}
-          class={`flex-1 flex-row items-center justify-between gap-2 rounded-(--radius) border bg-background hover:bg-accent/40 disabled:opacity-50 ${controlPaddingXClass(size())} ${triggerBorderClass()}`}
+          class={`flex-1 flex-row items-center justify-between gap-1.5 rounded-(--radius) border disabled:opacity-50 ${props.variant === "ghost" ? "px-2" : controlPaddingXClass(size())} ${triggerSurfaceClass()}`}
           style={{
-            minHeight: controlHeight(size()),
+            minHeight: props.variant === "ghost" ? 28 : controlHeight(size()),
             ...controlTransitionStyle(reduced(), "background-color, border-color, opacity", "fast"),
           }}
         >
-          {() => {
-            const title = selectedTitle();
-            return (
-              <Text
-                class={
-                  title
-                    ? `${controlTextSizeClass(size())} text-foreground`
-                    : `${controlTextSizeClass(size())} text-muted-foreground`
-                }
-              >
-                {title ?? props.placeholder ?? ""}
-              </Text>
-            );
-          }}
+          <View class="min-w-0 flex-row items-center gap-1.5">
+            {props.leadingIcon ?? null}
+            {() => {
+              const title = selectedTitle();
+              return (
+                <Text
+                  class={
+                    title
+                      ? `${controlTextSizeClass(size())} truncate text-foreground`
+                      : `${controlTextSizeClass(size())} truncate text-muted-foreground`
+                  }
+                >
+                  {title ?? props.placeholder ?? ""}
+                </Text>
+              );
+            }}
+          </View>
           <Icon name="chevron-down" size="sm" tone="muted-foreground" />
         </View>
       }

@@ -1,4 +1,21 @@
 export {
+  APPEARANCE_STORAGE_KEY,
+  codeFontSize,
+  contentColumnMaxWidth,
+  contentFontSize,
+  contentWidthPreset,
+  hydrateAppearanceConfig,
+  setCodeFontSize,
+  setContentFontSize,
+  setContentWidthPreset,
+  setThemePreset,
+  setUiFontSize,
+  themePreset,
+  uiFontSize,
+  type ContentWidthPreset,
+  type PersistedAppearanceConfig,
+} from "./appearance_store";
+export {
   bumpPanelCounter,
   commandCenterOpen,
   computePaneEdgeInsets,

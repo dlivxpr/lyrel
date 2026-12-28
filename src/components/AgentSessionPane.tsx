@@ -75,8 +75,14 @@ export interface AgentSessionPaneProps {
   cwd?: string;
   /** Optional initial provider hint (e.g. `"mock"`). */
   initialProvider?: string;
+  /** Optional initial model ID hint (e.g. `"k3.2-flash"`). */
+  initialModel?: string;
+  /** Optional initial thinking option ID hint (e.g. `"max"` / `"high"`). */
+  initialThinking?: string;
   /** Optional display title for the session header. */
   title?: string | null;
+  /** Hide the standalone session header bar when embedded inside `WorkspaceScreen`'s tab bar. */
+  hideHeader?: boolean;
   /** True when rendering a read-only provider subagent pane (disables Fork & Rewind). */
   readOnly?: boolean;
   /** Optional reduced-motion override for tests/previews. */
@@ -126,6 +132,9 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const startSeq = signal<number | null>(null);
   const inputTokens = signal<number | null>(null);
   const outputTokens = signal<number | null>(null);
+  const hydratedProvider = signal<string | undefined>(props.initialProvider);
+  const hydratedModel = signal<string | undefined>(props.initialModel);
+  const hydratedThinking = signal<string | undefined>(props.initialThinking);
 
   // Pending permission / question cards pinned outside recycled List rows.
   const pendingPermissions = signal<PermissionRequestDto[]>([]);
@@ -242,10 +251,31 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         { type: "fetch_agent_request", agentId: props.agentId },
         true,
         5_000,
-      )) as { payload?: { pendingPermissions?: PermissionRequestDto[] } };
+      )) as {
+        payload?: {
+          pendingPermissions?: PermissionRequestDto[];
+          agent?: {
+            provider?: string;
+            model?: string | null;
+            thinking?: string | null;
+          };
+        };
+      };
       if (!disposed) {
         if (Array.isArray(resp?.payload?.pendingPermissions)) {
           pendingPermissions.set(resp.payload.pendingPermissions);
+        }
+        const rec = resp?.payload?.agent;
+        if (rec) {
+          if (typeof rec.provider === "string" && rec.provider) {
+            hydratedProvider.set(rec.provider);
+          }
+          if (typeof rec.model === "string" && rec.model) {
+            hydratedModel.set(rec.model);
+          }
+          if (typeof rec.thinking === "string" && rec.thinking) {
+            hydratedThinking.set(rec.thinking);
+          }
         }
         const agentTasks = parseTasksFromAgentRecord(resp);
         if (agentTasks.length > 0) {
@@ -897,7 +927,8 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
       testID={props.testID ?? `agent-session-pane-${props.agentId}`}
       class="min-h-0 flex-1 bg-background"
     >
-      {/* Compact session header */}
+      {/* Compact session header (hidden when hosted inside Paseo-aligned WorkspaceScreen tab bar) */}
+      {props.hideHeader ? null : (
       <View class="flex-row items-center justify-between gap-2 border-b border-border bg-card px-3 py-2">
         <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
           <Text role="header" class="text-sm font-semibold text-foreground">
@@ -988,6 +1019,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           </Button>
         </View>
       </View>
+      )}
 
       {/* `pane-find` bar */}
       {() =>
@@ -1147,7 +1179,12 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           cwd={props.cwd}
           getApi={() => activeApi}
           apiReady={apiReady()}
-          initialProvider={props.initialProvider}
+          initialProvider={hydratedProvider()}
+          initialModel={hydratedModel()}
+          initialThinking={hydratedThinking()}
+          contextInputTokens={inputTokens()}
+          contextOutputTokens={outputTokens()}
+          paseoCompact={props.hideHeader}
           connected={connected()}
           isRunning={isRunning()}
           queueItems={queueItems()}
@@ -1174,6 +1211,32 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           onSend={handleSend}
           onSteer={handleSteer}
           onStop={handleStop}
+          onOpenVoiceMode={() => {
+            let adapter: ReturnType<typeof createHostApiVoiceAdapter> | null = null;
+            try {
+              const voiceApi = HostRuntime.getApi(props.hostId);
+              adapter = createHostApiVoiceAdapter(voiceApi, { owned: true });
+            } catch {
+              adapter = null;
+            }
+            if (!platform.desktop) {
+              pushMobileSheetTab({
+                id: "realtime-voice",
+                target: {
+                  kind: "custom",
+                  key: "realtime-voice",
+                  title: t("voice.realtime.sheetTitle"),
+                },
+                detents: ["medium", "large"],
+              });
+            }
+            void voiceSessionStore.openPanel({
+              hostId: props.hostId,
+              agentId: props.agentId,
+              adapter,
+              autoStart: Boolean(adapter),
+            });
+          }}
           onOptionsChange={handleOptionsChange}
           editorRef={props.editorRef}
           composerHandle={props.composerHandle}

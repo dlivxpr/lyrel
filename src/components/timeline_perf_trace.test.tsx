@@ -125,7 +125,7 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
         }),
       },
     });
-    await shellApp.waitFor("id:titlebar-toggle-sidebar");
+    await shellApp.waitFor("id:sidebar-toggle-btn");
     const shellColdStartMs = Date.now() - shellStartMs;
     console.log(`[perf] app_shell_cold_start_ms=${shellColdStartMs}`);
 

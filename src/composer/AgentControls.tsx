@@ -9,7 +9,11 @@ import {
   Icon,
   IconButton,
   Input,
+  Menu,
+  MenuItem,
+  MenuSeparator,
   Popover,
+  ProviderIcon,
   Select,
   Separator,
   Surface,
@@ -36,6 +40,8 @@ export interface AgentControlsProps {
   catalogs: readonly ProviderCatalogSnapshot[];
   /** Current draft option selection (owned by Composer / draft store). */
   selection: DraftOptionSelection;
+  /** Enables Paseo's minimal single-row inline pickers (`[+] [ProviderIcon Model v] [Brain Thinking v]`). */
+  paseoCompact?: boolean;
   /** Whether controls are interactive. */
   disabled?: boolean;
   /** Called whenever user changes provider/model/mode/thinking/options or applies a profile. */
@@ -227,6 +233,133 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         }));
         const nativeControls = resolveAvailableProviderControls(cats, sel.provider);
 
+        if (props.paseoCompact) {
+          const availableProviders = cats.filter((c) => c.available && c.provider !== "mock");
+          const switchableProviders =
+            availableProviders.length > 0 ? availableProviders : cats;
+
+          return (
+            <View class="flex-row flex-wrap items-center gap-1">
+              <Menu
+                testID="composer-plus-menu-btn"
+                trigger={
+                  <View
+                    accessibilityLabel={t("settingsProviders.moreComposerActions")}
+                    class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                  >
+                    <Icon name="plus" size="sm" tone="muted-foreground" />
+                  </View>
+                }
+              >
+                <MenuItem onSelect={openProfilesDialog}>
+                  {t("composerDeep.profilesButton")}
+                </MenuItem>
+                {props.onRefreshCatalogs ? (
+                  <MenuItem onSelect={() => props.onRefreshCatalogs?.()}>
+                    {t("composerDeep.controlsRefresh")}
+                  </MenuItem>
+                ) : null}
+                {modes.length > 1 ? (
+                  <>
+                    <MenuSeparator />
+                    {modes.map((m) => (
+                      <MenuItem
+                        checked={sel.mode === m.id}
+                        onSelect={() =>
+                          props.onChangeSelection({ ...sel, mode: m.id })
+                        }
+                      >
+                        {`${t("composerDeep.controlsMode")}: ${m.label}`}
+                      </MenuItem>
+                    ))}
+                  </>
+                ) : null}
+                {switchableProviders.length > 1 ? (
+                  <>
+                    <MenuSeparator />
+                    {switchableProviders.map((c) => (
+                      <MenuItem
+                        checked={sel.provider === c.provider}
+                        onSelect={() =>
+                          props.onChangeSelection(switchProvider(cats, sel, c.provider))
+                        }
+                      >
+                        {c.displayName ?? c.provider}
+                      </MenuItem>
+                    ))}
+                  </>
+                ) : null}
+              </Menu>
+
+              {modelItems.length > 0 ? (
+                <Select
+                  testID="controls-model-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  disabled={props.disabled}
+                  leadingIcon={
+                    sel.provider ? (
+                      <ProviderIcon provider={sel.provider} size="sm" />
+                    ) : undefined
+                  }
+                  value={sel.model}
+                  placeholder={sel.provider || t("composerDeep.controlsModel")}
+                  accessibilityLabel={t("composerDeep.controlsModel")}
+                  items={modelItems}
+                  onChange={({ value }) => {
+                    props.onChangeSelection(switchModel(cats, sel, value));
+                  }}
+                />
+              ) : (
+                <Select
+                  testID="controls-provider-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  disabled={props.disabled}
+                  leadingIcon={
+                    sel.provider ? (
+                      <ProviderIcon provider={sel.provider} size="sm" />
+                    ) : undefined
+                  }
+                  value={sel.provider || null}
+                  placeholder={t("composerDeep.controlsProvider")}
+                  accessibilityLabel={t("composerDeep.controlsProvider")}
+                  items={providerItems}
+                  onChange={({ value }) => {
+                    if (!value) return;
+                    props.onChangeSelection(switchProvider(cats, sel, value));
+                  }}
+                />
+              )}
+
+              {thinkingItems.length > 0 ? (
+                <Select
+                  testID="controls-thinking-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  disabled={props.disabled}
+                  leadingIcon={
+                    <Icon name="brain" size="sm" tone="muted-foreground" />
+                  }
+                  value={sel.thinking}
+                  placeholder={t("composerDeep.controlsThinking")}
+                  accessibilityLabel={t("composerDeep.controlsThinking")}
+                  items={thinkingItems}
+                  onChange={({ value }) => {
+                    props.onChangeSelection({
+                      ...sel,
+                      thinking: value,
+                    });
+                  }}
+                />
+              ) : null}
+            </View>
+          );
+        }
+
         return (
           <View class="flex-row flex-wrap items-center gap-1.5">
             <Select
@@ -402,19 +535,21 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         );
       }}
 
-      <Button
-        testID="controls-profiles-btn"
-        variant="ghost"
-        size="sm"
-        onPress={openProfilesDialog}
-      >
-        <View class="flex-row items-center gap-1">
-          <Icon name="sparkles" size="sm" tone="muted-foreground" />
-          <Text class="text-xs font-medium text-foreground">
-            {t("composerDeep.profilesButton")}
-          </Text>
-        </View>
-      </Button>
+      {!props.paseoCompact ? (
+        <Button
+          testID="controls-profiles-btn"
+          variant="ghost"
+          size="sm"
+          onPress={openProfilesDialog}
+        >
+          <View class="flex-row items-center gap-1">
+            <Icon name="sparkles" size="sm" tone="muted-foreground" />
+            <Text class="text-xs font-medium text-foreground">
+              {t("composerDeep.profilesButton")}
+            </Text>
+          </View>
+        </Button>
+      ) : null}
 
       <Dialog
         testID="agent-profiles-dialog"

@@ -15,6 +15,7 @@ import {
   Surface,
   Toggle,
   ToggleGroup,
+  WindowDragBar,
   type StatusPillTone,
 } from "../../ui";
 import { ScheduleForm } from "./ScheduleForm";
@@ -57,6 +58,10 @@ export interface SchedulesPageProps {
   client?: ScheduleHostClient | null;
   /** Default workspace directory pre-filled when creating a `new_agent` schedule. */
   defaultCwd?: string;
+  /** Whether the left sidebar is open (controls top-left collapsed toggle). */
+  sidebarOpen?: boolean;
+  /** Toggle left sidebar visibility when collapsed. */
+  onToggleSidebar?: () => void;
   /** Optional navigation handler when no Host is connected. */
   onOpenHostSettings?: () => void;
   /** Optional back handler on compact/mobile shells. */
@@ -450,106 +455,127 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
       testID={props.testID ?? "schedules-page"}
       class="flex-1 bg-background text-foreground"
     >
-      <View class="gap-3 border-b border-border px-4 py-3">
-        <View class="flex-row flex-wrap items-start justify-between gap-2">
-          <View class="min-w-0 flex-1 gap-1">
-            <View class="flex-row flex-wrap items-center gap-2">
-              {props.onBack ? (
-                <IconButton
-                  testID="schedules-back-btn"
-                  icon="chevron-left"
-                  size="sm"
-                  variant="ghost"
-                  accessibilityLabel={t("schedules.backAction")}
-                  onPress={props.onBack}
-                />
-              ) : null}
-              <Text role="header" class="text-lg font-semibold text-foreground">
-                {t("schedules.title")}
-              </Text>
+      {/* Top 40px Paseo-aligned Schedules header bar (`01-main.png`) */}
+      <WindowDragBar
+        safeLeft={props.sidebarOpen === false}
+        safeRight
+        class="justify-between border-b border-border/60 px-3"
+      >
+        <View class="flex-row items-center gap-2">
+          {props.sidebarOpen === false && props.onToggleSidebar ? (
+            <IconButton
+              icon="panel-left"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.titleBar.toggleSidebar")}
+              onPress={props.onToggleSidebar}
+            />
+          ) : null}
+          {props.onBack && !platform.desktop ? (
+            <IconButton
+              testID="schedules-back-btn"
+              icon="chevron-left"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("schedules.backAction")}
+              onPress={props.onBack}
+            />
+          ) : null}
+          <Text role="header" class="text-sm font-medium text-foreground">
+            {t("schedules.title")}
+          </Text>
+          {() =>
+            schedules().length > 0 ? (
               <Badge testID="schedules-scope-badge" variant="info" size="sm">
                 {t("schedules.scopeBadge")}
               </Badge>
-            </View>
-            <Text class="text-xs text-muted-foreground">
-              {t("schedules.subtitle")}
-            </Text>
-            <Surface
-              testID="schedules-heartbeat-distinction-note"
-              variant="muted"
-              class="flex-row items-center gap-2 border border-border px-2.5 py-1.5"
-            >
-              <Icon name="info" size="sm" tone="info" />
-              <Text class="flex-1 text-xs text-muted-foreground">
-                {t("schedules.heartbeatDistinctionNote")}
-              </Text>
-            </Surface>
-          </View>
-
-          <View class="flex-row items-center gap-2">
-            <Button
-              testID="schedules-refresh-btn"
-              variant="outline"
-              size={platform.desktop ? "sm" : "md"}
-              disabled={!hasHost() || schedulesLoading()}
-              loading={schedulesLoading()}
-              onPress={refreshList}
-            >
-              {t("schedules.refreshAction")}
-            </Button>
-            <Button
-              testID="schedules-new-btn"
-              variant="primary"
-              size={platform.desktop ? "sm" : "md"}
-              disabled={!hasHost()}
-              onPress={openCreateForm}
-            >
-              {t("schedules.newAction")}
-            </Button>
-          </View>
+            ) : null
+          }
         </View>
+        <View class="flex-row items-center gap-1.5">
+          {() =>
+            schedules().length > 0 ? (
+              <>
+                <Button
+                  testID="schedules-refresh-btn"
+                  variant="ghost"
+                  size="sm"
+                  disabled={!hasHost() || schedulesLoading()}
+                  loading={schedulesLoading()}
+                  onPress={refreshList}
+                >
+                  {t("schedules.refreshAction")}
+                </Button>
+                <Button
+                  testID="schedules-new-btn"
+                  variant="primary"
+                  size="sm"
+                  disabled={!hasHost()}
+                  onPress={openCreateForm}
+                >
+                  {t("schedules.newAction")}
+                </Button>
+              </>
+            ) : null
+          }
+        </View>
+      </WindowDragBar>
 
-        <ToggleGroup
-          testID="schedules-filter-group"
-          size="sm"
-          value={scheduleFilter()}
-          onChange={({ value }) => {
-            if (
-              value === "all" ||
-              value === "active" ||
-              value === "paused" ||
-              value === "completed"
-            ) {
-              setScheduleFilter(value as ScheduleStatusFilter);
-            }
-          }}
+      <View class="border-b border-border/40 px-4 py-1">
+        <Text
+          testID="schedules-heartbeat-distinction-note"
+          class="text-[11px] text-muted-foreground"
         >
-          <Toggle testID="schedules-filter-all" value="all">
-            <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-              {() => t("schedules.filters.all", { count: scheduleCounts().all })}
-            </Text>
-          </Toggle>
-          <Toggle testID="schedules-filter-active" value="active">
-            <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-              {() => t("schedules.filters.active", { count: scheduleCounts().active })}
-            </Text>
-          </Toggle>
-          <Toggle testID="schedules-filter-paused" value="paused">
-            <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-              {() => t("schedules.filters.paused", { count: scheduleCounts().paused })}
-            </Text>
-          </Toggle>
-          <Toggle testID="schedules-filter-completed" value="completed">
-            <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
-              {() =>
-                t("schedules.filters.completed", {
-                  count: scheduleCounts().completed,
-                })
-              }
-            </Text>
-          </Toggle>
-        </ToggleGroup>
+          {t("schedules.heartbeatDistinctionNote")}
+        </Text>
       </View>
+
+      {() =>
+        schedules().length > 0 ? (
+          <View class="gap-2 border-b border-border px-4 py-2.5">
+            <ToggleGroup
+              testID="schedules-filter-group"
+              size="sm"
+              value={scheduleFilter()}
+              onChange={({ value }) => {
+                if (
+                  value === "all" ||
+                  value === "active" ||
+                  value === "paused" ||
+                  value === "completed"
+                ) {
+                  setScheduleFilter(value as ScheduleStatusFilter);
+                }
+              }}
+            >
+              <Toggle testID="schedules-filter-all" value="all">
+                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
+                  {() => t("schedules.filters.all", { count: scheduleCounts().all })}
+                </Text>
+              </Toggle>
+              <Toggle testID="schedules-filter-active" value="active">
+                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
+                  {() => t("schedules.filters.active", { count: scheduleCounts().active })}
+                </Text>
+              </Toggle>
+              <Toggle testID="schedules-filter-paused" value="paused">
+                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
+                  {() => t("schedules.filters.paused", { count: scheduleCounts().paused })}
+                </Text>
+              </Toggle>
+              <Toggle testID="schedules-filter-completed" value="completed">
+                <Text class="text-xs font-medium text-muted-foreground group-aria-pressed:text-foreground">
+                  {() =>
+                    t("schedules.filters.completed", {
+                      count: scheduleCounts().completed,
+                    })
+                  }
+                </Text>
+              </Toggle>
+            </ToggleGroup>
+          </View>
+        ) : null
+      }
 
       {() =>
         schedulesNotice() ? (
@@ -646,17 +672,23 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
               <View class="flex-1 items-center justify-center p-6">
                 <Empty
                   testID="schedules-empty"
-                  icon="sparkles"
+                  icon="calendar-clock"
                   title={t("schedules.emptyTitle")}
                   description={t("schedules.emptyDesc")}
                   action={
                     <Button
                       testID="schedules-empty-new-btn"
-                      variant="primary"
+                      variant="outline"
                       size="sm"
+                      class="rounded-full px-4"
                       onPress={openCreateForm}
                     >
-                      {t("schedules.newAction")}
+                      <View class="flex-row items-center gap-1.5">
+                        <Icon name="plus" size="sm" tone="foreground" />
+                        <Text class="text-xs font-medium text-foreground">
+                          {t("schedules.newAction")}
+                        </Text>
+                      </View>
                     </Button>
                   }
                 />

@@ -15,16 +15,42 @@ import {
   Badge,
   Button,
   Field,
+  Icon,
+  IconButton,
   Input,
+  ProviderIcon,
   Select,
   Separator,
   Spinner,
-  StatusPill,
   Surface,
   Switch,
   Textarea,
 } from "../ui";
 import { hostsMirror } from "./directory_state";
+
+const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  copilot: "Copilot",
+  opencode: "OpenCode",
+  pi: "Pi",
+  omp: "Oh My Pi",
+  antigravity: "Antigravity",
+  cursor: "Cursor",
+  kimi: "Kimi",
+  goose: "Goose",
+  hermes: "Hermes",
+  kiro: "Kiro",
+  vibe: "Mistral Vibe",
+  muse: "Muse Code",
+};
+
+function formatProviderName(p: AvailableProviderDto): string {
+  const mapped = PROVIDER_DISPLAY_NAMES[p.provider.toLowerCase()];
+  if (mapped) return mapped;
+  if (p.displayName && p.displayName !== p.provider) return p.displayName;
+  return p.provider.charAt(0).toUpperCase() + p.provider.slice(1);
+}
 
 /**
  * Settings section managing:
@@ -45,6 +71,7 @@ export function ProvidersSettingsSection(): JSX.Element {
   const refreshingSnapshot = signal(false);
   const errorMsg = signal<string | null>(null);
   const noticeMsg = signal<string | null>(null);
+  const expandedProviderId = signal<string | null>(null);
 
   // Instance form state (strictly using `Field` + `Input` / `Textarea` / `Select` / `Switch`).
   const formOpen = signal(false);
@@ -372,35 +399,43 @@ export function ProvidersSettingsSection(): JSX.Element {
       }));
 
   return (
-    <Surface testID="settings-providers-section" variant="card" class="gap-4 p-4">
-      <View class="flex-row flex-wrap items-start justify-between gap-2">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("shell.providers.heading")}
-          </Text>
-          <Text class="text-xs text-muted-foreground">
-            {t("shell.providers.desc")}
-          </Text>
+    <View testID="settings-providers-section" class="gap-4">
+      <View class="flex-row items-center justify-between gap-2 px-1">
+        <Text role="header" class="text-xs font-medium text-muted-foreground">
+          {t("settingsNav.providers")}
+        </Text>
+        <View class="flex-row items-center gap-1.5">
+          <IconButton
+            testID="settings-providers-refresh-btn"
+            icon="rotate-cw"
+            size="sm"
+            variant="ghost"
+            disabled={!activeHost() || refreshingSnapshot()}
+            accessibilityLabel={t("shell.providers.refreshSnapshot")}
+            onPress={() => void handleRefreshSnapshot()}
+          />
+          <Button
+            testID="provider-instance-new-btn"
+            variant="ghost"
+            size="sm"
+            disabled={providers().length === 0 || instSaving()}
+            onPress={startCreateInstance}
+          >
+            <View class="flex-row items-center gap-1">
+              <Icon name="plus" size="sm" tone="muted-foreground" />
+              <Text class="text-xs font-medium text-muted-foreground">
+                {t("settingsProviders.addProvider")}
+              </Text>
+            </View>
+          </Button>
         </View>
-        <Button
-          testID="settings-providers-refresh-btn"
-          variant="outline"
-          size="sm"
-          disabled={!activeHost() || refreshingSnapshot()}
-          loading={refreshingSnapshot()}
-          onPress={() => void handleRefreshSnapshot()}
-        >
-          {refreshingSnapshot()
-            ? t("shell.providers.refreshing")
-            : t("shell.providers.refreshSnapshot")}
-        </Button>
       </View>
 
       {() =>
         errorMsg() ? (
           <View
             testID="settings-providers-error"
-            class="rounded-sm bg-destructive/10 px-2.5 py-1.5"
+            class="rounded-lg bg-destructive/10 px-3 py-2"
           >
             <Text class="text-xs text-destructive">{errorMsg()}</Text>
           </View>
@@ -411,7 +446,7 @@ export function ProvidersSettingsSection(): JSX.Element {
         noticeMsg() ? (
           <View
             testID="settings-providers-notice"
-            class="rounded-sm bg-success/10 px-2.5 py-1.5"
+            class="rounded-lg bg-success/10 px-3 py-2"
           >
             <Text class="text-xs text-foreground">{noticeMsg()}</Text>
           </View>
@@ -421,146 +456,162 @@ export function ProvidersSettingsSection(): JSX.Element {
       {() => {
         if (!activeHost()) {
           return (
-            <Text class="text-xs text-muted-foreground">
-              {t("shell.providers.noConnectedHost")}
-            </Text>
+            <View class="rounded-xl border border-border bg-card p-4">
+              <Text class="text-xs text-muted-foreground">
+                {t("shell.providers.noConnectedHost")}
+              </Text>
+            </View>
           );
         }
         if (loading() && providers().length === 0) {
           return (
-            <View class="items-center py-4">
+            <View class="items-center py-6">
               <Spinner accessibilityLabel={t("ui.loading")} />
             </View>
           );
         }
 
-        const list = providers();
+        const rawList = providers();
+        const hasReal = rawList.some((p) => p.provider !== "mock");
+        const visibleList = hasReal
+          ? rawList.filter((p) => p.provider !== "mock" || p.available)
+          : rawList;
+        // Sort installed/available providers near top while keeping Paseo's clean scannability.
+        const sortedList = [...visibleList].sort((a, b) => {
+          if (a.available !== b.available) return a.available ? -1 : 1;
+          return formatProviderName(a).localeCompare(formatProviderName(b));
+        });
+
         return (
-          <View class="gap-4">
-            {/* Registered Providers */}
-            <View class="gap-2">
-              <Text class="text-xs font-semibold text-foreground">
-                {t("shell.providers.registeredHeading")}
-              </Text>
-              {list.length === 0 ? (
-                <Text class="text-xs text-muted-foreground">
-                  {t("shell.providers.emptyProviders")}
-                </Text>
+          <View class="gap-5">
+            {/* Unified Paseo-style rounded card list (`06-settings-providers.png`) */}
+            <View class="overflow-hidden rounded-xl border border-border bg-card">
+              {sortedList.length === 0 ? (
+                <View class="p-4">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("shell.providers.emptyProviders")}
+                  </Text>
+                </View>
               ) : (
-                list.map((p) => {
+                sortedList.map((p, idx) => {
                   const snap = () => snapshotsById()[p.provider];
                   const install = () => installById()[p.provider];
                   const check = () => updateCheckById()[p.provider];
                   const outcome = () => updateOutcomeById()[p.provider];
-                  const isCustomAcp = p.extends === "acp";
+                  const isExpanded = () => expandedProviderId() === p.provider;
                   const isBusy = (action: string) =>
                     busyProviderKey() === `${action}:${p.provider}`;
 
+                  const subtitleText = () => {
+                    const s = snap();
+                    const info = install();
+                    const modelCount = s?.models.length ?? 0;
+                    const version = info?.version ?? null;
+                    if (!p.available) {
+                      return t("settingsProviders.notInstalled");
+                    }
+                    if (version && modelCount > 0) {
+                      return t("settingsProviders.versionAndModels", {
+                        version,
+                        count: modelCount,
+                      });
+                    }
+                    if (modelCount > 0) {
+                      return t("settingsProviders.modelsCount", {
+                        count: modelCount,
+                      });
+                    }
+                    return t("settingsProviders.installedReady");
+                  };
+
                   return (
-                    <Surface
-                      testID={`provider-row-${p.provider}`}
-                      variant="muted"
-                      class="gap-2 border border-border p-3"
-                    >
-                      <View class="flex-row flex-wrap items-center justify-between gap-2">
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          <Text class="text-xs font-semibold text-foreground">
-                            {p.displayName ?? p.provider}
-                          </Text>
-                          <Text class="font-mono text-xs text-muted-foreground">
-                            {p.provider}
-                          </Text>
-                          <StatusPill
-                            size="sm"
-                            dot
-                            tone={p.available ? "success" : "destructive"}
-                          >
-                            {p.available
-                              ? t("shell.providers.availableBadge")
-                              : t("shell.providers.unavailableBadge")}
-                          </StatusPill>
-                          {p.extends ? (
-                            <Badge variant="outline" size="sm">
-                              {isCustomAcp
-                                ? t("shell.providers.customAcpBadge")
-                                : t("shell.providers.instanceBadge", {
-                                    parent: p.extends,
-                                  })}
-                            </Badge>
-                          ) : null}
-                          {p.catalogRefresh ? (
-                            <Badge variant="secondary" size="sm">
-                              {t("shell.providers.refreshPolicyBadge", {
-                                policy: p.catalogRefresh,
-                              })}
-                            </Badge>
-                          ) : null}
-                        </View>
-
-                        <View class="flex-row flex-wrap items-center gap-1.5">
-                          {p.hasInstallationHooks ? (
-                            <>
-                              <Button
-                                testID={`provider-inspect-${p.provider}`}
-                                variant="outline"
-                                size="sm"
-                                disabled={Boolean(busyProviderKey())}
-                                loading={isBusy("inspect")}
-                                onPress={() => void handleInspectCli(p.provider)}
-                              >
-                                {t("shell.providers.inspectCli")}
-                              </Button>
-                              <Button
-                                testID={`provider-check-updates-${p.provider}`}
-                                variant="outline"
-                                size="sm"
-                                disabled={Boolean(busyProviderKey())}
-                                loading={isBusy("check")}
-                                onPress={() => void handleCheckUpdates(p.provider)}
-                              >
-                                {t("shell.providers.checkUpdates")}
-                              </Button>
-                              <Button
-                                testID={`provider-update-${p.provider}`}
-                                variant="secondary"
-                                size="sm"
-                                disabled={Boolean(busyProviderKey())}
-                                loading={isBusy("update")}
-                                onPress={() => void handleUpdateCli(p.provider)}
-                              >
-                                {t("shell.providers.updateCli")}
-                              </Button>
-                            </>
-                          ) : (
-                            <Text class="text-xs text-muted-foreground">
-                              {t("shell.providers.cliNoHooks")}
-                            </Text>
-                          )}
-                        </View>
-                      </View>
-
-                      {() => {
-                        const s = snap();
-                        if (s && !s.available && s.error) {
-                          return (
-                            <Text
-                              testID={`provider-error-${p.provider}`}
-                              class="text-xs text-destructive"
-                            >
-                              {s.error}
-                            </Text>
-                          );
+                    <View testID={`provider-row-${p.provider}`}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        class="h-auto w-full justify-between rounded-none px-4 py-3 hover:bg-accent/40"
+                        onPress={() =>
+                          expandedProviderId.set(isExpanded() ? null : p.provider)
                         }
-                        return null;
-                      }}
+                      >
+                        <View class="flex-1 flex-row items-center justify-between gap-3">
+                          <View class="min-w-0 flex-1 flex-row items-center gap-3">
+                            <ProviderIcon provider={p.provider} size="md" />
+                            <View class="min-w-0 flex-1 gap-0.5">
+                              <Text class="text-sm font-medium text-foreground">
+                                {formatProviderName(p)}
+                              </Text>
+                              <Text class="text-xs text-muted-foreground">
+                                {subtitleText()}
+                              </Text>
+                            </View>
+                          </View>
+
+                          <View class="shrink-0 flex-row items-center gap-2">
+                            {p.available ? (
+                              <View class="size-2 rounded-full bg-status-dot-success" />
+                            ) : null}
+                            <Icon
+                              name={isExpanded() ? "chevron-down" : "chevron-right"}
+                              size="sm"
+                              tone="muted-foreground"
+                            />
+                          </View>
+                        </View>
+                      </Button>
 
                       {() => {
+                        if (!isExpanded()) return null;
+                        const s = snap();
                         const info = install();
                         const chk = check();
                         const out = outcome();
-                        if (!info && !chk && !out) return null;
                         return (
-                          <View class="gap-1 border-t border-border pt-2">
+                          <View class="gap-2 border-t border-border/60 bg-surface-1 px-4 py-3">
+                            {s && !s.available && s.error ? (
+                              <Text
+                                testID={`provider-error-${p.provider}`}
+                                class="text-xs text-destructive"
+                              >
+                                {s.error}
+                              </Text>
+                            ) : null}
+
+                            {p.hasInstallationHooks ? (
+                              <View class="flex-row flex-wrap items-center gap-1.5">
+                                <Button
+                                  testID={`provider-inspect-${p.provider}`}
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={Boolean(busyProviderKey())}
+                                  loading={isBusy("inspect")}
+                                  onPress={() => void handleInspectCli(p.provider)}
+                                >
+                                  {t("shell.providers.inspectCli")}
+                                </Button>
+                                <Button
+                                  testID={`provider-check-updates-${p.provider}`}
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={Boolean(busyProviderKey())}
+                                  loading={isBusy("check")}
+                                  onPress={() => void handleCheckUpdates(p.provider)}
+                                >
+                                  {t("shell.providers.checkUpdates")}
+                                </Button>
+                                <Button
+                                  testID={`provider-update-${p.provider}`}
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={Boolean(busyProviderKey())}
+                                  loading={isBusy("update")}
+                                  onPress={() => void handleUpdateCli(p.provider)}
+                                >
+                                  {t("shell.providers.updateCli")}
+                                </Button>
+                              </View>
+                            ) : null}
+
                             {info ? (
                               <Text
                                 testID={`provider-install-info-${p.provider}`}
@@ -607,30 +658,22 @@ export function ProvidersSettingsSection(): JSX.Element {
                           </View>
                         );
                       }}
-                    </Surface>
+
+                      {idx < sortedList.length - 1 ? <Separator /> : null}
+                    </View>
                   );
                 })
               )}
             </View>
 
-            <Separator />
-
-            {/* Provider instances CRUD */}
-            <View class="gap-2">
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="text-xs font-semibold text-foreground">
-                  {t("shell.providers.instancesHeading")}
-                </Text>
-                <Button
-                  testID="provider-instance-new-btn"
-                  variant="primary"
-                  size="sm"
-                  disabled={providers().length === 0 || instSaving()}
-                  onPress={startCreateInstance}
-                >
-                  {t("shell.providers.createInstance")}
-                </Button>
-              </View>
+            {/* Provider instances CRUD (only shown when form open or instances exist) */}
+            {() => {
+              if (!formOpen() && instances().length === 0) return null;
+              return (
+                <View class="gap-2">
+                  <Text class="px-1 text-xs font-medium text-muted-foreground">
+                    {t("shell.providers.instancesHeading")}
+                  </Text>
 
               {() =>
                 formOpen() ? (
@@ -812,10 +855,12 @@ export function ProvidersSettingsSection(): JSX.Element {
                   </Surface>
                 ));
               }}
-            </View>
+                </View>
+              );
+            }}
           </View>
         );
       }}
-    </Surface>
+    </View>
   );
 }

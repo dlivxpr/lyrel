@@ -734,8 +734,16 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
       accessibilityLabel={t("diffReview.accessibilityLabel")}
       class={`flex-1 gap-2 bg-background p-3 ${props.class ?? ""}`}
     >
-      {/* Toolbar: layout toggle, expand/collapse, hunk navigation, add comment, package to Composer */}
-      <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
+      {/* Toolbar: hidden when empty (matches Paseo clean side-pane empty state), shown whenever diffs exist */}
+      {() => {
+        const twoText = isTwoTextMode();
+        const patchStr = computedPatch();
+        const hasRenderableDiff = twoText || (patchStr !== null && patchStr.length > 0);
+        const fallbacks = visibleFallbackEntries();
+        if (!hasRenderableDiff && fallbacks.length === 0) return null;
+
+        return (
+          <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
         <View class="flex-row flex-wrap items-center gap-2">
           <Text role="header" class="text-sm font-semibold text-foreground">
             {t("diffReview.title")}
@@ -853,6 +861,8 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
           </Button>
         </View>
       </View>
+        );
+      }}
 
       {/* Per-workspace status / error / diffTooLarge summary banners */}
       {() => {

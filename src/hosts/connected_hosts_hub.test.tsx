@@ -393,25 +393,23 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
     expect(app.texts(`id:${rowA}-host-badge`)).toEqual(["Alpha Host"]);
     expect(app.texts(`id:${rowB}-host-badge`)).toEqual(["Beta Host"]);
 
-    // Condition 2: Toggle global Host badge switch OFF via Settings -> ConnectedHostsPanel.
-    await app.press("id:titlebar-settings-btn");
+    // Condition 2: Toggle global Host badge switch OFF via Settings -> Hosts.
+    await app.press("id:sidebar-settings-btn");
     await app.waitFor("id:settings-page");
+    await app.press("id:settings-nav-hosts");
     await app.waitFor("id:settings-global-host-badge-switch");
     await app.press("id:settings-global-host-badge-switch");
-    // Return to Workspace shell via Gallery toggle (Back to Workspace).
-    await app.press("id:titlebar-gallery-btn");
-    await app.waitFor("id:gallery-root");
-    await app.press("id:titlebar-gallery-btn");
+    await app.press("id:settings-back-btn");
     await app.waitFor(`id:${rowA}`);
     await app.waitUntil(() => app.count(`id:${rowA}-host-badge`) === 0);
     await app.waitUntil(() => app.count(`id:${rowB}-host-badge`) === 0);
 
-    // Turn global toggle ON, set Host A to "icon" and Host B to "hidden" via Settings.
-    await app.press("id:titlebar-settings-btn");
+    // Turn global toggle ON, set Host A to "icon" and Host B to "hidden" via Settings -> Hosts.
+    await app.press("id:sidebar-settings-btn");
     await app.waitFor("id:settings-page");
+    await app.press("id:settings-nav-hosts");
     await app.waitFor("id:settings-global-host-badge-switch");
     await app.press("id:settings-global-host-badge-switch");
-    await app.scroll("id:settings-page", 1200);
     await app.waitFor(`id:settings-host-badge-mode-${hostA}`);
     await app.press(`id:settings-host-badge-mode-${hostA}`);
     await app.waitFor("role:option[Icon]");
@@ -428,16 +426,17 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
       app.texts(`id:settings-host-badge-mode-${hostB}`).includes("Hidden") &&
       app.count("role:option[Hidden]") === 0,
     );
-    await app.press("id:titlebar-gallery-btn");
-    await app.waitFor("id:gallery-root");
-    await app.press("id:titlebar-gallery-btn");
+    await app.press("id:settings-back-btn");
     await app.waitFor(`id:${rowA}-host-badge-icon`);
     await app.waitUntil(() => app.count(`id:${rowB}-host-badge`) === 0);
     await app.waitUntil(() => app.count(`id:${rowB}-host-badge-icon`) === 0);
 
     // Condition 1: Narrow Host filter to only Alpha Host -> visibleHostCount becomes 1 -> even icon badge hides!
-    await app.press("id:sidebar-host-filter");
+    await app.press("label:Display preferences");
+    await app.waitFor("id:sidebar-host-filter-select");
+    await app.press("id:sidebar-host-filter-select");
     await app.press("role:option[Alpha Host]");
+    await app.keyboard.press("escape");
     await app.waitUntil(() => app.count(`id:${rowA}-host-badge-icon`) === 0);
   } finally {
     await HostRuntime.removeHost(hostA, true).catch(() => {});

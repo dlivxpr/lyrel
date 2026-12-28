@@ -16,7 +16,9 @@ test("opens UI Gallery debug route and counts presses via lyrel-native", async (
       }),
     },
   });
-  await app.press("id:titlebar-gallery-btn");
+  await app.press("label:Help & support");
+  await app.waitFor("UI Gallery");
+  await app.press("UI Gallery");
   await app.waitFor("Not pressed yet");
   await app.press("Press me");
   await app.press("Press me");

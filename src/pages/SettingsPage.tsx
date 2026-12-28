@@ -1,46 +1,205 @@
-import { colorScheme, locale, Scroll, setColorScheme, signal, Text, View, type JSX } from "nsh";
+import { locale, Scroll, signal, Text, View, type JSX } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { HostRuntime } from "lyrel-native";
+import { DesktopDaemon, HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
-import { currentRoute, isMultiWindowSupported, navigate, parseDeepLink } from "../router";
+import { AboutSettingsSection } from "../about";
+import { BrowserDataSettingsSection } from "../browser";
+import { lastNonSettingsRoute } from "../components/AppShell";
 import {
   hostsMirror,
+  projectsMirror,
   refreshDirectoryMirror,
 } from "../components/directory_state";
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
-import { AboutSettingsSection } from "../about";
-import { BrowserDataSettingsSection } from "../browser";
 import { DevicesGovernanceSection } from "../devices";
 import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { NotificationsSettingsSection } from "../notifications";
-import { UsageSettingsSection } from "../usage";
-import { SpeechSettingsSection } from "../voice";
+import { reopenOnboarding } from "../onboarding";
 import { PluginsSettingsSection } from "../plugins/ui";
+import { currentRoute, navigate } from "../router";
+import { localDaemonBootstrapPhase, localDaemonHome } from "../runtime/localDaemonBootstrap";
+import {
+  codeFontSize,
+  contentFontSize,
+  contentWidthPreset,
+  setCodeFontSize,
+  setContentFontSize,
+  setContentWidthPreset,
+  setShowHostBadges,
+  setSidebarSortMode,
+  setThemePreset,
+  setUiFontSize,
+  showHostBadges,
+  sidebarSortMode,
+  themePreset,
+  uiFontSize,
+  type ContentWidthPreset,
+} from "../store";
 import {
   Button,
   Field,
+  Icon,
   Input,
+  PASEO_THEME_OPTIONS,
+  Select,
   Separator,
   StatusPill,
-  Surface,
+  Switch,
+  WindowDragBar,
+  type IconName,
 } from "../ui";
+import { UsageSettingsSection } from "../usage";
+import { SpeechSettingsSection } from "../voice";
+
+type DeviceSectionId =
+  | "general"
+  | "hosts"
+  | "appearance"
+  | "sidebar"
+  | "chat"
+  | "shortcuts"
+  | "notifications"
+  | "about";
+
+type HostSectionId =
+  | "providers"
+  | "agent-profiles"
+  | "tools"
+  | "projects"
+  | "workspaces"
+  | "speech"
+  | "usage"
+  | "terminals"
+  | "plugins"
+  | "devices"
+  | "mcp-server"
+  | "daemon";
+
+type SettingsSectionId = DeviceSectionId | HostSectionId;
+
+const DEVICE_SECTIONS: ReadonlyArray<{
+  id: DeviceSectionId;
+  icon: IconName;
+  labelKey: string;
+}> = [
+  { id: "general", icon: "settings", labelKey: "settingsNav.general" },
+  { id: "hosts", icon: "laptop", labelKey: "settingsNav.hosts" },
+  { id: "appearance", icon: "palette", labelKey: "settingsNav.appearance" },
+  { id: "sidebar", icon: "panel-left", labelKey: "settingsNav.sidebar" },
+  { id: "chat", icon: "message-square", labelKey: "settingsNav.chatAndPanes" },
+  { id: "shortcuts", icon: "keyboard", labelKey: "settingsNav.shortcuts" },
+  { id: "notifications", icon: "bell", labelKey: "settingsNav.notifications" },
+  { id: "about", icon: "info", labelKey: "settingsNav.about" },
+];
+
+const HOST_SECTIONS: ReadonlyArray<{
+  id: HostSectionId;
+  icon: IconName;
+  labelKey: string;
+}> = [
+  { id: "providers", icon: "boxes", labelKey: "settingsNav.providers" },
+  { id: "agent-profiles", icon: "layers", labelKey: "settingsNav.agentProfiles" },
+  { id: "tools", icon: "sparkles", labelKey: "settingsNav.toolsAndPrompts" },
+  { id: "projects", icon: "folder-open", labelKey: "settingsNav.projects" },
+  { id: "workspaces", icon: "folder-git-2", labelKey: "settingsNav.workspaces" },
+  { id: "speech", icon: "mic", labelKey: "settingsNav.voice" },
+  { id: "usage", icon: "gauge", labelKey: "settingsNav.usage" },
+  { id: "terminals", icon: "terminal", labelKey: "settingsNav.terminals" },
+  { id: "plugins", icon: "blocks", labelKey: "settingsNav.plugins" },
+  { id: "devices", icon: "smartphone", labelKey: "settingsNav.devices" },
+  { id: "mcp-server", icon: "cable", labelKey: "settingsNav.mcpServer" },
+  { id: "daemon", icon: "server", labelKey: "settingsNav.daemon" },
+];
+
+function normalizeSection(raw: string | undefined): SettingsSectionId {
+  if (!raw) return "general";
+  const all = [
+    ...DEVICE_SECTIONS.map((s) => s.id),
+    ...HOST_SECTIONS.map((s) => s.id),
+  ];
+  if (raw === "voice") return "speech";
+  if ((all as string[]).includes(raw)) return raw as SettingsSectionId;
+  return "general";
+}
+
+function SettingsGroupCard(props: {
+  title?: string;
+  children?: JSX.Element;
+}): JSX.Element {
+  return (
+    <View class="gap-2">
+      {props.title ? (
+        <Text role="header" class="text-xs font-medium text-muted-foreground">
+          {props.title}
+        </Text>
+      ) : null}
+      <View class="rounded-xl border border-border bg-card">
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
+function SettingsRowItem(props: {
+  title: string;
+  description?: string;
+  control: JSX.Element;
+  divider?: boolean;
+}): JSX.Element {
+  return (
+    <View>
+      <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+        <View class="min-w-0 flex-1 gap-0.5">
+          <Text class="text-sm font-medium text-foreground">{props.title}</Text>
+          {props.description ? (
+            <Text class="text-xs text-muted-foreground">{props.description}</Text>
+          ) : null}
+        </View>
+        <View class="shrink-0">{props.control}</View>
+      </View>
+      {props.divider ? <Separator /> : null}
+    </View>
+  );
+}
 
 /**
- * Shell Settings page covering appearance, language, Host/Daemon connections
- * (wired to single-writer `HostRuntime`), deep-link navigation tester, and
- * UI Gallery debug entry.
+ * Paseo-aligned full-window 2-column Settings screen (`04-settings.png`,
+ * `05-settings-appearance.png`, `06-settings-providers.png`):
+ * - Left Settings Navigation Sidebar (`← 返回`, `此设备` + `主机` sections with host switcher)
+ * - Right centered scrollable Settings cards (`max-w-[700px]`)
  */
 export function SettingsPage(): JSX.Element {
   const hostLabel = signal("Local Daemon");
   const hostUrl = signal("ws://127.0.0.1:6789/ws");
   const hostError = signal<string | null>(null);
-  const deepLinkInput = signal("");
-  const deepLinkError = signal<string | null>(null);
   const busy = signal(false);
   const archivedOpen = signal(false);
-  const activeHostId = () => hostsMirror().find((h) => h.state === "connected")?.hostId ?? null;
+  const selectedHostId = signal<string>("");
+  const pluginAutoRun = signal(false);
+  const daemonLogs = signal<string[]>([]);
+
+  const activeSection = (): SettingsSectionId => {
+    const r = currentRoute();
+    return normalizeSection(r.kind === "settings" ? r.section : undefined);
+  };
+
+  const selectSection = (id: SettingsSectionId) => {
+    navigate({ kind: "settings", section: id });
+  };
+
+  const resolvedHost = () => {
+    const all = hostsMirror();
+    return (
+      all.find((h) => h.hostId === selectedHostId()) ??
+      all.find((h) => h.state === "connected") ??
+      all[0] ??
+      null
+    );
+  };
+
+  const activeHostId = () => resolvedHost()?.hostId ?? null;
 
   const handleAddHost = async () => {
     const url = hostUrl().trim();
@@ -54,6 +213,7 @@ export function SettingsPage(): JSX.Element {
     try {
       const id = `host_${Date.now()}`;
       await HostRuntime.addHost({ hostId: id, label, url, transport: "directWs" });
+      await HostRuntime.connect(id).catch(() => {});
       await refreshDirectoryMirror();
     } catch (err) {
       hostError.set(String(err));
@@ -101,90 +261,245 @@ export function SettingsPage(): JSX.Element {
     }
   };
 
-  const handleDeepLinkSubmit = () => {
-    const parsed = parseDeepLink(deepLinkInput().trim());
-    if (!parsed) {
-      deepLinkError.set(t("shell.settings.deepLinkInvalid"));
-      return;
-    }
-    deepLinkError.set(null);
-    navigate(parsed);
+  const renderSectionTitle = (sec: SettingsSectionId): string => {
+    const dev = DEVICE_SECTIONS.find((s) => s.id === sec);
+    if (dev) return t(dev.labelKey as Parameters<typeof t>[0]);
+    const host = HOST_SECTIONS.find((s) => s.id === sec);
+    if (host) return t(host.labelKey as Parameters<typeof t>[0]);
+    return t("shell.settings.title");
   };
 
-  return (
-    <Scroll testID="settings-page" class="flex-1 bg-background">
-      <View class="max-w-3xl gap-6 p-6">
-        <View class="gap-1">
-          <Text role="header" class="text-lg font-semibold text-foreground">
-            {t("shell.settings.title")}
-          </Text>
-          <Text class="text-sm text-muted-foreground">
-            {t("shell.settings.subtitle")}
-          </Text>
+  const renderGeneralSection = (): JSX.Element => (
+    <View class="gap-6">
+      <SettingsGroupCard title={t("settingsNav.general")}>
+        <SettingsRowItem
+          title={t("settingsGeneral.languageTitle")}
+          description={t("settingsGeneral.languageDesc")}
+          divider
+          control={
+            <Select
+              testID="settings-language-select"
+              size="sm"
+              presentation="auto"
+              value={locale().toLowerCase().startsWith("zh") ? "zh-CN" : "en"}
+              accessibilityLabel={t("settingsGeneral.languageTitle")}
+              items={[
+                { value: "zh-CN", title: t("gallery.controls.zhCN") },
+                { value: "en", title: t("gallery.controls.en") },
+              ]}
+              onChange={({ value }) => {
+                if (value === "zh-CN" || value === "en") setLocale(value);
+              }}
+            />
+          }
+        />
+        <SettingsRowItem
+          title={t("settingsGeneral.setupTitle")}
+          description={t("settingsGeneral.setupDesc")}
+          divider
+          control={
+            <Button
+              testID="settings-reopen-onboarding-btn"
+              variant="secondary"
+              size="sm"
+              onPress={() => reopenOnboarding()}
+            >
+              {t("settingsGeneral.showAction")}
+            </Button>
+          }
+        />
+        <SettingsRowItem
+          title={t("settingsGeneral.pluginsAutoRunTitle")}
+          description={t("settingsGeneral.pluginsAutoRunDesc")}
+          control={
+            <Switch
+              checked={pluginAutoRun()}
+              accessibilityLabel={t("settingsGeneral.pluginsAutoRunTitle")}
+              onChange={({ checked }) => pluginAutoRun.set(checked)}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      <SettingsGroupCard title={t("settingsGeneral.integrationsGroup")}>
+        <SettingsRowItem
+          title={t("settingsGeneral.cliTitle")}
+          description={t("settingsGeneral.cliDesc")}
+          control={
+            <StatusPill size="sm" tone="success" dot>
+              {t("settingsGeneral.cliReady")}
+            </StatusPill>
+          }
+        />
+      </SettingsGroupCard>
+    </View>
+  );
+
+  const renderAppearanceSection = (): JSX.Element => (
+    <View class="gap-6">
+      {/* 9 Visual Theme Preview Cards matching Paseo 05-settings-appearance.png (5 + 4 grid) */}
+      <SettingsGroupCard title={t("appearance.themeHeading")}>
+        <View class="flex-row flex-wrap gap-2.5 p-4">
+          {PASEO_THEME_OPTIONS.map((opt) => {
+            const isSelected = () => themePreset() === opt.id;
+            return (
+              <Button
+                testID={`settings-theme-card-${opt.id}`}
+                variant="ghost"
+                size="sm"
+                selected={isSelected()}
+                accessibilityLabel={t(opt.labelKey as Parameters<typeof t>[0])}
+                class={`h-auto w-[118px] flex-col items-start gap-1.5 rounded-xl p-1.5 ${
+                  isSelected()
+                    ? "border-2 border-ring bg-surface-2/60"
+                    : "border border-transparent hover:bg-surface-2/40"
+                }`}
+                onPress={() => setThemePreset(opt.id)}
+              >
+                <View class="w-full gap-1.5">
+                  {/* Mini window preview thumbnail */}
+                  <View
+                    class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
+                    style={{ backgroundColor: opt.preview.canvas }}
+                  >
+                    <View
+                      class="h-full w-6 gap-1 p-1.5"
+                      style={{ backgroundColor: opt.preview.sidebar }}
+                    >
+                      <View
+                        class="h-1 w-3 rounded-full"
+                        style={{ backgroundColor: opt.preview.line2 }}
+                      />
+                      <View
+                        class="h-1 w-2.5 rounded-full"
+                        style={{ backgroundColor: opt.preview.line2 }}
+                      />
+                    </View>
+                    <View class="flex-1 justify-between p-1.5">
+                      <View class="gap-1">
+                        <View
+                          class="h-1 w-11 rounded-full"
+                          style={{ backgroundColor: opt.preview.line1 }}
+                        />
+                        <View
+                          class="h-1 w-8 rounded-full"
+                          style={{ backgroundColor: opt.preview.line2 }}
+                        />
+                      </View>
+                      <View
+                        class="h-1.5 w-6 self-end rounded-full"
+                        style={{ backgroundColor: opt.preview.accent }}
+                      />
+                    </View>
+                  </View>
+                  <Text class="px-0.5 text-xs font-medium text-foreground">
+                    {t(opt.labelKey as Parameters<typeof t>[0])}
+                  </Text>
+                </View>
+              </Button>
+            );
+          })}
         </View>
+      </SettingsGroupCard>
 
-        {() => {
-          const route = currentRoute();
-          return route.kind === "settings" && route.section === "about" ? (
-            <AboutSettingsSection />
-          ) : null;
-        }}
+      {/* Typography sizes */}
+      <SettingsGroupCard title={t("appearance.fontsHeading")}>
+        <SettingsRowItem
+          title={t("appearance.uiFontSizeTitle")}
+          description={t("appearance.uiFontSizeDesc")}
+          divider
+          control={
+            <View class="flex-row items-center gap-1.5">
+              <Input
+                testID="settings-ui-font-size"
+                size="sm"
+                class="w-16"
+                value={String(uiFontSize())}
+                onChange={({ value }) => {
+                  const n = Number(value);
+                  if (Number.isFinite(n) && n >= 11 && n <= 22) setUiFontSize(n);
+                }}
+              />
+              <Text class="text-xs text-muted-foreground">px</Text>
+            </View>
+          }
+        />
+        <SettingsRowItem
+          title={t("appearance.contentFontSizeTitle")}
+          description={t("appearance.contentFontSizeDesc")}
+          divider
+          control={
+            <View class="flex-row items-center gap-1.5">
+              <Input
+                testID="settings-content-font-size"
+                size="sm"
+                class="w-16"
+                value={String(contentFontSize())}
+                onChange={({ value }) => {
+                  const n = Number(value);
+                  if (Number.isFinite(n) && n >= 12 && n <= 24) {
+                    setContentFontSize(n);
+                  }
+                }}
+              />
+              <Text class="text-xs text-muted-foreground">px</Text>
+            </View>
+          }
+        />
+        <SettingsRowItem
+          title={t("appearance.codeFontSizeTitle")}
+          description={t("appearance.codeFontSizeDesc")}
+          control={
+            <View class="flex-row items-center gap-1.5">
+              <Input
+                testID="settings-code-font-size"
+                size="sm"
+                class="w-16"
+                value={String(codeFontSize())}
+                onChange={({ value }) => {
+                  const n = Number(value);
+                  if (Number.isFinite(n) && n >= 10 && n <= 20) setCodeFontSize(n);
+                }}
+              />
+              <Text class="text-xs text-muted-foreground">px</Text>
+            </View>
+          }
+        />
+      </SettingsGroupCard>
 
-        {!isMultiWindowSupported() ? (
-          <Surface variant="muted" class="p-3">
-            <Text testID="settings-single-window-notice" class="text-xs text-muted-foreground">
-              {t("shell.settings.singleWindowNotice")}
-            </Text>
-          </Surface>
-        ) : null}
+      {/* Content width */}
+      <SettingsGroupCard title={t("appearance.layoutHeading")}>
+        <SettingsRowItem
+          title={t("appearance.contentWidthTitle")}
+          description={t("appearance.contentWidthDesc")}
+          control={
+            <View class="flex-row items-center gap-1">
+              {(["default", "wide", "full"] as ContentWidthPreset[]).map((preset) => (
+                <Button
+                  testID={`settings-width-${preset}`}
+                  variant={contentWidthPreset() === preset ? "secondary" : "ghost"}
+                  size="sm"
+                  selected={contentWidthPreset() === preset}
+                  onPress={() => setContentWidthPreset(preset)}
+                >
+                  {t(
+                    `appearance.width.${preset}` as Parameters<typeof t>[0],
+                  )}
+                </Button>
+              ))}
+            </View>
+          }
+        />
+      </SettingsGroupCard>
+    </View>
+  );
 
-        <Surface variant="card" class="gap-3 p-4">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("shell.settings.appearanceHeading")}
-          </Text>
-          <View class="flex-row flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              selected={colorScheme() === "light"}
-              onPress={() => setColorScheme("light")}
-            >
-              {t("gallery.controls.light")}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              selected={colorScheme() === "dark"}
-              onPress={() => setColorScheme("dark")}
-            >
-              {t("gallery.controls.dark")}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              selected={!locale().toLowerCase().startsWith("zh")}
-              onPress={() => setLocale("en")}
-            >
-              {t("gallery.controls.en")}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              selected={locale().toLowerCase().startsWith("zh")}
-              onPress={() => setLocale("zh-CN")}
-            >
-              {t("gallery.controls.zhCN")}
-            </Button>
-          </View>
-        </Surface>
-
-        <Surface variant="card" class="gap-3 p-4">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("shell.settings.hostsHeading")}
-          </Text>
-
+  const renderHostsSection = (): JSX.Element => (
+    <View class="gap-6">
+      <SettingsGroupCard title={t("shell.settings.hostsHeading")}>
+        <View class="gap-3 p-4">
           <View class="flex-row flex-wrap items-end gap-2">
-            <View class="min-w-40 flex-1">
+            <View class="min-w-36 flex-1">
               <Field label={t("shell.settings.hostLabelPlaceholder")}>
                 <Input
                   testID="settings-host-label-input"
@@ -195,8 +510,11 @@ export function SettingsPage(): JSX.Element {
                 />
               </Field>
             </View>
-            <View class="min-w-56 flex-1">
-              <Field label={t("shell.settings.hostUrlPlaceholder")} error={hostError() ?? undefined}>
+            <View class="min-w-52 flex-1">
+              <Field
+                label={t("shell.settings.hostUrlPlaceholder")}
+                error={hostError() ?? undefined}
+              >
                 <Input
                   testID="settings-host-url-input"
                   size="sm"
@@ -230,41 +548,54 @@ export function SettingsPage(): JSX.Element {
                 );
               }
               return list.map((host) => (
-                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-muted/40 px-3 py-2">
+                <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-background/50 px-3 py-2.5">
                   <View class="min-w-0 flex-1 gap-0.5">
                     <View class="flex-row items-center gap-2">
-                      <Text class="text-sm font-medium text-foreground">{host.label}</Text>
+                      <Text class="text-sm font-medium text-foreground">
+                        {host.label}
+                      </Text>
                       <StatusPill
                         size="sm"
                         dot
-                        tone={host.state === "connected" ? "success" : host.state === "error" ? "destructive" : "muted"}
+                        tone={
+                          host.state === "connected"
+                            ? "success"
+                            : host.state === "error"
+                              ? "destructive"
+                              : "muted"
+                        }
                       >
                         {host.state}
                       </StatusPill>
                     </View>
-                    <Text class="text-xs text-muted-foreground tabular-nums">{host.url}</Text>
+                    <Text class="text-xs text-muted-foreground tabular-nums">
+                      {host.url}
+                    </Text>
                   </View>
                   <View class="flex-row items-center gap-1.5">
                     {host.state === "connected" ? (
                       <Button
                         variant="outline"
                         size="sm"
+                        disabled={busy()}
                         onPress={() => void handleDisconnect(host.hostId)}
                       >
                         {t("shell.settings.disconnectAction")}
                       </Button>
                     ) : (
                       <Button
-                        variant="outline"
+                        variant="secondary"
                         size="sm"
+                        disabled={busy()}
                         onPress={() => void handleConnect(host.hostId)}
                       >
                         {t("shell.settings.connectAction")}
                       </Button>
                     )}
                     <Button
-                      variant="destructive"
+                      variant="ghost"
                       size="sm"
+                      disabled={busy()}
                       onPress={() => void handleRemove(host.hostId)}
                     >
                       {t("shell.settings.removeHostAction")}
@@ -274,110 +605,429 @@ export function SettingsPage(): JSX.Element {
               ));
             }}
           </View>
-        </Surface>
+        </View>
+      </SettingsGroupCard>
 
-        <DevicesGovernanceSection />
+      <ConnectedHostsPanel hostId={activeHostId()} />
+      <HubAndTriggersPanel hostId={activeHostId()} />
+    </View>
+  );
 
-        <ConnectedHostsPanel />
+  const renderSidebarPrefsSection = (): JSX.Element => (
+    <SettingsGroupCard title={t("settingsNav.sidebar")}>
+      <SettingsRowItem
+        title={t("shell.sidebar.itemSort")}
+        description={t("settingsSidebar.sortDesc")}
+        divider
+        control={
+          <Select
+            size="sm"
+            presentation="auto"
+            value={sidebarSortMode()}
+            items={[
+              { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
+              { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
+            ]}
+            onChange={({ value }) => {
+              if (value === "lastPrompt" || value === "updatedAt") {
+                setSidebarSortMode(value);
+              }
+            }}
+          />
+        }
+      />
+      <SettingsRowItem
+        title={t("shell.sidebar.showHostBadges")}
+        description={t("settingsSidebar.hostBadgesDesc")}
+        control={
+          <Switch
+            checked={showHostBadges()}
+            onChange={({ checked }) => setShowHostBadges(checked)}
+          />
+        }
+      />
+    </SettingsGroupCard>
+  );
 
-        <HubAndTriggersPanel />
-
-        <ExternalMcpSettingsSection />
-
-        <ProvidersSettingsSection />
-
-        <UsageSettingsSection />
-
-        <NotificationsSettingsSection />
-
-        <SpeechSettingsSection />
-
-        <PluginsSettingsSection
-          initialTab={(() => {
-            const route = currentRoute();
-            return route.kind === "settings" && route.section === "plugins-directory"
-              ? "directory"
-              : "manage";
-          })()}
+  const renderShortcutsSection = (): JSX.Element => (
+    <SettingsGroupCard title={t("settingsNav.shortcuts")}>
+      {[
+        { label: t("shell.menu.commandCenter"), keys: "Ctrl + K" },
+        { label: t("shell.menu.toggleSidebar"), keys: "Ctrl + B" },
+        { label: t("shell.menu.newWorkspace"), keys: "Ctrl + N" },
+        { label: t("shell.menu.splitSidePane"), keys: "Ctrl + \\" },
+        { label: t("shell.menu.settings"), keys: "Ctrl + ," },
+      ].map((row, idx, arr) => (
+        <SettingsRowItem
+          title={row.label}
+          divider={idx < arr.length - 1}
+          control={
+            <Text class="rounded border border-border bg-surface-2 px-2 py-0.5 font-mono text-xs text-muted-foreground">
+              {row.keys}
+            </Text>
+          }
         />
+      ))}
+    </SettingsGroupCard>
+  );
+
+  const renderDaemonSection = (): JSX.Element => {
+    const loadTail = () => {
+      try {
+        const home = localDaemonHome() ?? DesktopDaemon.defaultHome();
+        daemonLogs.set(DesktopDaemon.readLogs(home, 40));
+      } catch {
+        daemonLogs.set([]);
+      }
+    };
+
+    return (
+      <View class="gap-6">
+        <SettingsGroupCard title={t("settingsNav.daemon")}>
+          <SettingsRowItem
+            title={t("settingsDaemon.statusTitle")}
+            description={localDaemonHome() ?? "~/.lyrel"}
+            divider
+            control={
+              <StatusPill
+                size="sm"
+                dot
+                tone={
+                  localDaemonBootstrapPhase() === "ready" || activeHostId()
+                    ? "success"
+                    : "muted"
+                }
+              >
+                {activeHostId()
+                  ? t("shell.sidebar.connected")
+                  : localDaemonBootstrapPhase()}
+              </StatusPill>
+            }
+          />
+          <SettingsRowItem
+            title={t("settingsDaemon.logsTitle")}
+            description={t("settingsDaemon.logsDesc")}
+            control={
+              <Button variant="outline" size="sm" onPress={loadTail}>
+                {t("settingsDaemon.refreshLogs")}
+              </Button>
+            }
+          />
+          {() => {
+            const lines = daemonLogs();
+            if (lines.length === 0) return null;
+            return (
+              <View class="border-t border-border bg-background/60 p-3">
+                <Text class="font-mono text-[11px] text-muted-foreground">
+                  {lines.join("\n")}
+                </Text>
+              </View>
+            );
+          }}
+        </SettingsGroupCard>
 
         <BrowserDataSettingsSection />
+      </View>
+    );
+  };
 
-        {() => {
-          const route = currentRoute();
-          return route.kind === "settings" && route.section === "about" ? null : (
+  const renderSectionContent = (sec: SettingsSectionId): JSX.Element => {
+    switch (sec) {
+      case "general":
+        return renderGeneralSection();
+      case "hosts":
+        return renderHostsSection();
+      case "appearance":
+        return renderAppearanceSection();
+      case "sidebar":
+        return renderSidebarPrefsSection();
+      case "chat":
+        return (
+          <SettingsGroupCard title={t("settingsNav.chatAndPanes")}>
+            <SettingsRowItem
+              title={t("appearance.contentWidthTitle")}
+              description={t("appearance.contentWidthDesc")}
+              control={
+                <View class="flex-row items-center gap-1">
+                  {(["default", "wide", "full"] as ContentWidthPreset[]).map(
+                    (preset) => (
+                      <Button
+                        variant={
+                          contentWidthPreset() === preset ? "secondary" : "ghost"
+                        }
+                        size="sm"
+                        onPress={() => setContentWidthPreset(preset)}
+                      >
+                        {t(
+                          `appearance.width.${preset}` as Parameters<typeof t>[0],
+                        )}
+                      </Button>
+                    ),
+                  )}
+                </View>
+              }
+            />
+          </SettingsGroupCard>
+        );
+      case "shortcuts":
+        return renderShortcutsSection();
+      case "notifications":
+        return <NotificationsSettingsSection />;
+      case "about":
+        return (
+          <View class="gap-6">
             <AboutSettingsSection />
-          );
-        }}
-
-        <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
-          <View class="gap-1">
-            <Text role="header" class="text-sm font-semibold text-foreground">
-              {t("shell.archive.dialogTitle")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              {t("shell.archive.dialogDesc")}
-            </Text>
+            <SettingsGroupCard title={t("shell.settings.galleryHeading")}>
+              <SettingsRowItem
+                title={t("shell.settings.openGallery")}
+                description={t("shell.settings.galleryDesc")}
+                control={
+                  <Button
+                    testID="settings-open-gallery-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={() =>
+                      void commandBus.execute(COMMAND_IDS.navGallery, "button")
+                    }
+                  >
+                    {t("shell.settings.openGallery")}
+                  </Button>
+                }
+              />
+            </SettingsGroupCard>
           </View>
-          <Button
-            testID="settings-open-archived-btn"
-            variant="outline"
-            size="sm"
-            disabled={!activeHostId()}
-            onPress={() => archivedOpen.set(true)}
-          >
-            {t("shell.archive.buttonLabel")}
-          </Button>
-        </Surface>
-
-        <Surface variant="card" class="gap-3 p-4">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("shell.settings.deepLinkHeading")}
-          </Text>
-          <View class="flex-row flex-wrap items-end gap-2">
-            <View class="min-w-60 flex-1">
-              <Field
-                label={t("shell.settings.deepLinkHeading")}
-                error={deepLinkError() ?? undefined}
-              >
-                <Input
-                  testID="settings-deep-link-input"
-                  size="sm"
-                  value={deepLinkInput()}
-                  placeholder={t("shell.settings.deepLinkPlaceholder")}
-                  onChange={({ value }) => deepLinkInput.set(value)}
-                />
-              </Field>
+        );
+      case "providers":
+        return <ProvidersSettingsSection />;
+      case "projects":
+        return (
+          <SettingsGroupCard title={t("settingsNav.projects")}>
+            <View class="gap-2 p-4">
+              {() => {
+                const list = projectsMirror();
+                if (list.length === 0) {
+                  return (
+                    <Text class="text-xs text-muted-foreground">
+                      {t("shell.sidebar.noProject")}
+                    </Text>
+                  );
+                }
+                return list.map((p) => (
+                  <View class="flex-row items-center justify-between gap-2 rounded-lg border border-border px-3 py-2">
+                    <View class="min-w-0 flex-1">
+                      <Text class="text-sm font-medium text-foreground">
+                        {p.customName ?? p.displayName}
+                      </Text>
+                      <Text class="font-mono text-xs text-muted-foreground">
+                        {p.rootPath}
+                      </Text>
+                    </View>
+                  </View>
+                ));
+              }}
             </View>
-            <Button
-              testID="settings-deep-link-open-btn"
-              variant="outline"
-              size="sm"
-              onPress={handleDeepLinkSubmit}
-            >
-              {t("shell.settings.deepLinkOpen")}
-            </Button>
-          </View>
-        </Surface>
+          </SettingsGroupCard>
+        );
+      case "workspaces":
+        return (
+          <SettingsGroupCard title={t("settingsNav.workspaces")}>
+            <SettingsRowItem
+              title={t("shell.archive.dialogTitle")}
+              description={t("shell.archive.dialogDesc")}
+              control={
+                <Button
+                  testID="settings-open-archived-btn"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => archivedOpen.set(true)}
+                >
+                  {t("shell.archive.buttonLabel")}
+                </Button>
+              }
+            />
+          </SettingsGroupCard>
+        );
+      case "speech":
+        return <SpeechSettingsSection />;
+      case "usage":
+        return <UsageSettingsSection />;
+      case "plugins":
+        return <PluginsSettingsSection />;
+      case "devices":
+        return <DevicesGovernanceSection />;
+      case "mcp-server":
+        return <ExternalMcpSettingsSection />;
+      case "daemon":
+        return renderDaemonSection();
+      case "agent-profiles":
+      case "tools":
+      case "terminals":
+        return (
+          <SettingsGroupCard title={renderSectionTitle(sec)}>
+            <View class="p-4">
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsNav.hostSectionReady", {
+                  host: resolvedHost()?.label ?? t("shell.sidebar.disconnected"),
+                })}
+              </Text>
+            </View>
+          </SettingsGroupCard>
+        );
+    }
+  };
 
-        <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
-          <View class="gap-1">
-            <Text role="header" class="text-sm font-semibold text-foreground">
-              {t("shell.settings.galleryHeading")}
-            </Text>
-            <Text class="text-xs text-muted-foreground">
-              {t("shell.settings.galleryDesc")}
-            </Text>
-          </View>
+  return (
+    <View
+      testID="settings-page"
+      class="min-h-0 flex-1 flex-row bg-background text-foreground"
+    >
+      {/* Left Settings Navigation Sidebar (matches Paseo 04-settings.png) */}
+      <View class="min-h-0 w-60 shrink-0 border-r border-sidebar-border bg-sidebar">
+        <WindowDragBar
+          safeLeft
+          class="border-b border-sidebar-border/60 px-2.5"
+        >
           <Button
-            testID="settings-open-gallery-btn"
-            variant="secondary"
+            testID="settings-back-btn"
+            variant="ghost"
             size="sm"
-            onPress={() => void commandBus.execute(COMMAND_IDS.navGallery, "button")}
+            class="justify-start gap-1.5 px-2"
+            onPress={() => navigate(lastNonSettingsRoute())}
           >
-            {t("shell.settings.openGallery")}
+            <View class="flex-row items-center gap-1.5">
+              <Icon name="arrow-left" size="sm" tone="muted-foreground" />
+              <Text class="text-sm font-medium text-foreground">
+                {t("settingsNav.back")}
+              </Text>
+            </View>
           </Button>
-        </Surface>
+        </WindowDragBar>
+
+        <Scroll class="min-h-0 flex-1 px-2 py-3" fadingEdgeLength={12}>
+          <View class="gap-0.5">
+            <Text class="px-2.5 pb-1.5 text-xs font-medium text-muted-foreground">
+              {t("settingsNav.thisDevice")}
+            </Text>
+            {DEVICE_SECTIONS.map((item) => {
+              const selected = () => activeSection() === item.id;
+              return (
+                <Button
+                  testID={`settings-nav-${item.id}`}
+                  variant="ghost"
+                  size="sm"
+                  selected={selected()}
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1.5 ${
+                    selected()
+                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
+                  }`}
+                  onPress={() => selectSection(item.id)}
+                >
+                  <View class="flex-row items-center gap-2.5">
+                    <Icon
+                      name={item.icon}
+                      size="sm"
+                      tone={selected() ? "foreground" : "muted-foreground"}
+                    />
+                    <Text
+                      class={`text-[13px] ${
+                        selected()
+                          ? "font-medium text-sidebar-accent-foreground"
+                          : "text-sidebar-foreground"
+                      }`}
+                    >
+                      {t(item.labelKey as Parameters<typeof t>[0])}
+                    </Text>
+                  </View>
+                </Button>
+              );
+            })}
+
+            <Text class="px-2.5 pt-5 pb-1.5 text-xs font-medium text-muted-foreground">
+              {t("settingsNav.hostGroup")}
+            </Text>
+
+            {/* Active Host Switcher */}
+            {() => {
+              const all = hostsMirror();
+              const cur = resolvedHost();
+              if (all.length === 0) return null;
+              return (
+                <View class="px-1 pb-1">
+                  <Select
+                    testID="settings-host-switcher"
+                    variant="ghost"
+                    size="sm"
+                    presentation="auto"
+                    leadingIcon={
+                      <Icon name="laptop" size="sm" tone="muted-foreground" />
+                    }
+                    value={cur?.hostId ?? null}
+                    accessibilityLabel={t("settingsNav.switchHost")}
+                    items={all.map((h) => ({
+                      value: h.hostId,
+                      title: h.label,
+                    }))}
+                    onChange={({ value }) => {
+                      if (value) selectedHostId.set(value);
+                    }}
+                  />
+                </View>
+              );
+            }}
+
+            {HOST_SECTIONS.map((item) => {
+              const selected = () => activeSection() === item.id;
+              return (
+                <Button
+                  testID={`settings-nav-${item.id}`}
+                  variant="ghost"
+                  size="sm"
+                  selected={selected()}
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1.5 ${
+                    selected()
+                      ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                      : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
+                  }`}
+                  onPress={() => selectSection(item.id)}
+                >
+                  <View class="flex-row items-center gap-2.5">
+                    <Icon
+                      name={item.icon}
+                      size="sm"
+                      tone={selected() ? "foreground" : "muted-foreground"}
+                    />
+                    <Text
+                      class={`text-[13px] ${
+                        selected()
+                          ? "font-medium text-sidebar-accent-foreground"
+                          : "text-sidebar-foreground"
+                      }`}
+                    >
+                      {t(item.labelKey as Parameters<typeof t>[0])}
+                    </Text>
+                  </View>
+                </Button>
+              );
+            })}
+          </View>
+        </Scroll>
+      </View>
+
+      {/* Right Scrollable Settings Content Pane (centered column matching Paseo 04-settings.png) */}
+      <View class="min-h-0 flex-1 bg-background">
+        <WindowDragBar safeRight class="px-4" />
+        <Scroll class="min-h-0 flex-1" fadingEdgeLength={12}>
+          <View class="w-full items-center px-8 pt-2 pb-16">
+            <View class="w-full max-w-[700px] gap-6">
+              <Text role="header" class="text-2xl font-semibold text-foreground">
+                {() => renderSectionTitle(activeSection())}
+              </Text>
+
+              {() => renderSectionContent(activeSection())}
+            </View>
+          </View>
+        </Scroll>
       </View>
 
       <ArchivedWorkspacesDialog
@@ -386,6 +1036,6 @@ export function SettingsPage(): JSX.Element {
         onOpenChange={(open) => archivedOpen.set(open)}
         onRestored={() => void refreshDirectoryMirror()}
       />
-    </Scroll>
+    </View>
   );
 }

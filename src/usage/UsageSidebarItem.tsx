@@ -184,16 +184,16 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               testID={props.testID ?? "usage-sidebar-item"}
               variant="ghost"
               size="sm"
-              class="w-full justify-start px-1.5"
+              class="w-full justify-start px-2"
               accessibilityLabel={t("usage.sidebar.openLabel")}
               onPress={handlePress}
             >
               <View
                 testID="usage-sidebar-empty"
-                class="flex-row items-center gap-1.5"
+                class="flex-row items-center gap-2"
               >
-                <Icon name="sparkles" size="sm" tone="muted-foreground" />
-                <Text class="text-xs font-medium text-foreground">
+                <Icon name="gauge" size="sm" tone="muted-foreground" />
+                <Text class="text-xs font-medium text-muted-foreground">
                   {t("usage.sidebar.emptyLabel")}
                 </Text>
               </View>

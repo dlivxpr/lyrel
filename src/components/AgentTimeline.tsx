@@ -2,11 +2,13 @@ import { cleanup, computed, effect, Image, List, signal, Text, View, type JSX, t
 import { t } from "nsh/i18n";
 import type { PaneFindMatchDto, TimelineItemDto } from "lyrel-native";
 import { commandBus } from "../actions";
+import { contentColumnMaxWidth } from "../store";
 import {
   Badge,
   Button,
   Dialog,
   Empty,
+  Icon,
   IconButton,
   RunningIndicator,
   StatusPill,
@@ -325,16 +327,21 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     entryAccessor: () => TimelineDisplayEntry,
     _index: () => number,
   ): JSX.Element => {
+    const colMax = contentColumnMaxWidth();
     return (
       <View
         testID={`timeline-row-${entryAccessor().id}`}
-        class={`px-3 py-1.5 ${
-          (props.highlightedId && props.highlightedId === entryAccessor().id) ||
-          (findState().activeItemId && findState().activeItemId === entryAccessor().id)
-            ? "rounded-md bg-accent/50"
-            : ""
-        }`}
+        class="w-full items-center px-5 py-1.5"
       >
+        <View
+          class={`w-full ${
+            (props.highlightedId && props.highlightedId === entryAccessor().id) ||
+            (findState().activeItemId && findState().activeItemId === entryAccessor().id)
+              ? "rounded-md bg-accent/50"
+              : ""
+          }`}
+          style={colMax ? { maxWidth: colMax } : undefined}
+        >
         {() => {
           const display = entryAccessor();
 
@@ -426,18 +433,15 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const text = typeof payload.text === "string" ? payload.text : "";
             const steered = Boolean(payload.steered);
             return (
-              <View class="items-end">
-                <Surface
-                  variant="muted"
-                  class="max-w-4/5 gap-1 border border-border bg-secondary px-3 py-2"
-                >
+              <View class="items-end pt-2">
+                <View class="max-w-4/5 gap-1 rounded-2xl rounded-tr-sm bg-surface-2 px-4 py-2.5">
                   {steered ? (
                     <Badge variant="info" size="sm">
                       {t("timeline.steeredBadge")}
                     </Badge>
                   ) : null}
-                  <Text class="text-sm text-secondary-foreground">{text}</Text>
-                </Surface>
+                  <Text class="text-sm leading-relaxed text-foreground">{text}</Text>
+                </View>
               </View>
             );
           }
@@ -448,8 +452,8 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const itemMatches = fs.byItem[entry.id];
             const localCurrent = fs.activeItemId === entry.id ? fs.activeLocalIdx : null;
             return (
-              <View class="items-start gap-1">
-                <View class="w-full rounded-md border border-border/60 bg-card px-3 py-2">
+              <View class="items-start gap-1 py-1">
+                <View class="w-full">
                   {/* Note (NSH 0.11.0): `selectable` is per-block, not cross-block.
                       `searchMatches` skips code blocks, formulas, and images. */}
                   <TextView
@@ -509,24 +513,27 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const text = typeof payload.text === "string" ? payload.text : "";
             const open = isExpanded(entry.id);
             return (
-              <Surface variant="muted" class="gap-1 px-3 py-1.5">
-                <View class="flex-row items-center justify-between gap-2">
-                  <Text class="text-xs font-medium text-muted-foreground">
-                    {t("timeline.reasoningTitle")}
-                  </Text>
-                  <Button
-                    testID={`timeline-reasoning-toggle-${entry.id}`}
-                    variant="ghost"
-                    size="sm"
-                    onPress={() => toggleExpandedWithAnchor(entry.id)}
-                  >
-                    {open ? t("timeline.reasoningHide") : t("timeline.reasoningShow")}
-                  </Button>
-                </View>
+              <View class="gap-1.5 py-0.5">
+                <Button
+                  testID={`timeline-reasoning-toggle-${entry.id}`}
+                  variant="ghost"
+                  size="sm"
+                  class="self-start px-1 py-0.5"
+                  onPress={() => toggleExpandedWithAnchor(entry.id)}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="brain" size="sm" tone="muted-foreground" />
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      {t("timeline.reasoningTitle")}
+                    </Text>
+                  </View>
+                </Button>
                 {open ? (
-                  <Text class="text-xs text-muted-foreground">{text}</Text>
+                  <View class="border-l-2 border-border/70 pl-3">
+                    <Text class="text-xs leading-relaxed text-muted-foreground">{text}</Text>
+                  </View>
                 ) : null}
-              </Surface>
+              </View>
             );
           }
 
@@ -592,6 +599,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             </Surface>
           );
         }}
+        </View>
       </View>
     );
   };

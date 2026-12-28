@@ -148,6 +148,116 @@ impl DesktopDaemon {
         }
     }
 
+    /// Returns the default isolated `$LYREL_HOME` directory (never `~/.paseo`).
+    pub fn default_home() -> Result<String, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Err(feature_unavailable_error(
+                "DesktopDaemon.defaultHome",
+                "local daemon home is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Ok(explicit) = std::env::var("LYREL_HOME") {
+                let trimmed = explicit.trim();
+                if !trimmed.is_empty() {
+                    return Ok(trimmed.to_owned());
+                }
+            }
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .ok_or_else(|| {
+                    coded_error(
+                        CODE_DAEMON_MANAGER_ERROR,
+                        "unable to resolve user home directory for ~/.lyrel",
+                        false,
+                    )
+                })?;
+            Ok(std::path::PathBuf::from(home)
+                .join(".lyrel")
+                .to_string_lossy()
+                .into_owned())
+        }
+    }
+
+    /// Returns the local machine hostname for labeling the auto-connected Local Host.
+    pub fn local_hostname() -> String {
+        #[cfg(target_arch = "wasm32")]
+        {
+            "Local".to_owned()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Local".to_owned())
+        }
+    }
+
+    /// Checks whether the local daemon lock at `home` responds to a live control `status` ping.
+    pub fn is_alive(home: String) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = home;
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(probe) = probe_local_daemon(std::path::Path::new(&home)) else {
+                return false;
+            };
+            if !probe.found {
+                return false;
+            }
+            let Some(endpoint) = probe.owner_endpoint else {
+                return false;
+            };
+            crate::transport::send_local_ipc_json(&endpoint, &serde_json::json!({ "type": "status" }))
+                .is_ok()
+        }
+    }
+
+    /// Returns `true` when running inside an automated test runner or with `LYREL_SKIP_AUTO_DAEMON=1`.
+    pub fn is_test_runner() -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if std::env::var("LYREL_SKIP_AUTO_DAEMON").as_deref() == Ok("1") {
+                return true;
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(stem) = exe.file_stem().and_then(|s| s.to_str())
+            {
+                let lower = stem.to_ascii_lowercase();
+                if lower.contains("test") || lower == "nsh" {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    /// Resolves a runnable local daemon executable (`LYREL_DAEMON_EXE`, `LYREL_SIDECAR_EXE`,
+    /// bundled/adjacent `lyrel`/`lyrel-daemon`, or dev workspace `target/{debug,release}/lyrel-daemon`).
+    pub fn resolve_daemon_executable() -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            None
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            resolve_local_daemon_executable_path()
+                .map(|p| p.to_string_lossy().into_owned())
+        }
+    }
+
     /// Spawns a `desktopManaged: true` daemon process (`shell: false`) and awaits lock readiness.
     pub async fn start_managed(
         config: StartManagedDaemonInputDto,
@@ -165,7 +275,21 @@ impl DesktopDaemon {
             let home = std::path::PathBuf::from(&config.home);
             let existing = probe_local_daemon(&home)?;
             if existing.found {
-                return Ok(existing);
+                let alive = existing
+                    .owner_endpoint
+                    .as_deref()
+                    .is_some_and(|ep| {
+                        crate::transport::send_local_ipc_json(
+                            ep,
+                            &serde_json::json!({ "type": "status" }),
+                        )
+                        .is_ok()
+                    });
+                if alive {
+                    return Ok(existing);
+                }
+                // Stale lock file left behind by an unclean exit: clean it up before respawning.
+                let _ = std::fs::remove_file(home.join("lyrel.pid"));
             }
             let mut cmd = std::process::Command::new(&config.executable);
             cmd.args([
@@ -176,6 +300,12 @@ impl DesktopDaemon {
                 &config.listen,
                 "--desktop-managed",
             ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             cmd.stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
@@ -595,6 +725,79 @@ const TERMINAL_WORKER_RESERVED_SUBDIRS: [&str; 2] = ["records", "sock"];
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const fn sidecar_binary_name() -> &'static str {
     if cfg!(windows) { "lyrel.exe" } else { "lyrel" }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBuf> {
+    let daemon_bin = if cfg!(windows) {
+        "lyrel-daemon.exe"
+    } else {
+        "lyrel-daemon"
+    };
+    let cli_bin = sidecar_binary_name();
+
+    for env_key in ["LYREL_DAEMON_EXE", "LYREL_SIDECAR_EXE"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(cur_exe) = std::env::current_exe()
+        && let Some(parent) = cur_exe.parent()
+    {
+        for bin in [daemon_bin, cli_bin] {
+            for candidate in [
+                parent.join(bin),
+                parent.join("sidecar").join(bin),
+                parent.join("bin").join(bin),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(contents) = parent.parent() {
+            for bin in [daemon_bin, cli_bin] {
+                let c = contents.join("Resources").join(bin);
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        // Walk up to 6 ancestors (covers `.nsh/build/...` dev runners back to workspace root).
+        let mut cursor = Some(parent);
+        for _ in 0..6 {
+            if let Some(dir) = cursor {
+                roots.push(dir.to_path_buf());
+                cursor = dir.parent();
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+
+    for root in roots {
+        for sub in [
+            root.join("target").join("debug").join(daemon_bin),
+            root.join("target").join("release").join(daemon_bin),
+            root.join("target").join("debug").join(cli_bin),
+            root.join("target").join("release").join(cli_bin),
+        ] {
+            if sub.is_file() {
+                return Some(sub);
+            }
+        }
+    }
+    None
 }
 
 /// Extracts a normalized version string (e.g. `"0.1.0"`) from `lyrel --version` output.

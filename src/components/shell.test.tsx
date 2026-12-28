@@ -16,7 +16,7 @@ function isolatedTempHome(prefix: string): string {
   return `${base}${sep}${prefix}-${suffix}`;
 }
 
-test("Desktop shell (windows 1280x800): DockArea split, keep-alive, Zoom, Sidebar toggle & Command Center Escape", async () => {
+test("Desktop shell (windows 1280x800): Paseo split layout, Sidebar toggle & Command Center Escape", async () => {
   const app = await open("../../App.tsx", {
     platform: "windows",
     width: 1280,
@@ -30,29 +30,13 @@ test("Desktop shell (windows 1280x800): DockArea split, keep-alive, Zoom, Sideba
     },
   });
 
-  await app.waitFor("id:app-title-bar");
-  await app.waitFor("id:workspace-dock-area");
+  await app.waitFor("id:app-shell-root");
   await app.waitFor("id:sidebar-panel");
+  await app.waitFor("id:new-workspace-screen");
 
-  // Bump keep-alive state inside overview panel.
-  await app.press("id:panel-state-bump-overview");
-  await app.waitFor("Panel state preserved: 1");
-
-  // Split Side pane via DockArea button (same single command bus / ref path).
-  await app.press("id:workspace-open-side-pane-empty");
-  await app.waitFor("id:dock-panel-side-pane");
-
-  // Overview state survived DockArea split (keyed by panel id).
-  expect(app.texts()).toContain("Panel state preserved: 1");
-
-  // Bump side pane state and Zoom overview group.
-  await app.press("id:panel-state-bump-side-pane");
-  await app.press("id:dock-zoom-overview");
-  await app.waitFor("id:dock-zoomed-badge");
-  await app.press("id:dock-zoom-overview");
-
-  // Toggle sidebar dock closed and back open via keyboard shortcut (`mod+b`).
+  // Toggle sidebar closed and back open via keyboard shortcut (`mod+b`).
   await app.keyboard.press("mod+b");
+  await app.waitFor("id:collapsed-toggle-sidebar-btn");
   await app.keyboard.press("mod+b");
   await app.waitFor("id:sidebar-panel");
 
@@ -135,12 +119,15 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     await app.waitFor(`id:${rowId}-label-shell`);
 
     // Single host visible -> Host badge MUST stay hidden even with global toggle on.
-    expect(app.texts()).not.toContain("Local Lab");
+    expect(app.count(`id:${rowId}-host-badge`)).toBe(0);
+    expect(app.count(`id:${rowId}-host-badge-icon`)).toBe(0);
 
-    // Open the real workspace row into DockArea and verify Workspace overview renders.
+    // Open the real workspace row into WorkspaceScreen and verify header + side pane toggle work.
     await app.press(`id:${rowId}-trigger`);
+    await app.waitFor("id:workspace-header-bar");
     await app.waitFor("Ticket06 Alpha");
-    await app.waitFor("Host: Local Lab");
+    await app.press("id:workspace-toggle-side-pane-btn");
+    await app.waitFor("id:side-pane-header-bar");
 
     await HostRuntime.removeHost(hostId, true);
   } finally {
@@ -154,7 +141,7 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
   }
 });
 
-test("Sidebar header/footer configuration UI toggles & reorders cleanly, and Settings -> Gallery routes work", async () => {
+test("Sidebar Display Preferences popover and 2-Column Settings (Appearance 9 Themes & Back) work", async () => {
   const app = await open("../../App.tsx", {
     platform: "windows",
     width: 1280,
@@ -168,23 +155,26 @@ test("Sidebar header/footer configuration UI toggles & reorders cleanly, and Set
     },
   });
 
-  await app.waitFor("id:sidebar-configure-btn");
-  await app.press("id:sidebar-configure-btn");
-  await app.waitFor("id:sidebar-config-header-search");
+  await app.waitFor("label:Display preferences");
+  await app.press("label:Display preferences");
+  await app.waitFor("id:sidebar-search-input");
+  await app.waitFor("id:sidebar-pref-group-project");
+  await app.waitFor("id:sidebar-sort-select");
 
-  // Toggle sort header slot visibility off.
-  await app.waitFor("id:sidebar-header-slot-sort");
-  await app.press("id:sidebar-config-header-vis-sort");
-  await app.waitUntil(() => !app.texts().includes("Last prompt"));
-
-  // Reorder search header slot down.
-  await app.press("id:sidebar-config-header-down-search");
-
-  // Close popover via Escape, then navigate Settings -> UI Gallery.
+  // Close popover via Escape, then navigate into full-window 2-column Settings.
   await app.keyboard.press("escape");
-  await app.press("id:titlebar-settings-btn");
+  await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-page");
-  await app.waitFor("id:settings-open-gallery-btn");
-  await app.press("id:settings-open-gallery-btn");
-  await app.waitFor("id:gallery-root");
+  await app.waitFor("id:settings-back-btn");
+
+  // Switch to Appearance section and verify all 9 Paseo themes are selectable.
+  await app.press("id:settings-nav-appearance");
+  await app.waitFor("id:settings-theme-card-dark");
+  await app.waitFor("id:settings-theme-card-ghostty");
+  await app.waitFor("id:settings-theme-card-pureBlack");
+  await app.press("id:settings-theme-card-ghostty");
+
+  // Return to workspace shell via Settings back button.
+  await app.press("id:settings-back-btn");
+  await app.waitFor("id:sidebar-panel");
 });

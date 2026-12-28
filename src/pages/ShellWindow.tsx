@@ -40,7 +40,13 @@ import {
   type AppRoute,
   type ExternalProtocolDecision,
 } from "../router";
-import { hydrateShellConfig, saveWindowBounds, setShellStatusBanner } from "../store";
+import {
+  hydrateAppearanceConfig,
+  hydrateShellConfig,
+  saveWindowBounds,
+  setShellStatusBanner,
+} from "../store";
+import { ensureLocalDesktopDaemon } from "../runtime/localDaemonBootstrap";
 import { GalleryPage } from "./GalleryPage";
 import { SettingsPage } from "./SettingsPage";
 
@@ -142,6 +148,7 @@ export function RootShell(): JSX.Element {
 
   // Component body runs once: register shell wiring & clean up on unmount (never inside `effect`).
   void hydrateShellConfig();
+  void hydrateAppearanceConfig();
   const stopCommands = registerShellCommands({
     dockRef: getActiveDockRef,
     openWindowRoute: (route) => openRouteWindow(route),
@@ -200,7 +207,12 @@ export function RootShell(): JSX.Element {
     if (disposed) return;
     notificationService.start();
     void notificationService.hydrate();
-    void hydrateOnboardingOnLaunch();
+    void ensureLocalDesktopDaemon().then((autoReady) => {
+      if (disposed) return;
+      if (!autoReady) {
+        void hydrateOnboardingOnLaunch();
+      }
+    });
   });
 
   // Flush any queued cold-start notification route as soon as Directory initial sync settles.

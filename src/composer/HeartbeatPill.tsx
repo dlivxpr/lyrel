@@ -36,6 +36,8 @@ export interface HeartbeatPillProps {
   onTrigger?: (heartbeatId: string) => Promise<void>;
   /** Refreshes the list when the dialog opens. */
   onRefresh?: () => Promise<void>;
+  /** Hides the trigger pill when there are zero heartbeats (used in compact Paseo composer). */
+  hideWhenEmpty?: boolean;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -168,20 +170,24 @@ export function HeartbeatPill(props: HeartbeatPillProps): JSX.Element {
 
   return (
     <View testID={props.testID ?? "composer-heartbeat-wrap"}>
-      <Button
-        testID="heartbeat-pill-btn"
-        variant="outline"
-        size="sm"
-        disabled={props.disabled}
-        onPress={openDialog}
-      >
-        <View class="flex-row items-center gap-1.5">
-          <Icon name="sparkles" size="sm" tone="primary" />
-          <Text class="text-xs font-medium text-foreground tabular-nums">
-            {() => t("composerTracks.heartbeatPill", { count: props.heartbeats.length })}
-          </Text>
-        </View>
-      </Button>
+      {() =>
+        props.hideWhenEmpty && props.heartbeats.length === 0 ? null : (
+          <Button
+            testID="heartbeat-pill-btn"
+            variant="outline"
+            size="sm"
+            disabled={props.disabled}
+            onPress={openDialog}
+          >
+            <View class="flex-row items-center gap-1.5">
+              <Icon name="sparkles" size="sm" tone="primary" />
+              <Text class="text-xs font-medium text-foreground tabular-nums">
+                {() => t("composerTracks.heartbeatPill", { count: props.heartbeats.length })}
+              </Text>
+            </View>
+          </Button>
+        )
+      }
 
       {/* Gate Dialog existence strictly on `dialogOpen()` so form/input reads never remount it. */}
       {() =>

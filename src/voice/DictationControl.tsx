@@ -38,6 +38,8 @@ export interface DictationControlProps {
   disabled?: boolean;
   /** Initial gesture mode preference (`"toggle"` or `"pushToTalk"`). */
   initialMode?: DictationMode;
+  /** Compact inline Paseo mode: renders only the single Mic icon button until recording/error is active. */
+  compact?: boolean;
   /** Optional override for `platform.desktop` density sizing. */
   forceDesktop?: boolean;
   /** Optional override for system `reduceMotion()`. */
@@ -133,9 +135,9 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
   return (
     <View
       testID={props.testID ?? "dictation-control"}
-      class="w-full min-w-0 flex-col gap-1.5"
+      class={props.compact ? "min-w-0 flex-col gap-1.5" : "w-full min-w-0 flex-col gap-1.5"}
     >
-      {/* Inline toolbar triggers: mic button + dual mode toggle */}
+      {/* Inline toolbar triggers: mic button (+ optional dual mode toggle in non-compact mode) */}
       <View class="flex-row flex-wrap items-center gap-1">
         <Button
           testID="dictation-mic-btn"
@@ -157,11 +159,13 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
           onPressDown={() => controller.handlePressDown()}
           onPressUp={() => controller.handlePressUp()}
           class={
-            isDesktop()
-              ? "min-w-7 px-1.5"
-              : platform.os === "android"
-                ? "min-w-12 px-2.5"
-                : "min-w-11 px-2.5"
+            props.compact
+              ? "size-8 rounded-full px-0"
+              : isDesktop()
+                ? "min-w-7 px-1.5"
+                : platform.os === "android"
+                  ? "min-w-12 px-2.5"
+                  : "min-w-11 px-2.5"
           }
         >
           {() =>
@@ -174,40 +178,44 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                     ? "primary-foreground"
                     : controller.phase() === "error" && controller.permissionDenied()
                       ? "destructive"
-                      : "foreground"
+                      : props.compact
+                        ? "muted-foreground"
+                        : "foreground"
                 }
               />
             )
           }
         </Button>
 
-        <ToggleGroup
-          testID="dictation-mode-toggle"
-          size={controlSize()}
-          value={controller.mode()}
-          onChange={(evt) => {
-            if (evt.value === "toggle" || evt.value === "pushToTalk") {
-              controller.setMode(evt.value);
-            }
-          }}
-        >
-          <Toggle
-            testID="dictation-mode-toggle-btn"
-            value="toggle"
-            accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modeToggle")}`}
-            reducedMotion={props.reducedMotion}
+        {!props.compact ? (
+          <ToggleGroup
+            testID="dictation-mode-toggle"
+            size={controlSize()}
+            value={controller.mode()}
+            onChange={(evt) => {
+              if (evt.value === "toggle" || evt.value === "pushToTalk") {
+                controller.setMode(evt.value);
+              }
+            }}
           >
-            {t("voice.dictation.modeToggle")}
-          </Toggle>
-          <Toggle
-            testID="dictation-mode-ptt-btn"
-            value="pushToTalk"
-            accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modePushToTalk")}`}
-            reducedMotion={props.reducedMotion}
-          >
-            {t("voice.dictation.modePushToTalk")}
-          </Toggle>
-        </ToggleGroup>
+            <Toggle
+              testID="dictation-mode-toggle-btn"
+              value="toggle"
+              accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modeToggle")}`}
+              reducedMotion={props.reducedMotion}
+            >
+              {t("voice.dictation.modeToggle")}
+            </Toggle>
+            <Toggle
+              testID="dictation-mode-ptt-btn"
+              value="pushToTalk"
+              accessibilityLabel={`${t("voice.dictation.modeGroupLabel")}: ${t("voice.dictation.modePushToTalk")}`}
+              reducedMotion={props.reducedMotion}
+            >
+              {t("voice.dictation.modePushToTalk")}
+            </Toggle>
+          </ToggleGroup>
+        ) : null}
       </View>
 
       {/* Active recording / finalizing / permission / error strip */}

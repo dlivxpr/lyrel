@@ -31,4 +31,11 @@ export {
   type SplitColumnWidth,
   type SplitViewProps,
 } from "./SplitView";
+export {
+  ResizablePanel,
+  ResizablePanelGroup,
+  type ResizableGroupProps,
+  type ResizablePaneProps,
+} from "./Resizable";
 export { TitleBar, type TitleBarProps } from "./TitleBar";
+export { WindowDragBar, type WindowDragBarProps } from "./WindowDragBar";

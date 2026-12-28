@@ -122,10 +122,10 @@ test("App.tsx first launch auto-opens Onboarding, skips cleanly, and reopens fro
   await app.press("id:onboarding-wizard-skip-btn");
   await app.waitUntil(() => !app.shows("id:onboarding-wizard-dialog"));
 
-  // Navigate to Settings and reopen Onboarding from About section.
-  await app.press("id:titlebar-settings-btn");
+  // Navigate to Settings -> About and reopen Onboarding.
+  await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-page");
-  await app.scroll("id:settings-page", 4000);
+  await app.press("id:settings-nav-about");
   await app.waitFor("id:settings-about-section-reopen-onboarding-btn");
   await app.press("id:settings-about-section-reopen-onboarding-btn");
   await app.waitFor("id:onboarding-wizard-dialog");

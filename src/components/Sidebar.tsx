@@ -1,56 +1,43 @@
-import { List, signal, Text, View, type JSX } from "nsh";
+import { Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
+import { HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
-import { isMultiWindowSupported } from "../router";
+import { isMultiWindowSupported, navigate } from "../router";
+import { reopenOnboarding } from "../onboarding";
 import {
   getHostBadgeMode,
   hostFilter,
-  moveSidebarFooterItem,
-  moveSidebarHeaderItem,
   resolveHostBadgeMode,
   resolveLabelsForWorkspace,
-  setHostBadgeMode,
   setHostFilter,
   setShowHostBadges,
-  setSidebarFooterItemVisible,
-  setSidebarHeaderItemVisible,
   setSidebarSearch,
   setSidebarSortMode,
-  shiftSidebarFooterItem,
-  shiftSidebarHeaderItem,
   showHostBadges,
-  sidebarFooterItems,
-  sidebarHeaderItems,
   sidebarSearch,
   sidebarSortMode,
   sortWorkspaces,
-  type HostBadgeMode,
-  type SidebarFooterItemId,
-  type SidebarHeaderItemId,
 } from "../store";
 import {
-  Badge,
   Button,
   ContextMenu,
-  Empty,
   Icon,
   IconButton,
   Input,
   LabelChip,
-  ListItem,
+  Menu,
   MenuItem,
   MenuSeparator,
   Popover,
   Select,
   Separator,
   Spinner,
-  StatusPill,
   Switch,
+  WindowDragBar,
 } from "../ui";
 import { UsageSidebarItem } from "../usage";
 import { workspaceServiceHealthSummary } from "../automation/scripts";
 import {
-  activeHostForPlugin,
   dedupedSidebarEntries,
   resolveWorkspaceRowPluginBadge,
   translatePlugin,
@@ -59,7 +46,11 @@ import {
   directoryLoading,
   hostsMirror,
   mergedLabelsMirror,
+  projectsMirror,
+  refreshDirectoryMirror,
+  selectedWorkspaceKey,
   workspacesMirror,
+  type DirectoryProjectView,
   type DirectoryWorkspaceView,
 } from "./directory_state";
 
@@ -72,60 +63,34 @@ export interface SidebarProps {
   onCopyWorkspaceLink?: (ws: DirectoryWorkspaceView) => void;
   /** Called when a user archives a workspace. */
   onArchiveWorkspace?: (ws: DirectoryWorkspaceView) => void;
-  /** Called when a user clicks Add Project / New Workspace. */
-  onNewWorkspace?: () => void;
+  /** Called when a user clicks New Workspace (`+` in header or inside a project group). */
+  onNewWorkspace?: (projectId?: string | null) => void;
   /** Called when a user clicks Add Project. */
   onAddProject?: () => void;
-  /** Called when a user opens the Archived Workspaces & Recovery dialog. */
+  /** Called when a user opens the Archived Workspaces dialog. */
   onOpenArchived?: () => void;
+  /** Called when a user toggles the sidebar closed. */
+  onToggleSidebar?: () => void;
+  /** Whether the sidebar occupies the top-left window corner (adds macOS traffic light inset). */
+  safeLeft?: boolean;
 }
 
-function headerSlotLabel(id: SidebarHeaderItemId): string {
-  switch (id) {
-    case "search":
-      return t("shell.sidebar.itemSearch");
-    case "newWorkspace":
-      return t("shell.sidebar.itemNewWorkspace");
-    case "hostFilter":
-      return t("shell.sidebar.itemHostFilter");
-    case "sort":
-      return t("shell.sidebar.itemSort");
-  }
-}
+const NO_PROJECT_GROUP_ID = "__no_project__";
 
-function footerSlotLabel(id: SidebarFooterItemId): string {
-  switch (id) {
-    case "usage":
-      return t("usage.sidebar.title");
-    case "settings":
-      return t("shell.sidebar.itemSettings");
-    case "gallery":
-      return t("shell.sidebar.itemGallery");
-    case "connectionStatus":
-      return t("shell.sidebar.itemConnectionStatus");
-  }
-}
-
-function isHeaderDragPayload(val: unknown): val is { slot: "header"; id: SidebarHeaderItemId } {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    "slot" in val &&
-    (val as { slot?: unknown }).slot === "header" &&
-    "id" in val &&
-    typeof (val as { id?: unknown }).id === "string"
-  );
-}
-
-function isFooterDragPayload(val: unknown): val is { slot: "footer"; id: SidebarFooterItemId } {
-  return (
-    typeof val === "object" &&
-    val !== null &&
-    "slot" in val &&
-    (val as { slot?: unknown }).slot === "footer" &&
-    "id" in val &&
-    typeof (val as { id?: unknown }).id === "string"
-  );
+function formatRelativeTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  if (days < 30) return `${days}d`;
+  const months = Math.floor(days / 30);
+  return `${months}mo`;
 }
 
 /** Single-slot **Service** health indicator rendered on each Sidebar **Workspace** row. */
@@ -164,7 +129,7 @@ export function WorkspaceServiceSlot(props: {
           <View
             testID={`${props.rowId}-service-slot`}
             accessibilityLabel={ariaLabel}
-            class="size-4 items-center justify-center"
+            class="size-3 shrink-0 items-center justify-center"
           >
             {effective === "unhealthy" ? (
               <Icon
@@ -178,10 +143,10 @@ export function WorkspaceServiceSlot(props: {
               <View
                 class={
                   effective === "healthy"
-                    ? "size-2 rounded-full bg-success"
+                    ? "size-1.5 rounded-full bg-status-dot-success"
                     : effective === "pending"
-                      ? "size-2 rounded-full bg-warning"
-                      : "size-2 rounded-full border border-border bg-muted"
+                      ? "size-1.5 rounded-full bg-status-dot-warning"
+                      : "size-1.5 rounded-full bg-muted-foreground/45"
                 }
               />
             )}
@@ -193,16 +158,21 @@ export function WorkspaceServiceSlot(props: {
 }
 
 /**
- * Configurable cross-platform Sidebar wired to real `HostRuntime` / `HostApi`
- * read-only mirror state. Implements:
- * - Header/Footer drag reorder (`dragValue`/`onDrop`) & visibility toggles
- * - 3-way **Host badge** gate (`multipleHostsVisible && globalShowHost && perHostBadgeMode !== "hidden"`)
- * - Single **Service** health slot placeholder per workspace row
- * - **Last prompt** sorting (`lastUserMessageAt` desc, fallback `updatedAt`)
- * - Independent per-Host label color resolution via `mergedWorkspaceLabels()`
+ * Paseo-aligned full-height Left Sidebar:
+ * - Top 40px draggable bar: `[PanelLeft]` left, `[Search]` + `[Plus]` right
+ * - `工作区` section header + `[SlidersHorizontal]` Display Preferences popover
+ * - Collapsible Project groups (`无项目` + user projects with `+` quick create)
+ * - Clean single-line Workspace rows (status dot + title + relative timestamp)
+ * - Pinned footer: `UsageSidebarItem` (`使用情况`) + compact icon strip
+ *   (`[FolderPlus]`, `[Server]`, `[CalendarClock]`, `[Archive]` ... `[HelpCircle]`, `[Settings]`)
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
-  const configOpen = signal(false);
+  const displayPrefsOpen = signal(false);
+  const hostsPopoverOpen = signal(false);
+  const groupByProject = signal(true);
+  const collapsedGroups = signal<Record<string, boolean>>({});
+  const connectingHostId = signal<string | null>(null);
+
   const hosts = () => hostsMirror();
   const visibleHosts = () => {
     const filter = hostFilter();
@@ -226,641 +196,658 @@ export function Sidebar(props: SidebarProps): JSX.Element {
     return sortWorkspaces(raw, sidebarSortMode());
   };
 
-  const connectedCount = () =>
-    hosts().filter((h) => h.state === "connected").length;
-
-  const renderHeaderSlot = (id: SidebarHeaderItemId): JSX.Element => {
-    switch (id) {
-      case "search":
-        return (
-          <Input
-            testID="sidebar-search-input"
-            size="sm"
-            value={sidebarSearch()}
-            placeholder={t("shell.sidebar.searchPlaceholder")}
-            accessibilityLabel={t("shell.sidebar.searchPlaceholder")}
-            onChange={({ value }) => setSidebarSearch(value)}
-          />
-        );
-      case "newWorkspace":
-        return (
-          <Button
-            testID="sidebar-new-workspace-btn"
-            variant="primary"
-            size="sm"
-            onPress={() => {
-              if (props.onNewWorkspace) {
-                props.onNewWorkspace();
-              } else {
-                void commandBus.execute(COMMAND_IDS.workspaceNew, "button");
-              }
-            }}
-          >
-            {t("shell.sidebar.newWorkspace")}
-          </Button>
-        );
-      case "hostFilter": {
-        const options = () => [
-          { value: "__all__", title: t("shell.sidebar.hostFilterAll") },
-          ...hosts().map((h) => ({ value: h.hostId, title: h.label })),
-        ];
-        return (
-          <Select
-            testID="sidebar-host-filter"
-            size="sm"
-            value={hostFilter() ?? "__all__"}
-            items={options()}
-            accessibilityLabel={t("shell.sidebar.hostFilterLabel")}
-            onChange={({ value }) =>
-              setHostFilter(!value || value === "__all__" ? null : value)
-            }
-          />
-        );
-      }
-      case "sort":
-        return (
-          <Select
-            testID="sidebar-sort-select"
-            size="sm"
-            value={sidebarSortMode()}
-            accessibilityLabel={t("shell.sidebar.sortLabel")}
-            items={[
-              { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
-              { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
-            ]}
-            onChange={({ value }) => {
-              if (value === "lastPrompt" || value === "updatedAt") {
-                setSidebarSortMode(value);
-              }
-            }}
-          />
-        );
-    }
+  const toggleGroupCollapsed = (groupId: string) => {
+    collapsedGroups.update((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
   };
 
-  const renderFooterSlot = (id: SidebarFooterItemId): JSX.Element => {
-    switch (id) {
-      case "usage":
-        return <UsageSidebarItem />;
-      case "settings":
-        return (
-          <Button
-            testID="sidebar-footer-settings"
-            variant="ghost"
-            size="sm"
-            class="justify-start"
-            onPress={() => void commandBus.execute(COMMAND_IDS.navSettings, "button")}
-          >
-            <View class="flex-row items-center gap-1.5">
-              <Icon name="settings" size="sm" tone="muted-foreground" />
-              <Text class="text-xs font-medium text-foreground">
-                {t("shell.sidebar.itemSettings")}
-              </Text>
-            </View>
-          </Button>
-        );
-      case "gallery":
-        return (
-          <Button
-            testID="sidebar-footer-gallery"
-            variant="ghost"
-            size="sm"
-            class="justify-start"
-            onPress={() => void commandBus.execute(COMMAND_IDS.navGallery, "button")}
-          >
-            <View class="flex-row items-center gap-1.5">
-              <Icon name="sparkles" size="sm" tone="muted-foreground" />
-              <Text class="text-xs font-medium text-foreground">
-                {t("shell.sidebar.itemGallery")}
-              </Text>
-            </View>
-          </Button>
-        );
-      case "connectionStatus":
-        return (
-          <View
-            testID="sidebar-footer-status"
-            class="flex-row items-center justify-between gap-2 px-1 py-0.5"
-          >
-            <StatusPill
-              size="sm"
-              dot
-              tone={connectedCount() > 0 ? "success" : "muted"}
-            >
-              {connectedCount() > 0
-                ? t("shell.sidebar.connected")
-                : t("shell.sidebar.disconnected")}
-            </StatusPill>
-            <Text class="text-xs text-muted-foreground tabular-nums">
-              {`${connectedCount()}/${hosts().length}`}
-            </Text>
-          </View>
-        );
-    }
-  };
-
-  const renderConfigurePopover = (): JSX.Element => (
-    <Popover
-      testID="sidebar-config-popover"
-      open={configOpen()}
-      placement="bottom"
-      align="end"
-      onOpenChange={({ open }) => configOpen.set(open)}
-      trigger={
-        <Button
-          testID="sidebar-configure-btn"
-          size="sm"
-          variant="ghost"
-          hasPopup
-          expanded={configOpen()}
-          accessibilityLabel={t("shell.sidebar.configure")}
-        >
-          <Icon name="settings" size="sm" tone="muted-foreground" />
-        </Button>
-      }
-    >
-      <View class="w-64 gap-3 p-2">
-        <Text class="text-xs font-semibold text-foreground">
-          {t("shell.sidebar.configure")}
-        </Text>
-
-        <View class="gap-1.5">
-          <Switch
-            testID="sidebar-global-host-badge-switch"
-            size="sm"
-            checked={showHostBadges()}
-            onChange={({ checked }) => setShowHostBadges(checked)}
-          >
-            {t("shell.sidebar.hostBadgeGlobal")}
-          </Switch>
-          {() =>
-            hosts().map((host) => (
-              <View class="flex-row items-center justify-between gap-2">
-                <Text class="min-w-0 flex-1 text-xs text-muted-foreground">
-                  {host.label}
-                </Text>
-                <Select
-                  testID={`sidebar-host-badge-mode-${host.hostId}`}
-                  size="sm"
-                  value={getHostBadgeMode(host.hostId)}
-                  accessibilityLabel={`${host.label} ${t("shell.sidebar.hostBadgeMode")}`}
-                  items={[
-                    { value: "name", title: t("shell.sidebar.hostBadgeName") },
-                    { value: "icon", title: t("shell.sidebar.hostBadgeIcon") },
-                    { value: "hidden", title: t("shell.sidebar.hostBadgeHidden") },
-                  ]}
-                  onChange={({ value }) => {
-                    if (value === "name" || value === "icon" || value === "hidden") {
-                      setHostBadgeMode(host.hostId, value as HostBadgeMode);
-                    }
-                  }}
-                />
-              </View>
-            ))
-          }
-        </View>
-
-        <Separator />
-
-        <View class="gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">
-            {t("shell.sidebar.headerSection")}
-          </Text>
-          {() =>
-            sidebarHeaderItems().map((item, idx) => (
-              <View
-                testID={`sidebar-config-header-${item.id}`}
-                dragValue={{ slot: "header", id: item.id }}
-                canDrop={isHeaderDragPayload}
-                onDrop={({ value }) => {
-                  if (isHeaderDragPayload(value)) {
-                    moveSidebarHeaderItem(value.id, item.id);
-                  }
-                }}
-                class="flex-row items-center justify-between gap-1 rounded-(--radius) border border-border bg-card px-2 py-1"
-              >
-                <Text class="flex-1 text-xs text-foreground">{headerSlotLabel(item.id)}</Text>
-                <IconButton
-                  testID={`sidebar-config-header-up-${item.id}`}
-                  icon="arrow-up"
-                  size="sm"
-                  variant="ghost"
-                  disabled={idx === 0}
-                  accessibilityLabel={`${headerSlotLabel(item.id)} ${t("shell.sidebar.moveUp")}`}
-                  onPress={() => shiftSidebarHeaderItem(item.id, -1)}
-                />
-                <IconButton
-                  testID={`sidebar-config-header-down-${item.id}`}
-                  icon="arrow-down"
-                  size="sm"
-                  variant="ghost"
-                  disabled={idx === sidebarHeaderItems().length - 1}
-                  accessibilityLabel={`${headerSlotLabel(item.id)} ${t("shell.sidebar.moveDown")}`}
-                  onPress={() => shiftSidebarHeaderItem(item.id, 1)}
-                />
-                <IconButton
-                  testID={`sidebar-config-header-vis-${item.id}`}
-                  icon={item.visible ? "eye" : "eye-off"}
-                  size="sm"
-                  variant="ghost"
-                  accessibilityLabel={`${headerSlotLabel(item.id)} ${item.visible ? t("shell.sidebar.hideItem") : t("shell.sidebar.showItem")}`}
-                  onPress={() => setSidebarHeaderItemVisible(item.id, !item.visible)}
-                />
-              </View>
-            ))
-          }
-        </View>
-
-        <View class="gap-1">
-          <Text class="text-xs font-medium text-muted-foreground">
-            {t("shell.sidebar.footerSection")}
-          </Text>
-          {() =>
-            sidebarFooterItems().map((item, idx) => (
-              <View
-                testID={`sidebar-config-footer-${item.id}`}
-                dragValue={{ slot: "footer", id: item.id }}
-                canDrop={isFooterDragPayload}
-                onDrop={({ value }) => {
-                  if (isFooterDragPayload(value)) {
-                    moveSidebarFooterItem(value.id, item.id);
-                  }
-                }}
-                class="flex-row items-center justify-between gap-1 rounded-(--radius) border border-border bg-card px-2 py-1"
-              >
-                <Text class="flex-1 text-xs text-foreground">{footerSlotLabel(item.id)}</Text>
-                <IconButton
-                  testID={`sidebar-config-footer-up-${item.id}`}
-                  icon="arrow-up"
-                  size="sm"
-                  variant="ghost"
-                  disabled={idx === 0}
-                  accessibilityLabel={`${footerSlotLabel(item.id)} ${t("shell.sidebar.moveUp")}`}
-                  onPress={() => shiftSidebarFooterItem(item.id, -1)}
-                />
-                <IconButton
-                  testID={`sidebar-config-footer-down-${item.id}`}
-                  icon="arrow-down"
-                  size="sm"
-                  variant="ghost"
-                  disabled={idx === sidebarFooterItems().length - 1}
-                  accessibilityLabel={`${footerSlotLabel(item.id)} ${t("shell.sidebar.moveDown")}`}
-                  onPress={() => shiftSidebarFooterItem(item.id, 1)}
-                />
-                <IconButton
-                  testID={`sidebar-config-footer-vis-${item.id}`}
-                  icon={item.visible ? "eye" : "eye-off"}
-                  size="sm"
-                  variant="ghost"
-                  accessibilityLabel={`${footerSlotLabel(item.id)} ${item.visible ? t("shell.sidebar.hideItem") : t("shell.sidebar.showItem")}`}
-                  onPress={() => setSidebarFooterItemVisible(item.id, !item.visible)}
-                />
-              </View>
-            ))
-          }
-        </View>
-      </View>
-    </Popover>
-  );
-
-  const renderWorkspaceRow = (ws: () => DirectoryWorkspaceView): JSX.Element => {
-    const badgeMode = () =>
-      resolveHostBadgeMode(
-        visibleHostCount(),
-        showHostBadges(),
-        getHostBadgeMode(ws().hostId),
-      );
-    const resolvedLabels = () =>
-      resolveLabelsForWorkspace(
-        ws().hostId,
-        ws().labels,
-        mergedLabelsMirror(),
-      );
-    const title = () => ws().title ?? ws().displayName;
-    const rowId = () => `sidebar-ws-${ws().hostId}-${ws().workspaceId}`;
+  const renderWorkspaceRow = (ws: DirectoryWorkspaceView): JSX.Element => {
+    const rowId = `sidebar-ws-${ws.hostId}-${ws.workspaceId}`;
+    const wsKey = `${ws.hostId}:${ws.workspaceId}`;
+    const selected = selectedWorkspaceKey() === wsKey;
+    const badgeMode = resolveHostBadgeMode(
+      visibleHostCount(),
+      showHostBadges(),
+      getHostBadgeMode(ws.hostId),
+    );
+    const resolvedLabels = resolveLabelsForWorkspace(
+      ws.hostId,
+      ws.labels,
+      mergedLabelsMirror(),
+    );
+    const pluginBadge = resolveWorkspaceRowPluginBadge({
+      hostId: ws.hostId,
+      workspaceId: ws.workspaceId,
+      cwd: ws.cwd,
+      labels: ws.labels,
+    });
+    const timeText = formatRelativeTime(ws.lastUserMessageAt ?? ws.updatedAt);
 
     return (
       <ContextMenu
-        testID={`${rowId()}-menu`}
         trigger={
-          <View class="px-1.5 py-0.5">
-            <ListItem
-              testID={rowId()}
-              title={title()}
-              description={ws().cwd}
-              leading={
-                <WorkspaceServiceSlot
-                  rowId={rowId()}
-                  hostId={ws().hostId}
-                  workspaceId={ws().workspaceId}
-                  fallbackHealth={ws().serviceHealth}
-                />
-              }
-              trailing={
-                <View class="flex-row items-center gap-1">
-                  {() => {
-                    const pluginBadge = resolveWorkspaceRowPluginBadge({
-                      hostId: ws().hostId,
-                      workspaceId: ws().workspaceId,
-                      cwd: ws().cwd,
-                      labels: ws().labels,
-                    });
-                    if (!pluginBadge) return null;
-                    return (
-                      <Badge
-                        testID={`${rowId()}-plugin-badge`}
-                        variant={
-                          pluginBadge.tone === "destructive"
-                            ? "destructive"
-                            : pluginBadge.tone === "muted"
-                              ? "outline"
-                              : "secondary"
-                        }
-                        size="sm"
-                      >
-                        {pluginBadge.label}
-                      </Badge>
-                    );
-                  }}
-                  {() =>
-                    ws().subagentCount && ws().subagentCount! > 0 ? (
-                      <Badge
-                        testID={`${rowId()}-subagent-count`}
-                        variant="secondary"
-                        size="sm"
-                      >
-                        {t("hosts.subagentCount", { count: ws().subagentCount! })}
-                      </Badge>
-                    ) : null
-                  }
-                  {() =>
-                    badgeMode() === "name" ? (
-                      <Badge testID={`${rowId()}-host-badge`} variant="outline" size="sm">
-                        {ws().hostLabel}
-                      </Badge>
-                    ) : badgeMode() === "icon" ? (
-                      <View
-                        testID={`${rowId()}-host-badge-icon`}
-                        accessibilityLabel={ws().hostLabel}
-                        class="size-5 items-center justify-center rounded-(--radius) border border-border bg-muted"
-                      >
-                        <Icon name="globe" size="sm" tone="muted-foreground" />
-                      </View>
-                    ) : null
-                  }
+          <Button
+            testID={`${rowId}-trigger`}
+            variant="ghost"
+            size="sm"
+            selected={selected}
+            class={`min-h-8 w-full justify-start rounded-md px-2 py-1 ${
+              selected
+                ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55 hover:text-sidebar-accent-foreground"
+            }`}
+            accessibilityLabel={ws.title ?? ws.displayName}
+            onPress={() => props.onOpenWorkspace(ws)}
+          >
+            <View testID={rowId} class="min-w-0 flex-1 flex-row items-center gap-2">
+              <WorkspaceServiceSlot
+                rowId={rowId}
+                hostId={ws.hostId}
+                workspaceId={ws.workspaceId}
+                fallbackHealth={ws.serviceHealth}
+              />
+
+              <View class="min-w-0 flex-1 gap-0.5">
+                <View class="min-w-0 flex-row items-center gap-1.5">
+                  <Text
+                    class={`min-w-0 flex-1 truncate text-[13px] ${
+                      selected
+                        ? "font-medium text-sidebar-accent-foreground"
+                        : "text-sidebar-foreground"
+                    }`}
+                  >
+                    {ws.title ?? ws.displayName}
+                  </Text>
+                  {badgeMode === "name" ? (
+                    <Text
+                      testID={`${rowId}-host-badge`}
+                      class="shrink-0 rounded bg-sidebar-accent px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+                    >
+                      {ws.hostLabel}
+                    </Text>
+                  ) : badgeMode === "icon" ? (
+                    <View
+                      testID={`${rowId}-host-badge-icon`}
+                      accessibilityLabel={ws.hostLabel}
+                    >
+                      <Icon name="laptop" size="sm" tone="muted-foreground" />
+                    </View>
+                  ) : null}
+                  {pluginBadge ? (
+                    <Text
+                      testID={`${rowId}-plugin-badge`}
+                      class="shrink-0 rounded bg-sidebar-accent px-1 py-0.5 text-[10px] text-muted-foreground"
+                    >
+                      {pluginBadge.label}
+                    </Text>
+                  ) : null}
                 </View>
-              }
-              onPress={() => props.onOpenWorkspace(ws())}
-            />
-            {() =>
-              resolvedLabels().length > 0 ? (
-                <View class="flex-row flex-wrap gap-1 px-8 pb-1">
-                  {resolvedLabels().map((lbl) => (
-                    <LabelChip
-                      testID={`${rowId()}-label-${lbl.name}`}
-                      name={lbl.name}
-                      color={lbl.color}
-                      hostId={lbl.hostId}
-                    />
-                  ))}
-                </View>
-              ) : null
-            }
-          </View>
+
+                {resolvedLabels.length > 0 ? (
+                  <View class="flex-row flex-wrap items-center gap-1 pt-0.5">
+                    {resolvedLabels.map((lbl) => (
+                      <LabelChip
+                        testID={`${rowId}-label-${lbl.name}`}
+                        name={lbl.name}
+                        color={lbl.color}
+                      />
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+
+              {timeText ? (
+                <Text class="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  {timeText}
+                </Text>
+              ) : null}
+            </View>
+          </Button>
         }
       >
-        <MenuItem
-          icon="folder"
-          onSelect={() => {
-            props.onOpenWorkspace(ws());
-          }}
-        >
-          {t("shell.sidebar.contextOpen")}
+        <MenuItem onSelect={() => props.onOpenWorkspace(ws)}>
+          {t("shell.sidebar.openWorkspace")}
         </MenuItem>
-        {isMultiWindowSupported() ? (
-          <MenuItem
-            icon="external-link"
-            onSelect={() => {
-              const current = ws();
-              if (props.onOpenWorkspaceInNewWindow) {
-                props.onOpenWorkspaceInNewWindow(current);
-              } else {
-                void commandBus.execute(COMMAND_IDS.windowOpenRoute, "contextMenu", {
-                  kind: "workspace",
-                  hostId: current.hostId,
-                  workspaceId: current.workspaceId,
-                });
-              }
-            }}
-          >
-            {t("shell.sidebar.contextOpenNewWindow")}
+        {isMultiWindowSupported() && props.onOpenWorkspaceInNewWindow ? (
+          <MenuItem onSelect={() => props.onOpenWorkspaceInNewWindow?.(ws)}>
+            {t("shell.workspaceView.openNewWindow")}
           </MenuItem>
         ) : null}
-        <MenuItem
-          icon="copy"
-          onSelect={() => {
-            props.onCopyWorkspaceLink?.(ws());
-          }}
-        >
-          {t("shell.sidebar.contextCopyLink")}
-        </MenuItem>
-        <MenuSeparator />
-        <MenuItem
-          destructive
-          icon="trash"
-          onSelect={() => {
-            props.onArchiveWorkspace?.(ws());
-          }}
-        >
-          {t("shell.sidebar.contextArchive")}
-        </MenuItem>
+        {props.onCopyWorkspaceLink ? (
+          <MenuItem onSelect={() => props.onCopyWorkspaceLink?.(ws)}>
+            {t("shell.workspaceView.copyDeepLink")}
+          </MenuItem>
+        ) : null}
+        {props.onArchiveWorkspace ? (
+          <>
+            <MenuSeparator />
+            <MenuItem
+              destructive
+              onSelect={() => props.onArchiveWorkspace?.(ws)}
+            >
+              {t("shell.sidebar.contextArchive")}
+            </MenuItem>
+          </>
+        ) : null}
       </ContextMenu>
     );
   };
 
-  const renderSidebarPluginSlot = (
-    slot: "header" | "view" | "footer",
-    testID: string,
-    containerClass: string,
-  ): JSX.Element => (
-    <>
-      {() => {
-        const entries = dedupedSidebarEntries(slot);
-        if (entries.length === 0) return null;
-        const rendered = entries
-          .map((entry) => {
-            try {
-              return entry.contribution.render({
-                pluginId: entry.pluginId,
-                hostIds: entry.hostIds,
-                activeHostId: activeHostForPlugin(entry.pluginId),
-                t: (k, p) => translatePlugin(entry.pluginId, k, p),
-              });
-            } catch {
-              // Isolate throwing plugin sidebar contributions so Sidebar stays healthy.
-              return null;
+  const renderProjectGroup = (
+    groupId: string,
+    title: string,
+    isNoProject: boolean,
+    projectId: string | null,
+    rows: readonly DirectoryWorkspaceView[],
+  ): JSX.Element => {
+    const collapsed = Boolean(collapsedGroups()[groupId]);
+    return (
+      <View testID={`sidebar-group-${groupId}`} class="gap-0.5 pb-1.5">
+        <View class="flex-row items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-sidebar-accent/40">
+          <Button
+            testID={`sidebar-group-toggle-${groupId}`}
+            variant="ghost"
+            size="sm"
+            class="min-h-6 flex-1 justify-start gap-1.5 px-1 py-0.5"
+            accessibilityLabel={title}
+            onPress={() => toggleGroupCollapsed(groupId)}
+          >
+            <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+              <Icon
+                name={isNoProject ? "folder-dashed" : "folder"}
+                size="sm"
+                tone="muted-foreground"
+              />
+              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                {title}
+              </Text>
+            </View>
+          </Button>
+          <View class="flex-row items-center gap-0.5">
+            <IconButton
+              testID={`sidebar-group-new-${groupId}`}
+              icon="plus"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={`${t("shell.sidebar.itemNewWorkspace")} ${title}`}
+              onPress={() => props.onNewWorkspace?.(projectId)}
+            />
+            <IconButton
+              icon={collapsed ? "chevron-right" : "chevron-down"}
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={title}
+              onPress={() => toggleGroupCollapsed(groupId)}
+            />
+          </View>
+        </View>
+
+        {!collapsed ? (
+          <View class="gap-0.5 pl-1">
+            {rows.map((ws) => renderWorkspaceRow(ws))}
+          </View>
+        ) : null}
+      </View>
+    );
+  };
+
+  const handleToggleHostConnect = async (hostId: string, isConnected: boolean) => {
+    connectingHostId.set(hostId);
+    try {
+      if (isConnected) {
+        await HostRuntime.disconnect(hostId);
+      } else {
+        await HostRuntime.connect(hostId);
+      }
+      await refreshDirectoryMirror();
+    } catch {
+      // Errors surface in Hosts settings.
+    } finally {
+      connectingHostId.set(null);
+    }
+  };
+
+  return (
+    <View
+      testID="sidebar-panel"
+      class="min-h-0 flex-1 bg-sidebar text-sidebar-foreground"
+    >
+      {/* Top 40px bar: [PanelLeft] left, [Search] + [Plus] right */}
+      <WindowDragBar
+        testID="sidebar-top-bar"
+        safeLeft={props.safeLeft}
+        minPaddingLeft={10}
+        minPaddingRight={10}
+        class="justify-between"
+      >
+        <IconButton
+          testID="sidebar-toggle-btn"
+          icon="panel-left"
+          size="sm"
+          variant="ghost"
+          accessibilityLabel={t("shell.titleBar.toggleSidebar")}
+          onPress={() => {
+            if (props.onToggleSidebar) {
+              props.onToggleSidebar();
+            } else {
+              void commandBus.execute(COMMAND_IDS.sidebarToggle, "button");
             }
-          })
-          .filter((node): node is JSX.Element => node !== null && node !== undefined);
-        if (rendered.length === 0) return null;
+          }}
+        />
+        <View class="flex-row items-center gap-0.5">
+          <IconButton
+            testID="sidebar-search-btn"
+            icon="search"
+            size="sm"
+            variant="ghost"
+            accessibilityLabel={t("shell.titleBar.commandCenter")}
+            onPress={() =>
+              void commandBus.execute(COMMAND_IDS.commandCenterOpen, "button")
+            }
+          />
+          <IconButton
+            testID="sidebar-new-workspace-btn"
+            icon="plus"
+            size="sm"
+            variant="ghost"
+            accessibilityLabel={t("shell.sidebar.itemNewWorkspace")}
+            onPress={() => props.onNewWorkspace?.(null)}
+          />
+        </View>
+      </WindowDragBar>
+
+      {/* Workspaces section header + Display Preferences popover */}
+      <View class="flex-row items-center justify-between px-3 pt-2 pb-1">
+        <View class="flex-row items-center gap-1.5">
+          <Text role="header" class="text-xs font-medium text-muted-foreground">
+            {t("shell.sidebar.title")}
+          </Text>
+          {() => (directoryLoading() ? <Spinner size="sm" /> : null)}
+        </View>
+
+        <Popover
+          testID="sidebar-configure-btn"
+          open={displayPrefsOpen()}
+          onOpenChange={({ open }) => displayPrefsOpen.set(open)}
+          placement="bottom"
+          align="start"
+          trigger={
+            <View
+              accessibilityLabel={t("shell.sidebar.displayPrefs")}
+              class={`size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${
+                displayPrefsOpen() ? "bg-sidebar-accent" : ""
+              }`}
+            >
+              <Icon name="sliders-horizontal" size="sm" tone="muted-foreground" />
+            </View>
+          }
+        >
+          <View class="w-64 gap-3 p-1">
+            <Text role="header" class="text-xs font-semibold text-foreground">
+              {t("shell.sidebar.displayPrefs")}
+            </Text>
+
+            <Input
+              testID="sidebar-search-input"
+              size="sm"
+              value={sidebarSearch()}
+              placeholder={t("shell.sidebar.searchPlaceholder")}
+              accessibilityLabel={t("shell.sidebar.searchPlaceholder")}
+              onChange={({ value }) => setSidebarSearch(value)}
+            />
+
+            <View class="flex-row items-center justify-between gap-2">
+              <Text class="text-xs text-foreground">
+                {t("shell.sidebar.groupByProject")}
+              </Text>
+              <Switch
+                testID="sidebar-pref-group-project"
+                checked={groupByProject()}
+                accessibilityLabel={t("shell.sidebar.groupByProject")}
+                onChange={({ checked }) => groupByProject.set(checked)}
+              />
+            </View>
+
+            <View class="gap-1">
+              <Text class="text-xs text-muted-foreground">
+                {t("shell.sidebar.itemSort")}
+              </Text>
+              <Select
+                testID="sidebar-sort-select"
+                size="sm"
+                presentation="auto"
+                value={sidebarSortMode()}
+                accessibilityLabel={t("shell.sidebar.itemSort")}
+                items={[
+                  { value: "lastPrompt", title: t("shell.sidebar.sortLastPrompt") },
+                  { value: "updatedAt", title: t("shell.sidebar.sortUpdated") },
+                ]}
+                onChange={({ value }) => {
+                  if (value === "lastPrompt" || value === "updatedAt") {
+                    setSidebarSortMode(value);
+                  }
+                }}
+              />
+            </View>
+
+            {() => {
+              const allHosts = hosts();
+              if (allHosts.length <= 1) return null;
+              return (
+                <>
+                  <View class="gap-1">
+                    <Text class="text-xs text-muted-foreground">
+                      {t("shell.sidebar.itemHostFilter")}
+                    </Text>
+                    <Select
+                      testID="sidebar-host-filter-select"
+                      size="sm"
+                      presentation="auto"
+                      value={hostFilter() ?? "__all__"}
+                      accessibilityLabel={t("shell.sidebar.itemHostFilter")}
+                      items={[
+                        { value: "__all__", title: t("shell.sidebar.allHosts") },
+                        ...allHosts.map((h) => ({ value: h.hostId, title: h.label })),
+                      ]}
+                      onChange={({ value }) => {
+                        setHostFilter(!value || value === "__all__" ? null : value);
+                      }}
+                    />
+                  </View>
+
+                  <View class="flex-row items-center justify-between gap-2">
+                    <Text class="text-xs text-foreground">
+                      {t("shell.sidebar.showHostBadges")}
+                    </Text>
+                    <Switch
+                      testID="sidebar-show-host-badges-switch"
+                      checked={showHostBadges()}
+                      accessibilityLabel={t("shell.sidebar.showHostBadges")}
+                      onChange={({ checked }) => setShowHostBadges(checked)}
+                    />
+                  </View>
+                </>
+              );
+            }}
+          </View>
+        </Popover>
+      </View>
+
+      {/* Scrollable Workspace List grouped by Project (matching Paseo) */}
+      <Scroll class="min-h-0 flex-1 px-2 py-1" fadingEdgeLength={12}>
+        {() => {
+          const rows = filteredWorkspaces();
+          const projects = projectsMirror();
+          const grouped = groupByProject();
+
+          if (!grouped) {
+            if (rows.length === 0) {
+              return (
+                <View class="px-2 py-6">
+                  <Text class="text-xs text-muted-foreground">
+                    {t("shell.sidebar.emptyWorkspaces")}
+                  </Text>
+                </View>
+              );
+            }
+            return <View class="gap-0.5">{rows.map((ws) => renderWorkspaceRow(ws))}</View>;
+          }
+
+          // Build project map + "No project" bucket.
+          const projectMap = new Map<string, DirectoryProjectView>();
+          for (const p of projects) {
+            projectMap.set(`${p.hostId}:${p.projectId}`, p);
+          }
+
+          const byProject = new Map<string, DirectoryWorkspaceView[]>();
+          const noProjectRows: DirectoryWorkspaceView[] = [];
+
+          for (const ws of rows) {
+            const pKey = ws.projectId ? `${ws.hostId}:${ws.projectId}` : null;
+            if (pKey && projectMap.has(pKey)) {
+              const bucket = byProject.get(pKey) ?? [];
+              bucket.push(ws);
+              byProject.set(pKey, bucket);
+            } else {
+              noProjectRows.push(ws);
+            }
+          }
+
+          return (
+            <View class="gap-1">
+              {projects.map((p) => {
+                const key = `${p.hostId}:${p.projectId}`;
+                const pRows = byProject.get(key) ?? [];
+                return renderProjectGroup(
+                  p.projectId,
+                  p.customName ?? p.displayName,
+                  false,
+                  p.projectId,
+                  pRows,
+                );
+              })}
+              {noProjectRows.length > 0 || projects.length === 0
+                ? renderProjectGroup(
+                    NO_PROJECT_GROUP_ID,
+                    t("shell.sidebar.noProject"),
+                    true,
+                    null,
+                    noProjectRows,
+                  )
+                : null}
+            </View>
+          );
+        }}
+      </Scroll>
+
+      {/* Optional Plugin sidebar entries */}
+      {() => {
+        const pluginEntries = dedupedSidebarEntries("view");
+        if (pluginEntries.length === 0) return null;
         return (
-          <View testID={testID} class={containerClass}>
-            {rendered}
+          <View
+            testID="sidebar-plugin-entries"
+            class="gap-0.5 border-t border-sidebar-border px-2 py-1"
+          >
+            {pluginEntries.map((entry) => {
+              const rawTitle = entry.contribution.title;
+              const label =
+                typeof rawTitle === "function"
+                  ? rawTitle({
+                      hostIds: entry.hostIds,
+                      t: (k, p) => translatePlugin(entry.pluginId, k, p),
+                    })
+                  : translatePlugin(entry.pluginId, rawTitle);
+              return (
+                <Button
+                  testID={`sidebar-plugin-${entry.pluginId}-${entry.id}`}
+                  variant="ghost"
+                  size="sm"
+                  class="w-full justify-start gap-2 px-2"
+                  onPress={() =>
+                    navigate({
+                      kind: "plugin",
+                      pluginId: entry.pluginId,
+                      screenId: entry.id,
+                    })
+                  }
+                >
+                  <Icon name="blocks" size="sm" tone="muted-foreground" />
+                  <Text class="text-xs text-sidebar-foreground">{label}</Text>
+                </Button>
+              );
+            })}
           </View>
         );
       }}
-    </>
-  );
 
-  return (
-    <View testID="sidebar-panel" class="flex-1 bg-sidebar text-sidebar-foreground">
-      <View class="gap-2 border-b border-sidebar-border px-2.5 py-2">
-        <View class="flex-row items-center justify-between gap-2">
-          <Text role="header" class="text-xs font-semibold text-sidebar-foreground">
-            {t("shell.sidebar.title")}
-          </Text>
-          <View class="flex-row items-center gap-1">
-            {props.onOpenArchived ? (
-              <Button
-                testID="sidebar-archived-btn"
-                variant="ghost"
-                size="sm"
-                accessibilityLabel={t("shell.archive.dialogTitle")}
-                onPress={() => props.onOpenArchived?.()}
-              >
-                {t("shell.archive.buttonLabel")}
-              </Button>
-            ) : null}
-            {props.onAddProject ? (
-              <IconButton
-                testID="sidebar-add-project-btn"
-                icon="plus"
-                size="sm"
-                variant="ghost"
-                accessibilityLabel={t("composerDeep.addProjectButton")}
-                onPress={() => props.onAddProject?.()}
-              />
-            ) : null}
-            {renderConfigurePopover()}
-          </View>
-        </View>
+      {/* Pinned Paseo Sidebar Footer: Usage row + bottom icon toolbar */}
+      <View class="shrink-0 gap-1 px-2 pt-1 pb-2">
+        <UsageSidebarItem />
 
-        <View testID="sidebar-header-slots" class="gap-1.5">
-          {() =>
-            sidebarHeaderItems()
-              .filter((item) => item.visible)
-              .map((item) => (
+        <View class="flex-row items-center justify-between px-0.5 pt-0.5">
+          {/* Left icon group: Add Project, Hosts, Schedules, Archived */}
+          <View class="flex-row items-center gap-0.5">
+            <IconButton
+              testID="sidebar-add-project-btn"
+              icon="folder-plus"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("composerDeep.addProjectButton")}
+              onPress={() => props.onAddProject?.()}
+            />
+
+            <Popover
+              testID="sidebar-hosts-btn"
+              open={hostsPopoverOpen()}
+              onOpenChange={({ open }) => hostsPopoverOpen.set(open)}
+              placement="top"
+              align="start"
+              trigger={
                 <View
-                  testID={`sidebar-header-slot-${item.id}`}
-                  dragValue={{ slot: "header", id: item.id }}
-                  canDrop={isHeaderDragPayload}
-                  onDrop={({ value }) => {
-                    if (isHeaderDragPayload(value)) {
-                      moveSidebarHeaderItem(value.id, item.id);
-                    }
+                  accessibilityLabel={t("shell.sidebar.hostsLabel")}
+                  class={`size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70 ${
+                    hostsPopoverOpen() ? "bg-sidebar-accent" : ""
+                  }`}
+                >
+                  <Icon name="server" size="sm" tone="muted-foreground" />
+                </View>
+              }
+            >
+              <View class="w-64 gap-2 p-1">
+                <Text role="header" class="text-xs font-semibold text-foreground">
+                  {t("shell.sidebar.hostsLabel")}
+                </Text>
+                {() => {
+                  const list = hosts();
+                  if (list.length === 0) {
+                    return (
+                      <Text class="text-xs text-muted-foreground">
+                        {t("shell.sidebar.emptyHosts")}
+                      </Text>
+                    );
+                  }
+                  return (
+                    <View class="gap-1">
+                      {list.map((h) => {
+                        const isConn = h.state === "connected";
+                        return (
+                          <View class="flex-row items-center justify-between gap-2 rounded-md px-2 py-1.5 hover:bg-accent/50">
+                            <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                              <View
+                                class={`size-2 shrink-0 rounded-full ${
+                                  isConn
+                                    ? "bg-status-dot-success"
+                                    : h.state === "error"
+                                      ? "bg-status-dot-danger"
+                                      : "bg-muted-foreground/45"
+                                }`}
+                              />
+                              <View class="min-w-0 flex-1">
+                                <Text class="truncate text-xs font-medium text-foreground">
+                                  {h.label}
+                                </Text>
+                                <Text class="truncate text-[11px] text-muted-foreground tabular-nums">
+                                  {h.url}
+                                </Text>
+                              </View>
+                            </View>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              loading={connectingHostId() === h.hostId}
+                              onPress={() => void handleToggleHostConnect(h.hostId, isConn)}
+                            >
+                              {isConn
+                                ? t("shell.settings.disconnectAction")
+                                : t("shell.settings.connectAction")}
+                            </Button>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  );
+                }}
+                <Separator />
+                <Button
+                  testID="sidebar-hosts-manage-btn"
+                  variant="ghost"
+                  size="sm"
+                  class="w-full justify-start"
+                  onPress={() => {
+                    hostsPopoverOpen.set(false);
+                    navigate({ kind: "settings", section: "hosts" });
                   }}
                 >
-                  {renderHeaderSlot(item.id)}
-                </View>
-              ))
-          }
-          {renderSidebarPluginSlot("header", "sidebar-plugin-header-slots", "gap-1")}
-        </View>
-      </View>
-
-      <View class="min-h-0 flex-1">
-        {() => {
-          const rows = filteredWorkspaces();
-          if (directoryLoading() && rows.length === 0) {
-            return (
-              <View class="flex-1 items-center justify-center p-4">
-                <Spinner accessibilityLabel={t("ui.loading")} />
+                  {t("shell.sidebar.manageHosts")}
+                </Button>
               </View>
-            );
-          }
-          if (rows.length === 0) {
-            return (
-              <View class="flex-1 items-center justify-center p-3">
-                <Empty
-                  icon="folder"
-                  title={
-                    hosts().length === 0
-                      ? t("shell.sidebar.emptyHosts")
-                      : t("shell.sidebar.emptyWorkspaces")
-                  }
-                  description={t("shell.sidebar.emptyWorkspacesDesc")}
-                  action={
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      onPress={() => void commandBus.execute(COMMAND_IDS.navSettings, "button")}
-                    >
-                      {t("shell.sidebar.connectDaemon")}
-                    </Button>
-                  }
-                />
-              </View>
-            );
-          }
-          return (
-            <List
-              testID="sidebar-workspace-list"
-              each={rows}
-              keyExtractor={(item: DirectoryWorkspaceView) => `${item.hostId}:${item.workspaceId}`}
-              class="flex-1"
-            >
-              {(item) => renderWorkspaceRow(item)}
-            </List>
-          );
-        }}
-      </View>
+            </Popover>
 
-      {renderSidebarPluginSlot(
-        "view",
-        "sidebar-plugin-views",
-        "gap-1 border-t border-sidebar-border px-2 py-1.5",
-      )}
+            <IconButton
+              testID="sidebar-schedules-btn"
+              icon="calendar-clock"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("schedules.navLabel")}
+              onPress={() =>
+                void commandBus.execute(COMMAND_IDS.navSchedules, "button")
+              }
+            />
 
-      <View class="border-t border-sidebar-border px-2 pt-2">
-        <Button
-          testID="sidebar-schedules-btn"
-          variant="ghost"
-          size="sm"
-          class="w-full justify-start"
-          onPress={() => void commandBus.execute(COMMAND_IDS.navSchedules, "button")}
-        >
-          <View class="flex-row items-center gap-1.5">
-            <Icon name="sparkles" size="sm" tone="muted-foreground" />
-            <Text class="text-xs font-medium text-foreground">
-              {t("schedules.navLabel")}
-            </Text>
+            <IconButton
+              testID="sidebar-archived-btn"
+              icon="archive"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.archive.dialogTitle")}
+              onPress={() => props.onOpenArchived?.()}
+            />
           </View>
-        </Button>
-      </View>
 
-      <View
-        testID="sidebar-footer-slots"
-        class="gap-1 border-t border-sidebar-border px-2 py-2"
-      >
-        {() =>
-          sidebarFooterItems()
-            .filter((item) => item.visible)
-            .map((item) => (
-              <View
-                testID={`sidebar-footer-slot-${item.id}`}
-                dragValue={{ slot: "footer", id: item.id }}
-                canDrop={isFooterDragPayload}
-                onDrop={({ value }) => {
-                  if (isFooterDragPayload(value)) {
-                    moveSidebarFooterItem(value.id, item.id);
-                  }
-                }}
+          {/* Right icon group: Help & Support, Settings */}
+          <View class="flex-row items-center gap-0.5">
+            <Menu
+              testID="sidebar-help-btn"
+              trigger={
+                <View
+                  accessibilityLabel={t("shell.sidebar.helpSupport")}
+                  class="size-7 items-center justify-center rounded-md hover:bg-sidebar-accent/70"
+                >
+                  <Icon name="help-circle" size="sm" tone="muted-foreground" />
+                </View>
+              }
+            >
+              <MenuItem onSelect={() => reopenOnboarding()}>
+                {t("shell.sidebar.reopenWelcome")}
+              </MenuItem>
+              <MenuItem onSelect={() => navigate({ kind: "settings", section: "about" })}>
+                {t("shell.sidebar.diagnostics")}
+              </MenuItem>
+              <MenuSeparator />
+              <MenuItem
+                onSelect={() =>
+                  void commandBus.execute(COMMAND_IDS.navGallery, "menu")
+                }
               >
-                {renderFooterSlot(item.id)}
-              </View>
-            ))
-        }
-        {renderSidebarPluginSlot("footer", "sidebar-plugin-footer-slots", "gap-1 pt-0.5")}
+                {t("shell.sidebar.itemGallery")}
+              </MenuItem>
+            </Menu>
+
+            <IconButton
+              testID="sidebar-settings-btn"
+              icon="settings"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("shell.sidebar.itemSettings")}
+              onPress={() =>
+                void commandBus.execute(COMMAND_IDS.navSettings, "button")
+              }
+            />
+          </View>
+        </View>
       </View>
     </View>
   );

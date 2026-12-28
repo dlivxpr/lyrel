@@ -204,7 +204,7 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
     await app.press("id:fixture-insert-midrun");
     await app.press("id:composer-send-btn");
     await app.waitFor("Live mid-run fork (no boundary)");
-    const forkButtons = app.texts().filter((t) => t === "Fork").length;
+    const forkButtons = app.count("Fork");
     await app.press(`Fork >> nth=${forkButtons - 1}`);
     await app.waitFor("Fork in a new workspace");
     await app.press("Fork in a new workspace");

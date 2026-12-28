@@ -16,6 +16,7 @@ import {
   createRichEditor,
   exitSuggestion,
   Icon,
+  IconButton,
   insertMention,
   replaceSuggestion,
   RichEditor,
@@ -32,6 +33,7 @@ import {
   type RichSuggestionState,
 } from "../ui";
 import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
+import { contentColumnMaxWidth } from "../store";
 import { AgentControls } from "./AgentControls";
 import {
   createForkChatHistoryAttachment,
@@ -141,6 +143,16 @@ export interface RichComposerProps {
   isRunning: boolean;
   /** Active provider id hint (e.g. `"mock"`) when catalogs finish loading. */
   initialProvider?: string;
+  /** Active model id hint (e.g. `"k3.2-flash"`) hydrated from the agent record. */
+  initialModel?: string;
+  /** Active thinking id hint (e.g. `"max"` / `"high"`) hydrated from the agent record. */
+  initialThinking?: string;
+  /** Latest session input token count for compact context display. */
+  contextInputTokens?: number | null;
+  /** Latest session output token count for compact context display. */
+  contextOutputTokens?: number | null;
+  /** Enables Paseo's ultra-clean single-row desktop composer layout inside `WorkspaceScreen`. */
+  paseoCompact?: boolean;
   /** Optional initial attachments (e.g. Fork `chat_history` summary chip). */
   initialAttachments?: readonly ComposerAttachment[];
   /** Sends a prompt string with stable client idempotency key and serialized attachments. */
@@ -159,6 +171,8 @@ export interface RichComposerProps {
   ) => Promise<unknown>;
   /** Stops/interrupts the active turn. */
   onStop?: () => Promise<void>;
+  /** Optional handler to launch Realtime Voice mode from the bottom-right composer button. */
+  onOpenVoiceMode?: () => void;
   /** Optional queued messages for the embedded **Queue track**. */
   queueItems?: readonly QueueItemDto[];
   /** True when the session queue is in `held` paused state after Stop/Escape. */
@@ -265,9 +279,9 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const catalogs = signal<ProviderCatalogSnapshot[]>([]);
   const options = signal<DraftOptionSelection>({
     provider: props.initialProvider ?? "",
-    model: null,
+    model: props.initialModel ?? null,
     mode: null,
-    thinking: null,
+    thinking: props.initialThinking ?? null,
     options: {},
   });
   const activeIdempotencyKey = signal("");
@@ -427,16 +441,25 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const cats = catalogs();
     const nextOpts =
       draft.options.provider
-        ? normalizeDraftOptions(cats, draft.options)
+        ? normalizeDraftOptions(cats, {
+            ...draft.options,
+            model: draft.options.model ?? props.initialModel ?? null,
+            thinking: draft.options.thinking ?? props.initialThinking ?? null,
+          })
         : cats.length > 0
           ? normalizeDraftOptions(cats, {
               provider: props.initialProvider || cats[0].provider,
-              model: null,
+              model: props.initialModel ?? null,
               mode: null,
-              thinking: null,
+              thinking: props.initialThinking ?? null,
               options: {},
             })
-          : draft.options;
+          : {
+              ...draft.options,
+              provider: props.initialProvider ?? draft.options.provider,
+              model: props.initialModel ?? draft.options.model,
+              thinking: props.initialThinking ?? draft.options.thinking,
+            };
     options.set(nextOpts);
 
     const targetDoc = (draft.doc ?? docFromPlainText(draft.text)) as RichNodeJSON;
@@ -466,6 +489,8 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       const normalized = normalizeDraftOptions(parsed, {
         ...current,
         provider: providerId,
+        model: current.model ?? props.initialModel ?? null,
+        thinking: current.thinking ?? props.initialThinking ?? null,
       });
       options.set(normalized);
       draftStore.setOptions(currentDraftKey, normalized);
@@ -1074,6 +1099,33 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   });
 
   effect(() => {
+    const incomingProvider = props.initialProvider;
+    const incomingModel = props.initialModel;
+    const incomingThinking = props.initialThinking;
+    if (!incomingProvider && !incomingModel && !incomingThinking) return;
+    queueMicrotask(() => {
+      if (disposed) return;
+      const cats = catalogs();
+      const cur = options();
+      const nextRaw: DraftOptionSelection = {
+        ...cur,
+        provider: incomingProvider || cur.provider,
+        model: incomingModel ?? cur.model,
+        thinking: incomingThinking ?? cur.thinking,
+      };
+      const next = cats.length > 0 ? normalizeDraftOptions(cats, nextRaw) : nextRaw;
+      if (
+        next.provider !== cur.provider ||
+        next.model !== cur.model ||
+        next.thinking !== cur.thinking
+      ) {
+        options.set(next);
+        draftStore.setOptions(currentDraftKey, next);
+      }
+    });
+  });
+
+  effect(() => {
     const isConnected = props.connected;
     const isApiReady = props.apiReady ?? true;
     queueMicrotask(() => {
@@ -1134,12 +1186,22 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     },
   });
 
+  const colMax = () => contentColumnMaxWidth();
+
   return (
-    <View canDrop={() => true} onDrop={handleDrop}>
+    <View
+      canDrop={() => true}
+      onDrop={handleDrop}
+      class="w-full items-center bg-background px-5 pt-1 pb-4"
+    >
+      <View
+        class="w-full"
+        style={colMax() ? { maxWidth: colMax() } : undefined}
+      >
       <Surface
         testID={props.testID ?? "rich-composer"}
         variant="card"
-        class="gap-2 border-t border-border bg-card p-3"
+        class="w-full gap-2 rounded-2xl border border-border bg-card px-4 pt-3 pb-2.5"
       >
       <ComposerPluginSlotsBar
         draft={pluginDraftHandle}
@@ -1160,6 +1222,7 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
           <HeartbeatPill
             heartbeats={props.heartbeats ?? []}
+            hideWhenEmpty={props.paseoCompact}
             disabled={!props.connected}
             onCreate={props.onCreateHeartbeat}
             onUpdate={props.onUpdateHeartbeat}
@@ -1486,13 +1549,13 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         );
       }}
 
-      {/* RichEditor input + Stop / Send actions */}
-      <View class="flex-row items-end gap-2">
+      {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
+      <View class="min-w-0">
         <View
           class={
             isDesktop()
-              ? "min-h-12 min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1.5"
-              : "min-h-14 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2"
+              ? "min-h-11 min-w-0 flex-1 bg-transparent py-0.5"
+              : "min-h-13 min-w-0 flex-1 bg-transparent py-1"
           }
         >
           <RichEditor
@@ -1517,55 +1580,6 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
             }}
           />
         </View>
-
-        <View class="flex-row flex-wrap items-center gap-1.5">
-          {() =>
-            props.isRunning ? (
-              <View class="flex-row flex-wrap items-center gap-1.5">
-                <Button
-                  testID="composer-stop-btn"
-                  variant="outline"
-                  size={isDesktop() ? "sm" : "md"}
-                  onPress={() => void handleStop()}
-                >
-                  {t("composer.stop")}
-                </Button>
-                {props.onSteer ? (
-                  <Button
-                    testID="composer-steer-btn"
-                    variant="secondary"
-                    size={isDesktop() ? "sm" : "md"}
-                    disabled={!props.connected || sending() || !activeSupportsSteer()}
-                    accessibilityHint={
-                      !activeSupportsSteer()
-                        ? t("composerTracks.steerUnsupportedHint")
-                        : undefined
-                    }
-                    onPress={() => void requestSteer()}
-                  >
-                    {t("composerTracks.steerAction")}
-                  </Button>
-                ) : null}
-              </View>
-            ) : null
-          }
-          <Button
-            testID="composer-send-btn"
-            variant="primary"
-            size={isDesktop() ? "sm" : "md"}
-            disabled={!props.connected || sending()}
-            loading={sending()}
-            onPress={() => void submitDraft()}
-          >
-            {() =>
-              sending()
-                ? t("composer.sending")
-                : props.isRunning
-                  ? t("composerTracks.addToQueueAction")
-                  : t("composer.send")
-            }
-          </Button>
-        </View>
       </View>
 
       {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
@@ -1580,33 +1594,182 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         ) : null
       }
 
-      {/* Daemon-driven AgentControls + key hint, with full-width Dictation controls */}
-      <View class="gap-2">
+      {/* Paseo-aligned bottom toolbar inside Composer card: AgentControls on left, Dictation + Voice/Send/Stop on right */}
+      <View class="gap-1.5 pt-0.5">
         <View class="flex-row flex-wrap items-center justify-between gap-2">
           <AgentControls
             catalogs={catalogs()}
             selection={options()}
+            paseoCompact={props.paseoCompact}
             disabled={!props.connected || sending()}
             refreshing={refreshingCatalogs()}
             onChangeSelection={handleOptionsChange}
             onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
             onNotice={(msg) => noticeMessage.set(msg)}
           />
-          <Text testID="composer-key-hint" class="text-xs text-muted-foreground">
-            {isDesktop() ? t("composerDeep.hintDesktop") : t("composerDeep.hintMobile")}
-          </Text>
+
+          <View class="flex-row flex-wrap items-center gap-1.5">
+            {() => {
+              const inTok = props.contextInputTokens ?? 0;
+              if (!props.paseoCompact || inTok <= 0) return null;
+              const formatted =
+                inTok >= 1000 ? `${(inTok / 1000).toFixed(1)}k` : `${inTok}`;
+              return (
+                <View
+                  testID="composer-context-usage"
+                  class="flex-row items-center gap-1 rounded-full px-1.5 py-0.5"
+                >
+                  <Icon name="gauge" size="sm" tone="muted-foreground" />
+                  <Text class="text-[11px] text-muted-foreground tabular-nums">
+                    {formatted}
+                  </Text>
+                </View>
+              );
+            }}
+
+            {props.paseoCompact ? (
+              <DictationControl
+                compact
+                adapter={dictationAdapter}
+                getPromptContext={buildDictationContext}
+                onFinalText={injectDictatedText}
+                disabled={!props.connected || sending()}
+                initialMode={props.initialDictationMode}
+                forceDesktop={props.forceDesktop}
+                reducedMotion={props.reducedMotion}
+              />
+            ) : null}
+
+            {() =>
+              props.isRunning ? (
+                <View class="flex-row flex-wrap items-center gap-1.5">
+                  {props.onSteer && (!props.paseoCompact || activeSupportsSteer()) ? (
+                    <Button
+                      testID="composer-steer-btn"
+                      variant="secondary"
+                      size={isDesktop() ? "sm" : "md"}
+                      disabled={!props.connected || sending() || !activeSupportsSteer()}
+                      accessibilityHint={
+                        !activeSupportsSteer()
+                          ? t("composerTracks.steerUnsupportedHint")
+                          : undefined
+                      }
+                      onPress={() => void requestSteer()}
+                    >
+                      {t("composerTracks.steerAction")}
+                    </Button>
+                  ) : null}
+                  <Button
+                    testID="composer-stop-btn"
+                    variant="outline"
+                    size={isDesktop() ? "sm" : "md"}
+                    class={props.paseoCompact ? "size-8 rounded-full px-0" : undefined}
+                    accessibilityLabel={t("composer.stop")}
+                    onPress={() => void handleStop()}
+                  >
+                    {props.paseoCompact ? (
+                      <Icon name="square" size="sm" tone="foreground" />
+                    ) : (
+                      t("composer.stop")
+                    )}
+                  </Button>
+                </View>
+              ) : null
+            }
+
+            {() => {
+              if (props.paseoCompact) {
+                const hasContent =
+                  draftTextMirror().trim().length > 0 || attachments().length > 0;
+                if (!hasContent && !props.isRunning && props.onOpenVoiceMode) {
+                  return (
+                    <IconButton
+                      testID="composer-voice-mode-btn"
+                      icon="audio-lines"
+                      size="sm"
+                      variant="secondary"
+                      class="size-8 rounded-full"
+                      accessibilityLabel={t("voice.realtime.entryA11y")}
+                      onPress={() => props.onOpenVoiceMode?.()}
+                    />
+                  );
+                }
+                return (
+                  <Button
+                    testID="composer-send-btn"
+                    variant="primary"
+                    size="sm"
+                    disabled={!props.connected || sending() || !hasContent}
+                    loading={sending()}
+                    accessibilityLabel={
+                      props.isRunning
+                        ? t("composerTracks.addToQueueAction")
+                        : t("composer.send")
+                    }
+                    class="size-8 rounded-full px-0"
+                    onPress={() => void submitDraft()}
+                  >
+                    <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                  </Button>
+                );
+              }
+
+              return (
+                <>
+                  {props.onOpenVoiceMode ? (
+                    <IconButton
+                      testID="composer-voice-mode-btn"
+                      icon="audio-lines"
+                      size="sm"
+                      variant="secondary"
+                      accessibilityLabel={t("voice.realtime.entryA11y")}
+                      onPress={() => props.onOpenVoiceMode?.()}
+                    />
+                  ) : null}
+
+                  <Button
+                    testID="composer-send-btn"
+                    variant="primary"
+                    size={isDesktop() ? "sm" : "md"}
+                    disabled={!props.connected || sending()}
+                    loading={sending()}
+                    onPress={() => void submitDraft()}
+                  >
+                    {() =>
+                      sending()
+                        ? t("composer.sending")
+                        : props.isRunning
+                          ? t("composerTracks.addToQueueAction")
+                          : t("composer.send")
+                    }
+                  </Button>
+                </>
+              );
+            }}
+          </View>
         </View>
-        <DictationControl
-          adapter={dictationAdapter}
-          getPromptContext={buildDictationContext}
-          onFinalText={injectDictatedText}
-          disabled={!props.connected || sending()}
-          initialMode={props.initialDictationMode}
-          forceDesktop={props.forceDesktop}
-          reducedMotion={props.reducedMotion}
-        />
+
+        {!props.paseoCompact ? (
+          <>
+            <DictationControl
+              adapter={dictationAdapter}
+              getPromptContext={buildDictationContext}
+              onFinalText={injectDictatedText}
+              disabled={!props.connected || sending()}
+              initialMode={props.initialDictationMode}
+              forceDesktop={props.forceDesktop}
+              reducedMotion={props.reducedMotion}
+            />
+            <Text class="text-xs text-muted-foreground">
+              {isDesktop()
+                ? t("composerDeep.hintDesktop")
+                : t("composerDeep.hintMobile")}
+            </Text>
+          </>
+        ) : null}
       </View>
       </Surface>
+      </View>
     </View>
   );
 }

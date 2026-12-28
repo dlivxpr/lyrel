@@ -30,8 +30,8 @@ use uuid::Uuid;
 use crate::agent_types::{
     AgentCapabilityFlags, AgentModeDefinition, AgentModelDefinition, AgentPersistenceHandle,
     AgentPromptInput, AgentProviderError, AgentRunResult, AgentSession, AgentSessionConfig,
-    AgentSlashCommand, AgentStatus, AgentStreamEvent, BinaryFingerprint, BoxFuture,
-    CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
+    AgentSlashCommand, AgentStatus, AgentStreamEvent, AgentThinkingOption, BinaryFingerprint,
+    BoxFuture, CatalogRefreshPolicy, LaunchWrap, OutOfBandCommandResult, PermissionOption,
     PermissionOptionKind, PermissionRequest, PermissionResponse, ProviderCatalog, ProviderClient,
     QuestionOption, QuestionPromptStep, RewindResult, RewindScope, SteerOptions, SteerResult,
     TaskTrackItem, ToolCallDetail, resolve_binary_on_path, stat_binary_fingerprint,
@@ -862,13 +862,29 @@ impl PiProvider {
         }
 
         let mut model_caps = HashMap::new();
+        let mut model_providers = HashMap::new();
         if let Ok(resp) = proc
             .request(json!({ "type": "get_available_models" }))
             .await
         {
             for model in parse_pi_models(&resp) {
                 model_caps.insert(model.id.clone(), model_supports_images(&model));
+                if let Some(p) = model
+                    .metadata
+                    .get("upstreamProvider")
+                    .and_then(Value::as_str)
+                {
+                    model_providers.insert(model.id.clone(), p.to_owned());
+                }
             }
+        }
+
+        if let Some(ref level) = config.thinking
+            && !level.trim().is_empty()
+        {
+            let _ = proc
+                .request(json!({ "type": "set_thinking_level", "level": level }))
+                .await;
         }
 
         let mut session_id = handle
@@ -917,6 +933,7 @@ impl PiProvider {
             self.config.extension_registry.clone(),
             detected_mcp,
             model_caps,
+            model_providers,
             generated_extension,
             images_dir,
         );
@@ -1046,6 +1063,13 @@ struct PendingUiRequest {
     options: Vec<PermissionOption>,
 }
 
+struct ActivePiTool {
+    name: String,
+    title: String,
+    args: Value,
+    detail: ToolCallDetail,
+}
+
 struct PiSessionState {
     status: AgentStatus,
     active_turn_id: Option<String>,
@@ -1054,7 +1078,11 @@ struct PiSessionState {
     session_file: Option<String>,
     detected_mcp: PiMcpDetection,
     model_image_caps: HashMap<String, bool>,
+    model_providers: HashMap<String, String>,
     pending_ui: HashMap<String, PendingUiRequest>,
+    streaming_thinking: HashMap<u64, String>,
+    streaming_text: HashMap<u64, String>,
+    active_tools: HashMap<String, ActivePiTool>,
 }
 
 /// Live Pi agent session backed by [`JsonlRpcProcess`].
@@ -1084,6 +1112,7 @@ impl PiAgentSession {
         registry: PiExtensionRegistry,
         detected_mcp: PiMcpDetection,
         model_image_caps: HashMap<String, bool>,
+        model_providers: HashMap<String, String>,
         generated_extension: Option<PathBuf>,
         images_dir: PathBuf,
     ) -> Self {
@@ -1096,7 +1125,11 @@ impl PiAgentSession {
             session_file,
             detected_mcp,
             model_image_caps,
+            model_providers,
             pending_ui: HashMap::new(),
+            streaming_thinking: HashMap::new(),
+            streaming_text: HashMap::new(),
+            active_tools: HashMap::new(),
         }));
 
         let mut rx = proc.subscribe();
@@ -1219,12 +1252,26 @@ impl AgentSession for PiAgentSession {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.status = AgentStatus::Running;
                 st.active_turn_id = Some(turn_id.clone());
+                st.streaming_thinking.clear();
+                st.streaming_text.clear();
+                st.active_tools.clear();
             }
             let _ = self.events.send(AgentStreamEvent::StatusChanged {
                 status: AgentStatus::Running,
             });
             let _ = self.events.send(AgentStreamEvent::TurnStarted {
                 turn_id: turn_id.clone(),
+            });
+            let _ = self.events.send(AgentStreamEvent::TimelineItem {
+                item: json!({
+                    "type": "user_message",
+                    "text": prompt.text,
+                    "messageId": format!("umsg_{turn_id}"),
+                }),
+                turn_id: Some(turn_id.clone()),
+                turn_trigger: true,
+                client_message_id: prompt.client_message_id.clone(),
+                identity: Some(format!("pi-user:{turn_id}")),
             });
 
             let mut rx = self.proc.subscribe();
@@ -1402,9 +1449,17 @@ impl AgentSession for PiAgentSession {
 
     fn set_model(&self, model: String) -> BoxFuture<'_, Result<(), AgentProviderError>> {
         Box::pin(async move {
+            let upstream_provider = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.model_providers.get(&model).cloned()
+            };
+            let mut req = json!({ "type": "set_model", "modelId": model });
+            if let Some(p) = upstream_provider {
+                req["provider"] = Value::String(p);
+            }
             let resp = self
                 .proc
-                .request(json!({ "type": "set_model", "modelId": model }))
+                .request(req)
                 .await
                 .map_err(map_rpc_error)?;
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1680,18 +1735,116 @@ fn handle_pi_event(
             let _ = events.send(AgentStreamEvent::PermissionRequested { request });
         }
         "message_update" => {
-            let turn_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_id
-                .clone();
-            let _ = events.send(AgentStreamEvent::TimelineItem {
-                item: msg.clone(),
-                turn_id,
-                turn_trigger: false,
-                client_message_id: None,
-                identity: None,
-            });
+            if let Some(usage) = msg.get("usage").and_then(Value::as_object) {
+                let input_tokens = usage
+                    .get("input")
+                    .or_else(|| usage.get("inputTokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    .saturating_add(
+                        usage
+                            .get("cacheRead")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                let output_tokens = usage
+                    .get("output")
+                    .or_else(|| usage.get("outputTokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if input_tokens > 0 || output_tokens > 0 {
+                    let _ = events.send(AgentStreamEvent::UsageUpdated {
+                        input_tokens,
+                        output_tokens,
+                    });
+                }
+            }
+
+            let Some(ev) = msg
+                .get("assistantMessageEvent")
+                .and_then(Value::as_object)
+            else {
+                return;
+            };
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or_default();
+            let content_idx = ev
+                .get("contentIndex")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+
+            match ev_type {
+                "thinking_start" | "thinking_delta" | "thinking_end" => {
+                    let (turn_id, full_text) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tid = st.active_turn_id.clone();
+                        let entry = st.streaming_thinking.entry(content_idx).or_default();
+                        if ev_type == "thinking_delta" {
+                            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                                entry.push_str(delta);
+                            }
+                        } else if ev_type == "thinking_end"
+                            && let Some(content) = ev.get("content").and_then(Value::as_str)
+                        {
+                            *entry = content.to_owned();
+                        }
+                        (tid, entry.clone())
+                    };
+                    if full_text.is_empty() {
+                        return;
+                    }
+                    let turn_key = turn_id.as_deref().unwrap_or("turn");
+                    let _ = events.send(AgentStreamEvent::TimelineItem {
+                        item: json!({
+                            "type": "reasoning",
+                            "text": full_text,
+                            "contentIndex": content_idx,
+                        }),
+                        turn_id: turn_id.clone(),
+                        turn_trigger: false,
+                        client_message_id: None,
+                        identity: Some(format!("pi-thinking:{turn_key}:{content_idx}")),
+                    });
+                }
+                "text_start" | "text_delta" | "text_end" => {
+                    let (turn_id, full_text) = {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let tid = st.active_turn_id.clone();
+                        let entry = st.streaming_text.entry(content_idx).or_default();
+                        if ev_type == "text_delta" {
+                            if let Some(delta) = ev.get("delta").and_then(Value::as_str) {
+                                entry.push_str(delta);
+                            }
+                        } else if ev_type == "text_end"
+                            && let Some(content) = ev.get("content").and_then(Value::as_str)
+                        {
+                            *entry = content.to_owned();
+                        }
+                        (tid, entry.clone())
+                    };
+                    if full_text.is_empty() {
+                        return;
+                    }
+                    let turn_key = turn_id.as_deref().unwrap_or("turn");
+                    let msg_id = msg
+                        .get("message")
+                        .and_then(|m| m.get("responseId"))
+                        .and_then(Value::as_str)
+                        .map(|r| format!("{r}:{content_idx}"))
+                        .unwrap_or_else(|| format!("pi-msg:{turn_key}:{content_idx}"));
+                    let _ = events.send(AgentStreamEvent::TimelineItem {
+                        item: json!({
+                            "type": "assistant_message",
+                            "text": full_text,
+                            "messageId": msg_id,
+                        }),
+                        turn_id: turn_id.clone(),
+                        turn_trigger: false,
+                        client_message_id: None,
+                        identity: Some(format!("pi-text:{turn_key}:{content_idx}")),
+                    });
+                }
+                _ => {}
+            }
         }
         "tool_execution_start" => {
             let tool_name = msg
@@ -1699,44 +1852,103 @@ fn handle_pi_event(
                 .or_else(|| msg.get("tool_name"))
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
-            let args = msg.get("args").unwrap_or(&Value::Null);
-            let detail = registry.normalize_tool_call(tool_name, args);
-            let turn_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_id
-                .clone();
+            let tool_call_id = msg
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or(tool_name)
+                .to_owned();
+            let args = msg.get("args").cloned().unwrap_or(Value::Null);
+            let detail = registry.normalize_tool_call(tool_name, &args);
+            let title = tool_call_title(tool_name, &detail);
+            let turn_id = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_tools.insert(
+                    tool_call_id.clone(),
+                    ActivePiTool {
+                        name: tool_name.to_owned(),
+                        title: title.clone(),
+                        args: args.clone(),
+                        detail: detail.clone(),
+                    },
+                );
+                st.active_turn_id.clone()
+            };
             let _ = events.send(AgentStreamEvent::TimelineItem {
                 item: json!({
                     "type": "tool_call",
-                    "toolCallId": msg.get("toolCallId"),
+                    "callId": tool_call_id,
+                    "toolCallId": tool_call_id,
+                    "name": tool_name,
                     "toolName": tool_name,
+                    "title": title,
+                    "status": "running",
+                    "input": args,
                     "detail": detail,
                 }),
                 turn_id,
                 turn_trigger: false,
                 client_message_id: None,
-                identity: msg
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(|id| format!("pi-tool:{id}")),
+                identity: Some(format!("pi-tool:{tool_call_id}")),
             });
         }
         "tool_execution_end" => {
-            let turn_id = state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .active_turn_id
-                .clone();
+            let tool_call_id = msg
+                .get("toolCallId")
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_owned();
+            let is_error = msg
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let result_val = msg.get("result").cloned().unwrap_or(Value::Null);
+            let (turn_id, prior) = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let prev = st.active_tools.remove(&tool_call_id);
+                (st.active_turn_id.clone(), prev)
+            };
+            let tool_name = prior
+                .as_ref()
+                .map(|p| p.name.clone())
+                .or_else(|| {
+                    msg.get("toolName")
+                        .or_else(|| msg.get("tool_name"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "tool".to_owned());
+            let title = prior
+                .as_ref()
+                .map(|p| p.title.clone())
+                .unwrap_or_else(|| tool_name.clone());
+            let args = prior.as_ref().map(|p| p.args.clone()).unwrap_or(Value::Null);
+            let detail = prior.map(|p| p.detail);
+            let status = if is_error { "failed" } else { "completed" };
+            let mut item = json!({
+                "type": "tool_call",
+                "callId": tool_call_id,
+                "toolCallId": tool_call_id,
+                "name": tool_name,
+                "toolName": tool_name,
+                "title": title,
+                "status": status,
+                "input": args,
+                "output": result_val,
+            });
+            if let Some(d) = detail {
+                item["detail"] = serde_json::to_value(d).unwrap_or(Value::Null);
+            }
+            if is_error {
+                let err_text = extract_pi_result_text(&result_val)
+                    .unwrap_or_else(|| "Tool execution failed".to_owned());
+                item["error"] = Value::String(err_text);
+            }
             let _ = events.send(AgentStreamEvent::TimelineItem {
-                item: msg.clone(),
+                item,
                 turn_id,
                 turn_trigger: false,
                 client_message_id: None,
-                identity: msg
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .map(|id| format!("pi-tool-end:{id}")),
+                identity: Some(format!("pi-tool:{tool_call_id}")),
             });
         }
         "tasks_updated" => {
@@ -1842,6 +2054,100 @@ fn parse_pi_commands(resp: &Value) -> Vec<PiCommandInfo> {
         .collect()
 }
 
+fn tool_call_title(tool_name: &str, detail: &ToolCallDetail) -> String {
+    match detail {
+        ToolCallDetail::Read { path, .. } if !path.is_empty() => format!("Read {path}"),
+        ToolCallDetail::Edit { path, .. } if !path.is_empty() => format!("Edit {path}"),
+        ToolCallDetail::Write { path, .. } if !path.is_empty() => format!("Write {path}"),
+        ToolCallDetail::Shell { command, .. } if !command.is_empty() => command.clone(),
+        ToolCallDetail::Search { query, .. } if !query.is_empty() => format!("Search {query}"),
+        _ => tool_name.to_owned(),
+    }
+}
+
+fn extract_pi_result_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| item.get("text").and_then(Value::as_str))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn resolve_pi_thinking_options(
+    item: &Value,
+) -> (Vec<AgentThinkingOption>, Option<String>) {
+    let supports_reasoning = item
+        .get("reasoning")
+        .or_else(|| item.get("thinking"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let level_map = item.get("thinkingLevelMap").and_then(Value::as_object);
+    if !supports_reasoning && level_map.is_none() {
+        return (Vec::new(), None);
+    }
+
+    const ALL_LEVELS: [(&str, &str); 7] = [
+        ("off", "Off"),
+        ("minimal", "Minimal"),
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+        ("xhigh", "Extra High"),
+        ("max", "Max"),
+    ];
+
+    let mut options = Vec::new();
+    for (id, label) in ALL_LEVELS {
+        let allowed = match level_map {
+            Some(map) => match map.get(id) {
+                Some(Value::Null) => false,
+                Some(_) => true,
+                None => !matches!(id, "xhigh" | "max"),
+            },
+            None => id != "max",
+        };
+        if allowed {
+            let display_label =
+                if id == "xhigh" && level_map.and_then(|m| m.get("max")).is_none() {
+                    "Max"
+                } else {
+                    label
+                };
+            options.push(AgentThinkingOption {
+                id: id.to_owned(),
+                label: display_label.to_owned(),
+                is_default: None,
+            });
+        }
+    }
+
+    let default_id = if options.iter().any(|o| o.id == "medium") {
+        Some("medium".to_owned())
+    } else if options.iter().any(|o| o.id == "max") {
+        Some("max".to_owned())
+    } else if options.iter().any(|o| o.id == "high") {
+        Some("high".to_owned())
+    } else {
+        options.first().map(|o| o.id.clone())
+    };
+    if let Some(ref def) = default_id {
+        for opt in &mut options {
+            if &opt.id == def {
+                opt.is_default = Some(true);
+            }
+        }
+    }
+    (options, default_id)
+}
+
 fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
     let data = resp.get("data").unwrap_or(resp);
     let arr = data
@@ -1869,6 +2175,23 @@ fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
             {
                 metadata.insert("supportsImages".to_owned(), supports.clone());
             }
+            if let Some(ctx) = item
+                .get("contextWindow")
+                .or_else(|| item.get("context_window"))
+            {
+                metadata.insert("contextWindow".to_owned(), ctx.clone());
+            }
+            if let Some(max_tok) = item.get("maxTokens").or_else(|| item.get("max_tokens")) {
+                metadata.insert("maxTokens".to_owned(), max_tok.clone());
+            }
+            if let Some(upstream) = item.get("provider").and_then(Value::as_str) {
+                metadata.insert(
+                    "upstreamProvider".to_owned(),
+                    Value::String(upstream.to_owned()),
+                );
+            }
+            let (thinking_options, default_thinking_option_id) =
+                resolve_pi_thinking_options(item);
             Some(AgentModelDefinition {
                 provider: PI_PROVIDER_ID.to_owned(),
                 id: id.to_owned(),
@@ -1880,8 +2203,8 @@ fn parse_pi_models(resp: &Value) -> Vec<AgentModelDefinition> {
                     .map(ToOwned::to_owned),
                 is_default: item.get("isDefault").and_then(Value::as_bool),
                 is_selectable: Some(true),
-                thinking_options: Vec::new(),
-                default_thinking_option_id: None,
+                thinking_options,
+                default_thinking_option_id,
                 metadata,
             })
         })
@@ -1975,5 +2298,180 @@ fn map_rpc_error(err: JsonlRpcError) -> AgentProviderError {
     AgentProviderError::Other {
         code: err.code(),
         message: err.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod pi_normalization_tests {
+    use super::*;
+
+    fn test_state() -> Arc<Mutex<PiSessionState>> {
+        Arc::new(Mutex::new(PiSessionState {
+            status: AgentStatus::Running,
+            active_turn_id: Some("pi-turn-1".to_owned()),
+            model: Some("k3.2-flash".to_owned()),
+            thinking: Some("medium".to_owned()),
+            session_file: None,
+            detected_mcp: PiMcpDetection {
+                mcp_kind: PiMcpKind::None,
+                detected_extensions: Vec::new(),
+                has_builtin_mcp: false,
+                has_pi_mcp_adapter: false,
+            },
+            model_image_caps: HashMap::new(),
+            model_providers: HashMap::new(),
+            pending_ui: HashMap::new(),
+            streaming_thinking: HashMap::new(),
+            streaming_text: HashMap::new(),
+            active_tools: HashMap::new(),
+        }))
+    }
+
+    #[test]
+    fn normalizes_message_update_thinking_text_and_usage() {
+        let state = test_state();
+        let registry = PiExtensionRegistry::default_registry();
+        let (tx, mut rx) = broadcast::channel(32);
+
+        handle_pi_event(
+            "sess-1",
+            &registry,
+            &state,
+            &tx,
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "Plan " }
+            }),
+        );
+        handle_pi_event(
+            "sess-1",
+            &registry,
+            &state,
+            &tx,
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "step." }
+            }),
+        );
+        handle_pi_event(
+            "sess-1",
+            &registry,
+            &state,
+            &tx,
+            &json!({
+                "type": "message_update",
+                "assistantMessageEvent": { "type": "text_delta", "contentIndex": 1, "delta": "Hello!" },
+                "usage": { "input": 100, "cacheRead": 50, "output": 20 }
+            }),
+        );
+
+        let mut items = Vec::new();
+        let mut usages = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                AgentStreamEvent::TimelineItem { item, identity, .. } => {
+                    items.push((item, identity));
+                }
+                AgentStreamEvent::UsageUpdated {
+                    input_tokens,
+                    output_tokens,
+                } => usages.push((input_tokens, output_tokens)),
+                _ => {}
+            }
+        }
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].0["type"], "reasoning");
+        assert_eq!(items[0].0["text"], "Plan ");
+        assert_eq!(items[1].0["text"], "Plan step.");
+        assert_eq!(items[0].1, items[1].1);
+        assert_eq!(items[2].0["type"], "assistant_message");
+        assert_eq!(items[2].0["text"], "Hello!");
+        assert_eq!(usages, vec![(150, 20)]);
+    }
+
+    #[test]
+    fn folds_tool_execution_start_and_end_under_same_identity() {
+        let state = test_state();
+        let registry = PiExtensionRegistry::default_registry();
+        let (tx, mut rx) = broadcast::channel(32);
+
+        handle_pi_event(
+            "sess-1",
+            &registry,
+            &state,
+            &tx,
+            &json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call-42",
+                "toolName": "read",
+                "args": { "path": "src/main.rs" }
+            }),
+        );
+        handle_pi_event(
+            "sess-1",
+            &registry,
+            &state,
+            &tx,
+            &json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call-42",
+                "isError": false,
+                "result": { "content": [{ "type": "text", "text": "fn main() {}" }] }
+            }),
+        );
+
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        match (first, second) {
+            (
+                AgentStreamEvent::TimelineItem {
+                    item: i1,
+                    identity: id1,
+                    ..
+                },
+                AgentStreamEvent::TimelineItem {
+                    item: i2,
+                    identity: id2,
+                    ..
+                },
+            ) => {
+                assert_eq!(id1, Some("pi-tool:call-42".to_owned()));
+                assert_eq!(id2, id1);
+                assert_eq!(i1["status"], "running");
+                assert_eq!(i2["status"], "completed");
+                assert_eq!(i2["name"], "read");
+            }
+            _ => panic!("expected two TimelineItem events"),
+        }
+    }
+
+    #[test]
+    fn parse_pi_models_populates_thinking_options_and_context_window() {
+        let resp = json!({
+            "data": {
+                "models": [
+                    {
+                        "id": "k3.2-flash",
+                        "label": "Kimi K3.2 Flash",
+                        "provider": "kimi-coding",
+                        "reasoning": true,
+                        "contextWindow": 1000000
+                    }
+                ]
+            }
+        });
+        let models = parse_pi_models(&resp);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "k3.2-flash");
+        assert_eq!(models[0].thinking_options.len(), 6);
+        assert_eq!(
+            models[0].default_thinking_option_id.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(models[0].metadata.get("contextWindow"), Some(&json!(1000000)));
+        assert_eq!(
+            models[0].metadata.get("upstreamProvider"),
+            Some(&json!("kimi-coding"))
+        );
     }
 }

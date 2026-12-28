@@ -1,4 +1,13 @@
 export {
+  applyPaseoTheme,
+  buildNshThemeForPreset,
+  isPaseoThemeId,
+  PASEO_THEME_OPTIONS,
+  type PaseoThemeId,
+  type PaseoThemeOption,
+  type PaseoThemePreview,
+} from "./themes";
+export {
   currentDensity,
   FADING_EDGE_LENGTH,
   resolveDensity,
@@ -201,8 +210,11 @@ export {
   DockArea,
   NavPage,
   NavStack,
+  ResizablePanel,
+  ResizablePanelGroup,
   SplitView,
   TitleBar,
+  WindowDragBar,
   type Axis,
   type ColumnVisibility,
   type DockAreaLayout,
@@ -222,10 +234,13 @@ export {
   type NavStackProps,
   type NavStackState,
   type Placement,
+  type ResizableGroupProps,
+  type ResizablePaneProps,
   type ResizeHandleContext,
   type SplitColumnWidth,
   type SplitViewProps,
   type TitleBarProps,
+  type WindowDragBarProps,
 } from "./shell";
 export {
   baseKeymap,

@@ -6,6 +6,7 @@ import {
   Button,
   HoverCard,
   Icon,
+  IconButton,
   Input,
   Menu,
   MenuItem,
@@ -499,154 +500,149 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
   return (
     <View
       testID={`turn-footer-${props.summary.turnId}`}
-      class="flex-row flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-1.5"
+      class="flex-row flex-wrap items-center gap-1 pt-1"
     >
-      <View class="flex-row flex-wrap items-center gap-1.5">
-        {props.summary.completed && props.summary.copyText ? (
-          <Button
-            testID={`turn-copy-btn-${props.summary.turnId}`}
-            variant="ghost"
-            size="sm"
-            onPress={handleCopy}
-          >
-            {props.copyState === "copied"
+      {props.summary.completed && props.summary.copyText ? (
+        <IconButton
+          testID={`turn-copy-btn-${props.summary.turnId}`}
+          icon={props.copyState === "copied" ? "check" : "copy"}
+          size="sm"
+          variant="ghost"
+          accessibilityLabel={
+            props.copyState === "copied"
               ? t("timelineDeep.turnCopied")
               : props.copyState === "failed"
                 ? t("timelineDeep.turnCopyFailed")
-                : t("timelineDeep.turnCopy")}
-          </Button>
-        ) : null}
+                : t("timelineDeep.turnCopy")
+          }
+          onPress={handleCopy}
+        />
+      ) : null}
 
-        {durationLabel() ? (
-          <Text class="text-xs text-muted-foreground tabular-nums">{durationLabel()}</Text>
-        ) : null}
-
-        {contextTokens() !== null ? (
-          <Text class="text-xs text-muted-foreground tabular-nums">
-            {t("timelineDeep.turnContextWindow", { tokens: contextTokens() ?? 0 })}
-          </Text>
-        ) : null}
-
-        {platform.desktop ? (
-          <HoverCard
-            openDelay={120}
-            closeDelay={180}
-            reducedMotion={props.reducedMotion}
-            testID={`turn-usage-hovercard-${props.summary.turnId}`}
-            trigger={
-              <Button
-                testID={`turn-usage-trigger-${props.summary.turnId}`}
-                variant="ghost"
-                size="sm"
-              >
-                {t("timelineDeep.turnUsageTrigger")}
-              </Button>
-            }
-          >
-            {renderUsageBody()}
-          </HoverCard>
-        ) : (
-          <View>
+      {props.readOnly ? (
+        <IconButton
+          testID={`turn-fork-btn-${props.summary.turnId}`}
+          icon="git-fork"
+          size="sm"
+          variant="ghost"
+          disabled
+          accessibilityLabel={t("timelineDeep.readOnlyDisabledFork")}
+        />
+      ) : (
+        <Menu
+          testID={`turn-fork-menu-${props.summary.turnId}`}
+          presentation="auto"
+          reducedMotion={props.reducedMotion}
+          trigger={
             <Button
-              testID={`turn-usage-trigger-${props.summary.turnId}`}
+              testID={`turn-fork-btn-${props.summary.turnId}`}
               variant="ghost"
               size="sm"
-              onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, true)}
+              hasPopup
+              class="size-7 px-0"
+              accessibilityLabel={t("timelineDeep.forkAction")}
             >
-              {t("timelineDeep.turnUsageTrigger")}
+              <Icon name="git-fork" size="sm" tone="muted-foreground" />
             </Button>
-            <Sheet
-              open={Boolean(props.usageSheetOpen)}
-              side="bottom"
-              detents={["medium"]}
-              accessibilityLabel={t("timelineDeep.turnUsageTitle")}
-              testID={`turn-usage-sheet-${props.summary.turnId}`}
-              onOpenChange={({ open }) =>
-                props.onUsageSheetOpenChange?.(props.summary.turnId, open)
-              }
-              footer={
-                <Button
-                  testID={`turn-usage-sheet-close-${props.summary.turnId}`}
-                  variant="outline"
-                  size="sm"
-                  onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, false)}
-                >
-                  {t("timelineDeep.turnUsageClose")}
-                </Button>
-              }
-            >
-              <View class="p-4">{renderUsageBody()}</View>
-            </Sheet>
-          </View>
-        )}
-      </View>
+          }
+        >
+          <MenuItem
+            testID={`turn-fork-tab-${props.summary.turnId}`}
+            icon="git-branch"
+            onSelect={() => props.onFork?.(props.summary, "tab")}
+          >
+            {t("timelineDeep.forkNewTab")}
+          </MenuItem>
+          <MenuItem
+            testID={`turn-fork-workspace-${props.summary.turnId}`}
+            icon="folder"
+            onSelect={() => props.onFork?.(props.summary, "workspace")}
+          >
+            {t("timelineDeep.forkNewWorkspace")}
+          </MenuItem>
+        </Menu>
+      )}
 
-      <View class="flex-row flex-wrap items-center gap-1.5">
-        <Badge variant="outline" size="sm">
-          {props.summary.completed
-            ? t("timelineDeep.forkLockedLabel", { seq: props.summary.endSeq })
-            : t("timelineDeep.forkLiveLabel")}
-        </Badge>
-
-        {props.summary.completed ? (
-          <Button
-            testID={`turn-rewind-btn-${props.summary.turnId}`}
+      {platform.desktop ? (
+        <HoverCard
+          openDelay={120}
+          closeDelay={180}
+          reducedMotion={props.reducedMotion}
+          testID={`turn-usage-hovercard-${props.summary.turnId}`}
+          trigger={
+            <IconButton
+              testID={`turn-usage-trigger-${props.summary.turnId}`}
+              icon="bar-chart-2"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
+            />
+          }
+        >
+          {renderUsageBody()}
+        </HoverCard>
+      ) : (
+        <View>
+          <IconButton
+            testID={`turn-usage-trigger-${props.summary.turnId}`}
+            icon="bar-chart-2"
+            size="sm"
             variant="ghost"
-            size="sm"
-            disabled={Boolean(props.readOnly)}
-            accessibilityLabel={
-              props.readOnly
-                ? t("timelineDeep.readOnlyDisabledRewind")
-                : t("timelineDeep.rewindAction")
+            accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
+            onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, true)}
+          />
+          <Sheet
+            open={Boolean(props.usageSheetOpen)}
+            side="bottom"
+            detents={["medium"]}
+            accessibilityLabel={t("timelineDeep.turnUsageTitle")}
+            testID={`turn-usage-sheet-${props.summary.turnId}`}
+            onOpenChange={({ open }) =>
+              props.onUsageSheetOpenChange?.(props.summary.turnId, open)
             }
-            onPress={() => props.onRequestRewind?.(props.summary)}
-          >
-            {t("timelineDeep.rewindAction")}
-          </Button>
-        ) : null}
-
-        {props.readOnly ? (
-          <Button
-            testID={`turn-fork-btn-${props.summary.turnId}`}
-            variant="outline"
-            size="sm"
-            disabled
-            accessibilityLabel={t("timelineDeep.readOnlyDisabledFork")}
-          >
-            {t("timelineDeep.forkAction")}
-          </Button>
-        ) : (
-          <Menu
-            testID={`turn-fork-menu-${props.summary.turnId}`}
-            presentation="auto"
-            reducedMotion={props.reducedMotion}
-            trigger={
+            footer={
               <Button
-                testID={`turn-fork-btn-${props.summary.turnId}`}
+                testID={`turn-usage-sheet-close-${props.summary.turnId}`}
                 variant="outline"
                 size="sm"
+                onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, false)}
               >
-                {t("timelineDeep.forkAction")}
+                {t("timelineDeep.turnUsageClose")}
               </Button>
             }
           >
-            <MenuItem
-              testID={`turn-fork-tab-${props.summary.turnId}`}
-              icon="git-branch"
-              onSelect={() => props.onFork?.(props.summary, "tab")}
-            >
-              {t("timelineDeep.forkNewTab")}
-            </MenuItem>
-            <MenuItem
-              testID={`turn-fork-workspace-${props.summary.turnId}`}
-              icon="folder"
-              onSelect={() => props.onFork?.(props.summary, "workspace")}
-            >
-              {t("timelineDeep.forkNewWorkspace")}
-            </MenuItem>
-          </Menu>
-        )}
-      </View>
+            <View class="p-4">{renderUsageBody()}</View>
+          </Sheet>
+        </View>
+      )}
+
+      {props.summary.completed ? (
+        <IconButton
+          testID={`turn-rewind-btn-${props.summary.turnId}`}
+          icon="rotate-ccw"
+          size="sm"
+          variant="ghost"
+          disabled={Boolean(props.readOnly)}
+          accessibilityLabel={
+            props.readOnly
+              ? t("timelineDeep.readOnlyDisabledRewind")
+              : t("timelineDeep.rewindAction")
+          }
+          onPress={() => props.onRequestRewind?.(props.summary)}
+        />
+      ) : null}
+
+      {durationLabel() ? (
+        <Text class="pl-1 text-xs text-muted-foreground tabular-nums">
+          {durationLabel()}
+        </Text>
+      ) : null}
+
+      {!props.summary.completed ? (
+        <Badge variant="info" size="sm">
+          {t("timelineDeep.forkLiveLabel")}
+        </Badge>
+      ) : null}
     </View>
   );
 }
