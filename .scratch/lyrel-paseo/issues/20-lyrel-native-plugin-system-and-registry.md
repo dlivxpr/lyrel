@@ -54,3 +54,7 @@ Blocked by: 02, 04, 06, 12
 6. **插件图标安全校验与防泄漏日志诊断**：
    - SVG 图标统一在 `ext/lyrel-native` 经等价 `findSvgIconProblem` 白名单校验并按哈希缓存，不合法回退占位图标。
    - Daemon 为每插件维护有界内存 tail 环形缓冲供 `lyrel plugin logs <id>` 拉取并同步结构化写入 `daemon.log`，全链路强制脱敏防凭据/二进制帧写入日志。
+
+## Comments
+
+- **2026-12-28 — 实施完成并已合入本地 `main`（保持 `resolved`）**：[Slice 8 spec](../../slice-8-lyrel-native-plugin-system/spec.md) 全部 12 张实施票据（`01`–`12`）与双轴 `code-review` 修复轮（原集成分支 `feat/slice-8-lyrel-native-plugin-system` @ `d594bc1`，代码验证 HEAD `970c8a9`，预合并修复 `f0bf07c`，双轴审查修复 `970c8a9`）已通过本地 squash merge 合入 `main`（提交 `7256e13`）。全部 10 项强制验收门禁均 exit `0`（`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`wasm32-unknown-unknown` 共享三 crate、`ext/lyrel-native` `fmt` & `clippy`、`nsh check`、`nsh build`、`nsh test` **479/479**、`nsh package --target web` **18.2 MB**）；静态红线审计全过（`com.example.lyrel` 未改、21 个内置模块 ID 防抢占、`pluginsEnabled` 默认 `false`、零未签名 `eval`、`src/` 零 `nsh/base` 直接导入与零裸色值、`locales/en.yml` ↔ `locales/zh-CN.yml` **100%** 键对等）。Windows 11 实机 `nsh test --target windows src/plugins/slice8_visual_capture.test.tsx` 6/6 通过且 12 张浅/深色 × Normal/Reduced Motion PNG 已复采核验并更新 [DESIGN.md](../../../DESIGN.md)；上游 NSH `0.11.0` 约束见 [upstream-nsh-011-notes.md](../../slice-8-lyrel-native-plugin-system/upstream-nsh-011-notes.md)。诚实边界与未测项：`macOS`、`Linux`、`iOS`、`Android` 真机视觉、实时 Web 浏览器视觉、`WebView2` 实时渲染外部未信任 HTML 与真实公网 Open Registry / Git 托管源未测。相关临时分支、worktree 与中间截图目录已清理；未推送远端、未开 PR。

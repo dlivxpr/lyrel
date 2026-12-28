@@ -267,9 +267,9 @@ nsh package --target web
 - **`DESIGN.md` Motion Inventory 纪律**：本规格要求在编写任何 Slice 8 客户端界面代码前，先在 `DESIGN.md` 登记 `Plugins Directory, Settings, Extension Panels & HtmlFrame` 行；收口时仅将实际完成实机核查的平台（Windows 11）标为已验证，其余平台与外部服务如实标注未测。
 - **Slice 0–7 回归保护**：保留 UI Gallery 调试入口及 Slice 0–7 全部既有协议、加密、工作流、**Daemon**、**Terminal worker**、代码工作流、安全远连、外部 MCP、内置隧道、**Usage**、内置浏览器/自动化及语音测试，确保 Slice 8 零回归。
 
-## Closure Summary (Local Integration Branch `feat/slice-8-lyrel-native-plugin-system`, HEAD `970c8a9`)
+## Closure Summary (Squash-Merged into Local `main` as `7256e13`)
 
-- **状态**：全部 12 张票据（`01`–`12`）已在本地集成分支 `feat/slice-8-lyrel-native-plugin-system` 完成实现、逐票预合并审查与合入、双轴 `code-review`（`Standards` ∥ `Spec`，对比 `main` `4dd7225`）、统一修复提交（`970c8a9`）、Windows 11 实机浅/深色 × Normal/Reduced Motion 截图复采与目视核验，以及本地 `.scratch/` 结项；未推送远端、未开 PR、未合入 `main`。
+- **状态**：全部 12 张票据（`01`–`12`）已在原集成分支 `feat/slice-8-lyrel-native-plugin-system`（`d594bc1`，代码验证 HEAD `970c8a9`）完成实现、逐票预合并审查与合入、双轴 `code-review`（`Standards` ∥ `Spec`，对比 `main` `4dd7225`）、统一修复提交（`970c8a9`）、Windows 11 实机浅/深色 × Normal/Reduced Motion 截图复采与目视核验，并已通过本地 squash merge 合入 `main`（提交 `7256e13`）；临时分支、worktree 与中间截图目录已清理（未推送远端、未开 PR）。
 - **关键修复**：
   - 预合并审查（Ticket 06 `f0bf07c`）：`ws_authentication_rpc.rs` 以服务端观测 locality（`!is_routed && transport_kind == AccessTransport::Direct`）与客户端提示取交集防伪造 `is_local_client: true`；提取 `AuthenticationRpcContext` 移除 `#[allow(clippy::too_many_arguments)]`。
   - Ticket 12 视觉验收修复（`a1b654f`）：`PluginIconBadge` 深色模式 `tintColor: token("foreground")`、`PluginsDirectoryView` 目录/Registry 去重与 `Inspect` 标签、`markdown_sanitize.ts` 平衡括号链接清洗、`PluginScreenHost` 移除无条件 `flex-1` 消除空白间距。

@@ -14,4 +14,4 @@
 
 ## Comments
 
-- **Resolved (2026-12-28)**: 已合入本地集成分支 \eat/slice-8-lyrel-native-plugin-system\（commit \9f18a9a\，双轴审查修复 \970c8a9\ 补齐 \deep_slots.ts\ \atch()\ 及 \RichComposer.tsx\ / \ProjectWorkspaceDialogs.tsx\ 宿主槽位接线）。\deep_slots.test.tsx\ 8/8 全绿。
+- **Resolved (2026-12-28)**: 已合入原集成分支 `feat/slice-8-lyrel-native-plugin-system`（`9f18a9a`，审查修复 `970c8a9` 补齐 `deep_slots.ts` `batch()` 及 `RichComposer.tsx` / `ProjectWorkspaceDialogs.tsx` 宿主槽位接线），并已 squash merge 合入本地 `main`（`7256e13`）。`deep_slots.test.tsx` 8/8 全绿。

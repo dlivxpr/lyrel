@@ -14,4 +14,4 @@
 
 ## Comments
 
-- **Resolved (2026-12-28)**: 已合入本地集成分支 \eat/slice-8-lyrel-native-plugin-system\（commit \382902b\，双轴审查修复 \970c8a9\ 补齐 \rozen_state.ts\ \subscribeLyrel\ 解绑释放依赖、\html_frame.tsx\ CSPRNG nonce / 精确 origin 导航校验 / 内联 \on*\ 剥离 / 响应式 Schema 表单、\Sidebar.tsx\ 统一槽位渲染与 \	ry/catch\ 隔离、\AppShell.tsx\ \safeDecodeSegment\ 与 \panel_example.tsx\ Timeline/Code block 示例）。\plugin_runtime.test.tsx\ 8/8 全绿。
+- **Resolved (2026-12-28)**: 已合入原集成分支 `feat/slice-8-lyrel-native-plugin-system`（`382902b`，审查修复 `970c8a9` 补齐 `frozen_state.ts` 解绑释放依赖、`html_frame.tsx` CSPRNG nonce / 精确 origin 导航校验 / 剥离内联 `on*` / 响应式 Schema 表单、`Sidebar.tsx` 统一渲染与 `try/catch` 隔离、`AppShell.tsx` `safeDecodeSegment` 与 `panel_example.tsx` Timeline/Code block 示例），并已 squash merge 合入本地 `main`（`7256e13`）。`plugin_runtime.test.tsx` 8/8 全绿。

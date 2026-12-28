@@ -14,4 +14,4 @@
 
 ## Comments
 
-- **Resolved (2026-12-28)**: 已合入本地集成分支 \eat/slice-8-lyrel-native-plugin-system\（commit \ca6d9eb\，双轴审查修复 \970c8a9\ 补齐 \egistry.rs\ \RootCertStore\ 缓存、畸形配置告警日志与 \debug_assertions\ 守卫）。\slice8_plugin_sources_registry_e2e\ 6/6 全绿。
+- **Resolved (2026-12-28)**: 已合入原集成分支 `feat/slice-8-lyrel-native-plugin-system`（`ca6d9eb`，审查修复 `970c8a9` 补齐 `registry.rs` `RootCertStore` 缓存、畸形配置告警与 `debug_assertions` 守卫），并已 squash merge 合入本地 `main`（`7256e13`）。`slice8_plugin_sources_registry_e2e` 6/6 全绿。

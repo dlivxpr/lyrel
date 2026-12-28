@@ -13,4 +13,4 @@
 
 ## Comments
 
-- **Resolved (2026-12-28)**: 已合入本地集成分支 \eat/slice-8-lyrel-native-plugin-system\（预合并修复 \0bf07c\，合入 \5f6a0f0\，双轴审查修复 \970c8a9\ 补齐 \ccess_authenticators.rs\ 注册失败告警日志）。\slice8_plugin_auth_access_usage_e2e\ 3/3 与 \http_ws_security\ 10/10 全绿。
+- **Resolved (2026-12-28)**: 已合入原集成分支 `feat/slice-8-lyrel-native-plugin-system`（预合并修复 `f0bf07c`，合入 `5f6a0f0`，审查修复 `970c8a9` 补齐 `access_authenticators.rs` 注册失败告警日志），并已 squash merge 合入本地 `main`（`7256e13`）。`slice8_plugin_auth_access_usage_e2e` 3/3 与 `http_ws_security` 10/10 全绿。

@@ -13,4 +13,4 @@
 
 ## Comments
 
-- **Resolved (2026-12-28)**: 已合入本地集成分支 \eat/slice-8-lyrel-native-plugin-system\（commit \11bff5d\，双轴审查修复 \970c8a9\ 补齐 \markdown_sanitize.ts\ 未闭合危险标签与引用链接清洗、\PluginLogsDrawer.tsx\ 虚拟化 \<List>\、\PluginsSettingsSection.tsx\ 单插件启用受信任确认弹窗与响应式 \initialTab\、\PluginIconBadge.tsx\ i18n 标签、\PluginsDirectoryView.tsx\ 复合键定位与 \plugin_ui_client.ts\ 结构化权限码判定）。\plugins_ui.test.tsx\ 5/5 与 12 张 Windows 11 截图复采核验全绿。
+- **Resolved (2026-12-28)**: 已合入原集成分支 `feat/slice-8-lyrel-native-plugin-system`（`11bff5d`，审查修复 `970c8a9` 补齐 `markdown_sanitize.ts` 未闭合危险标签与引用链接清洗、`PluginLogsDrawer.tsx` 虚拟化 `<List>`、`PluginsSettingsSection.tsx` 单插件启用受信任确认弹窗与响应式 `initialTab`、`PluginIconBadge.tsx` i18n 标签、`PluginsDirectoryView.tsx` 复合键定位与 `plugin_ui_client.ts` 结构化权限码判定），并已 squash merge 合入本地 `main`（`7256e13`）。`plugins_ui.test.tsx` 5/5 与 12 张 Windows 11 截图复采核验全绿。
