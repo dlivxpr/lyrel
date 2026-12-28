@@ -1,5 +1,12 @@
 import { expect, test } from "nsh/test";
-import { parseClientError, runWithClientErrorHandling } from "./errors";
+import {
+  getAccessDeniedGuidance,
+  isAccessDeniedError,
+  normalizeCapabilityKey,
+  parseClientError,
+  runWithClientErrorHandling,
+  type CapabilityKey,
+} from "./errors";
 
 test("parses DAEMON_CONNECTION_LOST with unknown outcome and never marks retryable", () => {
   const err = new Error(
@@ -67,4 +74,73 @@ test("parseClientError redacts invite tokens, passwords, tokens, and tickets", (
   expect(plain.message).not.toContain("tok_abc123");
   expect(plain.message).not.toContain("tkt_xyz789");
   expect(plain.userDetail).toContain("[redacted]");
+});
+
+test("maps all ERR_ACCESS_DENIED capabilities to structured recoverable guidance", () => {
+  const expectedKeys: CapabilityKey[] = [
+    "clipboard",
+    "picker",
+    "notifications",
+    "openUrl",
+    "speech",
+    "audio",
+    "windows",
+    "network",
+    "application",
+    "fallback",
+  ];
+
+  expect(normalizeCapabilityKey("network.hosts")).toBe("network");
+  expect(normalizeCapabilityKey("network.sockets")).toBe("network");
+  expect(normalizeCapabilityKey("openUrl.schemes")).toBe("openUrl");
+  expect(normalizeCapabilityKey("clipboard")).toBe("clipboard");
+  expect(normalizeCapabilityKey("unknown.custom")).toBe("fallback");
+  expect(normalizeCapabilityKey(undefined)).toBe("fallback");
+
+  for (const key of expectedKeys) {
+    const permission = key === "fallback" ? "mystery.cap" : key;
+    const denied = Object.assign(new Error(`Denied ${permission}`), {
+      code: "ERR_ACCESS_DENIED",
+      permission,
+      resource: `res_${key}`,
+    });
+    expect(isAccessDeniedError(denied)).toBe(true);
+    const parsed = parseClientError(denied);
+    expect(parsed.code).toBe("ERR_ACCESS_DENIED");
+    expect(parsed.capability).toBe(key);
+    expect(parsed.userTitle.length).toBeGreaterThan(0);
+    expect(parsed.userDetail).toContain(`res_${key}`);
+
+    const guidance = getAccessDeniedGuidance(denied);
+    expect(guidance.capability).toBe(key);
+    expect(guidance.permission).toBe(permission);
+    expect(guidance.resource).toBe(`res_${key}`);
+    expect(guidance.titleKey).toBe(`permissions.capabilities.${key}.title`);
+    expect(guidance.descriptionKey).toBe(`permissions.capabilities.${key}.description`);
+    expect(guidance.recoveryKey).toBe(`permissions.capabilities.${key}.recovery`);
+    expect(guidance.supportsAppSettings).toBe(
+      key === "notifications" || key === "speech" || key === "audio" || key === "picker" || key === "clipboard" || key === "fallback",
+    );
+  }
+
+  expect(isAccessDeniedError(new Error("boom"))).toBe(false);
+});
+
+test("parseClientError redacts pmcp_ tokens and Bearer headers", () => {
+  const pmcp = "pmcp_0123456789abcdef_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abc";
+  const truncated16 = "pmcp_0123456789abcdef";
+  const truncated41 = "pmcp_0123456789abcdef_ABCDEFGHIJKLMNOPQRSTUVWX";
+  const bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig";
+  const parsed = parseClientError(
+    `Authorization: Bearer ${bearer} failed using ${pmcp}, ${truncated16}, ${truncated41}, pmcp_ok`,
+  );
+  expect(parsed.message).not.toContain(pmcp);
+  expect(parsed.message).not.toContain(truncated16);
+  expect(parsed.message).not.toContain(truncated41);
+  expect(parsed.message).not.toContain(bearer);
+  expect(parsed.message).toContain("pmcp_ok");
+  expect(parsed.userDetail).not.toContain(pmcp);
+  expect(parsed.userDetail).not.toContain(truncated16);
+  expect(parsed.userDetail).not.toContain(truncated41);
+  expect(parsed.userDetail).not.toContain(bearer);
 });

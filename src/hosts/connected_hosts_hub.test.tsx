@@ -373,6 +373,13 @@ test("Sidebar Host badge enforces all 3 conditions jointly across two live isola
       platform: "windows",
       width: 1280,
       height: 800,
+      storage: {
+        "lyrel.onboarding.state.v1": JSON.stringify({
+          status: "skipped",
+          currentStep: 0,
+          updatedAtMs: 0,
+        }),
+      },
     });
 
     const rowA = `sidebar-ws-${hostA}-${wsIdA}`;

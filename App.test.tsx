@@ -8,6 +8,13 @@ test("opens UI Gallery debug route and counts presses via lyrel-native", async (
     platform: "windows",
     width: 1280,
     height: 800,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
   await app.press("id:titlebar-gallery-btn");
   await app.waitFor("Not pressed yet");

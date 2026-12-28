@@ -52,6 +52,7 @@ const workspacesMirrorSignal = signal<DirectoryWorkspaceView[]>([]);
 const projectsMirrorSignal = signal<DirectoryProjectView[]>([]);
 const mergedLabelsMirrorSignal = signal<MergedWorkspaceLabelDto[]>([]);
 const loadingSignal = signal(false);
+const initialSyncSettledSignal = signal(false);
 const lastErrorSignal = signal<string | null>(null);
 const selectedWorkspaceKeySignal = signal<string | null>(null);
 
@@ -78,6 +79,11 @@ export function mergedLabelsMirror(): MergedWorkspaceLabelDto[] {
 
 export function directoryLoading(): boolean {
   return loadingSignal();
+}
+
+/** `true` once at least one initial Directory sync pass has settled. */
+export function directoryInitialSyncSettled(): boolean {
+  return initialSyncSettledSignal();
 }
 
 export function directoryError(): string | null {
@@ -231,6 +237,7 @@ export async function refreshDirectoryMirror(options?: {
     mergedLabelsMirrorSignal.set(HostRuntime.mergedWorkspaceLabels());
   } finally {
     loadingSignal.set(false);
+    initialSyncSettledSignal.set(true);
   }
 }
 
@@ -311,6 +318,7 @@ export function resetDirectoryMirror(): void {
   projectsMirrorSignal.set([]);
   mergedLabelsMirrorSignal.set([]);
   loadingSignal.set(false);
+  initialSyncSettledSignal.set(false);
   lastErrorSignal.set(null);
   selectedWorkspaceKeySignal.set(null);
 }

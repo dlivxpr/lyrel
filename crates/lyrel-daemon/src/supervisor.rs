@@ -55,6 +55,8 @@ pub struct SupervisorConfig {
     pub stop_timeout: Duration,
     /// Executable invoked with `daemon --worker` (`shell: false`).
     pub worker_executable: PathBuf,
+    /// Optional static web directory served as SPA fallback (`--web-dir`).
+    pub static_dir: Option<PathBuf>,
 }
 
 impl SupervisorConfig {
@@ -67,7 +69,14 @@ impl SupervisorConfig {
             heartbeat_interval: Duration::from_millis(PID_LOCK_HEARTBEAT_INTERVAL_MS),
             stop_timeout: Duration::from_secs(10),
             worker_executable: std::env::current_exe()?,
+            static_dir: None,
         })
+    }
+
+    /// Configures an optional static web directory served by the worker HTTP server.
+    pub fn with_static_dir(mut self, static_dir: Option<PathBuf>) -> Self {
+        self.static_dir = static_dir;
+        self
     }
 }
 
@@ -84,6 +93,8 @@ pub struct WorkerConfig {
     pub server_id: Option<String>,
     /// Whether this worker belongs to a desktop-managed supervisor.
     pub desktop_managed: bool,
+    /// Optional static web directory served as SPA fallback (`--web-dir`).
+    pub static_dir: Option<PathBuf>,
 }
 
 /// Errors returned by supervisor or worker runtime execution.
@@ -391,6 +402,9 @@ fn spawn_and_await_worker(
     if config.desktop_managed {
         cmd.arg("--desktop-managed");
     }
+    if let Some(ref web_dir) = config.static_dir {
+        cmd.arg("--web-dir").arg(web_dir);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
@@ -659,12 +673,12 @@ pub fn run_worker(config: WorkerConfig) -> Result<(), SupervisorError> {
     let http_config = HttpServerConfig {
         server_id: server_id.clone(),
         worker_pid,
-        allowed_hosts: HashSet::new(),
+        allowed_hosts: shared_state.daemon_config.allowed_hostnames(),
         allowed_origins: HashSet::new(),
         bearer_token: None,
         internal_token: None,
         ws_timing: ServerTimingConfig::default(),
-        static_dir: None,
+        static_dir: config.static_dir,
     };
 
     let http_server = match rt.block_on(DaemonHttpServer::bind(

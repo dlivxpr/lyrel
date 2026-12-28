@@ -21,6 +21,13 @@ test("Desktop shell (windows 1280x800): DockArea split, keep-alive, Zoom, Sideba
     platform: "windows",
     width: 1280,
     height: 800,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:app-title-bar");
@@ -113,6 +120,13 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
       platform: "windows",
       width: 1280,
       height: 800,
+      storage: {
+        "lyrel.onboarding.state.v1": JSON.stringify({
+          status: "skipped",
+          currentStep: 0,
+          updatedAtMs: 0,
+        }),
+      },
     });
 
     const rowId = `sidebar-ws-${hostId}-${workspaceId}`;
@@ -145,6 +159,13 @@ test("Sidebar header/footer configuration UI toggles & reorders cleanly, and Set
     platform: "windows",
     width: 1280,
     height: 800,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:sidebar-configure-btn");

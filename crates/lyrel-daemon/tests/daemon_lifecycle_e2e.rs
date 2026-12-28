@@ -334,6 +334,7 @@ fn supervisor_returns_worker_fatal_when_worker_exits_before_connecting() {
         heartbeat_interval: Duration::from_secs(30),
         stop_timeout: Duration::from_secs(3),
         worker_executable: failing_exe,
+        static_dir: None,
     };
 
     let start = Instant::now();

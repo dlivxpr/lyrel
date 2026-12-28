@@ -8187,6 +8187,12 @@ impl HostApi {
         let host_id = this.with(|s| s.host_id.clone());
         send_host_rpc(&host_id, message, idempotent, timeout_ms.unwrap_or(10_000)).await
     }
+
+    /// Sends a reply-less session notification frame (for example `client_heartbeat`
+    /// or `register_push_token`) without registering a pending RPC waiter.
+    pub fn send_notification(&self, message: Value) -> Result<(), String> {
+        send_host_notification(&self.host_id, message)
+    }
 }
 
 fn register_owned_subscription(

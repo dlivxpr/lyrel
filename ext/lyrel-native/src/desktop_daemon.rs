@@ -67,6 +67,65 @@ pub struct VersionReplaceResultDto {
     pub message: String,
 }
 
+/// Result of resolving the bundled single `lyrel` sidecar binary and checking version parity.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct SidecarResolutionDto {
+    /// Whether a candidate `lyrel` sidecar executable was located on disk.
+    pub found: bool,
+    /// Resolved filesystem path to the sidecar binary, if found.
+    pub path: Option<String>,
+    /// Platform-expected binary filename (`"lyrel.exe"` on Windows, `"lyrel"` elsewhere).
+    pub binary_name: String,
+    /// Resolution source: `"explicit"`, `"env"`, `"bundled"`, `"adjacent"`, or `"none"`.
+    pub source: String,
+    /// Version reported by `lyrel --version`, if available.
+    pub reported_version: Option<String>,
+    /// Expected application/sidecar version supplied by the caller.
+    pub expected_version: String,
+    /// Whether `reportedVersion` matches `expectedVersion`.
+    pub version_matches: bool,
+    /// Actionable guidance describing parity or mismatch remediation.
+    pub guidance: String,
+}
+
+/// Metadata for a single versioned `$LYREL_HOME/terminal-worker/<ver>-<hash>/` copy directory.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct TerminalWorkerCopyDto {
+    /// Directory name (`<version>-<hash>`).
+    pub dir_name: String,
+    /// Full path to the versioned copy directory.
+    pub path: String,
+    /// Whether a copied `lyrel` or `lyrel-terminal-worker` binary exists inside the directory.
+    pub executable_exists: bool,
+    /// Whether a copied `shell-integration/` subdirectory is present.
+    pub has_shell_integration: bool,
+    /// Whether at least one active (non-closing) worker record references this copy directory.
+    pub referenced_by_record: bool,
+}
+
+/// Full desktop sidecar update and `terminal-worker` lock-avoidance coordination snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+pub struct SidecarUpdateCoordinationDto {
+    /// Resolved bundled `lyrel` sidecar binary and version parity status.
+    pub sidecar: SidecarResolutionDto,
+    /// Current probe state of `$LYREL_HOME/lyrel.pid`.
+    pub running_daemon: LocalDaemonProbeDto,
+    /// Recommended action: `"ready"`, `"startRequired"`, `"replaceManaged"`, `"attachOnlyWarning"`, `"sidecarMissing"`, or `"sidecarMismatch"`.
+    pub action: String,
+    /// Whether updating the app/sidecar binary will avoid locking running terminal worker executables.
+    pub update_safe_without_locking: bool,
+    /// Path to `$LYREL_HOME/terminal-worker`.
+    pub terminal_worker_root: String,
+    /// Versioned `<ver>-<hash>` directories discovered under `$LYREL_HOME/terminal-worker/`.
+    pub active_worker_copies: Vec<TerminalWorkerCopyDto>,
+    /// Number of discovered `<ver>-<hash>` copy directories no longer referenced by active records.
+    pub stale_worker_copy_count: u32,
+    /// Whether all active worker records (if any) run from detached self-copied versioned directories.
+    pub uses_detached_launcher: bool,
+    /// Human-readable coordination summary and remediation guidance.
+    pub guidance: String,
+}
+
 /// Desktop local daemon manager exposed to TSX as `DesktopDaemon`.
 #[module]
 pub struct DesktopDaemon;
@@ -224,6 +283,84 @@ impl DesktopDaemon {
             read_daemon_log_tail(
                 std::path::Path::new(&home),
                 max_lines.unwrap_or(200).min(2_000) as usize,
+            )
+        }
+    }
+
+    /// Resolves the bundled same-version single `lyrel` sidecar binary and checks version parity.
+    pub fn resolve_sidecar(
+        expected_version: String,
+        explicit_path: Option<String>,
+    ) -> Result<SidecarResolutionDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (expected_version, explicit_path);
+            Err(feature_unavailable_error(
+                "DesktopDaemon.resolveSidecar",
+                "sidecar binary resolution is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(resolve_sidecar_binary(
+                &expected_version,
+                explicit_path.as_deref().map(std::path::Path::new),
+                None,
+            ))
+        }
+    }
+
+    /// Checks sidecar parity, running daemon state, and versioned `$LYREL_HOME/terminal-worker/<ver>-<hash>/`
+    /// coordination so desktop updates (including Windows) never lock running worker binaries.
+    pub fn inspect_sidecar_update(
+        home: String,
+        expected_version: String,
+        explicit_sidecar_path: Option<String>,
+    ) -> Result<SidecarUpdateCoordinationDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (home, expected_version, explicit_sidecar_path);
+            Err(feature_unavailable_error(
+                "DesktopDaemon.inspectSidecarUpdate",
+                "sidecar update coordination is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            inspect_sidecar_update_coordination(
+                std::path::Path::new(&home),
+                &expected_version,
+                explicit_sidecar_path.as_deref().map(std::path::Path::new),
+                None,
+            )
+        }
+    }
+
+    /// Coordinates a safe managed daemon replacement after verifying same-version sidecar parity.
+    ///
+    /// Preserves detached versioned terminal workers (`keep_terminals: true`) and refuses to
+    /// touch external attach-only daemons or replace with a missing/mismatched sidecar.
+    pub fn prepare_sidecar_update(
+        home: String,
+        expected_version: String,
+        explicit_sidecar_path: Option<String>,
+        force: Option<bool>,
+    ) -> Result<VersionReplaceResultDto, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (home, expected_version, explicit_sidecar_path, force);
+            Err(feature_unavailable_error(
+                "DesktopDaemon.prepareSidecarUpdate",
+                "sidecar update preparation is unavailable on web",
+            ))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            prepare_managed_sidecar_update(
+                std::path::Path::new(&home),
+                &expected_version,
+                explicit_sidecar_path.as_deref().map(std::path::Path::new),
+                force.unwrap_or(false),
             )
         }
     }
@@ -449,6 +586,386 @@ pub(crate) fn read_daemon_log_tail(
     Ok(lines[start..].to_vec())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const SIDECAR_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+#[cfg(not(target_arch = "wasm32"))]
+const TERMINAL_WORKER_RESERVED_SUBDIRS: [&str; 2] = ["records", "sock"];
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const fn sidecar_binary_name() -> &'static str {
+    if cfg!(windows) { "lyrel.exe" } else { "lyrel" }
+}
+
+/// Extracts a normalized version string (e.g. `"0.1.0"`) from `lyrel --version` output.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_sidecar_version_output(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        for token in line.split_whitespace() {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')
+            });
+            let candidate = trimmed.strip_prefix('v').unwrap_or(trimmed);
+            let valid_chars = candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+            if valid_chars
+                && candidate.contains('.')
+                && candidate.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            {
+                return Some(candidate.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn normalize_version_str(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn probe_sidecar_version(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    let deadline = std::time::Instant::now() + SIDECAR_VERSION_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_string(&mut stdout);
+    }
+    if let Some(v) = parse_sidecar_version_output(&stdout) {
+        return Some(v);
+    }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_string(&mut stderr);
+    }
+    parse_sidecar_version_output(&stderr)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resolve_sidecar_binary(
+    expected_version: &str,
+    explicit_path: Option<&std::path::Path>,
+    bundle_dir_override: Option<&std::path::Path>,
+) -> SidecarResolutionDto {
+    let bin_name = sidecar_binary_name();
+    let expected_norm = normalize_version_str(expected_version).to_owned();
+
+    let mut candidates: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+    if let Some(p) = explicit_path {
+        candidates.push(("explicit", p.to_path_buf()));
+    }
+    if let Ok(env_path) = std::env::var("LYREL_SIDECAR_EXE") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            candidates.push(("env", std::path::PathBuf::from(trimmed)));
+        }
+    }
+    if let Some(bundle_dir) = bundle_dir_override {
+        candidates.push(("bundled", bundle_dir.join(bin_name)));
+        candidates.push(("bundled", bundle_dir.join("sidecar").join(bin_name)));
+        candidates.push(("bundled", bundle_dir.join("bin").join(bin_name)));
+    } else if let Ok(current) = std::env::current_exe()
+        && let Some(parent) = current.parent()
+    {
+        candidates.push(("adjacent", parent.join(bin_name)));
+        candidates.push(("bundled", parent.join("sidecar").join(bin_name)));
+        candidates.push(("bundled", parent.join("bin").join(bin_name)));
+        #[cfg(target_os = "macos")]
+        if let Some(contents_dir) = parent.parent() {
+            candidates.push(("bundled", contents_dir.join("Resources").join(bin_name)));
+        }
+    }
+
+    let found_entry = candidates.into_iter().find(|(_, path)| path.is_file());
+
+    let Some((source, path)) = found_entry else {
+        return SidecarResolutionDto {
+            found: false,
+            path: None,
+            binary_name: bin_name.to_owned(),
+            source: "none".to_owned(),
+            reported_version: None,
+            expected_version: expected_norm.clone(),
+            version_matches: false,
+            guidance: format!(
+                "Bundled sidecar binary '{bin_name}' (version {expected_norm}) was not found. Reinstall the desktop package or set LYREL_SIDECAR_EXE to a matching '{bin_name}' binary."
+            ),
+        };
+    };
+
+    let reported_version = probe_sidecar_version(&path);
+    let version_matches = reported_version
+        .as_deref()
+        .is_some_and(|v| normalize_version_str(v) == expected_norm);
+    let path_str = path.to_string_lossy().into_owned();
+    let guidance = match (reported_version.as_deref(), version_matches) {
+        (Some(rep), true) => format!(
+            "Bundled sidecar '{bin_name}' matches expected version {expected_norm} (reported {rep})."
+        ),
+        (Some(rep), false) => format!(
+            "Sidecar version mismatch: found '{bin_name}' v{rep} at '{path_str}', expected v{expected_norm}. Replace the sidecar binary from the matching desktop release before starting or upgrading."
+        ),
+        (None, _) => format!(
+            "Unable to verify version of '{bin_name}' at '{path_str}' (expected v{expected_norm}). Verify the binary is executable and supports '--version'."
+        ),
+    };
+
+    SidecarResolutionDto {
+        found: true,
+        path: Some(path_str),
+        binary_name: bin_name.to_owned(),
+        source: source.to_owned(),
+        reported_version,
+        expected_version: expected_norm,
+        version_matches,
+        guidance,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WorkerDirectoryInspection {
+    root: std::path::PathBuf,
+    copies: Vec<TerminalWorkerCopyDto>,
+    stale_count: u32,
+    uses_detached_launcher: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn inspect_terminal_worker_dir(home: &std::path::Path) -> WorkerDirectoryInspection {
+    use std::collections::BTreeSet;
+
+    let root = home.join("terminal-worker");
+    let records_dir = root.join("records");
+    let mut referenced_copy_names: BTreeSet<String> = BTreeSet::new();
+    let mut active_record_count = 0usize;
+    let mut all_active_copied = true;
+
+    if let Ok(rd) = std::fs::read_dir(&records_dir) {
+        for entry in rd.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.ends_with(".json") || name.starts_with("closing-") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                active_record_count += 1;
+                all_active_copied = false;
+                continue;
+            };
+            active_record_count += 1;
+            let copied = val
+                .get("runtime")
+                .and_then(|r| r.get("copied"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let copy_dir = val
+                .get("runtime")
+                .and_then(|r| r.get("copyDir"))
+                .and_then(serde_json::Value::as_str);
+            if !copied {
+                all_active_copied = false;
+            }
+            if let Some(dir_str) = copy_dir
+                && let Some(base) = std::path::Path::new(dir_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+            {
+                referenced_copy_names.insert(base.to_owned());
+            } else if copied {
+                all_active_copied = false;
+            }
+        }
+    }
+
+    let mut copies = Vec::new();
+    let mut stale_count = 0u32;
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    if let Ok(rd) = std::fs::read_dir(&root) {
+        for entry in rd.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if TERMINAL_WORKER_RESERVED_SUBDIRS.contains(&dir_name.as_str()) {
+                continue;
+            }
+            let dir_path = entry.path();
+            let executable_exists = dir_path.join(format!("lyrel{exe_suffix}")).is_file()
+                || dir_path
+                    .join(format!("lyrel-terminal-worker{exe_suffix}"))
+                    .is_file();
+            let has_shell_integration = dir_path.join("shell-integration").is_dir();
+            let referenced_by_record = referenced_copy_names.contains(&dir_name);
+            if !referenced_by_record {
+                stale_count = stale_count.saturating_add(1);
+            }
+            copies.push(TerminalWorkerCopyDto {
+                dir_name,
+                path: dir_path.to_string_lossy().into_owned(),
+                executable_exists,
+                has_shell_integration,
+                referenced_by_record,
+            });
+        }
+    }
+    copies.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+
+    let uses_detached_launcher = active_record_count == 0 || all_active_copied;
+    WorkerDirectoryInspection {
+        root,
+        copies,
+        stale_count,
+        uses_detached_launcher,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn inspect_sidecar_update_coordination(
+    home: &std::path::Path,
+    expected_version: &str,
+    explicit_sidecar_path: Option<&std::path::Path>,
+    bundle_dir_override: Option<&std::path::Path>,
+) -> Result<SidecarUpdateCoordinationDto, String> {
+    let sidecar =
+        resolve_sidecar_binary(expected_version, explicit_sidecar_path, bundle_dir_override);
+    let running_daemon = probe_local_daemon(home)?;
+    let workers = inspect_terminal_worker_dir(home);
+
+    let running_matches = running_daemon
+        .version
+        .as_deref()
+        .is_some_and(|v| normalize_version_str(v) == sidecar.expected_version);
+
+    let (action, guidance) = if !sidecar.found {
+        ("sidecarMissing", sidecar.guidance.clone())
+    } else if !sidecar.version_matches {
+        ("sidecarMismatch", sidecar.guidance.clone())
+    } else if !running_daemon.found {
+        (
+            "startRequired",
+            "Matching sidecar is ready and no daemon is running; start the managed daemon."
+                .to_owned(),
+        )
+    } else if running_matches {
+        (
+            "ready",
+            "Sidecar and running daemon match the expected version.".to_owned(),
+        )
+    } else if running_daemon.attach_only {
+        (
+            "attachOnlyWarning",
+            format!(
+                "Running external daemon ({}) differs from expected v{}; refusing automatic replacement. Restart the external daemon manually.",
+                running_daemon.version.as_deref().unwrap_or("unknown"),
+                sidecar.expected_version
+            ),
+        )
+    } else if workers.uses_detached_launcher {
+        (
+            "replaceManaged",
+            format!(
+                "Managed daemon ({}) differs from bundled sidecar v{}; safe to replace with keepTerminals=true using detached versioned terminal workers.",
+                running_daemon.version.as_deref().unwrap_or("unknown"),
+                sidecar.expected_version
+            ),
+        )
+    } else {
+        (
+            "replaceManaged",
+            format!(
+                "Managed daemon ({}) differs from bundled sidecar v{}, but at least one active terminal worker is not executing from a versioned copy; restart may lock or interrupt terminals.",
+                running_daemon.version.as_deref().unwrap_or("unknown"),
+                sidecar.expected_version
+            ),
+        )
+    };
+
+    let update_safe_without_locking = !running_daemon.found || workers.uses_detached_launcher;
+
+    Ok(SidecarUpdateCoordinationDto {
+        sidecar,
+        running_daemon,
+        action: action.to_owned(),
+        update_safe_without_locking,
+        terminal_worker_root: workers.root.to_string_lossy().into_owned(),
+        active_worker_copies: workers.copies,
+        stale_worker_copy_count: workers.stale_count,
+        uses_detached_launcher: workers.uses_detached_launcher,
+        guidance,
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prepare_managed_sidecar_update(
+    home: &std::path::Path,
+    expected_version: &str,
+    explicit_sidecar_path: Option<&std::path::Path>,
+    force: bool,
+) -> Result<VersionReplaceResultDto, String> {
+    let coord =
+        inspect_sidecar_update_coordination(home, expected_version, explicit_sidecar_path, None)?;
+    if !coord.sidecar.found {
+        return Err(coded_error(
+            CODE_DAEMON_MANAGER_ERROR,
+            coord.sidecar.guidance,
+            false,
+        ));
+    }
+    if !coord.sidecar.version_matches {
+        return Err(coded_error(
+            CODE_DAEMON_MANAGER_ERROR,
+            coord.sidecar.guidance,
+            false,
+        ));
+    }
+    if !coord.running_daemon.found {
+        return Ok(VersionReplaceResultDto {
+            action: "none".to_owned(),
+            attach_only: false,
+            message: "no running daemon found; matching sidecar ready to start".to_owned(),
+        });
+    }
+    let running_ver = coord.running_daemon.version.as_deref().unwrap_or("unknown");
+    replace_on_version_mismatch(home, running_ver, expected_version, force)
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -506,5 +1023,138 @@ mod tests {
         std::fs::write(dir.path().join("daemon.log"), content).unwrap();
         let tail = read_daemon_log_tail(dir.path(), 3).unwrap();
         assert_eq!(tail, vec!["line-8", "line-9", "line-10"]);
+    }
+
+    fn write_fake_sidecar(dir: &std::path::Path, version: &str) -> std::path::PathBuf {
+        let path = dir.join(sidecar_binary_name());
+        #[cfg(windows)]
+        {
+            let cmd_path = dir.join("lyrel.cmd");
+            std::fs::write(&cmd_path, format!("@echo off\r\necho lyrel {version}\r\n")).unwrap();
+            let _ = path;
+            cmd_path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&path, format!("#!/bin/sh\necho 'lyrel {version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        }
+    }
+
+    #[test]
+    fn sidecar_version_parser_extracts_semver_tokens() {
+        assert_eq!(
+            parse_sidecar_version_output("lyrel 0.1.0\n"),
+            Some("0.1.0".to_owned())
+        );
+        assert_eq!(
+            parse_sidecar_version_output("lyrel-daemon v0.2.3-beta.1\n"),
+            Some("0.2.3-beta.1".to_owned())
+        );
+        assert_eq!(parse_sidecar_version_output("no version here"), None);
+    }
+
+    #[test]
+    fn sidecar_coordination_checks_parity_and_versioned_terminal_worker_dirs() {
+        let home = TempDir::new().unwrap();
+        let bundle = TempDir::new().unwrap();
+        let sidecar = write_fake_sidecar(bundle.path(), "0.2.0");
+
+        // Prepare versioned worker copies: one active referenced, one stale unreferenced.
+        let tw_root = home.path().join("terminal-worker");
+        let records = tw_root.join("records");
+        let sock = tw_root.join("sock");
+        let active_copy = tw_root.join("0.1.0-aaa111bbb222");
+        let stale_copy = tw_root.join("0.0.9-ccc333ddd444");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::create_dir_all(&sock).unwrap();
+        std::fs::create_dir_all(active_copy.join("shell-integration")).unwrap();
+        std::fs::create_dir_all(&stale_copy).unwrap();
+        let exe_name = sidecar_binary_name();
+        std::fs::write(active_copy.join(exe_name), b"stub").unwrap();
+        std::fs::write(stale_copy.join(exe_name), b"old").unwrap();
+
+        let rec_json = serde_json::json!({
+            "recordId": "rec-1",
+            "pid": 4242,
+            "runtime": {
+                "copied": true,
+                "executablePath": active_copy.join(exe_name),
+                "copyDir": active_copy,
+                "breakawayApplied": true
+            }
+        });
+        std::fs::write(records.join("4242.json"), rec_json.to_string()).unwrap();
+
+        // Managed daemon running older version -> replaceManaged, update_safe_without_locking=true.
+        std::fs::write(
+            home.path().join("lyrel.pid"),
+            r#"{"pid":9001,"listen":"127.0.0.1:6789","serverId":"srv_m","desktopManaged":true,"version":"0.1.0"}"#,
+        )
+        .unwrap();
+
+        let ok = inspect_sidecar_update_coordination(home.path(), "0.2.0", Some(&sidecar), None)
+            .unwrap();
+        assert!(ok.sidecar.found);
+        assert!(ok.sidecar.version_matches);
+        assert_eq!(ok.sidecar.reported_version.as_deref(), Some("0.2.0"));
+        assert_eq!(ok.action, "replaceManaged");
+        assert!(ok.uses_detached_launcher);
+        assert!(ok.update_safe_without_locking);
+        assert_eq!(ok.active_worker_copies.len(), 2);
+        assert_eq!(ok.stale_worker_copy_count, 1);
+        let active_dto = ok
+            .active_worker_copies
+            .iter()
+            .find(|c| c.dir_name == "0.1.0-aaa111bbb222")
+            .unwrap();
+        assert!(active_dto.referenced_by_record);
+        assert!(active_dto.executable_exists);
+        assert!(active_dto.has_shell_integration);
+
+        // Mismatched expected version -> sidecarMismatch & prepare refuses.
+        let mismatch =
+            inspect_sidecar_update_coordination(home.path(), "0.3.0", Some(&sidecar), None)
+                .unwrap();
+        assert!(!mismatch.sidecar.version_matches);
+        assert_eq!(mismatch.action, "sidecarMismatch");
+        assert!(mismatch.guidance.contains("mismatch"));
+        let err = prepare_managed_sidecar_update(home.path(), "0.3.0", Some(&sidecar), false)
+            .unwrap_err();
+        assert!(err.contains(CODE_DAEMON_MANAGER_ERROR));
+
+        // External attach-only daemon -> attachOnlyWarning.
+        std::fs::write(
+            home.path().join("lyrel.pid"),
+            r#"{"pid":9002,"listen":"127.0.0.1:6789","serverId":"srv_e","desktopManaged":false,"version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let ext = inspect_sidecar_update_coordination(home.path(), "0.2.0", Some(&sidecar), None)
+            .unwrap();
+        assert_eq!(ext.action, "attachOnlyWarning");
+
+        // Uncopied worker record -> update_safe_without_locking=false.
+        std::fs::write(
+            records.join("4242.json"),
+            r#"{"recordId":"rec-1","pid":4242,"runtime":{"copied":false,"executablePath":"C:\\Program Files\\Lyrel\\lyrel.exe"}}"#,
+        )
+        .unwrap();
+        let unsafe_upd =
+            inspect_sidecar_update_coordination(home.path(), "0.2.0", Some(&sidecar), None)
+                .unwrap();
+        assert!(!unsafe_upd.uses_detached_launcher);
+        assert!(!unsafe_upd.update_safe_without_locking);
+    }
+
+    #[test]
+    fn sidecar_missing_reports_guidance() {
+        let dir = TempDir::new().unwrap();
+        let res = resolve_sidecar_binary("0.1.0", None, Some(dir.path()));
+        assert!(!res.found);
+        assert_eq!(res.source, "none");
+        assert!(!res.version_matches);
+        assert!(res.guidance.contains("not found"));
     }
 }

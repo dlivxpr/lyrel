@@ -1,0 +1,68 @@
+# F-Droid Metadata Template for Lyrel (Android, optional no-FCM source build)
+#
+# Status: TEMPLATE ONLY — do NOT submit until:
+#   1. The placeholder Application ID `com.example.lyrel` in `nsh.json` has been
+#      explicitly confirmed and replaced with the real reverse-domain ID (recommended
+#      template: `dev.lyrel.app`).
+#   2. A tagged public release exists with verified reproducible source build flags.
+#   3. The repository contains zero proprietary binaries, signing keys, or FCM config.
+#
+# Notice:
+#   - Replace `<...>` placeholders when creating the actual F-Droid merge request.
+#   - F-Droid signs the resulting APK with F-Droid's own signing key; never commit
+#     local `.keystore` / `.jks` files or passwords anywhere in this repository.
+#   - Without proprietary Google FCM services (`LYREL_DISABLE_FCM=1`), `PushBridge`
+#     reports `availability: "fcmDisabled"` (`fcmDisabled: true`) and Lyrel gracefully
+#     falls back to live-connection local notifications without crashing.
+
+Categories:
+  - Development
+  - Connectivity
+License: Apache-2.0
+AuthorName: Lyrel Maintainers
+WebSite: https://example.org/lyrel
+SourceCode: https://github.com/<org>/lyrel
+IssueTracker: https://github.com/<org>/lyrel/issues
+Changelog: https://github.com/<org>/lyrel/blob/main/CHANGELOG.md
+
+AutoName: Lyrel
+Summary: Agentic development environment client and daemon companion
+Description: |-
+  Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on NSH
+  and Rust. Connect to a self-hosted Lyrel Daemon over direct LAN, SSH, or E2EE
+  Relay to manage agent sessions, workspaces, worktrees, terminals, diffs, and
+  plugins.
+
+  This F-Droid build excludes proprietary Firebase Cloud Messaging (FCM). When
+  the app is connected to a Daemon, notifications gracefully fall back to
+  live-connection local notifications.
+
+RepoType: git
+Repo: https://github.com/<org>/lyrel.git
+
+Builds:
+  - versionName: '1.0.0'
+    versionCode: 1
+    commit: v1.0.0
+    subdir: .
+    # Optional flags for reproducible offline/source builds once the Android host
+    # and NSH toolchain versions are pinned in CI.
+    env:
+      LYREL_DISABLE_FCM: "1"
+    prebuild:
+      - # Ensure no proprietary Google Services JSON or FCM SDK artifacts exist.
+      - test ! -f app/google-services.json
+      - # Verify the placeholder app id has been replaced prior to release tagging.
+      - "! grep -q 'com.example.lyrel' nsh.json"
+    build:
+      - # Pin NSH CLI and Rust toolchain matching `ext/lyrel-native/Cargo.toml` (0.11.0).
+      - # Example build command once Android SDK, NDK, and `nsh` are installed:
+      - nsh package --target android --format apk --id <confirmed-app-id> --app-version $$VERSION$$ --build $$VERCODE$$ --abi arm64-v8a
+    # Note: Verify the exact output path inside `.nsh/out/` for the pinned NSH version
+    # and archive `<Name>-android.map` alongside Rust debug symbols during release builds.
+    output: .nsh/out/<Name>-android.apk
+
+AutoUpdateMode: None
+UpdateCheckMode: None
+CurrentVersion: '1.0.0'
+CurrentVersionCode: 1

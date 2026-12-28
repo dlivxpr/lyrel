@@ -1,0 +1,106 @@
+/**
+ * Persisted cross-platform notification preferences and Daemon wire serializer.
+ */
+import { Storage } from "nsh";
+
+export const NOTIFICATION_PREFS_STORAGE_KEY = "lyrel.notifications.prefs.v1";
+
+/** Per-plugin push filter entry matching Daemon `PushSubscriptionFilter`. */
+export interface WirePluginPushFilter {
+  readonly kind: "plugin";
+  readonly pluginId: string;
+  readonly enabled: boolean;
+}
+
+/** Exact wire schema matching Daemon `PushTokenPreferences`. */
+export interface WirePushTokenPreferences {
+  readonly enabled: boolean;
+  readonly hidePreviews: boolean;
+  readonly pluginNotifications: boolean;
+  readonly filters: WirePluginPushFilter[];
+}
+
+/** Client-side persisted notification preferences. */
+export interface NotificationPreferences {
+  readonly enabled: boolean;
+  readonly hidePreviews: boolean;
+  readonly pluginNotifications: boolean;
+  /** Per-plugin overrides keyed by `pluginId`. */
+  readonly pluginFilters: Readonly<Record<string, boolean>>;
+  /** Optional Desktop system `Tray` icon toggle (ignored on Mobile/Web). */
+  readonly trayEnabled: boolean;
+}
+
+export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
+  enabled: true,
+  hidePreviews: false,
+  pluginNotifications: true,
+  pluginFilters: {},
+  trayEnabled: false,
+};
+
+/** Normalizes untrusted or partial stored JSON into valid [`NotificationPreferences`]. */
+export function normalizeNotificationPreferences(raw: unknown): NotificationPreferences {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_NOTIFICATION_PREFERENCES, pluginFilters: {} };
+  }
+  const rec = raw as Record<string, unknown>;
+  const pluginFilters: Record<string, boolean> = {};
+  if (rec.pluginFilters && typeof rec.pluginFilters === "object") {
+    for (const [key, val] of Object.entries(rec.pluginFilters as Record<string, unknown>)) {
+      const id = key.trim();
+      if (id && typeof val === "boolean") {
+        pluginFilters[id] = val;
+      }
+    }
+  }
+  return {
+    enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
+    hidePreviews: typeof rec.hidePreviews === "boolean" ? rec.hidePreviews : false,
+    pluginNotifications:
+      typeof rec.pluginNotifications === "boolean" ? rec.pluginNotifications : true,
+    pluginFilters,
+    trayEnabled: typeof rec.trayEnabled === "boolean" ? rec.trayEnabled : false,
+  };
+}
+
+/** Converts client preferences to the Daemon `PushTokenPreferences` wire shape. */
+export function toWirePushPreferences(prefs: NotificationPreferences): WirePushTokenPreferences {
+  const filters: WirePluginPushFilter[] = Object.keys(prefs.pluginFilters)
+    .sort()
+    .map((pluginId) => ({
+      kind: "plugin",
+      pluginId,
+      enabled: Boolean(prefs.pluginFilters[pluginId]),
+    }));
+
+  return {
+    enabled: prefs.enabled,
+    hidePreviews: prefs.hidePreviews,
+    pluginNotifications: prefs.pluginNotifications,
+    filters,
+  };
+}
+
+/** Loads persisted notification preferences from `Storage`, falling back to defaults. */
+export async function loadNotificationPreferences(): Promise<NotificationPreferences> {
+  try {
+    const raw = await Storage.getItem(NOTIFICATION_PREFS_STORAGE_KEY);
+    if (!raw) return normalizeNotificationPreferences(null);
+    return normalizeNotificationPreferences(JSON.parse(raw));
+  } catch {
+    return normalizeNotificationPreferences(null);
+  }
+}
+
+/** Persists notification preferences into `Storage` (best-effort). */
+export async function saveNotificationPreferences(prefs: NotificationPreferences): Promise<void> {
+  try {
+    await Storage.setItem(
+      NOTIFICATION_PREFS_STORAGE_KEY,
+      JSON.stringify(normalizeNotificationPreferences(prefs)),
+    );
+  } catch {
+    // Non-fatal in constrained storage environments.
+  }
+}

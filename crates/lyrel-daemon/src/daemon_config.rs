@@ -4,6 +4,7 @@
 //! modifying that legacy file. Unknown JSON keys are preserved across writes so sibling
 //! subsystems (such as `daemon.mcpServer`) can share the same file cleanly.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -83,6 +84,29 @@ impl DaemonConfigStore {
     pub fn plugins_enabled(&self) -> bool {
         let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
         plugins_enabled_in_value(&guard)
+    }
+
+    /// Returns configured additional allowed hostnames (`hostnames` / `daemon.hostnames`).
+    pub fn allowed_hostnames(&self) -> HashSet<String> {
+        let guard = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hosts = HashSet::new();
+        for list in [
+            guard.get("hostnames").and_then(Value::as_array),
+            guard
+                .get("daemon")
+                .and_then(|d| d.get("hostnames"))
+                .and_then(Value::as_array),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in list {
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    hosts.insert(s.to_owned());
+                }
+            }
+        }
+        hosts
     }
 
     /// Deep-merges `patch` into the current configuration, writes atomically to `lyrel.json`,

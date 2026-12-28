@@ -39,6 +39,8 @@ import {
   pushMobileSheetTab,
   resolveSwipeTargetPanel,
   setMobilePanel,
+  setShellStatusBanner,
+  shellStatusBanner,
   type MobilePanel,
 } from "../store";
 import {
@@ -953,23 +955,27 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
 
   return (
     <View testID="mobile-shell-root" class="flex-1 bg-background text-foreground">
-      {() =>
-        statusNotice() ? (
+      {() => {
+        const notice = statusNotice() ?? shellStatusBanner();
+        return notice ? (
           <View
             testID="mobile-status-banner"
             class="flex-row items-center justify-between gap-2 border-b border-border bg-muted px-3 py-1.5"
           >
-            <Text class="flex-1 text-xs text-muted-foreground">{statusNotice()}</Text>
+            <Text class="flex-1 text-xs text-muted-foreground">{notice}</Text>
             <Button
               variant="ghost"
               size="sm"
-              onPress={() => statusNotice.set(null)}
+              onPress={() => {
+                statusNotice.set(null);
+                setShellStatusBanner(null);
+              }}
             >
               {t("ui.dismiss")}
             </Button>
           </View>
-        ) : null
-      }
+        ) : null;
+      }}
 
       {() =>
         isTabletViewport(windowSize().width) ? (

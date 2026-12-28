@@ -1,6 +1,11 @@
 import { signal, UrlScheme } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import {
+  evaluateExternalUrl,
+  recordPendingExternalAction,
+  type ExternalProtocolDecision,
+} from "./external_protocol_policy";
+import {
   formatRoutePath,
   parseDeepLink,
   parseRoute,
@@ -56,8 +61,12 @@ export function parseIncomingUrl(rawUrl: string | null | undefined): AppRoute | 
  * Installs bidirectional `UrlScheme` synchronization for both Web browser history
  * (`"change"`) and native deep links (`"open"`). Returns a cleanup callback.
  */
-export function installRouterUrlSync(onDeepLink?: (route: AppRoute) => void): () => void {
-  const initial = parseIncomingUrl(UrlScheme.url());
+export function installRouterUrlSync(
+  onDeepLink?: (route: AppRoute) => void,
+  onExternalDecision?: (decision: ExternalProtocolDecision) => void,
+): () => void {
+  const initialRaw = UrlScheme.url();
+  const initial = parseIncomingUrl(initialRaw);
   if (initial) {
     syncingFromUrl = true;
     try {
@@ -68,14 +77,31 @@ export function installRouterUrlSync(onDeepLink?: (route: AppRoute) => void): ()
   }
 
   const stopOpen = UrlScheme.on("open", ({ url }) => {
-    const parsed = parseIncomingUrl(url);
-    if (!parsed) return;
+    const decision = evaluateExternalUrl(url);
+    if (!decision.allowed) {
+      onExternalDecision?.(decision);
+      return;
+    }
     syncingFromUrl = true;
     try {
-      if (onDeepLink) {
-        onDeepLink(parsed);
+      if (decision.action.kind === "navigate") {
+        if (onDeepLink) {
+          onDeepLink(decision.action.route);
+        } else {
+          navigate(decision.action.route, { skipUrlSync: true });
+        }
       } else {
-        navigate(parsed, { skipUrlSync: true });
+        recordPendingExternalAction(decision.action);
+        if (onExternalDecision) {
+          onExternalDecision(decision);
+        } else if (decision.action.kind === "pair-invite") {
+          const target: AppRoute = { kind: "settings", section: "devices" };
+          if (onDeepLink) {
+            onDeepLink(target);
+          } else {
+            navigate(target, { skipUrlSync: true });
+          }
+        }
       }
     } finally {
       syncingFromUrl = false;

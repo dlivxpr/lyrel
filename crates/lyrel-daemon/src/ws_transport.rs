@@ -39,7 +39,8 @@ use lyrel_protocol::session::browser_automation::{
 };
 use lyrel_protocol::session::checkout_forge::{CheckoutForgeInbound, CheckoutForgeOutbound};
 use lyrel_protocol::session::daemon::{
-    DaemonInbound, DaemonOutbound, RpcErrorPayload, SessionEventSubscription, StatusPayload,
+    DaemonInbound, DaemonOutbound, RequestIdOnly, RpcErrorPayload, SessionEventSubscription,
+    StatusPayload,
 };
 use lyrel_protocol::session::fs::FsOutbound;
 use lyrel_protocol::session::projects::{ProjectsInbound, ProjectsOutbound};
@@ -719,6 +720,7 @@ async fn run_session_loop_inner(
     state.speech.dictation.cleanup_owner(source_id);
     state.plugins.auth_sources().detach_source(source_id);
     state.plugins.rpc().detach_source(source_id);
+    state.notifications.detach_client(source_id);
     state.delivery.detach(source_id);
     if let Some(tok) = active_session_token {
         let account_id = state
@@ -1324,13 +1326,20 @@ async fn finalize_admission(
                     token.cancel.clone(),
                 ));
             }
-            if AuthorizationService::new()
+            let can_receive_notifications = AuthorizationService::new()
                 .check_outbound(
                     &authz,
                     crate::authorization::OutboundOperation::PluginNotification,
                 )
-                .is_ok()
-            {
+                .is_ok();
+            state.notifications.attach_client(
+                source_id,
+                token.public_session_id.clone(),
+                admission.account_id.clone(),
+                sender.clone(),
+                can_receive_notifications,
+            );
+            if can_receive_notifications {
                 drop(spawn_plugin_notification_forwarder(
                     Arc::clone(state),
                     sender.clone(),
@@ -1641,6 +1650,11 @@ async fn handle_session_message(
                     }
                 }
             }
+            DaemonInbound::DiagnosticsRequest(req) => {
+                let payload =
+                    crate::diagnostics::build_redacted_diagnostics(&req.request_id, state).await;
+                send_session_outbound(sender, &DaemonOutbound::DiagnosticsResponse { payload });
+            }
             DaemonInbound::GetDaemonConfigRequest(req) => {
                 let config = state.daemon_config.get();
                 let resp = DaemonOutbound::GetDaemonConfigResponse {
@@ -1668,6 +1682,70 @@ async fn handle_session_message(
                             sender,
                             &req.request_id,
                             Some("set_daemon_config_request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+            }
+            DaemonInbound::ClientHeartbeat(hb) => {
+                if let Err(err) = state.notifications.record_heartbeat(
+                    source_id,
+                    &hb,
+                    crate::notifications::now_epoch_ms(),
+                ) {
+                    send_rpc_error(
+                        sender,
+                        "",
+                        Some("client_heartbeat"),
+                        err.code(),
+                        &err.to_string(),
+                    );
+                }
+            }
+            DaemonInbound::RegisterPushToken(req) => {
+                if let Err(err) = state.notifications.register_push_token(
+                    &req.token,
+                    &caller.account_id,
+                    req.preferences.as_ref(),
+                ) {
+                    send_rpc_error(
+                        sender,
+                        "",
+                        Some("register_push_token"),
+                        err.code(),
+                        &err.to_string(),
+                    );
+                }
+            }
+            DaemonInbound::PushUnregisterRequest(req) => {
+                let is_admin = authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::AccessManage,
+                    &crate::authorization::ResourceTarget::Global,
+                ) || authz.allows_permission_for(
+                    lyrel_protocol::envelope::DaemonPermission::DaemonManage,
+                    &crate::authorization::ResourceTarget::Global,
+                );
+                match state.notifications.unregister_push_token(
+                    &req.token,
+                    &caller.account_id,
+                    is_admin,
+                ) {
+                    Ok(_) => {
+                        send_session_outbound(
+                            sender,
+                            &DaemonOutbound::PushUnregisterResponse {
+                                payload: RequestIdOnly {
+                                    request_id: req.request_id,
+                                },
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            sender,
+                            &req.request_id,
+                            Some("push.unregister.request"),
                             err.code(),
                             &err.to_string(),
                         );
@@ -3592,6 +3670,78 @@ fn handle_workspaces_message(
                 ),
             }
         }
+        WorkspacesInbound::WorkspaceSetupRunRequest(req) => {
+            let state = Arc::clone(state);
+            let sender = sender.clone();
+            let request_id = req.request_id;
+            let workspace_id = req.workspace_id;
+            tokio::spawn(async move {
+                let workspace = match state.workspaces.get(&workspace_id) {
+                    Ok(Some(ws)) => ws,
+                    Ok(None) => {
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("workspace.setup.run.request"),
+                            "workspace_not_found",
+                            &format!("Workspace '{workspace_id}' not found"),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        send_rpc_error(
+                            &sender,
+                            &request_id,
+                            Some("workspace.setup.run.request"),
+                            err.code(),
+                            &err.to_string(),
+                        );
+                        return;
+                    }
+                };
+                let cwd = std::path::PathBuf::from(&workspace.cwd);
+                let repo_root = workspace
+                    .repo_root
+                    .as_deref()
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.is_dir())
+                    .unwrap_or_else(|| cwd.clone());
+                let ws_id = workspace.workspace_id.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    if crate::git_cli::is_worktree_untrusted(&repo_root) {
+                        (true, Vec::new())
+                    } else {
+                        (
+                            false,
+                            crate::project_config::run_worktree_setup_commands(
+                                &repo_root, &cwd, &ws_id,
+                            ),
+                        )
+                    }
+                })
+                .await;
+                match res {
+                    Ok((skipped_untrusted, results)) => send_session_json(
+                        &sender,
+                        &WorkspacesOutbound::WorkspaceSetupRunResponse {
+                            payload: json!({
+                                "requestId": request_id,
+                                "workspaceId": workspace_id,
+                                "skippedUntrusted": skipped_untrusted,
+                                "results": results,
+                            }),
+                        },
+                    ),
+                    Err(join_err) => send_rpc_error(
+                        &sender,
+                        &request_id,
+                        Some("workspace.setup.run.request"),
+                        "internal_error",
+                        &join_err.to_string(),
+                    ),
+                }
+            });
+        }
         WorkspacesInbound::WorkspaceScriptListRequest(req) => {
             match state.workspace_scripts.list_scripts(&req.workspace_id) {
                 Ok(scripts) => send_session_json(
@@ -3818,6 +3968,9 @@ fn spawn_plugin_notification_forwarder(
                 _ = cancel.cancelled() => break,
                 evt = rx.recv() => match evt {
                     Ok(payload) => {
+                        if state.notifications.has_any_presence_tracked() {
+                            continue;
+                        }
                         send_session_json(
                             &sender,
                             &lyrel_protocol::session::plugins::PluginsOutbound::Notification {

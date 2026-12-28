@@ -14,7 +14,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_manager::{
-    AgentManagerEvent, CreateAgentInput, ForkAgentInput, SendMessageOutcome,
+    AgentManagerEvent, CreateAgentInput, ForkAgentInput, ImportAgentInput, SendMessageOutcome,
 };
 use crate::agent_timeline::{
     TimelineAppendInput, TimelineCursor, TimelineFetchDirection, TimelineFetchOptions,
@@ -1488,6 +1488,277 @@ pub fn handle_agents_timeline_message(
                 }
             });
         }
+        AgentsTimelineInbound::DeleteAgentRequest(req) => {
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match agents.delete_agent(&req.agent_id).await {
+                    Ok(deleted) => send_session_json_pub(
+                        &sender,
+                        &AgentsTimelineOutbound::AgentDeleted {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "agentId": req.agent_id,
+                                "deleted": deleted,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("delete_agent_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        AgentsTimelineInbound::ImportAgentRequest(req) => {
+            let provider = req
+                .extra
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let session_id = req
+                .extra
+                .get("sessionId")
+                .or_else(|| req.extra.get("providerSessionId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let cwd = req
+                .extra
+                .get("cwd")
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_owned();
+            let workspace_id = req
+                .extra
+                .get("workspaceId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let title = req
+                .extra
+                .get("title")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let model = req
+                .extra
+                .get("model")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let mode = req
+                .extra
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let thinking = req
+                .extra
+                .get("thinking")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let labels = parse_string_map(req.extra.get("labels")).unwrap_or_default();
+            let id = req
+                .extra
+                .get("agentId")
+                .or_else(|| req.extra.get("id"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            let req_id = req.request_id;
+            tokio::spawn(async move {
+                match agents
+                    .import_agent(ImportAgentInput {
+                        id,
+                        provider,
+                        session_id,
+                        cwd,
+                        workspace_id,
+                        title,
+                        model,
+                        mode,
+                        thinking,
+                        labels,
+                    })
+                    .await
+                {
+                    Ok(agent) => send_session_json_pub(
+                        &sender,
+                        &AgentsTimelineOutbound::AgentCreateResponse {
+                            payload: json!({
+                                "requestId": req_id,
+                                "agent": agent,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req_id,
+                        Some("import_agent_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        AgentsTimelineInbound::RefreshAgentRequest(req) => {
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match agents.refresh_agent(&req.agent_id).await {
+                    Ok(agent) => send_session_json_pub(
+                        &sender,
+                        &AgentsTimelineOutbound::UpdateAgentResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "agent": agent,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("refresh_agent_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        AgentsTimelineInbound::UpdateAgentRequest(req) => {
+            let Some(agent_id) = req
+                .extra
+                .get("agentId")
+                .or_else(|| req.extra.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("update_agent_request"),
+                    "invalid_message",
+                    "agentId is required",
+                );
+                return;
+            };
+            let title = req
+                .extra
+                .get("title")
+                .or_else(|| req.extra.get("name"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let labels = parse_string_map(req.extra.get("labels"));
+            let thinking = req
+                .extra
+                .get("thinking")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                let res = if title.is_some() || labels.is_some() {
+                    agents.update_agent_metadata(&agent_id, title, labels).await
+                } else {
+                    match agents.get_agent(&agent_id) {
+                        Ok(Some(a)) => Ok(a),
+                        Ok(None) => Err(crate::agent_manager::AgentManagerError::NotFound(
+                            agent_id.clone(),
+                        )),
+                        Err(e) => Err(e),
+                    }
+                };
+                match res {
+                    Ok(mut agent) => {
+                        if let Some(t) = thinking {
+                            match agents.set_thinking(&agent_id, Some(t)).await {
+                                Ok(updated) => agent = updated,
+                                Err(err) => {
+                                    send_rpc_error_pub(
+                                        &sender,
+                                        &req.request_id,
+                                        Some("update_agent_request"),
+                                        err.code(),
+                                        &err.to_string(),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        send_session_json_pub(
+                            &sender,
+                            &AgentsTimelineOutbound::UpdateAgentResponse {
+                                payload: json!({
+                                    "requestId": req.request_id,
+                                    "agent": agent,
+                                }),
+                            },
+                        );
+                    }
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("update_agent_request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
+        AgentsTimelineInbound::AgentMetadataUpdateRequest(req) => {
+            let Some(agent_id) = req
+                .extra
+                .get("agentId")
+                .or_else(|| req.extra.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+            else {
+                send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("agent.metadata.update.request"),
+                    "invalid_message",
+                    "agentId is required",
+                );
+                return;
+            };
+            let title = req
+                .extra
+                .get("title")
+                .or_else(|| req.extra.get("name"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let labels = parse_string_map(req.extra.get("labels"));
+            let agents = Arc::clone(&state.agents);
+            let sender = sender.clone();
+            tokio::spawn(async move {
+                match agents.update_agent_metadata(&agent_id, title, labels).await {
+                    Ok(agent) => send_session_json_pub(
+                        &sender,
+                        &AgentsTimelineOutbound::AgentMetadataUpdateResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "agent": agent,
+                            }),
+                        },
+                    ),
+                    Err(err) => send_rpc_error_pub(
+                        &sender,
+                        &req.request_id,
+                        Some("agent.metadata.update.request"),
+                        err.code(),
+                        &err.to_string(),
+                    ),
+                }
+            });
+        }
         AgentsTimelineInbound::AgentDetachRequest(req) => {
             let agents = Arc::clone(&state.agents);
             let sender = sender.clone();
@@ -2317,5 +2588,35 @@ fn parse_tool_policy(raw: Option<&Value>) -> ToolPolicy {
         preapproved,
         unmatched,
         deny_message,
+    }
+}
+
+fn parse_string_map(raw: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    match raw {
+        Some(Value::Object(map)) => {
+            let mut out = BTreeMap::new();
+            for (k, v) in map {
+                let s = match v {
+                    Value::String(val) => val.clone(),
+                    other => other.to_string(),
+                };
+                out.insert(k.clone(), s);
+            }
+            Some(out)
+        }
+        Some(Value::Array(items)) => {
+            let mut out = BTreeMap::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if let Some((k, v)) = s.split_once('=') {
+                        out.insert(k.to_owned(), v.to_owned());
+                    } else if !s.is_empty() {
+                        out.insert(s.to_owned(), "true".to_owned());
+                    }
+                }
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }

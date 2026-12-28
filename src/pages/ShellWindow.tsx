@@ -1,4 +1,4 @@
-import { cleanup, platform, View, type JSX, type Point } from "nsh";
+import { cleanup, effect, lifecycle, platform, View, type JSX, type Point } from "nsh";
 import { Application, isAvailable as desktopAvailable, Menu, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { Head } from "nsh/web";
@@ -9,18 +9,38 @@ import {
   openDesktopRouteWindow,
   registerShellCommands,
 } from "../components/AppShell";
-import { startDirectorySync } from "../components/directory_state";
+import {
+  directoryInitialSyncSettled,
+  startDirectorySync,
+} from "../components/directory_state";
 import { MobileShell } from "../components/MobileShell";
 import {
+  closeOnboarding,
+  hydrateOnboardingOnLaunch,
+  onboardingOpen,
+  onboardingReopened,
+  OnboardingWizard,
+} from "../onboarding";
+import {
+  createColdStartDeepLinkGuard,
+  createNotificationService,
+  createPresenceReporter,
+  resolveDeviceType,
+  setAppNotificationService,
+} from "../notifications";
+import {
   currentRoute,
+  evaluateOpenFiles,
+  evaluateSecondInstance,
   formatRouteTitle,
   installRouterUrlSync,
   isMultiWindowSupported,
   navigate,
-  parseLaunchTarget,
+  recordPendingExternalAction,
   type AppRoute,
+  type ExternalProtocolDecision,
 } from "../router";
-import { hydrateShellConfig, saveWindowBounds } from "../store";
+import { hydrateShellConfig, saveWindowBounds, setShellStatusBanner } from "../store";
 import { GalleryPage } from "./GalleryPage";
 import { SettingsPage } from "./SettingsPage";
 
@@ -87,22 +107,132 @@ export function RootShell(): JSX.Element {
     }
   };
 
+  const handleExternalDecision = (decision: ExternalProtocolDecision) => {
+    if (!decision.allowed) {
+      if (decision.reason === "empty") {
+        Window.get("main")?.focus();
+      } else {
+        setShellStatusBanner(
+          t("externalProtocol.rejectedNotice", { reason: decision.reason }),
+        );
+        Window.get("main")?.focus();
+      }
+      return;
+    }
+
+    const { action } = decision;
+    switch (action.kind) {
+      case "navigate":
+        openRouteWindow(action.route);
+        return;
+      case "pair-invite":
+        recordPendingExternalAction(action);
+        setShellStatusBanner(t("externalProtocol.pairInviteQueued"));
+        openRouteWindow({ kind: "settings", section: "devices" });
+        return;
+      case "open-project":
+        recordPendingExternalAction(action);
+        setShellStatusBanner(
+          t("externalProtocol.openProjectQueued", { path: action.dirPath }),
+        );
+        Window.get("main")?.focus();
+        return;
+    }
+  };
+
   // Component body runs once: register shell wiring & clean up on unmount (never inside `effect`).
   void hydrateShellConfig();
   const stopCommands = registerShellCommands({
     dockRef: getActiveDockRef,
     openWindowRoute: (route) => openRouteWindow(route),
   });
-  const stopRouter = installRouterUrlSync((deepRoute) => {
-    if (isMultiWindowSupported() && deepRoute.kind !== "home") {
-      openRouteWindow(deepRoute);
-    } else {
-      navigate(deepRoute, { skipUrlSync: true });
-    }
-  });
+  const stopRouter = installRouterUrlSync(
+    (deepRoute) => {
+      if (isMultiWindowSupported() && deepRoute.kind !== "home") {
+        openRouteWindow(deepRoute);
+      } else {
+        navigate(deepRoute, { skipUrlSync: true });
+      }
+    },
+    (decision) => handleExternalDecision(decision),
+  );
 
   let stopDir: (() => void) | null = null;
   let disposed = false;
+
+  const deepLinkGuard = createColdStartDeepLinkGuard({
+    onNavigate: (targetRoute) => {
+      if (isMultiWindowSupported() && targetRoute.kind !== "home") {
+        openRouteWindow(targetRoute);
+      } else {
+        navigate(targetRoute);
+      }
+    },
+    onMissingTarget: () => {
+      setShellStatusBanner(t("notifications.missingTargetNotice"));
+    },
+    onRejected: (reason) => {
+      setShellStatusBanner(t("notifications.rejectedTargetNotice", { reason }));
+    },
+    onPairInvite: (rawUrl) => {
+      handleExternalDecision({
+        allowed: true,
+        action: {
+          kind: "pair-invite",
+          scheme: rawUrl.toLowerCase().startsWith("paseo://") ? "paseo" : "lyrel",
+          rawUrl,
+          source: rawUrl.toLowerCase().startsWith("paseo://") ? "paseo-compat" : "lyrel-url",
+        },
+      });
+    },
+  });
+
+  const notificationService = createNotificationService({
+    deepLinkGuard,
+    onShowMainWindow: () => {
+      const win = Window.get("main");
+      win?.show();
+      win?.focus();
+    },
+  });
+  setAppNotificationService(notificationService);
+  queueMicrotask(() => {
+    if (disposed) return;
+    notificationService.start();
+    void notificationService.hydrate();
+    void hydrateOnboardingOnLaunch();
+  });
+
+  // Flush any queued cold-start notification route as soon as Directory initial sync settles.
+  effect(() => {
+    if (directoryInitialSyncSettled()) {
+      queueMicrotask(() => {
+        if (!disposed) deepLinkGuard.flushIfReady();
+      });
+    }
+  });
+
+  // Presence reporter is strictly fail-open and never gates `agent_stream` or rendering.
+  const presenceReporter = createPresenceReporter({
+    deviceType: resolveDeviceType({ desktop: platform.desktop, os: platform.os }),
+  });
+  presenceReporter.start();
+  effect(() => {
+    const route = currentRoute();
+    presenceReporter.reportFocus({
+      focusedAgentId: route.kind === "agent" ? route.agentId : null,
+      focusedTerminalId: route.kind === "terminal" ? (route.terminalId ?? null) : null,
+    });
+    presenceReporter.reportActivity();
+  });
+  effect(() => {
+    const state = lifecycle();
+    presenceReporter.reportVisibility(state === "active");
+    queueMicrotask(() => {
+      if (!disposed) void presenceReporter.flushNow();
+    });
+  });
+
   void startDirectorySync().then((stop) => {
     if (disposed) {
       stop();
@@ -116,32 +246,22 @@ export function RootShell(): JSX.Element {
     Menu.setApplicationMenu(buildAppMenu());
 
     stops.push(
-      Application.on("secondInstance", ({ args }) => {
-        const target = parseLaunchTarget(args);
-        if (target) {
-          openRouteWindow(target);
-        } else {
-          Window.get("main")?.focus();
-        }
+      Application.on("secondInstance", ({ args, cwd }) => {
+        handleExternalDecision(evaluateSecondInstance(args, cwd));
       }),
     );
 
     stops.push(
       Application.on("openFiles", ({ paths }) => {
-        const first = paths[0];
-        if (!first) return;
-        const target = parseLaunchTarget(paths);
-        if (target) {
-          openRouteWindow(target);
-        } else {
-          openRouteWindow({ kind: "home" });
-        }
+        handleExternalDecision(evaluateOpenFiles(paths));
       }),
     );
   }
 
   cleanup(() => {
     disposed = true;
+    presenceReporter.stop();
+    notificationService.stop();
     stopCommands();
     stopRouter();
     stopDir?.();
@@ -164,6 +284,17 @@ export function RootShell(): JSX.Element {
             renderGallery={() => <GalleryPage />}
           />
         )
+      }
+      {() =>
+        onboardingOpen() ? (
+          <OnboardingWizard
+            open={onboardingOpen()}
+            reopened={onboardingReopened()}
+            onOpenChange={(open) => {
+              if (!open) closeOnboarding();
+            }}
+          />
+        ) : null
       }
     </View>
   );

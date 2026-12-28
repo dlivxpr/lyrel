@@ -114,6 +114,8 @@ pub struct AgentRecord {
     pub attention_required: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskTrackItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Request parameters for creating a new agent session.
@@ -132,6 +134,21 @@ pub struct CreateAgentInput {
     pub background: bool,
     pub internal: bool,
     pub parent_agent_id: Option<String>,
+}
+
+/// Request parameters for importing an existing external provider session.
+#[derive(Debug, Clone)]
+pub struct ImportAgentInput {
+    pub id: Option<String>,
+    pub provider: String,
+    pub session_id: String,
+    pub cwd: String,
+    pub workspace_id: Option<String>,
+    pub title: Option<String>,
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    pub thinking: Option<String>,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Request parameters for forking an existing agent session.
@@ -693,6 +710,7 @@ impl AgentManager {
             archived_at: None,
             attention_required: None,
             tasks: Vec::new(),
+            labels: BTreeMap::new(),
         };
         self.save_agent_record(&record)?;
 
@@ -1265,6 +1283,176 @@ impl AgentManager {
                 agent: Box::new(record.clone()),
             });
             Ok(record)
+        })
+        .await
+    }
+
+    /// Imports an existing provider session handle as a persisted Lyrel agent record.
+    pub async fn import_agent(
+        self: &Arc<Self>,
+        input: ImportAgentInput,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        let provider_id = input.provider.trim().to_owned();
+        let session_id = input.session_id.trim().to_owned();
+        if provider_id.is_empty() || session_id.is_empty() {
+            return Err(AgentManagerError::Provider(AgentProviderError::Other {
+                code: "invalid_message",
+                message: "provider and sessionId are required to import an agent".to_owned(),
+            }));
+        }
+        let id = input
+            .id
+            .unwrap_or_else(|| format!("agent_{}", Uuid::new_v4().simple()));
+        let now = now_iso();
+        let record = AgentRecord {
+            id: id.clone(),
+            provider: provider_id.clone(),
+            cwd: input.cwd,
+            workspace_id: input.workspace_id,
+            title: input.title,
+            status: AgentStatus::Initializing,
+            model: input.model,
+            mode: input.mode,
+            thinking: input.thinking,
+            provider_options: BTreeMap::new(),
+            tool_policy: ToolPolicy::default(),
+            internal: false,
+            background: false,
+            parent_agent_id: None,
+            forked_from_agent_id: None,
+            fork_boundary_seq: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            last_activity_at: Some(now),
+            last_user_message_at: None,
+            archived_at: None,
+            attention_required: None,
+            tasks: Vec::new(),
+            labels: input.labels,
+        };
+        self.save_agent_record(&record)?;
+        let handle = AgentPersistenceHandle {
+            provider: provider_id,
+            session_id,
+            is_session_id: true,
+            metadata: BTreeMap::new(),
+        };
+        self.save_persistence_handle(&id, &handle)?;
+
+        let imported = self
+            .enqueue_lifecycle_mutation(&id, || async {
+                let session = match self.start_provider_session(&record, Some(handle)).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let del_id = id.clone();
+                        let _ = self.db.write(move |tx| {
+                            tx.execute("DELETE FROM agents WHERE id = ?1", params![del_id])?;
+                            Ok(())
+                        });
+                        return Err(err);
+                    }
+                };
+                self.install_runtime(&record.id, session);
+                let mut updated = record.clone();
+                updated.status = AgentStatus::Idle;
+                updated.updated_at = now_iso();
+                self.save_agent_record(&updated)?;
+                self.emit(AgentManagerEvent::AgentUpdated {
+                    agent: Box::new(updated.clone()),
+                });
+                self.emit(AgentManagerEvent::AgentStatus {
+                    agent_id: updated.id.clone(),
+                    status: AgentStatus::Idle,
+                });
+                Ok::<_, AgentManagerError>(updated)
+            })
+            .await?;
+
+        self.sync_agent_directory_entry(&imported);
+        Ok(imported)
+    }
+
+    /// Reloads/reattaches an agent's live provider runtime from persisted state.
+    pub async fn refresh_agent(
+        self: &Arc<Self>,
+        agent_id: &str,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        self.enqueue_lifecycle_mutation(agent_id, || async {
+            let mut record = self
+                .get_agent(agent_id)?
+                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
+            self.stop_runtime(agent_id).await;
+            let handle = self.load_current_persistence_handle(agent_id)?;
+            let session = self.start_provider_session(&record, handle).await?;
+            self.install_runtime(agent_id, session);
+            record.status = AgentStatus::Idle;
+            record.updated_at = now_iso();
+            self.save_agent_record(&record)?;
+            self.emit(AgentManagerEvent::AgentUpdated {
+                agent: Box::new(record.clone()),
+            });
+            self.emit(AgentManagerEvent::AgentStatus {
+                agent_id: record.id.clone(),
+                status: AgentStatus::Idle,
+            });
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Updates mutable agent metadata (`title` and/or `labels`) and persists the record.
+    pub async fn update_agent_metadata(
+        self: &Arc<Self>,
+        agent_id: &str,
+        title: Option<String>,
+        labels: Option<BTreeMap<String, String>>,
+    ) -> Result<AgentRecord, AgentManagerError> {
+        self.enqueue_lifecycle_mutation(agent_id, || async {
+            let mut record = self
+                .get_agent(agent_id)?
+                .ok_or_else(|| AgentManagerError::NotFound(agent_id.to_owned()))?;
+            if let Some(new_title) = title {
+                record.title = if new_title.is_empty() {
+                    None
+                } else {
+                    Some(new_title)
+                };
+            }
+            if let Some(new_labels) = labels {
+                for (k, v) in new_labels {
+                    if !k.is_empty() {
+                        record.labels.insert(k, v);
+                    }
+                }
+            }
+            record.updated_at = now_iso();
+            self.save_agent_record(&record)?;
+            self.emit(AgentManagerEvent::AgentUpdated {
+                agent: Box::new(record.clone()),
+            });
+            Ok(record)
+        })
+        .await
+    }
+
+    /// Permanently deletes an agent session record and stops any live runtime.
+    pub async fn delete_agent(self: &Arc<Self>, agent_id: &str) -> Result<bool, AgentManagerError> {
+        self.enqueue_lifecycle_mutation(agent_id, || async {
+            let exists = self.get_agent(agent_id)?.is_some();
+            if !exists {
+                return Err(AgentManagerError::NotFound(agent_id.to_owned()));
+            }
+            self.stop_runtime(agent_id).await;
+            self.mcp_tokens.revoke_agent(agent_id);
+            let aid = agent_id.to_owned();
+            let deleted = self.db.write(move |tx| {
+                let count = tx.execute("DELETE FROM agents WHERE id = ?1", params![aid])?;
+                Ok(count > 0)
+            })?;
+            if let Ok(mut archive) = self.agent_archive_sync.lock() {
+                archive.remove_with_update(agent_id, None);
+            }
+            Ok(deleted)
         })
         .await
     }

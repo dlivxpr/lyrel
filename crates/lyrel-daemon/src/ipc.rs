@@ -1,5 +1,7 @@
 //! Private local IPC (POSIX `0700`/`0600` UDS; Windows owner-only DACL Named Pipe) and control frames.
 
+#[cfg(unix)]
+use std::io::Read;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};

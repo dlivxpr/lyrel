@@ -8,6 +8,13 @@ test("lyrel-native exposes protocol limits, close-code disambiguation, negotiati
     platform: "windows",
     width: 1280,
     height: 800,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   // Verify existing counter seam still works via the UI Gallery debug route.

@@ -280,6 +280,7 @@ pub async fn fetch_registry_json(
             // Double-defense: ensure zero sensitive headers ever leave on cross-origin hops.
             Vec::new()
         };
+        #[cfg(debug_assertions)]
         debug_assert!(
             attach_auth
                 || hop_headers

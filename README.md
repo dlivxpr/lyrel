@@ -1,75 +1,116 @@
 # Lyrel
 
-A TSX app extended with Rust. `App.tsx` is the app (split it into modules under `src/` as it grows), and its Rust lives
-in `ext/`: `ext/lyrel-native` is an [nshm](https://nsh.dev/docs/nshm) of the app's own, listed in `nsh.json` `"dependencies"` by
-path, whose `#[native_module("lyrel-native")]` exports a component (`Badge`), a module (`Format`) and a class
-(`Counter`) that `App.tsx` imports from `lyrel-native`.
+English | [简体中文](README.zh-CN.md)
+
+Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.11.0`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
+
+> **Placeholder Application ID:** `nsh.json` currently keeps `"id": "com.example.lyrel"` during development and verification. Do **not** publish or distribute a formal release build until a maintainer confirms and replaces it with the final reverse-domain ID (recommended template: `dev.lyrel.app`). See [Packaging & Release Guide](docs/release/packaging-and-release.md).
+
+## Architecture & Layout
 
 ```text
-App.tsx              the entry
-src/                 the app's TSX modules
-ext/                 the app's Rust: one nshm crate per directory
-└── lyrel-native/
-    ├── Cargo.toml
-    └── src/lib.rs
-nsh.json             "dependencies": { "lyrel-native": { "path": "ext/lyrel-native" } }
+App.tsx                 Thin NSH application shell (mount + top-level window)
+src/                    TSX UI modules, stores, routes, onboarding, diagnostics, and about/updater views
+ext/lyrel-native/       Standalone Rust nshm crate (wasm32-compatible bridges, DesktopDaemon, PushBridge, DiagnosticsExporter)
+crates/
+├── lyrel-protocol/     Pure-Rust wire protocol & schema crate (zero tokio/nsh-core; wasm32 clean)
+├── lyrel-crypto/       Pure-Rust E2EE & Ed25519 device-auth crate (zero tokio/nsh-core; wasm32 clean)
+├── lyrel-workflows/    Pure-Rust workflow/state helpers (zero tokio/nsh-core; wasm32 clean)
+├── lyrel-plugin-sdk/   Native plugin SDK contracts
+├── lyrel-terminal-worker/ Detached versioned PTY worker (`$LYREL_HOME/terminal-worker/<ver>-<hash>/`)
+├── lyrel-daemon/       Supervisor/worker daemon, SQLite, HTTP/WS server, notifications, diagnostics, embedded web
+└── lyrel-cli/          Single multi-role `lyrel` binary (CLI, daemon, terminal worker, speech worker, hooks)
+docs/
+├── adr/                Architecture Decision Records (ADR-0001 through ADR-0005)
+└── release/            Packaging, sidecar, symbol archival, F-Droid template, and release notes templates
+Dockerfile              Multi-stage Debian slim image (zero Node.js, non-root `lyrel`, port `6789`, `/home/lyrel`)
+nsh.json                App metadata, `singleInstance`, URL schemes, minimal `capabilities` allowlist
 ```
 
-Add another crate with `cargo new --lib ext/<name>` and `nsh add --path ext/<name>`.
+## Key Phase 1 Capabilities
+
+- **Single multi-role `lyrel` binary (`crates/lyrel-cli`):**
+  - Dispatches the full `clap` CLI frontend, `--daemon` (supervisor/worker), `--terminal-worker` (`--launch` / `--serve`), `--speech-worker`, and ultra-fast fail-open `hooks` (`hooks <agent> <event>`).
+  - Covers 18 subcommand groups (`agent`, `daemon`, `workspace`, hidden compatibility `worktree`, `project`, `terminal`, `script`, `schedule`, `heartbeat`, `provider`, `usage`, `host`, `hub`, `access`, `auth`, `permit`, `plugin`, `speech`), 16 top-level shortcuts (`ls`, `run`, `import`, `attach`, `logs`, `stop`, `delete`, `send`, `inspect`, `wait`, `archive`, `start`, `status`, `restart`, `reload`, `pair`), `clone`, `onboard` (default when invoked with no arguments), and implicit `<dir>` desktop `open-project`.
+  - Uses isolated `$LYREL_HOME` (default `~/.lyrel`) and default port `6789`, separate from `~/.paseo` and port `6767`.
+  - Stores per-Host CLI Ed25519 keys under `$LYREL_HOME/client-keypair.json.hosts/` (`0600` atomic writes), blocked from daemon file transfer routes.
+- **Cross-platform notifications & deep links:**
+  - Daemon `computeNotificationPlan` (`PRESENCE_THRESHOLD_MS = 180_000`) with focus suppression, single active client in-app delivery, remote push fallback, unread `finished` deduplication, `hidePreviews` server-side redaction, plugin notification filtering, and invalid token revocation.
+  - Desktop local notifications, badge counts, and optional system `Tray`; Mobile APNs/FCM `PushBridge` (with explicit `fcmDisabled` graceful fallback to live-connection local notifications for no-FCM builds such as F-Droid) and cold-start routing awaiting **Directory** readiness; Web online browser notification fallback.
+- **Onboarding, diagnostics, about & updater:**
+  - Skippable Onboarding wizard (local provider CLI detection, managed daemon controls, optional Relay pairing).
+  - Centralized external protocol policy for `lyrel://` and allowlisted `paseo://` pairing links, plus desktop `singleInstance` `<dir>` routing.
+  - Two-layer redacted Diagnostics Center (structural secret-file exclusion + pattern scrubbing).
+  - About view with embedded Changelog and Desktop `nsh/updater` integration coordinated with `DesktopDaemon` sidecar parity checks.
+- **Production `nsh.json` capability allowlist:**
+  - Explicit minimal `capabilities` allowlist validated by `nsh build`, paired with unified `ERR_ACCESS_DENIED` recovery guidance in the UI.
+- **Self-hosted Web & Docker:**
+  - `lyrel daemon` serves the packaged `nsh package --target web` bundle via compile-time embedding (`LYREL_EMBED_WEB_DIR`) or runtime override (`--web-dir <path>`), keeping `/mcp`, `/api/*`, `/_internal/*`, and `/public/*` strictly excluded from SPA fallback.
+  - Default builds embed a minimal valid self-hosted SPA shell fallback when `LYREL_EMBED_WEB_DIR` is unset.
+
+## Self-Hosted Web Deployment
+
+Package the Web client and serve it through `lyrel daemon`:
 
 ```sh
-nsh run                      # this machine's backend; --target ios, android, web, macos, linux, windows or gpui
-nsh check                    # type checks App.tsx against the declarations generated from it
-nsh test                     # App.test.tsx, headless (cargo test in ext/<crate> for the Rust); --target to run it on a platform
-nsh package --target web     # or ios, android, macos, linux, windows
+# 1. Generate types and package the static web bundle into .nsh/out/Lyrel
+nsh check
+nsh package --target web
+
+# 2a. Runtime override with --web-dir
+lyrel daemon run --home "$LYREL_HOME" --listen 127.0.0.1:6789 --web-dir .nsh/out/Lyrel
+
+# 2b. Or compile-time embedding into the single `lyrel` binary
+LYREL_EMBED_WEB_DIR="$(pwd)/.nsh/out/Lyrel" cargo build --release -p lyrel-cli --bin lyrel
+./target/release/lyrel daemon run --home "$LYREL_HOME" --listen 127.0.0.1:6789
 ```
 
-`nsh` describes the crate's exports with a small program of the crate and builds the app's hosts with it linked in.
-TSX edits are hot updates; Rust edits rebuild and restart the app. The first build writes the crate's TypeScript declarations into
-`.nsh/types/lyrel-native.d.ts`, doc comments included.
+On Windows PowerShell:
 
-A function or a member runs the way its Rust signature says: one that is not `async` runs inside the TSX call and
-returns its value (`Format.times(2)`, `counter.count`); an `async fn` returns a Promise and runs as a task with NSH's
-services; a module function taking `cx: &mut ModuleCx` reaches the platform in order with the UI and returns a Promise.
-Register more in `ext/lyrel-native/src/lib.rs` with `registry.register::<…>()` (components), `registry.module::<…>()` and
-`registry.class::<…>()`.
-
-The `nsh` commands build the app's hosts with the nshm linked in, from the NSH crates its `Cargo.toml` depends on: crates.io's at the version of the
-`nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
-
-## A title bar of your own
-
-The window keeps the system's title bar. To draw your own in its place (the window's background up to its top edge,
-your controls beside the window's), hide the system's and lay out a `TitleBar` row at the top: it moves the window
-and keeps its content clear of the window controls where it meets them, so a bar over each pane of a split view only
-steps aside on the pane at the window's edge.
-
-```tsx
-import { mount, Text, View } from "nsh";
-import { TitleBar } from "nsh/base";
-import { Window } from "nsh/desktop";
-
-mount(() => (
-  <Window id="main" titleBar={{ style: "hidden" }}>
-    <View class="flex-1">
-      <TitleBar class="h-11 border-b border-border">
-        <Text class="px-3 font-semibold">Lyrel</Text>
-      </TitleBar>
-    </View>
-  </Window>
-));
+```powershell
+$env:LYREL_EMBED_WEB_DIR = "$PWD\.nsh\out\Lyrel"
+cargo build --release -p lyrel-cli --bin lyrel
 ```
 
-Its own padding goes on a view inside it; see [TitleBar](https://nsh.dev/elements/title-bar).
+## Docker Deployment
 
-NSH-generated files stay in `.nsh/`: runner sources in `.nsh/rust/` and default packages in `.nsh/out/`.
-Cargo keeps its normal `target/` directory and respects your existing `CARGO_TARGET_DIR`.
-
-We recommend building with [huacnlee/cargo](https://github.com/huacnlee/cargo), the Cargo NSH is developed with: a
-drop-in fork that builds each dependency once for all your projects and Git worktrees and keeps its build directory
-under a size limit on its own, with nothing to configure. It builds under `~/.cargo/targets/` and still puts the
-binaries in `target/`; it replaces `~/.cargo/bin/cargo`, and its README says how to put rustup's back.
+The root `Dockerfile` produces a minimal Debian slim runtime image containing only the single `lyrel` binary, `git`, and CA certificates (zero Node.js), running as non-root user `lyrel` with persistent volume `/home/lyrel`, port `6789`, and `/healthz` health check (`lyrel status --host http://127.0.0.1:6789`).
 
 ```sh
-curl -fsSL https://huacnlee.github.io/cargo/install.sh | sh     # Windows: irm https://huacnlee.github.io/cargo/install.ps1 | iex
+# Build with built-in SPA shell fallback
+docker build -t lyrel:local .
+
+# Or pass a prebuilt web bundle present in the build context
+# (ensure it is copied into the image and set LYREL_EMBED_WEB_DIR)
+docker run -d --name lyrel \
+  -p 6789:6789 \
+  -v lyrel-data:/home/lyrel \
+  lyrel:local
 ```
+
+## Development Commands
+
+Run from the repository root:
+
+| Command | Purpose |
+| --- | --- |
+| `nsh check` | Run `cargo check` for `ext/lyrel-native`, regenerate `.nsh/types/`, and type-check TS/TSX. |
+| `nsh build` | Validate bundler, assets, `capabilities` allowlist spelling, and exports (does not type-check). |
+| `nsh test` | Run `cargo test` in `ext/lyrel-native` and all headless `*.test.ts(x)` tests. |
+| `nsh run` | Start the dev host for this machine (supports `--target windows`, `macos`, `linux`, `ios`, `android`, `web`). |
+| `nsh package --target <target>` | Package into `.nsh/out/` on the corresponding host OS. |
+| `cargo test --workspace` | Test the root Rust workspace (`lyrel-cli`, `lyrel-daemon`, `lyrel-terminal-worker`, shared crates). |
+| `cargo check -p lyrel-protocol -p lyrel-crypto -p lyrel-workflows --target wasm32-unknown-unknown` | Verify the three shared pure-Rust crates stay `wasm32`-clean. |
+| `cargo fmt --check` / `cargo clippy --workspace --all-targets -- -D warnings` | Format and lint the root Rust workspace. |
+| `cargo fmt --manifest-path ext/lyrel-native/Cargo.toml --check` | Format-check the standalone `lyrel-native` crate. |
+
+## Release & Governance Docs
+
+- [Packaging & Release Guide](docs/release/packaging-and-release.md) — per-host desktop/mobile packaging, `lyrel` sidecar update coordination, `$LYREL_HOME/terminal-worker/<ver>-<hash>/` lock avoidance, symbol archival, secret audit, and the `com.example.lyrel` confirmation gate.
+- [Release Notes Template](docs/release/release-notes-template.md) — bilingual template (English first, Simplified Chinese second).
+- [F-Droid Metadata Template](docs/release/fdroid-metadata.template.yml) — optional reproducible no-FCM Android source build metadata template.
+- [Glossary](GLOSSARY.md) & [Design System](DESIGN.md) & [ADRs](docs/adr/).
+
+## Optional Tooling Note
+
+Standard Cargo works out of the box. The NSH toolchain also works smoothly with [huacnlee/cargo](https://github.com/huacnlee/cargo) for shared dependency caching across worktrees; installing it is optional and not required.

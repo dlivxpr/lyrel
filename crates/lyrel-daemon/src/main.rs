@@ -83,6 +83,7 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
     let listen =
         flag_value(args, "--listen").unwrap_or_else(|| format!("127.0.0.1:{}", default_port()));
     let desktop_managed = has_flag(args, "--desktop-managed");
+    let static_dir = flag_value(args, "--web-dir").map(PathBuf::from);
 
     if has_flag(args, "--worker") {
         let supervisor_ipc = flag_value(args, "--supervisor-ipc")
@@ -94,11 +95,13 @@ fn cmd_daemon(args: &[String]) -> Result<(), String> {
             supervisor_ipc,
             server_id,
             desktop_managed,
+            static_dir,
         })
         .map_err(|e| e.to_string())
     } else {
-        let cfg =
-            SupervisorConfig::new(home, listen, desktop_managed).map_err(|e| e.to_string())?;
+        let cfg = SupervisorConfig::new(home, listen, desktop_managed)
+            .map_err(|e| e.to_string())?
+            .with_static_dir(static_dir);
         run_supervisor(cfg).map_err(|e| e.to_string())
     }
 }

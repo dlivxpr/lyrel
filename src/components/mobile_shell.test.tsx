@@ -15,6 +15,13 @@ test("iOS tablet (1024x768) renders native SplitView with sidebar/content/detail
     platform: "ios",
     width: 1024,
     height: 768,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:mobile-shell-tablet");
@@ -45,6 +52,13 @@ test("Android tablet (1024x768) lays out SplitView columns side-by-side and open
     platform: "android",
     width: 1024,
     height: 768,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:mobile-shell-tablet");
@@ -78,6 +92,13 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
     platform: "ios",
     width: 390,
     height: 844,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:mobile-shell-phone");
@@ -165,6 +186,13 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
     height: 844,
     reducedMotion: true,
     fontScale: 1.5,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
   await reducedApp.waitFor("id:mobile-shell-phone");
   await reducedApp.press("id:mobile-tab-info");
@@ -183,6 +211,13 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
     platform: "android",
     width: 412,
     height: 915,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:mobile-shell-phone");

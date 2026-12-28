@@ -1,0 +1,509 @@
+/**
+ * Cross-platform notification service unifying:
+ * - Desktop local notifications (`Notifications.show` / `setBadge`) and optional
+ *   system `Tray` icon/menu (Windows never relies on `title` text; Linux tolerates
+ *   `bounds: null`).
+ * - Mobile APNs/FCM token sync via `PushBridge` (with graceful `fcmDisabled`
+ *   degradation to live-connection local notifications).
+ * - Web online browser notification degradation (zero native `PushBridge` / `Tray`).
+ * - `ERR_ACCESS_DENIED` capture mapped for `PermissionGuidance` (`capability: "notifications"`).
+ */
+import {
+  Notifications,
+  platform,
+  signal,
+  type NotificationPermission,
+  type ShowNotificationOptions,
+} from "nsh";
+import {
+  Application,
+  isAvailable as desktopAvailable,
+  Tray,
+  Window,
+  type MenuItem,
+  type TrayOptions,
+} from "nsh/desktop";
+import { t } from "nsh/i18n";
+import type { PushBridgeStatusDto } from "lyrel-native";
+import {
+  isAccessDeniedError,
+  parseClientError,
+  type StructuredClientError,
+} from "../runtime/errors";
+import {
+  createColdStartDeepLinkGuard,
+  type ColdStartDeepLinkGuard,
+  type NotificationPressOutcome,
+} from "./deep_link_guard";
+import {
+  DEFAULT_NOTIFICATION_PREFERENCES,
+  loadNotificationPreferences,
+  normalizeNotificationPreferences,
+  saveNotificationPreferences,
+  type NotificationPreferences,
+} from "./preferences";
+import {
+  createPushTokenSync,
+  type PushBridgeAdapter,
+  type PushTokenSync,
+} from "./push_sync";
+
+/** Narrow injectable adapter matching `nsh` `Notifications`. */
+export interface NotificationsAdapter {
+  permission(): Promise<NotificationPermission>;
+  requestPermission(): Promise<NotificationPermission>;
+  show(options: ShowNotificationOptions): Promise<boolean>;
+  close(id: string): Promise<void>;
+  closeAll(): Promise<void>;
+  setBadge(count: number): Promise<void>;
+  onPress(listener: (press: { id: string }) => void): () => void;
+}
+
+/** Narrow injectable adapter matching `nsh/desktop` `Tray`. */
+export interface TrayAdapter {
+  set(options: TrayOptions | null): void;
+}
+
+export interface LocalNotificationInput {
+  /** Stable notification ID (ideally a canonical `lyrel://` or `agent:<hostId>:<agentId>` route ID). */
+  readonly id: string;
+  /** Notification title (replaced with generic text when `hidePreviews` is enabled). */
+  readonly title: string;
+  /** Optional body preview (stripped when `hidePreviews` is enabled). */
+  readonly body?: string;
+  /** Optional silent flag. */
+  readonly silent?: boolean;
+  /** Optional generic redacted title override when `hidePreviews` is enabled. */
+  readonly redactedTitle?: string;
+}
+
+export interface NotificationPlatformHint {
+  readonly desktop: boolean;
+  readonly os: string;
+}
+
+export interface NotificationServiceOptions {
+  /** Optional platform hint override for deterministic multi-platform tests. */
+  platform?: NotificationPlatformHint;
+  /** Optional override for whether Desktop `Tray` APIs are available. */
+  trayAvailable?: boolean;
+  /** Optional `Notifications` adapter override. */
+  notifications?: NotificationsAdapter;
+  /** Optional `Tray` adapter override. */
+  tray?: TrayAdapter;
+  /** Optional `PushBridge` adapter override. */
+  pushBridge?: PushBridgeAdapter;
+  /** Optional connected Host ID list override for push token sync. */
+  listConnectedHostIds?: () => readonly string[];
+  /** Optional push frame sender override for push token sync. */
+  sendPushFrame?: (hostId: string, frame: Record<string, unknown>) => Promise<void>;
+  /** Optional cold-start deep-link guard override. */
+  deepLinkGuard?: ColdStartDeepLinkGuard;
+  /** Callback to focus/restore the main Desktop window from `Tray`. */
+  onShowMainWindow?: () => void;
+  /** Callback to quit the Desktop app from `Tray`. */
+  onQuitApp?: () => void;
+  /** Optional initial preferences override (defaults to `DEFAULT_NOTIFICATION_PREFERENCES`). */
+  initialPreferences?: NotificationPreferences;
+  /** Optional persistence toggle (defaults to `true`). */
+  persistPreferences?: boolean;
+}
+
+export interface NotificationService {
+  /** Attaches press listener, queries permission, starts `PushBridge` sync, and applies `Tray`. */
+  start(): void;
+  /** Detaches listeners, stops push sync, and clears `Tray`. */
+  stop(): void;
+  /** Hydrates preferences from `Storage` and refreshes `Tray` / push sync. */
+  hydrate(): Promise<void>;
+  /** Reactive current preferences snapshot. */
+  preferences(): NotificationPreferences;
+  /** Updates one or more preferences, persists them, refreshes `Tray`, and re-syncs push preferences. */
+  updatePreferences(patch: Partial<NotificationPreferences>): Promise<void>;
+  /** Updates per-plugin `{ kind: "plugin", pluginId }` notification override. */
+  setPluginNotificationEnabled(pluginId: string, enabled: boolean): Promise<void>;
+  /** Reactive current permission status. */
+  permissionStatus(): NotificationPermission;
+  /** Reactive structured `ERR_ACCESS_DENIED` error for `PermissionGuidance`, if any. */
+  permissionError(): StructuredClientError | null;
+  /** Clears the current `permissionError` banner. */
+  clearPermissionError(): void;
+  /** `true` when running on Web and browser notification permission is `"denied"`. */
+  webPermissionDenied(): boolean;
+  /** Reactive `PushBridge` availability status snapshot. */
+  pushStatus(): PushBridgeStatusDto;
+  /** `true` when remote push is degraded (`fcmDisabled` or non-mobile) to local notifications. */
+  isPushDegradedLocalOnly(): boolean;
+  /** Requests system/browser notification permission, capturing `ERR_ACCESS_DENIED`. */
+  requestPermission(): Promise<NotificationPermission>;
+  /** Shows a local notification honoring `enabled`, `hidePreviews`, and platform degradation. */
+  showLocalNotification(input: LocalNotificationInput): Promise<boolean>;
+  /** Reactive unread count reflected in `Notifications.setBadge` and Desktop `Tray`. */
+  unreadCount(): number;
+  /** Updates unread badge count (`>= 0` integer) and refreshes optional Desktop `Tray`. */
+  setUnreadCount(count: number): Promise<void>;
+  /** Routes a notification press ID through `external-protocol-policy` and cold-start guard. */
+  handleNotificationPress(id: string): NotificationPressOutcome;
+  /** Accesses the underlying cold-start deep-link guard. */
+  deepLinkGuard(): ColdStartDeepLinkGuard;
+  /** Accesses the underlying push token sync controller. */
+  pushSync(): PushTokenSync;
+}
+
+const defaultNotificationsAdapter: NotificationsAdapter = {
+  permission: () => Notifications.permission(),
+  requestPermission: () => Notifications.requestPermission(),
+  show: (opts) => Notifications.show(opts),
+  close: (id) => Notifications.close(id),
+  closeAll: () => Notifications.closeAll(),
+  setBadge: (count) => Notifications.setBadge(count),
+  onPress: (listener) => Notifications.on("press", listener),
+};
+
+const defaultTrayAdapter: TrayAdapter = {
+  set: (opts) => Tray.set(opts),
+};
+
+function defaultShowMainWindow(): void {
+  if (!desktopAvailable) return;
+  const win = Window.get("main");
+  win?.show();
+  win?.focus();
+}
+
+function defaultQuitApp(): void {
+  if (!desktopAvailable) return;
+  Application.quit();
+}
+
+function buildTrayTooltip(unread: number): string {
+  return unread > 0
+    ? t("notifications.tray.tooltipUnread", { count: unread })
+    : t("notifications.tray.tooltipIdle");
+}
+
+function buildTrayMenu(
+  unread: number,
+  onShow: () => void,
+  onQuit: () => void,
+): MenuItem[] {
+  const statusLabel =
+    unread > 0
+      ? t("notifications.tray.menuUnread", { count: unread })
+      : t("notifications.tray.menuIdle");
+  return [
+    { label: statusLabel, disabled: true },
+    { type: "separator" },
+    { label: t("notifications.tray.menuShow"), onSelect: onShow },
+    { type: "separator" },
+    { label: t("notifications.tray.menuQuit"), onSelect: onQuit },
+  ];
+}
+
+function buildSafeRedactedTitle(input: LocalNotificationInput): string {
+  if (input.redactedTitle && input.redactedTitle.trim()) {
+    return input.redactedTitle.trim();
+  }
+  return t("notifications.redactedTitle");
+}
+
+/** Creates a cross-platform [`NotificationService`]. */
+export function createNotificationService(
+  options: NotificationServiceOptions = {},
+): NotificationService {
+  const hint: NotificationPlatformHint = options.platform ?? {
+    desktop: platform.desktop,
+    os: platform.os,
+  };
+  const isWeb = hint.os === "web";
+  const isDesktop = hint.desktop && !isWeb;
+  const canUseTray = isDesktop && (options.trayAvailable ?? (options.tray ? true : desktopAvailable));
+  const notif = options.notifications ?? defaultNotificationsAdapter;
+  const tray = options.tray ?? defaultTrayAdapter;
+  const persist = options.persistPreferences !== false;
+  const onShowMainWindow = options.onShowMainWindow ?? defaultShowMainWindow;
+  const onQuitApp = options.onQuitApp ?? defaultQuitApp;
+
+  const prefsSignal = signal<NotificationPreferences>(
+    normalizeNotificationPreferences(options.initialPreferences ?? DEFAULT_NOTIFICATION_PREFERENCES),
+  );
+  const permissionStatusSignal = signal<NotificationPermission>("default");
+  const permissionErrorSignal = signal<StructuredClientError | null>(null);
+  const unreadCountSignal = signal(0);
+
+  const deepLinkGuard = options.deepLinkGuard ?? createColdStartDeepLinkGuard();
+
+  const pushSync = createPushTokenSync({
+    bridge: options.pushBridge,
+    listConnectedHostIds: options.listConnectedHostIds,
+    getPreferences: () => prefsSignal(),
+    sendFrame: options.sendPushFrame,
+  });
+
+  const pushStatusSignal = signal<PushBridgeStatusDto>(
+    isWeb
+      ? {
+          availability: "unavailable",
+          provider: "none",
+          platform: "web",
+          fcmDisabled: false,
+          registered: false,
+          reason: "Browser online notifications only",
+        }
+      : pushSync.status(),
+  );
+
+  let stopPress: (() => void) | null = null;
+  let started = false;
+  let trayActive = false;
+
+  const captureError = (err: unknown): void => {
+    if (isAccessDeniedError(err)) {
+      const parsed = parseClientError(err);
+      permissionStatusSignal.set("denied");
+      permissionErrorSignal.set({
+        ...parsed,
+        code: "ERR_ACCESS_DENIED",
+        capability: "notifications",
+        permission: parsed.permission ?? "notifications",
+      });
+    }
+  };
+
+  const applyTray = (): void => {
+    if (!canUseTray) return;
+    if (!prefsSignal().trayEnabled) {
+      if (!trayActive) return;
+      trayActive = false;
+      try {
+        tray.set(null);
+      } catch {
+        // Ignore tray teardown errors in unsupported hosts.
+      }
+      return;
+    }
+
+    const unread = unreadCountSignal();
+    // Platform rule: Windows notification area shows icon + tooltip/menu only (never rely on `title`).
+    // Platform rule: Linux panels report `bounds: null` on click, which `onShowMainWindow` handles safely.
+    const trayOptions: TrayOptions = {
+      tooltip: buildTrayTooltip(unread),
+      menu: buildTrayMenu(unread, onShowMainWindow, onQuitApp),
+      onClick: () => {
+        onShowMainWindow();
+      },
+      onMenuOpen: () => {
+        try {
+          tray.set({
+            tooltip: buildTrayTooltip(unreadCountSignal()),
+            menu: buildTrayMenu(unreadCountSignal(), onShowMainWindow, onQuitApp),
+            onClick: () => onShowMainWindow(),
+          });
+        } catch {
+          // Ignore tray refresh error.
+        }
+      },
+    };
+    try {
+      tray.set(trayOptions);
+      trayActive = true;
+    } catch {
+      // Ignore tray API errors in headless/restricted desktop environments.
+    }
+  };
+
+  const refreshPermission = async (): Promise<NotificationPermission> => {
+    try {
+      const perm = await notif.permission();
+      permissionStatusSignal.set(perm);
+      return perm;
+    } catch (err) {
+      captureError(err);
+      return permissionStatusSignal();
+    }
+  };
+
+  const start = (): void => {
+    if (started) return;
+    started = true;
+
+    try {
+      stopPress = notif.onPress(({ id }) => {
+        deepLinkGuard.handlePress(id);
+      });
+    } catch (err) {
+      captureError(err);
+    }
+
+    void refreshPermission();
+
+    if (!isWeb) {
+      void pushSync.start().then((st) => {
+        pushStatusSignal.set(st);
+      });
+    }
+
+    if (canUseTray && prefsSignal().trayEnabled) {
+      applyTray();
+    }
+  };
+
+  const stop = (): void => {
+    started = false;
+    if (stopPress) {
+      stopPress();
+      stopPress = null;
+    }
+    if (!isWeb) {
+      pushSync.stop();
+    }
+    if (canUseTray && trayActive) {
+      trayActive = false;
+      try {
+        tray.set(null);
+      } catch {
+        // Ignore teardown error.
+      }
+    }
+  };
+
+  const hydrate = async (): Promise<void> => {
+    if (!persist) return;
+    const loaded = await loadNotificationPreferences();
+    prefsSignal.set(loaded);
+    if (canUseTray) {
+      applyTray();
+    }
+    if (!isWeb) {
+      await pushSync.syncPreferences();
+    }
+  };
+
+  const updatePreferences = async (patch: Partial<NotificationPreferences>): Promise<void> => {
+    const prev = prefsSignal();
+    const next = normalizeNotificationPreferences({
+      ...prev,
+      ...patch,
+      pluginFilters: patch.pluginFilters ?? prev.pluginFilters,
+    });
+    prefsSignal.set(next);
+    if (persist) {
+      await saveNotificationPreferences(next);
+    }
+    if (canUseTray) {
+      applyTray();
+    }
+    if (!isWeb) {
+      await pushSync.syncPreferences();
+    }
+  };
+
+  const setPluginNotificationEnabled = async (
+    pluginId: string,
+    enabled: boolean,
+  ): Promise<void> => {
+    const id = pluginId.trim();
+    if (!id) return;
+    const prev = prefsSignal();
+    await updatePreferences({
+      pluginFilters: {
+        ...prev.pluginFilters,
+        [id]: enabled,
+      },
+    });
+  };
+
+  const requestPermission = async (): Promise<NotificationPermission> => {
+    try {
+      const perm = await notif.requestPermission();
+      permissionStatusSignal.set(perm);
+      if (perm === "granted") {
+        permissionErrorSignal.set(null);
+      }
+      return perm;
+    } catch (err) {
+      captureError(err);
+      return permissionStatusSignal();
+    }
+  };
+
+  const showLocalNotification = async (input: LocalNotificationInput): Promise<boolean> => {
+    const prefs = prefsSignal();
+    if (!prefs.enabled) return false;
+    if (!input.id.trim() || !input.title.trim()) return false;
+
+    const payload: ShowNotificationOptions = prefs.hidePreviews
+      ? {
+          id: input.id,
+          title: buildSafeRedactedTitle(input),
+          silent: input.silent ?? false,
+        }
+      : {
+          id: input.id,
+          title: input.title,
+          ...(input.body !== undefined ? { body: input.body } : {}),
+          silent: input.silent ?? false,
+        };
+
+    try {
+      const ok = await notif.show(payload);
+      if (!ok && isWeb) {
+        void refreshPermission();
+      }
+      return ok;
+    } catch (err) {
+      captureError(err);
+      return false;
+    }
+  };
+
+  const setUnreadCount = async (count: number): Promise<void> => {
+    const normalized = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
+    unreadCountSignal.set(normalized);
+    if (canUseTray && prefsSignal().trayEnabled) {
+      applyTray();
+    }
+    try {
+      await notif.setBadge(normalized);
+    } catch (err) {
+      captureError(err);
+    }
+  };
+
+  return {
+    start,
+    stop,
+    hydrate,
+    preferences: () => prefsSignal(),
+    updatePreferences,
+    setPluginNotificationEnabled,
+    permissionStatus: () => permissionStatusSignal(),
+    permissionError: () => permissionErrorSignal(),
+    clearPermissionError: () => permissionErrorSignal.set(null),
+    webPermissionDenied: () => isWeb && permissionStatusSignal() === "denied",
+    pushStatus: () => pushStatusSignal(),
+    isPushDegradedLocalOnly: () => isWeb || pushStatusSignal().availability !== "available",
+    requestPermission,
+    showLocalNotification,
+    unreadCount: () => unreadCountSignal(),
+    setUnreadCount,
+    handleNotificationPress: (id: string) => deepLinkGuard.handlePress(id),
+    deepLinkGuard: () => deepLinkGuard,
+    pushSync: () => pushSync,
+  };
+}
+
+let sharedAppService: NotificationService | null = null;
+
+/** Returns the shared app-level [`NotificationService`] instance (lazily created). */
+export function getAppNotificationService(): NotificationService {
+  if (!sharedAppService) {
+    sharedAppService = createNotificationService();
+  }
+  return sharedAppService;
+}
+
+/** Replaces the shared app-level [`NotificationService`] instance (used by shell wiring & tests). */
+export function setAppNotificationService(service: NotificationService | null): void {
+  sharedAppService = service;
+}

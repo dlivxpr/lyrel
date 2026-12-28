@@ -301,7 +301,7 @@ pub fn spawn_terminal_event_forwarder(
                                         t.workspace_id.as_deref(),
                                     )
                                 });
-                            if matched {
+                            if matched && !state.notifications.has_any_presence_tracked() {
                                 send_session_json_pub(
                                     &sender,
                                     &TerminalsOutbound::TerminalAttentionRequired {

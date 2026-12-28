@@ -117,6 +117,13 @@ test("perf trace: cold-start baseline and mock bursty-stream (1,024 lines) incre
       platform: "windows",
       width: 1280,
       height: 800,
+      storage: {
+        "lyrel.onboarding.state.v1": JSON.stringify({
+          status: "skipped",
+          currentStep: 0,
+          updatedAtMs: 0,
+        }),
+      },
     });
     await shellApp.waitFor("id:titlebar-toggle-sidebar");
     const shellColdStartMs = Date.now() - shellStartMs;

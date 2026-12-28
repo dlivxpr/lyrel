@@ -12,6 +12,7 @@ pub mod browser_rpc;
 pub mod browser_webview;
 pub mod crypto_dto;
 pub mod desktop_daemon;
+pub mod diagnostics_export;
 pub mod diff_assembler;
 pub mod error;
 pub mod file_transfer_client;
@@ -22,6 +23,7 @@ pub mod keepalive;
 pub mod plugin_bridge;
 pub mod plugin_bundle_cache;
 pub mod protocol_dto;
+pub mod push_bridge;
 pub mod qr_codec;
 pub mod qr_scanner;
 pub mod replica_cache;
@@ -45,8 +47,13 @@ pub use audio_engine::{
 };
 pub use crypto_dto::{CryptoContract, ProtectedRecordConstantsDto};
 pub use desktop_daemon::{
-    DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, StartManagedDaemonInputDto,
+    DaemonExitPolicy, DesktopDaemon, LocalDaemonProbeDto, SidecarResolutionDto,
+    SidecarUpdateCoordinationDto, StartManagedDaemonInputDto, TerminalWorkerCopyDto,
     VersionReplaceResultDto,
+};
+pub use diagnostics_export::{
+    DiagnosticsExportInputDto, DiagnosticsExportResultDto, DiagnosticsExporter,
+    DiagnosticsFileExportResultDto, DiagnosticsScrubResultDto,
 };
 pub use diff_assembler::{
     DiffEntryDto, DiffFileBodyDto, DiffHighlightRunDto, DiffHunkDto, DiffLineDto, DiffSnapshotDto,
@@ -64,6 +71,10 @@ pub use protocol_dto::{
     CloseCodeInfoDto, NegotiatedCapabilitiesDto, ProtocolContract, ProtocolHelloRejectionMode,
     ProtocolLimitsDto, ProtocolSubscriptionOwnership, ProtocolTerminalReplayMode,
     ProtocolTransportLocality,
+};
+pub use push_bridge::{
+    PushBridge, PushBridgeAvailability, PushBridgeStatusDto, PushProviderKind,
+    PushTokenChangeEventDto, PushTokenRecordDto,
 };
 pub use qr_codec::{ParsedPairingLinkDto, QrCodec};
 pub use qr_scanner::QrScanner;
@@ -178,6 +189,8 @@ fn native(registry: &mut Registry) {
         .module::<PluginBundleCache>()
         .module::<HostRuntime>()
         .module::<DesktopDaemon>()
+        .module::<DiagnosticsExporter>()
+        .module::<PushBridge>()
         .module::<SecureStore>()
         .module::<TestGitFixture>()
         .module::<WorkflowValidator>()

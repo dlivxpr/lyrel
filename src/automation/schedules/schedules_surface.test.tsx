@@ -355,6 +355,13 @@ test("Desktop (windows): shell Sidebar navigation opens /schedules route via com
     platform: "windows",
     width: 1280,
     height: 800,
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
   });
 
   await app.waitFor("id:sidebar-schedules-btn");

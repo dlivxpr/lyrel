@@ -9,10 +9,12 @@ import {
 } from "../components/directory_state";
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
+import { AboutSettingsSection } from "../about";
 import { BrowserDataSettingsSection } from "../browser";
 import { DevicesGovernanceSection } from "../devices";
 import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
+import { NotificationsSettingsSection } from "../notifications";
 import { UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
 import { PluginsSettingsSection } from "../plugins/ui";
@@ -120,6 +122,13 @@ export function SettingsPage(): JSX.Element {
             {t("shell.settings.subtitle")}
           </Text>
         </View>
+
+        {() => {
+          const route = currentRoute();
+          return route.kind === "settings" && route.section === "about" ? (
+            <AboutSettingsSection />
+          ) : null;
+        }}
 
         {!isMultiWindowSupported() ? (
           <Surface variant="muted" class="p-3">
@@ -279,6 +288,8 @@ export function SettingsPage(): JSX.Element {
 
         <UsageSettingsSection />
 
+        <NotificationsSettingsSection />
+
         <SpeechSettingsSection />
 
         <PluginsSettingsSection
@@ -291,6 +302,13 @@ export function SettingsPage(): JSX.Element {
         />
 
         <BrowserDataSettingsSection />
+
+        {() => {
+          const route = currentRoute();
+          return route.kind === "settings" && route.section === "about" ? null : (
+            <AboutSettingsSection />
+          );
+        }}
 
         <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-3 p-4">
           <View class="gap-1">

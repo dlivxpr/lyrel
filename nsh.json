@@ -21,6 +21,7 @@
     "picker": true,
     "speech": true,
     "audio": true,
+    "notifications": true,
     "openUrl": { "schemes": ["https", "http"] },
     "windows": true,
     "application": true

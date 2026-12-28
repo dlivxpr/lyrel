@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -44,6 +44,9 @@ use crate::daemon_config::DaemonConfigStore;
 use crate::database::DaemonDatabase;
 use crate::diff_service::{DiffService, DiffServiceConfig};
 use crate::directory_sync::{DirectorySyncService, SyncCollectionService};
+use crate::embedded_web::{
+    build_static_response, is_forbidden_static_rel_path, serve_embedded_or_spa,
+};
 use crate::file_guard::DaemonStateGuard;
 use crate::file_observer::{FileObserverConfig, FileObserverService};
 use crate::file_transfer::{
@@ -65,6 +68,7 @@ use crate::mock_providers::default_mock_providers;
 use crate::network_tunnel::{
     NETWORK_TUNNEL_WS_PATH, NetworkTunnelConfig, NetworkTunnelService, handle_tunnel_ws_connection,
 };
+use crate::notifications::NotificationService;
 use crate::owned_subscriptions::SessionDelivery;
 use crate::paths::provider_snapshots_cache_path;
 use crate::plugins::{PluginRuntimeConfig, PluginRuntimeService};
@@ -216,6 +220,8 @@ pub struct SharedDaemonState {
     pub workflows: Arc<WorkflowRuntime>,
     /// Server-side **Plugin** subprocess runtime, `required: true` gate, and redacted logs.
     pub plugins: Arc<PluginRuntimeService>,
+    /// Notification planning (`compute_notification_plan`), presence tracking, and push delivery.
+    pub notifications: Arc<NotificationService>,
     /// Daemon-wide shutdown token (bounds background CLI updates independently of WS clients).
     pub daemon_shutdown: CancellationToken,
     /// Isolated `$LYREL_HOME` directory owned by this daemon instance.
@@ -654,6 +660,12 @@ impl SharedDaemonState {
         let usage = Arc::new(UsageService::new(
             Arc::clone(&daemon_config),
             Some(Arc::clone(&provider_instances)),
+            proxy_cfg.clone(),
+        ));
+        let notifications = Arc::new(NotificationService::new(
+            lyrel_home.clone(),
+            access.server_id().to_owned(),
+            Arc::clone(&daemon_config),
             proxy_cfg,
         ));
         let agents_for_usage = Arc::clone(&agents);
@@ -771,6 +783,7 @@ impl SharedDaemonState {
             speech,
             workflows,
             plugins,
+            notifications,
             daemon_shutdown,
             lyrel_home,
             relay: Mutex::new(None),
@@ -884,6 +897,9 @@ impl DaemonHttpServer {
             .workflows
             .start_scheduler(state.daemon_shutdown.clone());
         let shutdown = CancellationToken::new();
+        state
+            .notifications
+            .start_background_forwarders(Arc::clone(&state), shutdown.clone());
         let daemon_shutdown = state.daemon_shutdown.clone();
         let mcp_server = Arc::clone(&state.mcp_server);
         mcp_server.start_on_addr(local_addr);
@@ -1020,11 +1036,14 @@ async fn host_guard_middleware(
     }
     let host = req.headers().get(HOST).and_then(|v| v.to_str().ok());
     if !is_hostname_allowed(host, &ctx.config.allowed_hosts) {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "host_not_allowed",
-            "Host not allowed",
-        );
+        let configured = ctx.state.daemon_config.allowed_hostnames();
+        if configured.is_empty() || !is_hostname_allowed(host, &configured) {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "host_not_allowed",
+                "Host not allowed",
+            );
+        }
     }
     next.run(req).await
 }
@@ -1715,7 +1734,7 @@ async fn step5_bearer_cors_static_handler(State(ctx): State<AppContext>, req: Re
     } else if let Some(static_dir) = &ctx.config.static_dir {
         serve_static_or_spa(static_dir.clone(), path).await
     } else {
-        json_error(StatusCode::NOT_FOUND, "not_found", "Not found")
+        serve_embedded_or_spa(&path)
     };
 
     if let Some(orig) = origin
@@ -1738,17 +1757,10 @@ async fn step5_bearer_cors_static_handler(State(ctx): State<AppContext>, req: Re
 
 async fn serve_static_or_spa(static_dir: PathBuf, request_path: String) -> Response {
     let rel = request_path.trim_start_matches('/').to_owned();
-    // Reject traversal components, absolute prefixes, backslashes, and NUL bytes before
-    // touching the filesystem, while still allowing benign filenames like `foo..bar.js`.
-    if rel.contains('\\') || rel.contains('\0') {
-        return json_error(StatusCode::FORBIDDEN, "forbidden", "Invalid path");
-    }
-    if Path::new(&rel).components().any(|c| {
-        matches!(
-            c,
-            Component::ParentDir | Component::RootDir | Component::Prefix(_)
-        )
-    }) {
+    // Reject traversal components (raw or percent-encoded), absolute prefixes, backslashes,
+    // and NUL bytes before touching the filesystem, while still allowing benign filenames like
+    // `foo..bar.js`.
+    if is_forbidden_static_rel_path(&rel) {
         return json_error(StatusCode::FORBIDDEN, "forbidden", "Invalid path");
     }
 
@@ -1789,13 +1801,7 @@ async fn serve_static_or_spa(static_dir: PathBuf, request_path: String) -> Respo
     .await;
 
     match read_result {
-        Ok(Ok((canon_target, bytes))) => {
-            let content_type = guess_content_type(&canon_target);
-            let mut resp = Response::new(Body::from(bytes));
-            resp.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-            resp
-        }
+        Ok(Ok((canon_target, bytes))) => build_static_response(&canon_target, Body::from(bytes)),
         Ok(Err((status, code, msg))) => json_error(status, code, msg),
         Err(_) => json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1805,14 +1811,28 @@ async fn serve_static_or_spa(static_dir: PathBuf, request_path: String) -> Respo
     }
 }
 
-fn guess_content_type(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
+pub(crate) fn guess_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
+        "json" | "map" => "application/json",
+        "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
     }
 }
