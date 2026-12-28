@@ -81,6 +81,26 @@ pub fn lookup_embedded_asset(rel: &str) -> Option<&'static [u8]> {
         .find_map(|(path, bytes)| (*path == rel).then_some(*bytes))
 }
 
+/// Injects `<base href="/">` into SPA HTML when missing so deep-linked routes (e.g.
+/// `/settings/hosts`) resolve relative NSH asset URLs from the site root.
+fn ensure_spa_base_href(html_bytes: &[u8]) -> Vec<u8> {
+    let Ok(html) = std::str::from_utf8(html_bytes) else {
+        return html_bytes.to_vec();
+    };
+    if html.contains("<base ") {
+        return html_bytes.to_vec();
+    }
+    if let Some(pos) = html.find("<head>") {
+        let insert_at = pos + "<head>".len();
+        let mut out = String::with_capacity(html.len() + 18);
+        out.push_str(&html[..insert_at]);
+        out.push_str("\n<base href=\"/\">");
+        out.push_str(&html[insert_at..]);
+        return out.into_bytes();
+    }
+    html_bytes.to_vec()
+}
+
 /// Serves an embedded self-hosted Web asset or falls back to `index.html` for SPA client routes.
 pub fn serve_embedded_or_spa(request_path: &str) -> Response {
     let rel = request_path.trim_start_matches('/');
@@ -109,7 +129,12 @@ pub fn serve_embedded_or_spa(request_path: &str) -> Response {
         }
     };
 
-    build_static_response(Path::new(resolved_rel), Body::from(bytes))
+    let body = if resolved_rel == "index.html" {
+        Body::from(ensure_spa_base_href(bytes))
+    } else {
+        Body::from(bytes)
+    };
+    build_static_response(Path::new(resolved_rel), body)
 }
 
 /// Attaches accurate `Content-Type`, safe `Cache-Control`, and `X-Content-Type-Options: nosniff`.

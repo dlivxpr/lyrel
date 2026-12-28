@@ -61,17 +61,20 @@ pub fn build_hello_envelope(
         "clientId": client_id,
         "clientType": "browser",
         "capabilities": {
-            "ownedSubscriptions": true,
-            "evolvableHelloRejection": true,
+            "owned_subscriptions": true,
+            "evolvable_hello_rejection": true,
         },
     });
     if let Some(pk) = device_public_key_b64.filter(|s| !s.is_empty()) {
         hello["device"] = json!({
-            "publicKey": pk,
+            "alg": "ed25519",
+            "publicKeyB64": pk,
+            "label": "Lyrel NSH Client",
         });
     }
     if let Some(pw) = password.filter(|s| !s.is_empty()) {
         hello["auth"] = json!({
+            "kind": "password",
             "password": pw,
         });
     }
@@ -84,15 +87,22 @@ pub fn build_hello_envelope(
 /// Extracts `(server_id, subscription_ownership, server_info)` from a `server_info` envelope.
 pub fn parse_server_info_summary(msg: &Value) -> Option<(String, String, Value)> {
     let msg_type = msg.get("type").and_then(Value::as_str)?;
-    let info = if msg_type == "server_info" {
+    let candidate = if msg_type == "session" {
+        msg.get("message")?
+    } else {
         msg
-    } else if msg_type == "session" {
-        let inner = msg.get("message")?;
-        if inner.get("type").and_then(Value::as_str) == Some("server_info") {
-            inner
-        } else {
-            return None;
-        }
+    };
+    let candidate_type = candidate.get("type").and_then(Value::as_str)?;
+    let info = if candidate_type == "status"
+        && candidate
+            .get("payload")
+            .and_then(|p| p.get("status"))
+            .and_then(Value::as_str)
+            == Some("server_info")
+    {
+        candidate.get("payload")?
+    } else if candidate_type == "server_info" {
+        candidate
     } else {
         return None;
     };
@@ -109,7 +119,7 @@ pub fn parse_server_info_summary(msg: &Value) -> Option<(String, String, Value)>
                 .and_then(|p| p.get("subscriptionOwnership"))
         })
         .and_then(Value::as_str)
-        .unwrap_or("connection")
+        .unwrap_or("modern")
         .to_owned();
     Some((server_id, ownership, info.clone()))
 }
@@ -393,7 +403,8 @@ pub mod client {
                     .unwrap_or("")
                     .to_owned();
                 let daemon_pk = val
-                    .get("daemonPublicKey")
+                    .get("daemonPublicKeyB64")
+                    .or_else(|| val.get("daemonPublicKey"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
@@ -411,14 +422,16 @@ pub mod client {
                 let sig = sign_device_auth(&msg_seed, &server_id_str, &daemon_pk, nonce);
                 let proof = json!({
                     "type": "hello.proof",
-                    "signature": sig,
+                    "alg": "ed25519",
+                    "signatureB64": sig,
                 });
                 let _ = msg_ws.send_with_str(&proof.to_string());
                 return;
             }
             if top_type == "hello.rejected" {
                 let code = val
-                    .get("code")
+                    .get("reason")
+                    .or_else(|| val.get("code"))
                     .and_then(Value::as_str)
                     .unwrap_or("hello_rejected");
                 let msg = val
@@ -699,6 +712,23 @@ mod tests {
         assert_eq!(own, "connection");
         assert_eq!(raw["features"]["workflows"], true);
 
+        let daemon_status = json!({
+            "type": "session",
+            "message": {
+                "type": "status",
+                "payload": {
+                    "status": "server_info",
+                    "serverId": "srv_real_1",
+                    "subscriptionOwnership": "modern",
+                    "features": { "workflows": true }
+                }
+            }
+        });
+        let (sid2, own2, raw2) = parse_server_info_summary(&daemon_status).unwrap();
+        assert_eq!(sid2, "srv_real_1");
+        assert_eq!(own2, "modern");
+        assert_eq!(raw2["features"]["workflows"], true);
+
         let wrapped = json!({
             "type": "workspace.list.response",
             "payload": { "requestId": "wreq_42", "workspaces": [] }
@@ -707,5 +737,34 @@ mod tests {
             extract_session_request_id(&wrapped).as_deref(),
             Some("wreq_42")
         );
+    }
+
+    #[test]
+    fn hello_and_proof_envelopes_decode_via_lyrel_protocol() {
+        let hello = build_hello_envelope(
+            "web_test",
+            lyrel_protocol::limits::WS_PROTOCOL_VERSION,
+            Some("secret-pw"),
+            Some("inv-123"),
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        );
+        let decoded = lyrel_protocol::envelope::decode_inbound_envelope(&hello.to_string())
+            .expect("hello envelope must match lyrel-protocol wire schema");
+        assert!(matches!(
+            decoded,
+            lyrel_protocol::envelope::WsInboundEnvelope::Hello(_)
+        ));
+
+        let proof = json!({
+            "type": "hello.proof",
+            "alg": "ed25519",
+            "signatureB64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+        });
+        let decoded_proof = lyrel_protocol::envelope::decode_inbound_envelope(&proof.to_string())
+            .expect("hello.proof envelope must match lyrel-protocol wire schema");
+        assert!(matches!(
+            decoded_proof,
+            lyrel_protocol::envelope::WsInboundEnvelope::HelloProof(_)
+        ));
     }
 }

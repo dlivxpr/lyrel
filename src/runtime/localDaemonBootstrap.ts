@@ -143,7 +143,7 @@ export async function reconcileAndConnectLocalDaemon(
  * `LYREL_SKIP_AUTO_DAEMON=1`, or when hosts are already registered.
  */
 export async function ensureLocalDesktopDaemon(): Promise<boolean> {
-  if (!platform.desktop) {
+  if (!platform.desktop || platform.os === "web") {
     bootstrapPhaseSignal.set("unavailable");
     return false;
   }

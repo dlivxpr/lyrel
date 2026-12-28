@@ -269,6 +269,7 @@ fn open_log_file(log_path: &Path) -> std::io::Result<std::fs::File> {
     Ok(file)
 }
 
+#[cfg(windows)]
 fn append_log_line(log_path: &Path, line: &str) {
     if let Ok(mut file) = open_log_file(log_path) {
         let _ = writeln!(file, "{line}");

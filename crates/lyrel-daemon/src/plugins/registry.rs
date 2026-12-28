@@ -49,6 +49,7 @@ const MAX_REGISTRY_HEADERS_BYTES: usize = 64 * 1024;
 pub const REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Sensitive standard headers always stripped on cross-origin redirects.
+#[cfg(debug_assertions)]
 const STANDARD_SENSITIVE_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
 
 /// Security policy controlling outbound Open Registry connections.

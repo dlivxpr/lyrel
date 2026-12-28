@@ -1,4 +1,4 @@
-import { signal, UrlScheme } from "nsh";
+import { platform, signal, UrlScheme } from "nsh";
 import { isAvailable as desktopAvailable } from "nsh/desktop";
 import {
   evaluateExternalUrl,
@@ -67,6 +67,21 @@ export function installRouterUrlSync(
 ): () => void {
   const dispatchExternal = (rawUrl: string | null | undefined, isInitial: boolean) => {
     if (!rawUrl || !rawUrl.trim()) return;
+    if (
+      platform.os === "web" &&
+      (rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("/"))
+    ) {
+      const parsed = parseIncomingUrl(rawUrl);
+      if (parsed) {
+        syncingFromUrl = true;
+        try {
+          navigate(parsed, { skipUrlSync: true });
+        } finally {
+          syncingFromUrl = false;
+        }
+      }
+      return;
+    }
     const decision = evaluateExternalUrl(rawUrl);
     if (!decision.allowed) {
       onExternalDecision?.(decision);

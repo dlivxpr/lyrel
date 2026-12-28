@@ -1356,6 +1356,7 @@ pub mod native_ws {
                             )?;
                             let proof = json!({
                                 "type": "hello.proof",
+                                "alg": "ed25519",
                                 "signatureB64": sig,
                             });
                             let enc_proof = encrypt_outbound_ws(
@@ -1585,6 +1586,7 @@ pub mod native_ws {
                     )?;
                     let proof = json!({
                         "type": "hello.proof",
+                        "alg": "ed25519",
                         "signatureB64": sig,
                     });
                     ws.send(WsMessage::Text(proof.to_string().into()))
@@ -1763,6 +1765,7 @@ pub mod native_ws {
                             )?;
                             let proof = json!({
                                 "type": "hello.proof",
+                                "alg": "ed25519",
                                 "signatureB64": sig,
                             });
                             if let Err(err) = send_routed_text(proof.to_string()) {

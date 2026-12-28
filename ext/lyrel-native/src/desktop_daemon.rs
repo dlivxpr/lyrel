@@ -291,14 +291,11 @@ impl DesktopDaemon {
                 let _ = std::fs::remove_file(home.join("lyrel.pid"));
             }
             let mut cmd = std::process::Command::new(&config.executable);
-            cmd.args([
-                "daemon",
-                "--home",
+            cmd.args(managed_daemon_spawn_args(
+                &config.executable,
                 &config.home,
-                "--listen",
                 &config.listen,
-                "--desktop-managed",
-            ]);
+            ));
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
@@ -740,6 +737,27 @@ fn normalize_compare_path(path: &std::path::Path) -> String {
     } else {
         stripped.to_owned()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn managed_daemon_spawn_args(executable: &str, home: &str, listen: &str) -> Vec<String> {
+    let is_multi_role_cli = std::path::Path::new(executable)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("lyrel"));
+    let role_arg = if is_multi_role_cli {
+        "--daemon"
+    } else {
+        "daemon"
+    };
+    vec![
+        role_arg.to_owned(),
+        "--home".to_owned(),
+        home.to_owned(),
+        "--listen".to_owned(),
+        listen.to_owned(),
+        "--desktop-managed".to_owned(),
+    ]
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1444,5 +1462,32 @@ mod tests {
             sidecar_bin.display(),
             resolved_path.display()
         );
+    }
+
+    #[test]
+    fn managed_daemon_spawn_args_uses_daemon_flag_for_lyrel_cli_sidecar() {
+        let cli_args = managed_daemon_spawn_args(
+            r"C:\Program Files\Lyrel\sidecar\lyrel.exe",
+            r"C:\temp\home",
+            "127.0.0.1:6789",
+        );
+        assert_eq!(cli_args[0], "--daemon");
+        assert_eq!(
+            cli_args[1..],
+            [
+                "--home",
+                r"C:\temp\home",
+                "--listen",
+                "127.0.0.1:6789",
+                "--desktop-managed"
+            ]
+        );
+
+        let daemon_args = managed_daemon_spawn_args(
+            r"target\debug\lyrel-daemon.exe",
+            r"C:\temp\home",
+            "127.0.0.1:0",
+        );
+        assert_eq!(daemon_args[0], "daemon");
     }
 }
