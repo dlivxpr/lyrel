@@ -52,6 +52,10 @@ _Avoid_: Last activity, Last modified
 An aggregate activity indicator displayed for a **Workspace** row reflecting active **Agent sessions** and **Terminals** associated with that directory.
 _Avoid_: Global badge
 
+**Workspace label**:
+A user-defined colored tag assigned to one or more **Workspaces** for grouping, filtering, and visual identification in the sidebar.
+_Avoid_: Workspace tag, Category
+
 ## Hosts, Daemon, and Connectivity
 
 **Daemon**:
@@ -175,8 +179,16 @@ A UI surface representing one open item (such as an **Agent session**, **Termina
 _Avoid_: Agent session (when speaking of the domain model)
 
 **Explorer sidebar**:
-The workspace navigation dock hosting the Files and Changes trees.
+The right-hand **Workspace** dock that defaults to hosting the Files and Changes trees and can host additional supporting **Tabs** (such as **Change requests**, **Terminals**, diffs, or **Plugin** panels) alongside the primary pane.
 _Avoid_: Side pane, File bar
+
+**Focus mode**:
+A distraction-free **Workspace** viewing state that hides chrome and sidebars to dedicate the viewport to the active pane.
+_Avoid_: Zen mode, Fullscreen pane
+
+**Browser profile**:
+An isolated, named and color-coded persistent storage partition (cookies, sessions, and cache) used by in-app browser **Tabs**.
+_Avoid_: Browser container, Browser account
 
 **Side pane**:
 An ordinary workspace pane placed beside primary work that participates in splits and closes like any other pane.
