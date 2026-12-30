@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Lyrel 是基于 [NSH](https://nsh.dev)（`0.11.0`）与纯 Rust（edition `2024`、Cargo `resolver = "3"`）重构的跨平台 Agentic Development Environment（ADE）。项目将统一的 TSX + Rust `nshm` 客户端（桌面端、移动端与自托管 `web`）与单一纯 Rust 多角色后端二进制（`lyrel`）配对协同。
+Lyrel 是基于 [NSH](https://nsh.dev)（`0.11.1`）与纯 Rust（edition `2024`、Cargo `resolver = "3"`）重构的跨平台 Agentic Development Environment（ADE）。项目将统一的 TSX + Rust `nshm` 客户端（桌面端、移动端与自托管 `web`）与单一纯 Rust 多角色后端二进制（`lyrel`）配对协同。
 
 > **发布元数据与自动更新：** `nsh.json` 已采用正式 Application ID `io.github.dlivxpr.lyrel` 与统一版本号 `0.1.0`（与 Cargo workspace 及 `ext/lyrel-native` 一致）。发布包采用零成本无 OS 代码签名证书方案，并通过托管于 GitHub Releases（`dlivxpr/lyrel`）的 Ed25519 签名 `nsh/updater` 清单（`latest.json` + `latest.json.sig`）提供应用内自动更新。详见 [打包与发布指南](docs/release/packaging-and-release.md)。
 

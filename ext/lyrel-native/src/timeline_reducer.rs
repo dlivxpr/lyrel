@@ -108,8 +108,8 @@ pub struct TimelineBatchDto {
     pub output_tokens: Option<u64>,
 }
 
-/// Honest NSH 0.11.0 capability note surfaced alongside `pane-find` results.
-pub const PANE_FIND_LIMITATION_NOTE: &str = "NSH 0.11.0 TextView searchMatches highlights plain-text ranges and skips code blocks, formulas, and images.";
+/// Honest NSH 0.11 capability note surfaced alongside `pane-find` results.
+pub const PANE_FIND_LIMITATION_NOTE: &str = "NSH 0.11 TextView searchMatches highlights plain-text ranges and skips code blocks, formulas, and images.";
 
 /// One UTF-16 `TextViewRange` match emitted by `pane-find`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]

@@ -1,6 +1,6 @@
 # Packaging, Sidecar Coordination, Symbol Archival & Release Governance
 
-This document defines the release engineering workflow for **Lyrel** (NSH `0.11.0` client + single multi-role pure-Rust `lyrel` binary). All release builds follow **ADR-0002** (one NSH client paired with one `lyrel` backend sidecar) and **ADR-0005** (strict isolation between the root Cargo workspace and `ext/lyrel-native`).
+This document defines the release engineering workflow for **Lyrel** (NSH `0.11.1` client + single multi-role pure-Rust `lyrel` binary). All release builds follow **ADR-0002** (one NSH client paired with one `lyrel` backend sidecar) and **ADR-0005** (strict isolation between the root Cargo workspace and `ext/lyrel-native`).
 
 ## 1. Confirmed Application ID & Unified Version
 

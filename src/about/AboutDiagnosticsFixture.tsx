@@ -96,7 +96,7 @@ export function AboutDiagnosticsFixture(): JSX.Element {
     shellInfo: () => ({
       version: "0.1.0",
       build: 100,
-      nshVersion: "0.11.0",
+      nshVersion: "0.11.1",
       packages: true,
     }),
     platform: () =>

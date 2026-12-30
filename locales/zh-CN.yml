@@ -939,7 +939,7 @@ timelineDeep:
   findPrevLabel: "上一个匹配"
   findNextLabel: "下一个匹配"
   findCloseLabel: "关闭查找栏"
-  findLimitNote: "提示：NSH 0.11.0 TextView 仅高亮纯文本范围，会跳过代码块、公式与图片。"
+  findLimitNote: "提示：NSH 0.11 TextView 仅高亮纯文本范围，会跳过代码块、公式与图片。"
 
 composerDeep:
   hintDesktop: "Enter 发送 · Shift+Enter 换行 · @ 引用文件 · / 命令"

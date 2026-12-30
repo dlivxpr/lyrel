@@ -939,7 +939,7 @@ timelineDeep:
   findPrevLabel: "Previous match"
   findNextLabel: "Next match"
   findCloseLabel: "Close find bar"
-  findLimitNote: "Note: NSH 0.11.0 TextView highlights plain-text ranges only and skips code blocks, formulas, and images."
+  findLimitNote: "Note: NSH 0.11 TextView highlights plain-text ranges only and skips code blocks, formulas, and images."
 
 composerDeep:
   hintDesktop: "Enter to send · Shift+Enter for newline · @ files · / commands"

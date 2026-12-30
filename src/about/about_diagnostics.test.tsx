@@ -107,7 +107,7 @@ test("windows desktop: About renders appInfo, shellInfo, Changelog, and nsh/upda
 
   await app.waitFor("id:settings-about-section-version-card");
   expect(app.texts("id:settings-about-section-app-version")).toEqual(["0.1.0"]);
-  expect(app.texts("id:settings-about-section-nsh-version")).toEqual(["0.11.0"]);
+  expect(app.texts("id:settings-about-section-nsh-version")).toEqual(["0.11.1"]);
   expect(app.shows("id:settings-about-section-changelog-0.1.0")).toBe(true);
 
   // Check for updates -> available + sidecarMismatch warning.

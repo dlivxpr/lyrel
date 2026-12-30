@@ -1,6 +1,6 @@
 # Lyrel Design System (`DESIGN.md`)
 
-Normative visual language, semantic tokens, platform density, motion tokens, `src/ui/` control contract, icon/i18n rules, and per-screen Motion Inventory for Lyrel on NSH `0.11.0`. Every feature screen must follow these standards and pass the NSH Design Guides Finishing Checklist and Accessibility Checklist in light and dark modes before completion.
+Normative visual language, semantic tokens, platform density, motion tokens, `src/ui/` control contract, icon/i18n rules, and per-screen Motion Inventory for Lyrel on NSH `0.11.1`. Every feature screen must follow these standards and pass the NSH Design Guides Finishing Checklist and Accessibility Checklist in light and dark modes before completion.
 
 ## 1. Visual Language & Platform Materials
 
@@ -9,7 +9,7 @@ Normative visual language, semantic tokens, platform density, motion tokens, `sr
 - **Desktop Title Bar**: Custom themed title bar (`titleBar: { style: "hidden" }` + `TitleBar` / `titleBar()` safe insets for macOS traffic lights and Windows/Linux window controls; `.window_drag(true)` on background, `.window_drag(false)` on interactive controls).
 - **Materials & Surfaces**:
   - macOS / iOS 26+: Liquid Glass (`glassEffect`) selectively for floating surfaces over content, with `backdropFilter: "blur(20px)"` fallback.
-  - Windows 11: Main window `backdrop: "window"` (Windows 11 Mica in NSH `0.11.0`) declared in `nsh.json` `"window"` (applied from frame 1); popovers/menus use Acrylic (`popupWindows`).
+  - Windows 11: Main window `backdrop: "window"` (Windows 11 Mica in NSH `0.11.1`) declared in `nsh.json` `"window"` (applied from frame 1); popovers/menus use Acrylic (`popupWindows`).
   - Linux & Web: Solid semantic token surfaces; frosted `backdropFilter` only where supported.
   - Borderless scroll edges use `fadingEdgeLength={12}` (never `maskImage`).
 
