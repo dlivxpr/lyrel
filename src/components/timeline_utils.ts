@@ -454,7 +454,7 @@ export function summarizeActivityGroup(items: readonly TimelineItemDto[]): strin
   add(counts.get("write"), "write", "writes");
   add(counts.get("fetch"), "fetch", "fetches");
   add(counts.get("subagent"), "subagent", "subagents");
-  add(counts.get("reasoning"), "thought", "thoughts");
+  const reasoningCount = counts.get("reasoning") ?? 0;
   for (const [k, n] of counts) {
     if (
       ![
@@ -470,6 +470,9 @@ export function summarizeActivityGroup(items: readonly TimelineItemDto[]): strin
     ) {
       add(n, k, `${k}s`);
     }
+  }
+  if (parts.length === 0 && reasoningCount > 0) {
+    return "Thought";
   }
   return parts.length > 0 ? parts.join(", ") : `${items.length} actions`;
 }
@@ -741,6 +744,91 @@ export function buildTimelineDisplayEntries(
   flushBuffer(currentTurnId);
 
   return out;
+}
+
+function timelineItemEqual(a: TimelineItemDto, b: TimelineItemDto): boolean {
+  if (a === b) return true;
+  if (
+    a.id !== b.id ||
+    a.itemType !== b.itemType ||
+    a.seqStart !== b.seqStart ||
+    a.seqEnd !== b.seqEnd ||
+    a.streaming !== b.streaming ||
+    a.turnId !== b.turnId ||
+    a.timestamp !== b.timestamp
+  ) {
+    return false;
+  }
+  if (a.item === b.item) return true;
+  try {
+    return JSON.stringify(a.item) === JSON.stringify(b.item);
+  } catch {
+    return false;
+  }
+}
+
+function displayEntryEqual(a: TimelineDisplayEntry, b: TimelineDisplayEntry): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.id !== b.id) return false;
+  if (a.kind === "item" && b.kind === "item") {
+    return timelineItemEqual(a.item, b.item);
+  }
+  if (a.kind === "tool_group" && b.kind === "tool_group") {
+    return (
+      a.toolKind === b.toolKind &&
+      a.runningCount === b.runningCount &&
+      a.failedCount === b.failedCount &&
+      a.summaryLabel === b.summaryLabel &&
+      a.items.length === b.items.length &&
+      a.items.every((it, idx) => timelineItemEqual(it, b.items[idx]!))
+    );
+  }
+  if (a.kind === "turn_summary" && b.kind === "turn_summary") {
+    return (
+      a.turnId === b.turnId &&
+      a.summaryLabel === b.summaryLabel &&
+      a.runningCount === b.runningCount &&
+      a.failedCount === b.failedCount &&
+      a.items.length === b.items.length &&
+      a.items.every((it, idx) => timelineItemEqual(it, b.items[idx]!))
+    );
+  }
+  if (a.kind === "turn_footer" && b.kind === "turn_footer") {
+    return (
+      a.summary.turnId === b.summary.turnId &&
+      a.summary.completed === b.summary.completed &&
+      a.summary.durationMs === b.summary.durationMs &&
+      a.summary.copyText === b.summary.copyText &&
+      a.summary.endedAt === b.summary.endedAt
+    );
+  }
+  return false;
+}
+
+/**
+ * Preserves exact object identity (`===`) for unchanged `TimelineDisplayEntry` rows
+ * across streaming batches so NSH `List` only updates the actively changing row.
+ */
+export function stabilizeDisplayEntries(
+  prev: readonly TimelineDisplayEntry[],
+  next: readonly TimelineDisplayEntry[],
+): TimelineDisplayEntry[] {
+  if (prev.length === 0) return [...next];
+  const prevById = new Map<string, TimelineDisplayEntry>();
+  for (const entry of prev) {
+    prevById.set(entry.id, entry);
+  }
+  let anyChanged = prev.length !== next.length;
+  const stabilized = next.map((entry, idx) => {
+    const existing = prevById.get(entry.id);
+    if (existing && displayEntryEqual(existing, entry)) {
+      if (prev[idx] !== existing) anyChanged = true;
+      return existing;
+    }
+    anyChanged = true;
+    return entry;
+  });
+  return anyChanged ? stabilized : (prev as TimelineDisplayEntry[]);
 }
 
 export interface ScrollAnchorHandle {

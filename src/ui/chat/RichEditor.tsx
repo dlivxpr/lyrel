@@ -117,7 +117,7 @@ export type {
 
 const DEFAULT_RICH_EDITOR_CLASSES: RichEditorClasses = {
   placeholder: "text-muted-foreground",
-  caret: "bg-primary",
+  caret: "bg-foreground",
 };
 
 /**

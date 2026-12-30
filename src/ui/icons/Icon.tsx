@@ -91,6 +91,7 @@ import sparkles from "./assets/lucide/sparkles.svg";
 import split from "./assets/lucide/split.svg";
 import squarePen from "./assets/lucide/square-pen.svg";
 import square from "./assets/lucide/square.svg";
+import summary from "./assets/lucide/summary.svg";
 import sun from "./assets/lucide/sun.svg";
 import terminal from "./assets/lucide/terminal.svg";
 import trash from "./assets/lucide/trash.svg";
@@ -205,6 +206,7 @@ export const LUCIDE_ICONS = {
   zap,
   "archive-restore": archiveRestore,
   "list-todo": listTodo,
+  summary,
   lock,
   "plus-circle": plusCircle,
 } satisfies Record<string, ImageAsset>;

@@ -323,23 +323,103 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
     <View testID={`${baseId()}-step-appearance`} class="gap-3">
       <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.appearance.title")}</Text>
       <Text class="text-xs text-muted-foreground">{t("onboarding.steps.appearance.desc")}</Text>
-      <View class="flex-row flex-wrap gap-2">
-        {PASEO_THEME_OPTIONS.map((option) => (
-          <Button
-            testID={`${baseId()}-theme-${option.id}`}
-            variant={themePreset() === option.id ? "secondary" : "outline"}
-            size="sm"
-            onPress={() => setThemePreset(option.id)}
-          >
-            <View class="gap-1">
-              <View class="h-8 w-14 flex-row overflow-hidden rounded-sm border border-border">
-                <View class="flex-1" style={{ backgroundColor: option.preview.sidebar }} />
-                <View class="flex-1" style={{ backgroundColor: option.preview.canvas }} />
+      <View class="flex-row flex-wrap gap-2.5">
+        {PASEO_THEME_OPTIONS.map((option) => {
+          const isSelected = () => themePreset() === option.id;
+          const label = t(option.labelKey as Parameters<typeof t>[0]);
+          return (
+            <Button
+              testID={`${baseId()}-theme-${option.id}`}
+              variant="ghost"
+              size="sm"
+              selected={isSelected()}
+              accessibilityLabel={label}
+              class={`h-auto w-[118px] flex-col items-start gap-1.5 rounded-xl p-1.5 ${
+                isSelected()
+                  ? "border-2 border-ring bg-surface-2/60"
+                  : "border border-transparent hover:bg-surface-2/40"
+              }`}
+              onPress={() => setThemePreset(option.id)}
+            >
+              <View class="w-full gap-1.5">
+                {option.preview.isSplitSystem ? (
+                  <View
+                    testID={`${baseId()}-theme-card-system-split`}
+                    class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
+                  >
+                    <View
+                      class="h-full flex-1 flex-row"
+                      style={{ backgroundColor: "#ffffff" }}
+                    >
+                      <View
+                        class="h-full w-4 gap-1 p-1"
+                        style={{ backgroundColor: "#f4f4f5" }}
+                      >
+                        <View class="h-1 w-2 rounded-full" style={{ backgroundColor: "#18181b" }} />
+                        <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
+                      </View>
+                      <View class="flex-1 gap-1 p-1.5">
+                        <View class="h-1 w-6 rounded-full" style={{ backgroundColor: "#18181b" }} />
+                        <View class="h-1 w-4 rounded-full" style={{ backgroundColor: "#a1a1aa" }} />
+                      </View>
+                    </View>
+                    <View
+                      class="h-full flex-1 flex-row"
+                      style={{ backgroundColor: option.preview.canvas }}
+                    >
+                      <View
+                        class="h-full w-4 gap-1 p-1"
+                        style={{ backgroundColor: option.preview.sidebar }}
+                      >
+                        <View class="h-1 w-2 rounded-full" style={{ backgroundColor: option.preview.line1 }} />
+                        <View class="h-1 w-1.5 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                      </View>
+                      <View class="flex-1 justify-between p-1.5">
+                        <View class="gap-1">
+                          <View class="h-1 w-6 rounded-full" style={{ backgroundColor: option.preview.line1 }} />
+                          <View class="h-1 w-4 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                        </View>
+                        <View class="h-1.5 w-3 self-end rounded-full" style={{ backgroundColor: option.preview.accent }} />
+                      </View>
+                    </View>
+                  </View>
+                ) : (
+                  <View
+                    class="h-14 w-full flex-row overflow-hidden rounded-lg border border-border/60"
+                    style={{ backgroundColor: option.preview.canvas }}
+                  >
+                    <View
+                      class="h-full w-7 gap-1 p-1.5"
+                      style={{ backgroundColor: option.preview.sidebar }}
+                    >
+                      <View class="h-1 w-4 rounded-full" style={{ backgroundColor: option.preview.line1 }} />
+                      <View class="h-1 w-3.5 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                      <View class="h-1 w-3 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                    </View>
+                    <View class="flex-1 justify-between p-1.5">
+                      <View class="gap-1">
+                        <View class="h-1 w-12 rounded-full" style={{ backgroundColor: option.preview.line1 }} />
+                        <View class="h-1 w-9 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                        <View class="h-1 w-10 rounded-full" style={{ backgroundColor: option.preview.line2 }} />
+                      </View>
+                      <View class="flex-row items-center justify-between">
+                        <View class="h-1.5 w-8 rounded-sm" style={{ backgroundColor: option.preview.sidebar }} />
+                        <View class="h-1.5 w-5 rounded-full" style={{ backgroundColor: option.preview.accent }} />
+                      </View>
+                    </View>
+                  </View>
+                )}
+                <Text
+                  class={`px-0.5 text-xs ${
+                    isSelected() ? "font-semibold text-foreground" : "text-muted-foreground"
+                  }`}
+                >
+                  {label}
+                </Text>
               </View>
-              <Text class="text-[10px] text-foreground">{t(option.labelKey as Parameters<typeof t>[0])}</Text>
-            </View>
-          </Button>
-        ))}
+            </Button>
+          );
+        })}
       </View>
     </View>
   );

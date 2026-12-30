@@ -6,12 +6,14 @@ import {
   Image,
   List,
   platform,
+  Scroll,
   signal,
   Text,
   View,
   type JSX,
   type ListRef,
 } from "nsh";
+import type { TextViewDocument, TextViewInline } from "nsh/base";
 import { t } from "nsh/i18n";
 import type { PaneFindMatchDto, TimelineItemDto } from "lyrel-native";
 import { commandBus } from "../actions";
@@ -58,7 +60,7 @@ import {
   getBottomAnchorState,
   isSafeInlineImageUrl,
   parseWorkspaceLink,
-  preserveScrollAnchor,
+  stabilizeDisplayEntries,
   summarizeToolCall,
   type BottomAnchorState,
   type ParsedTimelineLink,
@@ -160,6 +162,26 @@ function formatMessageTime(raw?: string | null): string | null {
  *    `usageSheetOpenByTurnId`, `previewImage`) owned outside rows.
  * 3. Zero persistent `signal()` created inside recycled row callbacks.
  */
+function plainTextToDocument(raw: string): TextViewDocument {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { blocks: [] };
+  }
+  const lines = trimmed.split(/\r?\n/);
+  const content: TextViewInline[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) {
+      content.push({ type: "break" });
+    }
+    if (lines[i].length > 0) {
+      content.push({ type: "text", text: lines[i] });
+    }
+  }
+  return {
+    blocks: [{ type: "paragraph", content }],
+  };
+}
+
 export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
   // Externalized state maps indexed by stable domain `id` — NEVER inside recycled rows.
   const expandedById = signal<Record<string, boolean>>({});
@@ -168,6 +190,8 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
   const usageSheetOpenByTurnId = signal<Record<string, boolean>>({});
   const previewImage = signal<TextViewImage | null>(null);
   const bottomAnchor = signal<BottomAnchorState>("sticky-bottom");
+  const stickyAutoScroll = signal(true);
+  let lastDisclosureToggleAt = 0;
   const lastLinkNotice = signal<string | null>(null);
   let innerListRef: ListRef | null = null;
   let popPreviewOverlay: (() => void) | null = null;
@@ -194,20 +218,24 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
 
   cleanup(() => detachPreviewOverlay());
 
+  let prevDisplayEntries: TimelineDisplayEntry[] = [];
   const displayEntries = computed<TimelineDisplayEntry[]>(() => {
     const transformedItems = applyPluginTimelineTransformers(props.items);
-    return props.groupToolCalls === false
-      ? transformedItems.map((item): TimelineDisplayEntry => ({ kind: "item", id: item.id, item }))
-      : buildTimelineDisplayEntries(
-          transformedItems,
-          props.isRunning,
-          props.activeTurnId,
-          props.showTurnFooters ?? true,
-          {
-            chatDisplay: chatDisplay(),
-            autoExpandReasoning: autoExpandReasoning(),
-          },
-        );
+    const next =
+      props.groupToolCalls === false
+        ? transformedItems.map((item): TimelineDisplayEntry => ({ kind: "item", id: item.id, item }))
+        : buildTimelineDisplayEntries(
+            transformedItems,
+            props.isRunning,
+            props.activeTurnId,
+            props.showTurnFooters ?? true,
+            {
+              chatDisplay: chatDisplay(),
+              autoExpandReasoning: autoExpandReasoning(),
+            },
+          );
+    prevDisplayEntries = stabilizeDisplayEntries(prevDisplayEntries, next);
+    return prevDisplayEntries;
   });
 
   const outlinePrompts = computed(() => {
@@ -225,7 +253,17 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     }
     return list;
   });
-  const outlineOpen = signal(false);
+  const outlinePinned = signal(false);
+  const outlineHovered = signal(false);
+  const outlineOpen = computed(() => outlinePinned() || outlineHovered());
+  let outlineHoverTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearOutlineHoverTimer = () => {
+    if (outlineHoverTimer !== null) {
+      clearTimeout(outlineHoverTimer);
+      outlineHoverTimer = null;
+    }
+  };
+  cleanup(() => clearOutlineHoverTimer());
 
   effect(() => {
     props.onDisplayEntriesChange?.(displayEntries());
@@ -257,21 +295,21 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
   const isGroupExpanded = (groupId: string): boolean => Boolean(expandedGroupsById()[groupId]);
 
   const toggleExpandedWithAnchor = (id: string): void => {
-    void preserveScrollAnchor(innerListRef, () => {
-      expandedById.update((prev) => ({
-        ...prev,
-        [id]: !prev[id],
-      }));
-    });
+    lastDisclosureToggleAt = Date.now();
+    stickyAutoScroll.set(false);
+    expandedById.update((prev) => ({
+      ...prev,
+      [id]: !prev[id],
+    }));
   };
 
   const toggleGroupWithAnchor = (groupId: string): void => {
-    void preserveScrollAnchor(innerListRef, () => {
-      expandedGroupsById.update((prev) => ({
-        ...prev,
-        [groupId]: !prev[groupId],
-      }));
-    });
+    lastDisclosureToggleAt = Date.now();
+    stickyAutoScroll.set(false);
+    expandedGroupsById.update((prev) => ({
+      ...prev,
+      [groupId]: !prev[groupId],
+    }));
   };
 
   const handleLinkPress = (rawUrl: string): void => {
@@ -332,17 +370,20 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     contentSize: { width: number; height: number };
     size: { width: number; height: number };
   }) => {
-    bottomAnchor.set(
-      getBottomAnchorState({
-        offsetY: event.offset.y,
-        contentHeight: event.contentSize.height,
-        viewportHeight: event.size.height,
-        threshold: 64,
-      }),
-    );
+    const nextAnchor = getBottomAnchorState({
+      offsetY: event.offset.y,
+      contentHeight: event.contentSize.height,
+      viewportHeight: event.size.height,
+      threshold: 64,
+    });
+    bottomAnchor.set(nextAnchor);
+    if (nextAnchor === "sticky-bottom" && Date.now() - lastDisclosureToggleAt > 400) {
+      stickyAutoScroll.set(true);
+    }
   };
 
   const returnToBottom = () => {
+    stickyAutoScroll.set(true);
     innerListRef?.scrollToEnd({ animated: !props.reducedMotion });
     bottomAnchor.set("sticky-bottom");
   };
@@ -517,12 +558,19 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     );
   };
 
-  // Recycled row renderer: ZERO persistent `signal()` allocations allowed here!
+  // Recycled row renderer: ZERO persistent row UI `signal()` allocations allowed here!
+  // Discriminates on `rowSignature` so streaming updates to an `assistant_message` or `reasoning`
+  // update reactive props IN-PLACE without unmounting/remounting native `TextView` or buttons.
   const renderRow = (
     entryAccessor: () => TimelineDisplayEntry,
     _index: () => number,
   ): JSX.Element => {
     const colMax = contentColumnMaxWidth();
+    const rowSignature = computed(() => {
+      const d = entryAccessor();
+      return d.kind === "item" ? `item:${d.item.itemType}` : d.kind;
+    });
+
     return (
       <View
         testID={`timeline-row-${entryAccessor().id}`}
@@ -538,6 +586,161 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
           style={colMax ? { maxWidth: colMax } : undefined}
         >
         {() => {
+          const sig = rowSignature();
+
+          if (sig === "item:assistant_message") {
+            const getEntry = () => {
+              const d = entryAccessor();
+              return d.kind === "item" ? d.item : null;
+            };
+            const getMarkdown = () => {
+              const e = getEntry();
+              const p = (e?.item && typeof e.item === "object"
+                ? e.item
+                : {}) as Record<string, unknown>;
+              return typeof p.text === "string" ? p.text : "";
+            };
+            const getMatches = () => {
+              const e = getEntry();
+              if (!e) return undefined;
+              const list = findState().byItem[e.id];
+              return list && list.length > 0 ? list : undefined;
+            };
+            const getCurrentMatch = () => {
+              const e = getEntry();
+              if (!e) return null;
+              const fs = findState();
+              return fs.activeItemId === e.id ? fs.activeLocalIdx : null;
+            };
+            return (
+              <View class="items-start gap-1 py-1">
+                <View class="w-full">
+                  <TextView
+                    testID={`timeline-markdown-${getEntry()?.id ?? ""}`}
+                    markdown={getMarkdown()}
+                    styles={{
+                      root: { fontSize: contentFontSize() },
+                      paragraph: { fontSize: contentFontSize() },
+                      code: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
+                      codeBlock: {
+                        fontSize: codeFontSize(),
+                        ...(codeFontFamily() ? { fontFamily: codeFontFamily() } : {}),
+                      },
+                    }}
+                    options={{
+                      streaming: true,
+                      math: true,
+                      alerts: true,
+                      links: true,
+                      images: true,
+                    }}
+                    selectable
+                    links="report"
+                    searchMatches={getMatches()}
+                    currentSearchMatch={getCurrentMatch()}
+                    codeBlockActions={[{ id: "copy", label: t("timeline.copyCode") }]}
+                    renderImage={renderSafeImage}
+                    renderCodeBlock={
+                      props.renderCodeBlock || hasAnyPluginCodeBlockRenderer()
+                        ? (value) => (
+                            <PluginCodeBlock
+                              value={value}
+                              phase={getEntry()?.streaming ? "streaming" : "complete"}
+                              fallback={props.renderCodeBlock}
+                            />
+                          )
+                        : undefined
+                    }
+                    renderMath={props.renderMath}
+                    renderCustom={props.renderCustom}
+                    onLinkPress={(e) => handleLinkPress(e.url)}
+                    onImagePress={(e) => {
+                      if (isSafeInlineImageUrl(e.image.src)) {
+                        openImagePreview(e.image);
+                      }
+                    }}
+                  />
+                </View>
+              </View>
+            );
+          }
+
+          if (sig === "item:reasoning") {
+            const getEntry = () => {
+              const d = entryAccessor();
+              return d.kind === "item" ? d.item : null;
+            };
+            const getText = () => {
+              const e = getEntry();
+              const p = (e?.item && typeof e.item === "object"
+                ? e.item
+                : {}) as Record<string, unknown>;
+              return typeof p.text === "string" ? p.text : "";
+            };
+            const isOpen = () => {
+              const e = getEntry();
+              if (!e) return false;
+              return e.id in expandedById() ? isExpanded(e.id) : autoExpandReasoning();
+            };
+            return (
+              <View class="w-full py-0.5">
+                <Button
+                  testID={`timeline-reasoning-toggle-${getEntry()?.id ?? ""}`}
+                  variant="ghost"
+                  size="sm"
+                  class={
+                    isOpen()
+                      ? "h-8 w-full justify-start rounded-t-lg rounded-b-none border border-border bg-surface-hover px-2.5 py-0 hover:bg-surface-hover"
+                      : "h-8 self-start rounded-lg border border-transparent px-2 py-0 hover:bg-surface-hover"
+                  }
+                  onPress={() => {
+                    const e = getEntry();
+                    if (e) toggleExpandedWithAnchor(e.id);
+                  }}
+                >
+                  <View class="flex-row items-center gap-2">
+                    <Icon
+                      name={isOpen() ? "chevron-down" : "brain"}
+                      size="xs"
+                      tone={isOpen() ? "foreground" : "muted-foreground"}
+                    />
+                    <Text class={`text-sm ${isOpen() ? "text-foreground" : "text-muted-foreground"}`}>
+                      {t("timeline.thoughtSummary")}
+                    </Text>
+                    {() =>
+                      getEntry()?.streaming ? (
+                        <ToolShimmer
+                          reducedMotion={props.reducedMotion}
+                          widthClass="w-10"
+                        />
+                      ) : null
+                    }
+                  </View>
+                </Button>
+                {() =>
+                  isOpen() ? (
+                    <View
+                      testID={`timeline-reasoning-body-${getEntry()?.id ?? ""}`}
+                      class="w-full overflow-hidden rounded-b-lg rounded-t-none border border-t-0 border-border bg-surface-1 px-3.5 py-3"
+                    >
+                      <TextView
+                        document={plainTextToDocument(getText())}
+                        classes={{
+                          root: "text-[13px] text-muted-foreground",
+                          paragraph: "text-[13px] text-muted-foreground",
+                        }}
+                        selectable
+                      />
+                    </View>
+                  ) : null
+                }
+              </View>
+            );
+          }
+
           const display = entryAccessor();
 
           if (display.kind === "turn_footer") {
@@ -572,23 +775,44 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const open = isGroupExpanded(display.id);
             const hasFailed = display.failedCount > 0;
             const hasRunning = display.runningCount > 0;
+            const isThoughtOnly =
+              display.items.length > 0 &&
+              display.items.every((w) => w.itemType === "reasoning");
+            const label = isThoughtOnly
+              ? t("timeline.thoughtSummary")
+              : display.summaryLabel;
             return (
-              <View testID={`timeline-turn-summary-${display.id}`} class="gap-1 py-0.5">
+              <View
+                testID={`timeline-turn-summary-${display.id}`}
+                class={isThoughtOnly ? "w-full py-0.5" : "gap-1.5 py-0.5"}
+              >
                 <Button
                   testID={`timeline-turn-summary-toggle-${display.id}`}
                   variant="ghost"
                   size="sm"
-                  class="h-7 self-start rounded-full px-2 py-0 hover:bg-surface-hover"
+                  class={
+                    isThoughtOnly && open
+                      ? "h-8 w-full justify-start rounded-t-lg rounded-b-none border border-border bg-surface-hover px-2.5 py-0 hover:bg-surface-hover"
+                      : "h-8 self-start rounded-lg border border-transparent px-2 py-0 hover:bg-surface-hover"
+                  }
                   onPress={() => toggleGroupWithAnchor(display.id)}
                 >
                   <View class="flex-row items-center gap-2">
                     <Icon
-                      name={open ? "chevron-down" : hasFailed ? "triangle-alert" : "chevron-right"}
+                      name={
+                        open
+                          ? "chevron-down"
+                          : hasFailed
+                            ? "triangle-alert"
+                            : isThoughtOnly
+                              ? "brain"
+                              : "summary"
+                      }
                       size="xs"
                       tone={hasFailed ? "status-danger" : open ? "foreground" : "muted-foreground"}
                     />
                     <Text class={`text-sm ${open ? "text-foreground" : "text-muted-foreground"}`}>
-                      {display.summaryLabel}
+                      {label}
                     </Text>
                     {hasRunning ? (
                       <ToolShimmer reducedMotion={props.reducedMotion} widthClass="w-10" />
@@ -596,24 +820,55 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                   </View>
                 </Button>
                 {open ? (
-                  <View class="ml-2 gap-0.5 border-l border-border pl-4">
-                    {display.items.map((w) => {
-                      if (w.itemType === "reasoning") {
-                        const rp = (w.item && typeof w.item === "object"
-                          ? w.item
-                          : {}) as Record<string, unknown>;
-                        const rtext = typeof rp.text === "string" ? rp.text : "";
-                        return (
-                          <View class="py-1">
-                            <Text class="text-xs text-muted-foreground">
-                              {rtext}
-                            </Text>
-                          </View>
-                        );
-                      }
-                      return renderToolCallCard(w);
-                    })}
-                  </View>
+                  isThoughtOnly ? (
+                    <View
+                      testID={`timeline-thought-box-${display.id}`}
+                      class="w-full overflow-hidden rounded-b-lg rounded-t-none border border-t-0 border-border bg-surface-1 px-3.5 py-3"
+                    >
+                      <TextView
+                        document={plainTextToDocument(
+                          display.items
+                            .map((w) => {
+                              const rp = (w.item && typeof w.item === "object"
+                                ? w.item
+                                : {}) as Record<string, unknown>;
+                              return typeof rp.text === "string" ? rp.text.trim() : "";
+                            })
+                            .filter(Boolean)
+                            .join("\n\n"),
+                        )}
+                        classes={{
+                          root: "text-[13px] text-muted-foreground",
+                          paragraph: "text-[13px] text-muted-foreground",
+                        }}
+                        selectable
+                      />
+                    </View>
+                  ) : (
+                    <View class="ml-2 gap-1.5 border-l border-border pl-4">
+                      {display.items.map((w) => {
+                        if (w.itemType === "reasoning") {
+                          const rp = (w.item && typeof w.item === "object"
+                            ? w.item
+                            : {}) as Record<string, unknown>;
+                          const rtext = typeof rp.text === "string" ? rp.text : "";
+                          return (
+                            <View class="w-full overflow-hidden rounded-lg border border-border bg-surface-1 px-3 py-2">
+                              <TextView
+                                document={plainTextToDocument(rtext)}
+                                classes={{
+                                  root: "text-[13px] text-muted-foreground",
+                                  paragraph: "text-[13px] text-muted-foreground",
+                                }}
+                                selectable
+                              />
+                            </View>
+                          );
+                        }
+                        return renderToolCallCard(w);
+                      })}
+                    </View>
+                  )
                 ) : null}
               </View>
             );
@@ -1063,43 +1318,72 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
         if (prompts.length < 2) return null;
         return (
           <View
-            testID="chat-outline-rail"
-            class="absolute bottom-20 left-2 top-14 z-10 justify-center"
+            testID="chat-outline-rail-lane"
+            class="pointer-events-none absolute bottom-20 left-2 top-14 z-10 justify-center"
           >
-            <Button
-              variant="ghost"
-              size="sm"
-              accessibilityLabel="Chat outline"
-              onPress={() => outlineOpen.update((v) => !v)}
-              class="gap-1.5 rounded-md bg-transparent px-1 py-2 hover:bg-surface-hover"
+            <View
+              testID="chat-outline-rail"
+              class="pointer-events-auto flex-row items-center"
+              onMouseEnter={() => {
+                clearOutlineHoverTimer();
+                outlineHovered.set(true);
+              }}
+              onMouseLeave={() => {
+                clearOutlineHoverTimer();
+                outlineHoverTimer = setTimeout(() => {
+                  outlineHoverTimer = null;
+                  outlineHovered.set(false);
+                }, 140);
+              }}
             >
-              <View class="items-start gap-1.5">
-                {prompts.slice(-16).map(() => (
-                  <View class="h-0.5 w-2.5 rounded-full bg-foreground-extra-muted" />
-                ))}
-              </View>
-            </Button>
-            {outlineOpen() ? (
-              <View class="absolute left-6 top-0 max-h-72 w-60 gap-0.5 rounded-lg border border-border-accent bg-surface-1 p-1.5 shadow-lg">
-                {prompts.map((p) => (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onPress={() => {
-                      innerListRef?.scrollToIndex({
-                        index: p.displayIndex,
-                        viewOffset: 16,
-                        animated: !props.reducedMotion,
-                      });
-                      outlineOpen.set(false);
-                    }}
-                    class="h-7 w-full justify-start rounded-md px-2 hover:bg-surface-2"
+              <Button
+                testID="chat-outline-ticks"
+                variant="ghost"
+                size="sm"
+                accessibilityLabel="Chat outline"
+                onPress={() => outlinePinned.update((v) => !v)}
+                class="gap-1.5 rounded-md bg-transparent px-1.5 py-2 hover:bg-surface-hover"
+              >
+                <View class="items-start gap-1.5">
+                  {prompts.slice(-24).map(() => (
+                    <View class="h-0.5 w-2.5 rounded-full bg-foreground-extra-muted" />
+                  ))}
+                </View>
+              </Button>
+              {() =>
+                outlineOpen() ? (
+                  <View
+                    testID="chat-outline-popover"
+                    class="ml-1.5 w-[280px] overflow-hidden rounded-lg border border-border-accent bg-surface-1 p-1.5 shadow-lg"
+                    style={{ maxHeight: 308 }}
                   >
-                    <Text class="truncate text-xs text-foreground">{p.text}</Text>
-                  </Button>
-                ))}
-              </View>
-            ) : null}
+                    <Scroll class="max-h-[296px]">
+                      <View class="gap-0.5">
+                        {prompts.map((p) => (
+                          <Button
+                            testID={`chat-outline-item-${p.id}`}
+                            variant="ghost"
+                            size="sm"
+                            onPress={() => {
+                              innerListRef?.scrollToIndex({
+                                index: p.displayIndex,
+                                viewOffset: 16,
+                                animated: !props.reducedMotion,
+                              });
+                              outlinePinned.set(false);
+                              outlineHovered.set(false);
+                            }}
+                            class="h-7 w-full justify-start rounded-md px-2 hover:bg-surface-2"
+                          >
+                            <Text class="truncate text-xs text-foreground">{p.text}</Text>
+                          </Button>
+                        ))}
+                      </View>
+                    </Scroll>
+                  </View>
+                ) : null
+              }
+            </View>
           </View>
         );
       }}
@@ -1109,10 +1393,14 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
         testID="agent-timeline-list"
         each={displayEntries()}
         keyExtractor={(entry) => entry.id}
-        maintainVisibleContentPosition={{
-          autoscrollToBottomThreshold: 64,
-          animated: false,
-        }}
+        maintainVisibleContentPosition={
+          stickyAutoScroll()
+            ? {
+                autoscrollToBottomThreshold: 64,
+                animated: false,
+              }
+            : undefined
+        }
         onScroll={handleTimelineScroll}
         scrollEventThrottle={16}
         loadMoreAtStartThreshold={0.75}

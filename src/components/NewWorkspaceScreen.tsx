@@ -677,7 +677,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               {t("newWorkspace.title")}
             </Text>
 
-            {/* Selector row: Project + Host on left, Launch mode on right */}
+            {/* Selector row: Project + Host + Isolation on left, Launch mode on right (matches Paseo) */}
             <View class="flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
                 {() => {
@@ -771,6 +771,42 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                     />
                   );
                 }}
+
+                {() => {
+                  const host = activeHost();
+                  const project = selectedProjectId()
+                    ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === selectedProjectId())
+                    : null;
+                  const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
+                  const isolationItems = [
+                    { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
+                    ...(project ? [{ value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") }] : []),
+                    ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
+                  ];
+                  return (
+                    <Select
+                      testID="new-workspace-isolation-select"
+                      variant="ghost"
+                      size="sm"
+                      presentation="auto"
+                      leadingIcon={
+                        <Icon
+                          name={isolation() === "project_directory" ? "folder" : "git-branch"}
+                          size="sm"
+                          tone="muted-foreground"
+                        />
+                      }
+                      value={isolation()}
+                      accessibilityLabel={t("composerDeep.newWorkspaceIsolationLabel")}
+                      items={isolationItems}
+                      onChange={({ value }) => {
+                        if (value === "project_directory" || value === "new_worktree" || value === "existing_worktree") {
+                          isolation.set(value);
+                        }
+                      }}
+                    />
+                  );
+                }}
               </View>
 
               <Select
@@ -800,32 +836,16 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
             </View>
 
             {() => {
-              const host = activeHost();
-              const project = selectedProjectId()
-                ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === selectedProjectId())
-                : null;
               const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
-              const isolationItems = [
-                { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
-                ...(project ? [{ value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") }] : []),
-                ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
-              ];
+              const showExtraRow =
+                (isolation() !== "project_directory" && branchOptions().length > 0) ||
+                isolation() === "new_worktree" ||
+                isolation() === "existing_worktree" ||
+                launchMode() === "terminal";
+              if (!showExtraRow) return null;
               return (
                 <View testID="new-workspace-inline-options" class="gap-1.5">
                   <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Select
-                      testID="new-workspace-isolation-select"
-                      variant="ghost"
-                      size="sm"
-                      presentation="auto"
-                      leadingIcon={<Icon name="git-branch" size="sm" tone="muted-foreground" />}
-                      value={isolation()}
-                      accessibilityLabel={t("composerDeep.newWorkspaceIsolationLabel")}
-                      items={isolationItems}
-                      onChange={({ value }) => {
-                        if (value === "project_directory" || value === "new_worktree" || value === "existing_worktree") isolation.set(value);
-                      }}
-                    />
                     {isolation() !== "project_directory" && branchOptions().length > 0 ? (
                       <Select
                         testID="new-workspace-base-ref-select"
@@ -927,6 +947,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   testID="new-workspace-rich-composer"
                   draftId="new-workspace"
                   paseoCompact
+                  flush
+                  autoFocus
                   cwd={host?.hostId ? projectsMirror().find((item) => item.hostId === host.hostId && item.projectId === selectedProjectId())?.rootPath : undefined}
                   getApi={() => getOwnedComposerApi(host?.state === "connected" ? host.hostId : null)}
                   apiReady={Boolean(host && host.state === "connected")}

@@ -221,6 +221,10 @@ export interface RichComposerProps {
   onOpenChanges?: () => void;
   /** Enables Paseo's ultra-clean single-row desktop composer layout inside `WorkspaceScreen`. */
   paseoCompact?: boolean;
+  /** Omits outer horizontal/vertical canvas padding so the card aligns flush inside centered layouts (e.g. New Workspace). */
+  flush?: boolean;
+  /** Automatically focuses the composer input on mount and when host connection becomes ready on desktop. */
+  autoFocus?: boolean;
   /** Optional response-density override; otherwise follows the current viewport width. */
   composerDensity?: ComposerResponseDensity;
   /** Optional initial attachments (e.g. Fork `chat_history` summary chip). */
@@ -580,25 +584,28 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     syncEnterCapturing();
     return true;
   });
-  enterSendPlugin.captureKeys(["Enter", "Mod+Enter"], (evt?: unknown) => {
+  enterSendPlugin.captureKeys(["Enter", "Mod-Enter"], (evt?: unknown) => {
     if (!isDesktop() || isAnySuggestionOpen()) {
       return false;
     }
     const key =
-      evt && typeof evt === "object" && "key" in evt
-        ? String((evt as { key?: unknown }).key ?? "")
-        : "";
+      typeof evt === "string"
+        ? evt
+        : evt && typeof evt === "object" && "key" in evt
+          ? String((evt as { key?: unknown }).key ?? "")
+          : "";
+    const lowerKey = key.toLowerCase();
     const mod =
       evt && typeof evt === "object" && "modKey" in evt
         ? Boolean((evt as { modKey?: unknown }).modKey)
-        : key.toLowerCase().includes("mod+");
+        : lowerKey.includes("mod-") || lowerKey.includes("mod+");
     const pref = sendShortcut();
     if (pref === "mod-enter") {
       if (!mod) return false;
       void submitDraft();
       return true;
     }
-    // `enter` mode: Enter sends default behavior; Mod+Enter triggers alternate behavior while running
+    // `enter` mode: Enter sends default behavior; Mod-Enter triggers alternate behavior while running
     if (mod && props.isRunning) {
       const def = defaultSendBehavior();
       const effectiveQueue =
@@ -619,7 +626,6 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     schema,
     content: EMPTY_RICH_DOC,
     plugins: [
-      starterKit(),
       suggestion({
         key: "mention",
         char: "@",
@@ -636,7 +642,17 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       pasteFoldPlugin,
       recallPlugin,
       enterSendPlugin,
+      starterKit(),
     ],
+  });
+
+  // Keep Enter/Recall capturing synchronized whenever connection, sending, or suggestion state changes.
+  effect(() => {
+    void props.connected;
+    void sending();
+    void mentionOpen();
+    void slashOpen();
+    syncEnterCapturing();
   });
 
   const applyDraftToUI = async (key: string) => {
@@ -1435,7 +1451,26 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const bindEditorRef = (ref: RichEditorRef) => {
     activeRef = ref;
     props.editorRef?.(ref);
+    if (props.autoFocus && isDesktop()) {
+      queueMicrotask(() => {
+        if (!disposed) {
+          focusEditor();
+        }
+      });
+    }
   };
+
+  let autoFocusedOnce = false;
+  effect(() => {
+    if (props.autoFocus && isDesktop() && props.connected && !autoFocusedOnce) {
+      autoFocusedOnce = true;
+      queueMicrotask(() => {
+        if (!disposed) {
+          focusEditor();
+        }
+      });
+    }
+  });
 
   const focusEditor = () => {
     try {
@@ -1655,11 +1690,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     <View
       canDrop={() => true}
       onDrop={handleDrop}
-      class="w-full items-center bg-background px-5 pt-1 pb-4"
+      class={props.flush ? "w-full" : "w-full items-center bg-background px-5 pt-1 pb-4"}
     >
       <View
         class="w-full gap-2.5"
-        style={colMax() ? { maxWidth: colMax() } : undefined}
+        style={!props.flush && colMax() ? { maxWidth: colMax() } : undefined}
       >
         {/* EXTERIOR ABOVE-COMPOSER ZONE: tracks, diff stat, banners, autocomplete, queue (strictly outside bordered input box!) */}
         <ComposerPluginSlotsBar
@@ -2130,19 +2165,6 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
                 }}
               />
             </View>
-            {() =>
-              props.paseoCompact &&
-              isDesktop() &&
-              !inputFocused() &&
-              draftTextMirror().trim().length === 0 ? (
-                <Text
-                  testID="composer-focus-hint"
-                  class="shrink-0 pt-1 text-[11px] text-foreground-extra-muted tabular-nums"
-                >
-                  {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
-                </Text>
-              ) : null
-            }
           </View>
 
           {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
