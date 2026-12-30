@@ -13,6 +13,7 @@ pub mod browser_webview;
 pub mod crypto_dto;
 pub mod desktop_daemon;
 pub mod diagnostics_export;
+pub mod editor_targets;
 pub mod diff_assembler;
 pub mod error;
 pub mod file_transfer_client;
@@ -56,6 +57,7 @@ pub use diagnostics_export::{
     DiagnosticsExportInputDto, DiagnosticsExportResultDto, DiagnosticsExporter,
     DiagnosticsFileExportResultDto, DiagnosticsScrubResultDto,
 };
+pub use editor_targets::{EditorTargetDto, EditorTargets};
 pub use diff_assembler::{
     DiffEntryDto, DiffFileBodyDto, DiffHighlightRunDto, DiffHunkDto, DiffLineDto, DiffSnapshotDto,
     DiffStreamEventDto,
@@ -191,6 +193,7 @@ fn native(registry: &mut Registry) {
         .module::<HostRuntime>()
         .module::<DesktopDaemon>()
         .module::<DiagnosticsExporter>()
+        .module::<EditorTargets>()
         .module::<PushBridge>()
         .module::<SecureStore>()
         .module::<TestGitFixture>()

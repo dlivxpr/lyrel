@@ -19,6 +19,8 @@ export {
   logsOpen,
   openScheduleLogs,
   pauseScheduleAction,
+  projectScheduleCadence,
+  projectSchedulesByHost,
   refreshScheduleLogs,
   resetSchedulesStore,
   resumeScheduleAction,
@@ -42,6 +44,8 @@ export {
   type ScheduleFormDraft,
   type ScheduleFormErrors,
   type ScheduleHostClient,
+  type ScheduleHostProjection,
+  type ScheduleCadenceProjection,
   type ScheduleStatusFilter,
   type ScheduleTargetKind,
 } from "./store";

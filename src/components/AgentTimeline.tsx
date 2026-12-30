@@ -48,10 +48,12 @@ import { TurnFooterBar } from "./TimelineCards";
 import {
   buildTimelineDisplayEntries,
   formatWorkspaceLinkTarget,
+  getBottomAnchorState,
   isSafeInlineImageUrl,
   parseWorkspaceLink,
   preserveScrollAnchor,
   summarizeToolCall,
+  type BottomAnchorState,
   type ParsedTimelineLink,
   type TimelineDisplayEntry,
   type TurnSummary,
@@ -149,6 +151,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
   const copyStateByTurnId = signal<Record<string, "idle" | "copied" | "failed">>({});
   const usageSheetOpenByTurnId = signal<Record<string, boolean>>({});
   const previewImage = signal<TextViewImage | null>(null);
+  const bottomAnchor = signal<BottomAnchorState>("sticky-bottom");
   const lastLinkNotice = signal<string | null>(null);
   let innerListRef: ListRef | null = null;
   let popPreviewOverlay: (() => void) | null = null;
@@ -285,6 +288,26 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
   const bindListRef = (ref: ListRef) => {
     innerListRef = ref;
     props.listRef?.(ref);
+  };
+
+  const handleTimelineScroll = (event: {
+    offset: { x: number; y: number };
+    contentSize: { width: number; height: number };
+    size: { width: number; height: number };
+  }) => {
+    bottomAnchor.set(
+      getBottomAnchorState({
+        offsetY: event.offset.y,
+        contentHeight: event.contentSize.height,
+        viewportHeight: event.size.height,
+        threshold: 64,
+      }),
+    );
+  };
+
+  const returnToBottom = () => {
+    innerListRef?.scrollToEnd({ animated: !props.reducedMotion });
+    bottomAnchor.set("sticky-bottom");
   };
 
   const renderToolCallCard = (entry: TimelineItemDto): JSX.Element => {
@@ -785,6 +808,8 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
           autoscrollToBottomThreshold: 64,
           animated: false,
         }}
+        onScroll={handleTimelineScroll}
+        scrollEventThrottle={16}
         loadMoreAtStartThreshold={0.75}
         onLoadMoreAtStart={() => {
           if (props.hasOlder && !props.loadingOlder) {
@@ -846,6 +871,23 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
       >
         {renderRow}
       </List>
+
+      {() =>
+        bottomAnchor() === "detached" ? (
+          <View class="pointer-events-none absolute bottom-4 left-0 right-0 items-center">
+            <Button
+              testID="timeline-return-to-bottom"
+              variant="outline"
+              size="lg"
+              accessibilityLabel={t("timeline.returnToBottom")}
+              onPress={returnToBottom}
+              class="pointer-events-auto size-12 rounded-full border-border bg-popover p-0 shadow-md"
+            >
+              <Icon name="arrow-down" size="md" tone="foreground" />
+            </Button>
+          </View>
+        ) : null
+      }
 
       {/* Safe inline image click-to-preview modal */}
       <Dialog

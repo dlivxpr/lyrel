@@ -22,13 +22,13 @@ import {
   topMobileSheet,
 } from "./mobile_sheet_store";
 
-test("viewport breakpoint selects SplitView for tablet >= 700pt and 3-panel for phone < 700pt", () => {
-  expect(isTabletViewport(390)).toBe(false);
-  expect(isTabletViewport(412)).toBe(false);
-  expect(isTabletViewport(699)).toBe(false);
-  expect(isTabletViewport(700)).toBe(true);
-  expect(isTabletViewport(1024)).toBe(true);
-});
+ test("viewport breakpoint selects SplitView at 600pt and compact 3-panel below it", () => {
+   expect(isTabletViewport(390)).toBe(false);
+   expect(isTabletViewport(412)).toBe(false);
+   expect(isTabletViewport(599)).toBe(false);
+   expect(isTabletViewport(600)).toBe(true);
+   expect(isTabletViewport(1024)).toBe(true);
+ });
 
 test("3-panel swipe release threshold and velocity snap deterministically", () => {
   expect(mobilePanelIndex("sidebar")).toBe(0);

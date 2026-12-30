@@ -247,8 +247,30 @@ export interface TurnSummary {
   readonly startSeq: number;
   readonly endSeq: number;
   readonly durationMs: number | null;
+  /** Original timestamp of the last timeline item in the turn, when available. */
+  readonly endedAt: string | null;
   readonly copyText: string;
   readonly completed: boolean;
+}
+
+export type BottomAnchorState = "sticky-bottom" | "detached";
+
+/**
+ * Derives whether a chat list is still following its content end.
+ * The calculation is intentionally independent from NSH so scroll state can be
+ * tested deterministically and the UI can expose a return-to-bottom affordance.
+ */
+export function getBottomAnchorState(input: {
+  offsetY: number;
+  contentHeight: number;
+  viewportHeight: number;
+  threshold?: number;
+}): BottomAnchorState {
+  const maxOffset = Math.max(0, input.contentHeight - input.viewportHeight);
+  const distanceFromBottom = Math.max(0, maxOffset - Math.max(0, input.offsetY));
+  return distanceFromBottom <= Math.max(0, input.threshold ?? 64)
+    ? "sticky-bottom"
+    : "detached";
 }
 
 export type TimelineDisplayEntry =
@@ -358,6 +380,7 @@ export function buildTurnSummaries(
     let endSeq = rows[0].seqEnd;
     let minMs: number | null = null;
     let maxMs: number | null = null;
+    let endedAt: string | null = null;
     const textParts: string[] = [];
 
     for (const row of rows) {
@@ -366,7 +389,10 @@ export function buildTurnSummaries(
       const ts = row.timestamp ? Date.parse(row.timestamp) : Number.NaN;
       if (Number.isFinite(ts)) {
         if (minMs === null || ts < minMs) minMs = ts;
-        if (maxMs === null || ts > maxMs) maxMs = ts;
+        if (maxMs === null || ts > maxMs) {
+          maxMs = ts;
+          endedAt = row.timestamp ?? null;
+        }
       }
       if (row.itemType === "assistant_message" && row.item && typeof row.item === "object") {
         const text = (row.item as Record<string, unknown>).text;
@@ -384,6 +410,7 @@ export function buildTurnSummaries(
       startSeq,
       endSeq,
       durationMs: minMs !== null && maxMs !== null && maxMs >= minMs ? maxMs - minMs : null,
+      endedAt,
       copyText: textParts.join("\n\n"),
       completed: !isActive,
     };

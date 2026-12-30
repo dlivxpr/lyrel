@@ -47,6 +47,21 @@ export interface ChangeNodeMeta {
   readonly file: CheckoutStatusFileView;
 }
 
+/** Supported Files-tree ordering modes. */
+export type ExplorerSortMode = "name" | "modified" | "size";
+
+/** Pure Files-tree projection options. */
+export interface FileTreeOptions {
+  readonly sortMode?: ExplorerSortMode;
+  readonly showHidden?: boolean;
+}
+
+/** Returns whether a basename is hidden by the Files-tree default policy. */
+export function isHiddenExplorerEntry(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed.startsWith(".") && trimmed !== "." && trimmed !== "..";
+}
+
 /** Normalizes a repo-relative path to forward slashes without leading/trailing slashes. */
 export function normalizeRelPath(raw: string): string {
   return raw
@@ -240,11 +255,21 @@ export function parseCheckoutStatus(raw: unknown): CheckoutStatusView {
   };
 }
 
-function sortEntries(entries: readonly FsEntryDto[]): FsEntryDto[] {
+function sortEntries(
+  entries: readonly FsEntryDto[],
+  sortMode: ExplorerSortMode,
+): FsEntryDto[] {
   return [...entries].sort((a, b) => {
     const aDir = a.kind === "directory" ? 0 : 1;
     const bDir = b.kind === "directory" ? 0 : 1;
     if (aDir !== bDir) return aDir - bDir;
+    if (sortMode === "size") {
+      const bySize = b.size - a.size;
+      if (bySize !== 0) return bySize;
+    } else if (sortMode === "modified") {
+      const byModified = String(b.modifiedAt ?? "").localeCompare(String(a.modifiedAt ?? ""));
+      if (byModified !== 0) return byModified;
+    }
     return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
   });
 }
@@ -257,17 +282,21 @@ export function buildFileTreeItems(
   entriesByDir: Readonly<Record<string, readonly FsEntryDto[]>>,
   expandedPaths: readonly string[],
   filterQuery: string,
+  options: FileTreeOptions = {},
 ): TreeItem[] {
   const needle = filterQuery.trim().toLowerCase();
+  const sortMode = options.sortMode ?? "name";
+  const showHidden = options.showHidden ?? false;
   const expandedSet = new Set(expandedPaths.map(normalizeRelPath));
 
   const buildDir = (dirPath: string): TreeItem[] => {
     const raw = entriesByDir[normalizeRelPath(dirPath)];
     if (!raw || raw.length === 0) return [];
-    const sorted = sortEntries(raw);
+    const sorted = sortEntries(raw, sortMode);
     const out: TreeItem[] = [];
 
     for (const entry of sorted) {
+      if (!showHidden && isHiddenExplorerEntry(entry.name)) continue;
       const rel = normalizeRelPath(entry.path || joinRelPath(dirPath, entry.name));
       const isFolder = entry.kind === "directory";
       const selfMatches =

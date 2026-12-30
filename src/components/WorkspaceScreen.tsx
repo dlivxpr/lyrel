@@ -11,10 +11,15 @@ import {
   type Point,
 } from "nsh";
 import { t } from "nsh/i18n";
+import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import { HostRuntime, type HostApi, type TerminalProfileDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { openImportSessionSheet } from "./AppShell";
-import { WorkspaceScriptsPanel } from "../automation/scripts";
+import type { RichComposerHandle } from "../composer/RichComposer";
+import {
+  WorkspaceScriptsButton,
+  WorkspaceScriptsPanel,
+} from "../automation/scripts";
 import {
   createHostApiWorkflowClient,
   createWorkflowStore,
@@ -27,7 +32,12 @@ import {
   type SubagentTrackItem,
 } from "../composer";
 import { DiffReviewPanel } from "../diff";
-import { BranchSwitcher, EditorPanel } from "../editor";
+import {
+  BranchSwitcher,
+  EditorPanel,
+  openWithDefaultApplication,
+  revealWithDefaultFileManager,
+} from "../editor";
 import { ExplorerSidebar } from "../explorer";
 import { ChangeRequestPanel, type ForgeViewDiffTarget } from "../forge";
 import { findPluginPanel, PluginPanelHost } from "../plugins";
@@ -79,55 +89,55 @@ export type WorkspaceTabKind =
 
 export type WorkspaceTabItem =
   | {
-      readonly id: string;
-      readonly kind: "agent";
-      readonly title: string;
-      readonly agentId: string;
-      readonly providerId?: string;
-      readonly modelId?: string;
-      readonly thinkingId?: string;
-    }
+    readonly id: string;
+    readonly kind: "agent";
+    readonly title: string;
+    readonly agentId: string;
+    readonly providerId?: string;
+    readonly modelId?: string;
+    readonly thinkingId?: string;
+  }
   | {
-      readonly id: string;
-      readonly kind: "terminal";
-      readonly title: string;
-      readonly terminalId?: string;
-      readonly profileId?: string;
-      readonly autoCreateCommand?: string;
-      readonly autoCreateArgs?: readonly string[];
-    }
+    readonly id: string;
+    readonly kind: "terminal";
+    readonly title: string;
+    readonly terminalId?: string;
+    readonly profileId?: string;
+    readonly autoCreateCommand?: string;
+    readonly autoCreateArgs?: readonly string[];
+  }
   | {
-      readonly id: string;
-      readonly kind: "browser";
-      readonly title: string;
-      readonly browserUrl?: string;
-      readonly profileId?: string;
-    }
+    readonly id: string;
+    readonly kind: "browser";
+    readonly title: string;
+    readonly browserUrl?: string;
+    readonly profileId?: string;
+  }
   | {
-      readonly id: string;
-      readonly kind: "editor";
-      readonly title: string;
-      readonly filePath?: string | null;
-    }
+    readonly id: string;
+    readonly kind: "editor";
+    readonly title: string;
+    readonly filePath?: string | null;
+  }
   | {
-      readonly id: string;
-      readonly kind: "subagent";
-      readonly title: string;
-      readonly parentAgentId: string;
-      readonly subagentId: string;
-    }
+    readonly id: string;
+    readonly kind: "subagent";
+    readonly title: string;
+    readonly parentAgentId: string;
+    readonly subagentId: string;
+  }
   | {
-      readonly id: string;
-      readonly kind: "plugin";
-      readonly title: string;
-      readonly pluginId: string;
-      readonly pluginPanelId: string;
-    }
+    readonly id: string;
+    readonly kind: "plugin";
+    readonly title: string;
+    readonly pluginId: string;
+    readonly pluginPanelId: string;
+  }
   | {
-      readonly id: string;
-      readonly kind: "diff" | "branches" | "forge" | "scripts" | "workflows";
-      readonly title: string;
-    };
+    readonly id: string;
+    readonly kind: "diff" | "branches" | "forge" | "scripts" | "workflows";
+    readonly title: string;
+  };
 
 /**
  * Strictly filters daemon agents belonging to `workspaceId` (SPC-01).
@@ -283,13 +293,96 @@ export function mapDiffOverrideToSubscribeInput(
   };
 }
 
-export type SidePaneTabKind = "files" | "changes" | "branches" | "forge" | "scripts" | "workflows";
+export type SidePaneTabKind = "files" | "changes" | "branches" | "forge" | "scripts" | "workflows" | "terminal" | "agent" | "plugin";
+
+const SIDE_PANE_TAB_IDS: readonly SidePaneTabKind[] = [
+  "files",
+  "changes",
+  "branches",
+  "forge",
+  "scripts",
+  "workflows",
+  "terminal",
+  "agent",
+  "plugin",
+];
+
+function sidePaneTabLabel(tab: SidePaneTabKind): string {
+  switch (tab) {
+    case "files": return t("workspaceHeader.sideFiles");
+    case "changes": return t("workspaceHeader.sideChanges");
+    case "branches": return t("shell.workspaceView.openBranches");
+    case "forge": return t("shell.workspaceView.openForge");
+    case "scripts": return t("scripts.toggleButton");
+    case "workflows": return t("workflows.panel.openPanel");
+    case "terminal": return t("workspaceHeader.tabTerminal");
+    case "agent": return t("workspaceHeader.tabAgent");
+    case "plugin": return t("workspaceHeader.sidePlugin");
+  }
+}
+
+export interface WorkspaceTabHistory {
+  tabs: WorkspaceTabItem[];
+  closed: WorkspaceTabItem[];
+  activeId: string;
+}
+
+export function closeWorkspaceTabState(
+  state: WorkspaceTabHistory,
+  tabId: string,
+): WorkspaceTabHistory {
+  const index = state.tabs.findIndex((tab) => tab.id === tabId);
+  if (index < 0) return state;
+  const removed = state.tabs[index];
+  if (!removed) return state;
+  const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+  return {
+    tabs,
+    closed: [removed, ...state.closed].slice(0, 12),
+    activeId:
+      state.activeId === tabId
+        ? tabs[Math.min(index, tabs.length - 1)]?.id ?? ""
+        : state.activeId,
+  };
+}
+
+export function reopenWorkspaceTabState(
+  state: WorkspaceTabHistory,
+): WorkspaceTabHistory {
+  const [tab, ...closed] = state.closed;
+  if (!tab) return state;
+  const existing = state.tabs.find((item) => item.id === tab.id);
+  return {
+    tabs: existing ? state.tabs : [...state.tabs, tab],
+    closed,
+    activeId: existing?.id ?? tab.id,
+  };
+}
+
+export interface WorkspaceShortcutActions {
+  splitActiveSide(): void;
+  splitTerminalSide(): void;
+  openTerminal(): void;
+  showNewTabMenu(): void;
+  newAgent(): Promise<void>;
+  openBrowser(): void;
+  openEditor(path?: string): void;
+  openDiff(): void;
+  closeTab(): void;
+  reopenTab(): void;
+  selectTab(index: number, relative?: boolean): void;
+  activeComposer(): RichComposerHandle | undefined;
+  tabCount(): number;
+  hasClosedTab(): boolean;
+}
 
 export interface WorkspaceScreenProps {
   /** Active workspace being displayed. */
   workspace: DirectoryWorkspaceView;
   /** Whether the left sidebar is open (controls collapsed top-left controls). */
   sidebarOpen: boolean;
+  /** Hides workspace chrome while the shell is in Focus mode. */
+  focusMode?: boolean;
   /** Optional initial agent ID to focus immediately (e.g. right after New Workspace launch). */
   initialAgentId?: string | null;
   /** Optional initial provider/model/thinking hints from New Workspace launch. */
@@ -303,7 +396,7 @@ export interface WorkspaceScreenProps {
   /** Reports the live `DockAreaRef` and split helpers back to `AppShell` (SPC-04). */
   onDockRefChange?: (
     ref: DockAreaRef | null,
-    actions?: { splitActiveSide: () => void; splitTerminalSide: () => void } | null,
+    actions?: WorkspaceShortcutActions | null,
   ) => void;
   /** Toggle left sidebar visibility. */
   onToggleSidebar: () => void;
@@ -323,19 +416,117 @@ const dockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
 const sidePaneOpenSignal = signal(false);
 const sidePaneSizeSignal = signal(360);
 const sidePaneTabSignal = signal<SidePaneTabKind>("changes");
+const DEFAULT_SIDE_DOCK_LAYOUT: DockAreaLayout = {
+  center: {
+    type: "split",
+    id: 100,
+    axis: "horizontal",
+    children: [
+      {
+        type: "tabs",
+        id: 101,
+        panels: ["files", "changes"],
+        activeIndex: 1,
+      },
+    ],
+  },
+};
+const sideDockLayoutSignal = signal<DockAreaLayout>(DEFAULT_SIDE_DOCK_LAYOUT);
+const sideDockLayoutByWorkspace = signal<Record<string, DockAreaLayout>>({});
+const sidePaneTabByWorkspace = signal<Record<string, SidePaneTabKind>>({});
+const sidePaneOpenByWorkspace = signal<Record<string, boolean>>({});
+let activeSideDockWorkspaceKey: string | null = null;
 const commitDrawerOpenSignal = signal(false);
 
+function setActiveWorkspaceSideDock(key: string): void {
+  if (activeSideDockWorkspaceKey === key) return;
+  activeSideDockWorkspaceKey = key;
+  const layout = sideDockLayoutByWorkspace()[key] ?? DEFAULT_SIDE_DOCK_LAYOUT;
+  const tab = sidePaneTabByWorkspace()[key] ?? "changes";
+  const open = sidePaneOpenByWorkspace()[key] ?? false;
+  sideDockLayoutByWorkspace.update((prev) => prev[key] ? prev : { ...prev, [key]: layout });
+  sidePaneTabByWorkspace.update((prev) => prev[key] ? prev : { ...prev, [key]: tab });
+  sidePaneOpenByWorkspace.update((prev) => prev[key] === undefined ? { ...prev, [key]: open } : prev);
+  sideDockLayoutSignal.set(layout);
+  sidePaneTabSignal.set(tab);
+  sidePaneOpenSignal.set(open);
+}
+
+function persistSideDockLayout(layout: DockAreaLayout, workspaceKey = activeSideDockWorkspaceKey): void {
+  if (!workspaceKey) return;
+  sideDockLayoutByWorkspace.update((prev) => ({ ...prev, [workspaceKey]: layout }));
+  if (workspaceKey === activeSideDockWorkspaceKey) sideDockLayoutSignal.set(layout);
+}
+
+function activateSideDockPanel(node: DockNode, panel: SidePaneTabKind): DockNode {
+  if (node.type === "tabs") {
+    const activeIndex = node.panels.indexOf(panel);
+    return activeIndex >= 0 ? { ...node, activeIndex } : node;
+  }
+  return { ...node, children: node.children.map((child) => activateSideDockPanel(child, panel)) };
+}
+
+function activateSideDockLayout(layout: DockAreaLayout, panel: SidePaneTabKind): DockAreaLayout {
+  return layout.center ? { ...layout, center: activateSideDockPanel(layout.center, panel) } : layout;
+}
+
+function sideDockHasActivePanel(node: DockNode | null | undefined, panel: SidePaneTabKind): boolean {
+  if (!node) return false;
+  if (node.type === "tabs") return node.panels[node.activeIndex ?? 0] === panel;
+  return node.children.some((child) => sideDockHasActivePanel(child, panel));
+}
+
+function sideDockContainsPanel(node: DockNode | null | undefined, panel: SidePaneTabKind): boolean {
+  if (!node) return false;
+  if (node.type === "tabs") return node.panels.includes(panel);
+  return node.children.some((child) => sideDockContainsPanel(child, panel));
+}
+
+function addSideDockPanelToLayout(layout: DockAreaLayout, panel: SidePaneTabKind): DockAreaLayout {
+  const center = layout.center;
+  if (!center || sideDockContainsPanel(center, panel)) return layout;
+
+  const target = sidePaneTabSignal();
+  let added = false;
+  const addToGroup = (node: DockNode, targetOnly: boolean): DockNode => {
+    if (node.type === "tabs") {
+      if (added || (targetOnly && !node.panels.includes(target))) return node;
+      added = true;
+      return { ...node, panels: [...node.panels, panel], activeIndex: node.panels.length };
+    }
+    return { ...node, children: node.children.map((child) => addToGroup(child, targetOnly)) };
+  };
+
+  let nextCenter = addToGroup(center, true);
+  if (!added) nextCenter = addToGroup(center, false);
+  return added ? { ...layout, center: nextCenter } : layout;
+}
+
+function setSidePaneTab(tab: SidePaneTabKind, workspaceKey = activeSideDockWorkspaceKey): void {
+  if (!workspaceKey) return;
+  sidePaneTabByWorkspace.update((prev) => ({ ...prev, [workspaceKey]: tab }));
+  if (workspaceKey === activeSideDockWorkspaceKey) sidePaneTabSignal.set(tab);
+}
+
 export function toggleWorkspaceSidePane(): void {
-  sidePaneOpenSignal.update((v) => !v);
+  const open = !sidePaneOpenSignal();
+  sidePaneOpenSignal.set(open);
+  if (activeSideDockWorkspaceKey) {
+    sidePaneOpenByWorkspace.update((prev) => ({ ...prev, [activeSideDockWorkspaceKey as string]: open }));
+  }
 }
 
 export function setWorkspaceSidePaneOpen(open: boolean): void {
   sidePaneOpenSignal.set(open);
+  if (activeSideDockWorkspaceKey) {
+    sidePaneOpenByWorkspace.update((prev) => ({ ...prev, [activeSideDockWorkspaceKey as string]: open }));
+  }
 }
 
 export function openWorkspaceSidePaneTab(tab: SidePaneTabKind): void {
-  sidePaneTabSignal.set(tab);
-  sidePaneOpenSignal.set(true);
+  persistSideDockLayout(addSideDockPanelToLayout(sideDockLayoutSignal(), tab));
+  setSidePaneTab(tab);
+  setWorkspaceSidePaneOpen(true);
 }
 
 export function workspaceSidePaneOpen(): boolean {
@@ -352,12 +543,18 @@ export function workspaceSidePaneOpen(): boolean {
  */
 export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   const wsKey = () => `${props.workspace.hostId}:${props.workspace.workspaceId}`;
+  effect(() => {
+    const key = wsKey();
+    untracked(() => setActiveWorkspaceSideDock(key));
+  });
   const loadingAgents = signal(false);
   const creatingTab = signal(false);
   const activeCompareKey = signal<string | undefined>(undefined);
   const terminalProfiles = signal<TerminalProfileDto[]>([]);
+  const composers = signal<ReadonlyMap<string, RichComposerHandle>>(new Map());
 
   let disposed = false;
+  const newTabMenuOpen = signal(false);
   let hydratedKey = "";
   let dockRef: DockAreaRef | null = null;
   let nextTerminalSeq = 0;
@@ -407,7 +604,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     }
     const ws = props.workspace;
     if (current.kind !== "terminal") {
-      openTerminalTab(undefined, undefined, true);
+      openTerminalTab(undefined, undefined, "right");
       return;
     }
     const id = `terminal:split:${++nextTerminalSeq}`;
@@ -427,7 +624,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   };
 
   const splitTerminalSide = () => {
-    openTerminalTab(undefined, undefined, true);
+    openTerminalTab(undefined, undefined, "right");
   };
 
   cleanup(() => {
@@ -481,26 +678,29 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     const existing = tabsByWorkspace()[key] ?? [];
     const idx = existing.findIndex((tItem) => tItem.id === tabId);
     if (idx < 0) return;
-    const removed = existing[idx];
-    const remaining = existing.filter((tItem) => tItem.id !== tabId);
-    closedTabsByWorkspace.update((prev) => ({
-      ...prev,
-      [key]: [removed, ...(prev[key] ?? [])].slice(0, 12),
-    }));
-    const nextActive =
-      activeTabId() === tabId
-        ? remaining[Math.min(idx, remaining.length - 1)]?.id ?? ""
-        : activeTabId();
-    setTabsForCurrent(remaining, nextActive);
+    const history = closeWorkspaceTabState(
+      {
+        tabs: existing,
+        closed: closedTabsByWorkspace()[key] ?? [],
+        activeId: activeTabId(),
+      },
+      tabId,
+    );
+    closedTabsByWorkspace.update((prev) => ({ ...prev, [key]: history.closed }));
+    setTabsForCurrent(history.tabs, history.activeId);
   };
 
   const reopenClosedTab = () => {
     const key = wsKey();
     const closed = closedTabsByWorkspace()[key] ?? [];
     if (closed.length === 0) return;
-    const [first, ...rest] = closed;
-    closedTabsByWorkspace.update((prev) => ({ ...prev, [key]: rest }));
-    pushOrFocusTab(first);
+    const history = reopenWorkspaceTabState({
+      tabs: tabsByWorkspace()[key] ?? [],
+      closed,
+      activeId: activeTabId(),
+    });
+    closedTabsByWorkspace.update((prev) => ({ ...prev, [key]: history.closed }));
+    setTabsForCurrent(history.tabs, history.activeId);
   };
 
   const resolveServerId = (): string =>
@@ -589,7 +789,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       autoCreateArgs?: readonly string[];
     },
     _unused?: undefined,
-    splitRight = false,
+    splitPlacement?: "right" | "bottom",
   ) => {
     const existing = untracked(() => currentTabs());
     if (opts?.terminalId) {
@@ -619,12 +819,12 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     batch(() => {
       tabsByWorkspace.update((prev) => ({ ...prev, [key]: next }));
       activeTabByWorkspace.update((prev) => ({ ...prev, [key]: id }));
-      if (!splitRight) {
+      if (!splitPlacement) {
         syncDockLayout(key, next, id);
       }
     });
-    if (splitRight && dockRef) {
-      dockRef.splitAt(2, id, "right");
+    if (splitPlacement && dockRef) {
+      dockRef.splitAt(2, id, splitPlacement);
     }
   };
 
@@ -683,6 +883,33 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       title: fileTitle,
       filePath: relPath ?? null,
     });
+  };
+
+  const canUseWorkspaceNativePathActions = (): boolean => {
+    const host = HostRuntime.listHosts().find(
+      (entry) => entry.hostId === props.workspace.hostId,
+    );
+    return host?.transport === "localIpc" && host.state === "connected";
+  };
+
+  const runWorkspaceNativePathAction = async (
+    action: "open" | "reveal",
+  ): Promise<void> => {
+    const host = HostRuntime.listHosts().find(
+      (entry) => entry.hostId === props.workspace.hostId,
+    );
+    if (!host || host.transport !== "localIpc" || host.state !== "connected") {
+      setShellStatusBanner(t("workspaceHeader.externalTargetsUnavailable"));
+      return;
+    }
+    try {
+      const opened = action === "open"
+        ? await openWithDefaultApplication(props.workspace.hostId, props.workspace.cwd)
+        : await revealWithDefaultFileManager(props.workspace.hostId, props.workspace.cwd);
+      if (!opened) setShellStatusBanner(t("workspaceHeader.externalTargetsUnavailable"));
+    } catch (error) {
+      setShellStatusBanner(`${t("workspaceHeader.externalTargetsUnavailable")} ${String(error)}`);
+    }
   };
 
   const openUtilityTab = (
@@ -918,7 +1145,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
 
   // Live Git diff subscription whenever side-pane Changes OR a main diff tab is visible (SPC-09).
   effect(() => {
-    const sideVisible = sidePaneOpenSignal() && sidePaneTabSignal() === "changes";
+    const sideLayout = activateSideDockLayout(sideDockLayoutSignal(), sidePaneTabSignal());
+    const sideVisible = sidePaneOpenSignal() && sideDockHasActivePanel(sideLayout.center, "changes");
     const mainDiffVisible = activeTab()?.kind === "diff";
     if (!sideVisible && !mainDiffVisible) return;
     const hostId = props.workspace.hostId;
@@ -987,7 +1215,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         if (subToClose) {
           void apiToClose
             .diffUnsubscribe(subToClose, wsId)
-            .catch(() => {})
+            .catch(() => { })
             .finally(() => apiToClose.dispose());
         } else if (!subscribeInFlight) {
           apiToClose.dispose();
@@ -1038,6 +1266,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             initialModel={tab.modelId}
             initialThinking={tab.thinkingId}
             title={tab.title}
+            composerHandle={(handle) => queueMicrotask(() => {
+              if (!disposed) composers.update((previous) => new Map(previous).set(`${wsKey()}:${tab.id}`, handle));
+            })}
             hideHeader
             diffStats={(() => {
               const snap = getGitDiff(
@@ -1186,6 +1417,147 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     }
   };
 
+  const renderSidePanePanel = (tab: SidePaneTabKind): JSX.Element => {
+    const ws = props.workspace;
+    if (tab === "files") {
+      return (
+        <ExplorerSidebar
+          hostId={ws.hostId}
+          serverId={resolveServerId()}
+          cwd={ws.cwd}
+          workspaceId={ws.workspaceId}
+          onOpenFile={(evt) => openEditorTab(evt.path)}
+          onOpenDiff={() => openWorkspaceSidePaneTab("changes")}
+        />
+      );
+    }
+    if (tab === "changes") {
+      return (
+        <View class="min-h-0 flex-1">
+          <View class="min-h-0 flex-1">
+            <DiffReviewPanel
+              testID="side-pane-diff-panel"
+              workspaceId={ws.workspaceId}
+              agentOrDraftId={targetReviewAgentId()}
+              snapshot={getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())}
+            />
+          </View>
+          <View class="shrink-0 border-t border-border/70 bg-background">
+            <Button
+              testID="side-pane-commit-toggle"
+              variant="ghost"
+              size="sm"
+              class="h-9 w-full justify-start gap-1.5 rounded-none px-3"
+              onPress={() => commitDrawerOpenSignal.update((v) => !v)}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Icon
+                  name={commitDrawerOpenSignal() ? "chevron-down" : "chevron-right"}
+                  size="sm"
+                  tone="muted-foreground"
+                />
+                <Text class="text-xs font-medium text-foreground">
+                  {t("workspaceHeader.commitAction")}
+                </Text>
+              </View>
+            </Button>
+            {() =>
+              commitDrawerOpenSignal() ? (
+                <View class="border-t border-border/60 p-2">
+                  <BranchSwitcher
+                    hostId={ws.hostId}
+                    serverId={resolveServerId()}
+                    cwd={ws.cwd}
+                    workspaceId={ws.workspaceId}
+                    onOpenFile={(relPath) => openEditorTab(relPath)}
+                  />
+                </View>
+              ) : null
+            }
+          </View>
+        </View>
+      );
+    }
+    if (tab === "branches") {
+      return (
+        <BranchSwitcher
+          hostId={ws.hostId}
+          serverId={resolveServerId()}
+          cwd={ws.cwd}
+          workspaceId={ws.workspaceId}
+          onOpenFile={(relPath) => openEditorTab(relPath)}
+        />
+      );
+    }
+    if (tab === "forge") {
+      return (
+        <ChangeRequestPanel
+          serverId={resolveServerId()}
+          cwd={ws.cwd}
+          getApi={() => {
+            try {
+              return HostRuntime.getApi(ws.hostId);
+            } catch {
+              return null;
+            }
+          }}
+          disposeApi
+          onViewDiff={() => openWorkspaceSidePaneTab("changes")}
+        />
+      );
+    }
+    if (tab === "scripts") {
+      return (
+        <WorkspaceScriptsPanel
+          hostId={ws.hostId}
+          workspaceId={ws.workspaceId}
+          workspaceTitle={ws.title ?? ws.displayName}
+        />
+      );
+    }
+    if (tab === "terminal") {
+      return (
+        <TerminalPane
+          testID="side-pane-terminal-pane"
+          hostId={ws.hostId}
+          workspaceId={ws.workspaceId}
+          cwd={ws.cwd}
+          autoCreate
+          onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
+        />
+      );
+    }
+    if (tab === "agent") {
+      const agentId = targetReviewAgentId();
+      return agentId ? (
+        <AgentSessionPane
+          testID="side-pane-agent-pane"
+          hostId={ws.hostId}
+          agentId={agentId}
+          workspaceId={ws.workspaceId}
+          cwd={ws.cwd}
+          hideHeader
+          onWorkspaceLinkJump={(link) => openEditorTab(link.path)}
+        />
+      ) : (
+        <View class="flex-1 items-center justify-center p-4">
+          <Text class="text-sm text-muted-foreground">{t("workspaceHeader.noAgentPanel")}</Text>
+        </View>
+      );
+    }
+    if (tab === "plugin") {
+      const plugin = currentTabs().find((item): item is Extract<WorkspaceTabItem, { kind: "plugin" }> => item.kind === "plugin");
+      return plugin ? (
+        <PluginPanelHost pluginId={plugin.pluginId} panelId={plugin.pluginPanelId} tabId={`side-pane:${plugin.id}`} />
+      ) : (
+        <View class="flex-1 items-center justify-center p-4">
+          <Text class="text-sm text-muted-foreground">{t("workspaceHeader.noPluginPanel")}</Text>
+        </View>
+      );
+    }
+    return <WorkspaceWorkflowsHost hostId={ws.hostId} workspaceId={ws.workspaceId} />;
+  };
+
   return (
     <ResizablePanelGroup
       testID="workspace-screen-split"
@@ -1193,14 +1565,14 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
       class="min-h-0 flex-1 bg-background"
     >
       {/* Main Workspace Column */}
-      <ResizablePanel minSize={380} class="min-h-0 flex-1 bg-background">
+      <ResizablePanel minSize={400} class="min-h-0 flex-1 bg-background">
         <View testID="workspace-main-column" class="min-h-0 flex-1 bg-background">
           {/* Top 40px Workspace Header (aligned horizontally with Sidebar top bar) */}
           <WindowDragBar
             testID="workspace-header-bar"
             safeLeft={!props.sidebarOpen}
             safeRight={!sidePaneOpenSignal()}
-            class="justify-between border-b border-border/60 px-3"
+            class={props.focusMode ? "hidden" : "justify-between border-b border-border/60 px-3"}
           >
             {/* Left: Collapsed sidebar controls + Workspace Title + ··· Actions menu */}
             <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
@@ -1247,7 +1619,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               {(() => {
                 const projLabel =
                   props.workspace.displayName &&
-                  props.workspace.displayName !== props.workspace.title
+                    props.workspace.displayName !== props.workspace.title
                     ? props.workspace.displayName
                     : props.workspace.cwd.split(/[\\/]/).filter(Boolean).pop();
                 if (!projLabel) return null;
@@ -1276,11 +1648,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                   testID="workspace-menu-copy-path"
                   icon="copy"
                   onSelect={() => {
-                    void Clipboard.writeText(props.workspace.cwd).catch(() => {});
+                    void Clipboard.writeText(props.workspace.cwd).catch(() => { });
                     setShellStatusBanner(`Copied path: ${props.workspace.cwd}`);
                   }}
                 >
-                  Copy Workspace Path
+                  {t("workspaceHeader.copyPath")}
                 </MenuItem>
                 {props.workspace.branch ? (
                   <MenuItem
@@ -1288,11 +1660,11 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     icon="git-branch"
                     onSelect={() => {
                       if (!props.workspace.branch) return;
-                      void Clipboard.writeText(props.workspace.branch).catch(() => {});
+                      void Clipboard.writeText(props.workspace.branch).catch(() => { });
                       setShellStatusBanner(`Copied branch: ${props.workspace.branch}`);
                     }}
                   >
-                    Copy Branch Name
+                    {t("workspaceHeader.copyBranch")}
                   </MenuItem>
                 ) : null}
                 <MenuItem
@@ -1369,8 +1741,16 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               </Menu>
             </View>
 
-            {/* Right: Open-in-Folder/Editor split button + Commit split button + Toggle Side Pane */}
+            {/* Right: Workspace Scripts + Open-in-Folder/Editor + Commit + Toggle Side Pane */}
             <View class="shrink-0 flex-row items-center gap-1.5">
+              <WorkspaceScriptsButton
+                testID="workspace-scripts-button"
+                hostId={props.workspace.hostId}
+                workspaceId={props.workspace.workspaceId}
+                onOpenPanel={() =>
+                  openUtilityTab("scripts", t("scripts.toggleButton"))
+                }
+              />
               <View
                 testID="workspace-open-split-group"
                 class="h-7 flex-row items-center overflow-hidden rounded-md border border-border bg-surface-1"
@@ -1381,7 +1761,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                   size="sm"
                   class="h-7 rounded-none px-2 hover:bg-accent/60"
                   accessibilityLabel={t("workspaceHeader.openInEditor")}
-                  onPress={() => openWorkspaceSidePaneTab("files")}
+                  disabled={!canUseWorkspaceNativePathActions()}
+                  onPress={() => void runWorkspaceNativePathAction("open")}
                 >
                   <Icon name="folder" size="sm" tone="foreground" />
                 </Button>
@@ -1397,6 +1778,19 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     </View>
                   }
                 >
+                  <MenuItem
+                    disabled={!canUseWorkspaceNativePathActions()}
+                    onSelect={() => void runWorkspaceNativePathAction("open")}
+                  >
+                    {t("workspaceHeader.openInDefaultApp")}
+                  </MenuItem>
+                  <MenuItem
+                    disabled={!canUseWorkspaceNativePathActions()}
+                    onSelect={() => void runWorkspaceNativePathAction("reveal")}
+                  >
+                    {t("workspaceHeader.showInFileManager")}
+                  </MenuItem>
+                  <MenuSeparator />
                   <MenuItem onSelect={() => openWorkspaceSidePaneTab("files")}>
                     {t("explorer.title")}
                   </MenuItem>
@@ -1486,6 +1880,27 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     props.onDockRefChange?.(ref, {
                       splitActiveSide: splitActiveTabSide,
                       splitTerminalSide,
+                      openTerminal: () => openTerminalTab(),
+                      showNewTabMenu: () => newTabMenuOpen.set(true),
+                      newAgent: () => createNewAgentTab(),
+                      openBrowser: () => openBrowserTab(),
+                      openEditor: openEditorTab,
+                      openDiff: () => openUtilityTab("diff", t("shell.dock.diffTab")),
+                      closeTab: () => closeTab(activeTabId()),
+                      reopenTab: reopenClosedTab,
+                      selectTab: (index, relative) => {
+                        const tabs = currentTabs();
+                        if (!tabs.length) return;
+                        const current = tabs.findIndex((tab) => tab.id === activeTabId());
+                        const selected = tabs[relative ? (current + index + tabs.length) % tabs.length : index];
+                        if (selected) {
+                          setTabsForCurrent(tabs, selected.id);
+                          dockRef?.selectPanel(selected.id);
+                        }
+                      },
+                      activeComposer: () => composers().get(`${wsKey()}:${activeTabId()}`),
+                      tabCount: () => currentTabs().length,
+                      hasClosedTab: () => Boolean(closedTabsByWorkspace()[wsKey()]?.length),
                     });
                   }}
                   onLayoutChange={({ layout }) => {
@@ -1509,23 +1924,23 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     const targetRoute: AppRoute =
                       tab?.kind === "agent"
                         ? {
-                            kind: "agent",
-                            hostId: ws.hostId,
-                            workspaceId: ws.workspaceId,
-                            agentId: tab.agentId,
-                          }
+                          kind: "agent",
+                          hostId: ws.hostId,
+                          workspaceId: ws.workspaceId,
+                          agentId: tab.agentId,
+                        }
                         : tab?.kind === "terminal"
                           ? {
-                              kind: "terminal",
-                              hostId: ws.hostId,
-                              workspaceId: ws.workspaceId,
-                              terminalId: tab.terminalId,
-                            }
+                            kind: "terminal",
+                            hostId: ws.hostId,
+                            workspaceId: ws.workspaceId,
+                            terminalId: tab.terminalId,
+                          }
                           : {
-                              kind: "workspace",
-                              hostId: ws.hostId,
-                              workspaceId: ws.workspaceId,
-                            };
+                            kind: "workspace",
+                            hostId: ws.hostId,
+                            workspaceId: ws.workspaceId,
+                          };
                     props.onOpenInNewWindow?.(
                       targetRoute,
                       screenPoint
@@ -1539,20 +1954,18 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     return (
                       <View
                         testID={`workspace-tab-${tab.id}`}
-                        class={`h-7 max-w-48 flex-row items-center gap-1.5 rounded-md px-2 ${
-                          active
-                            ? "bg-surface-2 text-foreground"
-                            : "bg-transparent text-muted-foreground hover:bg-surface-2/50"
-                        }`}
+                        class={`h-7 max-w-48 flex-row items-center gap-1.5 rounded-md px-2 ${active
+                          ? "bg-surface-2 text-foreground"
+                          : "bg-transparent text-muted-foreground hover:bg-surface-2/50"
+                          }`}
                       >
                         <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
                           {renderTabIcon(tab)}
                           <Text
-                            class={`min-w-0 flex-1 truncate text-xs ${
-                              active
-                                ? "font-medium text-foreground"
-                                : "text-muted-foreground"
-                            }`}
+                            class={`min-w-0 flex-1 truncate text-xs ${active
+                              ? "font-medium text-foreground"
+                              : "text-muted-foreground"
+                              }`}
                           >
                             {tab.title}
                           </Text>
@@ -1573,6 +1986,8 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                     <View class="flex-row items-center gap-0.5 px-1">
                       <Menu
                         testID="workspace-new-tab-btn"
+                        open={newTabMenuOpen()}
+                        onOpenChange={({ open }) => newTabMenuOpen.set(open)}
                         trigger={
                           <View
                             accessibilityLabel={t("workspaceHeader.newTab")}
@@ -1672,6 +2087,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
                         <MenuItem onSelect={() => splitActiveTabSide()}>
                           {t("shell.menu.splitSidePane")}
                         </MenuItem>
+                        <MenuItem onSelect={() => openTerminalTab(undefined, undefined, "bottom")}>
+                          {t("workspaceHeader.splitDown")}
+                        </MenuItem>
                         <MenuItem onSelect={() => dockRef?.toggleZoom()}>
                           {t("shell.menu.toggleZoom")}
                         </MenuItem>
@@ -1762,206 +2180,63 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         minSize={260}
         maxSize={640}
         fixed
-        visible={sidePaneOpenSignal()}
+        visible={sidePaneOpenSignal() && !props.focusMode}
         onResize={({ size }) => sidePaneSizeSignal.set(size)}
         class="min-h-0 bg-background"
       >
-        <View class="min-h-0 flex-1 bg-background">
-          {/* Unified Top 40px Side Pane Header (`[Files] [Changes] [+]` + native window controls inset) */}
-          <WindowDragBar
-            testID="side-pane-header-bar"
-            safeRight
-            class="justify-between border-b border-border/60 px-2"
-          >
-            <View class="flex-row items-center gap-1">
-              <Button
-                testID="side-pane-tab-files"
-                variant="ghost"
-                size="sm"
-                selected={sidePaneTabSignal() === "files"}
-                class={`h-7 gap-1.5 rounded-md px-2 ${
-                  sidePaneTabSignal() === "files"
-                    ? "bg-surface-2 text-foreground"
-                    : "text-muted-foreground"
-                }`}
-                onPress={() => sidePaneTabSignal.set("files")}
-              >
-                <View class="flex-row items-center gap-1.5">
-                  <Icon name="folder-open" size="sm" tone="muted-foreground" />
-                  <Text class="text-xs font-medium">
-                    {t("workspaceHeader.sideFiles")}
-                  </Text>
-                </View>
-              </Button>
-
-              <Button
-                testID="side-pane-tab-changes"
-                variant="ghost"
-                size="sm"
-                selected={sidePaneTabSignal() === "changes"}
-                class={`h-7 gap-1.5 rounded-md px-2 ${
-                  sidePaneTabSignal() === "changes"
-                    ? "bg-surface-2 text-foreground"
-                    : "text-muted-foreground"
-                }`}
-                onPress={() => sidePaneTabSignal.set("changes")}
-              >
-                <View class="flex-row items-center gap-1.5">
-                  <Icon name="file-diff" size="sm" tone="muted-foreground" />
-                  <Text class="text-xs font-medium">
-                    {t("workspaceHeader.sideChanges")}
-                  </Text>
-                </View>
-              </Button>
-
-              <Menu
-                testID="side-pane-add-btn"
-                trigger={
-                  <View
-                    accessibilityLabel={t("workspaceHeader.newTab")}
-                    class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
-                  >
-                    <Icon name="plus" size="sm" tone="muted-foreground" />
-                  </View>
-                }
-              >
-                <MenuItem onSelect={() => sidePaneTabSignal.set("branches")}>
-                  {t("shell.workspaceView.openBranches")}
-                </MenuItem>
-                <MenuItem onSelect={() => sidePaneTabSignal.set("forge")}>
-                  {t("shell.workspaceView.openForge")}
-                </MenuItem>
-                <MenuItem onSelect={() => sidePaneTabSignal.set("scripts")}>
-                  {t("scripts.toggleButton")}
-                </MenuItem>
-                <MenuItem onSelect={() => sidePaneTabSignal.set("workflows")}>
-                  {t("workflows.panel.openPanel")}
-                </MenuItem>
-              </Menu>
-            </View>
-            <View />
-          </WindowDragBar>
-
-          {/* Side Pane Body */}
-          <View class="min-h-0 flex-1 bg-background">
-            {() => {
-              const tab = sidePaneTabSignal();
-              const ws = props.workspace;
-              if (tab === "files") {
-                return (
-                  <ExplorerSidebar
-                    hostId={ws.hostId}
-                    serverId={resolveServerId()}
-                    cwd={ws.cwd}
-                    workspaceId={ws.workspaceId}
-                    onOpenFile={(evt) => openEditorTab(evt.path)}
-                    onOpenDiff={() => {
-                      sidePaneTabSignal.set("changes");
-                    }}
-                  />
-                );
-              }
-              if (tab === "changes") {
-                return (
-                  <View class="min-h-0 flex-1">
-                    <View class="min-h-0 flex-1">
-                      <DiffReviewPanel
-                        testID="side-pane-diff-panel"
-                        workspaceId={ws.workspaceId}
-                        agentOrDraftId={targetReviewAgentId()}
-                        snapshot={getGitDiff(
-                          resolveServerId(),
-                          ws.cwd || ".",
-                          activeCompareKey(),
-                        )}
-                      />
-                    </View>
-                    {/* Collapsible `> 提交` footer matching Paseo 08-side-pane.png */}
-                    <View class="shrink-0 border-t border-border/70 bg-background">
-                      <Button
-                        testID="side-pane-commit-toggle"
-                        variant="ghost"
-                        size="sm"
-                        class="h-9 w-full justify-start gap-1.5 rounded-none px-3"
-                        onPress={() => commitDrawerOpenSignal.update((v) => !v)}
-                      >
-                        <View class="flex-row items-center gap-1.5">
-                          <Icon
-                            name={
-                              commitDrawerOpenSignal()
-                                ? "chevron-down"
-                                : "chevron-right"
-                            }
-                            size="sm"
-                            tone="muted-foreground"
-                          />
-                          <Text class="text-xs font-medium text-foreground">
-                            {t("workspaceHeader.commitAction")}
-                          </Text>
-                        </View>
-                      </Button>
-                      {() =>
-                        commitDrawerOpenSignal() ? (
-                          <View class="border-t border-border/60 p-2">
-                            <BranchSwitcher
-                              hostId={ws.hostId}
-                              serverId={resolveServerId()}
-                              cwd={ws.cwd}
-                              workspaceId={ws.workspaceId}
-                              onOpenFile={(relPath) => openEditorTab(relPath)}
-                            />
-                          </View>
-                        ) : null
-                      }
-                    </View>
-                  </View>
-                );
-              }
-              if (tab === "branches") {
-                return (
-                  <BranchSwitcher
-                    hostId={ws.hostId}
-                    serverId={resolveServerId()}
-                    cwd={ws.cwd}
-                    workspaceId={ws.workspaceId}
-                    onOpenFile={(relPath) => openEditorTab(relPath)}
-                  />
-                );
-              }
-              if (tab === "forge") {
-                return (
-                  <ChangeRequestPanel
-                    serverId={resolveServerId()}
-                    cwd={ws.cwd}
-                    getApi={() => {
-                      try {
-                        return HostRuntime.getApi(ws.hostId);
-                      } catch {
-                        return null;
-                      }
-                    }}
-                    disposeApi
-                    onViewDiff={() => sidePaneTabSignal.set("changes")}
-                  />
-                );
-              }
-              if (tab === "scripts") {
-                return (
-                  <WorkspaceScriptsPanel
-                    hostId={ws.hostId}
-                    workspaceId={ws.workspaceId}
-                    workspaceTitle={ws.title ?? ws.displayName}
-                  />
-                );
-              }
+        <View testID="side-pane-header-bar" class="min-h-0 flex-1">
+          <DockArea
+            testID="workspace-side-pane-dock"
+            class="min-h-0 flex-1"
+            layout={activateSideDockLayout(sideDockLayoutSignal(), sidePaneTabSignal())}
+            panels={SIDE_PANE_TAB_IDS.map((id) => ({
+              id,
+              closable: false,
+              zoomable: true,
+            }))}
+            renderPanel={({ id }) => renderSidePanePanel(id as SidePaneTabKind)}
+            renderTab={({ panel, active }) => {
               return (
-                <WorkspaceWorkflowsHost
-                  hostId={ws.hostId}
-                  workspaceId={ws.workspaceId}
-                />
+                <View
+                  testID={`side-pane-tab-${panel}`}
+                  class={`flex-row items-center gap-1.5 rounded-t-md border border-b-0 border-transparent px-2 py-1 ${active ? "bg-background text-foreground" : "text-muted-foreground"
+                    }`}
+                >
+                  <Text class="text-xs font-medium">{sidePaneTabLabel(panel as SidePaneTabKind)}</Text>
+                </View>
               );
             }}
-          </View>
+            renderToolbar={() => (
+              <View
+                desktop={desktopAvailable ? { windowDrag: true } : undefined}
+                style={desktopAvailable ? { paddingRight: titleBar().right } : undefined}
+              >
+                <Menu
+                  testID="side-pane-add-btn"
+                  trigger={
+                    <View
+                      accessibilityLabel={t("workspaceHeader.newTab")}
+                      class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                    >
+                      <Icon name="plus" size="sm" tone="muted-foreground" />
+                    </View>
+                  }
+                >
+                  {SIDE_PANE_TAB_IDS.map((tab) => (
+                    <MenuItem onSelect={() => openWorkspaceSidePaneTab(tab)}>
+                      {sidePaneTabLabel(tab)}
+                    </MenuItem>
+                  ))}
+                </Menu>
+              </View>
+            )}
+            onLayoutChange={({ layout }) => {
+              persistSideDockLayout(layout, wsKey());
+            }}
+            onPanelActiveChange={({ panel, active }) => {
+              if (active) setSidePaneTab(panel as SidePaneTabKind, wsKey());
+            }}
+          />
         </View>
       </ResizablePanel>
     </ResizablePanelGroup>

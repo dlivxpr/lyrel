@@ -1,6 +1,6 @@
 # 01: 设计 Token、默认 `system/pureBlack` 主题与 `src/ui/` Paseo 原语底座
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -55,3 +55,9 @@
 
 - `nsh check`、`nsh build`、`nsh test` 全部通过。
 - Windows 11 实机 `nsh run --target windows` 截取 `src/ui/` Gallery（Light/Dark × Normal/Reduced Motion），对比 `19a`/`19b` 检查圆角、对比度、字号与 `Switch` 几何。
+
+## Comments
+
+已在提交 `82608a7218` 中完成 Paseo 对齐的语义主题 Token、`system/pureBlack` 默认主题、视口密度断点、胶囊控件、自适应弹层/Sheet、Settings 原语、Alert、DraggableList 与 Gallery 覆盖。后续修复将身份色从源码 raw hex 改为语义主题 token，并把 token 同步加入 `buildNshThemeForPreset()` 的运行时 light/dark 表；`AdaptiveModalSheet` 已移除关闭时占布局的外层 `flex-1`。本轮 `nsh check`、`nsh build`、Gallery/Controls/themes focused tests 已通过。完整 `nsh test` 与本次合并后的 Windows Light/Dark × Normal/Reduced Motion 视觉对照仍未验证，因此保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

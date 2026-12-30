@@ -3,7 +3,7 @@ import { Icon, type IconName, type IconSize } from "../icons";
 import { Button, resolveButtonIconTone, type ButtonVariant } from "./Button";
 import { controlHeight, type ControlSize } from "./styles";
 
-/** Props for the square icon-only [`IconButton`] composite wrapping [`Button`]. */
+/** Props for the circular icon-only [`IconButton`] composite wrapping [`Button`]. */
 export interface IconButtonProps {
   /** Single-family Lucide icon name to render. */
   icon: IconName;
@@ -71,7 +71,7 @@ export function IconButton(props: IconButtonProps): JSX.Element {
         accessibilityHint={props.accessibilityHint}
         hitSlop={props.hitSlop}
         onPress={props.onPress}
-        class="h-full w-full px-0"
+        class="h-full w-full rounded-full px-0"
       >
         {() =>
           props.loading ? null : (

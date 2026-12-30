@@ -1,6 +1,6 @@
 # 12: `[需后端协同]` 25 个外部桌面编辑器探测启动与文件管理器联动
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 2`
 - `Priority: P0`
 - `Category: [需后端协同]`
@@ -41,3 +41,12 @@
 
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机点击顶栏 Split Button 验证弹出编辑器选择菜单与真实拉起 VS Code / 资源管理器。
+
+## Comments
+
+- 完成有界客户端/原生注册表切片：盘点后发现现有 `HostApi.openPath` / `revealPath` 已提供受限的桌面默认应用与文件管理器打开能力，但没有编辑器探测、指定编辑器启动或行列定位 API。新增 25 项静态目标元数据和严格区分 `registry` / `available` 的客户端投影；探测能力明确为不可用，`available` 为空，不执行伪造的进程启动。
+- 工作区顶栏、工作区右键菜单和 Files 树右键菜单接入现有默认应用/文件管理器 API；只允许连接状态的 `localIpc` Host，远端路径不会交给本机打开器。保留 Files 与内置 Editor 菜单入口。
+- 已补充中英文界面文案、Motion Inventory 与投影测试。未完成项：编辑器/文件管理器安装探测、目标专用启动与 `file:line:column`、持久化默认编辑器选择、Host 端路径操作 RPC、wasm 目标编译和 Windows 实机视觉/启动验证。
+- 集成分支复验：`nsh check`、`nsh test src/editor/external_targets.test.ts --offline`（2/2）、`cargo test --manifest-path ext/lyrel-native/Cargo.toml`（120/120）与 `git diff --check` 均通过。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

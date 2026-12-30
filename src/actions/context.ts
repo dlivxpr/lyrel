@@ -9,6 +9,7 @@ export type ContextMap = Record<string, boolean>;
 export interface OverlayEntry {
   readonly id: string;
   readonly dismiss: () => void;
+  readonly onEscape?: () => void;
   readonly restoreFocus?: () => void;
 }
 

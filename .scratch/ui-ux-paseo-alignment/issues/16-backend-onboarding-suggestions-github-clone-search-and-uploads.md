@@ -1,6 +1,6 @@
 # 16: `[需后端协同]` Onboarding 历史项目推荐、GitHub 搜库、自定义项目图标与远端文件拖拽上传
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 3`
 - `Priority: P0`
 - `Category: [需后端协同]`
@@ -42,3 +42,11 @@
 
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`wasm32` 检查、`nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机对比 `03`、`05` 验证推荐列表、搜索态、图标上传与远端拖传错误/成功反馈。
+
+## Comments
+
+- 已集成 `c6a4abe75466`：Clone 表单在调用现有 `cloneGithubProject` 前验证 GitHub `owner/repo` slug 或 HTTPS GitHub URL，拒绝非 HTTPS、非 GitHub 主机、凭据与额外路径；未增加假网络或 daemon RPC。
+- 集成后已运行：`nsh check` 通过；`nsh test src/composer/ProjectWorkspaceDialogs.test.ts --offline` 通过，5/5；`git diff --check` 通过。
+- 历史项目扫描、GitHub 实时搜索、自定义图标导入/持久化和远端拖拽上传仍未实现；保持 `Status: ready-for-agent`，未做 Windows 视觉验收。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

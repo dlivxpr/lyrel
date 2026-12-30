@@ -29,7 +29,15 @@ export interface TerminalFindMatch {
   readonly lineText: string;
 }
 
-export type AccessoryKeyName = "esc" | "tab" | "up" | "down" | "left" | "right";
+export type AccessoryKeyName = "esc" | "tab" | "enter" | "up" | "down" | "left" | "right";
+
+export type AccessoryBarLayout = "wide" | "standard" | "narrow";
+
+/** Resolves the three deterministic accessory layouts from the available width. */
+export function resolveAccessoryBarLayout(width: number): AccessoryBarLayout {
+  if (!Number.isFinite(width) || width < 300) return "narrow";
+  return width >= 660 ? "wide" : "standard";
+}
 
 const URL_RE = /https?:\/\/[^\s<>"'`\])]+/gi;
 const REL_PATH_RE =
@@ -193,6 +201,8 @@ export function encodeAccessoryKey(key: AccessoryKeyName): string {
       return "\x1b";
     case "tab":
       return "\t";
+    case "enter":
+      return "\r";
     case "up":
       return "\x1b[A";
     case "down":
@@ -216,4 +226,16 @@ export function applyStickyCtrl(data: string): string {
     return String.fromCharCode(code - 0x40);
   }
   return data;
+}
+
+/** Applies sticky terminal modifiers in a stable order: Ctrl, Shift, then Alt. */
+export function applyStickyModifiers(
+  data: string,
+  modifiers: { ctrl: boolean; shift: boolean; alt: boolean },
+): string {
+  let result = modifiers.ctrl ? applyStickyCtrl(data) : data;
+  if (modifiers.shift && result.length === 1 && /[a-z]/.test(result)) {
+    result = result.toUpperCase();
+  }
+  return modifiers.alt && result.length > 0 ? `\x1b${result}` : result;
 }

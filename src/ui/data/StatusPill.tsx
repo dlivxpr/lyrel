@@ -2,7 +2,7 @@ import { Text, View, type JSX } from "nsh";
 import { Icon, type IconName, type IconTone } from "../icons";
 
 /** Semantic ADE status tones for [`StatusPill`]. */
-export type StatusPillTone = "success" | "warning" | "info" | "destructive" | "muted";
+export type StatusPillTone = "success" | "warning" | "info" | "destructive" | "danger" | "merged" | "muted";
 
 /** Agent Mode safety tier variants mapped to `mode-*` theme tokens. */
 export type StatusPillMode = "planning" | "moderate" | "dangerous";
@@ -41,31 +41,43 @@ interface PillVisualSpec {
 
 const TONE_SPECS: Record<StatusPillTone, PillVisualSpec> = {
   success: {
-    container: "border border-success/40 bg-success/15",
+    container: "rounded-full bg-status-success-tint",
     text: "text-success",
-    dot: "bg-success",
+    dot: "bg-status-dot-success",
     iconTone: "success",
   },
   warning: {
-    container: "border border-warning/40 bg-warning/15",
+    container: "rounded-full bg-status-warning-tint",
     text: "text-warning",
-    dot: "bg-warning",
+    dot: "bg-status-dot-warning",
     iconTone: "warning",
   },
   info: {
-    container: "border border-info/40 bg-info/15",
+    container: "rounded-full bg-info/15",
     text: "text-info",
-    dot: "bg-info",
+    dot: "bg-status-dot-running",
     iconTone: "info",
   },
   destructive: {
-    container: "border border-destructive/40 bg-destructive/15",
+    container: "rounded-full bg-status-danger-tint",
     text: "text-destructive",
-    dot: "bg-destructive",
+    dot: "bg-status-dot-danger",
     iconTone: "destructive",
   },
+  danger: {
+    container: "rounded-full bg-status-danger-tint",
+    text: "text-destructive",
+    dot: "bg-status-dot-danger",
+    iconTone: "destructive",
+  },
+  merged: {
+    container: "rounded-full bg-status-merged-tint",
+    text: "text-status-merged",
+    dot: "bg-status-dot-merged",
+    iconTone: "mode-moderate",
+  },
   muted: {
-    container: "border border-border bg-muted",
+    container: "rounded-full bg-muted",
     text: "text-muted-foreground",
     dot: "bg-muted-foreground",
     iconTone: "muted-foreground",

@@ -12,7 +12,7 @@ import {
 /** Props for the styled [`Switch`] wrapping `nsh/base` `Switch`. */
 export interface SwitchProps {
   /** On/off state (controlled). */
-  checked?: boolean;
+  checked?: boolean | null;
   /** Disables interaction and applies disabled styling. */
   disabled?: boolean;
   /** Marks the switch as invalid (error ring + `aria-invalid`). */
@@ -51,11 +51,17 @@ export function Switch(props: SwitchProps): JSX.Element {
   const isDisabled = () => Boolean(props.disabled ?? field?.disabled());
   const describedBy = () => props.accessibilityDescribedBy ?? field?.describedBy() ?? null;
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
+  const isUnknown = () => props.checked === null;
 
+  const isMobile = () => currentDensity().family === "mobile";
   const trackClass = () =>
     isInvalid()
-      ? "h-5 w-9 shrink-0 justify-center rounded-full bg-input p-0.5 ring-2 ring-destructive checked:bg-primary hover:opacity-90 disabled:opacity-50"
-      : "h-5 w-9 shrink-0 justify-center rounded-full bg-input p-0.5 checked:bg-primary hover:opacity-90 disabled:opacity-50";
+      ? "shrink-0 justify-center rounded-full bg-input p-0.5 ring-2 ring-destructive checked:bg-primary hover:opacity-90 disabled:opacity-50"
+      : `shrink-0 justify-center rounded-full bg-input p-0.5 checked:bg-primary hover:opacity-90 disabled:opacity-50 ${isUnknown() ? "bg-muted" : ""}`;
+  const trackStyle = () => ({
+    width: isMobile() ? 44 : 34,
+    height: isMobile() ? 26 : 20,
+  });
 
   const thumbClass = () =>
     "h-4 w-4 rounded-full bg-background shadow-sm translate-x-0 checked:translate-x-4";
@@ -68,7 +74,7 @@ export function Switch(props: SwitchProps): JSX.Element {
   return (
     <BaseSwitch
       testID={props.testID}
-      checked={props.checked}
+      checked={props.checked === null ? false : props.checked}
       disabled={isDisabled()}
       invalid={isInvalid()}
       accessibilityLabel={props.accessibilityLabel}
@@ -79,7 +85,7 @@ export function Switch(props: SwitchProps): JSX.Element {
       class={`flex-row items-center gap-2 rounded-(--radius) focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${props.class ?? ""}`}
       style={{ minHeight: minHeight() }}
       trackClass={trackClass()}
-      trackStyle={controlTransitionStyle(reduced(), "background-color, opacity", "fast")}
+      trackStyle={[trackStyle(), controlTransitionStyle(reduced(), "background-color, opacity", "fast")]}
       thumbClass={thumbClass()}
       thumbStyle={controlTransitionStyle(reduced(), "transform, background-color", "normal")}
     >

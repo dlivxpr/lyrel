@@ -13,8 +13,8 @@ export { OnboardingWizard, type OnboardingWizardProps } from "./OnboardingWizard
 export {
   closeOnboarding,
   completeOnboarding,
-  dismissOnboardingIfProjectsHydrated,
-  hydrateOnboardingOnLaunch,
+  hydrateOnboardingState,
+  launchOnboardingIfReady,
   loadOnboardingState,
   ONBOARDING_STORAGE_KEY,
   onboardingOpen,

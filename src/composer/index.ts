@@ -1,3 +1,18 @@
+export {
+  projectComposerDensity,
+  resolveComposerDensity,
+  stepComposerDensity,
+  type ComposerDensityProjection,
+  type ComposerResponseDensity,
+} from "./composer_density";
+export {
+  ContextWindowRing,
+  contextArcPath,
+  projectContextWindow,
+  type ContextWindowProjection,
+  type ContextWindowRingProps,
+  type ContextWindowRingTone,
+} from "./ContextWindowRing";
 export { AgentControls, type AgentControlsProps } from "./AgentControls";
 export {
   ModelBrowserPopover,
@@ -103,6 +118,14 @@ export {
   type HeartbeatPillProps,
 } from "./HeartbeatPill";
 export { QueueTrack, type QueueTrackProps } from "./QueueTrack";
+export { BackgroundWorkTrack, type BackgroundWorkTrackProps } from "./BackgroundWorkTrack";
+export {
+  parseBackgroundWorkSnapshot,
+  summarizeBackgroundWork,
+  type BackgroundWorkItem,
+  type BackgroundWorkStatus,
+  type BackgroundWorkCounts,
+} from "./background_work";
 export { SubagentsTrack, type SubagentsTrackProps } from "./SubagentsTrack";
 export { TasksTrack, type TasksTrackProps } from "./TasksTrack";
 export {
@@ -126,6 +149,7 @@ export {
   type HeartbeatValidationResult,
   type ParsedSteerOutcome,
   type QueueItemDto,
+  type QueueItemDraft,
   type QueueTrackState,
   type SubagentTrackItem,
   type TaskStatus,

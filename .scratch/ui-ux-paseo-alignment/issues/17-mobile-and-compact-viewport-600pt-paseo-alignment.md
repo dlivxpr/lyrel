@@ -1,6 +1,6 @@
 # 17: P1 移动端与 `< 600pt` 紧凑视口全面对齐（壳层、悬浮胶囊、3-Panel 与工作区）
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 3`
 - `Priority: P1`
 - `Category: 纯客户端`
@@ -52,3 +52,12 @@
 
 - `nsh check`、`nsh build`、`nsh test`（显式包含 `platform: "ios"` / `"android"` 视口 headless 测试）。
 - Windows 11 窄窗（`390×844` / `520×800`）实机视觉检查并如实标注真机 iOS/Android 尚未实测。
+
+## Comments
+
+- 2026-12-30：完成有界 Ticket 17 客户端切片：统一 `600pt` 紧凑断点（`src/ui/density.ts` 与移动壳层共用），紧凑壳层移除固定底部三栏并保留三 Panel 原生滑动/BackHandler，头部提供侧栏/信息 Panel 入口；终端辅助栏加入 `wide`/`standard`/`narrow` 确定性布局投影、`Enter`、粘性 `Ctrl`/`Alt`/`Shift`、键盘聚焦按钮与可用时的复制胶囊，并补充英中 locale 与 Motion Inventory。
+- 已知未实现：`FloatingPlusLauncher` 长按快速启动与 Haptics、`MobileWorkspaceTabSwitcher`/`CommandCenterFullscreen`/`AgentSettingsDrawer`/`JumpToFile`/`ReviewCommentSheet`、Settings 移动推栈、真实终端选区 API（复制按钮回退为复制终端文本）、软件键盘隐藏 API，以及真机 iOS/Android 视觉验证；本切片不宣称 live visual signoff。
+
+- 集成分支复验：`nsh check`、`nsh test src/ui/density.test.ts src/components/mobile_shell.test.tsx src/components/terminal_utils.test.ts --offline`（15/15）及 `nsh test src/components/terminal_pane_e2e.test.tsx --offline`（2/2）通过；`git diff --check` 通过。Windows 窄窗/Light-Dark 实窗证据仅覆盖当前隔离运行的欢迎页、Settings、Command Center，真机 iOS/Android 视觉仍未测。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

@@ -1,10 +1,71 @@
 import { expect, open, test } from "nsh/test";
 import { ONBOARDING_FIXTURE_MODE_KEY } from "./OnboardingFixture";
-import { ONBOARDING_STORAGE_KEY } from "./storage";
+import { ONBOARDING_STORAGE_KEY, parseOnboardingState, shouldShowOnboardingOnLaunch } from "./storage";
+
+test("onboarding opens only for a connected, hydrated, empty desktop directory", () => {
+  const pending = parseOnboardingState(null);
+  const ready = {
+    isConnected: true,
+    hasHydratedWorkspaces: true,
+    hasProjects: false,
+    isMobile: false,
+  };
+  expect(shouldShowOnboardingOnLaunch(pending, ready)).toBe(true);
+  expect(shouldShowOnboardingOnLaunch(pending, { ...ready, isConnected: false })).toBe(false);
+  expect(shouldShowOnboardingOnLaunch(pending, { ...ready, hasHydratedWorkspaces: false })).toBe(false);
+  expect(shouldShowOnboardingOnLaunch(pending, { ...ready, hasProjects: true })).toBe(false);
+  expect(shouldShowOnboardingOnLaunch(pending, { ...ready, isMobile: true })).toBe(false);
+  expect(shouldShowOnboardingOnLaunch({ ...pending, status: "completed" }, ready)).toBe(false);
+  expect(shouldShowOnboardingOnLaunch({ ...pending, status: "skipped" }, ready)).toBe(false);
+});
 
 function hasText(app: { texts(selector?: string | null): string[] }, needle: string): boolean {
   return app.texts().some((line) => line.includes(needle));
 }
+
+test("desktop five-step onboarding exposes functional provider, project, orchestration, and mobile controls", async () => {
+  const app = await open("./OnboardingFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [ONBOARDING_FIXTURE_MODE_KEY]: "modern_five_step" },
+  });
+  await app.waitFor("id:onboarding-wizard-step-appearance");
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-providers");
+  await app.press("id:onboarding-wizard-providers-sort-btn");
+  await app.press("id:onboarding-wizard-provider-details-claude");
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-projects");
+  await app.press("id:onboarding-wizard-projects-add-btn");
+  await app.waitUntil(() => hasText(app, "event=project-picker-opened"));
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-orchestration");
+  await app.press("id:onboarding-wizard-orchestration-tools-switch");
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-mobile");
+  await app.press("id:onboarding-wizard-back-btn");
+  await app.waitFor("id:onboarding-wizard-step-orchestration");
+});
+
+test("mobile onboarding excludes the desktop-only fifth step", async () => {
+  const app = await open("./OnboardingFixture.tsx", {
+    platform: "android",
+    width: 412,
+    height: 915,
+    storage: { [ONBOARDING_FIXTURE_MODE_KEY]: "modern_five_step" },
+  });
+  await app.waitFor("id:onboarding-wizard-step-appearance");
+  expect(app.shows("id:onboarding-wizard-step-tab-4")).toBe(false);
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-providers");
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-projects");
+  await app.press("id:onboarding-wizard-next-btn");
+  await app.waitFor("id:onboarding-wizard-step-orchestration");
+  await app.waitFor("id:onboarding-wizard-finish-btn");
+  expect(app.shows("id:onboarding-wizard-step-mobile")).toBe(false);
+});
 
 test("windows desktop: Onboarding steps 1->2->3 (Providers, managed Daemon start/stop, Relay pairing) and Finish", async () => {
   const app = await open("./OnboardingFixture.tsx", {
@@ -107,7 +168,7 @@ test("android mobile (412x915): renders Onboarding Sheet and allows navigating s
   await app.waitUntil(() => !app.shows("id:onboarding-wizard-body"));
 });
 
-test("App.tsx first launch auto-opens Onboarding, skips cleanly, and reopens from Settings About", async () => {
+test("App.tsx with zero Hosts shows Welcome and can open onboarding from Settings About", async () => {
   const app = await open("../../App.tsx", {
     platform: "windows",
     width: 1280,
@@ -118,12 +179,10 @@ test("App.tsx first launch auto-opens Onboarding, skips cleanly, and reopens fro
     },
   });
 
-  await app.waitFor("id:onboarding-wizard-dialog");
-  await app.press("id:onboarding-wizard-skip-btn");
-  await app.waitUntil(() => !app.shows("id:onboarding-wizard-dialog"));
+  await app.waitFor("id:welcome-screen");
+  expect(app.shows("id:onboarding-wizard-dialog")).toBe(false);
 
-  // Navigate to Settings -> About and reopen Onboarding.
-  await app.press("id:sidebar-settings-btn");
+  await app.press("id:welcome-connect-btn");
   await app.waitFor("id:settings-page");
   await app.press("id:settings-nav-about");
   await app.waitFor("id:settings-about-section-reopen-onboarding-btn");

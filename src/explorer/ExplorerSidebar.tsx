@@ -1,6 +1,6 @@
 import { computed, effect, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import type { FileDownloadTokenDto, FsEntryDto } from "lyrel-native";
+import { HostRuntime, type FileDownloadTokenDto, type FsEntryDto } from "lyrel-native";
 import {
   getDirectoryListing,
   getExplorerTreeState,
@@ -9,6 +9,8 @@ import {
   setExplorerExpanded,
   setExplorerFilterQuery,
   setExplorerSelectedPath,
+  setExplorerShowHidden,
+  setExplorerSortMode,
 } from "../store";
 import {
   AlertDialog,
@@ -24,6 +26,8 @@ import {
   MenuSeparator,
   Spinner,
   Surface,
+  Switch,
+  Select,
   Tab,
   Tabs,
   Tree,
@@ -61,8 +65,14 @@ import {
   parseChangeNodeId,
   parseCheckoutStatus,
   type ChangeGroupId,
+  type ExplorerSortMode,
   type CheckoutStatusFileView,
 } from "./explorer_types";
+import {
+  joinAbsPath,
+  openWithDefaultApplication,
+  revealWithDefaultFileManager,
+} from "../editor";
 
 export type ExplorerTabMode = "files" | "changes";
 
@@ -229,16 +239,27 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
   const filterQuery = computed(
     () => getExplorerTreeState(props.workspaceId).filterQuery,
   );
+  const sortMode = computed(
+    () => getExplorerTreeState(props.workspaceId).sortMode,
+  );
+  const showHidden = computed(
+    () => getExplorerTreeState(props.workspaceId).showHidden,
+  );
   const treeState = () => ({
     expandedPaths: expandedPaths(),
     selectedPath: selectedPath(),
     filterQuery: filterQuery(),
+    sortMode: sortMode(),
+    showHidden: showHidden(),
   });
   const entriesByDir = computed(() =>
     collectEntriesByDir(props.serverId, props.cwd, expandedPaths()),
   );
   const fileTreeItems = computed(() =>
-    buildFileTreeItems(entriesByDir(), expandedPaths(), filterQuery()),
+    buildFileTreeItems(entriesByDir(), expandedPaths(), filterQuery(), {
+      sortMode: sortMode(),
+      showHidden: showHidden(),
+    }),
   );
 
   const checkoutStatus = computed(() =>
@@ -264,6 +285,31 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
   const emitNotice = (msg: string) => {
     statusNotice.set(msg);
     props.onNotice?.(msg);
+  };
+
+  const canUseNativePathActions = (): boolean => {
+    const host = HostRuntime.listHosts().find((entry) => entry.hostId === props.hostId);
+    return host?.transport === "localIpc" && host.state === "connected";
+  };
+
+  const runNativePathAction = async (
+    relPath: string,
+    action: "open" | "reveal",
+  ): Promise<void> => {
+    const host = HostRuntime.listHosts().find((entry) => entry.hostId === props.hostId);
+    if (!host || host.transport !== "localIpc" || host.state !== "connected") {
+      emitNotice(t("workspaceHeader.externalTargetsUnavailable"));
+      return;
+    }
+    const absPath = joinAbsPath(props.cwd, normalizeRelPath(relPath));
+    try {
+      const opened = action === "open"
+        ? await openWithDefaultApplication(props.hostId, absPath)
+        : await revealWithDefaultFileManager(props.hostId, absPath);
+      if (!opened) emitNotice(t("workspaceHeader.externalTargetsUnavailable"));
+    } catch (error) {
+      emitNotice(`${t("workspaceHeader.externalTargetsUnavailable")} ${String(error)}`);
+    }
   };
 
   const refreshAll = async () => {
@@ -596,6 +642,23 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
             {t("explorer.files.download")}
           </MenuItem>
         ) : null}
+        <MenuSeparator />
+        <MenuItem
+          testID={`${rootId()}-ctx-open-default`}
+          icon="external-link"
+          disabled={!canUseNativePathActions()}
+          onSelect={() => void runNativePathAction(relPath, "open")}
+        >
+          {t("workspaceHeader.openInDefaultApp")}
+        </MenuItem>
+        <MenuItem
+          testID={`${rootId()}-ctx-reveal-file-manager`}
+          icon="folder-open"
+          disabled={!canUseNativePathActions()}
+          onSelect={() => void runNativePathAction(relPath, "reveal")}
+        >
+          {t("workspaceHeader.showInFileManager")}
+        </MenuItem>
         <MenuItem
           testID={`${rootId()}-ctx-upload`}
           icon="arrow-up"
@@ -889,6 +952,33 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
             />
           ) : null
         }
+      </View>
+
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Select
+          testID={`${rootId()}-sort-select`}
+          size={btnSize()}
+          value={sortMode()}
+          accessibilityLabel={t("explorer.files.sortLabel")}
+          items={[
+            { value: "name", title: t("explorer.files.sortName") },
+            { value: "modified", title: t("explorer.files.sortModified") },
+            { value: "size", title: t("explorer.files.sortSize") },
+          ]}
+          onChange={({ value }) => {
+            if (value === "name" || value === "modified" || value === "size") {
+              setExplorerSortMode(props.workspaceId, value as ExplorerSortMode);
+            }
+          }}
+        />
+        <Switch
+          testID={`${rootId()}-show-hidden-toggle`}
+          checked={showHidden()}
+          accessibilityLabel={t("explorer.files.showHidden")}
+          onChange={({ checked }) => setExplorerShowHidden(props.workspaceId, checked)}
+        >
+          <Text class="text-xs text-muted-foreground">{t("explorer.files.showHidden")}</Text>
+        </Switch>
       </View>
 
       {/* Files / Changes switcher */}

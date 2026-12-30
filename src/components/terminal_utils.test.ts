@@ -1,11 +1,13 @@
 import { expect, test } from "nsh/test";
 import {
   applyStickyCtrl,
+  applyStickyModifiers,
   detectTerminalLinks,
   encodeAccessoryKey,
   escapePathForShell,
   findTerminalMatches,
   formatDroppedPaths,
+  resolveAccessoryBarLayout,
   resolveShellKind,
   stepFindIndex,
 } from "./terminal_utils";
@@ -77,6 +79,7 @@ test("escapePathForShell and formatDroppedPaths protect POSIX, PowerShell, and c
 test("encodeAccessoryKey and applyStickyCtrl encode Esc, Tab, arrows, and Ctrl combos", () => {
   expect(encodeAccessoryKey("esc")).toBe("\x1b");
   expect(encodeAccessoryKey("tab")).toBe("\t");
+  expect(encodeAccessoryKey("enter")).toBe("\r");
   expect(encodeAccessoryKey("up")).toBe("\x1b[A");
   expect(encodeAccessoryKey("down")).toBe("\x1b[B");
   expect(encodeAccessoryKey("right")).toBe("\x1b[C");
@@ -88,4 +91,16 @@ test("encodeAccessoryKey and applyStickyCtrl encode Esc, Tab, arrows, and Ctrl c
   expect(applyStickyCtrl("r")).toBe("\x12");
   expect(applyStickyCtrl("l")).toBe("\x0c");
   expect(applyStickyCtrl("hello")).toBe("hello");
+});
+
+test("resolves the three accessory width bands and sticky modifier order", () => {
+  expect(resolveAccessoryBarLayout(660)).toBe("wide");
+  expect(resolveAccessoryBarLayout(412)).toBe("standard");
+  expect(resolveAccessoryBarLayout(299)).toBe("narrow");
+  expect(resolveAccessoryBarLayout(Number.NaN)).toBe("narrow");
+
+  expect(applyStickyModifiers("c", { ctrl: true, shift: false, alt: false })).toBe("\x03");
+  expect(applyStickyModifiers("c", { ctrl: false, shift: true, alt: false })).toBe("C");
+  expect(applyStickyModifiers("x", { ctrl: false, shift: false, alt: true })).toBe("\x1bx");
+  expect(applyStickyModifiers("c", { ctrl: true, shift: true, alt: true })).toBe("\x1b\x03");
 });

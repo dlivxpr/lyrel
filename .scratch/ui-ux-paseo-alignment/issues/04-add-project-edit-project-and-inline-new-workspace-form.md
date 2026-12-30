@@ -1,6 +1,6 @@
 # 04: Add Project 3-Tab 键盘流、Edit Project Sheet 与 New Workspace 内联表单
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -52,3 +52,12 @@
 
 - `nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机对比 `05`、`06`、`06b` 截取 Light/Dark 状态下的弹窗与下拉菜单。
+
+## Comments
+
+- 已集成 `04ee7489b8b4605afb1ca966cbc6eb00d4c21ae4` 与 `c999688c3973e1ec51331dd5a829bf04f41bc0eb`：Add Project 三 Tab 键盘映射与固定桌面高度、多 Host 草稿/离线提示、项目编辑 sheet、Sidebar 项目组头 Edit project 接线、内联 New Workspace Isolation/Base Ref/Existing Worktree/Launch、RichComposer、Import Session 入口与空提示词创建。
+- 集成后已运行：`nsh check` 通过；`nsh build` 通过；`nsh test src/composer/ProjectWorkspaceDialogs.test.ts --offline` 通过，4/4。
+- Project identity color 当前仅由客户端选择并通过 `onSaved` 返回；当前 HostApi 只有 `renameProject`，颜色未持久化到 daemon，不能宣称重启保留。
+- 尚未运行 Windows 实窗 Light/Dark 对照、键盘焦点/屏幕阅读器验收；GitHub 搜索/自定义图片上传保持工单 16 范围；保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

@@ -1,17 +1,9 @@
-/**
- * Skippable 3-step first-launch Onboarding wizard:
- * 1. Detect installed **Provider** CLIs with install guidance.
- * 2. Probe / start / stop managed local **Daemon** (`127.0.0.1:6789`) with
- *    attach-only protection and honest Web/Mobile unavailability notice.
- * 3. Optional **Relay** pairing guide reusing `AddHostPairingPanel` from `src/devices/`.
- *
- * Strictly composes only `src/ui/` controls + layout primitives (`View`, `Text`, `Scroll`),
- * uses semantic tokens exclusively, never destructures props, and renders Lucide icons only.
- */
-import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+/** First-launch setup: appearance, providers, projects, orchestration, and desktop-only mobile guidance. */
+import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { LocalDaemonProbeDto } from "lyrel-native";
 import { AddHostPairingPanel, type PairingClient } from "../devices";
+import { projectsMirror } from "../components/directory_state";
 import { parseClientError } from "../runtime/errors";
 import {
   Badge,
@@ -22,6 +14,7 @@ import {
   Separator,
   Sheet,
   Spinner,
+  Switch,
   StatusPill,
   Surface,
   type StatusPillTone,
@@ -33,13 +26,15 @@ import {
   type LocalDaemonController,
   type ProviderCliDetector,
 } from "./detectors";
-import { completeOnboarding, skipOnboarding } from "./storage";
+import { completeOnboarding, onboardingState, saveOnboardingProgress, skipOnboarding } from "./storage";
+import { PASEO_THEME_OPTIONS } from "../ui/themes";
+import { setThemePreset, themePreset } from "../store/appearance_store";
 
 export interface OnboardingWizardProps {
   /** Controlled open state. */
   open: boolean;
-  /** Optional initial step (`0` Providers, `1` Daemon, `2` Relay). */
-  initialStep?: 0 | 1 | 2;
+  /** Optional initial step across the five-step desktop wizard. */
+  initialStep?: 0 | 1 | 2 | 3 | 4;
   /** Optional injectable Provider CLI detector. */
   providerDetector?: ProviderCliDetector;
   /** Optional injectable local Daemon controller. */
@@ -54,10 +49,14 @@ export interface OnboardingWizardProps {
   onOpenChange?: (open: boolean) => void;
   /** Called after one-click skip completes and persists. */
   onSkipped?: () => void;
-  /** Called after Step 3 finish completes and persists. */
+  /** Called after completion is persisted. */
   onCompleted?: () => void;
+  /** Opens the project picker from the Projects step. */
+  onAddProject?: () => void;
   /** Called after a successful Relay/Host pairing in Step 3. */
   onPaired?: (hostId: string, label: string) => void | Promise<void>;
+  /** Keeps the pre-v0.23 three-step fixture flow isolated from the production wizard. */
+  legacyThreeStep?: boolean;
   /** Optional stable test identifier prefix. */
   testID?: string;
 }
@@ -85,13 +84,19 @@ function providerBadgeLabel(item: DetectedProviderItem): string {
 }
 
 export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
-  const step = signal<0 | 1 | 2>(props.initialStep ?? 0);
+  const step = signal<0 | 1 | 2 | 3 | 4>(Math.min(
+    props.initialStep ?? onboardingState().currentStep,
+    platform.os === "ios" || platform.os === "android" ? (props.legacyThreeStep ? 2 : 3) : 4,
+  ) as 0 | 1 | 2 | 3 | 4);
 
   // Step 1: Provider detection state.
   const providersLoading = signal(false);
   const providersSource = signal<"daemon" | "offline-catalog">("offline-catalog");
   const providers = signal<readonly DetectedProviderItem[]>([]);
+  const providersSorted = signal(false);
+  const expandedProviderId = signal<string | null>(null);
   const providersError = signal<string | null>(null);
+  const orchestrationEnabled = signal(onboardingState().orchestration ?? { tools: true, skills: true, cli: true });
   let providersFetchedForOpen = false;
 
   // Step 2: Local Daemon state.
@@ -113,6 +118,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
   });
 
   const isMobile = () => currentDensity().family === "mobile";
+  const lastStep = () => props.legacyThreeStep ? 2 : isMobile() ? 3 : 4;
   const baseId = () => props.testID ?? "onboarding-wizard";
 
   const runProviderDetection = async () => {
@@ -232,7 +238,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
       daemonProbedForOpen = false;
       return;
     }
-    if (!providersFetchedForOpen && current === 0) {
+    if (!providersFetchedForOpen && current === (props.legacyThreeStep ? 0 : 1)) {
       providersFetchedForOpen = true;
       queueMicrotask(() => {
         if (!disposed && props.open) {
@@ -240,7 +246,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
         }
       });
     }
-    if (!daemonProbedForOpen && current === 1) {
+    if (!daemonProbedForOpen && props.legacyThreeStep && current === 1) {
       daemonProbedForOpen = true;
       queueMicrotask(() => {
         if (!disposed && props.open) {
@@ -263,36 +269,39 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
   };
 
   const handleFinish = () => {
-    void completeOnboarding().then(() => {
+    void completeOnboarding({
+      currentStep: step(),
+      orchestration: orchestrationEnabled(),
+    }).then(() => {
       props.onOpenChange?.(false);
       props.onCompleted?.();
     });
   };
 
-  const goBack = () => {
-    const cur = step();
-    if (cur === 2) step.set(1);
-    else if (cur === 1) step.set(0);
-  };
-
-  const goNext = () => {
-    const cur = step();
-    if (cur === 0) step.set(1);
-    else if (cur === 1) step.set(2);
-    else handleFinish();
+  const goToStep = (next: 0 | 1 | 2 | 3 | 4) => {
+    step.set(next);
+    if (!props.legacyThreeStep && !props.reopened) saveOnboardingProgress(next, orchestrationEnabled());
   };
 
   const renderStepNav = (): JSX.Element => {
-    const labels = [
-      t("onboarding.steps.providers.navLabel"),
-      t("onboarding.steps.daemon.navLabel"),
-      t("onboarding.steps.relay.navLabel"),
-    ] as const;
+    const labels = props.legacyThreeStep
+      ? [
+        t("onboarding.steps.providers.navLabel"),
+        t("onboarding.steps.daemon.navLabel"),
+        t("onboarding.steps.relay.navLabel"),
+      ] as const
+      : [
+        t("onboarding.steps.appearance.navLabel"),
+        t("onboarding.steps.providers.navLabel"),
+        t("onboarding.steps.projects.navLabel"),
+        t("onboarding.steps.orchestration.navLabel"),
+        t("onboarding.steps.mobile.navLabel"),
+      ] as const;
 
     return (
-      <View class="flex-row flex-wrap items-center gap-1.5" role="tablist">
-        {labels.map((label, idx) => {
-          const targetStep = idx as 0 | 1 | 2;
+      <View class={isMobile() ? "flex-row flex-wrap gap-1" : "w-[200px] flex-col gap-1.5"} role="tablist">
+        {(isMobile() ? labels.slice(0, 4) : labels).map((label, idx) => {
+          const targetStep = idx as 0 | 1 | 2 | 3 | 4;
           return (
             <Button
               testID={`${baseId()}-step-tab-${idx}`}
@@ -300,7 +309,7 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
               size="sm"
               variant={step() === targetStep ? "secondary" : "ghost"}
               selected={step() === targetStep}
-              onPress={() => step.set(targetStep)}
+              onPress={() => goToStep(targetStep)}
             >
               {label}
             </Button>
@@ -309,6 +318,53 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
       </View>
     );
   };
+
+  const renderAppearanceStep = (): JSX.Element => (
+    <View testID={`${baseId()}-step-appearance`} class="gap-3">
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.appearance.title")}</Text>
+      <Text class="text-xs text-muted-foreground">{t("onboarding.steps.appearance.desc")}</Text>
+      <View class="flex-row flex-wrap gap-2">
+        {PASEO_THEME_OPTIONS.map((option) => (
+          <Button
+            testID={`${baseId()}-theme-${option.id}`}
+            variant={themePreset() === option.id ? "secondary" : "outline"}
+            size="sm"
+            onPress={() => setThemePreset(option.id)}
+          >
+            <View class="gap-1">
+              <View class="h-8 w-14 flex-row overflow-hidden rounded-sm border border-border">
+                <View class="flex-1" style={{ backgroundColor: option.preview.sidebar }} />
+                <View class="flex-1" style={{ backgroundColor: option.preview.canvas }} />
+              </View>
+              <Text class="text-[10px] text-foreground">{t(option.labelKey as Parameters<typeof t>[0])}</Text>
+            </View>
+          </Button>
+        ))}
+      </View>
+    </View>
+  );
+
+  const renderProjectsStep = (): JSX.Element => (
+    <View testID={`${baseId()}-step-projects`} class="gap-3">
+      <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.projects.title")}</Text>
+      <Text class="text-xs text-muted-foreground">{t("onboarding.steps.projects.desc")}</Text>
+      {props.onAddProject ? (
+        <Button testID={`${baseId()}-projects-add-btn`} variant="primary" size="sm" onPress={props.onAddProject}>
+          {t("onboarding.steps.projects.addAction")}
+        </Button>
+      ) : null}
+      {projectsMirror().map((project) => (
+        <View class="gap-0.5 border-b border-border py-2">
+          <Text class="text-xs font-semibold text-foreground">{project.customName ?? project.displayName}</Text>
+          <Text class="text-xs text-muted-foreground">{project.rootPath}</Text>
+        </View>
+      ))}
+      <Surface testID={`${baseId()}-projects-history-slot`} variant="muted" class="gap-1 border border-border p-3">
+        <Text class="text-xs font-semibold text-foreground">{t("onboarding.steps.projects.historyTitle")}</Text>
+        <Text class="text-xs text-muted-foreground">{t("onboarding.steps.projects.historyEmpty")}</Text>
+      </Surface>
+    </View>
+  );
 
   const renderProvidersStep = (): JSX.Element => (
     <View testID={`${baseId()}-step-providers`} class="gap-3">
@@ -384,46 +440,64 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
             </Text>
           );
         }
+        const ordered = [...list].sort((a, b) => {
+          if (!providersSorted()) return 0;
+          const availability = Number(b.state === "available") - Number(a.state === "available");
+          return availability || a.displayName.localeCompare(b.displayName);
+        });
         return (
           <View class="gap-2">
-            {list.map((item) => (
-              <Surface
-                testID={`${baseId()}-provider-${item.id}`}
-                variant="muted"
-                class="gap-1.5 border border-border p-3"
-              >
-                <View class="flex-row flex-wrap items-center justify-between gap-2">
-                  <View class="flex-row flex-wrap items-center gap-2">
-                    <Text class="text-xs font-semibold text-foreground">{item.displayName}</Text>
-                    <Text class="font-mono text-xs text-muted-foreground">{item.id}</Text>
-                    {item.version ? (
-                      <Badge variant="outline" size="sm">
-                        {item.version}
-                      </Badge>
-                    ) : null}
+            <Button
+              testID={`${baseId()}-providers-sort-btn`}
+              variant="outline"
+              size="sm"
+              onPress={() => providersSorted.update((value) => !value)}
+            >
+              {t("onboarding.steps.providers.sortAction")}
+            </Button>
+            {ordered.map((item) => {
+              const expanded = expandedProviderId() === item.id;
+              return (
+                <Surface
+                  testID={`${baseId()}-provider-${item.id}`}
+                  variant="muted"
+                  class="gap-1.5 border border-border p-3"
+                >
+                  <View class="flex-row flex-wrap items-center justify-between gap-2">
+                    <Button
+                      testID={`${baseId()}-provider-details-${item.id}`}
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => expandedProviderId.set(expanded ? null : item.id)}
+                    >
+                      <View class="flex-row flex-wrap items-center gap-2">
+                        <Text class="text-xs font-semibold text-foreground">{item.displayName}</Text>
+                        <Text class="font-mono text-xs text-muted-foreground">{item.id}</Text>
+                        {item.version ? <Badge variant="outline" size="sm">{item.version}</Badge> : null}
+                        <Icon name={expanded ? "chevron-down" : "chevron-right"} size="sm" tone="muted-foreground" />
+                      </View>
+                    </Button>
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <StatusPill
+                        testID={`${baseId()}-provider-status-${item.id}`}
+                        size="sm"
+                        dot
+                        tone={providerTone(item)}
+                      >
+                        {providerBadgeLabel(item)}
+                      </StatusPill>
+                    </View>
                   </View>
-                  <StatusPill
-                    testID={`${baseId()}-provider-status-${item.id}`}
-                    size="sm"
-                    dot
-                    tone={providerTone(item)}
-                  >
-                    {providerBadgeLabel(item)}
-                  </StatusPill>
-                </View>
-                {item.detail ? (
-                  <Text class="text-xs text-muted-foreground">{item.detail}</Text>
-                ) : null}
-                {item.state !== "available" ? (
-                  <View class="flex-row flex-wrap items-center gap-1.5">
-                    <Text class="text-xs text-muted-foreground">
-                      {t("onboarding.steps.providers.installHintLabel")}
-                    </Text>
-                    <Text class="font-mono text-xs text-foreground">{item.installHint}</Text>
-                  </View>
-                ) : null}
-              </Surface>
-            ))}
+                  {expanded && item.detail ? <Text class="text-xs text-muted-foreground">{item.detail}</Text> : null}
+                  {item.state !== "available" ? (
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      <Text class="text-xs text-muted-foreground">{t("onboarding.steps.providers.installHintLabel")}</Text>
+                      <Text class="font-mono text-xs text-foreground">{item.installHint}</Text>
+                    </View>
+                  ) : null}
+                </Surface>
+              );
+            })}
           </View>
         );
       }}
@@ -633,46 +707,86 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
     </View>
   );
 
-  const renderBody = (): JSX.Element => (
-    <Scroll
-      testID={`${baseId()}-body`}
-      fadingEdgeLength={12}
-      class="px-5 py-4"
-      style={{ maxHeight: isMobile() ? 520 : 560 }}
-    >
-      <View class="gap-4">
-        <View class="gap-1">
-          <View class="flex-row flex-wrap items-center justify-between gap-2">
-            <View class="flex-row items-center gap-2">
-              <Icon name="sparkles" size="md" tone="primary" />
-              <Text role="header" class="text-base font-semibold text-foreground">
-                {t("onboarding.title")}
-              </Text>
-            </View>
-            <Badge testID={`${baseId()}-step-badge`} variant="secondary" size="sm">
-              {() =>
-                t("onboarding.stepIndicator", {
-                  current: String(step() + 1),
-                  total: "3",
-                })
-              }
-            </Badge>
+  const renderStepContent = (): JSX.Element => {
+    const cur = step();
+    if (props.legacyThreeStep) {
+      if (cur === 0) return renderProvidersStep();
+      if (cur === 1) return renderDaemonStep();
+      return renderRelayStep();
+    }
+    if (cur === 0) return renderAppearanceStep();
+    if (cur === 1) return renderProvidersStep();
+    if (cur === 2) return renderProjectsStep();
+    if (cur === 3) {
+      return (
+        <View testID={`${baseId()}-step-orchestration`} class="gap-3">
+          <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.orchestration.title")}</Text>
+          <Text class="text-xs text-muted-foreground">{t("onboarding.steps.orchestration.desc")}</Text>
+          <View class="gap-2">
+            {(["tools", "skills", "cli"] as const).map((key) => (
+              <View class="flex-row items-center justify-between gap-3 rounded-md border border-border p-2.5">
+                <Text class="min-w-0 flex-1 text-xs text-foreground">
+                  {key === "tools" ? t("onboarding.steps.orchestration.tools") : key === "skills" ? t("onboarding.steps.orchestration.skills") : t("onboarding.steps.orchestration.cli")}
+                </Text>
+                <Switch
+                  testID={`${baseId()}-orchestration-${key}-switch`}
+                  checked={orchestrationEnabled()[key]}
+                  accessibilityLabel={
+                    key === "tools"
+                      ? t("onboarding.steps.orchestration.tools")
+                      : key === "skills"
+                        ? t("onboarding.steps.orchestration.skills")
+                        : t("onboarding.steps.orchestration.cli")
+                  }
+                  onChange={({ checked }) => orchestrationEnabled.update((value) => ({ ...value, [key]: checked }))}
+                />
+              </View>
+            ))}
           </View>
-          <Text class="text-xs text-muted-foreground">{t("onboarding.subtitle")}</Text>
         </View>
-
-        {renderStepNav()}
-
-        <Separator />
-
-        {() => {
-          const cur = step();
-          if (cur === 0) return renderProvidersStep();
-          if (cur === 1) return renderDaemonStep();
-          return renderRelayStep();
-        }}
+      );
+    }
+    return (
+      <View testID={`${baseId()}-step-mobile`} class="gap-3">
+        <Text role="header" class="text-sm font-semibold text-foreground">{t("onboarding.steps.mobile.title")}</Text>
+        <Text class="text-xs text-muted-foreground">{t("onboarding.steps.mobile.desc")}</Text>
+        <Surface variant="muted" class="gap-2 border border-border p-3">
+          <Text class="text-xs text-foreground">{t("onboarding.steps.mobile.download")}</Text>
+          <Text class="text-xs text-muted-foreground">{t("onboarding.steps.mobile.pairingHint")}</Text>
+        </Surface>
       </View>
-    </Scroll>
+    );
+  };
+
+  const renderBody = (): JSX.Element => (
+    <View testID={`${baseId()}-body`} class="min-h-0 flex-1">
+      <View class="gap-1 px-5 py-4">
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <View class="flex-row items-center gap-2">
+            <Icon name="sparkles" size="md" tone="primary" />
+            <Text role="header" class="text-base font-semibold text-foreground">{t("onboarding.title")}</Text>
+          </View>
+          <Badge testID={`${baseId()}-step-badge`} variant="secondary" size="sm">
+            {() => t("onboarding.stepIndicator", { current: String(step() + 1), total: String(lastStep() + 1) })}
+          </Badge>
+        </View>
+        <Text class="text-xs text-muted-foreground">{t("onboarding.subtitle")}</Text>
+      </View>
+      <Separator />
+      <View class="min-h-0 flex-1 flex-row">
+        {!isMobile() ? (
+          <View class="w-[200px] gap-3 border-r border-border bg-surface-1 p-3">
+            {() => renderStepNav()}
+          </View>
+        ) : null}
+        <Scroll testID={`${baseId()}-content-scroll`} fadingEdgeLength={12} class="min-h-0 flex-1 px-5 py-4">
+          <View class="gap-4">
+            {isMobile() ? <View>{() => renderStepNav()}</View> : null}
+            {() => renderStepContent()}
+          </View>
+        </Scroll>
+      </View>
+    </View>
   );
 
   const renderFooter = (): JSX.Element => (
@@ -693,19 +807,19 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
               testID={`${baseId()}-back-btn`}
               variant="outline"
               size="sm"
-              onPress={goBack}
+              onPress={() => goToStep((step() - 1) as 0 | 1 | 2 | 3 | 4)}
             >
               {t("onboarding.backAction")}
             </Button>
           ) : null
         }
         {() =>
-          step() < 2 ? (
+          step() < lastStep() ? (
             <Button
               testID={`${baseId()}-next-btn`}
               variant="primary"
               size="sm"
-              onPress={goNext}
+              onPress={() => goToStep((step() + 1) as 0 | 1 | 2 | 3 | 4)}
             >
               {t("onboarding.nextAction")}
             </Button>
@@ -757,14 +871,14 @@ export function OnboardingWizard(props: OnboardingWizardProps): JSX.Element {
             autoFocus
             accessibilityLabel={t("onboarding.title")}
             accessibilityDescription={t("onboarding.dismissHint")}
-            style={{ maxWidth: 680 }}
+            style={{ width: 880, height: 640, maxWidth: 880, maxHeight: 640 }}
             onOpenChange={({ open }) => {
               if (!open) {
                 handleSkip();
               }
             }}
           >
-            <View class="overflow-hidden">
+            <View class="h-full min-h-0 flex-col overflow-hidden">
               {renderBody()}
               <View class="border-t border-border bg-popover px-5 py-3">
                 {renderFooter()}

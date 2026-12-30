@@ -5,6 +5,8 @@ import {
   isValidCron5Field,
   isValidIanaTimezone,
   openScheduleLogs,
+  projectSchedulesByHost,
+  projectScheduleCadence,
   resetSchedulesStore,
   schedules,
   selectedLogs,
@@ -56,6 +58,25 @@ function createNoopClient(
     ...overrides,
   };
 }
+
+test("host and cadence projections preserve deterministic grouping and legacy visibility", () => {
+  const records = buildSampleSchedules();
+  const projected = projectSchedulesByHost(
+    [
+      { hostId: "host-b", label: "Beta" },
+      { hostId: "host-a", label: "Alpha" },
+    ],
+    { "host-a": [records[0]], "host-b": [records[1]] },
+  );
+  expect(projected.map((host) => host.hostId)).toEqual(["host-a", "host-b"]);
+  expect(projectScheduleCadence(records[0])).toEqual({
+    kind: "cron",
+    expression: "0 9 * * 1-5",
+    timezone: "Asia/Shanghai",
+    legacy: false,
+  });
+  expect(projectScheduleCadence(records[1]).legacy).toBe(true);
+});
 
 test("cron 5-field & form validation reject legacy/malformed expressions and invalid targets", () => {
   expect(isValidCron5Field("0 9 * * 1-5")).toBe(true);

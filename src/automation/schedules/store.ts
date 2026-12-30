@@ -13,6 +13,61 @@ import { redactSecretsInMessage } from "../../runtime/errors";
 /** Filter tabs supported on the **Schedules** surface. */
 export type ScheduleStatusFilter = "all" | "active" | "paused" | "completed";
 
+/** Read-only host-scoped schedule projection used by multi-Host surfaces. */
+export interface ScheduleHostProjection {
+  readonly hostId: string;
+  readonly hostLabel: string;
+  readonly schedules: readonly ScheduleRecordDto[];
+}
+
+/** Cadence projection keeps legacy records visible without inventing a backend conversion. */
+export interface ScheduleCadenceProjection {
+  readonly kind: "cron" | "every_ms" | "once" | "unknown";
+  readonly expression: string | null;
+  readonly timezone: string | null;
+  readonly legacy: boolean;
+}
+
+/** Groups schedule snapshots by host while preserving deterministic host and row order. */
+export function projectSchedulesByHost(
+  hosts: readonly { hostId: string; label: string }[],
+  recordsByHost: Readonly<Record<string, readonly ScheduleRecordDto[]>>,
+): ScheduleHostProjection[] {
+  return hosts
+    .map((host) => ({
+      hostId: host.hostId,
+      hostLabel: host.label,
+      schedules: [...(recordsByHost[host.hostId] ?? [])].sort((a, b) =>
+        scheduleDisplayName(a).localeCompare(scheduleDisplayName(b)),
+      ),
+    }))
+    .sort((a, b) => a.hostLabel.localeCompare(b.hostLabel));
+}
+
+/** Projects persisted cadence fields for honest rendering of cron and legacy records. */
+export function projectScheduleCadence(record: ScheduleRecordDto): ScheduleCadenceProjection {
+  if (record.cadenceKind === "cron") {
+    return {
+      kind: "cron",
+      expression: record.cronExpression ?? null,
+      timezone: record.timezone ?? null,
+      legacy: false,
+    };
+  }
+  if (record.cadenceKind === "every_ms") {
+    return {
+      kind: "every_ms",
+      expression: record.everyMs === null || record.everyMs === undefined ? null : String(record.everyMs),
+      timezone: null,
+      legacy: true,
+    };
+  }
+  if (record.cadenceKind === "once") {
+    return { kind: "once", expression: record.runAt ?? null, timezone: record.timezone ?? null, legacy: false };
+  }
+  return { kind: "unknown", expression: null, timezone: null, legacy: false };
+}
+
 /** Target session mode when creating a **Schedule**. */
 export type ScheduleTargetKind = "new_agent" | "existing_agent";
 

@@ -5,8 +5,49 @@ import type { DockAreaLayout, DockNode } from "../ui";
 /** Supported display modes for one Host's **Host badge**. */
 export type HostBadgeMode = "name" | "icon" | "hidden";
 
+/** Supported Sidebar grouping strategies. */
+export type SidebarGroupMode = "project" | "status" | "none";
+
 /** Supported Sidebar sorting strategies. */
-export type SidebarSortMode = "lastPrompt" | "updatedAt";
+export type SidebarSortMode = "manual" | "created" | "lastPrompt" | "status" | "statusChange" | "updatedAt";
+
+/** Source used for workspace row titles. */
+export type SidebarTitleSource = "title" | "branch";
+
+/** Metadata rows that can be enabled in workspace rows. */
+export type SidebarMetaRowId = "branch" | "project" | "host" | "pullRequest" | "checks" | "services" | "labels" | "plugins";
+
+/** Display preferences persisted for the Sidebar projection. */
+export interface SidebarDisplayPreferences {
+  readonly metaRows: Record<SidebarMetaRowId, boolean>;
+  readonly ciStyle: "iconAndText" | "icon" | "none";
+  readonly trailing: "diff" | "timestamp";
+  readonly pluginBadges: boolean;
+}
+
+/** Sidebar filters persisted independently from the transient search query. */
+export interface SidebarFilters {
+  readonly hostIds: readonly string[];
+  readonly projectIds: readonly string[];
+  readonly labels: readonly string[];
+  readonly showBackground: boolean;
+}
+
+/** Default display preferences matching the compact Paseo workspace row. */
+export const DEFAULT_SIDEBAR_DISPLAY_PREFERENCES: SidebarDisplayPreferences = {
+  metaRows: { branch: false, project: false, host: true, pullRequest: true, checks: true, services: true, labels: true, plugins: true },
+  ciStyle: "iconAndText",
+  trailing: "timestamp",
+  pluginBadges: true,
+};
+
+/** Default persisted Sidebar filters. */
+export const DEFAULT_SIDEBAR_FILTERS: SidebarFilters = {
+  hostIds: [],
+  projectIds: [],
+  labels: [],
+  showBackground: false,
+};
 
 /** Configurable Sidebar header slot IDs. */
 export type SidebarHeaderItemId = "search" | "newWorkspace" | "hostFilter" | "sort";
@@ -21,9 +62,16 @@ export interface SidebarSlotItem<Id extends string = string> {
 
 export interface PersistedShellConfig {
   sidebarOpen: boolean;
+  /** Persisted left sidebar width in points, clamped to 200-600. */
+  sidebarWidth: number;
   showHostBadges: boolean;
   hostBadgeModes: Record<string, HostBadgeMode>;
   sortMode: SidebarSortMode;
+  groupMode?: SidebarGroupMode;
+  titleSource?: SidebarTitleSource;
+  displayPreferences?: SidebarDisplayPreferences;
+  filters?: SidebarFilters;
+  manualWorkspaceOrder?: string[];
   headerItems: SidebarSlotItem<SidebarHeaderItemId>[];
   footerItems: SidebarSlotItem<SidebarFooterItemId>[];
   windowBounds?: {
@@ -158,22 +206,35 @@ function timestampMs(iso: string | null | undefined): number {
 }
 
 /**
- * Sorts workspaces by **Last prompt** (`lastUserMessageAt` desc, fallback `updatedAt` desc)
- * or strictly by `updatedAt` desc, with deterministic `workspaceId` tie-breaking.
+ * Sorts workspaces by the persisted Sidebar strategy with deterministic `workspaceId` tie-breaking.
  */
 export function sortWorkspaces<T extends WorkspaceSortable>(
   items: readonly T[],
   mode: SidebarSortMode,
 ): T[] {
   return [...items].sort((a, b) => {
-    const aPrimary =
-      mode === "lastPrompt"
-        ? timestampMs(a.lastUserMessageAt ?? a.updatedAt)
-        : timestampMs(a.updatedAt);
-    const bPrimary =
-      mode === "lastPrompt"
-        ? timestampMs(b.lastUserMessageAt ?? b.updatedAt)
-        : timestampMs(b.updatedAt);
+    const aRecord = a as T & { createdAt?: string | null; status?: string | null; statusChangeAt?: string | null };
+    const bRecord = b as T & { createdAt?: string | null; status?: string | null; statusChangeAt?: string | null };
+    if (mode === "manual") return a.workspaceId.localeCompare(b.workspaceId);
+    const statusRank = (status: string): number => ({ running: 5, waiting: 4, error: 3, pending: 2, done: 1 }[status] ?? 0);
+    const aPrimary = mode === "lastPrompt"
+      ? timestampMs(a.lastUserMessageAt ?? a.updatedAt)
+      : mode === "created"
+        ? timestampMs(aRecord.createdAt ?? a.updatedAt)
+        : mode === "statusChange"
+          ? timestampMs(aRecord.statusChangeAt ?? a.updatedAt)
+          : mode === "status"
+            ? statusRank(aRecord.status ?? "")
+            : timestampMs(a.updatedAt);
+    const bPrimary = mode === "lastPrompt"
+      ? timestampMs(b.lastUserMessageAt ?? b.updatedAt)
+      : mode === "created"
+        ? timestampMs(bRecord.createdAt ?? b.updatedAt)
+        : mode === "statusChange"
+          ? timestampMs(bRecord.statusChangeAt ?? b.updatedAt)
+          : mode === "status"
+            ? statusRank(bRecord.status ?? "")
+            : timestampMs(b.updatedAt);
     if (bPrimary !== aPrimary) return bPrimary - aPrimary;
     const aFallback = timestampMs(a.updatedAt);
     const bFallback = timestampMs(b.updatedAt);
@@ -331,11 +392,20 @@ export function computePaneEdgeInsets(
 // ---------------------------------------------------------------------------
 
 const sidebarOpenSignal = signal(true);
+const sidebarWidthSignal = signal(320);
+const focusModeSignal = signal(false);
+const focusModePreviousSidebarOpenSignal = signal<boolean | null>(null);
 const sidebarSearchSignal = signal("");
 const hostFilterSignal = signal<string | null>(null);
 const showHostBadgesSignal = signal(true);
 const hostBadgeModesSignal = signal<Record<string, HostBadgeMode>>({});
 const sortModeSignal = signal<SidebarSortMode>("lastPrompt");
+const groupModeSignal = signal<SidebarGroupMode>("project");
+const titleSourceSignal = signal<SidebarTitleSource>("title");
+const displayPreferencesSignal = signal<SidebarDisplayPreferences>(DEFAULT_SIDEBAR_DISPLAY_PREFERENCES);
+const sidebarFiltersSignal = signal<SidebarFilters>(DEFAULT_SIDEBAR_FILTERS);
+const manualWorkspaceOrderSignal = signal<string[]>([]);
+const selectedWorkspaceIdsSignal = signal<string[]>([]);
 const headerItemsSignal = signal<SidebarSlotItem<SidebarHeaderItemId>[]>([...DEFAULT_HEADER_ITEMS]);
 const footerItemsSignal = signal<SidebarSlotItem<SidebarFooterItemId>[]>([...DEFAULT_FOOTER_ITEMS]);
 const dockLayoutSignal = signal<DockAreaLayout>(createDefaultDockLayout());
@@ -360,6 +430,37 @@ export function setShellStatusBanner(message: string | null): void {
 
 export function sidebarOpen(): boolean {
   return sidebarOpenSignal();
+}
+
+export function sidebarWidth(): number {
+  return sidebarWidthSignal();
+}
+
+export function setSidebarWidth(width: number): void {
+  const next = Math.max(200, Math.min(600, Math.round(width)));
+  sidebarWidthSignal.set(next);
+  void persistShellConfig();
+}
+
+export function focusMode(): boolean {
+  return focusModeSignal();
+}
+
+export function setFocusMode(enabled: boolean): void {
+  if (enabled === focusModeSignal()) return;
+  if (enabled) {
+    focusModePreviousSidebarOpenSignal.set(sidebarOpenSignal());
+    focusModeSignal.set(true);
+    return;
+  }
+  focusModeSignal.set(false);
+  const previous = focusModePreviousSidebarOpenSignal();
+  if (previous !== null) sidebarOpenSignal.set(previous);
+  focusModePreviousSidebarOpenSignal.set(null);
+}
+
+export function toggleFocusMode(): void {
+  setFocusMode(!focusModeSignal());
 }
 
 export function setSidebarOpen(open: boolean): void {
@@ -389,6 +490,8 @@ export function hostFilter(): string | null {
 
 export function setHostFilter(hostId: string | null): void {
   hostFilterSignal.set(hostId);
+  sidebarFiltersSignal.update((current) => ({ ...current, hostIds: hostId ? [hostId] : [] }));
+  void persistShellConfig();
 }
 
 export function showHostBadges(): boolean {
@@ -421,6 +524,80 @@ export function setSidebarSortMode(mode: SidebarSortMode): void {
   sortModeSignal.set(mode);
   void persistShellConfig();
 }
+
+/** Returns the current Sidebar grouping strategy. */
+export function sidebarGroupMode(): SidebarGroupMode { return groupModeSignal(); }
+
+/** Persists the Sidebar grouping strategy. */
+export function setSidebarGroupMode(mode: SidebarGroupMode): void {
+  groupModeSignal.set(mode);
+  void persistShellConfig();
+}
+
+/** Returns the current workspace title source. */
+export function sidebarTitleSource(): SidebarTitleSource { return titleSourceSignal(); }
+
+/** Persists the workspace title source. */
+export function setSidebarTitleSource(source: SidebarTitleSource): void {
+  titleSourceSignal.set(source);
+  void persistShellConfig();
+}
+
+/** Returns Sidebar metadata and trailing display preferences. */
+export function sidebarDisplayPreferences(): SidebarDisplayPreferences { return displayPreferencesSignal(); }
+
+/** Updates one Sidebar display preference without mutating callers' objects. */
+export function setSidebarDisplayPreferences(patch: Partial<Omit<SidebarDisplayPreferences, "metaRows">> & { metaRows?: Partial<Record<SidebarMetaRowId, boolean>> }): void {
+  displayPreferencesSignal.update((current) => ({
+    ...current,
+    ...patch,
+    metaRows: patch.metaRows ? { ...current.metaRows, ...patch.metaRows } : current.metaRows,
+  }));
+  void persistShellConfig();
+}
+
+/** Returns persisted Host, Project, label, and background filters. */
+export function sidebarFilters(): SidebarFilters { return sidebarFiltersSignal(); }
+
+/** Updates Sidebar filters while preserving unspecified dimensions. */
+export function setSidebarFilters(patch: Partial<SidebarFilters>): void {
+  sidebarFiltersSignal.update((current) => ({ ...current, ...patch }));
+  void persistShellConfig();
+}
+
+/** Returns the explicit manual workspace order. */
+export function manualWorkspaceOrder(): string[] { return manualWorkspaceOrderSignal(); }
+
+/** Persists a manual workspace order, retaining only unique IDs. */
+export function setManualWorkspaceOrder(ids: readonly string[]): void {
+  manualWorkspaceOrderSignal.set([...new Set(ids)]);
+  void persistShellConfig();
+}
+
+/** Moves one workspace in the manual order and persists the result. */
+export function moveWorkspaceManual(workspaceId: string, toIndex: number): void {
+  manualWorkspaceOrderSignal.update((current) => {
+    const next = [...current];
+    const from = next.indexOf(workspaceId);
+    if (from >= 0) next.splice(from, 1);
+    next.splice(Math.max(0, Math.min(toIndex, next.length)), 0, workspaceId);
+    return next;
+  });
+  void persistShellConfig();
+}
+
+/** Returns the IDs selected for Sidebar batch actions. */
+export function selectedWorkspaceIds(): string[] { return selectedWorkspaceIdsSignal(); }
+
+/** Adds or removes one workspace from Sidebar batch selection. */
+export function toggleWorkspaceSelection(workspaceId: string): void {
+  selectedWorkspaceIdsSignal.update((current) => current.includes(workspaceId)
+    ? current.filter((id) => id !== workspaceId)
+    : [...current, workspaceId]);
+}
+
+/** Clears Sidebar batch selection, including Escape cancellation. */
+export function clearWorkspaceSelection(): void { selectedWorkspaceIdsSignal.set([]); }
 
 export function sidebarHeaderItems(): SidebarSlotItem<SidebarHeaderItemId>[] {
   return headerItemsSignal();
@@ -533,9 +710,15 @@ export function bumpPanelCounter(panelId: string): void {
 export function snapshotShellConfig(): PersistedShellConfig {
   return {
     sidebarOpen: sidebarOpenSignal(),
+    sidebarWidth: sidebarWidthSignal(),
     showHostBadges: showHostBadgesSignal(),
     hostBadgeModes: hostBadgeModesSignal(),
     sortMode: sortModeSignal(),
+    groupMode: groupModeSignal(),
+    titleSource: titleSourceSignal(),
+    displayPreferences: displayPreferencesSignal(),
+    filters: sidebarFiltersSignal(),
+    manualWorkspaceOrder: manualWorkspaceOrderSignal(),
     headerItems: headerItemsSignal(),
     footerItems: footerItemsSignal(),
     windowBounds: windowBoundsSignal(),
@@ -555,14 +738,40 @@ export async function hydrateShellConfig(): Promise<void> {
     const raw = await Storage.getItem(SHELL_STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw) as Partial<PersistedShellConfig>;
-    if (typeof parsed.sidebarOpen === "boolean") setSidebarOpen(parsed.sidebarOpen);
+    if (typeof parsed.sidebarOpen === "boolean") {
+      const open = parsed.sidebarOpen;
+      sidebarOpenSignal.set(open);
+      dockLayoutSignal.update((layout) => ({
+        ...layout,
+        left: layout.left ? { ...layout.left, open } : layout.left,
+      }));
+    }
+    if (typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth)) {
+      sidebarWidthSignal.set(Math.max(200, Math.min(600, Math.round(parsed.sidebarWidth))));
+    }
     if (typeof parsed.showHostBadges === "boolean") showHostBadgesSignal.set(parsed.showHostBadges);
     if (parsed.hostBadgeModes && typeof parsed.hostBadgeModes === "object") {
       hostBadgeModesSignal.set(parsed.hostBadgeModes);
     }
-    if (parsed.sortMode === "lastPrompt" || parsed.sortMode === "updatedAt") {
-      sortModeSignal.set(parsed.sortMode);
+    if (["manual", "created", "lastPrompt", "status", "statusChange", "updatedAt"].includes(parsed.sortMode ?? "")) {
+      sortModeSignal.set(parsed.sortMode as SidebarSortMode);
     }
+    if (parsed.groupMode === "project" || parsed.groupMode === "status" || parsed.groupMode === "none") groupModeSignal.set(parsed.groupMode);
+    if (parsed.titleSource === "title" || parsed.titleSource === "branch") titleSourceSignal.set(parsed.titleSource);
+    if (parsed.displayPreferences && typeof parsed.displayPreferences === "object") {
+      const prefs = parsed.displayPreferences as Partial<SidebarDisplayPreferences>;
+      displayPreferencesSignal.set({
+        ...DEFAULT_SIDEBAR_DISPLAY_PREFERENCES,
+        ...prefs,
+        metaRows: { ...DEFAULT_SIDEBAR_DISPLAY_PREFERENCES.metaRows, ...(prefs.metaRows ?? {}) },
+      });
+    }
+    if (parsed.filters && typeof parsed.filters === "object") {
+      const hydratedFilters = { ...DEFAULT_SIDEBAR_FILTERS, ...(parsed.filters as Partial<SidebarFilters>) };
+      sidebarFiltersSignal.set(hydratedFilters);
+      hostFilterSignal.set(hydratedFilters.hostIds[0] ?? null);
+    }
+    if (Array.isArray(parsed.manualWorkspaceOrder)) manualWorkspaceOrderSignal.set([...new Set(parsed.manualWorkspaceOrder.filter((id): id is string => typeof id === "string"))]);
     if (Array.isArray(parsed.headerItems) && parsed.headerItems.length > 0) {
       headerItemsSignal.set(parsed.headerItems);
     }
@@ -580,11 +789,20 @@ export async function hydrateShellConfig(): Promise<void> {
 /** Resets shell UI signals back to clean defaults (useful for isolated tests). */
 export function resetShellStore(): void {
   sidebarOpenSignal.set(true);
+  sidebarWidthSignal.set(320);
+  focusModeSignal.set(false);
+  focusModePreviousSidebarOpenSignal.set(null);
   sidebarSearchSignal.set("");
   hostFilterSignal.set(null);
   showHostBadgesSignal.set(true);
   hostBadgeModesSignal.set({});
   sortModeSignal.set("lastPrompt");
+  groupModeSignal.set("project");
+  titleSourceSignal.set("title");
+  displayPreferencesSignal.set(DEFAULT_SIDEBAR_DISPLAY_PREFERENCES);
+  sidebarFiltersSignal.set(DEFAULT_SIDEBAR_FILTERS);
+  manualWorkspaceOrderSignal.set([]);
+  selectedWorkspaceIdsSignal.set([]);
   headerItemsSignal.set([...DEFAULT_HEADER_ITEMS]);
   footerItemsSignal.set([...DEFAULT_FOOTER_ITEMS]);
   dockLayoutSignal.set(createDefaultDockLayout());

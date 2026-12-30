@@ -122,7 +122,7 @@ export function Button(props: ButtonProps): JSX.Element {
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
   const gapClass = () => (size() === "sm" ? "gap-1" : "gap-1.5");
   const baseClass = () =>
-    `flex-row items-center justify-center rounded-(--radius) focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${controlPaddingXClass(size())} ${gapClass()} ${resolveVariantClass(variant(), Boolean(props.selected))} ${props.class ?? ""}`;
+    `flex-row items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${controlPaddingXClass(size())} ${gapClass()} ${resolveVariantClass(variant(), Boolean(props.selected))} ${props.class ?? ""}`;
 
   return (
     <BaseButton

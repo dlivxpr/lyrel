@@ -1,4 +1,5 @@
-import { keymap as appKeymap, platform, signal } from "nsh";
+import { effect, keymap as appKeymap, platform, signal, type KeyBindingOptions } from "nsh";
+import { shortcutIdentity, shortcutOverride, shortcutStrokes } from "../store/shortcuts_store";
 import type { MenuItem as NativeMenuItem } from "nsh/desktop";
 import { evaluateWhen, OverlayStack, type ContextMap, type OverlayEntry } from "./context";
 
@@ -15,6 +16,8 @@ export interface CommandDefinition {
   readonly keywords?: () => readonly string[];
   /** Cross-platform shortcut using `mod` as primary modifier (e.g. `"mod+k"`). */
   readonly shortcut?: string;
+  /** A native focus rule in addition to the application context predicate. */
+  readonly keyOptions?: Pick<KeyBindingOptions, "when" | "repeat" | "overFocused" | "forFocus">;
   /** Optional context predicate evaluated for shortcut activation (e.g. `"!overlay && !terminal && !browser_guest"`). */
   readonly when?: string;
   /** Optional disabled predicate checked on every trigger source. */
@@ -55,6 +58,8 @@ export interface CommandExecutionRecord {
  */
 export function formatShortcutLabel(shortcut?: string): string | undefined {
   if (!shortcut) return undefined;
+  const strokes = shortcutStrokes(shortcut);
+  if (strokes.length > 1) return strokes.map(formatShortcutLabel).join("  ");
   try {
     return appKeymap.label(shortcut);
   } catch {
@@ -92,8 +97,10 @@ export class CommandBus {
   private readonly overlayStack = new OverlayStack();
   private readonly history: CommandExecutionRecord[] = [];
   private keymapRefCount = 0;
-  private keymapStops: Array<() => void> = [];
-  private boundShortcuts = new Set<string>();
+  private keymapUpdate = 0;
+  private readonly boundShortcuts = new Map<string, { signature: string; stop: () => void }>();
+  private readonly chordPrefix = signal("");
+  private chordTimeout: ReturnType<typeof setTimeout> | undefined;
   private onBlocked?: (record: CommandExecutionRecord, when?: string) => void;
 
   /** Reactive revision counter bumped on command register/unregister. */
@@ -115,7 +122,7 @@ export class CommandBus {
   }
 
   setContextFlag(flag: string, active: boolean): void {
-    this.contextSignal.update((prev) => ({ ...prev, [flag]: active }));
+    this.contextSignal.update((prev) => Boolean(prev[flag]) === active ? prev : { ...prev, [flag]: active });
   }
 
   /** Pushes an overlay onto the Escape-priority stack and marks `overlay: true`. */
@@ -130,6 +137,11 @@ export class CommandBus {
 
   /** Closes the top overlay and restores focus; returns `true` if one was dismissed. */
   handleEscape(): boolean {
+    const onEscape = this.overlayStack.top()?.onEscape;
+    if (onEscape) {
+      onEscape();
+      return true;
+    }
     const dismissed = this.overlayStack.dismissTop();
     if (dismissed) {
       this.contextSignal.update((prev) => ({ ...prev, overlay: this.overlayStack.hasOverlay }));
@@ -176,6 +188,10 @@ export class CommandBus {
 
   listCommands(): CommandDefinition[] {
     return Array.from(this.commands.values());
+  }
+
+  effectiveShortcut(def: CommandDefinition): string | undefined {
+    return (shortcutOverride(def.id) ?? def.shortcut) || undefined;
   }
 
   recentExecutions(): readonly CommandExecutionRecord[] {
@@ -252,7 +268,7 @@ export class CommandBus {
         id: def.id,
         label,
         group,
-        shortcutLabel: formatShortcutLabel(def.shortcut),
+        shortcutLabel: formatShortcutLabel(this.effectiveShortcut(def)),
         disabled: Boolean(def.disabled?.()),
         checked: def.checked?.(),
         keywords,
@@ -275,67 +291,84 @@ export class CommandBus {
     return results;
   }
 
-  private dispatchShortcut(keystroke: string): void {
-    const defs = Array.from(this.commands.values()).filter(
-      (c) => c.shortcut?.toLowerCase() === keystroke,
-    );
-    // Run the newest registered matching command whose predicate holds.
-    for (let i = defs.length - 1; i >= 0; i--) {
-      const candidate = defs[i];
-      if (!candidate.disabled?.() && evaluateWhen(candidate.when, this.context())) {
-        void this.execute(candidate.id, "shortcut");
-        return;
+  private resetChord(): void {
+    clearTimeout(this.chordTimeout);
+    this.chordTimeout = undefined;
+    if (this.chordPrefix()) this.chordPrefix.set("");
+  }
+
+  private syncKeymap(): void {
+    this.revision();
+    const context = this.context();
+    const prefix = this.chordPrefix();
+    const prefixLength = shortcutStrokes(prefix).length;
+    const candidates = new Map<string, { sequence: string; def?: CommandDefinition }>();
+    for (const def of this.commands.values()) {
+      const shortcut = this.effectiveShortcut(def);
+      if (!shortcut || !evaluateWhen(def.when, context) || def.disabled?.()) continue;
+      const sequence = shortcutIdentity(shortcut);
+      if (!sequence || (prefix && !sequence.startsWith(`${prefix} `))) continue;
+      const stroke = shortcutStrokes(sequence)[prefixLength];
+      if (stroke) candidates.set(stroke, { sequence, def });
+    }
+    if (this.overlayStack.hasOverlay || prefix) candidates.set("escape", { sequence: "escape" });
+    // Native bindings are app-owned, not owned by whichever pane's reactive effect
+    // collected the candidates. Reconcile off that effect's cleanup scope.
+    const update = ++this.keymapUpdate;
+    queueMicrotask(() => {
+      if (update === this.keymapUpdate && this.keymapRefCount) this.applyKeymap(prefix, candidates);
+    });
+  }
+
+  private applyKeymap(prefix: string, candidates: ReadonlyMap<string, { sequence: string; def?: CommandDefinition }>): void {
+    for (const [stroke, binding] of this.boundShortcuts) {
+      if (!candidates.has(stroke)) {
+        binding.stop();
+        this.boundShortcuts.delete(stroke);
       }
     }
-    // Record the blocked attempt for observability.
-    const first = defs[0];
-    if (first) {
-      void this.execute(first.id, "shortcut");
+    for (const [stroke, { sequence, def }] of candidates) {
+      const signature = JSON.stringify([prefix, sequence, def?.id, def?.keyOptions]);
+      const previous = this.boundShortcuts.get(stroke);
+      if (previous?.signature === signature) continue;
+      previous?.stop();
+      const stop = appKeymap.bind(stroke, () => {
+        if (stroke === "escape" && this.chordPrefix()) {
+          this.resetChord();
+          return;
+        }
+        if (stroke === "escape" && this.handleEscape()) return;
+        if (!def || !this.canExecute(def.id, "shortcut")) return;
+        const nextPrefix = prefix ? `${prefix} ${stroke}` : stroke;
+        if (nextPrefix !== sequence) {
+          this.resetChord();
+          this.chordPrefix.set(nextPrefix);
+          this.chordTimeout = setTimeout(() => this.resetChord(), 1000);
+        } else {
+          this.resetChord();
+          void this.execute(def.id, "shortcut");
+        }
+      }, { scope: "app", ...(stroke === "escape" ? { when: "always" as const, overFocused: true } : def?.keyOptions) });
+      this.boundShortcuts.set(stroke, { signature, stop });
     }
   }
 
-  /**
-   * Ref-counted single-active-binding helper wiring `Escape` (overlay close priority,
-   * falling through to registered `escape` commands such as agent interrupt when no
-   * overlay is open) and every registered command's cross-platform `shortcut`.
-   * Calling `bindKeymap()` from multiple mounted panes will never duplicate global listeners.
-   */
+  /** Reconciles only changed native bindings as context, registration or user bindings change. */
   bindKeymap(): () => void {
     this.keymapRefCount += 1;
-
-    if (!this.boundShortcuts.has("escape")) {
-      this.boundShortcuts.add("escape");
-      this.keymapStops.push(
-        appKeymap.bind("escape", () => {
-          if (this.handleEscape()) return;
-          this.dispatchShortcut("escape");
-        }),
-      );
-    }
-
-    for (const def of this.commands.values()) {
-      if (!def.shortcut) continue;
-      const keystroke = def.shortcut.toLowerCase();
-      if (this.boundShortcuts.has(keystroke)) continue;
-      this.boundShortcuts.add(keystroke);
-      this.keymapStops.push(
-        appKeymap.bind(keystroke, () => {
-          this.dispatchShortcut(keystroke);
-        }),
-      );
-    }
-
     let released = false;
+    effect(() => {
+      if (!released) this.syncKeymap();
+    });
     return () => {
       if (released) return;
       released = true;
-      this.keymapRefCount = Math.max(0, this.keymapRefCount - 1);
-      if (this.keymapRefCount === 0) {
-        const stops = this.keymapStops;
-        this.keymapStops = [];
-        this.boundShortcuts.clear();
-        for (const stop of stops) stop();
-      }
+      this.keymapRefCount -= 1;
+      if (this.keymapRefCount !== 0) return;
+      this.keymapUpdate += 1;
+      this.resetChord();
+      for (const { stop } of this.boundShortcuts.values()) stop();
+      this.boundShortcuts.clear();
     };
   }
 
@@ -344,9 +377,10 @@ export class CommandBus {
     const def = this.commands.get(id);
     if (!def) return null;
     const isChecked = def.checked ? def.checked() : undefined;
+    const shortcut = this.effectiveShortcut(def);
     return {
       label: override?.label ?? def.label(),
-      shortcut: def.shortcut,
+      shortcut: !def.keyOptions && shortcut && shortcutStrokes(shortcut).length === 1 ? shortcut : undefined,
       disabled: override?.disabled ?? Boolean(def.disabled?.()),
       checked: isChecked,
       onSelect: () => {

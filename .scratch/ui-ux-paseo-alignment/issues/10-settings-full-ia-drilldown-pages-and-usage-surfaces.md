@@ -1,6 +1,6 @@
 # 10: Settings（本机 8 项 + 主机 12 项）全量 IA 重构与 Usage 3 表面对齐
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -63,3 +63,11 @@
 
 - `nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机逐页对照 `16`、`18`、`19a`、`20a`、`20b`、`21a`、`21b`、`22`、`22b`、`23a`、`23b`、`24`、`25a`、`25b`、`25c`、`25d` 截取 Light/Dark 截图核验。
+
+## Comments
+
+- 已集成 `12350eb23d` 与集成类型修复 `d06e673677`：Settings App/Host IA 投影、720/1280 响应式 list/detail/back 规则、快捷键 Reset all、Usage Host/source/display/sidebar 选项与 usagePace helper。
+- 集成后已运行：`nsh check` 通过；`nsh test src/pages/settings_projection.test.ts src/usage/options.test.ts src/usage/usage_surface.test.tsx --offline` 通过，12/12；`git diff --check` 通过。
+- Provider OAuth、完整 Host/Provider/Project 详情页和 Windows Light/Dark 视觉签收仍未实现或未验证；保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

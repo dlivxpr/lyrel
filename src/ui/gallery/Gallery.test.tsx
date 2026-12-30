@@ -12,8 +12,17 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
 
   await app.waitFor("UI Gallery");
   expect(app.texts()).toContain("Desktop");
-  expect(app.texts()).toContain("24 / 28 / 32 pt");
+  expect(app.texts()).toContain("28 / 32 / 36 pt");
   expect(app.texts()).toContain("14–16 pt");
+  await app.waitFor("Paseo v0.23 primitives");
+  await app.press("id:gallery-segment-track-advanced");
+  expect(app.accessibility("id:gallery-segment-track-advanced")?.pressed).toBe("true");
+  await app.press("label:Move first down");
+  await app.waitUntil(() => app.texts().indexOf("Second item") < app.texts().indexOf("First item"));
+  await app.press("role:button[Open adaptive modal]");
+  await app.waitFor("Adaptive modal");
+  await app.press("role:button[Done]");
+  await app.waitFor("Paseo v0.23 primitives");
   expect(app.texts()).toContain("28–36 pt");
   expect(app.texts()).toContain("12 pt");
   expect(app.texts()).toContain("14 lines changed");
@@ -103,7 +112,7 @@ test("Desktop Linux gallery renders compact pointer density and 12 pt fading edg
 
   await app.waitFor("UI Gallery");
   expect(app.texts()).toContain("Desktop");
-  expect(app.texts()).toContain("24 / 28 / 32 pt");
+  expect(app.texts()).toContain("28 / 32 / 36 pt");
   expect(app.texts()).toContain("12 pt");
 });
 

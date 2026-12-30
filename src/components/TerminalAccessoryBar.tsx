@@ -1,4 +1,4 @@
-import { platform, reduceMotion, Text, View, type JSX } from "nsh";
+import { platform, reduceMotion, Text, View, windowSize, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { InputAccessoryView } from "nsh/mobile";
 import {
@@ -10,6 +10,8 @@ import {
 } from "../ui";
 import {
   encodeAccessoryKey,
+  resolveAccessoryBarLayout,
+  type AccessoryBarLayout,
   type AccessoryKeyName,
 } from "./terminal_utils";
 
@@ -19,6 +21,10 @@ export const TERMINAL_INPUT_ACCESSORY_ID = "lyrel-terminal-input-accessory";
 export interface TerminalAccessoryBarProps {
   /** Whether sticky `Ctrl` modifier is currently latched. */
   ctrlActive: boolean;
+  /** Whether sticky `Alt` modifier is currently latched. */
+  altActive: boolean;
+  /** Whether sticky `Shift` modifier is currently latched. */
+  shiftActive: boolean;
   /** Disables buttons while no active terminal is connected. */
   disabled?: boolean;
   /** Optional override for headless/mobile-web preview testing. */
@@ -27,8 +33,16 @@ export interface TerminalAccessoryBarProps {
   onSendBytes: (data: string) => void;
   /** Called when the sticky `Ctrl` modifier toggle is pressed. */
   onToggleCtrl: () => void;
+  /** Called when the sticky `Alt` modifier toggle is pressed. */
+  onToggleAlt: () => void;
+  /** Called when the sticky `Shift` modifier toggle is pressed. */
+  onToggleShift: () => void;
   /** Called when the user taps `Paste`. */
   onPaste: () => void;
+  /** Copies the current terminal selection/output using the native clipboard. */
+  onCopySelection?: () => void;
+  /** Refocuses the terminal so the platform software keyboard can be shown. */
+  onToggleKeyboard: () => void;
   /**
    * Called strictly AFTER every synthetic key dispatch so soft keyboard
    * composition buffers (`terminalRef.clearInput()`) never duplicate text.
@@ -38,6 +52,7 @@ export interface TerminalAccessoryBarProps {
 
 function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
   const minTarget = () => currentDensity().minTouchTarget;
+  const layout = () => resolveAccessoryBarLayout(windowSize().width);
   const barStyle = () => ({
     minHeight: minTarget() + 4,
     transitionDuration: reduceMotion() ? motionReducedDuration.fast : motionDuration.fast,
@@ -49,140 +64,65 @@ function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
     props.onClearInput();
   };
 
-  const keys: readonly {
-    key: AccessoryKeyName;
-    testID: string;
-    label: () => string;
-    a11y: () => string;
-  }[] = [
-    {
-      key: "esc",
-      testID: "terminal-acc-esc",
-      label: () => t("terminal.accessory.esc"),
-      a11y: () => t("terminal.accessory.esc"),
-    },
-    {
-      key: "tab",
-      testID: "terminal-acc-tab",
-      label: () => t("terminal.accessory.tab"),
-      a11y: () => t("terminal.accessory.tab"),
-    },
-    {
-      key: "left",
-      testID: "terminal-acc-left",
-      label: () => "←",
-      a11y: () => t("terminal.accessory.left"),
-    },
-    {
-      key: "up",
-      testID: "terminal-acc-up",
-      label: () => "↑",
-      a11y: () => t("terminal.accessory.up"),
-    },
-    {
-      key: "down",
-      testID: "terminal-acc-down",
-      label: () => "↓",
-      a11y: () => t("terminal.accessory.down"),
-    },
-    {
-      key: "right",
-      testID: "terminal-acc-right",
-      label: () => "→",
-      a11y: () => t("terminal.accessory.right"),
-    },
+  type Control = AccessoryKeyName | "ctrl" | "alt" | "shift" | "paste" | "copy" | "keyboard";
+  const controls: readonly Control[] = [
+    "esc", "tab", "ctrl", "alt", "shift", "enter", "left", "up", "down", "right", "paste", "copy", "keyboard",
   ];
+  const rows = (): readonly (readonly Control[])[] => {
+    const mode: AccessoryBarLayout = layout();
+    if (mode === "wide") return [controls];
+    if (mode === "standard") return [controls.slice(0, 7), controls.slice(7)];
+    return [controls.slice(0, 3), controls.slice(3, 6), controls.slice(6, 9), controls.slice(9)];
+  };
 
-  return (
-    <View
-      testID="terminal-accessory-bar"
-      accessibilityLabel={t("terminal.accessory.barLabel")}
-      class="flex-row flex-wrap items-center gap-1.5 border-t border-border bg-card px-2 py-1"
-      style={barStyle()}
-    >
+  const renderControl = (control: Control): JSX.Element => {
+    const modifier = (name: "ctrl" | "alt" | "shift", active: boolean, onToggle: () => void) => (
       <Button
-        testID={keys[0].testID}
-        variant="outline"
+        testID={`terminal-acc-${name}`}
+        variant={active ? "primary" : "outline"}
         size="md"
+        selected={active}
         disabled={props.disabled}
-        accessibilityLabel={keys[0].a11y()}
-        class="min-w-11"
-        onPress={() => dispatchKey("esc")}
-      >
-        <Text class="font-mono text-xs font-medium text-foreground">{keys[0].label()}</Text>
-      </Button>
-
-      <Button
-        testID={keys[1].testID}
-        variant="outline"
-        size="md"
-        disabled={props.disabled}
-        accessibilityLabel={keys[1].a11y()}
-        class="min-w-11"
-        onPress={() => dispatchKey("tab")}
-      >
-        <Text class="font-mono text-xs font-medium text-foreground">{keys[1].label()}</Text>
-      </Button>
-
-      <Button
-        testID="terminal-acc-ctrl"
-        variant={props.ctrlActive ? "primary" : "outline"}
-        size="md"
-        selected={props.ctrlActive}
-        disabled={props.disabled}
-        accessibilityLabel={t("terminal.accessory.ctrl")}
+        accessibilityLabel={t(`terminal.accessory.${name}`)}
         class="min-w-11"
         onPress={() => {
           if (props.disabled) return;
-          props.onToggleCtrl();
+          onToggle();
           props.onClearInput();
         }}
       >
-        <Text
-          class={
-            props.ctrlActive
-              ? "font-mono text-xs font-semibold text-primary-foreground"
-              : "font-mono text-xs font-medium text-foreground"
-          }
-        >
-          {t("terminal.accessory.ctrl")}
+        <Text class={active ? "font-mono text-xs font-semibold text-primary-foreground" : "font-mono text-xs font-medium text-foreground"}>
+          {t(`terminal.accessory.${name}`)}
         </Text>
       </Button>
-
-      {keys.slice(2).map((item) => (
-        <Button
-          testID={item.testID}
-          variant="outline"
-          size="md"
-          disabled={props.disabled}
-          accessibilityLabel={item.a11y()}
-          class="min-w-11"
-          onPress={() => dispatchKey(item.key)}
-        >
-          <Text class="font-mono text-sm font-medium text-foreground">{item.label()}</Text>
+    );
+    if (control === "ctrl") return modifier("ctrl", props.ctrlActive, props.onToggleCtrl);
+    if (control === "alt") return modifier("alt", props.altActive, props.onToggleAlt);
+    if (control === "shift") return modifier("shift", props.shiftActive, props.onToggleShift);
+    if (control === "paste") {
+      return (
+        <Button testID="terminal-acc-paste" variant="secondary" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.paste")} class="min-w-11" onPress={() => { if (props.disabled) return; props.onPaste(); props.onClearInput(); }}>
+          <View class="flex-row items-center gap-1"><Icon name="copy" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.paste")}</Text></View>
         </Button>
-      ))}
+      );
+    }
+    if (control === "copy") {
+      return (
+        <Button testID="terminal-acc-copy" variant="secondary" size="md" disabled={props.disabled || !props.onCopySelection} accessibilityLabel={t("terminal.accessory.copy")} class="min-w-11" onPress={() => props.onCopySelection?.()}>
+          <View class="flex-row items-center gap-1"><Icon name="copy" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.copy")}</Text></View>
+        </Button>
+      );
+    }
+    if (control === "keyboard") {
+      return <Button testID="terminal-acc-keyboard" variant="ghost" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.keyboard")} class="min-w-11" onPress={() => props.onToggleKeyboard()}><Icon name="keyboard" size="sm" tone="foreground" /></Button>;
+    }
+    const label: Record<AccessoryKeyName, string> = { esc: t("terminal.accessory.esc"), tab: t("terminal.accessory.tab"), enter: t("terminal.accessory.enter"), left: "←", up: "↑", down: "↓", right: "→" };
+    return <Button testID={`terminal-acc-${control}`} variant="outline" size="md" disabled={props.disabled} accessibilityLabel={control === "left" || control === "right" || control === "up" || control === "down" ? t(`terminal.accessory.${control}`) : label[control]} class="min-w-11" onPress={() => dispatchKey(control)}><Text class="font-mono text-xs font-medium text-foreground">{label[control]}</Text></Button>;
+  };
 
-      <Button
-        testID="terminal-acc-paste"
-        variant="secondary"
-        size="md"
-        disabled={props.disabled}
-        accessibilityLabel={t("terminal.accessory.paste")}
-        class="min-w-11"
-        onPress={() => {
-          if (props.disabled) return;
-          props.onPaste();
-          props.onClearInput();
-        }}
-      >
-        <View class="flex-row items-center gap-1">
-          <Icon name="copy" size="sm" tone="secondary-foreground" />
-          <Text class="text-xs font-medium text-secondary-foreground">
-            {t("terminal.accessory.paste")}
-          </Text>
-        </View>
-      </Button>
+  return (
+    <View testID="terminal-accessory-bar" accessibilityLabel={t("terminal.accessory.barLabel")} class="flex-col items-stretch gap-1.5 border-t border-border bg-card px-2 py-1" style={barStyle()}>
+      {rows().map((row, rowIndex) => <View testID={`terminal-acc-row-${rowIndex + 1}`} class="flex-row flex-nowrap items-center justify-center gap-1.5">{row.map(renderControl)}</View>)}
     </View>
   );
 }

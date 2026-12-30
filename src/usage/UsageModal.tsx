@@ -10,7 +10,11 @@ import {
   Dialog,
   Empty,
   Icon,
+  IconButton,
+  Popover,
   ProviderIcon,
+  Select,
+  Switch,
   QuotaBarChart,
   QuotaGauge,
   Separator,
@@ -26,18 +30,30 @@ import {
   extractReportMetrics,
   formatAmount,
   formatDeferredRetryLabel,
+  formatDisplayPct,
   formatResetLabel,
   formatUsageSourceName,
   resolveUsedPct,
   resolveUsageStatusTone,
 } from "./format";
 import {
+  projectUsageReports,
+  resolveUsageHostId,
+  usageSourceOptions,
+  type UsageDisplayMode,
+} from "./options";
+import {
   closeUsageModal,
   isReportPinned,
+  openUsageModal,
   pinnedReportIds,
+  setUsageDisplayMode,
+  setUsageSidebarVisible,
   syncHostUsage,
   togglePinnedReportId,
+  usageDisplayMode,
   usageError,
+  usageSidebarVisible,
   usageLoading,
   usageModalHostId,
   usageModalOpen,
@@ -75,6 +91,7 @@ export interface UsageModalProps {
 function buildQuotaBarItems(
   report: UsageReportEntryDto,
   nowMs: number,
+  mode: UsageDisplayMode = "used",
 ): QuotaBarItem[] {
   const metrics = extractReportMetrics(report);
   return metrics.windows.map((w) => {
@@ -91,7 +108,7 @@ function buildQuotaBarItems(
       label: w.shortLabel ?? w.label,
       used: Math.round(used),
       limit: 100,
-      valueLabel: `${Math.round(used)}%`,
+      valueLabel: formatDisplayPct(w, mode) ?? `${Math.round(used)}%`,
       detail: reset ? t("usage.modal.resetsIn", { time: reset }) : undefined,
       tone,
     };
@@ -253,11 +270,17 @@ function renderStatusBanner(
  */
 export function UsageModal(props: UsageModalProps): JSX.Element {
   const localRefreshing = signal(false);
+  const optionsOpen = signal(false);
+  const selectedHostId = signal<string | null>(usageModalHostId());
+  const selectedSourceIds = signal<readonly string[] | null>(null);
+  const localDisplayMode = signal<UsageDisplayMode>(usageDisplayMode());
   let popOverlay: (() => void) | null = null;
 
   const isOpen = () => props.open ?? usageModalOpen();
   const isEnabled = () => props.enabled ?? usageSetting().enabled;
   const list = () => props.reports ?? usageReports();
+  const projectedList = () => projectUsageReports(list(), { visibleSourceIds: selectedSourceIds() });
+  const sourceOptions = () => usageSourceOptions(list(), selectedSourceIds());
   const isLoading = () => (props.loading ?? usageLoading()) || localRefreshing();
   const topError = () => props.error ?? usageError();
   const nowMs = () => props.nowMs ?? Date.now();
@@ -296,6 +319,26 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   });
 
   cleanup(() => detachOverlay());
+
+  const toggleSource = (sourceId: string) => {
+    const all = sourceOptions().map((source) => source.id);
+    const current = selectedSourceIds() ?? all;
+    const next = current.includes(sourceId)
+      ? current.filter((id) => id !== sourceId)
+      : [...current, sourceId];
+    selectedSourceIds.set(next);
+  };
+
+  const handleHostChange = async (hostId: string) => {
+    selectedHostId.set(hostId);
+    openUsageModal(hostId);
+    const { client, dispose } = createHostUsageClient(hostId);
+    try {
+      await syncHostUsage(client, { hostId });
+    } finally {
+      dispose();
+    }
+  };
 
   const handleRefresh = async () => {
     if (localRefreshing()) return;
@@ -345,6 +388,78 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
         >
           {isLoading() ? t("usage.modal.refreshing") : t("usage.modal.refresh")}
         </Button>
+        <Popover
+          testID="usage-modal-options"
+          placement="bottom"
+          align="end"
+          open={optionsOpen()}
+          onOpenChange={({ open }) => optionsOpen.set(open)}
+          trigger={
+            <IconButton
+              testID="usage-modal-options-btn"
+              icon="settings"
+              size="sm"
+              variant="ghost"
+              accessibilityLabel={t("usage.modal.options")}
+              hasPopup
+              expanded={optionsOpen()}
+              onPress={() => optionsOpen.set(!optionsOpen())}
+            />
+          }
+        >
+          <View class="w-64 gap-3">
+            <Text class="text-sm font-semibold text-foreground">{t("usage.modal.options")}</Text>
+            {hostsMirror().length > 0 ? (
+              <Select
+                size="sm"
+                value={resolveUsageHostId(selectedHostId(), hostsMirror())}
+                accessibilityLabel={t("usage.modal.hostOption")}
+                items={hostsMirror().map((host) => ({ value: host.hostId, title: host.label }))}
+                onChange={({ value }) => {
+                  if (value) void handleHostChange(value);
+                }}
+              />
+            ) : null}
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">{t("usage.modal.sourcesOption")}</Text>
+              {sourceOptions().map((source) => (
+                <Button
+                  testID={`usage-source-option-${source.id}`}
+                  variant={source.visible ? "secondary" : "ghost"}
+                  size="sm"
+                  class="justify-start"
+                  selected={source.visible}
+                  onPress={() => toggleSource(source.id)}
+                >
+                  {source.visible ? <Icon name="check" size="sm" tone="foreground" /> : null}{source.label}
+                </Button>
+              ))}
+            </View>
+            <View class="gap-1">
+              <Text class="text-xs font-medium text-muted-foreground">{t("usage.modal.displayOption")}</Text>
+              <View class="flex-row gap-1">
+                {(["used", "remaining"] as UsageDisplayMode[]).map((mode) => (
+                  <Button
+                    variant={localDisplayMode() === mode ? "secondary" : "ghost"}
+                    size="sm"
+                    selected={localDisplayMode() === mode}
+                    onPress={() => {
+                      localDisplayMode.set(mode);
+                      setUsageDisplayMode(mode);
+                    }}
+                  >
+                    {t(`usage.modal.${mode}Option` as Parameters<typeof t>[0])}
+                  </Button>
+                ))}
+              </View>
+            </View>
+            <Switch
+              checked={usageSidebarVisible()}
+              accessibilityLabel={t("usage.modal.sidebarOption")}
+              onChange={({ checked }) => setUsageSidebarVisible(checked)}
+            />
+          </View>
+        </Popover>
         <Button
           testID="usage-modal-close-btn"
           variant="ghost"
@@ -366,11 +481,11 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
         isSheet
           ? undefined
           : {
-              maxHeight: Math.max(
-                320,
-                Math.min(620, Math.round(windowSize().height * 0.72)),
-              ),
-            }
+            maxHeight: Math.max(
+              320,
+              Math.min(620, Math.round(windowSize().height * 0.72)),
+            ),
+          }
       }
       contentClass="gap-4 p-4"
     >
@@ -387,7 +502,7 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
         }
 
         const err = topError();
-        const reports = list();
+        const reports = projectedList();
 
         return (
           <View class="gap-4">
@@ -451,7 +566,7 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
                     void pinnedReportIds();
                     return isReportPinned(report.id);
                   };
-                  const barItems = buildQuotaBarItems(report, nowMs());
+                  const barItems = buildQuotaBarItems(report, nowMs(), localDisplayMode());
                   const primaryWindow =
                     metrics.windows.find((w) => w.summary) ??
                     metrics.windows[0] ??
@@ -562,12 +677,12 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
                               subtitle={
                                 formatResetLabel(primaryWindow.resetsAt, nowMs())
                                   ? t("usage.modal.resetsIn", {
-                                      time:
-                                        formatResetLabel(
-                                          primaryWindow.resetsAt,
-                                          nowMs(),
-                                        ) ?? "",
-                                    })
+                                    time:
+                                      formatResetLabel(
+                                        primaryWindow.resetsAt,
+                                        nowMs(),
+                                      ) ?? "",
+                                  })
                                   : undefined
                               }
                               reducedMotion={props.reducedMotion}
@@ -605,18 +720,18 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
                                     <Badge
                                       variant={
                                         resolveUsageStatusTone(w.tone, usedPct) ===
-                                        "destructive"
+                                          "destructive"
                                           ? "destructive"
                                           : resolveUsageStatusTone(
-                                                w.tone,
-                                                usedPct,
-                                              ) === "warning"
+                                            w.tone,
+                                            usedPct,
+                                          ) === "warning"
                                             ? "warning"
                                             : "outline"
                                       }
                                       size="sm"
                                     >
-                                      {`${Math.round(usedPct)}%`}
+                                      {formatDisplayPct(w, localDisplayMode()) ?? `${Math.round(usedPct)}%`}
                                     </Badge>
                                   ) : null}
                                 </View>

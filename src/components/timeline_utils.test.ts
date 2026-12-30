@@ -5,6 +5,7 @@ import {
   buildTurnSummaries,
   computeAnchorAfterPrepend,
   extractPlainTextFromRichDoc,
+  getBottomAnchorState,
   formatWorkspaceLinkTarget,
   groupTimelineItems,
   isMultiAllowPermission,
@@ -110,6 +111,18 @@ test("computeAnchorAfterPrepend preserves visible row index and offset", () => {
     index: 11,
     viewOffset: -12,
   });
+});
+
+test("getBottomAnchorState distinguishes sticky and detached reading positions", () => {
+  expect(getBottomAnchorState({ offsetY: 900, contentHeight: 1200, viewportHeight: 300 })).toBe(
+    "sticky-bottom",
+  );
+  expect(getBottomAnchorState({ offsetY: 700, contentHeight: 1200, viewportHeight: 300 })).toBe(
+    "detached",
+  );
+  expect(getBottomAnchorState({ offsetY: 0, contentHeight: 200, viewportHeight: 400 })).toBe(
+    "sticky-bottom",
+  );
 });
 
 function makeToolItem(

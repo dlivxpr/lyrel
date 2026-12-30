@@ -28,8 +28,8 @@ test("Button and IconButton handle presses, selected/loading/disabled states, an
   await app.waitFor("Icon clicks: 1");
 
   const iconLayout = app.layout("id:icon-btn-settings");
-  expect(iconLayout?.width).toBe(28);
-  expect(iconLayout?.height).toBe(28);
+  expect(iconLayout?.width).toBe(32);
+  expect(iconLayout?.height).toBe(32);
   expect(app.texts()).toContain("Press count: 1");
 });
 

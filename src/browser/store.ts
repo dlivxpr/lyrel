@@ -1,6 +1,11 @@
 import { batch, signal } from "nsh";
 import type { BrowserProfileDto, BrowserProxyStatusDto } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
+import {
+  DEFAULT_BROWSER_VIEWPORT_ID,
+  normalizeBrowserViewportId,
+  type BrowserViewportPresetId,
+} from "./viewport";
 import type { BrowserClient } from "./api";
 
 /** Transient UI state for one open browser Tab. Rust owns profiles, proxies, and WebView lifecycle. */
@@ -10,6 +15,7 @@ export interface BrowserTabState {
   workspaceId: string;
   route: string;
   profileId: string;
+  viewportId: BrowserViewportPresetId;
   url: string;
   urlDraft: string;
   ready: boolean;
@@ -46,6 +52,7 @@ export function ensureBrowserTab(init: {
   workspaceId: string;
   route: string;
   profileId?: string;
+  viewportId?: string;
   url?: string;
 }): BrowserTabState {
   const existing = tabsSignal()[init.tabId];
@@ -57,6 +64,7 @@ export function ensureBrowserTab(init: {
     workspaceId: init.workspaceId,
     route: init.route,
     profileId: init.profileId?.trim() || "default",
+    viewportId: normalizeBrowserViewportId(init.viewportId ?? DEFAULT_BROWSER_VIEWPORT_ID),
     url: initialUrl,
     urlDraft: initialUrl,
     ready: false,
@@ -95,6 +103,11 @@ export function setBrowserUrlDraft(tabId: string, urlDraft: string): void {
 
 export function setBrowserTabProfile(tabId: string, profileId: string): void {
   updateBrowserTab(tabId, { profileId: profileId.trim() || "default", error: null });
+}
+
+/** Selects one of the closed browser viewport presets for a tab. */
+export function setBrowserTabViewport(tabId: string, viewportId: string): void {
+  updateBrowserTab(tabId, { viewportId: normalizeBrowserViewportId(viewportId) });
 }
 
 export function setBrowserTabPopupBanner(tabId: string, popupBanner: string | null): void {

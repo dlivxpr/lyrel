@@ -30,6 +30,8 @@ export interface QueueTrackProps {
   onWithdrawItem: (itemId: string) => Promise<void>;
   /** Resumes a `held` queue (`held = false`). */
   onResumeQueue: () => Promise<void>;
+  /** Restores the queued text, attachments, and draft options into the main Composer. */
+  onRestoreItem?: (item: QueueItemDto) => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -62,6 +64,7 @@ export function QueueTrack(props: QueueTrackProps): JSX.Element {
   cleanup(() => detachOverlay());
 
   const openEdit = (item: QueueItemDto) => {
+    props.onRestoreItem?.(item);
     editingItem.set(item);
     editDraft.set(item.text);
     editError.set(null);

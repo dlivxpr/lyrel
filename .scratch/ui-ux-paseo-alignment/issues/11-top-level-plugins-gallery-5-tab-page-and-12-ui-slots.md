@@ -1,6 +1,6 @@
 # 11: 顶层多 Host `PluginsScreen`、5-Tab `PluginPage` 与补齐 12 处客户端插件 UI 槽
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -50,3 +50,11 @@
 
 - `nsh check`、`nsh build`、`nsh test`（含 12 处扩展槽挂载测试、审批队列顺序测试、HtmlFrame 高度与 outbox 测试）。
 - Windows 11 实机对比 `17b` 截取 Light/Dark 下 `PluginsScreen`、`PluginPage` 5 Tab 与 `PluginLogsDrawer`。
+
+## Comments
+
+- 已完成有界客户端切片：现有 `slot: "footer"` 侧栏贡献项渲染到固定 Sidebar footer，并保留跨 Host 去重后的 Host 上下文；新增定向投影测试，不宣称完整工单完成。
+- 本切片未新增 Lyrel 自有可见文案，插件贡献项继续使用现有插件本地化 `t` 回调，因此无需新增 locale key。
+- 未运行 Windows 11 `17b` 对照和视觉/无障碍验证；PluginsScreen/PluginPage、信任审批队列、其他扩展槽、HtmlFrame 高度/outbox 及后端协议工作仍未实现。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

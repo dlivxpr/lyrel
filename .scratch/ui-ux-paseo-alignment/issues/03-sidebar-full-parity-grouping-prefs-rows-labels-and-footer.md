@@ -1,6 +1,6 @@
 # 03: 侧边栏全功能对齐（分组、排序、显示偏好、行状态、标签与底栏）
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -52,3 +52,17 @@
 
 - `nsh check`、`nsh build`、`nsh test`（新增分组/排序/截断/筛选纯函数单测与交互测试）。
 - Windows 11 实机对比 `04`、`07`、`26` 检查 Light/Dark 侧栏空态、分组、显示偏好弹窗、MetaRow、HoverCard 与底栏溢出。
+
+## Comments
+
+- 已在 `a24fc26eb021` 集成：Pinned（上限 20 / Show more）、project/status/none 分组、manual/created/lastPrompt/status/statusChange 五种排序、manual order、Host/Project/label/background 筛选、标题源、7 行分组截断、跨 Host 选择键、重命名/置顶/标签/批量选择/归档入口、Workspace label manager 和中英双语文案。
+- 集成后修复 NSH 类型问题：移除不支持的 JSX `key`/按钮变体/图标，改用现有 `Button` 与 `Icon` API；标签删除确认显示受影响工作区数量。
+- 已运行（集成分支最后一次编辑后）：`nsh check` 通过；`nsh build` 通过；`nsh test src/store/sidebar_view_store.test.ts src/store/shell_store.test.ts src/components/J02Parity.test.tsx --offline` 通过，15/15；`git diff --check` 通过。
+- HostApi 在 `.nsh/types/lyrel-native.d.ts` 中是 borrowed capability，未暴露 `dispose()`/`Symbol.dispose`，未猜测添加释放调用。
+- 尚未完成 `nsh run` Windows 实窗视觉对账、Light/Dark 截图、hover/拖拽/窄栏溢出与完整无障碍键盘证据；保持 `Status: ready-for-agent`，不可签收为 resolved。
+
+- 已集成 `0bf8630574bc`：显示偏好逐级钻取接线，标题来源、8 个元数据开关、CI 样式、尾部时间／变更行数和插件徽章接入工作区行；缺少 daemon 数据时保持隐藏；新增 11 项 focused coverage。
+- 集成后 `nsh check` 通过，`git diff --check` 通过；定向 store/UI 测试共 21 项，其中 20 项通过，1 项既有桌面 shell 测试因隔离环境停留 Welcome 页、未出现 `id:sidebar-panel` 而失败，未将其伪报为通过。
+- 仍未完成 Windows 实窗 Light/Dark/Reduced Motion、手动拖拽、hover card、内联重命名、项目组菜单、底栏溢出、Host RTT 和完整 HelpMenu；保持 `Status: ready-for-agent`，不可签收为 resolved。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

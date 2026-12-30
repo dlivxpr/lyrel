@@ -58,6 +58,7 @@ export function DictationFixture(): JSX.Element {
   const levelRuns = signal(0);
   const levelUnbinds = signal(0);
   const startCount = signal(0);
+  const sendCount = signal(0);
   const lastLevelPushed = signal(0);
 
   let editorRef: RichEditorRef | null = null;
@@ -303,7 +304,7 @@ export function DictationFixture(): JSX.Element {
           {`prompt:${lastPrompt().replace(/\n/g, " | ")}`}
         </Text>
         <Text testID="fixture-counts" class="font-mono text-xs text-muted-foreground">
-          {`start:${startCount()} fin:${finishedCount()} can:${cancelledCount()} set:${settingsOpened()} meter:${levelRuns()}/${levelUnbinds()} lvl:${lastLevelPushed()}`}
+          {`start:${startCount()} fin:${finishedCount()} can:${cancelledCount()} send:${sendCount()} set:${settingsOpened()} meter:${levelRuns()}/${levelUnbinds()} lvl:${lastLevelPushed()}`}
         </Text>
       </View>
 
@@ -324,7 +325,10 @@ export function DictationFixture(): JSX.Element {
             editorRef={(ref) => {
               editorRef = ref;
             }}
-            onSend={async () => ({ payload: { status: "accepted" } })}
+            onSend={async () => {
+              sendCount.update((n) => n + 1);
+              return { payload: { status: "accepted" } };
+            }}
           />
         ) : (
           <Text class="text-xs text-muted-foreground">Loading...</Text>

@@ -3,6 +3,11 @@ import os from "os";
 import process from "process";
 import { DesktopDaemon, HostRuntime } from "lyrel-native";
 
+const ticket05Storage = {
+  "lyrel.bootstrap.skipAutoDaemon": "1",
+  "lyrel.onboarding.state.v1": JSON.stringify({ status: "skipped", currentStep: 0, updatedAtMs: 0 }),
+};
+
 function daemonBinaryPath(): string {
   return os.platform() === "windows"
     ? "target/debug/lyrel-daemon.exe"
@@ -31,8 +36,14 @@ test("Desktop shell (windows 1280x800): Paseo split layout, Sidebar toggle & Com
   });
 
   await app.waitFor("id:app-shell-root");
+  await app.waitFor("id:welcome-screen");
+  await app.waitUntil(() =>
+    app.shows("id:sidebar-panel") || app.shows("id:collapsed-toggle-sidebar-btn"),
+  );
+  if (app.shows("id:collapsed-toggle-sidebar-btn")) {
+    await app.press("id:collapsed-toggle-sidebar-btn");
+  }
   await app.waitFor("id:sidebar-panel");
-  await app.waitFor("id:new-workspace-screen");
 
   // Toggle sidebar closed and back open via keyboard shortcut (`mod+b`).
   await app.keyboard.press("mod+b");
@@ -53,6 +64,128 @@ test("Desktop shell (windows 1280x800): Paseo split layout, Sidebar toggle & Com
   await app.keyboard.press("escape");
   await app.waitUntil(() => !app.texts().includes("Enter to run · Escape to close"));
   await app.waitFor("id:sidebar-panel");
+});
+
+test("Ticket 05 Command Center roots, nested Escape, Archived entry and shortcut help", async () => {
+  const app = await open("../../App.tsx", { platform: "windows", width: 1280, height: 800, storage: ticket05Storage, locale: "en-US" });
+  await app.waitFor("id:sidebar-archived-btn");
+  await app.keyboard.press("mod+k");
+  for (const root of ["all", "workspaces", "archived", "actions"]) await app.waitFor(`id:command-center-tabs-${root}`);
+  await app.keyboard.press("tab");
+  await app.keyboard.press("tab");
+  await app.waitFor("No archived Workspaces");
+  await app.keyboard.press("shift+tab");
+  await app.waitUntil(() => !app.texts().includes("No archived Workspaces"));
+  await app.press("id:command-center-tabs-actions");
+  await app.press("Switch theme");
+  await app.waitFor("id:command-center-back");
+  await app.type("label:Search commands and Workspaces...", "syst");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:command-center-back");
+  await app.keyboard.press("escape");
+  await app.waitFor("id:command-center-tabs-actions");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:command-center-tabs-actions") === 0);
+  await app.keyboard.press("mod+y");
+  await app.waitFor("No archived Workspaces");
+  await app.keyboard.press("escape");
+  await app.press("id:sidebar-archived-btn");
+  await app.waitFor("No archived Workspaces");
+  await app.keyboard.press("escape");
+  await app.keyboard.press("shift+/");
+  await app.waitFor("id:keyboard-shortcuts-search");
+  await app.type("id:keyboard-shortcuts-search", "pull rebase");
+  await app.waitFor("Pull (rebase)");
+  expect(app.texts()).not.toContain("Force push");
+  await app.keyboard.press("escape");
+  await app.waitUntil(() => app.count("id:keyboard-shortcuts-search") === 0);
+});
+
+test("Ticket 05 Settings displays stored shortcut overrides and persists clear and reset", async () => {
+  const desktop = { platform: "web" as const, width: 1280, height: 800, locale: "en-US" };
+  const key = "lyrel.shortcuts.v1";
+  const id = "commandCenter.archived";
+  const app = await open("../../App.tsx", { ...desktop, storage: { ...ticket05Storage, [key]: JSON.stringify({ [id]: "mod+u" }) } });
+  const editArchived = async (target: typeof app) => {
+    await target.press("id:sidebar-settings-btn");
+    await target.waitFor("id:settings-nav-shortcuts");
+    await target.press("id:settings-nav-shortcuts");
+    await target.type("id:shortcut-settings-search", "archived");
+    await target.press(`id:shortcut-edit-${id}`);
+  };
+  await app.waitFor("id:sidebar-archived-btn");
+  await editArchived(app);
+  expect(app.texts("id:shortcut-settings-recorder")).toContain("Ctrl+U");
+  await app.press("Clear");
+  await app.waitUntil(() => JSON.parse(app.storage()[key])[id] === "");
+  const cleared = app.storage();
+  app.dispose();
+
+  const restarted = await open("../../App.tsx", { ...desktop, storage: cleared });
+  await restarted.waitFor("id:sidebar-archived-btn");
+  await restarted.keyboard.press("mod+y");
+  await restarted.keyboard.press("mod+u");
+  expect(restarted.texts()).not.toContain("No archived Workspaces");
+  await editArchived(restarted);
+  await restarted.press("Reset");
+  await restarted.waitUntil(() => !(id in JSON.parse(restarted.storage()[key])));
+  const reset = restarted.storage();
+  restarted.dispose();
+
+  const restored = await open("../../App.tsx", { ...desktop, storage: reset });
+  await restored.waitFor("id:sidebar-archived-btn");
+  await restored.keyboard.press("mod+y");
+  await restored.waitFor("No archived Workspaces");
+});
+
+test("Ticket 05 workspace switcher cancels and routes, terminal shortcut opens an actual tab", async () => {
+  const home = isolatedTempHome("lyrel-ticket05-switcher");
+  const hostId = `ticket05-switcher-${Date.now()}`;
+  const daemon = await DesktopDaemon.startManaged({ home, executable: daemonBinaryPath(), listen: "127.0.0.1:0", timeoutMs: 15_000 });
+  try {
+    await HostRuntime.addHost({ hostId, label: "Ticket 05 test Host", url: `ws://${daemon.listen}/ws`, transport: "directWs" });
+    await HostRuntime.connect(hostId);
+    const api = HostRuntime.getApi(hostId);
+    const createWorkspace = async (name: string) => {
+      const response = await api.createDirectoryWorkspace(home, null, name) as { payload: { workspace: { workspaceId: string } } };
+      return response.payload.workspace.workspaceId;
+    };
+    let alpha: string;
+    let beta: string;
+    try {
+      alpha = await createWorkspace("Ticket 05 Alpha");
+      beta = await createWorkspace("Ticket 05 Beta");
+      expect(beta).not.toBe(alpha);
+    } finally {
+      api.dispose();
+    }
+    const app = await open("../../App.tsx", { platform: "windows", width: 1280, height: 800, storage: ticket05Storage, locale: "en-US" });
+    await app.press(`id:sidebar-ws-${hostId}-${alpha}-trigger`);
+    await app.waitFor("id:workspace-header-bar");
+    await app.keyboard.press("mod+p");
+    await app.waitFor("id:command-center-back");
+    await app.keyboard.press("escape");
+    await app.waitFor("id:command-center-tabs-all");
+    await app.keyboard.press("escape");
+    await app.keyboard.press("ctrl+tab");
+    await app.waitFor("id:workspace-switcher-row-2");
+    await app.keyboard.press("escape");
+    await app.waitUntil(() => app.count("id:workspace-switcher-row-1") === 0);
+    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Alpha");
+    await app.keyboard.press("ctrl+tab");
+    await app.waitFor("id:workspace-switcher-row-2");
+    await app.keyboard.press("2");
+    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Beta");
+    await app.keyboard.press("ctrl+tab");
+    await app.waitFor("id:workspace-switcher-row-2");
+    await app.press("id:workspace-switcher-row-2");
+    await app.waitFor("id:workspace-header-bar >> text:Ticket 05 Alpha");
+    await app.keyboard.press("mod+j");
+    await app.waitFor("id:terminal-toolbar");
+  } finally {
+    try { await HostRuntime.removeHost(hostId, true); }
+    finally { DesktopDaemon.stop(home, false); }
+  }
 });
 
 test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service slot, LabelChip & enforces Host badge gate", async () => {
@@ -122,11 +255,31 @@ test("Configurable Sidebar connects to isolated lyrel-daemon, displays Service s
     expect(app.count(`id:${rowId}-host-badge`)).toBe(0);
     expect(app.count(`id:${rowId}-host-badge-icon`)).toBe(0);
 
+    await app.press("label:Display preferences");
+    await app.press("id:sidebar-row-display-trigger");
+    await app.press("Metadata");
+    await app.press("id:sidebar-meta-services");
+    await app.press("id:sidebar-meta-labels");
+    await app.waitUntil(() => app.shows(`id:${rowId}`) && !app.shows(`id:${rowId}-service-slot`) && !app.shows(`id:${rowId}-label-shell`));
+    await app.press("id:sidebar-meta-services");
+    await app.press("id:sidebar-meta-labels");
+    await app.waitFor(`id:${rowId}-service-slot`);
+    await app.waitFor(`id:${rowId}-label-shell`);
+
     // Open the real workspace row into WorkspaceScreen and verify header + side pane toggle work.
     await app.press(`id:${rowId}-trigger`);
     await app.waitFor("id:workspace-header-bar");
     await app.waitFor("Ticket06 Alpha");
     await app.press("id:workspace-toggle-side-pane-btn");
+    await app.waitFor("id:side-pane-header-bar");
+
+    // Focus mode removes the right pane and workspace chrome, then restores the pane on exit.
+    await app.keyboard.press("mod+shift+f");
+    await app.waitFor("id:focus-mode-exit-btn");
+    await app.waitUntil(() => app.count("id:side-pane-header-bar") === 0);
+    await app.waitUntil(() => app.count("id:workspace-header-bar") === 0);
+    await app.press("id:focus-mode-exit-btn");
+    await app.waitFor("id:workspace-header-bar");
     await app.waitFor("id:side-pane-header-bar");
   } finally {
     try {
@@ -165,11 +318,21 @@ test("Sidebar Display Preferences popover and 2-Column Settings (Appearance 9 Th
   await app.waitFor("label:Display preferences");
   await app.press("label:Display preferences");
   await app.waitFor("id:sidebar-search-input");
-  await app.waitFor("id:sidebar-pref-group-project");
+  await app.waitFor("id:sidebar-group-select");
   await app.waitFor("id:sidebar-sort-select");
+  await app.press("id:sidebar-row-display-trigger");
+  await app.waitFor("Metadata");
+  await app.press("Metadata");
+  await app.waitFor("id:sidebar-meta-branch");
+  const initialBranchCheck = app.accessibility("id:sidebar-meta-branch")?.checked;
+  await app.press("id:sidebar-meta-branch");
+  await app.waitUntil(() => {
+    const branch = app.accessibility("id:sidebar-meta-branch");
+    return branch !== null && branch.checked !== initialBranchCheck;
+  });
+  await app.waitFor("id:sidebar-meta-plugins");
 
-  // Close popover via Escape, then navigate into full-window 2-column Settings.
-  await app.keyboard.press("escape");
+  // Click outside the menu and popover to navigate into full-window 2-column Settings.
   await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-page");
   await app.waitFor("id:settings-back-btn");

@@ -26,6 +26,8 @@ import {
   Empty,
   FileIcon,
   Icon,
+  Input,
+  Select,
   Surface,
   Textarea,
   Toggle,
@@ -106,6 +108,10 @@ export interface DiffReviewPanelProps {
   ) => Promise<LoadedDiffEntryResult | null>;
   /** Optional callback fired after packaging review drafts into the Composer. */
   onPackagedToComposer?: (bundle: PackagedReviewBundle) => void;
+  /** Optional available Agent targets for the review handoff selector. */
+  reviewTargets?: readonly { value: string; title: string }[];
+  /** Direct-send is opt-in; omitted means the panel reports that direct send is unsupported. */
+  onDirectSendReview?: (bundle: PackagedReviewBundle) => Promise<void> | void;
   /** Optional stable test identifier. */
   testID?: string;
   /** Optional layout classes. */
@@ -146,6 +152,9 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     () => props.initialLayout ?? (isDesktop() ? "split" : "unified"),
   );
   const expandAll = signal(false);
+  const ignoreWhitespace = signal(false);
+  const softWrap = signal(false);
+  const reviewTarget = signal(props.agentOrDraftId?.trim() ?? "");
   const revisionKey = () => {
     const snap = props.snapshot;
     return snap ? `${snap.revision}:${snap.headSha}:${snap.baseSha}` : "none";
@@ -498,19 +507,26 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
     noticeMessage.set(t("diffReview.commentDeletedNotice"));
   };
 
-  const handlePackageToComposer = () => {
+  const packageReviewBundle = (): PackagedReviewBundle | null => {
     const count = getReviewDrafts(props.workspaceId).length;
-    if (count === 0) return;
-    if (!props.agentOrDraftId || !props.agentOrDraftId.trim()) {
+    if (count === 0) return null;
+    const target = reviewTarget().trim();
+    if (!target) {
       noticeMessage.set(t("diffReview.noTargetComposerNotice"));
-      return;
+      return null;
     }
     const bundle = packageReviewDraftsToComposer({
       workspaceId: props.workspaceId,
-      agentOrDraftId: props.agentOrDraftId,
+      agentOrDraftId: target,
       label: t("diffReview.packageAttachmentLabel", { count }),
     });
+    return bundle;
+  };
+
+  const handlePackageToComposer = () => {
+    const bundle = packageReviewBundle();
     if (!bundle) return;
+    const count = bundle.commentCount;
     noticeMessage.set(
       t("diffReview.packagedNotice", {
         count: bundle.commentCount,
@@ -518,6 +534,21 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
       }),
     );
     props.onPackagedToComposer?.(bundle);
+  };
+
+  const handleDirectSend = async () => {
+    if (!props.onDirectSendReview) {
+      noticeMessage.set(t("diffReview.directSendUnavailable"));
+      return;
+    }
+    const bundle = packageReviewBundle();
+    if (!bundle) return;
+    try {
+      await props.onDirectSendReview(bundle);
+      noticeMessage.set(t("diffReview.directSentNotice", { count: bundle.commentCount }));
+    } catch (err) {
+      noticeMessage.set(t("diffReview.directSendError", { error: String(err) }));
+    }
   };
 
   const handleRevertHunk = (hunk: DiffHunk) => {
@@ -758,123 +789,172 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
 
         return (
           <View class="flex-row flex-wrap items-center justify-between gap-2 rounded-(--radius) border border-border bg-card px-2.5 py-2">
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {t("diffReview.title")}
-          </Text>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Text role="header" class="text-sm font-semibold text-foreground">
+                {t("diffReview.title")}
+              </Text>
 
-          <ToggleGroup
-            testID="diff-layout-toggle"
-            value={layout()}
-            size={controlSize()}
-            onChange={({ value }) => {
-              if (value === "split" || value === "unified") {
-                layout.set(value);
-              }
-            }}
-          >
-            <Toggle
-              testID="diff-layout-split"
-              value="split"
-              reducedMotion={props.reducedMotion}
-            >
-              {t("diffReview.layoutSplit")}
-            </Toggle>
-            <Toggle
-              testID="diff-layout-unified"
-              value="unified"
-              reducedMotion={props.reducedMotion}
-            >
-              {t("diffReview.layoutUnified")}
-            </Toggle>
-          </ToggleGroup>
+              <ToggleGroup
+                testID="diff-layout-toggle"
+                value={layout()}
+                size={controlSize()}
+                onChange={({ value }) => {
+                  if (value === "split" || value === "unified") {
+                    layout.set(value);
+                  }
+                }}
+              >
+                <Toggle
+                  testID="diff-layout-split"
+                  value="split"
+                  reducedMotion={props.reducedMotion}
+                >
+                  {t("diffReview.layoutSplit")}
+                </Toggle>
+                <Toggle
+                  testID="diff-layout-unified"
+                  value="unified"
+                  reducedMotion={props.reducedMotion}
+                >
+                  {t("diffReview.layoutUnified")}
+                </Toggle>
+              </ToggleGroup>
+              <Button
+                testID="diff-ignore-whitespace-toggle"
+                variant={ignoreWhitespace() ? "secondary" : "outline"}
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                onPress={() => ignoreWhitespace.update((value) => !value)}
+              >
+                {t("diffReview.ignoreWhitespace")}
+              </Button>
+              <Button
+                testID="diff-soft-wrap-toggle"
+                variant={softWrap() ? "secondary" : "outline"}
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                onPress={() => softWrap.update((value) => !value)}
+              >
+                {t("diffReview.softWrap")}
+              </Button>
 
-          <Button
-            testID="diff-expand-toggle"
-            variant="outline"
-            size={controlSize()}
-            reducedMotion={props.reducedMotion}
-            onPress={handleToggleExpandAll}
-          >
-            {() =>
-              expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")
-            }
-          </Button>
+              <Button
+                testID="diff-expand-toggle"
+                variant="outline"
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                onPress={handleToggleExpandAll}
+              >
+                {() =>
+                  expandAll() ? t("diffReview.collapseAll") : t("diffReview.expandAll")
+                }
+              </Button>
 
-          <Button
-            testID="diff-hunk-prev"
-            variant="ghost"
-            size={controlSize()}
-            reducedMotion={props.reducedMotion}
-            accessibilityLabel={t("diffReview.prevHunk")}
-            onPress={() => void handleStepHunk("prev")}
-          >
-            <Icon name="chevron-up" size="sm" tone="foreground" />
-          </Button>
+              <Button
+                testID="diff-hunk-prev"
+                variant="ghost"
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                accessibilityLabel={t("diffReview.prevHunk")}
+                onPress={() => void handleStepHunk("prev")}
+              >
+                <Icon name="chevron-up" size="sm" tone="foreground" />
+              </Button>
 
-          <Button
-            testID="diff-hunk-next"
-            variant="ghost"
-            size={controlSize()}
-            reducedMotion={props.reducedMotion}
-            accessibilityLabel={t("diffReview.nextHunk")}
-            onPress={() => void handleStepHunk("next")}
-          >
-            <Icon name="chevron-down" size="sm" tone="foreground" />
-          </Button>
-        </View>
+              <Button
+                testID="diff-hunk-next"
+                variant="ghost"
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                accessibilityLabel={t("diffReview.nextHunk")}
+                onPress={() => void handleStepHunk("next")}
+              >
+                <Icon name="chevron-down" size="sm" tone="foreground" />
+              </Button>
+            </View>
 
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text
-            testID="diff-stats-summary"
-            class="font-mono text-xs text-muted-foreground tabular-nums"
-          >
-            {() => {
-              const snap = props.snapshot;
-              if (snap) {
-                const totals = computeSnapshotTotals(snap, activeLoadedPathsSet());
-                return t("diffReview.statsSummary", {
-                  added: totals.added,
-                  deleted: totals.deleted,
-                  files: totals.files,
-                });
-              }
-              const s = stats();
-              return t("diffReview.statsSummary", {
-                added: s.added,
-                deleted: s.deleted,
-                files: 1,
-              });
-            }}
-          </Text>
+            <View class="flex-row flex-wrap items-center gap-2">
+              <Text
+                testID="diff-stats-summary"
+                class="font-mono text-xs text-muted-foreground tabular-nums"
+              >
+                {() => {
+                  const snap = props.snapshot;
+                  if (snap) {
+                    const totals = computeSnapshotTotals(snap, activeLoadedPathsSet());
+                    return t("diffReview.statsSummary", {
+                      added: totals.added,
+                      deleted: totals.deleted,
+                      files: totals.files,
+                    });
+                  }
+                  const s = stats();
+                  return t("diffReview.statsSummary", {
+                    added: s.added,
+                    deleted: s.deleted,
+                    files: 1,
+                  });
+                }}
+              </Text>
 
-          <Button
-            testID="diff-add-comment-btn"
-            variant="secondary"
-            size={controlSize()}
-            reducedMotion={props.reducedMotion}
-            onPress={handleToolbarAddComment}
-          >
-            {t("diffReview.addCommentButton")}
-          </Button>
+              <Button
+                testID="diff-add-comment-btn"
+                variant="secondary"
+                size={controlSize()}
+                reducedMotion={props.reducedMotion}
+                onPress={handleToolbarAddComment}
+              >
+                {t("diffReview.addCommentButton")}
+              </Button>
 
-          <Button
-            testID="diff-package-composer-btn"
-            variant="primary"
-            size={controlSize()}
-            disabled={workspaceDrafts().length === 0}
-            reducedMotion={props.reducedMotion}
-            onPress={handlePackageToComposer}
-          >
-            {() => {
-              const count = workspaceDrafts().length;
-              return count > 0
-                ? t("diffReview.packageToComposer", { count })
-                : t("diffReview.packageToComposerEmpty");
-            }}
-          </Button>
-        </View>
-      </View>
+              {props.reviewTargets && props.reviewTargets.length > 0 ? (
+                <Select
+                  testID="diff-review-target-select"
+                  size={controlSize()}
+                  value={reviewTarget()}
+                  items={[...props.reviewTargets]}
+                  accessibilityLabel={t("diffReview.targetAgentLabel")}
+                  onChange={({ value }) => {
+                    if (value) reviewTarget.set(value);
+                  }}
+                />
+              ) : (
+                <Input
+                  testID="diff-review-target-input"
+                  size={controlSize()}
+                  value={reviewTarget()}
+                  placeholder={t("diffReview.targetAgentPlaceholder")}
+                  accessibilityLabel={t("diffReview.targetAgentLabel")}
+                  onChange={({ value }) => reviewTarget.set(value)}
+                />
+              )}
+              <Button
+                testID="diff-package-composer-btn"
+                variant="primary"
+                size={controlSize()}
+                disabled={workspaceDrafts().length === 0}
+                reducedMotion={props.reducedMotion}
+                onPress={handlePackageToComposer}
+              >
+                {() => {
+                  const count = workspaceDrafts().length;
+                  return count > 0
+                    ? t("diffReview.injectDraft", { count })
+                    : t("diffReview.injectDraftEmpty");
+                }}
+              </Button>
+              <Button
+                testID="diff-direct-send-btn"
+                variant="secondary"
+                size={controlSize()}
+                disabled={workspaceDrafts().length === 0}
+                reducedMotion={props.reducedMotion}
+                onPress={() => void handleDirectSend()}
+              >
+                {() => t("diffReview.directSend", { count: workspaceDrafts().length })}
+              </Button>
+            </View>
+          </View>
         );
       }}
 
@@ -1129,6 +1209,8 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
               layout={layout()}
               inline="word"
               indicators="bars"
+              ignoreWhitespace={ignoreWhitespace()}
+              softWrap={softWrap()}
               expandAll={expandAll()}
               reducedMotion={props.reducedMotion}
               selectLineOnPress={!isDesktop()}

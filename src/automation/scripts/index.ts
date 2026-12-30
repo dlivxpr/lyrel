@@ -3,6 +3,12 @@ export {
   type WorkspaceScriptsPanelProps,
 } from "./WorkspaceScriptsPanel";
 export {
+  WorkspaceScriptsButton,
+  projectWorkspaceScriptsMenu,
+  type WorkspaceScriptsButtonProps,
+  type WorkspaceScriptsMenuItem,
+} from "./WorkspaceScriptsButton";
+export {
   applyScriptStatusUpdate,
   appendScriptOutput,
   closeServiceTunnel,

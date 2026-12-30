@@ -1,6 +1,6 @@
 # 06: 工作区顶栏、标签栏完整交互与原生 `DockArea` 右侧多标签 Explorer Dock
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -50,3 +50,14 @@
 
 - `nsh check`、`nsh build`、`nsh test`（涵盖标签右键动作、关闭栈重开、Dock 布局持久化与增量合并）。
 - Windows 11 实机对比 `07b`、`10a`、`10b`、`26` 检查 Light/Dark 顶栏、下拉菜单、标签状态与右侧多标签 Dock。
+
+## Comments
+
+- 已集成 `836e54af968`：关闭/重开标签抽为工作区级最近关闭栈（上限 12），补充 `Split Down` 并保留现有 `DockArea` 布局持久化与 Focus mode 接线；新增 J06 focused parity tests 与双语文案。
+- 集成后已运行：`nsh check` 通过；`nsh test src/components/J06Parity.test.tsx --offline` 通过，4/4；`git diff --check` 通过。
+- 已集成 `6b7db534a762`：Workspace Scripts 顶栏控件接入现有 daemon-backed script lifecycle，显示健康指示并提供 Start/Stop/Restart、打开完整 Scripts panel；新增 projection tests。
+- 集成后已运行：`nsh check` 通过；`nsh test src/automation/scripts/WorkspaceScriptsButton.test.ts src/automation/scripts/scripts_surface.test.tsx --offline` 通过，8/8；`git diff --check` 通过。
+- 已补齐右侧 `DockArea` 的真实多标签挂载：默认仅显示 `Files` 与 `Changes`，其余面板通过 `+` 按需加入；面板注册、标签标题与新增菜单由同一 `SIDE_PANE_TAB_IDS` 列表驱动，并保留 Windows/Linux 标题栏右侧安全间距。
+- 当前仍未完成全部 Paseo 侧栏面板（跨区互拖、完整标签右键菜单/状态指示）和 Windows 实机视觉/键盘验收；保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

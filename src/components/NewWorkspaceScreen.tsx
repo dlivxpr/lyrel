@@ -1,9 +1,15 @@
 import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { DesktopDaemon, HostRuntime, type HostApi } from "lyrel-native";
+import {
+  DesktopDaemon,
+  HostRuntime,
+  type DiscoveredWorktreeDto,
+  type HostApi,
+} from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import {
   ModelBrowserPopover,
+  RichComposer,
   parseProviderSnapshots,
   registerActiveComposerFocus,
   resolveAvailableModels,
@@ -29,7 +35,7 @@ import {
   ProviderIcon,
   Select,
   Spinner,
-  Textarea,
+  Input,
   WindowDragBar,
 } from "../ui";
 
@@ -159,6 +165,15 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   const selectedProjectId = signal<string | null>(props.initialProjectId ?? null);
   const selectedHostId = signal<string>("");
   const launchMode = signal<"chat" | "terminal">("chat");
+  const terminalProfile = signal("default-shell");
+  const isolation = signal<"project_directory" | "new_worktree" | "existing_worktree">("project_directory");
+  const branchAction = signal<"branchOff" | "checkOut">("branchOff");
+  const baseRef = signal("");
+  const newBranchName = signal("");
+  const existingWorktreePath = signal("");
+  const branchOptions = signal<string[]>([]);
+  const worktreeOptions = signal<DiscoveredWorktreeDto[]>([]);
+  const loadingIsolationOptions = signal(false);
   const catalogs = signal<ProviderCatalogSnapshot[]>([]);
   const loadingCatalogs = signal(false);
   const selectedModelKey = signal<string>("");
@@ -168,6 +183,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
 
   let disposed = false;
   let fetchSeq = 0;
+  let isolationFetchSeq = 0;
 
   interface CreationAttemptState {
     fingerprint: string;
@@ -198,6 +214,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   cleanup(() => {
     disposed = true;
     fetchSeq += 1;
+    isolationFetchSeq += 1;
   });
 
   // Sync initialProjectId prop updates (including explicit resets back to null).
@@ -324,7 +341,57 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     }
   };
 
-  const handleCreate = async () => {
+  const loadIsolationOptions = async () => {
+    const host = activeHost();
+    const projectId = selectedProjectId();
+    const project = projectId
+      ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === projectId)
+      : null;
+    if (!host || host.state !== "connected" || !project) {
+      branchOptions.set([]);
+      worktreeOptions.set([]);
+      baseRef.set("");
+      return;
+    }
+    const seq = ++isolationFetchSeq;
+    loadingIsolationOptions.set(true);
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(host.hostId);
+      const [branches, worktrees] = await Promise.all([
+        api.listBranchSuggestions(project.rootPath, null),
+        api.listWorktrees(project.rootPath),
+      ]);
+      if (seq !== isolationFetchSeq) return;
+      branchOptions.set(branches.branches ?? []);
+      worktreeOptions.set(worktrees);
+      if (!baseRef() && branches.branches.length > 0) baseRef.set(branches.branches[0]);
+      const external = worktrees.find((entry) => !entry.isMain && !entry.managed);
+      if (external && !existingWorktreePath()) existingWorktreePath.set(external.path);
+    } catch {
+      if (seq === isolationFetchSeq) {
+        branchOptions.set([]);
+        worktreeOptions.set([]);
+      }
+    } finally {
+      api?.dispose();
+      if (seq === isolationFetchSeq) loadingIsolationOptions.set(false);
+    }
+  };
+
+  effect(() => {
+    selectedHostId();
+    selectedProjectId();
+    queueMicrotask(() => {
+      if (!disposed) void loadIsolationOptions();
+    });
+  });
+
+  const handleCreate = async (
+    promptOverride?: string,
+    clientMessageId?: string,
+    initialAttachments?: Array<Record<string, unknown>>,
+  ) => {
     if (submitting()) return;
     const host = activeHost();
     if (!host || host.state !== "connected") {
@@ -333,10 +400,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     }
 
     const mode = launchMode();
-    const text = promptText().trim();
-    if (mode === "chat" && !text) {
-      return;
-    }
+    const text = (promptOverride ?? promptText()).trim();
 
     submitting.set(true);
     errorText.set(null);
@@ -347,11 +411,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       const projId = selectedProjectId();
       const proj = projId
         ? projectsMirror().find(
-            (p) => p.hostId === host.hostId && p.projectId === projId,
-          )
+          (p) => p.hostId === host.hostId && p.projectId === projId,
+        )
         : null;
 
-      const cwd = proj?.rootPath || defaultNoProjectWorkspaceCwd(host.url);
+      const baseCwd = proj?.rootPath || defaultNoProjectWorkspaceCwd(host.url);
+      const cwd = isolation() === "existing_worktree" ? existingWorktreePath().trim() || baseCwd : baseCwd;
       const title =
         mode === "chat"
           ? deriveWorkspaceTitleFromPrompt(text)
@@ -365,6 +430,12 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         projectId: proj?.projectId ?? null,
         cwd,
         mode,
+        isolation: isolation(),
+        branchAction: branchAction(),
+        baseRef: baseRef(),
+        newBranchName: newBranchName(),
+        existingWorktreePath: existingWorktreePath(),
+        terminalProfile: terminalProfile(),
         title,
         provider,
         model,
@@ -375,12 +446,36 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
 
       let wsView = attempt.createdWorkspaceView;
       if (!wsView) {
-        const wsResp = (await api.createDirectoryWorkspace(
-          cwd,
-          proj?.projectId ?? null,
-          title,
-          attempt.workspaceIdemKey,
-        )) as {
+        let wsResp: unknown;
+        if (isolation() === "new_worktree" && proj) {
+          wsResp = await api.createWorktreeWorkspace({
+            repoRoot: proj.rootPath,
+            projectId: proj.projectId,
+            title,
+            baseRef: baseRef().trim() || "HEAD",
+            branchAction: branchAction(),
+            branchName: branchAction() === "branchOff" && newBranchName().trim() ? newBranchName().trim() : undefined,
+            idempotencyKey: attempt.workspaceIdemKey,
+          });
+        } else if (isolation() === "existing_worktree" && proj) {
+          const worktreePath = existingWorktreePath().trim();
+          if (!worktreePath) throw new Error(t("newWorkspace.existingWorktreeRequired"));
+          wsResp = await api.attachExistingWorktree({
+            repoRoot: proj.rootPath,
+            projectId: proj.projectId,
+            worktreePath,
+            title,
+            idempotencyKey: attempt.workspaceIdemKey,
+          });
+        } else {
+          wsResp = await api.createDirectoryWorkspace(
+            cwd,
+            proj?.projectId ?? null,
+            title,
+            attempt.workspaceIdemKey,
+          );
+        }
+        const typedWsResp = wsResp as {
           payload?: {
             workspace?: {
               workspaceId?: string;
@@ -392,7 +487,7 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
           };
         };
 
-        const rawWs = wsResp?.payload?.workspace;
+        const rawWs = typedWsResp?.payload?.workspace;
         const workspaceId = rawWs?.workspaceId ?? rawWs?.id;
         if (!workspaceId) {
           throw new Error("Daemon returned no workspaceId");
@@ -427,6 +522,14 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         return;
       }
 
+      if (!text) {
+        activeAttempt = null;
+        promptText.set("");
+        void refreshDirectoryMirror();
+        props.onLaunched({ workspace: wsView, mode: "chat" });
+        return;
+      }
+
       let agentId = attempt.createdAgentId;
       if (!agentId) {
         const agentResp = (await api.createAgent({
@@ -450,7 +553,10 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
       // Send the initial prompt with a stable clientMessageId across retries (SPC-03).
       await api.sendPrompt(agentId, {
         text,
-        clientMessageId: attempt.firstClientMessageId,
+        clientMessageId: clientMessageId ?? attempt.firstClientMessageId,
+        ...(initialAttachments && initialAttachments.length > 0
+          ? { attachments: initialAttachments }
+          : {}),
       });
 
       activeAttempt = null;
@@ -567,29 +673,6 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                   );
                 }}
 
-                {() =>
-                  props.onOpenWorktreeDialog && selectedProjectId() ? (
-                    <Button
-                      testID="new-workspace-worktree-btn"
-                      variant="ghost"
-                      size="sm"
-                      onPress={() =>
-                        props.onOpenWorktreeDialog?.(
-                          selectedProjectId(),
-                          activeHost()?.hostId ?? null,
-                        )
-                      }
-                    >
-                      <View class="flex-row items-center gap-1">
-                        <Icon name="git-branch" size="sm" tone="muted-foreground" />
-                        <Text class="text-xs text-muted-foreground">
-                          {t("composerDeep.newWorkspaceIsolationLabel")}
-                        </Text>
-                      </View>
-                    </Button>
-                  ) : null
-                }
-
                 {() => {
                   const all = hostsMirror();
                   const host = activeHost();
@@ -617,11 +700,10 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                         <View class="flex-row items-center gap-1">
                           <Icon name="laptop" size="sm" tone="muted-foreground" />
                           <View
-                            class={`size-1.5 rounded-full ${
-                              isConn
-                                ? "bg-status-dot-success"
-                                : "bg-muted-foreground/50"
-                            }`}
+                            class={`size-1.5 rounded-full ${isConn
+                              ? "bg-status-dot-success"
+                              : "bg-muted-foreground/50"
+                              }`}
                           />
                         </View>
                       }
@@ -668,202 +750,129 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               />
             </View>
 
-            {/* Floating Rounded Composer Card (matching Paseo 03-new-workspace.png) */}
-            <View
-              testID="new-workspace-composer-card"
-              class="gap-2 rounded-2xl border border-border bg-card px-4 pt-3.5 pb-3"
-            >
-              <View class="flex-row items-start gap-2">
-                <View class="min-w-0 flex-1">
-                  <Textarea
-                    testID="new-workspace-prompt-input"
-                    value={promptText()}
-                    placeholder={t("composer.placeholder")}
-                    accessibilityLabel={t("composer.inputLabel")}
-                    disabled={submitting()}
-                    class="min-h-16 border-0 bg-transparent px-0 py-0 text-sm text-foreground"
-                    onChange={({ value }) => {
-                      promptText.set(value);
-                      if (errorText()) errorText.set(null);
-                    }}
-                    onSubmit={() => {
-                      if (launchMode() === "chat" && promptText().trim().length > 0) {
-                        void handleCreate();
-                      }
-                    }}
-                  />
-                </View>
-                <Text
-                  testID="new-workspace-focus-hint"
-                  class="shrink-0 pt-0.5 text-xs text-muted-foreground/70 tabular-nums"
-                >
-                  {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
-                </Text>
-              </View>
-
-              {/* Bottom toolbar inside Composer card */}
-              <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  <Menu
-                    testID="new-workspace-attach-btn"
-                    trigger={
-                      <View
-                        accessibilityLabel={t("settingsProviders.moreComposerActions")}
-                        class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
-                      >
-                        <Icon name="plus" size="sm" tone="muted-foreground" />
-                      </View>
-                    }
-                  >
-                    <MenuItem
-                      icon="download"
-                      onSelect={() => openImportSessionSheet()}
-                    >
-                      {t("newWorkspace.importSession")}
-                    </MenuItem>
-                    <MenuItem
-                      icon="folder-plus"
-                      onSelect={() => props.onAddProject()}
-                    >
-                      {t("composerDeep.addProjectTitle")}
-                    </MenuItem>
-                    {props.onOpenWorktreeDialog && selectedProjectId() ? (
-                      <>
-                        <MenuSeparator />
-                        <MenuItem
-                          icon="git-branch"
-                          onSelect={() =>
-                            props.onOpenWorktreeDialog?.(
-                              selectedProjectId(),
-                              activeHost()?.hostId ?? null,
-                            )
-                          }
-                        >
-                          {t("composerDeep.newWorkspaceIsolationLabel")}
-                        </MenuItem>
-                      </>
-                    ) : null}
-                  </Menu>
-
-                  {() => {
-                    const cats = catalogs();
-                    const opts = flatModels();
-                    if (loadingCatalogs() && opts.length === 0) {
-                      return (
-                        <View class="flex-row items-center gap-1.5 px-2">
-                          <Spinner size="sm" />
-                          <Text class="text-xs text-muted-foreground">
-                            {t("newWorkspace.loadingModels")}
-                          </Text>
-                        </View>
-                      );
-                    }
-                    if (cats.length === 0 || opts.length === 0) {
-                      const host = activeHost();
-                      const labelKey =
-                        host && host.state === "connected"
-                          ? "composerDeep.selectModelPlaceholder"
-                          : "composerDeep.controlsNoProviders";
-                      return (
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onPress={() =>
-                            navigate({ kind: "settings", section: "providers" })
-                          }
-                        >
-                          <Text class="text-xs text-muted-foreground">
-                            {t(labelKey)}
-                          </Text>
-                        </Button>
-                      );
-                    }
-                    const active = activeModelOption();
-                    return (
-                      <ModelBrowserPopover
-                        testID="new-workspace-model-select"
-                        catalogs={cats}
-                        selection={{
-                          provider: active?.provider ?? "",
-                          model: active?.modelId ?? null,
-                          mode: null,
-                          thinking: selectedThinking() || null,
-                          options: {},
-                        }}
-                        disabled={submitting()}
-                        onChangeSelection={(next) => {
-                          if (next.provider && next.model) {
-                            handleSelectModel(`${next.provider}::${next.model}`);
-                          }
-                          if (next.thinking !== undefined) {
-                            selectedThinking.set(next.thinking ?? "");
-                          }
-                        }}
-                      />
-                    );
-                  }}
-
-                  {() => {
-                    const tOpts = activeThinkingOptions();
-                    if (tOpts.length === 0) return null;
-                    return (
+            {() => {
+              const host = activeHost();
+              const project = selectedProjectId()
+                ? projectsMirror().find((item) => item.hostId === host?.hostId && item.projectId === selectedProjectId())
+                : null;
+              const externalWorktrees = worktreeOptions().filter((entry) => !entry.isMain && !entry.managed);
+              const isolationItems = [
+                { value: "project_directory", title: t("composerDeep.isolationProjectDir") },
+                ...(project ? [{ value: "new_worktree", title: t("composerDeep.worktreeSubModeNew") }] : []),
+                ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
+              ];
+              return (
+                <View testID="new-workspace-inline-options" class="gap-2 rounded-xl border border-border bg-card/60 p-3">
+                  <View class="flex-row flex-wrap items-center gap-2">
+                    <Select
+                      testID="new-workspace-isolation-select"
+                      variant="ghost"
+                      size="sm"
+                      presentation="auto"
+                      leadingIcon={<Icon name="git-branch" size="sm" tone="muted-foreground" />}
+                      value={isolation()}
+                      accessibilityLabel={t("composerDeep.newWorkspaceIsolationLabel")}
+                      items={isolationItems}
+                      onChange={({ value }) => {
+                        if (value === "project_directory" || value === "new_worktree" || value === "existing_worktree") isolation.set(value);
+                      }}
+                    />
+                    {isolation() !== "project_directory" && branchOptions().length > 0 ? (
                       <Select
-                        testID="new-workspace-thinking-select"
+                        testID="new-workspace-base-ref-select"
                         variant="ghost"
                         size="sm"
                         presentation="auto"
-                        leadingIcon={
-                          <Icon name="brain" size="sm" tone="muted-foreground" />
-                        }
-                        value={selectedThinking() || null}
-                        accessibilityLabel={t("composerDeep.controlsThinking")}
-                        items={tOpts.map((o) => ({
-                          value: o.id,
-                          title: o.label,
-                        }))}
-                        onChange={({ value }) => {
-                          if (value) selectedThinking.set(value);
-                        }}
+                        value={baseRef() || branchOptions()[0]}
+                        accessibilityLabel={t("composerDeep.worktreeBaseBranchLabel")}
+                        items={branchOptions().map((branch) => ({ value: branch, title: branch }))}
+                        onChange={({ value }) => { if (value) baseRef.set(value); }}
                       />
-                    );
-                  }}
-                </View>
-
-                <View class="flex-row items-center gap-1.5">
-                  <IconButton
-                    testID="new-workspace-mic-btn"
-                    icon="mic"
-                    size="sm"
-                    variant="ghost"
-                    accessibilityLabel={t("voice.dictation.startLabel")}
-                    onPress={() =>
-                      navigate({ kind: "settings", section: "speech" })
-                    }
-                  />
-                  <Button
-                    testID="new-workspace-submit-btn"
-                    variant="primary"
-                    size="sm"
-                    loading={submitting()}
-                    disabled={
-                      submitting() ||
-                      !activeHost() ||
-                      activeHost()?.state !== "connected" ||
-                      (launchMode() === "chat" && promptText().trim().length === 0)
-                    }
-                    accessibilityLabel={t("newWorkspace.createAction")}
-                    class="size-8 rounded-full px-0"
-                    onPress={() => void handleCreate()}
-                  >
-                    <Icon
-                      name="corner-down-left"
+                    ) : null}
+                    {launchMode() === "terminal" ? (
+                      <Select
+                        testID="new-workspace-terminal-profile-select"
+                        variant="ghost"
+                        size="sm"
+                        presentation="auto"
+                        value={terminalProfile()}
+                        accessibilityLabel={t("newWorkspace.terminalProfileLabel")}
+                        items={[
+                          { value: "default-shell", title: t("newWorkspace.terminalProfileDefault") },
+                          { value: "claude", title: "Claude Code" },
+                          { value: "codex", title: "Codex" },
+                          { value: "opencode", title: "OpenCode" },
+                          { value: "pi", title: "Pi" },
+                        ]}
+                        onChange={({ value }) => { if (value) terminalProfile.set(value); }}
+                      />
+                    ) : null}
+                  </View>
+                  {isolation() === "new_worktree" ? (
+                    <View class="flex-row flex-wrap items-center gap-2">
+                      <Select
+                        testID="new-workspace-branch-action-select"
+                        variant="ghost"
+                        size="sm"
+                        presentation="auto"
+                        value={branchAction()}
+                        accessibilityLabel={t("composerDeep.worktreeBranchActionLabel")}
+                        items={[
+                          { value: "branchOff", title: t("composerDeep.worktreeBranchOff") },
+                          { value: "checkOut", title: t("composerDeep.worktreeCheckOut") },
+                        ]}
+                        onChange={({ value }) => { if (value === "branchOff" || value === "checkOut") branchAction.set(value); }}
+                      />
+                      {branchAction() === "branchOff" ? (
+                        <Input
+                          testID="new-workspace-new-branch-input"
+                          size="sm"
+                          value={newBranchName()}
+                          placeholder={t("composerDeep.worktreeBranchNamePlaceholder")}
+                          accessibilityLabel={t("composerDeep.worktreeBranchNameLabel")}
+                          onChange={({ value }) => newBranchName.set(value)}
+                        />
+                      ) : null}
+                    </View>
+                  ) : null}
+                  {isolation() === "existing_worktree" ? (
+                    <Select
+                      testID="new-workspace-existing-worktree-select"
                       size="sm"
-                      tone="primary-foreground"
+                      presentation="auto"
+                      value={existingWorktreePath() || externalWorktrees[0]?.path || null}
+                      accessibilityLabel={t("composerDeep.worktreeExistingPathLabel")}
+                      items={externalWorktrees.map((entry) => ({ value: entry.path, title: entry.branch ?? entry.path }))}
+                      onChange={({ value }) => { if (value) existingWorktreePath.set(value); }}
                     />
-                  </Button>
+                  ) : null}
+                  {branchAction() === "checkOut" && baseRef() && worktreeOptions().some((entry) => entry.branch === baseRef()) ? (
+                    <Text testID="new-workspace-base-ref-warning" class="text-xs text-warning">
+                      {t("newWorkspace.baseRefCheckedOutWarning", { ref: baseRef() })}
+                    </Text>
+                  ) : null}
                 </View>
-              </View>
-            </View>
+              );
+            }}
+
+            <RichComposer
+              testID="new-workspace-rich-composer"
+              draftId="new-workspace"
+              cwd={activeHost()?.hostId ? projectsMirror().find((item) => item.hostId === activeHost()?.hostId && item.projectId === selectedProjectId())?.rootPath : undefined}
+              getApi={() => {
+                const host = activeHost();
+                return host?.state === "connected" ? HostRuntime.getApi(host.hostId) : null;
+              }}
+              connected={Boolean(activeHost() && activeHost()?.state === "connected")}
+              isRunning={false}
+              initialProvider={activeModelOption()?.provider}
+              initialModel={activeModelOption()?.modelId}
+              initialThinking={selectedThinking() || undefined}
+              onSend={async (text, clientMessageId, attachments) => {
+                promptText.set(text);
+                await handleCreate(text, clientMessageId, attachments);
+              }}
+            />
 
             {/* Inline error or bootstrap notice */}
             {() => {

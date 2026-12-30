@@ -27,10 +27,12 @@ type FixtureMode =
   | "desktop_daemon_step"
   | "desktop_external_daemon"
   | "desktop_relay_step"
-  | "mobile_unavailable";
+  | "mobile_unavailable"
+  | "modern_five_step";
 
 function parseMode(raw: string | null): FixtureMode {
   switch (raw) {
+    case "modern_five_step":
     case "desktop_daemon_step":
     case "desktop_external_daemon":
     case "desktop_relay_step":
@@ -227,15 +229,17 @@ export function OnboardingFixture(): JSX.Element {
 
       {() =>
         ready() && open() ? (
-          <OnboardingWizard
-            open={open()}
-            initialStep={initialStep()}
-            reopened={reopened()}
+        <OnboardingWizard
+          open={open()}
+          legacyThreeStep={mode() !== "modern_five_step"}
+          initialStep={mode() === "modern_five_step" ? 0 : initialStep()}
+          reopened={reopened()}
             reducedMotion={reducedOverride()}
             providerDetector={providerDetector}
             daemonController={daemonController}
             pairingClient={pairingClient}
             onOpenChange={(next) => open.set(next)}
+            onAddProject={() => eventLog.set("project-picker-opened")}
             onSkipped={() => {
               eventLog.set("skipped");
               open.set(false);

@@ -169,6 +169,8 @@ flowchart TD
 | `17` | Wave 3 | P1 | 纯客户端（移动端） | `01, 03, 05, 06, 07, 08, 09, 10` | [17-mobile-and-compact-viewport-600pt-paseo-alignment.md](./issues/17-mobile-and-compact-viewport-600pt-paseo-alignment.md) |
 | `18` | Wave 3 | P0/P1 | 终验门禁 | `01..17` | [18-final-ui-ux-parity-verification-gate-and-visual-signoff.md](./issues/18-final-ui-ux-parity-verification-gate-and-visual-signoff.md) |
 
+`01`–`18` 已随本轮合入归档，不代表全量验收通过。尚未完成的原工单验收项统一转入 [工单 19：剩余对齐与终验](./issues/19-remaining-paseo-parity-and-verification.md)。
+
 ---
 
 ## 5. 统一工程与视觉验收门禁（每张工单必检）

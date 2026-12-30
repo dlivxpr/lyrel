@@ -180,6 +180,8 @@ describe("code_workflow_store dual-keying isolation", () => {
       expandedPaths: [],
       selectedPath: null,
       filterQuery: "",
+      sortMode: "name",
+      showHidden: false,
     });
 
     openWorkspaceTab(WS_A, {

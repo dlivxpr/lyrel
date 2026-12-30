@@ -48,7 +48,6 @@ import {
   Button,
   createNavStack,
   currentDensity,
-  Icon,
   IconButton,
   Input,
   motionReducedDuration,
@@ -59,10 +58,11 @@ import {
   Separator,
   SplitView,
   Surface,
-  type IconName,
+  WindowDragBar,
 } from "../ui";
 import { AgentSessionPane } from "./AgentSessionPane";
 import { CommandCenter } from "./CommandCenter";
+import { KeyboardShortcutsDialog } from "./KeyboardShortcutsDialog";
 import {
   findWorkspaceByIds,
   hostsMirror,
@@ -77,10 +77,7 @@ import {
 import { MobileSheetStack } from "./MobileSheetStack";
 import { Sidebar } from "./Sidebar";
 import { TerminalPane } from "./TerminalPane";
-import {
-  ArchivedWorkspacesDialog,
-  runSafeArchiveWorkspaceFlow,
-} from "./WorkspaceArchiveFlow";
+import { runSafeArchiveWorkspaceFlow } from "./WorkspaceArchiveFlow";
 
 export interface MobileShellProps {
   /** Renders the Settings page inside the mobile workspace panel/column. */
@@ -664,27 +661,6 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
     setMobilePanel(next);
   };
 
-  const tabItems: readonly { id: MobilePanel; icon: IconName; label: () => string; a11y: () => string }[] = [
-    {
-      id: "sidebar",
-      icon: "folder",
-      label: () => t("mobile.panels.sidebar"),
-      a11y: () => t("mobile.actions.openSidebar"),
-    },
-    {
-      id: "workspace",
-      icon: "terminal",
-      label: () => t("mobile.panels.workspace"),
-      a11y: () => t("mobile.actions.openWorkspace"),
-    },
-    {
-      id: "info",
-      icon: "info",
-      label: () => t("mobile.panels.info"),
-      a11y: () => t("mobile.actions.openInfo"),
-    },
-  ];
-
   const activeTitle = () => {
     const panel = mobilePanel();
     if (panel === "sidebar") return t("mobile.panels.sidebar");
@@ -701,9 +677,11 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
   return (
     <View testID="mobile-shell-phone" class="flex-1 bg-background text-foreground">
       {/* Compact mobile header with touch targets >= 44pt (iOS) / >= 48dp (Android). */}
-      <View
+      <WindowDragBar
         testID="mobile-header"
-        class="flex-row items-center justify-between gap-2 border-b border-border bg-sidebar px-2 py-1"
+        safeLeft={platform.desktop}
+        safeRight={platform.desktop}
+        class="justify-between gap-2 border-b border-border bg-sidebar px-2 py-1"
         style={{ minHeight: scaledMinRowHeight(minTarget() + 8, fontScale()) }}
       >
         <View class="flex-row items-center gap-1">
@@ -745,6 +723,15 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
             onPress={() => void commandBus.execute(COMMAND_IDS.commandCenterOpen, "button")}
           />
           <IconButton
+            testID="mobile-header-info-btn"
+            icon="info"
+            size="md"
+            variant="ghost"
+            selected={mobilePanel() === "info"}
+            accessibilityLabel={t("mobile.actions.openInfo")}
+            onPress={() => setMobilePanel("info")}
+          />
+          <IconButton
             testID="mobile-header-settings-btn"
             icon="settings"
             size="md"
@@ -757,7 +744,7 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
             }}
           />
         </View>
-      </View>
+      </WindowDragBar>
 
       {/* 3-panel native spring swipe viewport (zero JS timer loops). */}
       <View
@@ -816,53 +803,15 @@ function MobilePhoneShell(props: MobilePhoneShellProps): JSX.Element {
         </View>
       </View>
 
-      {/* Accessible bottom 3-panel switcher (touch target >= 44pt / 48dp, body >= 16pt). */}
-      <View
-        testID="mobile-panel-switcher"
-        role="tablist"
-        class="flex-row items-stretch border-t border-border bg-sidebar px-2 py-1"
-      >
-        {tabItems.map((item) => (
-          <View class="flex-1 px-1">
-            <Button
-              testID={`mobile-tab-${item.id}`}
-              role="tab"
-              variant={mobilePanel() === item.id ? "secondary" : "ghost"}
-              size="md"
-              selected={mobilePanel() === item.id}
-              accessibilityLabel={item.a11y()}
-              class="w-full"
-              onPress={() => setMobilePanel(item.id)}
-            >
-              <View class="flex-row items-center justify-center gap-1.5">
-                <Icon
-                  name={item.icon}
-                  size="sm"
-                  tone={mobilePanel() === item.id ? "primary-foreground" : "muted-foreground"}
-                />
-                <Text
-                  class={
-                    mobilePanel() === item.id
-                      ? "text-base font-medium text-primary-foreground"
-                      : "text-base font-normal text-foreground"
-                  }
-                >
-                  {item.label()}
-                </Text>
-              </View>
-            </Button>
-          </View>
-        ))}
-      </View>
     </View>
   );
 }
 
 /**
  * Non-desktop adaptive application shell (`platform.desktop === false`):
- * - Tablet (`>= 700pt`): native `SplitView` with sidebar / content / detail `NavStack`s
- * - Phone (`< 700pt`): Left (`sidebar`) / Center (`workspace`) / Right (`info`)
- *   3-panel native spring swipe with `reduceMotion` `150ms` opacity fallback
+ * - Split (`>= 600pt`): native `SplitView` with sidebar / content / detail `NavStack`s
+ * - Compact (`< 600pt`): Left (`sidebar`) / Center (`workspace`) / Right (`info`)
+ *   3-panel native spring swipe with header panel controls and no fixed bottom bar
  * - Single global **Sheet** stack supporting transient **Sheet tab** views
  * - iOS `InputAccessoryView` keyboard bar (omitted on non-iOS)
  * - Android `BackHandler` popping strictly: top overlay/`Sheet` → center panel → nav stack
@@ -897,7 +846,6 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
   });
   const quickDraft = signal("");
   const newWorkspaceOpen = signal(false);
-  const archivedOpen = signal(false);
   const statusNotice = signal<string | null>(null);
   const stopCommands = registerMobileCommands();
 
@@ -986,7 +934,7 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
             onQuickDraftChange={(next) => quickDraft.set(next)}
             onOpenWorkspace={handleOpenWorkspace}
             onNewWorkspace={handleOpenNewWorkspace}
-            onOpenArchived={() => archivedOpen.set(true)}
+            onOpenArchived={() => void commandBus.execute(COMMAND_IDS.commandCenterArchived, "button")}
             onArchiveWorkspace={handleArchiveWorkspace}
           />
         ) : (
@@ -997,7 +945,7 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
             onQuickDraftChange={(next) => quickDraft.set(next)}
             onOpenWorkspace={handleOpenWorkspace}
             onNewWorkspace={handleOpenNewWorkspace}
-            onOpenArchived={() => archivedOpen.set(true)}
+            onOpenArchived={() => void commandBus.execute(COMMAND_IDS.commandCenterArchived, "button")}
             onArchiveWorkspace={handleArchiveWorkspace}
           />
         )
@@ -1029,18 +977,9 @@ export function MobileShell(props: MobileShellProps): JSX.Element {
         }}
       />
 
-      <ArchivedWorkspacesDialog
-        open={archivedOpen()}
-        hostId={activeHost()?.hostId ?? null}
-        onOpenChange={(open) => archivedOpen.set(open)}
-        onRestored={(_id, name) => {
-          statusNotice.set(t("shell.archive.undoSuccess", { name }));
-          void refreshDirectoryMirror();
-        }}
-      />
-
       <MobileSheetStack />
-      <CommandCenter />
+      <CommandCenter onOpenWorkspace={handleOpenWorkspace} />
+      <KeyboardShortcutsDialog />
       <UsageModal />
     </View>
   );

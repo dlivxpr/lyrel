@@ -1,4 +1,15 @@
 export { BranchSwitcher, type BranchSwitcherProps } from "./BranchSwitcher";
+export {
+  openWithDefaultApplication,
+  projectExternalTargets,
+  readExternalTargetProjection,
+  resolvePreferredExternalTarget,
+  revealWithDefaultFileManager,
+  type ExternalTarget,
+  type ExternalTargetKind,
+  type ExternalTargetPlatform,
+  type ExternalTargetProjection,
+} from "./external_targets";
 export { EditorPanel, type EditorPanelProps } from "./EditorPanel";
 export {
   buildImageDataUri,

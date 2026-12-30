@@ -6,6 +6,7 @@ export { IconButton, type IconButtonProps } from "./IconButton";
 export { Input, type InputProps } from "./Input";
 export { Radio, RadioGroup, type RadioGroupProps, type RadioProps } from "./RadioGroup";
 export { Select, type SelectProps } from "./Select";
+export { SegmentedControl, type SegmentedControlItem, type SegmentedControlProps } from "./SegmentedControl";
 export { ShortcutInput, type ShortcutInputProps } from "./ShortcutInput";
 export {
   MotionPreferenceContext,

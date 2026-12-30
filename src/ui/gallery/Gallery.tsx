@@ -29,6 +29,7 @@ import { OverlaysSection } from "./OverlaysSection";
 import { FeedbackDataSection } from "./FeedbackDataSection";
 import { CodeSection } from "./CodeSection";
 import { PlotSection } from "./PlotSection";
+import { Ticket01Section } from "./Ticket01Section";
 import { GalleryButton } from "./GalleryButton";
 import {
   FileIcon,
@@ -503,6 +504,8 @@ export function Gallery(props: GalleryProps): JSX.Element {
           <CodeSection />
 
           <PlotSection />
+
+          <Ticket01Section />
 
           <View class="gap-3">
             <SectionHeading title={t("gallery.sections.icons")} />

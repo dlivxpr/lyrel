@@ -1,6 +1,8 @@
 import { expect, test } from "nsh/test";
 import {
+  COMPACT_VIEWPORT_MIN_WIDTH,
   FADING_EDGE_LENGTH,
+  isCompactViewport,
   resolveDensity,
   scaledMinRowHeight,
 } from "./density";
@@ -9,11 +11,29 @@ test("defines the shared borderless scroll fading edge length", () => {
   expect(FADING_EDGE_LENGTH).toBe(12);
 });
 
+test("uses one 600pt compact boundary for dock and compact projections", () => {
+  expect(COMPACT_VIEWPORT_MIN_WIDTH).toBe(600);
+  expect(isCompactViewport(599)).toBe(true);
+  expect(isCompactViewport(600)).toBe(false);
+  expect(resolveDensity({ desktop: true, os: "windows", viewportWidth: 599 }).layout).toEqual({
+    compact: true,
+    dock: false,
+    settingsColumns: 1,
+    inlineRename: false,
+  });
+  expect(resolveDensity({ desktop: true, os: "windows", viewportWidth: 600 }).layout).toEqual({
+    compact: false,
+    dock: true,
+    settingsColumns: 1,
+    inlineRename: false,
+  });
+});
+
 test("resolves compact pointer density for Desktop and desktop Web", () => {
   for (const os of ["windows", "macos", "linux", "web"]) {
     const density = resolveDensity({ desktop: true, os, fontScale: 1 });
     expect(density.family).toBe("desktop");
-    expect(density.buttons).toEqual({ sm: 24, md: 28, lg: 32 });
+    expect(density.buttons).toEqual({ sm: 28, md: 32, lg: 36 });
     expect(density.icons).toEqual({ sm: 14, md: 16, lg: 16 });
     expect(density.rows).toEqual({ compact: 28, default: 32, comfortable: 36 });
     expect(density.supportsHover).toBe(true);
@@ -48,6 +68,18 @@ test("resolves touch density for iOS and Android with platform minimum targets",
   expect(android.supportsTooltips).toBe(false);
   expect(android.overlayPresentation).toBe("sheet");
 });
+
+ test("resolves viewport breakpoints independently of platform desktop flags", () => {
+  const narrow = resolveDensity({ desktop: true, os: "windows", viewportWidth: 599, pointer: true });
+  const touchLaptop = resolveDensity({ desktop: true, os: "windows", viewportWidth: 800, pointer: false, touch: true });
+  const wide = resolveDensity({ desktop: true, os: "windows", viewportWidth: 1280, pointer: true });
+  expect(narrow.layout.compact).toBe(true);
+  expect(narrow.layout.settingsColumns).toBe(1);
+  expect(touchLaptop.family).toBe("mobile");
+  expect(touchLaptop.overlayPresentation).toBe("sheet");
+  expect(touchLaptop.layout.settingsColumns).toBe(2);
+  expect(wide.layout.settingsColumns).toBe(3);
+ });
 
 test("scales mobile row minimum heights and body text upward with fontScale", () => {
   const normal = resolveDensity({ desktop: false, os: "ios", fontScale: 1 });

@@ -27,6 +27,7 @@ import {
   Textarea,
 } from "../ui";
 import { hostsMirror } from "./directory_state";
+import { ProviderAuthenticationSection } from "./ProviderAuthenticationSection";
 
 const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   claude: "Claude",
@@ -764,6 +765,10 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
                         const out = outcome();
                         return (
                           <View class="gap-2 border-t border-border/60 bg-surface-1 px-4 py-3">
+                            <ProviderAuthenticationSection
+                              hostId={activeHost()?.hostId ?? null}
+                              providerId={p.provider}
+                            />
                             {s && !s.available && s.error ? (
                               <Text
                                 testID={`provider-error-${p.provider}`}

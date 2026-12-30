@@ -76,6 +76,15 @@ function permissionButtonVariant(kind: string): "primary" | "outline" | "destruc
   return "outline";
 }
 
+function formatTurnEndTime(raw: string | null): string | null {
+  if (!raw) return null;
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime())) return null;
+  const hours = String(date.getHours()).padStart(2, "0");
+  const minutes = String(date.getMinutes()).padStart(2, "0");
+  return `${hours}:${minutes}`;
+}
+
 export interface PermissionApprovalCardProps {
   request: PermissionRequestDto;
   busy?: boolean;
@@ -678,10 +687,23 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
       ) : null}
 
       {durationLabel() ? (
-        <Text class="pl-1 text-xs text-muted-foreground tabular-nums">
-          {durationLabel()}
+        <Text
+          testID={`turn-worked-${props.summary.turnId}`}
+          class="pl-1 text-xs text-muted-foreground tabular-nums"
+        >
+          {t("timelineDeep.turnWorked", {
+            seconds: durationLabel()?.replace(/s$/, "") ?? "0",
+          })}
         </Text>
       ) : null}
+      {() => {
+        const endedAt = props.summary.completed ? formatTurnEndTime(props.summary.endedAt) : null;
+        return endedAt ? (
+          <Text class="text-xs text-muted-foreground tabular-nums">
+            {t("timelineDeep.turnEndedAt", { at: endedAt })}
+          </Text>
+        ) : null;
+      }}
 
       {!props.summary.completed ? (
         <Badge variant="info" size="sm">

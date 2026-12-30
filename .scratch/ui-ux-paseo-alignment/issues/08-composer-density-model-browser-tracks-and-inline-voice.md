@@ -1,6 +1,6 @@
 # 08: Composer 完整交互、5 档响应密度、模型选择器、悬浮 Tracks 与内联语音
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -54,3 +54,11 @@
 
 - `nsh check`、`nsh build`、`nsh test`（涵盖密度滞后、历史回溯、队列恢复、SVG 圆弧角度、双提交听写与键盘跨栏选择）。
 - Windows 11 实机对比 `08`、`08b`、`09` 截取 Light/Dark 下 Composer、模型选择器、Tracks、听写与语音覆盖层。
+
+## Comments
+
+- 已集成 `3a006ac67c03` 与 `ef70b0911a7e`：五级 Composer density + 12px hysteresis、ContextWindowRing 投影/阈值颜色、Queue draft 文本/attachments/options 恢复、Dictation `Insert` 与 `Insert & Send`；修复集成后的 context token limit 与 queue snapshot 类型错误。
+- 集成后已运行：`nsh check` 通过；`nsh test src/composer/composer_density.test.ts src/composer/ContextWindowRing.test.ts src/composer/tracks.test.ts src/voice/composer_dictation_e2e.test.tsx --offline` 通过，21/21；`git diff --check` 通过。
+- 尚未完成 Windows/其他平台视觉验收、后端 queue snapshot/protocol 和 ticket 14 BackgroundWorkTrack；保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

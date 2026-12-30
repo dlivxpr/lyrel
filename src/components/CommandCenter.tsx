@@ -1,134 +1,452 @@
-import { effect, signal, Text, View, type JSX } from "nsh";
+import { computed, effect, keymap, linkedSignal, List, platform, signal, Text, View, windowSize, type JSX } from "nsh";
 import { t } from "nsh/i18n";
-import { commandBus, type CommandSearchItem } from "../actions";
-import {
-  commandCenterOpen,
-  setCommandCenterOpen,
-} from "../store";
-import { Command, Dialog, type CommandItem } from "../ui";
+import { currentWindow } from "nsh/desktop";
+import { HostRuntime, type ArchivedWorkspaceSummaryDto, type FsEntryDto, type HostApi } from "lyrel-native";
+import { COMMAND_IDS, commandBus, formatShortcutLabel } from "../actions";
+import type { ComposerModelChoice } from "../composer/RichComposer";
+import { parseForgeStatus } from "../forge/registry";
+import { listPluginCommands } from "../plugins";
+import { commandCenterOpen, getChangeRequestState, setCommandCenterOpen, setShellStatusBanner, setThemePreset, themePreset } from "../store";
+import { orderRecentWorkspaces, workspaceKey, workspaceVisits } from "../store/workspace_mru_store";
+import { Button, Command, Dialog, Icon, IconButton, Input, PASEO_THEME_OPTIONS, ProviderIcon, SegmentedControl, type CommandItem, type IconName } from "../ui";
+import { COMMAND_CENTER_TABS, paletteRequest, type CommandCenterChild, type CommandCenterTab } from "./command_center_state";
+import { changeRequestQuery, fuzzyMatch } from "./command_center_search";
+import { hostsMirror, projectsMirror, refreshDirectoryMirror, workspacesMirror, type DirectoryWorkspaceView } from "./directory_state";
 
-export interface CommandCenterProps {
-  /** Optional callback to restore keyboard focus after Escape or selection closes the dialog. */
-  onRestoreFocus?: () => void;
+interface ArchiveRow {
+  hostId: string;
+  hostLabel: string;
+  workspace: ArchivedWorkspaceSummaryDto;
 }
 
-/**
- * Global Command Center overlay (`Dialog` + `Command` with `filterable={false}`).
- * Aggregates registered commands and async providers (e.g. live Workspaces)
- * through the single domain command bus, registers the `"overlay"` context while
- * open so background shortcuts never misfire, and restores focus on close.
- */
+interface AgentMatch {
+  name: string;
+  provider?: string;
+  archived: boolean;
+}
+
+interface PaletteItem extends CommandItem {
+  detail?: string;
+  icon?: IconName;
+  provider?: string;
+  shortcutLabel?: string;
+  keepOpen?: boolean;
+  archive?: ArchiveRow;
+  run?: () => void | Promise<void>;
+}
+
+interface CommandCenterProps {
+  onOpenWorkspace: (workspace: DirectoryWorkspaceView) => void;
+  activeWorkspace?: () => DirectoryWorkspaceView | null;
+  onOpenFile?: (path: string) => void;
+  modelChoices?: () => readonly ComposerModelChoice[];
+  onRestored?: (hostId: string, workspaceId: string) => void;
+}
+
+function usingApi<T>(hostId: string, run: (api: HostApi) => Promise<T>): Promise<T> {
+  return (async () => {
+    const api = HostRuntime.getApi(hostId);
+    try { return await run(api); } finally { api.dispose(); }
+  })();
+}
+
+async function listSearchFiles(api: HostApi, cwd: string, path: string, recursive: boolean, active: () => boolean): Promise<FsEntryDto[]> {
+  const root = await api.fileExplorerList(cwd, path || undefined);
+  if (!recursive) return root.entries;
+  const queue = root.entries.filter((entry) => entry.kind === "directory");
+  const found = root.entries.slice(0, 1500);
+  for (let cursor = 0; active() && cursor < queue.length && cursor < 24 && found.length < 1500;) {
+    const batch = queue.slice(cursor, Math.min(cursor + 4, 24));
+    cursor += batch.length;
+    const results = await Promise.allSettled(batch.map((entry) => api.fileExplorerList(cwd, entry.path)));
+    for (const result of results) {
+      if (result.status !== "fulfilled") continue;
+      for (const entry of result.value.entries) {
+        if (found.length === 1500) break;
+        found.push(entry);
+        if (entry.kind === "directory" && queue.length < 24) queue.push(entry);
+      }
+    }
+  }
+  return found;
+}
+
+function MatchText(props: { label: string; query: string; detail?: boolean }): JSX.Element {
+  const matches = fuzzyMatch(props.label, props.query);
+  const textClass = props.detail ? "text-xs text-muted-foreground" : "text-sm text-foreground";
+  if (!matches?.length) return <Text class={`truncate ${textClass}`}>{props.label}</Text>;
+  const spans: Array<{ text: string; mark: boolean }> = [];
+  const set = new Set(matches);
+  for (let start = 0; start < props.label.length;) {
+    const mark = set.has(start);
+    let end = start + 1;
+    while (end < props.label.length && set.has(end) === mark) end++;
+    spans.push({ text: props.label.slice(start, end), mark });
+    start = end;
+  }
+  return <View class="min-w-0 flex-row overflow-hidden">{spans.map(({ text, mark }) => <Text class={`truncate ${textClass} ${mark ? "font-semibold text-primary" : ""}`}>{text}</Text>)}</View>;
+}
+
 export function CommandCenter(props: CommandCenterProps): JSX.Element {
-  const query = signal("");
-  const items = signal<CommandSearchItem[]>([]);
-  const loading = signal(false);
-  let requestSeq = 0;
+  const window = currentWindow();
+  const open = () => commandCenterOpen() && paletteRequest().windowId === window.id;
+  const resetOnRequest = <T,>(initial: T) => linkedSignal<T>(() => { paletteRequest(); return initial; });
+  const query = resetOnRequest("");
+  const searching = computed(() => Boolean(query().trim()));
+  const tab = linkedSignal(() => paletteRequest().tab);
+  const child = linkedSignal(() => paletteRequest().child);
+  const rootQuery = resetOnRequest("");
+  const path = resetOnRequest("");
+  const archiveDetail = resetOnRequest<ArchiveRow | null>(null);
+  const archives = signal<readonly ArchiveRow[]>([]);
+  const archiveErrors = signal<readonly string[]>([]);
+  const loadingArchives = signal(false);
+  const files = signal<readonly FsEntryDto[]>([]);
+  const loadingFiles = signal(false);
+  const fileError = signal(false);
+  const agents = signal<ReadonlyMap<string, AgentMatch[]>>(new Map());
+  const restoring = signal<string | null>(null);
+  const notice = resetOnRequest("");
 
-  const closeAndRestore = () => {
-    setCommandCenterOpen(false);
-    props.onRestoreFocus?.();
+  const close = () => { if (open()) setCommandCenterOpen(false); };
+  const back = () => {
+    if (path()) {
+      path.set(path().split("/").slice(0, -1).join("/"));
+      query.set("");
+    } else {
+      child.set(undefined);
+      archiveDetail.set(null);
+      query.set(rootQuery());
+      notice.set("");
+    }
+  };
+  const escape = () => {
+    if (query()) query.set("");
+    else if (child() || archiveDetail()) back();
+    else close();
+  };
+  const selectTab = (next: CommandCenterTab) => {
+    tab.set(next);
+    child.set(undefined);
+    archiveDetail.set(null);
+    path.set("");
+    notice.set("");
+  };
+  const enterChild = (next: CommandCenterChild) => {
+    rootQuery.set(query());
+    query.set("");
+    path.set("");
+    child.set(next);
   };
 
-  const runSearch = (nextQuery: string) => {
-    const seq = ++requestSeq;
-    loading.set(true);
-    void commandBus
-      .search(nextQuery)
-      .then((results) => {
-        if (seq !== requestSeq) return;
-        items.set(results);
-      })
-      .finally(() => {
-        if (seq === requestSeq) loading.set(false);
-      });
-  };
-
-  // Register overlay context & fetch initial items whenever Command Center opens.
   effect(() => {
-    const open = commandCenterOpen();
-    if (!open) return;
+    if (!open()) return;
     let active = true;
-    let popOverlay: (() => void) | null = null;
+    let stop: (() => void) | undefined;
     queueMicrotask(() => {
       if (!active) return;
-      query.set("");
-      runSearch("");
-      popOverlay = commandBus.pushOverlay({
-        id: "command-center",
-        dismiss: () => setCommandCenterOpen(false),
-        restoreFocus: props.onRestoreFocus,
-      });
+      const stopOverlay = commandBus.pushOverlay({ id: "command-center", dismiss: close, onEscape: escape });
+      const cycle = (direction: number) => {
+        if (child() || archiveDetail()) return;
+        const index = COMMAND_CENTER_TABS.indexOf(tab());
+        selectTab(COMMAND_CENTER_TABS[(index + direction + COMMAND_CENTER_TABS.length) % COMMAND_CENTER_TABS.length]);
+      };
+      const stopCycle = keymap.bind({ tab: () => cycle(1), "shift+tab": () => cycle(-1) }, { scope: "app", overFocused: true, when: "always" });
+      stop = () => { stopCycle(); stopOverlay(); };
     });
-    return () => {
-      active = false;
-      popOverlay?.();
-    };
+    return () => { active = false; stop?.(); };
   });
 
-  const commandItems = (): CommandItem[] =>
-    items().map((item) => ({
-      id: item.id,
-      label: item.label,
-      group: item.group,
-      shortcutLabel: item.shortcutLabel,
-      disabled: item.disabled,
-      checked: item.checked,
-      keywords: item.keywords ? [...item.keywords] : undefined,
-    }));
+  effect(() => {
+    if (!open() || child() || (tab() !== "all" && tab() !== "archived" && tab() !== "workspaces")) return;
+    const hosts = hostsMirror().filter((host) => host.state === "connected");
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      loadingArchives.set(hosts.length > 0);
+      archives.set([]);
+      archiveErrors.set([]);
+      agents.set(new Map());
+      const jobs = hosts.map(async (host) => ({ host, rows: await usingApi(host.hostId, (api) => api.listArchivedWorkspaces(50, false)) }));
+      void Promise.allSettled(jobs).then((results) => {
+        if (!active) return;
+        archives.set(results.flatMap((result) => result.status === "fulfilled" ? result.value.rows.map((workspace) => ({ hostId: result.value.host.hostId, hostLabel: result.value.host.label, workspace })) : []));
+        archiveErrors.set(results.flatMap((result, index) => result.status === "rejected" ? [hosts[index].label] : []));
+        loadingArchives.set(false);
+      });
+      void Promise.allSettled(hosts.map(async (host) => {
+        const raw = await usingApi(host.hostId, (api) => api.listAgents(false, false));
+        const payload = raw && typeof raw === "object" && "payload" in raw ? raw.payload : null;
+        const rows = payload && typeof payload === "object"
+          ? ("entries" in payload && Array.isArray(payload.entries) ? payload.entries : "agents" in payload && Array.isArray(payload.agents) ? payload.agents : []) : [];
+        return { hostId: host.hostId, rows };
+      })).then((results) => {
+        if (!active) return;
+        const next = new Map<string, AgentMatch[]>();
+        for (const result of results) {
+          if (result.status !== "fulfilled") continue;
+          for (const agent of result.value.rows) {
+            if (!agent || typeof agent !== "object" || typeof agent.workspaceId !== "string" || agent.internal || agent.background || agent.parentAgentId) continue;
+            const name = agent.title ?? agent.name ?? agent.id;
+            if (typeof name !== "string") continue;
+            const key = workspaceKey({ hostId: result.value.hostId, workspaceId: agent.workspaceId });
+            const entries = next.get(key) ?? [];
+            entries.push({ name, provider: typeof agent.provider === "string" ? agent.provider : undefined, archived: Boolean(agent.archivedAt) });
+            next.set(key, entries);
+          }
+        }
+        agents.set(next);
+      });
+    });
+    return () => { active = false; };
+  });
 
-  const handleSelect = (event: { id: string }) => {
-    const dynamic = items().find((i) => i.id === event.id)?.runDynamic;
-    closeAndRestore();
-    if (dynamic) {
-      void dynamic();
-      return;
+  effect(() => {
+    if (!open() || child() !== "files") return;
+    const ws = props.activeWorkspace?.();
+    const directory = path();
+    // Only switch between browsing and searching; typing additional characters filters the same snapshot.
+    const recursive = searching();
+    let active = true;
+    queueMicrotask(() => {
+      if (!active) return;
+      files.set([]);
+      fileError.set(false);
+      loadingFiles.set(Boolean(ws));
+      if (!ws) return;
+      void usingApi(ws.hostId, (api) => listSearchFiles(api, ws.cwd, directory, recursive, () => active)).then(
+        (rows) => { if (active) files.set(rows); },
+        () => { if (active) { files.set([]); fileError.set(true); } },
+      ).finally(() => { if (active) loadingFiles.set(false); });
+    });
+    return () => { active = false; };
+  });
+
+  const restore = async (archive: ArchiveRow) => {
+    if (restoring()) return;
+    const id = workspaceKey({ hostId: archive.hostId, workspaceId: archive.workspace.workspaceId });
+    restoring.set(id);
+    notice.set("");
+    try {
+      await usingApi(archive.hostId, (api) => api.unarchiveWorkspace(archive.workspace.workspaceId));
+      archives.update((rows) => rows.filter((entry) => entry.hostId !== archive.hostId || entry.workspace.workspaceId !== archive.workspace.workspaceId));
+      archiveDetail.set(null);
+      props.onRestored?.(archive.hostId, archive.workspace.workspaceId);
+      const message = t("shell.archive.undoSuccess", { name: archive.workspace.title ?? archive.workspace.displayName });
+      notice.set(message);
+      setShellStatusBanner(message);
+      void refreshDirectoryMirror();
+    } catch (error) {
+      notice.set(String(error));
+    } finally {
+      restoring.set(null);
     }
-    void commandBus.execute(event.id, "palette");
   };
+
+  const items = (): PaletteItem[] => {
+    const needle = query();
+    const matches = (...text: Array<string | undefined | null>) => text.some((part) => part && fuzzyMatch(part, needle) !== null);
+    const pane = child();
+    const detail = archiveDetail();
+    if (detail) {
+      const id = workspaceKey({ hostId: detail.hostId, workspaceId: detail.workspace.workspaceId });
+      return [
+        { id: "archive:restore", label: t("shortcutsV23.restore", { name: detail.workspace.title ?? detail.workspace.displayName }), disabled: restoring() !== null, icon: "archive", keepOpen: true, run: () => restore(detail) },
+        ...(agents().get(id) ?? []).filter((agent) => agent.archived && matches(agent.name)).map((agent, index) => ({ id: `agent:archive:${index}`, label: agent.name, provider: agent.provider, group: t("shortcutsV23.agents"), disabled: true })),
+      ];
+    }
+    if (pane === "files") return files().filter((file) => !needle.trim() || matches(file.path)).map((file) => ({
+      id: `file:${file.path}`, label: file.name, detail: file.path, icon: file.kind === "directory" ? "folder" : "file",
+      keepOpen: file.kind === "directory", run: () => {
+        if (file.kind === "directory") { path.set(file.path); query.set(""); }
+        else props.onOpenFile?.(file.path);
+      },
+    }));
+    if (pane === "themes") return PASEO_THEME_OPTIONS.map((theme) => ({
+      id: theme.id, label: t(theme.labelKey as Parameters<typeof t>[0]), checked: theme.id === themePreset(), icon: "palette" as const,
+      run: () => setThemePreset(theme.id),
+    })).filter((row) => matches(row.label));
+    if (pane === "models") return (props.modelChoices?.() ?? []).filter((model) => matches(model.label, model.provider)).map((model) => ({
+      id: model.id, label: model.label, detail: model.provider, provider: model.provider, checked: model.selected, run: model.select,
+    }));
+    const pluginCommands = listPluginCommands();
+    if (pane === "plugins") return pluginCommands.filter((row) => matches(row.label, row.pluginId)).map((row) => {
+      const def = commandBus.getCommand(row.canonicalId);
+      return { id: row.canonicalId, label: row.label, group: row.pluginId, icon: "blocks", disabled: !def || !commandBus.canExecute(def.id, "palette"), shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)) };
+    });
+    const root = tab();
+    const all = root === "all";
+    const empty = needle.trim() === "";
+    const result: PaletteItem[] = [];
+    if (all || root === "workspaces") {
+      const request = changeRequestQuery(needle);
+      const hosts = new Map(hostsMirror().map((host) => [host.hostId, host.serverId]));
+      const projects = new Map(projectsMirror().map((project) => [`${project.hostId}:${project.projectId}`, project.customName ?? project.displayName]));
+      const rows = orderRecentWorkspaces(workspacesMirror(), workspaceVisits());
+      for (const ws of all && empty ? rows.slice(0, 3) : rows) {
+        const id = workspaceKey(ws);
+        const name = ws.title ?? ws.displayName;
+        const project = projects.get(`${ws.hostId}:${ws.projectId}`);
+        const agent = empty ? undefined : agents().get(id)?.find((item) => !item.archived && matches(item.name));
+        const forge = request ? parseForgeStatus(getChangeRequestState(hosts.get(ws.hostId) ?? ws.hostId, ws.cwd).status) : null;
+        const foundRequest = request && forge?.pullRequest?.number === request.number && forge.changeRequestNumberPrefix === request.prefix ? forge.pullRequest : null;
+        if (request ? !foundRequest : !empty && !agent && !matches(name, project, ws.hostLabel, ws.branch, ws.cwd)) continue;
+        result.push({
+          id: `workspace:${id}`, label: name, group: all && empty ? t("shortcutsV23.recentWorkspaces") : t("shortcutsV23.workspaces"),
+          detail: [agent?.name ?? foundRequest?.reference ?? project, ws.branch, ws.hostLabel].filter(Boolean).join(" · "),
+          icon: ws.pinned ? "pin" : ws.branch ? "git-branch" : "folder", provider: agent?.provider, run: () => props.onOpenWorkspace(ws),
+        });
+      }
+    }
+    if (all || root === "archived") {
+      const sorted = [...archives()].sort((a, b) => (b.workspace.archivedAt ?? "").localeCompare(a.workspace.archivedAt ?? ""));
+      const group = all && empty ? t("shortcutsV23.recentArchives") : t("shortcutsV23.archived");
+      for (const row of all && empty ? sorted.slice(0, 2) : sorted) {
+        const name = row.workspace.title ?? row.workspace.displayName;
+        const id = workspaceKey({ hostId: row.hostId, workspaceId: row.workspace.workspaceId });
+        const agent = empty ? undefined : agents().get(id)?.find((item) => item.archived && matches(item.name));
+        if (!empty && !agent && !matches(name, row.workspace.branch, row.workspace.cwd, row.hostLabel)) continue;
+        result.push({ id: `archive:${id}`, label: name, group, detail: [agent?.name, row.workspace.branch, row.hostLabel].filter(Boolean).join(" · "), icon: "archive", provider: agent?.provider, archive: row, keepOpen: true, run: () => { rootQuery.set(query()); query.set(""); archiveDetail.set(row); } });
+      }
+      if (all && empty) result.push({ id: "archives:all", label: t("shortcutsV23.allArchives"), group, icon: "archive", keepOpen: true, run: () => selectTab("archived") });
+    }
+    if (all || root === "actions") {
+      commandBus.revision();
+      const workspaceActions: PaletteItem[] = [];
+      const generalActions: PaletteItem[] = [];
+      for (const [view, icon] of [["files", "file"], ["models", "brain"], ["themes", "palette"], ["plugins", "blocks"]] as const) {
+        const label = t(`shortcutsV23.${view}`);
+        if ((!empty && !matches(label)) || (view === "files" && (!props.activeWorkspace?.() || !props.onOpenFile)) || (view === "models" && !props.modelChoices?.().length) || (view === "plugins" && !pluginCommands.length)) continue;
+        const id = view === "files" ? COMMAND_IDS.commandCenterFiles : view === "models" ? COMMAND_IDS.composerModel : undefined;
+        const def = id ? commandBus.getCommand(id) : undefined;
+        const scoped = view === "models" || view === "files";
+        (scoped ? workspaceActions : generalActions).push({ id: `child:${view}`, label, icon, shortcutLabel: def && formatShortcutLabel(commandBus.effectiveShortcut(def)), group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"), keepOpen: true, run: () => enterChild(view) });
+      }
+      const pluginIds = new Set(pluginCommands.map((row) => row.canonicalId));
+      for (const def of commandBus.listCommands()) {
+        if (def.showInPalette === false || def.id === COMMAND_IDS.commandCenterOpen || pluginIds.has(def.id) || def.disabled?.()) continue;
+        const label = def.label();
+        if (!empty && !matches(label, def.group?.(), ...(def.keywords?.() ?? []))) continue;
+        const scoped = /^(workspace|agent|tab|terminal|file|diff|browser|composer)\./.test(def.id);
+        (scoped ? workspaceActions : generalActions).push({ id: def.id, label, icon: "command", group: t(scoped ? "shortcutsV23.workspaceActions" : "shortcutsV23.actions"), shortcutLabel: formatShortcutLabel(commandBus.effectiveShortcut(def)), checked: def.checked?.() });
+      }
+      result.push(...workspaceActions, ...generalActions);
+    }
+    return result;
+  };
+
+  const loading = () => child() === "files" ? loadingFiles() : !child() && !archiveDetail() && (tab() === "all" || tab() === "archived") && loadingArchives();
+  const root = () => !child() && !archiveDetail();
+  const placeholder = () => child() ? t(`shortcutsV23.${child()!}`) : t("shell.commandCenter.placeholder");
+  const emptyLabel = () => fileError() && child() === "files" ? t("shortcutsV23.fileLoadError") : tab() === "archived" && !query() ? t("shortcutsV23.noArchives") : t("shell.commandCenter.empty");
+  const tabs = () => <SegmentedControl testID="command-center-tabs" variant="pills" value={tab()} items={COMMAND_CENTER_TABS.map((value) => ({ value, label: t(`shortcutsV23.${value}`) }))} onChange={({ value }) => selectTab(value as CommandCenterTab)} />;
+  const header = () => (
+    <View class="flex-row items-center gap-2 px-2 py-2">
+      <IconButton testID="command-center-back" icon="arrow-left" variant="ghost" size="sm" accessibilityLabel={t("shortcutsV23.back")} onPress={back} />
+      <Text class="min-w-0 flex-1 truncate text-sm font-medium text-foreground">{path() || (child() ? t(`shortcutsV23.${child()!}`) : archiveDetail()?.workspace.title ?? archiveDetail()?.workspace.displayName)}</Text>
+    </View>
+  );
+  const status = () => notice() || (archiveErrors().length && !child() ? t("shortcutsV23.archiveLoadError", { hosts: archiveErrors().join(", ") }) : "");
+  const run = (row: PaletteItem | undefined) => {
+    if (!row || row.disabled) return;
+    if (!row.keepOpen) close();
+    if (row.run) void row.run();
+    else void commandBus.execute(row.id, "palette");
+  };
+  const rowContent = (row: PaletteItem) => (
+    <View class="min-w-0 flex-1 flex-row items-center gap-2">
+      {row.provider ? <ProviderIcon provider={row.provider} size="sm" /> : row.icon ? <Icon name={row.icon} size="sm" tone="muted-foreground" /> : null}
+      <View class="min-w-0 flex-1 gap-0.5">
+        <MatchText label={row.label} query={query()} />
+        {row.detail ? <MatchText label={row.detail} query={query()} detail /> : null}
+      </View>
+      {row.checked ? <Icon name="check" size="sm" tone="primary" /> : null}
+      {row.shortcutLabel ? <Text class="rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground">{row.shortcutLabel}</Text> : null}
+    </View>
+  );
+  const restoreButton = (row: PaletteItem) => row.archive ? (
+    <IconButton testID={`restore-${row.id}`} icon="rotate-ccw" size="sm" variant="ghost" disabled={restoring() !== null} accessibilityLabel={t("shortcutsV23.restore", { name: row.label })} onPress={() => void restore(row.archive!)} />
+  ) : null;
 
   return (
     <Dialog
       testID="command-center-dialog"
-      open={commandCenterOpen()}
-      closeOnEscape
-      closeOnBackdropPress
-      autoFocus
+      open={open()}
+      closeOnEscape={false}
       accessibilityLabel={t("shell.commandCenter.title")}
-      onOpenChange={(evt) => {
-        if (!evt.open) closeAndRestore();
-      }}
+      style={platform.desktop ? {
+        width: Math.min(640, Math.max(280, windowSize().width - 32)), maxWidth: 640,
+        height: Math.min(560, Math.max(280, windowSize().height - 72)), marginTop: 48, marginBottom: "auto",
+      } : { width: "100%", maxWidth: "100%", height: "100%" }}
+      backdropClass="bg-overlay-backdrop"
+      onOpenChange={({ open }) => { if (!open) close(); }}
     >
-      <Command
-        testID="command-center-command"
-        items={commandItems()}
-        query={query()}
-        filterable={false}
-        loading={loading()}
-        autoFocus
-        placeholder={t("shell.commandCenter.placeholder")}
-        accessibilityLabel={t("shell.commandCenter.title")}
-        searchAccessibilityLabel={t("shell.commandCenter.placeholder")}
-        empty={
-          <View class="items-center justify-center px-3 py-6">
-            <Text class="text-sm text-muted-foreground">
-              {loading() ? t("shell.commandCenter.loading") : t("shell.commandCenter.empty")}
-            </Text>
+      {() => {
+        if (!open()) return null;
+        const rows = items();
+        if (!platform.desktop) return (
+          <View class="min-h-0 flex-1">
+            {root() ? <View class="flex-row justify-end p-2"><IconButton icon="x" variant="ghost" accessibilityLabel={t("shortcutsV23.close")} onPress={close} /></View> : header()}
+            <List
+              testID="command-center-mobile-results"
+              inverted
+              class="min-h-0 flex-1"
+              contentClass="p-2"
+              each={rows}
+              keyExtractor={(row) => row.id}
+              empty={<Text class="p-4 text-center text-sm text-muted-foreground">{loading() ? t("shell.commandCenter.loading") : emptyLabel()}</Text>}
+            >
+              {(item, index) => (
+                <View>
+                  <View class="flex-row items-center gap-1">
+                    <Button disabled={item().disabled} variant="ghost" class="min-w-0 flex-1 justify-start" onPress={() => run(item())}>{rowContent(item())}</Button>
+                    {() => restoreButton(item())}
+                  </View>
+                  {() => item().group && rows[index() + 1]?.group !== item().group ? <Text role="header" class="px-2 pt-2 text-xs text-muted-foreground">{item().group}</Text> : null}
+                </View>
+              )}
+            </List>
+            <View class="shrink-0 gap-2 border-t border-border p-3">
+              {status() ? <Text class="text-xs text-muted-foreground">{status()}</Text> : null}
+              {root() ? tabs() : null}
+              <Input testID="command-center-mobile-search" value={query()} accessibilityLabel={t("shell.commandCenter.placeholder")} placeholder={placeholder()} onChange={({ value }) => query.set(value)} onSubmit={() => run(rows.find((row) => !row.disabled))} />
+            </View>
           </View>
-        }
-        footer={
-          <View class="border-t border-border bg-muted/40 px-3 py-2">
-            <Text class="text-xs text-muted-foreground">
-              {t("shell.commandCenter.footer")}
-            </Text>
-          </View>
-        }
-        onQueryChange={({ query: next }) => {
-          query.set(next);
-          runSearch(next);
-        }}
-        onSelect={handleSelect}
-        onCancel={closeAndRestore}
-      />
+        );
+        const byId = new Map(rows.map((row) => [row.id, row]));
+        return (
+          <Command
+            testID="command-center-command"
+            items={rows}
+            query={query()}
+            filterable={false}
+            loading={loading()}
+            autoFocus
+            placeholder={placeholder()}
+            searchAccessibilityLabel={t("shell.commandCenter.placeholder")}
+            accessibilityLabel={t("shell.commandCenter.title")}
+            class="min-h-0 flex-1 rounded-none border-0"
+            searchBarClass="flex-wrap"
+            searchSuffix={root() ? <View class="w-full pt-1">{tabs()}</View> : loading() ? <Icon name="loader" size="sm" tone="muted-foreground" /> : <View />}
+            header={!root() ? header() : undefined}
+            listClass="min-h-0 flex-1 max-h-full"
+            empty={<Text class="px-3 py-6 text-center text-sm text-muted-foreground">{emptyLabel()}</Text>}
+            footer={(
+              <View class="gap-1 border-t border-border px-3 py-2">
+                {status() ? <Text class="text-xs text-muted-foreground">{status()}</Text> : null}
+                <Text class="text-xs text-muted-foreground">{loading() ? t("shell.commandCenter.loading") : t("shell.commandCenter.footer")}</Text>
+              </View>
+            )}
+            renderItem={(entry) => {
+              const row = byId.get(entry.id);
+              return row ? <View class="min-w-0 flex-1 flex-row items-center gap-2">{rowContent(row)}{restoreButton(row)}</View> : null;
+            }}
+            onQueryChange={({ query: value }) => query.set(value)}
+            onCancel={escape}
+            onSelect={({ id }) => run(byId.get(id))}
+          />
+        );
+      }}
     </Dialog>
   );
 }

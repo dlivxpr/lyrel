@@ -7,6 +7,15 @@
  * - Running-turn **Steer** permission-block detection, response parsing, and retracted steer refill
  */
 
+import type { ComposerAttachment } from "./attachments";
+import type { DraftOptionSelection } from "./draft_options";
+
+export interface QueueItemDraft {
+  readonly text: string;
+  readonly attachments?: readonly ComposerAttachment[];
+  readonly options?: DraftOptionSelection;
+}
+
 export interface QueueItemDto {
   readonly id: string;
   readonly recipientId: string;
@@ -17,6 +26,8 @@ export interface QueueItemDto {
   readonly enqueuedAt?: string;
   readonly urgency?: string | null;
   readonly deliveryStatus?: string | null;
+  /** Optional client draft snapshot preserved by queue-aware hosts. */
+  readonly draft?: QueueItemDraft;
 }
 
 export interface QueueTrackState {
@@ -75,26 +86,26 @@ export interface HeartbeatValidationResult {
 
 export type ParsedSteerOutcome =
   | {
-      readonly kind: "accepted";
-      readonly turnId: string;
-      readonly deniedBlockingPermission: boolean;
-    }
+    readonly kind: "accepted";
+    readonly turnId: string;
+    readonly deniedBlockingPermission: boolean;
+  }
   | {
-      readonly kind: "queued";
-      readonly item?: QueueItemDto;
-    }
+    readonly kind: "queued";
+    readonly item?: QueueItemDto;
+  }
   | {
-      readonly kind: "started";
-      readonly turnId?: string;
-    }
+    readonly kind: "started";
+    readonly turnId?: string;
+  }
   | {
-      readonly kind: "unavailable";
-      readonly reason: string;
-    }
+    readonly kind: "unavailable";
+    readonly reason: string;
+  }
   | {
-      readonly kind: "failed";
-      readonly reason: string;
-    };
+    readonly kind: "failed";
+    readonly reason: string;
+  };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -109,6 +120,18 @@ function parseOneQueueItem(raw: unknown, fallbackAgentId = ""): QueueItemDto | n
   const text = typeof raw.text === "string" ? raw.text : "";
   const held = Boolean(raw.held);
   const state = typeof raw.state === "string" ? raw.state : "queued";
+  const rawDraft = isRecord(raw.draft) ? raw.draft : null;
+  const draft = rawDraft && typeof rawDraft.text === "string"
+    ? {
+      text: rawDraft.text,
+      attachments: Array.isArray(rawDraft.attachments)
+        ? rawDraft.attachments as ComposerAttachment[]
+        : undefined,
+      options: isRecord(rawDraft.options)
+        ? rawDraft.options as unknown as DraftOptionSelection
+        : undefined,
+    }
+    : undefined;
   return {
     id,
     recipientId,
@@ -119,6 +142,7 @@ function parseOneQueueItem(raw: unknown, fallbackAgentId = ""): QueueItemDto | n
     enqueuedAt: typeof raw.enqueuedAt === "string" ? raw.enqueuedAt : undefined,
     urgency: typeof raw.urgency === "string" ? raw.urgency : null,
     deliveryStatus: typeof raw.deliveryStatus === "string" ? raw.deliveryStatus : null,
+    draft,
   };
 }
 

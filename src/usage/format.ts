@@ -4,6 +4,7 @@ import type {
   UsageReportEntryDto,
   UsageWindowDto,
 } from "lyrel-native";
+import type { UsageDisplayMode } from "./options";
 
 /** Effective display metrics extracted from a report (or its preserved `lastSuccessful`). */
 export interface ExtractedReportMetrics {
@@ -340,6 +341,7 @@ export function extractReportMetrics(report: UsageReportEntryDto): ExtractedRepo
 /** Picks the primary summary metric text (window pct or compact balance) for sidebar/cards. */
 export function pickPrimarySummaryMetric(
   report: UsageReportEntryDto,
+  mode: UsageDisplayMode = "used",
 ): { label: string; valueText: string; usedPct: number | null; tone: string } | null {
   const metrics = extractReportMetrics(report);
   const summaryWindow =
@@ -349,7 +351,7 @@ export function pickPrimarySummaryMetric(
     if (pct !== null) {
       return {
         label: summaryWindow.shortLabel ?? summaryWindow.label,
-        valueText: formatPct(pct),
+        valueText: formatDisplayPct(summaryWindow, mode) ?? formatPct(pct),
         usedPct: pct,
         tone: summaryWindow.tone ?? "default",
       };

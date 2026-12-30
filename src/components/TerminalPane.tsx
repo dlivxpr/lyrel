@@ -37,7 +37,7 @@ import {
 } from "../ui";
 import { TerminalAccessoryBar } from "./TerminalAccessoryBar";
 import {
-  applyStickyCtrl,
+  applyStickyModifiers,
   detectTerminalLinks,
   findTerminalMatches,
   formatDroppedPaths,
@@ -151,6 +151,8 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
   const focused = signal(false);
   const sizeClaimed = signal(false);
   const ctrlActive = signal(false);
+  const altActive = signal(false);
+  const shiftActive = signal(false);
   const detectedLinks = signal<TerminalLink[]>([]);
 
   // Terminal find bar state.
@@ -333,10 +335,14 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
     const api = getApi();
     if (!term || !api || !isSubscribed || raw.length === 0) return;
 
-    const payload = ctrlActive() ? applyStickyCtrl(raw) : raw;
-    if (ctrlActive()) {
-      ctrlActive.set(false);
-    }
+    const payload = applyStickyModifiers(raw, {
+      ctrl: ctrlActive(),
+      alt: altActive(),
+      shift: shiftActive(),
+    });
+    if (ctrlActive()) ctrlActive.set(false);
+    if (altActive()) altActive.set(false);
+    if (shiftActive()) shiftActive.set(false);
 
     if (!hasEverClaimed) {
       sendResize(lastRows, lastCols, "claim");
@@ -1054,10 +1060,21 @@ export function TerminalPane(props: TerminalPaneProps): JSX.Element {
       <TerminalAccessoryBar
         visible={props.forceMobileAccessory}
         ctrlActive={ctrlActive()}
+        altActive={altActive()}
+        shiftActive={shiftActive()}
         disabled={!activeTerminal()}
         onSendBytes={(bytes) => sendInputBytes(bytes)}
         onToggleCtrl={() => ctrlActive.update((prev) => !prev)}
+        onToggleAlt={() => altActive.update((prev) => !prev)}
+        onToggleShift={() => shiftActive.update((prev) => !prev)}
         onPaste={() => void handleClipboardPaste()}
+        onCopySelection={() => {
+          if (!termRef) return;
+          void termRef.text().then((text) => {
+            if (text) void Clipboard.writeText(text);
+          });
+        }}
+        onToggleKeyboard={() => termRef?.focus()}
         onClearInput={() => {
           termRef?.clearInput();
           props.onAccessoryClearInput?.();

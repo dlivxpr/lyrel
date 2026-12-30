@@ -2,14 +2,17 @@ import {
   cleanup,
   effect,
   platform,
+  untracked,
   Scroll,
   signal,
   Text,
+  windowSize,
   View,
   type JSX,
 } from "nsh";
 import { t } from "nsh/i18n";
 import type { HostApi } from "lyrel-native";
+import { commandBus } from "../actions";
 import {
   Badge,
   Button,
@@ -36,6 +39,12 @@ import {
 import { extractPlainTextFromRichDoc } from "../components/timeline_utils";
 import { contentColumnMaxWidth } from "../store";
 import { AgentControls } from "./AgentControls";
+import { ContextWindowRing } from "./ContextWindowRing";
+import {
+  projectComposerDensity,
+  resolveComposerDensity,
+  type ComposerResponseDensity,
+} from "./composer_density";
 import {
   createForkChatHistoryAttachment,
   foldLongPasteToAttachment,
@@ -50,6 +59,10 @@ import {
   findProviderCatalog,
   normalizeDraftOptions,
   parseProviderSnapshots,
+  resolveAvailableModes,
+  resolveAvailableThinkingOptions,
+  switchModel,
+  switchProvider,
   type DraftOptionSelection,
   type ProviderCatalogSnapshot,
 } from "./draft_options";
@@ -73,6 +86,8 @@ import {
 } from "../plugins";
 import { HeartbeatPill, type HeartbeatDraftInput } from "./HeartbeatPill";
 import { QueueTrack } from "./QueueTrack";
+import { BackgroundWorkTrack } from "./BackgroundWorkTrack";
+import type { BackgroundWorkItem } from "./background_work";
 import { SubagentsTrack } from "./SubagentsTrack";
 import { TasksTrack } from "./TasksTrack";
 import {
@@ -116,7 +131,20 @@ export function registerActiveComposerFocus(fn: () => void): () => void {
   };
 }
 
+export interface ComposerModelChoice {
+  readonly id: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly selected: boolean;
+  select(): void;
+}
+
 export interface RichComposerHandle {
+  modelChoices(): readonly ComposerModelChoice[];
+  cycleOption(kind: "mode" | "thinking"): void;
+  openVoice(): void;
+  canDictate(): boolean;
+  toggleDictation(): void;
   /** Focuses the composer input (`Ctrl+L` / `⌘L`). */
   focus(): void;
   /** Replaces the composer text programmatically (e.g. after Rewind). */
@@ -183,6 +211,8 @@ export interface RichComposerProps {
   onOpenChanges?: () => void;
   /** Enables Paseo's ultra-clean single-row desktop composer layout inside `WorkspaceScreen`. */
   paseoCompact?: boolean;
+  /** Optional response-density override; otherwise follows the current viewport width. */
+  composerDensity?: ComposerResponseDensity;
   /** Optional initial attachments (e.g. Fork `chat_history` summary chip). */
   initialAttachments?: readonly ComposerAttachment[];
   /** Sends a prompt string with stable client idempotency key and serialized attachments. */
@@ -203,6 +233,10 @@ export interface RichComposerProps {
   onStop?: () => Promise<void>;
   /** Optional handler to launch Realtime Voice mode from the bottom-right composer button. */
   onOpenVoiceMode?: () => void;
+  /** Optional background-work snapshot from a negotiated HostApi capability. */
+  backgroundWorkItems?: readonly BackgroundWorkItem[];
+  /** Explicitly reports that the Host lacks the background-work protocol extension. */
+  backgroundWorkUnsupported?: boolean;
   /** Optional queued messages for the embedded **Queue track**. */
   queueItems?: readonly QueueItemDto[];
   /** True when the session queue is in `held` paused state after Stop/Escape. */
@@ -212,6 +246,8 @@ export interface RichComposerProps {
   onPromoteQueueItem?: (itemId: string) => Promise<void>;
   onWithdrawQueueItem?: (itemId: string) => Promise<void>;
   onResumeQueue?: () => Promise<void>;
+  /** Restores queued draft content and metadata into the main Composer before editing. */
+  onRestoreQueueItem?: (item: QueueItemDto) => void;
   /** Child agents & read-only provider `child_session` scopes (Background agents auto-hidden). */
   subagents?: readonly SubagentTrackItem[];
   onOpenSubagentDesktop?: (item: SubagentTrackItem) => void;
@@ -295,6 +331,10 @@ function extractClipboardPlainText(clipboard: unknown): string {
  */
 export function RichComposer(props: RichComposerProps): JSX.Element {
   const isDesktop = () => props.forceDesktop ?? platform.desktop;
+  const composerDensity = () =>
+    projectComposerDensity(
+      props.composerDensity ?? resolveComposerDensity(windowSize().width, props.paseoCompact ? "compact" : "full"),
+    );
   const resolveDraftKey = () =>
     makeDraftKey(
       props.workspaceId ?? "default_ws",
@@ -473,24 +513,24 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const nextOpts =
       draft.options.provider
         ? normalizeDraftOptions(cats, {
-            ...draft.options,
-            model: draft.options.model ?? props.initialModel ?? null,
-            thinking: draft.options.thinking ?? props.initialThinking ?? null,
-          })
+          ...draft.options,
+          model: draft.options.model ?? props.initialModel ?? null,
+          thinking: draft.options.thinking ?? props.initialThinking ?? null,
+        })
         : cats.length > 0
           ? normalizeDraftOptions(cats, {
-              provider: props.initialProvider || cats[0].provider,
-              model: props.initialModel ?? null,
-              mode: null,
-              thinking: props.initialThinking ?? null,
-              options: {},
-            })
+            provider: props.initialProvider || cats[0].provider,
+            model: props.initialModel ?? null,
+            mode: null,
+            thinking: props.initialThinking ?? null,
+            options: {},
+          })
           : {
-              ...draft.options,
-              provider: props.initialProvider ?? draft.options.provider,
-              model: props.initialModel ?? draft.options.model,
-              thinking: props.initialThinking ?? draft.options.thinking,
-            };
+            ...draft.options,
+            provider: props.initialProvider ?? draft.options.provider,
+            model: props.initialModel ?? draft.options.model,
+            thinking: props.initialThinking ?? draft.options.thinking,
+          };
     options.set(nextOpts);
 
     const targetDoc = (draft.doc ?? docFromPlainText(draft.text)) as RichNodeJSON;
@@ -749,15 +789,15 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     const isImage = input.mimeType.trim().toLowerCase().startsWith("image/");
     const validation = isImage
       ? validateImageAttachment({
-          name: input.name,
-          mimeType: input.mimeType,
-          sizeBytes: input.bytes.byteLength,
-        })
+        name: input.name,
+        mimeType: input.mimeType,
+        sizeBytes: input.bytes.byteLength,
+      })
       : validateFileAttachment({
-          name: input.name,
-          mimeType: input.mimeType,
-          sizeBytes: input.bytes.byteLength,
-        });
+        name: input.name,
+        mimeType: input.mimeType,
+        sizeBytes: input.bytes.byteLength,
+      });
 
     if (!validation.ok) {
       errorMessage.set(validation.message);
@@ -805,11 +845,11 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       const updated = attachments().map((a) =>
         a.id === tempId
           ? {
-              ...a,
-              status: "uploaded" as const,
-              uploadId,
-              storedPath,
-            }
+            ...a,
+            status: "uploaded" as const,
+            uploadId,
+            storedPath,
+          }
           : a,
       );
       attachments.set(updated);
@@ -1089,6 +1129,33 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
     void draftStore.persistToStorage();
   };
 
+  const restoreQueueItem = (item: QueueItemDto) => {
+    const draft = item.draft;
+    const text = draft?.text ?? item.text;
+    const nextDoc = docFromPlainText(text);
+    if (activeRef) {
+      void activeRef.setDocJson(nextDoc);
+    } else {
+      session.setContent(nextDoc, "json");
+    }
+    draftTextMirror.set(text);
+    draftStore.updateDraft(currentDraftKey, { text, doc: nextDoc });
+    if (draft?.attachments) {
+      const nextAttachments = [...draft.attachments];
+      attachments.set(nextAttachments);
+      draftStore.setAttachments(currentDraftKey, nextAttachments);
+    }
+    if (draft?.options) {
+      const nextOptions = catalogs().length > 0
+        ? normalizeDraftOptions(catalogs(), draft.options)
+        : draft.options;
+      options.set(nextOptions);
+      draftStore.setOptions(currentDraftKey, nextOptions);
+    }
+    focusEditor();
+    props.onRestoreQueueItem?.(item);
+  };
+
   const handleOptionsChange = (next: DraftOptionSelection) => {
     options.set(next);
     draftStore.setOptions(currentDraftKey, next);
@@ -1142,9 +1209,48 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
   const unregisterComposerFocus = registerActiveComposerFocus(focusEditor);
   cleanup(() => unregisterComposerFocus());
 
+  const dictationToggle = signal<(() => void) | null>(null);
+  const bindDictationToggle = (toggle: () => void) => {
+    untracked(() => dictationToggle.set(toggle));
+    return () => {
+      untracked(() => {
+        if (dictationToggle() === toggle) dictationToggle.set(null);
+      });
+    };
+  };
+
   const bindComposerHandle = () => {
     props.composerHandle?.({
       focus: focusEditor,
+      modelChoices: () => {
+        if (disposed || !props.connected || sending()) return [];
+        const cats = catalogs();
+        const selected = options();
+        return cats.filter((cat) => cat.available).flatMap((cat) => cat.models.filter((model) => model.isSelectable).map((model) => ({
+          id: `${cat.provider}:${model.id}`,
+          label: model.label,
+          provider: cat.provider,
+          selected: cat.provider === selected.provider && model.id === selected.model,
+          select: () => {
+            if (disposed || !props.connected || sending()) return;
+            const current = options();
+            const latest = catalogs();
+            if (!latest.some((item) => item.provider === cat.provider && item.available && item.models.some((candidate) => candidate.id === model.id && candidate.isSelectable))) return;
+            handleOptionsChange(switchModel(latest, cat.provider === current.provider ? current : switchProvider(latest, current, cat.provider), model.id));
+          },
+        })));
+      },
+      cycleOption: (kind) => {
+        if (disposed || !props.connected || sending()) return;
+        const current = options();
+        const available = kind === "mode" ? resolveAvailableModes(catalogs(), current.provider) : resolveAvailableThinkingOptions(catalogs(), current.provider, current.model);
+        if (!available.length) return;
+        const index = available.findIndex((option) => option.id === current[kind]);
+        handleOptionsChange({ ...current, [kind]: available[(index + 1) % available.length].id });
+      },
+      openVoice: () => { if (!disposed && props.connected && !sending()) props.onOpenVoiceMode?.(); },
+      canDictate: () => Boolean(!disposed && props.connected && !sending() && dictationToggle()),
+      toggleDictation: () => { if (!disposed && props.connected && !sending()) dictationToggle()?.(); },
       setText: setDraftTextProgrammatically,
       pasteText: pasteTextHelper,
       attachFile: attachAndUploadFile,
@@ -1282,683 +1388,693 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
         class="w-full"
         style={colMax() ? { maxWidth: colMax() } : undefined}
       >
-      <Surface
-        testID={props.testID ?? "rich-composer"}
-        variant="card"
-        class="w-full gap-2 rounded-2xl border border-border bg-card px-4 pt-3 pb-2.5"
-      >
-      <ComposerPluginSlotsBar
-        draft={pluginDraftHandle}
-        disabled={!props.connected || sending()}
-      />
-      {/* Floating compact Track pills: Subagents (Background hidden), Tasks, and in-session Heartbeat */}
-      <View
-        testID="composer-tracks-pills-row"
-        class="flex-row flex-wrap items-center gap-2"
-      >
-        <SubagentsTrack
-          items={props.subagents ?? []}
-          forceDesktop={props.forceDesktop}
-          onOpenSubagentDesktop={props.onOpenSubagentDesktop}
-          onOpenSubagentMobile={props.onOpenSubagentMobile}
-        />
-        <TasksTrack items={props.tasks ?? []} />
-        {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
-          <HeartbeatPill
-            heartbeats={props.heartbeats ?? []}
-            hideWhenEmpty={props.paseoCompact}
-            disabled={!props.connected}
-            onCreate={props.onCreateHeartbeat}
-            onUpdate={props.onUpdateHeartbeat}
-            onDelete={props.onDeleteHeartbeat}
-            onTrigger={props.onTriggerHeartbeat}
-            onRefresh={props.onRefreshHeartbeats}
-          />
-        ) : null}
-      </View>
-
-      {/* One-click refill banner for retracted unread steers after Stop / Escape */}
-      {() => {
-        const retracted = props.retractedSteerTexts ?? [];
-        if (retracted.length === 0) return null;
-        return (
-          <Surface
-            testID="composer-retracted-steer-banner"
-            variant="muted"
-            class="gap-1.5 border border-warning/60 bg-warning/10 px-2.5 py-2"
-          >
-            <View class="flex-row flex-wrap items-center justify-between gap-2">
-              <View class="min-w-0 flex-1 gap-0.5">
-                <Text role="header" class="text-xs font-semibold text-foreground">
-                  {t("composerTracks.retractedSteerTitle")}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("composerTracks.retractedSteerDesc", { count: retracted.length })}
-                </Text>
-                <Text
-                  testID="composer-retracted-steer-preview"
-                  class="font-mono text-xs text-foreground"
-                >
-                  {buildRefillText(retracted)}
-                </Text>
-              </View>
-              <View class="flex-row items-center gap-1.5">
-                <Button
-                  testID="composer-refill-steer-btn"
-                  variant="primary"
-                  size="sm"
-                  onPress={() => void refillRetractedSteers()}
-                >
-                  {t("composerTracks.retractedSteerRefill")}
-                </Button>
-                <Button
-                  testID="composer-dismiss-steer-btn"
-                  variant="ghost"
-                  size="sm"
-                  onPress={() => props.onDismissRetractedSteers?.()}
-                >
-                  {t("composerTracks.retractedSteerDismiss")}
-                </Button>
-              </View>
-            </View>
-          </Surface>
-        );
-      }}
-
-      {/* Explicit permission-blocked Steer auto-deny confirmation banner */}
-      {() => {
-        const pending = pendingSteerConfirm();
-        if (!pending) return null;
-        return (
-          <Surface
-            testID="composer-steer-permission-banner"
-            variant="muted"
-            class="gap-2 border border-warning/60 bg-warning/10 px-2.5 py-2"
-          >
-            <View class="gap-0.5">
-              <Text role="header" class="text-xs font-semibold text-foreground">
-                {t("composerTracks.steerPermissionNoticeTitle")}
-              </Text>
-              <Text class="text-xs text-foreground">
-                {t("composerTracks.steerPermissionNoticeBody")}
-              </Text>
-            </View>
-            <View class="flex-row flex-wrap items-center justify-end gap-2">
-              <Button
-                testID="composer-steer-permission-cancel"
-                variant="ghost"
-                size="sm"
-                onPress={() => pendingSteerConfirm.set(null)}
-              >
-                {t("composerTracks.steerPermissionCancel")}
-              </Button>
-              <Button
-                testID="composer-steer-permission-confirm"
-                variant="primary"
-                size="sm"
-                loading={sending()}
-                disabled={sending()}
-                onPress={() =>
-                  void executeSteer(pending.text, pending.attachments, pending.options)
-                }
-              >
-                {t("composerTracks.steerPermissionConfirm")}
-              </Button>
-            </View>
-          </Surface>
-        );
-      }}
-
-      {/* Inline error / disconnected / retry-idempotency banner */}
-      {() => {
-        const err = errorMessage();
-        const notice = noticeMessage();
-        if (!err && props.connected && !notice) return null;
-        return (
-          <View class="gap-1">
-            {!err && !props.connected ? (
-              <View
-                testID="composer-error-banner"
-                class="rounded-sm bg-destructive/10 px-2.5 py-1.5"
-              >
-                <Text class="text-xs text-destructive">
-                  {t("composer.disconnected")}
-                </Text>
-              </View>
-            ) : null}
-            {err ? (
-              <View
-                testID="composer-error-banner"
-                class="gap-0.5 rounded-sm bg-destructive/10 px-2.5 py-1.5"
-              >
-                <Text class="text-xs text-destructive">{err}</Text>
-                {lastSendFailed() ? (
-                  <Text
-                    testID="composer-retry-key-notice"
-                    class="font-mono text-xs text-muted-foreground"
-                  >
-                    {t("composerDeep.retryReuseNotice", {
-                      key: activeIdempotencyKey(),
-                    })}
-                  </Text>
-                ) : null}
-              </View>
-            ) : null}
-            {notice ? (
-              <View
-                testID="composer-notice-banner"
-                class="rounded-sm bg-info/10 px-2.5 py-1.5"
-              >
-                <Text class="text-xs text-foreground">{notice}</Text>
-              </View>
-            ) : null}
-          </View>
-        );
-      }}
-
-      {/* Dual suggestion popup (`@` file mention / `/` command list) */}
-      {() => {
-        if (mentionOpen()) {
-          const items = mentionItems();
-          const idx = mentionIndex();
-          return (
-            <Surface
-              testID="composer-mention-popup"
-              variant="card"
-              class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
-            >
-              <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                {mentionLoading()
-                  ? t("composerDeep.mentionLoading")
-                  : t("composerDeep.mentionTitle")}
-              </Text>
-              {items.length === 0 && !mentionLoading() ? (
-                <Text class="px-2 py-2 text-xs text-muted-foreground">
-                  {t("composerDeep.mentionEmpty")}
-                </Text>
-              ) : (
-                <Scroll class="max-h-36">
-                  <View class="gap-0.5">
-                    {items.map((entry, i) => (
-                      <Button
-                        testID={`mention-item-${i}`}
-                        variant={i === idx ? "secondary" : "ghost"}
-                        size="sm"
-                        class="justify-start"
-                        onPress={() => selectMentionItem(entry)}
-                      >
-                        <View class="flex-row items-center gap-2">
-                          <Icon
-                            name={entry.kind === "directory" ? "folder" : "file"}
-                            size="sm"
-                            tone="muted-foreground"
-                          />
-                          <Text class="font-mono text-xs text-foreground">
-                            {entry.path}
-                          </Text>
-                        </View>
-                      </Button>
-                    ))}
-                  </View>
-                </Scroll>
-              )}
-            </Surface>
-          );
-        }
-
-        if (slashOpen()) {
-          const items = slashItems();
-          const idx = slashIndex();
-          return (
-            <Surface
-              testID="composer-slash-popup"
-              variant="card"
-              class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
-            >
-              <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
-                {t("composerDeep.slashTitle")}
-              </Text>
-              {items.length === 0 ? (
-                <Text class="px-2 py-2 text-xs text-muted-foreground">
-                  {t("composerDeep.slashEmpty")}
-                </Text>
-              ) : (
-                <Scroll class="max-h-36">
-                  <View class="gap-0.5">
-                    {items.map((cmd, i) => (
-                      <Button
-                        testID={`slash-item-${i}`}
-                        variant={i === idx ? "secondary" : "ghost"}
-                        size="sm"
-                        class="justify-between"
-                        onPress={() => void selectSlashItem(cmd)}
-                      >
-                        <View class="flex-1 flex-row items-center justify-between gap-2">
-                          <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                            <Text class="font-mono text-xs font-semibold text-foreground">
-                              {cmd.label}
-                            </Text>
-                            <Text class="text-xs text-muted-foreground">
-                              {cmd.description}
-                            </Text>
-                          </View>
-                          <Badge
-                            variant={cmd.source === "provider" ? "info" : "outline"}
-                            size="sm"
-                          >
-                            {cmd.source === "provider"
-                              ? t("composerDeep.slashSourceProvider")
-                              : t("composerDeep.slashSourceClient")}
-                          </Badge>
-                        </View>
-                      </Button>
-                    ))}
-                  </View>
-                </Scroll>
-              )}
-            </Surface>
-          );
-        }
-
-        return null;
-      }}
-
-      {/* Embedded Queue track directly above AttachmentTray & RichEditor */}
-      {() => {
-        if (!props.onEditQueueItem || !props.onReorderQueueItem || !props.onPromoteQueueItem || !props.onWithdrawQueueItem || !props.onResumeQueue) {
-          return null;
-        }
-        return (
-          <QueueTrack
-            items={props.queueItems ?? []}
-            held={Boolean(props.queueHeld)}
-            disabled={!props.connected}
-            onEditItem={props.onEditQueueItem}
-            onReorderItem={props.onReorderQueueItem}
-            onPromoteItem={props.onPromoteQueueItem}
-            onWithdrawItem={props.onWithdrawQueueItem}
-            onResumeQueue={props.onResumeQueue}
-          />
-        );
-      }}
-
-      {/* Horizontal Attachment tray rendered directly above the composer input */}
-      <AttachmentTray
-        attachments={attachments()}
-        onRemove={removeAttachment}
-      />
-
-      {() => {
-        if (listPluginAttachmentSources().length === 0) return null;
-        return (
-          <AttachmentSourcesPluginList
-            disabled={!props.connected || sending()}
-            onAttach={(attachment) => {
-              const chip: ComposerAttachment = {
-                id: `patt_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
-                kind: attachment.content !== undefined ? "text_snippet" : "file",
-                label: attachment.label,
-                mimeType: attachment.mimeType,
-                sizeBytes: attachment.sizeBytes,
-                status: "ready",
-                content: attachment.content,
-                metadata: attachment.metadata,
-              };
-              const next = [...attachments(), chip];
-              attachments.set(next);
-              draftStore.setAttachments(currentDraftKey, next);
-            }}
-          />
-        );
-      }}
-
-      {() => {
-        const text = draftTextMirror();
-        if (!text || listPluginMarkdownMatchers().length === 0) return null;
-        const matches = matchPluginMarkdownText(text);
-        if (matches.length === 0) return null;
-        return (
-          <View
-            testID="composer-plugin-markdown-matches"
-            class="flex-row flex-wrap items-center gap-1.5"
-          >
-            {matches.map((m) => {
-              try {
-                return m.render(m);
-              } catch {
-                return null;
-              }
-            })}
-          </View>
-        );
-      }}
-
-      {/* Above-composer floating Diff Stat Pill (+X -Y) matching Paseo */}
-      {() => {
-        const ds = props.diffStats;
-        if (!props.paseoCompact || !ds || (ds.additions === 0 && ds.deletions === 0)) {
-          return null;
-        }
-        return (
-          <View class="flex-row items-center pb-1">
-            <Button
-              testID="composer-diff-stat-pill"
-              variant="outline"
-              size="sm"
-              class="h-6 rounded-full px-2.5"
-              accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
-              onPress={() => props.onOpenChanges?.()}
-            >
-              <View class="flex-row items-center gap-1.5">
-                <Text class="font-mono text-[11px] font-medium text-success tabular-nums">
-                  {`+${ds.additions}`}
-                </Text>
-                <Text class="font-mono text-[11px] font-medium text-destructive tabular-nums">
-                  {`-${ds.deletions}`}
-                </Text>
-              </View>
-            </Button>
-          </View>
-        );
-      }}
-
-      {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
-      <View class="min-w-0 flex-row items-start gap-2">
-        <View
-          class={
-            isDesktop()
-              ? "min-h-11 min-w-0 flex-1 bg-transparent py-0.5"
-              : "min-h-13 min-w-0 flex-1 bg-transparent py-1"
-          }
+        <Surface
+          testID={props.testID ?? "rich-composer"}
+          variant="card"
+          class="w-full gap-2 rounded-2xl border border-border bg-card px-4 pt-3 pb-2.5"
         >
-          <RichEditor
-            ref={bindEditorRef}
-            testID="composer-rich-editor"
-            editor={session}
-            editable={props.connected && !sending()}
-            placeholder={t("composer.placeholder")}
-            accessibilityLabel={t("composer.inputLabel")}
-            autoCorrect
-            autoCapitalize="sentences"
-            onPasteFiles={handlePasteFiles}
-            onChange={() => {
-              try {
-                draftTextMirror.set(session.getText());
-              } catch {
-                // Keep existing mirror if editor state is mid-transition.
-              }
-              if (errorMessage()) {
-                errorMessage.set(null);
-              }
-            }}
-          />
-        </View>
-        {props.paseoCompact && isDesktop() ? (
-          <Text
-            testID="composer-focus-hint"
-            class="shrink-0 pt-1 text-[11px] text-muted-foreground/70 tabular-nums"
-          >
-            {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
-          </Text>
-        ) : null}
-      </View>
-
-      {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
-      {() =>
-        props.isRunning && props.onSteer && !activeSupportsSteer() ? (
-          <Text
-            testID="composer-steer-unsupported-hint"
-            class="text-xs text-muted-foreground"
-          >
-            {t("composerTracks.steerUnsupportedHint")}
-          </Text>
-        ) : null
-      }
-
-      {/* Paseo-aligned bottom toolbar inside Composer card: AgentControls on left, Dictation + Voice/Send/Stop on right */}
-      <View class="gap-1.5 pt-0.5">
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <AgentControls
-            catalogs={catalogs()}
-            selection={options()}
-            paseoCompact={props.paseoCompact}
+          <ComposerPluginSlotsBar
+            draft={pluginDraftHandle}
             disabled={!props.connected || sending()}
-            refreshing={refreshingCatalogs()}
-            onChangeSelection={handleOptionsChange}
-            onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
-            onAttachFile={
-              isDesktop()
-                ? () => {
-                    void (async () => {
-                      try {
-                        const desktop = await import("nsh/desktop");
-                        const picked = await desktop.FileDialog.openFile({
-                          title: t("composerDeep.attachFileButton"),
-                        });
-                        const path = Array.isArray(picked) ? picked[0] : picked;
-                        if (typeof path === "string" && path.trim()) {
-                          const fsPromises = await import("fs/promises");
-                          const rawBytes = await fsPromises.readFile(path);
-                          const bytes =
-                            rawBytes instanceof Uint8Array
-                              ? rawBytes
-                              : new Uint8Array(rawBytes);
-                          const name = path.split(/[\\/]/).pop() ?? "file";
-                          await attachAndUploadFile({
-                            name,
-                            mimeType: "application/octet-stream",
-                            bytes,
-                          });
-                        }
-                      } catch (err) {
-                        errorMessage.set(String(err));
-                      }
-                    })();
-                  }
-                : undefined
-            }
-            onNotice={(msg) => noticeMessage.set(msg)}
           />
-
-          <View class="flex-row flex-wrap items-center gap-1.5">
-            {() => {
-              if (!props.paseoCompact) return null;
-              const inTok = props.contextInputTokens ?? 0;
-              const outTok = props.contextOutputTokens ?? 0;
-              const used = inTok + outTok;
-              const maxTok = props.contextMaxTokens ?? 200_000;
-              const pct = maxTok > 0 ? Math.min(100, Math.round((used / maxTok) * 100)) : 0;
-              const ringBorderClass =
-                pct >= 90
-                  ? "border-destructive"
-                  : pct >= 70
-                    ? "border-warning"
-                    : used > 0
-                      ? "border-foreground/60"
-                      : "border-muted-foreground/40";
-              const fmt = (n: number) =>
-                n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
-              return (
-                <HoverCard
-                  openDelay={120}
-                  closeDelay={180}
-                  reducedMotion={props.reducedMotion}
-                  testID="composer-context-hovercard"
-                  trigger={
-                    <View
-                      testID="composer-context-usage"
-                      accessibilityLabel={`Context window ${pct}% (${fmt(used)} tokens)`}
-                      class="size-7 items-center justify-center rounded-full hover:bg-accent/60"
-                    >
-                      <View
-                        class={`size-4 items-center justify-center rounded-full border-2 ${ringBorderClass}`}
-                      />
-                    </View>
-                  }
-                >
-                  <View class="min-w-44 gap-1.5 p-1">
-                    <Text role="header" class="text-xs font-semibold text-foreground">
-                      Context Window
-                    </Text>
-                    <View class="flex-row items-center justify-between gap-4">
-                      <Text class="text-xs text-muted-foreground">Used</Text>
-                      <Text class="font-mono text-xs font-medium text-foreground tabular-nums">
-                        {`${fmt(used)} / ${fmt(maxTok)} (${pct}%)`}
-                      </Text>
-                    </View>
-                    <View class="flex-row items-center justify-between gap-4">
-                      <Text class="text-xs text-muted-foreground">Input / Output</Text>
-                      <Text class="font-mono text-xs text-muted-foreground tabular-nums">
-                        {`${fmt(inTok)} / ${fmt(outTok)}`}
-                      </Text>
-                    </View>
-                  </View>
-                </HoverCard>
-              );
-            }}
-
-            {props.paseoCompact ? (
-              <DictationControl
-                compact
-                adapter={dictationAdapter}
-                getPromptContext={buildDictationContext}
-                onFinalText={injectDictatedText}
-                disabled={!props.connected || sending()}
-                initialMode={props.initialDictationMode}
-                forceDesktop={props.forceDesktop}
-                reducedMotion={props.reducedMotion}
+          {props.backgroundWorkUnsupported ? (
+            <BackgroundWorkTrack supported={false} />
+          ) : props.backgroundWorkItems && props.backgroundWorkItems.length > 0 ? (
+            <BackgroundWorkTrack supported items={props.backgroundWorkItems} />
+          ) : null}
+          {/* Floating compact Track pills: Subagents (Background hidden), Tasks, and in-session Heartbeat */}
+          <View
+            testID="composer-tracks-pills-row"
+            class="flex-row flex-wrap items-center gap-2"
+          >
+            <SubagentsTrack
+              items={props.subagents ?? []}
+              forceDesktop={props.forceDesktop}
+              onOpenSubagentDesktop={props.onOpenSubagentDesktop}
+              onOpenSubagentMobile={props.onOpenSubagentMobile}
+            />
+            <TasksTrack items={props.tasks ?? []} />
+            {props.onCreateHeartbeat && props.onUpdateHeartbeat && props.onDeleteHeartbeat ? (
+              <HeartbeatPill
+                heartbeats={props.heartbeats ?? []}
+                hideWhenEmpty={props.paseoCompact}
+                disabled={!props.connected}
+                onCreate={props.onCreateHeartbeat}
+                onUpdate={props.onUpdateHeartbeat}
+                onDelete={props.onDeleteHeartbeat}
+                onTrigger={props.onTriggerHeartbeat}
+                onRefresh={props.onRefreshHeartbeats}
               />
             ) : null}
+          </View>
 
-            {() =>
-              props.isRunning ? (
-                <View class="flex-row flex-wrap items-center gap-1.5">
-                  {props.onSteer && (!props.paseoCompact || activeSupportsSteer()) ? (
-                    <Button
-                      testID="composer-steer-btn"
-                      variant="secondary"
-                      size={isDesktop() ? "sm" : "md"}
-                      disabled={!props.connected || sending() || !activeSupportsSteer()}
-                      accessibilityHint={
-                        !activeSupportsSteer()
-                          ? t("composerTracks.steerUnsupportedHint")
-                          : undefined
-                      }
-                      onPress={() => void requestSteer()}
+          {/* One-click refill banner for retracted unread steers after Stop / Escape */}
+          {() => {
+            const retracted = props.retractedSteerTexts ?? [];
+            if (retracted.length === 0) return null;
+            return (
+              <Surface
+                testID="composer-retracted-steer-banner"
+                variant="muted"
+                class="gap-1.5 border border-warning/60 bg-warning/10 px-2.5 py-2"
+              >
+                <View class="flex-row flex-wrap items-center justify-between gap-2">
+                  <View class="min-w-0 flex-1 gap-0.5">
+                    <Text role="header" class="text-xs font-semibold text-foreground">
+                      {t("composerTracks.retractedSteerTitle")}
+                    </Text>
+                    <Text class="text-xs text-muted-foreground">
+                      {t("composerTracks.retractedSteerDesc", { count: retracted.length })}
+                    </Text>
+                    <Text
+                      testID="composer-retracted-steer-preview"
+                      class="font-mono text-xs text-foreground"
                     >
-                      {t("composerTracks.steerAction")}
-                    </Button>
-                  ) : null}
-                  <Button
-                    testID="composer-stop-btn"
-                    variant="outline"
-                    size={isDesktop() ? "sm" : "md"}
-                    class={props.paseoCompact ? "size-8 rounded-full px-0" : undefined}
-                    accessibilityLabel={t("composer.stop")}
-                    onPress={() => void handleStop()}
-                  >
-                    {props.paseoCompact ? (
-                      <Icon name="square" size="sm" tone="foreground" />
-                    ) : (
-                      t("composer.stop")
-                    )}
-                  </Button>
-                </View>
-              ) : null
-            }
-
-            {() => {
-              if (props.paseoCompact) {
-                const hasContent =
-                  draftTextMirror().trim().length > 0 || attachments().length > 0;
-                if (!hasContent && !props.isRunning && props.onOpenVoiceMode) {
-                  return (
-                    <IconButton
-                      testID="composer-voice-mode-btn"
-                      icon="audio-lines"
+                      {buildRefillText(retracted)}
+                    </Text>
+                  </View>
+                  <View class="flex-row items-center gap-1.5">
+                    <Button
+                      testID="composer-refill-steer-btn"
+                      variant="primary"
                       size="sm"
-                      variant="secondary"
-                      class="size-8 rounded-full"
-                      accessibilityLabel={t("voice.realtime.entryA11y")}
-                      onPress={() => props.onOpenVoiceMode?.()}
-                    />
-                  );
-                }
-                return (
+                      onPress={() => void refillRetractedSteers()}
+                    >
+                      {t("composerTracks.retractedSteerRefill")}
+                    </Button>
+                    <Button
+                      testID="composer-dismiss-steer-btn"
+                      variant="ghost"
+                      size="sm"
+                      onPress={() => props.onDismissRetractedSteers?.()}
+                    >
+                      {t("composerTracks.retractedSteerDismiss")}
+                    </Button>
+                  </View>
+                </View>
+              </Surface>
+            );
+          }}
+
+          {/* Explicit permission-blocked Steer auto-deny confirmation banner */}
+          {() => {
+            const pending = pendingSteerConfirm();
+            if (!pending) return null;
+            return (
+              <Surface
+                testID="composer-steer-permission-banner"
+                variant="muted"
+                class="gap-2 border border-warning/60 bg-warning/10 px-2.5 py-2"
+              >
+                <View class="gap-0.5">
+                  <Text role="header" class="text-xs font-semibold text-foreground">
+                    {t("composerTracks.steerPermissionNoticeTitle")}
+                  </Text>
+                  <Text class="text-xs text-foreground">
+                    {t("composerTracks.steerPermissionNoticeBody")}
+                  </Text>
+                </View>
+                <View class="flex-row flex-wrap items-center justify-end gap-2">
                   <Button
-                    testID="composer-send-btn"
+                    testID="composer-steer-permission-cancel"
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => pendingSteerConfirm.set(null)}
+                  >
+                    {t("composerTracks.steerPermissionCancel")}
+                  </Button>
+                  <Button
+                    testID="composer-steer-permission-confirm"
                     variant="primary"
                     size="sm"
-                    disabled={!props.connected || sending() || !hasContent}
                     loading={sending()}
-                    accessibilityLabel={
-                      props.isRunning
-                        ? t("composerTracks.addToQueueAction")
-                        : t("composer.send")
+                    disabled={sending()}
+                    onPress={() =>
+                      void executeSteer(pending.text, pending.attachments, pending.options)
                     }
-                    class="size-8 rounded-full px-0"
-                    onPress={() => void submitDraft()}
                   >
-                    <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                    {t("composerTracks.steerPermissionConfirm")}
                   </Button>
-                );
-              }
+                </View>
+              </Surface>
+            );
+          }}
 
+          {/* Inline error / disconnected / retry-idempotency banner */}
+          {() => {
+            const err = errorMessage();
+            const notice = noticeMessage();
+            if (!err && props.connected && !notice) return null;
+            return (
+              <View class="gap-1">
+                {!err && !props.connected ? (
+                  <View
+                    testID="composer-error-banner"
+                    class="rounded-sm bg-destructive/10 px-2.5 py-1.5"
+                  >
+                    <Text class="text-xs text-destructive">
+                      {t("composer.disconnected")}
+                    </Text>
+                  </View>
+                ) : null}
+                {err ? (
+                  <View
+                    testID="composer-error-banner"
+                    class="gap-0.5 rounded-sm bg-destructive/10 px-2.5 py-1.5"
+                  >
+                    <Text class="text-xs text-destructive">{err}</Text>
+                    {lastSendFailed() ? (
+                      <Text
+                        testID="composer-retry-key-notice"
+                        class="font-mono text-xs text-muted-foreground"
+                      >
+                        {t("composerDeep.retryReuseNotice", {
+                          key: activeIdempotencyKey(),
+                        })}
+                      </Text>
+                    ) : null}
+                  </View>
+                ) : null}
+                {notice ? (
+                  <View
+                    testID="composer-notice-banner"
+                    class="rounded-sm bg-info/10 px-2.5 py-1.5"
+                  >
+                    <Text class="text-xs text-foreground">{notice}</Text>
+                  </View>
+                ) : null}
+              </View>
+            );
+          }}
+
+          {/* Dual suggestion popup (`@` file mention / `/` command list) */}
+          {() => {
+            if (mentionOpen()) {
+              const items = mentionItems();
+              const idx = mentionIndex();
               return (
-                <>
-                  {props.onOpenVoiceMode ? (
-                    <IconButton
-                      testID="composer-voice-mode-btn"
-                      icon="audio-lines"
-                      size="sm"
-                      variant="secondary"
-                      accessibilityLabel={t("voice.realtime.entryA11y")}
-                      onPress={() => props.onOpenVoiceMode?.()}
-                    />
-                  ) : null}
-
-                  <Button
-                    testID="composer-send-btn"
-                    variant="primary"
-                    size={isDesktop() ? "sm" : "md"}
-                    disabled={!props.connected || sending()}
-                    loading={sending()}
-                    onPress={() => void submitDraft()}
-                  >
-                    {() =>
-                      sending()
-                        ? t("composer.sending")
-                        : props.isRunning
-                          ? t("composerTracks.addToQueueAction")
-                          : t("composer.send")
-                    }
-                  </Button>
-                </>
+                <Surface
+                  testID="composer-mention-popup"
+                  variant="card"
+                  class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
+                >
+                  <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                    {mentionLoading()
+                      ? t("composerDeep.mentionLoading")
+                      : t("composerDeep.mentionTitle")}
+                  </Text>
+                  {items.length === 0 && !mentionLoading() ? (
+                    <Text class="px-2 py-2 text-xs text-muted-foreground">
+                      {t("composerDeep.mentionEmpty")}
+                    </Text>
+                  ) : (
+                    <Scroll class="max-h-36">
+                      <View class="gap-0.5">
+                        {items.map((entry, i) => (
+                          <Button
+                            testID={`mention-item-${i}`}
+                            variant={i === idx ? "secondary" : "ghost"}
+                            size="sm"
+                            class="justify-start"
+                            onPress={() => selectMentionItem(entry)}
+                          >
+                            <View class="flex-row items-center gap-2">
+                              <Icon
+                                name={entry.kind === "directory" ? "folder" : "file"}
+                                size="sm"
+                                tone="muted-foreground"
+                              />
+                              <Text class="font-mono text-xs text-foreground">
+                                {entry.path}
+                              </Text>
+                            </View>
+                          </Button>
+                        ))}
+                      </View>
+                    </Scroll>
+                  )}
+                </Surface>
               );
-            }}
-          </View>
-        </View>
+            }
 
-        {!props.paseoCompact ? (
-          <>
-            <DictationControl
-              adapter={dictationAdapter}
-              getPromptContext={buildDictationContext}
-              onFinalText={injectDictatedText}
-              disabled={!props.connected || sending()}
-              initialMode={props.initialDictationMode}
-              forceDesktop={props.forceDesktop}
-              reducedMotion={props.reducedMotion}
-            />
-            <Text class="text-xs text-muted-foreground">
-              {isDesktop()
-                ? t("composerDeep.hintDesktop")
-                : t("composerDeep.hintMobile")}
-            </Text>
-          </>
-        ) : null}
-      </View>
-      </Surface>
+            if (slashOpen()) {
+              const items = slashItems();
+              const idx = slashIndex();
+              return (
+                <Surface
+                  testID="composer-slash-popup"
+                  variant="card"
+                  class="max-h-44 gap-1 border border-border bg-popover p-1.5 shadow-md"
+                >
+                  <Text class="px-2 py-0.5 text-xs font-medium text-muted-foreground">
+                    {t("composerDeep.slashTitle")}
+                  </Text>
+                  {items.length === 0 ? (
+                    <Text class="px-2 py-2 text-xs text-muted-foreground">
+                      {t("composerDeep.slashEmpty")}
+                    </Text>
+                  ) : (
+                    <Scroll class="max-h-36">
+                      <View class="gap-0.5">
+                        {items.map((cmd, i) => (
+                          <Button
+                            testID={`slash-item-${i}`}
+                            variant={i === idx ? "secondary" : "ghost"}
+                            size="sm"
+                            class="justify-between"
+                            onPress={() => void selectSlashItem(cmd)}
+                          >
+                            <View class="flex-1 flex-row items-center justify-between gap-2">
+                              <View class="min-w-0 flex-1 flex-row items-center gap-2">
+                                <Text class="font-mono text-xs font-semibold text-foreground">
+                                  {cmd.label}
+                                </Text>
+                                <Text class="text-xs text-muted-foreground">
+                                  {cmd.description}
+                                </Text>
+                              </View>
+                              <Badge
+                                variant={cmd.source === "provider" ? "info" : "outline"}
+                                size="sm"
+                              >
+                                {cmd.source === "provider"
+                                  ? t("composerDeep.slashSourceProvider")
+                                  : t("composerDeep.slashSourceClient")}
+                              </Badge>
+                            </View>
+                          </Button>
+                        ))}
+                      </View>
+                    </Scroll>
+                  )}
+                </Surface>
+              );
+            }
+
+            return null;
+          }}
+
+          {/* Embedded Queue track directly above AttachmentTray & RichEditor */}
+          {() => {
+            if (!props.onEditQueueItem || !props.onReorderQueueItem || !props.onPromoteQueueItem || !props.onWithdrawQueueItem || !props.onResumeQueue) {
+              return null;
+            }
+            return (
+              <QueueTrack
+                items={props.queueItems ?? []}
+                held={Boolean(props.queueHeld)}
+                disabled={!props.connected}
+                onEditItem={props.onEditQueueItem}
+                onReorderItem={props.onReorderQueueItem}
+                onPromoteItem={props.onPromoteQueueItem}
+                onWithdrawItem={props.onWithdrawQueueItem}
+                onResumeQueue={props.onResumeQueue}
+                onRestoreItem={restoreQueueItem}
+              />
+            );
+          }}
+
+          {/* Horizontal Attachment tray rendered directly above the composer input */}
+          <AttachmentTray
+            attachments={attachments()}
+            onRemove={removeAttachment}
+          />
+
+          {() => {
+            if (listPluginAttachmentSources().length === 0) return null;
+            return (
+              <AttachmentSourcesPluginList
+                disabled={!props.connected || sending()}
+                onAttach={(attachment) => {
+                  const chip: ComposerAttachment = {
+                    id: `patt_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
+                    kind: attachment.content !== undefined ? "text_snippet" : "file",
+                    label: attachment.label,
+                    mimeType: attachment.mimeType,
+                    sizeBytes: attachment.sizeBytes,
+                    status: "ready",
+                    content: attachment.content,
+                    metadata: attachment.metadata,
+                  };
+                  const next = [...attachments(), chip];
+                  attachments.set(next);
+                  draftStore.setAttachments(currentDraftKey, next);
+                }}
+              />
+            );
+          }}
+
+          {() => {
+            const text = draftTextMirror();
+            if (!text || listPluginMarkdownMatchers().length === 0) return null;
+            const matches = matchPluginMarkdownText(text);
+            if (matches.length === 0) return null;
+            return (
+              <View
+                testID="composer-plugin-markdown-matches"
+                class="flex-row flex-wrap items-center gap-1.5"
+              >
+                {matches.map((m) => {
+                  try {
+                    return m.render(m);
+                  } catch {
+                    return null;
+                  }
+                })}
+              </View>
+            );
+          }}
+
+          {/* Above-composer floating Diff Stat Pill (+X -Y) matching Paseo */}
+          {() => {
+            const ds = props.diffStats;
+            if (!props.paseoCompact || !ds || (ds.additions === 0 && ds.deletions === 0)) {
+              return null;
+            }
+            return (
+              <View class="flex-row items-center pb-1">
+                <Button
+                  testID="composer-diff-stat-pill"
+                  variant="outline"
+                  size="sm"
+                  class="h-6 rounded-full px-2.5"
+                  accessibilityLabel={`Changes: +${ds.additions} -${ds.deletions}`}
+                  onPress={() => props.onOpenChanges?.()}
+                >
+                  <View class="flex-row items-center gap-1.5">
+                    <Text class="font-mono text-[11px] font-medium text-success tabular-nums">
+                      {`+${ds.additions}`}
+                    </Text>
+                    <Text class="font-mono text-[11px] font-medium text-destructive tabular-nums">
+                      {`-${ds.deletions}`}
+                    </Text>
+                  </View>
+                </Button>
+              </View>
+            );
+          }}
+
+          {/* Borderless RichEditor input inside the floating rounded Paseo Composer Card */}
+          <View class="min-w-0 flex-row items-start gap-2">
+            <View
+              onFocusIn={() => commandBus.setContextFlag("composer_focused", true)}
+              onFocusOut={() => commandBus.setContextFlag("composer_focused", false)}
+              class={
+                isDesktop()
+                  ? "min-h-11 min-w-0 flex-1 bg-transparent py-0.5"
+                  : "min-h-13 min-w-0 flex-1 bg-transparent py-1"
+              }
+            >
+              <RichEditor
+                ref={bindEditorRef}
+                testID="composer-rich-editor"
+                editor={session}
+                editable={props.connected && !sending()}
+                placeholder={t("composer.placeholder")}
+                accessibilityLabel={t("composer.inputLabel")}
+                autoCorrect
+                autoCapitalize="sentences"
+                onPasteFiles={handlePasteFiles}
+                onChange={() => {
+                  try {
+                    draftTextMirror.set(session.getText());
+                  } catch {
+                    // Keep existing mirror if editor state is mid-transition.
+                  }
+                  if (errorMessage()) {
+                    errorMessage.set(null);
+                  }
+                }}
+              />
+            </View>
+            {props.paseoCompact && isDesktop() ? (
+              <Text
+                testID="composer-focus-hint"
+                class="shrink-0 pt-1 text-[11px] text-muted-foreground/70 tabular-nums"
+              >
+                {`${platform.os === "macos" ? "⌘L" : "Ctrl+L"} ${t("composerDeep.focusShortcutHint")}`}
+              </Text>
+            ) : null}
+          </View>
+
+          {/* Capability-gated Steer hint while turn is running on a provider lacking steer */}
+          {() =>
+            props.isRunning && props.onSteer && !activeSupportsSteer() ? (
+              <Text
+                testID="composer-steer-unsupported-hint"
+                class="text-xs text-muted-foreground"
+              >
+                {t("composerTracks.steerUnsupportedHint")}
+              </Text>
+            ) : null
+          }
+
+          {/* Paseo-aligned bottom toolbar inside Composer card: AgentControls on left, Dictation + Voice/Send/Stop on right */}
+          <View
+            testID="composer-toolbar-density"
+            class="gap-1.5 pt-0.5"
+            style={{ minHeight: composerDensity().rowHeight }}
+          >
+            <View class="flex-row flex-wrap items-center justify-between gap-2">
+              <AgentControls
+                catalogs={catalogs()}
+                selection={options()}
+                paseoCompact={props.paseoCompact}
+                disabled={!props.connected || sending()}
+                refreshing={refreshingCatalogs()}
+                onChangeSelection={handleOptionsChange}
+                onRefreshCatalogs={() => void fetchDaemonCatalogs(true)}
+                onAttachFile={
+                  isDesktop()
+                    ? () => {
+                      void (async () => {
+                        try {
+                          const desktop = await import("nsh/desktop");
+                          const picked = await desktop.FileDialog.openFile({
+                            title: t("composerDeep.attachFileButton"),
+                          });
+                          const path = Array.isArray(picked) ? picked[0] : picked;
+                          if (typeof path === "string" && path.trim()) {
+                            const fsPromises = await import("fs/promises");
+                            const rawBytes = await fsPromises.readFile(path);
+                            const bytes =
+                              rawBytes instanceof Uint8Array
+                                ? rawBytes
+                                : new Uint8Array(rawBytes);
+                            const name = path.split(/[\\/]/).pop() ?? "file";
+                            await attachAndUploadFile({
+                              name,
+                              mimeType: "application/octet-stream",
+                              bytes,
+                            });
+                          }
+                        } catch (err) {
+                          errorMessage.set(String(err));
+                        }
+                      })();
+                    }
+                    : undefined
+                }
+                onNotice={(msg) => noticeMessage.set(msg)}
+              />
+
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                {() => {
+                  if (!props.paseoCompact) return null;
+                  const inTok = props.contextInputTokens ?? 0;
+                  const outTok = props.contextOutputTokens ?? 0;
+                  const maxTok = props.contextMaxTokens ?? 0;
+                  const used = inTok + outTok;
+                  const pct = maxTok > 0 ? Math.min(100, Math.round((used / maxTok) * 100)) : 0;
+                  const fmt = (n: number) =>
+                    n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`;
+                  return (
+                    <HoverCard
+                      openDelay={120}
+                      closeDelay={180}
+                      reducedMotion={props.reducedMotion}
+                      testID="composer-context-hovercard"
+                      trigger={
+                        <ContextWindowRing
+                          inputTokens={inTok}
+                          outputTokens={outTok}
+                          maxTokens={maxTok}
+                        />
+                      }
+                    >
+                      <View class="min-w-44 gap-1.5 p-1">
+                        <Text role="header" class="text-xs font-semibold text-foreground">
+                          {t("composerDeep.contextWindowTitle")}
+                        </Text>
+                        <View class="flex-row items-center justify-between gap-4">
+                          <Text class="text-xs text-muted-foreground">{t("composerDeep.contextUsedLabel")}</Text>
+                          <Text class="font-mono text-xs font-medium text-foreground tabular-nums">
+                            {`${fmt(used)} / ${fmt(maxTok)} (${pct}%)`}
+                          </Text>
+                        </View>
+                        <View class="flex-row items-center justify-between gap-4">
+                          <Text class="text-xs text-muted-foreground">{t("composerDeep.contextInputOutputLabel")}</Text>
+                          <Text class="font-mono text-xs text-muted-foreground tabular-nums">
+                            {`${fmt(inTok)} / ${fmt(outTok)}`}
+                          </Text>
+                        </View>
+                      </View>
+                    </HoverCard>
+                  );
+                }}
+
+                {props.paseoCompact ? (
+                  <DictationControl
+                    compact
+                    adapter={dictationAdapter}
+                    getPromptContext={buildDictationContext}
+                    onFinalText={injectDictatedText}
+                    onFinalAndSend={async () => {
+                      await Promise.resolve();
+                      await submitDraft();
+                    }}
+                    onToggleReady={bindDictationToggle}
+                    disabled={!props.connected || sending()}
+                    initialMode={props.initialDictationMode}
+                    forceDesktop={props.forceDesktop}
+                    reducedMotion={props.reducedMotion}
+                  />
+                ) : null}
+
+                {() =>
+                  props.isRunning ? (
+                    <View class="flex-row flex-wrap items-center gap-1.5">
+                      {props.onSteer && (!props.paseoCompact || activeSupportsSteer()) ? (
+                        <Button
+                          testID="composer-steer-btn"
+                          variant="secondary"
+                          size={isDesktop() ? "sm" : "md"}
+                          disabled={!props.connected || sending() || !activeSupportsSteer()}
+                          accessibilityHint={
+                            !activeSupportsSteer()
+                              ? t("composerTracks.steerUnsupportedHint")
+                              : undefined
+                          }
+                          onPress={() => void requestSteer()}
+                        >
+                          {t("composerTracks.steerAction")}
+                        </Button>
+                      ) : null}
+                      <Button
+                        testID="composer-stop-btn"
+                        variant="outline"
+                        size={isDesktop() ? "sm" : "md"}
+                        class={props.paseoCompact ? "size-8 rounded-full px-0" : undefined}
+                        accessibilityLabel={t("composer.stop")}
+                        onPress={() => void handleStop()}
+                      >
+                        {props.paseoCompact ? (
+                          <Icon name="square" size="sm" tone="foreground" />
+                        ) : (
+                          t("composer.stop")
+                        )}
+                      </Button>
+                    </View>
+                  ) : null
+                }
+
+                {() => {
+                  if (props.paseoCompact) {
+                    const hasContent =
+                      draftTextMirror().trim().length > 0 || attachments().length > 0;
+                    if (!hasContent && !props.isRunning && props.onOpenVoiceMode) {
+                      return (
+                        <IconButton
+                          testID="composer-voice-mode-btn"
+                          icon="audio-lines"
+                          size="sm"
+                          variant="secondary"
+                          class="size-8 rounded-full"
+                          accessibilityLabel={t("voice.realtime.entryA11y")}
+                          onPress={() => props.onOpenVoiceMode?.()}
+                        />
+                      );
+                    }
+                    return (
+                      <Button
+                        testID="composer-send-btn"
+                        variant="primary"
+                        size="sm"
+                        disabled={!props.connected || sending() || !hasContent}
+                        loading={sending()}
+                        accessibilityLabel={
+                          props.isRunning
+                            ? t("composerTracks.addToQueueAction")
+                            : t("composer.send")
+                        }
+                        class="size-8 rounded-full px-0"
+                        onPress={() => void submitDraft()}
+                      >
+                        <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                      </Button>
+                    );
+                  }
+
+                  return (
+                    <>
+                      {props.onOpenVoiceMode ? (
+                        <IconButton
+                          testID="composer-voice-mode-btn"
+                          icon="audio-lines"
+                          size="sm"
+                          variant="secondary"
+                          accessibilityLabel={t("voice.realtime.entryA11y")}
+                          onPress={() => props.onOpenVoiceMode?.()}
+                        />
+                      ) : null}
+
+                      <Button
+                        testID="composer-send-btn"
+                        variant="primary"
+                        size={isDesktop() ? "sm" : "md"}
+                        disabled={!props.connected || sending()}
+                        loading={sending()}
+                        onPress={() => void submitDraft()}
+                      >
+                        {() =>
+                          sending()
+                            ? t("composer.sending")
+                            : props.isRunning
+                              ? t("composerTracks.addToQueueAction")
+                              : t("composer.send")
+                        }
+                      </Button>
+                    </>
+                  );
+                }}
+              </View>
+            </View>
+
+            {!props.paseoCompact ? (
+              <>
+                <DictationControl
+                  adapter={dictationAdapter}
+                  getPromptContext={buildDictationContext}
+                  onFinalText={injectDictatedText}
+                  onFinalAndSend={async () => {
+                    await Promise.resolve();
+                    await submitDraft();
+                  }}
+                  onToggleReady={bindDictationToggle}
+                  disabled={!props.connected || sending()}
+                  initialMode={props.initialDictationMode}
+                  forceDesktop={props.forceDesktop}
+                  reducedMotion={props.reducedMotion}
+                />
+                <Text class="text-xs text-muted-foreground">
+                  {isDesktop()
+                    ? t("composerDeep.hintDesktop")
+                    : t("composerDeep.hintMobile")}
+                </Text>
+              </>
+            ) : null}
+          </View>
+        </Surface>
       </View>
     </View>
   );

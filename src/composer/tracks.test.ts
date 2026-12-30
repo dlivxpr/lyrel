@@ -34,6 +34,30 @@ test("parseQueueListResponse extracts items and held state", () => {
   expect(res.items[0].text).toBe("first");
 });
 
+test("parseQueueListResponse preserves optional draft snapshots for restoration", () => {
+  const res = parseQueueListResponse({
+    payload: {
+      agentId: "agt_1",
+      items: [{
+        id: "q_draft",
+        recipientId: "agt_1",
+        seq: 1,
+        text: "fallback",
+        held: false,
+        state: "queued",
+        draft: {
+          text: "restored text",
+          attachments: [{ id: "a1", kind: "text", text: "context" }],
+          options: { model: "kimi" },
+        },
+      }],
+    },
+  });
+  expect(res.items[0].draft?.text).toBe("restored text");
+  expect(res.items[0].draft?.attachments?.[0].id).toBe("a1");
+  expect(res.items[0].draft?.options).toEqual({ model: "kimi" });
+});
+
 test("parseQueueSyncResponse filters by recipientId and derives held state", () => {
   const res = parseQueueSyncResponse(
     {

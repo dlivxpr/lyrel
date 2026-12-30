@@ -12,6 +12,7 @@ import {
   IconButton,
   Spinner,
   StatusPill,
+  Select,
   Surface,
   Toggle,
   ToggleGroup,
@@ -31,6 +32,7 @@ import {
   logsOpen,
   openScheduleLogs,
   pauseScheduleAction,
+  projectScheduleCadence,
   refreshScheduleLogs,
   resumeScheduleAction,
   runScheduleOnceAction,
@@ -105,6 +107,7 @@ function scheduleStatusLabel(status: string): string {
 export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
   const formOpen = signal(false);
   const editingRecord = signal<ScheduleRecordDto | null>(null);
+  const selectedHostId = signal("");
   const formError = signal<string | null>(null);
   let popFormOverlay: (() => void) | null = null;
   let popLogsOverlay: (() => void) | null = null;
@@ -124,6 +127,8 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
     detachLogsOverlay();
   });
 
+  const availableHosts = () => hostsMirror().filter((host) => host.state === "connected");
+
   const withClient = async <T,>(
     fn: (client: ScheduleHostClient) => Promise<T>,
   ): Promise<T | null> => {
@@ -132,7 +137,12 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
       return fn(props.client);
     }
     const hosts = hostsMirror();
-    const target = hosts.find((h) => h.state === "connected") ?? hosts[0] ?? null;
+    const selected = selectedHostId().trim();
+    const target =
+      (selected ? hosts.find((h) => h.hostId === selected) : undefined) ??
+      hosts.find((h) => h.state === "connected") ??
+      hosts[0] ??
+      null;
     if (!target) return null;
     let api: ReturnType<typeof HostRuntime.getApi> | null = null;
     try {
@@ -145,7 +155,7 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
 
   const hasHost = (): boolean => {
     if (props.client !== undefined) return Boolean(props.client);
-    return hostsMirror().some((h) => h.state === "connected");
+    return availableHosts().length > 0;
   };
 
   const refreshList = () => {
@@ -164,7 +174,7 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
         ? props.client
           ? "__injected__"
           : ""
-        : (hostsMirror().find((h) => h.state === "connected")?.hostId ?? "");
+        : (selectedHostId() || (hostsMirror().find((h) => h.state === "connected")?.hostId ?? ""));
     if (!hostKey || hostKey === lastLoadedHostKey) return;
     lastLoadedHostKey = hostKey;
     queueMicrotask(() => {
@@ -277,6 +287,7 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
   const renderRow = (record: () => ScheduleRecordDto): JSX.Element => {
     const rowBusy = () => isScheduleActionPending(`schedule:${record().id}`);
     const label = () => scheduleDisplayName(record());
+    const cadence = () => projectScheduleCadence(record());
 
     return (
       <View class="px-4 py-1.5">
@@ -298,18 +309,18 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
                   {scheduleStatusLabel(record().status)}
                 </StatusPill>
                 {() =>
-                  record().cadenceKind === "cron" ? (
+                  cadence().kind === "cron" ? (
                     <Badge variant="outline" size="sm">
-                      {`${record().cronExpression ?? "—"} · ${record().timezone ?? "UTC"}`}
+                      {`${cadence().expression ?? "—"} · ${cadence().timezone ?? "UTC"}`}
                     </Badge>
-                  ) : record().cadenceKind === "every_ms" ? (
+                  ) : cadence().kind === "every_ms" ? (
                     <Badge
                       testID={`schedule-legacy-badge-${record().id}`}
                       variant="warning"
                       size="sm"
                     >
                       {t("schedules.cadence.legacyEveryMs", {
-                        ms: record().everyMs ?? 0,
+                        ms: cadence().expression ?? "—",
                       })}
                     </Badge>
                   ) : (
@@ -335,11 +346,11 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
               {() =>
                 record().targetKind === "existing_agent"
                   ? t("schedules.target.agentIdLabel", {
-                      id: record().targetAgentId ?? "—",
-                    })
+                    id: record().targetAgentId ?? "—",
+                  })
                   : t("schedules.target.cwdLabel", {
-                      cwd: record().targetCwd ?? "—",
-                    })
+                    cwd: record().targetCwd ?? "—",
+                  })
               }
             </Text>
             {() =>
@@ -367,9 +378,9 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
               {() =>
                 record().maxRuns
                   ? t("schedules.meta.runCountCapped", {
-                      count: record().runCount,
-                      max: record().maxRuns!,
-                    })
+                    count: record().runCount,
+                    max: record().maxRuns!,
+                  })
                   : t("schedules.meta.runCount", { count: record().runCount })
               }
             </Text>
@@ -546,6 +557,29 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
           {t("schedules.heartbeatDistinctionNote")}
         </Text>
       </View>
+
+      {() =>
+        props.client === undefined && availableHosts().length > 1 ? (
+          <View class="border-b border-border/40 px-4 py-1.5">
+            <Select
+              testID="schedules-host-filter"
+              size="sm"
+              value={selectedHostId() || availableHosts()[0].hostId}
+              accessibilityLabel={t("schedules.hostFilterLabel")}
+              items={availableHosts().map((host) => ({
+                value: host.hostId,
+                title: host.label,
+              }))}
+              onChange={({ value }) => {
+                if (!value) return;
+                selectedHostId.set(value);
+                lastLoadedHostKey = "";
+                refreshList();
+              }}
+            />
+          </View>
+        ) : null
+      }
 
       {() =>
         schedules().length > 0 ? (

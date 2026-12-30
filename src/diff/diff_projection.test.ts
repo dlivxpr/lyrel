@@ -16,6 +16,8 @@ import {
   diffFileBodyToDecorations,
   diffFileBodyToUnifiedPatch,
   diffSnapshotToUnifiedPatch,
+  toggleDiffToolbar,
+  type DiffToolbarState,
 } from "./diff_projection";
 import {
   buildReviewDraftAttachment,
@@ -395,4 +397,14 @@ describe("review_handoff", () => {
     ).toBeNull();
     expect(buildReviewDraftAttachment("ws_alpha", [])).toBeNull();
   });
+});
+
+test("Diff toolbar projection toggles one native option immutably", () => {
+  const state: DiffToolbarState = { ignoreWhitespace: false, softWrap: false, expandAll: false };
+  expect(toggleDiffToolbar(state, "ignoreWhitespace")).toEqual({
+    ignoreWhitespace: true,
+    softWrap: false,
+    expandAll: false,
+  });
+  expect(state.ignoreWhitespace).toBe(false);
 });

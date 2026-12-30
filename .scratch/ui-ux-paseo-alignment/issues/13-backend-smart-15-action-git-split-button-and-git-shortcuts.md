@@ -1,6 +1,6 @@
 # 13: `[需后端协同]` 智能 15 动作 `GitActionsSplitButton` 状态策略与 14 项 Git 快捷键
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 2`
 - `Priority: P0`
 - `Category: [需后端协同]`
@@ -38,3 +38,12 @@
 
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`wasm32` 检查、`nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机在隔离演示仓库验证 `commit` → `push` → 分支/PR 状态变化与 Light/Dark 下拉菜单截图。
+
+## Comments
+
+- 当前 HostApi 有 `checkout_status`、`checkout_commit`、`checkout_pull`、`checkout_push`、`checkout_merge`、`checkout_merge_from_base` 等现存 RPC；`checkout_status` 返回未类型化 `Value`，协议没有聚合 dirty/staged/ahead/behind/upstream/PR/auto-merge 策略快照，也没有对应 feature 能力门控可供 TSX 安全推断。
+- 本切片只增加纯 TSX `buildGitActions` 策略投影：输入由调用方提供的完整快照，并且只有显式提供 handler 的动作会进入结果；不会读取/猜测 HostApi payload，不会拼接 RPC，也不接入顶栏现有 Git 导航菜单。
+- `src/actions/commands.ts` 中 Ticket 05 保留的 14 个 `git.*` IDs 与快捷键弹窗的“未设置”项保持原样。没有现有 workspace-scoped Git handler seam 可安全注册这些命令，因此全部继续 unset；特别是 pull --rebase、force-with-lease、atomic sync/commit+push+PR、PR merge strategy/auto-merge 与 archive-workspace 流程都不能由当前 client contract 冒充支持。
+- 纯策略测试覆盖 dirty/staged、ahead/behind/no-upstream、base-behind、PR none/open/merged/closed、auto-merge 及缺失 handler；本切片没有挂载 Split Button，视觉与真实 backend 状态链路仍未验收。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

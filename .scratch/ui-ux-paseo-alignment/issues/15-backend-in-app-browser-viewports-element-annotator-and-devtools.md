@@ -1,6 +1,6 @@
 # 15: `[需后端协同]` In-App Browser 14 视口预设、DOM 元素选择器/批注、截图、DevTools 与常驻池
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 3`
 - `Priority: P0`
 - `Category: [需后端协同]`
@@ -39,3 +39,14 @@
 
 - `cargo test --manifest-path ext/lyrel-native/Cargo.toml`、`nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机加载本地 HTTP 测试页，验证 14 视口缩放、元素批注回传、截图与 DevTools，并对照 `13b-browser.png` 截取 Light/Dark 图。
+
+## Comments
+
+- Windows WebView2 视口目前由 TSX 外框尺寸约束；视口预设按标签保存在 TSX 状态，不改变 WebView2 内部缩放/设备模拟属性。
+- 仅 Windows 原生 WebView2 展示视口工具和一键 DevTools Protocol 截图触发/结果状态；该截图结果尚未接入文件保存/Composer Attachment。
+- 本切片未实现 DOM 元素批注、DevTools 窗口开关、常驻 WebView 池或 Profile 删除联动关闭 Tab；现有原生组件每个挂载实例拥有自身 WebView2 生命周期。
+- macOS/Linux 原生组件、Web/移动端及跨端截图验证仍未具备；详见提交信息和 Motion Inventory 的未验证声明。
+
+- 集成后已运行：`nsh check` 通过；`nsh test src/browser/browser_viewport.test.ts --target windows --offline` 通过，3/3；`git diff --check` 通过。浏览器表面回归中的 WebView2 本地组合服务器失败、移动/Web fixture 在 Windows target 下不适用仍未伪报为通过。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

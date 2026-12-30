@@ -1,6 +1,7 @@
 import { signal, Storage } from "nsh";
 import {
   applyPaseoTheme,
+  DEFAULT_CONTENT_MAX_WIDTH,
   isPaseoThemeId,
   type PaseoThemeId,
 } from "../ui/themes";
@@ -43,8 +44,8 @@ export interface PersistedAppearanceConfig {
 
 export const APPEARANCE_STORAGE_KEY = "lyrel.appearance.v1";
 
-const DEFAULT_APPEARANCE: PersistedAppearanceConfig = {
-  theme: "dark",
+export const DEFAULT_APPEARANCE: PersistedAppearanceConfig = {
+  theme: "system",
   uiFontSize: 14,
   contentFontSize: 15,
   codeFontSize: 12,
@@ -103,7 +104,7 @@ export function contentWidthPreset(): ContentWidthPreset {
 export function contentColumnMaxWidth(): number | undefined {
   switch (contentWidthSignal()) {
     case "default":
-      return 820;
+      return DEFAULT_CONTENT_MAX_WIDTH;
     case "wide":
       return 1120;
     case "full":

@@ -31,7 +31,9 @@ export function effectiveReducedMotion(override?: boolean): boolean {
 
 /** Resolve density-aware frame height for a control size. */
 export function controlHeight(size: ControlSize = "md"): number {
-  return currentDensity().buttons[size];
+  const density = currentDensity();
+  if (density.family === "mobile") return density.buttons[size];
+  return density.buttons[size];
 }
 
 /** Resolve density-aware text class keeping Mobile body copy at >= 16pt. */

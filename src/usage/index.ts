@@ -1,4 +1,13 @@
 export {
+  predictUsageExhaustionAt,
+  projectUsageReports,
+  resolveUsageHostId,
+  usageSourceOptions,
+  type UsageDisplayMode,
+  type UsageProjectionOptions,
+  type UsageSourceOption,
+} from "./options";
+export {
   createHostUsageClient,
   parseUsageStreamEvent,
   resolveEffectiveUsageSetting,
@@ -49,15 +58,20 @@ export {
   togglePinnedReportId,
   upsertUsageReportInList,
   USAGE_PINNED_REPORTS_KEY,
+  USAGE_SIDEBAR_VISIBLE_KEY,
   USAGE_SUMMARY_LINES_KEY,
   usageError,
   usageLastFetchedAt,
+  usageDisplayMode,
+  setUsageDisplayMode,
   usageLoading,
   usageModalHostId,
   usageModalOpen,
   usagePrefsHydrated,
   usageReports,
   usageSetting,
+  usageSidebarVisible,
+  setUsageSidebarVisible,
   type UsageSummaryLines,
 } from "./store";
 export { UsageModal, type UsageModalProps } from "./UsageModal";

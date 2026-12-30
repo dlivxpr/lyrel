@@ -50,9 +50,16 @@ import {
   setBrowserTabBlockedBanner,
   setBrowserTabPopupBanner,
   setBrowserTabProfile,
+  setBrowserTabViewport,
   setBrowserUrlDraft,
   updateBrowserTab,
 } from "./store";
+import {
+  getBrowserViewportPreset,
+  resolveBrowserFeatureCapabilities,
+  supportsBrowserNativeSurface,
+  BROWSER_VIEWPORT_PRESETS,
+} from "./viewport";
 
 export interface BrowserTabPaneProps {
   /** Stable Tab / DockArea panel identifier. */
@@ -264,6 +271,21 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   // Desktop surface (Windows WebView2 native component + profiles + SOCKS5)
   // ---------------------------------------------------------------------------
 
+  const featureCapabilities = resolveBrowserFeatureCapabilities(platform.os);
+  if (!supportsBrowserNativeSurface(platform.os, mode)) {
+    return (
+      <View testID={props.testID ?? "browser-desktop-unavailable"} class="flex-1 items-center justify-center p-6">
+        <Surface variant="card" class="max-w-lg gap-3 p-6">
+          <Empty
+            icon="globe"
+            title={t("browser.fallback.desktopUnavailableHeading")}
+            description={t("browser.fallback.desktopUnavailableDesc")}
+          />
+        </Surface>
+      </View>
+    );
+  }
+
   let nativeRef: NativeComponentRef | null = null;
   let urlInputRef: InputRef | null = null;
   let disposed = false;
@@ -279,9 +301,11 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const resolvedClient = props.client ?? ownedHandle?.client ?? null;
 
   const profilePopoverOpen = signal(false);
+  const viewportPopoverOpen = signal(false);
   const newProfileDraft = signal("");
   const profileError = signal<string | null>(null);
   const proxyBusy = signal(false);
+  const screenshotState = signal<"idle" | "pending" | "captured" | "failed">("idle");
 
   const loadDesktopState = () => {
     if (!resolvedClient) return;
@@ -323,6 +347,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
 
   const activeProfileId = () => tab()?.profileId ?? "default";
   const activeProfileLabel = () => formatProfileLabel(activeProfile(), activeProfileId());
+  const activeViewport = () => getBrowserViewportPreset(tab()?.viewportId);
   const proxyStatus = () => (hostId ? getBrowserProxyStatus(hostId) : null);
 
   // DIV-023: Register this desktop WebView2 tab as a daemon Browser Automation Host (fail-closed command set).
@@ -433,6 +458,12 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
     } catch {
       // Ignore command dispatch when native view is unmounted (e.g. headless test).
     }
+  };
+
+  const triggerScreenshot = () => {
+    if (!featureCapabilities.screenshot || screenshotState() === "pending") return;
+    screenshotState.set("pending");
+    sendCommand("screenshot");
   };
 
   const focusUrlBar = () => {
@@ -607,6 +638,66 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
         </View>
 
         <Popover
+          open={viewportPopoverOpen()}
+          placement="bottom"
+          align="end"
+          onOpenChange={({ open }) => viewportPopoverOpen.set(open)}
+          trigger={
+            <Button
+              testID="browser-viewport-trigger"
+              variant="outline"
+              size="sm"
+              hasPopup
+              expanded={viewportPopoverOpen()}
+              accessibilityLabel={t("browser.viewport.switcherLabel", {
+                name: t(activeViewport().labelKey as Parameters<typeof t>[0]),
+              })}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="smartphone" size="sm" tone="muted-foreground" />
+                <Text class="max-w-28 truncate text-xs font-medium text-foreground">
+                  {() => t(activeViewport().labelKey as Parameters<typeof t>[0])}
+                </Text>
+              </View>
+            </Button>
+          }
+        >
+          <View testID="browser-viewport-popover-content" class="w-72 gap-1">
+            <Text role="header" class="px-1 text-xs font-semibold text-foreground">
+              {t("browser.viewport.heading")}
+            </Text>
+            {() =>
+              BROWSER_VIEWPORT_PRESETS.map((preset) => {
+                const selected = preset.id === activeViewport().id;
+                const dimensions = preset.width && preset.height
+                  ? `${preset.width} × ${preset.height}`
+                  : t("browser.viewport.responsiveDimensions");
+                return (
+                  <Button
+                    testID={`browser-viewport-option-${preset.id}`}
+                    variant="ghost"
+                    size="sm"
+                    selected={selected}
+                    onPress={() => {
+                      setBrowserTabViewport(props.tabId, preset.id);
+                      viewportPopoverOpen.set(false);
+                    }}
+                    class="w-full justify-between"
+                  >
+                    <View class="min-w-0 flex-1 flex-row items-center justify-between gap-2">
+                      <Text class="truncate text-xs text-foreground">
+                        {t(preset.labelKey as Parameters<typeof t>[0])}
+                      </Text>
+                      <Text class="text-xs tabular-nums text-muted-foreground">{dimensions}</Text>
+                    </View>
+                  </Button>
+                );
+              })
+            }
+          </View>
+        </Popover>
+
+        <Popover
           open={profilePopoverOpen()}
           placement="bottom"
           align="end"
@@ -737,6 +828,31 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
           );
         }}
 
+        {() =>
+          featureCapabilities.screenshot ? (
+            <Button
+              testID="browser-screenshot-btn"
+              variant="outline"
+              size="sm"
+              loading={screenshotState() === "pending"}
+              accessibilityLabel={t("browser.toolbar.screenshot")}
+              onPress={triggerScreenshot}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="download" size="sm" tone="muted-foreground" />
+                <Text class="text-xs text-foreground">
+                  {() =>
+                    screenshotState() === "captured"
+                      ? t("browser.toolbar.screenshotCaptured")
+                      : screenshotState() === "failed"
+                        ? t("browser.toolbar.screenshotFailed")
+                        : t("browser.toolbar.screenshot")}
+                </Text>
+              </View>
+            </Button>
+          ) : null
+        }
+
         <IconButton
           testID="browser-new-tab-btn"
           icon="plus"
@@ -822,8 +938,12 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
       }}
 
       {/* Native WebView2 surface */}
-      <View class="min-h-0 flex-1">
-        <BrowserNativeView
+      <View class="min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted p-2">
+        <View
+          testID="browser-viewport-frame"
+          class={`${activeViewport().frameClass} min-h-0 overflow-hidden rounded-(--radius) border border-border bg-background shadow-lg`}
+        >
+          <BrowserNativeView
           ref={(node) => {
             nativeRef = node;
           }}
@@ -861,6 +981,9 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
           }}
           onShellShortcut={(event) => handleShellShortcut(event.shortcut)}
           onCommandResult={(event) => {
+            if (event.command === "screenshot" && event.requestId?.startsWith("ui-")) {
+              screenshotState.set(event.ok ? "captured" : "failed");
+            }
             if (automationHostApi && event.requestId && !event.requestId.startsWith("ui-")) {
               try {
                 automationHostApi.sendBrowserAutomationResponse(JSON.stringify(event));
@@ -875,7 +998,8 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               error: sanitizeBannerText(event.message ?? event.code ?? "unknown_error"),
             });
           }}
-        />
+          />
+        </View>
       </View>
     </View>
   );

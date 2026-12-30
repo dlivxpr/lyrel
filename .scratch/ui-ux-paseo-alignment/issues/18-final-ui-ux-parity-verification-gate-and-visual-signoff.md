@@ -1,10 +1,18 @@
 # 18: 全量 UI/UX 对齐终验门禁与实机视觉回归签收
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 3`
 - `Priority: P0/P1`
 - `Category: 终验门禁`
 - `Blocked by: 01, 02, 03, 04, 05, 06, 07, 08, 09, 10, 11, 12, 13, 14, 15, 16, 17`
+
+## 当前验证事实（2026-12-30）
+
+- 已修复并在最后一次 `nsh check` 后验证 `WorkspaceSwitcherHud`、`NewWorkspaceScreen`、`RichComposer` 的本轮 reactive write maintenance；focused tests 中不再出现 signal-write warning。
+- 当前 integration 分支 Windows host 已真实运行于隔离 `LYREL_HOME`，并完成 Welcome/empty sidebar、Settings IA、Command Center、Keyboard Shortcuts、UI Gallery 四种主题/动效组合、Add Project 三标签和 New Workspace `Project directory`/`New worktree` 入口的 AX/截图观察。
+- 已按最终对比要求启动隔离 `C:\Program Files\Paseo\Paseo.exe` `v0.23.0`，完成空壳、Settings 通用页和 Command Center 的 Light/Dark 对照截图；共同的壳层/Settings IA/四根 Tab 已记录，Paseo 与 Lyrel 的动态操作列表差异已明确标注，未宣称逐项文案一致。
+- 旧 `lyrel-ticket01-live` 进程树和已确认无独有未提交内容的 `omp-ticket01-ccd1a4` `ovnfs` checkout 已清理。
+- 43 景逐景对照、真实 workspace/Pi turn、Dock/Explorer/Diff/Browser/Schedules/Plugins 深路径和全量 `nsh test` 尚未完成；以 [工单 19](19-remaining-paseo-parity-and-verification.md) 为后续验收入口。
 
 ## 目标与背景
 
@@ -49,3 +57,7 @@
 - [ ] Windows 11 43 景逐项对照完成，所有 P0 视觉/交互偏差清零（或显式标注上游 NSH `0.11.0` 限制）。
 - [ ] `DESIGN.md` Motion Inventory 全部新增/变更行已更新真实核验结果。
 - [ ] 终验签收报告落盘，临时测试进程与目录零残留。
+
+## Comments
+
+- **2026-12-30 — 归档关闭（未签收）**：本轮对齐实现已 squash 合入本地 `main`。Windows 实窗对照仅覆盖可达子集；focused tests 33/35，43 景、真实工作区/Pi、完整后端路径与跨平台验收均未完成。未通过或未验证项移交 [工单 19](19-remaining-paseo-parity-and-verification.md)，上方验收清单不改为通过。

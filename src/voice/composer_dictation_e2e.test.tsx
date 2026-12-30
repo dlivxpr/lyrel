@@ -274,3 +274,30 @@ test("Mobile (android) Reduced Motion degrades waveform to static semantic recor
   await app.waitFor("00:00");
   expect(app.accessibility("id:audio-level-meter-bars")).toBeNull();
 });
+
+test("Desktop dictation exposes Insert and Insert & Send actions", async () => {
+  const app = await open("./DictationFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    locale: "en-US",
+    storage: {
+      [FIXTURE_DICTATION_KEY]: JSON.stringify({
+        forceDesktop: true,
+        initialMode: "toggle",
+      }),
+    },
+  });
+
+  await app.waitFor("id:dictation-mic-btn");
+  await app.press("label:Start dictation");
+  await app.press("id:drv-resolve-start");
+  await app.waitFor("Listening");
+  await app.waitFor("id:dictation-insert-btn");
+  await app.waitFor("id:dictation-insert-send-btn");
+  await app.press("id:dictation-insert-send-btn");
+  await app.waitFor("Finalizing transcript...");
+  await app.press("id:drv-emit-finish-accepted");
+  await app.press("id:drv-emit-final");
+  await app.waitUntil(() => app.texts("id:fixture-counts").join("").includes("send:1"));
+});

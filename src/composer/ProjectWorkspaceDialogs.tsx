@@ -1,4 +1,4 @@
-import { cleanup, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from "nsh";
 import { FileDialog, isAvailable as isDesktopAvailable } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import type { DiscoveredWorktreeDto, HostApi } from "lyrel-native";
@@ -57,6 +57,48 @@ export interface AddProjectHostOption {
   readonly hostId: string;
   readonly label: string;
   readonly connected: boolean;
+}
+
+export interface AddProjectDraft {
+  readonly path: string;
+  readonly cloneRepo: string;
+  readonly cloneTarget: string;
+  readonly cloneProtocol: "https" | "ssh";
+  readonly newFolderParent: string;
+  readonly newFolderName: string;
+}
+
+export function isSupportedGithubRepositoryInput(rawInput: string): boolean {
+  const input = rawInput.trim();
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/.test(input)) return true;
+  try {
+    const url = new URL(input);
+    return url.protocol === "https:" &&
+      url.hostname === "github.com" &&
+      !url.username &&
+      !url.password &&
+      !url.port &&
+      !url.search &&
+      !url.hash &&
+      /^\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function addProjectTabForKey(key: string): "existing" | "clone" | "new_folder" | null {
+  if (key === "1") return "existing";
+  if (key === "2") return "clone";
+  if (key === "3") return "new_folder";
+  return null;
+}
+
+export function draftForHost(
+  drafts: Readonly<Record<string, AddProjectDraft>>,
+  hostId: string,
+  fallback: AddProjectDraft,
+): AddProjectDraft {
+  return drafts[hostId] ?? fallback;
 }
 
 export interface AddProjectDialogProps {
@@ -118,13 +160,17 @@ export function splitPathForDirectorySuggestions(
 
 export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
   const activeTab = signal<"existing" | "clone" | "new_folder">("existing");
-  const selectedHostId = signal<string | null>(props.initialHostId ?? null);
+  const selectedHostId = signal<string | null>(
+    props.initialHostId ?? props.hosts?.[0]?.hostId ?? null,
+  );
   const pathDraft = signal("");
   const cloneRepoDraft = signal("");
   const cloneTargetDraft = signal("");
   const cloneProtocol = signal<"https" | "ssh">("https");
   const newFolderParentDraft = signal(props.defaultBrowseRoot ?? "");
   const newFolderNameDraft = signal("");
+  const hostDrafts = signal<Record<string, AddProjectDraft>>({});
+  const selectedSuggestion = signal(-1);
   const suggestions = signal<DirectorySuggestionEntry[]>([]);
   const loadingSuggestions = signal(false);
   const resolvedSuggestRoot = signal(props.defaultBrowseRoot ?? ".");
@@ -143,6 +189,37 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 
   const canUseNativePicker = () => Boolean(isDesktopAvailable);
 
+  const activeHost = () => {
+    const hostId = selectedHostId();
+    return (props.hosts ?? []).find((host) => host.hostId === hostId) ?? null;
+  };
+
+  const snapshotDraft = (): AddProjectDraft => ({
+    path: pathDraft(),
+    cloneRepo: cloneRepoDraft(),
+    cloneTarget: cloneTargetDraft(),
+    cloneProtocol: cloneProtocol(),
+    newFolderParent: newFolderParentDraft(),
+    newFolderName: newFolderNameDraft(),
+  });
+  const restoreDraft = (draft: AddProjectDraft) => {
+    pathDraft.set(draft.path);
+    cloneRepoDraft.set(draft.cloneRepo);
+    cloneTargetDraft.set(draft.cloneTarget);
+    cloneProtocol.set(draft.cloneProtocol);
+    newFolderParentDraft.set(draft.newFolderParent);
+    newFolderNameDraft.set(draft.newFolderName);
+  };
+  const selectHost = (hostId: string) => {
+    const previous = selectedHostId();
+    if (previous) hostDrafts.update((all) => ({ ...all, [previous]: snapshotDraft() }));
+    const fallback = snapshotDraft();
+    selectedHostId.set(hostId);
+    restoreDraft(draftForHost(hostDrafts(), hostId, fallback));
+    selectedSuggestion.set(-1);
+    errorMsg.set(null);
+    void loadSuggestions(pathDraft());
+  };
   const resolveApi = (): HostApi | null => {
     const targetHost = selectedHostId();
     if (targetHost && props.getApiForHost) {
@@ -200,6 +277,10 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
 
   const handleSubmit = async () => {
     if (submitting()) return;
+    if (activeHost() && !activeHost()?.connected) {
+      errorMsg.set(t("composerDeep.addProjectOffline", { host: activeHost()?.label ?? "" }));
+      return;
+    }
     const mode = activeTab();
     const api = resolveApi();
     if (!api) {
@@ -216,13 +297,18 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
       }
     } else if (mode === "clone") {
       if (!cloneRepoDraft().trim() || !cloneTargetDraft().trim()) {
-        errorMsg.set("Repository and target directory are required.");
+        errorMsg.set(t("composerDeep.addProjectCloneRequired"));
+        if (props.disposeApi) api.dispose();
+        return;
+      }
+      if (!isSupportedGithubRepositoryInput(cloneRepoDraft())) {
+        errorMsg.set(t("composerDeep.addProjectRepositoryInvalid"));
         if (props.disposeApi) api.dispose();
         return;
       }
     } else if (mode === "new_folder") {
       if (!newFolderParentDraft().trim() || !newFolderNameDraft().trim()) {
-        errorMsg.set("Parent directory and folder name are required.");
+        errorMsg.set(t("composerDeep.addProjectFolderRequired"));
         if (props.disposeApi) api.dispose();
         return;
       }
@@ -306,7 +392,34 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
       accessibilityLabel={t("composerDeep.addProjectTitle")}
       onOpenChange={({ open }) => props.onOpenChange(open)}
     >
-      <View class="gap-3 p-4">
+      <View
+        testID="add-project-dialog-body"
+        class="gap-3 p-4"
+        style={{ height: platform.desktop ? 560 : undefined, minHeight: platform.desktop ? 560 : undefined }}
+        captureKeys={["mod+1", "mod+2", "mod+3", "up", "down", "enter"]}
+        onKeyDown={(event) => {
+          if ((event.modifiers.control || event.modifiers.platform) && (event.key === "1" || event.key === "2" || event.key === "3")) {
+            const tab = addProjectTabForKey(event.key);
+            if (tab) activeTab.set(tab);
+            return;
+          }
+          if (activeTab() !== "existing") return;
+          const current = selectedSuggestion();
+          const list = suggestions();
+          if (event.key === "ArrowDown" && list.length > 0) {
+            selectedSuggestion.set(Math.min(list.length - 1, current + 1));
+          } else if (event.key === "ArrowUp") {
+            selectedSuggestion.set(Math.max(-1, current - 1));
+          } else if (event.key === "Enter" && current >= 0 && list[current]) {
+            const entry = list[current];
+            const base = resolvedSuggestRoot();
+            const sep = base.includes("\\") ? "\\" : "/";
+            const cleanBase = base === "." ? "" : base.replace(/[\\/]+$/, "");
+            pathDraft.set(cleanBase ? `${cleanBase}${sep}${entry.path}` : entry.path);
+            errorMsg.set(null);
+          }
+        }}
+      >
         <View class="flex-row items-center justify-between gap-2">
           <View class="min-w-0 flex-1 gap-0.5">
             <Text role="header" class="text-sm font-semibold text-foreground">
@@ -331,10 +444,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                   title: h.connected ? h.label : `${h.label} (${t("shell.sidebar.disconnected")})`,
                 }))}
                 onChange={({ value }) => {
-                  if (value) {
-                    selectedHostId.set(value);
-                    void loadSuggestions(pathDraft());
-                  }
+                  if (value) selectHost(value);
                 }}
               />
             );
@@ -353,34 +463,47 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
           }}
         >
           <Tab testID="add-project-tab-existing" value="existing">
-            Existing
+            {t("composerDeep.addProjectTabExisting")}
           </Tab>
           <Tab testID="add-project-tab-clone" value="clone">
-            Clone
+            {t("composerDeep.addProjectTabClone")}
           </Tab>
           <Tab testID="add-project-tab-new-folder" value="new_folder">
-            New folder
+            {t("composerDeep.addProjectTabNewFolder")}
           </Tab>
         </Tabs>
+
+        {() => {
+          const host = activeHost();
+          if (!host || host.connected) return null;
+          return (
+            <View testID="add-project-offline-notice" class="rounded-md border border-warning/40 bg-warning/10 px-3 py-2">
+              <Text class="text-xs text-foreground">{t("composerDeep.addProjectOffline", { host: host.label })}</Text>
+            </View>
+          );
+        }}
 
         {() => {
           const mode = activeTab();
           if (mode === "clone") {
             return (
               <View testID="add-project-clone-form" class="gap-3">
-                <Field label="Repository (owner/repo or Git URL)" error={errorMsg() ?? undefined} required>
+                <Field label={t("composerDeep.addProjectRepositoryLabel")} error={errorMsg() ?? undefined} required>
                   <Input
                     testID="add-project-clone-repo-input"
                     size="sm"
                     value={cloneRepoDraft()}
-                    placeholder="owner/repo or https://github.com/owner/repo.git"
+                    placeholder={t("composerDeep.addProjectRepositoryPlaceholder")}
                     onChange={({ value }) => {
                       cloneRepoDraft.set(value);
                       if (errorMsg()) errorMsg.set(null);
                     }}
                   />
                 </Field>
-                <Field label="Protocol">
+                <Text testID="add-project-clone-search-unavailable" class="text-xs text-muted-foreground">
+                  {t("composerDeep.addProjectSearchUnavailable")}
+                </Text>
+                <Field label={t("composerDeep.addProjectProtocolLabel")}>
                   <Select
                     testID="add-project-clone-protocol"
                     size="sm"
@@ -395,7 +518,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                     }}
                   />
                 </Field>
-                <Field label="Target directory" required>
+                <Field label={t("composerDeep.addProjectTargetLabel")} required>
                   <View class="flex-row items-center gap-2">
                     <View class="min-w-0 flex-1">
                       <Input
@@ -428,7 +551,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
           if (mode === "new_folder") {
             return (
               <View testID="add-project-new-folder-form" class="gap-3">
-                <Field label="Parent directory" error={errorMsg() ?? undefined} required>
+                <Field label={t("composerDeep.addProjectParentLabel")} error={errorMsg() ?? undefined} required>
                   <View class="flex-row items-center gap-2">
                     <View class="min-w-0 flex-1">
                       <Input
@@ -455,12 +578,12 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                     ) : null}
                   </View>
                 </Field>
-                <Field label="Folder name" required>
+                <Field label={t("composerDeep.addProjectFolderLabel")} required>
                   <Input
                     testID="add-project-new-folder-name-input"
                     size="sm"
                     value={newFolderNameDraft()}
-                    placeholder="my-project"
+                    placeholder={t("composerDeep.addProjectFolderPlaceholder")}
                     onChange={({ value }) => {
                       newFolderNameDraft.set(value);
                       if (errorMsg()) errorMsg.set(null);
@@ -528,7 +651,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
                       return list.map((entry, idx) => (
                         <Button
                           testID={`add-project-suggestion-${idx}`}
-                          variant="ghost"
+                          variant={selectedSuggestion() === idx ? "secondary" : "ghost"}
                           size="sm"
                           class="justify-start"
                           onPress={() => {
@@ -569,6 +692,11 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
           ) : null
         }
 
+        <Text class="self-start text-xs text-muted-foreground">
+          {t("composerDeep.addProjectKeyboardHint", {
+            mod: platform.os === "macos" ? "⌘" : "Ctrl",
+          })}
+        </Text>
         <View class="flex-row justify-end gap-2">
           <Button
             testID="add-project-cancel-btn"
@@ -582,7 +710,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
             testID="add-project-submit-btn"
             variant="primary"
             size="sm"
-            disabled={submitting()}
+            disabled={submitting() || Boolean(activeHost() && !activeHost()?.connected)}
             loading={submitting()}
             onPress={() => void handleSubmit()}
           >

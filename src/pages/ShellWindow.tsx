@@ -1,5 +1,6 @@
-import { cleanup, effect, lifecycle, platform, View, type JSX, type Point } from "nsh";
-import { Application, isAvailable as desktopAvailable, Menu, Window } from "nsh/desktop";
+import { cleanup, effect, lifecycle, platform, signal, untracked, View, windowSize, type JSX, type Point } from "nsh";
+import { HostRuntime } from "lyrel-native";
+import { Application, focusedWindow, isAvailable as desktopAvailable, Menu, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import { Head } from "nsh/web";
 import { COMMAND_IDS, commandBus } from "../actions";
@@ -11,16 +12,21 @@ import {
 } from "../components/AppShell";
 import {
   directoryInitialSyncSettled,
+  hasHydratedWorkspaces,
+  hostsMirror,
   projectsMirror,
+  refreshDirectoryMirror,
   startDirectorySync,
 } from "../components/directory_state";
 import { MobileShell } from "../components/MobileShell";
+import { AddProjectDialog } from "../composer/ProjectWorkspaceDialogs";
 import {
   closeOnboarding,
-  dismissOnboardingIfProjectsHydrated,
-  hydrateOnboardingOnLaunch,
+  hydrateOnboardingState,
+  launchOnboardingIfReady,
   onboardingOpen,
   onboardingReopened,
+  onboardingState,
   OnboardingWizard,
 } from "../onboarding";
 import { activateSignedExtensions } from "../plugins/extensions_runtime";
@@ -50,6 +56,7 @@ import {
   setShellStatusBanner,
 } from "../store";
 import { ensureLocalDesktopDaemon } from "../runtime/localDaemonBootstrap";
+import { hydrateShortcutOverrides } from "../store/shortcuts_store";
 import { GalleryPage } from "./GalleryPage";
 import { SettingsPage } from "./SettingsPage";
 
@@ -57,21 +64,21 @@ function buildAppMenu() {
   const macAppMenu =
     platform.os === "macos"
       ? [
-          {
-            label: "Lyrel",
-            submenu: [
-              { role: "about" as const },
-              { type: "separator" as const },
-              commandBus.menuItem(COMMAND_IDS.navSettings),
-              { type: "separator" as const },
-              { role: "hide" as const },
-              { role: "hideOthers" as const },
-              { role: "showAll" as const },
-              { type: "separator" as const },
-              { role: "quit" as const },
-            ],
-          },
-        ]
+        {
+          label: "Lyrel",
+          submenu: [
+            { role: "about" as const },
+            { type: "separator" as const },
+            commandBus.menuItem(COMMAND_IDS.navSettings),
+            { type: "separator" as const },
+            { role: "hide" as const },
+            { role: "hideOthers" as const },
+            { role: "showAll" as const },
+            { type: "separator" as const },
+            { role: "quit" as const },
+          ],
+        },
+      ]
       : [];
   const editMenu = {
     label: t("shell.menu.edit"),
@@ -85,20 +92,19 @@ function buildAppMenu() {
       { role: "selectAll" as const },
     ],
   };
-  const windowMenu =
-    platform.os === "macos"
-      ? [
-          {
-            label: t("shell.menu.window"),
-            submenu: [
-              { role: "minimize" as const },
-              { role: "zoom" as const },
-              { type: "separator" as const },
-              { role: "close" as const },
-            ],
-          },
-        ]
-      : [];
+  const windowMenu = [
+    {
+      label: t("shell.menu.window"),
+      submenu: [
+        { role: "minimize" as const },
+        { role: "zoom" as const },
+        { type: "separator" as const },
+        platform.os === "macos"
+          ? { role: "close" as const }
+          : { label: t("shell.menu.closeWindow"), onSelect: () => focusedWindow()?.close() },
+      ],
+    },
+  ];
   return [
     ...macAppMenu,
     {
@@ -116,6 +122,8 @@ function buildAppMenu() {
       label: t("shell.menu.view"),
       submenu: [
         commandBus.menuItem(COMMAND_IDS.commandCenterOpen),
+        { label: t("shell.menu.toggleFullScreen"), role: "toggleFullScreen" as const },
+        commandBus.menuItem(COMMAND_IDS.focusModeToggle),
         commandBus.menuItem(COMMAND_IDS.sidebarToggle),
         commandBus.menuItem(COMMAND_IDS.sidebarToggleHostBadges),
         { type: "separator" as const },
@@ -132,6 +140,7 @@ function buildAppMenu() {
       ],
     },
     ...windowMenu,
+    { label: t("shortcutsV23.helpMenu"), submenu: [commandBus.menuItem(COMMAND_IDS.keyboardShortcuts)] },
   ];
 }
 
@@ -207,6 +216,7 @@ export function RootShell(): JSX.Element {
   // Component body runs once: register shell wiring & clean up on unmount (never inside `effect`).
   void hydrateShellConfig();
   void hydrateAppearanceConfig();
+  void hydrateShortcutOverrides();
   const stopCommands = registerShellCommands({
     dockRef: getActiveDockRef,
     openWindowRoute: (route) => openRouteWindow(route),
@@ -261,30 +271,36 @@ export function RootShell(): JSX.Element {
     },
   });
   setAppNotificationService(notificationService);
+  const onboardingHydrated = signal(false);
+  const onboardingProjectPickerOpen = signal(false);
+  let onboardingAutoOpened = false;
   queueMicrotask(() => {
     if (disposed) return;
     notificationService.start();
     void notificationService.hydrate();
-    // Check persisted onboarding state respecting mobile & existing-projects gate (DIV-001).
-    void hydrateOnboardingOnLaunch({
-      hasProjects: projectsMirror().length > 0,
-      isMobile: platform.os === "ios" || platform.os === "android",
+    void hydrateOnboardingState().then(() => {
+      if (!disposed) onboardingHydrated.set(true);
     });
     void ensureLocalDesktopDaemon();
     // Activate installed signed client extensions once at app root (fail-open, SPC-11).
-    void activateSignedExtensions().catch(() => {});
+    void activateSignedExtensions().catch(() => { });
+  });
+
+  effect(() => {
+    if (!onboardingHydrated() || onboardingAutoOpened) return;
+    onboardingAutoOpened = launchOnboardingIfReady({
+      isConnected: hostsMirror().some((host) => host.state === "connected"),
+      hasHydratedWorkspaces: hasHydratedWorkspaces(),
+      hasProjects: projectsMirror().length > 0,
+      isMobile: platform.os === "ios" || platform.os === "android",
+    });
   });
 
   // Flush any queued cold-start notification route as soon as Directory initial sync settles.
   effect(() => {
-    const settled = directoryInitialSyncSettled();
-    const hasProjects = projectsMirror().length > 0;
-    if (settled) {
+    if (directoryInitialSyncSettled()) {
       queueMicrotask(() => {
-        if (!disposed) {
-          deepLinkGuard.flushIfReady();
-          dismissOnboardingIfProjectsHydrated(hasProjects);
-        }
+        if (!disposed) deepLinkGuard.flushIfReady();
       });
     }
   });
@@ -355,7 +371,7 @@ export function RootShell(): JSX.Element {
     <View class="flex-1">
       <Head title={formatRouteTitle(currentRoute())} />
       {() =>
-        platform.desktop ? (
+        platform.desktop && windowSize().width >= 600 ? (
           <AppShell
             renderSettings={() => <SettingsPage />}
             renderGallery={() => <GalleryPage />}
@@ -373,12 +389,31 @@ export function RootShell(): JSX.Element {
           <OnboardingWizard
             open={onboardingOpen()}
             reopened={onboardingReopened()}
+            initialStep={untracked(() => onboardingReopened() ? 0 : onboardingState().currentStep)}
             onOpenChange={(open) => {
               if (!open) closeOnboarding();
             }}
+            onAddProject={hostsMirror().some((host) => host.state === "connected")
+              ? () => onboardingProjectPickerOpen.set(true)
+              : undefined}
           />
         ) : null
       }
+      {() => onboardingProjectPickerOpen() ? (
+        <AddProjectDialog
+          open
+          hosts={hostsMirror().map((host) => ({ hostId: host.hostId, label: host.label, connected: host.state === "connected" }))}
+          initialHostId={hostsMirror().find((host) => host.state === "connected")?.hostId}
+          getApi={() => {
+            const host = hostsMirror().find((item) => item.state === "connected");
+            return host ? HostRuntime.getApi(host.hostId) : null;
+          }}
+          getApiForHost={(id) => HostRuntime.getApi(id)}
+          disposeApi
+          onOpenChange={onboardingProjectPickerOpen.set}
+          onProjectAdded={() => void refreshDirectoryMirror()}
+        />
+      ) : null}
     </View>
   );
 }

@@ -381,6 +381,32 @@ test("core slots enforce param.* extraction, multi-host Sidebar dedup, tab state
   expect(views.length).toBe(1);
   expect(views[0].hostIds).toEqual(["h1", "h2"]);
 
+  const footerContexts: Array<{ pluginId: string; hostIds: readonly string[]; activeHostId: string | null; t: (key: string) => string }> = [];
+  registerPluginSidebarItem({
+    id: "status",
+    pluginId: "multi.plugin",
+    slot: "footer",
+    title: "Status",
+    render: (ctx) => {
+      footerContexts.push(ctx);
+      return null as never;
+    },
+  });
+  const footerItems = dedupedSidebarEntries("footer");
+  expect(footerItems.length).toBe(1);
+  expect(footerItems[0].hostIds).toEqual(["h1", "h2"]);
+  footerItems[0].contribution.render({
+    pluginId: footerItems[0].pluginId,
+    hostIds: footerItems[0].hostIds,
+    activeHostId: footerItems[0].hostIds[0] ?? null,
+    t: (key) => key,
+  });
+  expect(footerContexts.length).toBe(1);
+  expect(footerContexts[0].pluginId).toBe("multi.plugin");
+  expect(footerContexts[0].hostIds).toEqual(["h1", "h2"]);
+  expect(footerContexts[0].activeHostId).toBe("h1");
+  expect(footerContexts[0].t("plugins.test.label")).toBe("plugins.test.label");
+
   // Panel identity & file takeover matching.
   registerPluginPanel({
     id: "viewer",

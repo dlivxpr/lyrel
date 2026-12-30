@@ -1,10 +1,11 @@
-import { locale, Scroll, signal, Text, View, type JSX } from "nsh";
+import { locale, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { DesktopDaemon, HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { AboutSettingsSection } from "../about";
 import { BrowserDataSettingsSection } from "../browser";
 import { lastNonSettingsRoute } from "../components/AppShell";
+import { ShortcutList } from "../components/KeyboardShortcutsDialog";
 import {
   hostsMirror,
   projectsMirror,
@@ -61,81 +62,18 @@ import {
   StatusPill,
   Switch,
   WindowDragBar,
-  type IconName,
 } from "../ui";
 import { UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
+import {
+  normalizeSettingsSection,
+  projectSettingsResponsive,
+  SETTINGS_NAV_GROUPS,
+  type SettingsSectionId,
+} from "./settings_projection";
 
-type DeviceSectionId =
-  | "general"
-  | "hosts"
-  | "appearance"
-  | "sidebar"
-  | "chat"
-  | "shortcuts"
-  | "notifications"
-  | "about";
-
-type HostSectionId =
-  | "providers"
-  | "agent-profiles"
-  | "tools"
-  | "projects"
-  | "workspaces"
-  | "speech"
-  | "usage"
-  | "terminals"
-  | "plugins"
-  | "devices"
-  | "mcp-server"
-  | "daemon";
-
-type SettingsSectionId = DeviceSectionId | HostSectionId;
-
-const DEVICE_SECTIONS: ReadonlyArray<{
-  id: DeviceSectionId;
-  icon: IconName;
-  labelKey: string;
-}> = [
-  { id: "general", icon: "settings", labelKey: "settingsNav.general" },
-  { id: "hosts", icon: "laptop", labelKey: "settingsNav.hosts" },
-  { id: "appearance", icon: "palette", labelKey: "settingsNav.appearance" },
-  { id: "sidebar", icon: "panel-left", labelKey: "settingsNav.sidebar" },
-  { id: "chat", icon: "message-square", labelKey: "settingsNav.chatAndPanes" },
-  { id: "shortcuts", icon: "keyboard", labelKey: "settingsNav.shortcuts" },
-  { id: "notifications", icon: "bell", labelKey: "settingsNav.notifications" },
-  { id: "about", icon: "info", labelKey: "settingsNav.about" },
-];
-
-const HOST_SECTIONS: ReadonlyArray<{
-  id: HostSectionId;
-  icon: IconName;
-  labelKey: string;
-}> = [
-  { id: "providers", icon: "boxes", labelKey: "settingsNav.providers" },
-  { id: "agent-profiles", icon: "layers", labelKey: "settingsNav.agentProfiles" },
-  { id: "tools", icon: "sparkles", labelKey: "settingsNav.toolsAndPrompts" },
-  { id: "projects", icon: "folder-open", labelKey: "settingsNav.projects" },
-  { id: "workspaces", icon: "folder-git-2", labelKey: "settingsNav.workspaces" },
-  { id: "speech", icon: "mic", labelKey: "settingsNav.voice" },
-  { id: "usage", icon: "gauge", labelKey: "settingsNav.usage" },
-  { id: "terminals", icon: "terminal", labelKey: "settingsNav.terminals" },
-  { id: "plugins", icon: "blocks", labelKey: "settingsNav.plugins" },
-  { id: "devices", icon: "smartphone", labelKey: "settingsNav.devices" },
-  { id: "mcp-server", icon: "cable", labelKey: "settingsNav.mcpServer" },
-  { id: "daemon", icon: "server", labelKey: "settingsNav.daemon" },
-];
-
-function normalizeSection(raw: string | undefined): SettingsSectionId {
-  if (!raw) return "general";
-  const all = [
-    ...DEVICE_SECTIONS.map((s) => s.id),
-    ...HOST_SECTIONS.map((s) => s.id),
-  ];
-  if (raw === "voice") return "speech";
-  if ((all as string[]).includes(raw)) return raw as SettingsSectionId;
-  return "general";
-}
+const DEVICE_SECTIONS = SETTINGS_NAV_GROUPS[0].items;
+const HOST_SECTIONS = SETTINGS_NAV_GROUPS[1].items;
 
 function SettingsGroupCard(props: {
   title?: string;
@@ -192,6 +130,7 @@ export function SettingsPage(): JSX.Element {
   const selectedHostId = signal<string>("");
   const pluginAutoRun = signal(false);
   const daemonLogs = signal<string[]>([]);
+  const mobileDetail = signal(false);
   const uiFontDraft = signal(String(uiFontSize()));
   const contentFontDraft = signal(String(contentFontSize()));
   const codeFontDraft = signal(String(codeFontSize()));
@@ -226,11 +165,26 @@ export function SettingsPage(): JSX.Element {
 
   const activeSection = (): SettingsSectionId => {
     const r = currentRoute();
-    return normalizeSection(r.kind === "settings" ? r.section : undefined);
+    return normalizeSettingsSection(r.kind === "settings" ? r.section : undefined);
+  };
+
+  const responsive = () => {
+    const route = currentRoute();
+    return projectSettingsResponsive(
+      windowSize().width,
+      route.kind === "settings" ? route.section : undefined,
+      mobileDetail(),
+    );
   };
 
   const selectSection = (id: SettingsSectionId) => {
+    if (windowSize().width < 720) mobileDetail.set(true);
     navigate({ kind: "settings", section: id });
+  };
+
+  const leaveDetail = () => {
+    mobileDetail.set(false);
+    navigate({ kind: "settings" });
   };
 
   const resolvedHost = () => {
@@ -397,11 +351,10 @@ export function SettingsPage(): JSX.Element {
                 size="sm"
                 selected={isSelected()}
                 accessibilityLabel={t(opt.labelKey as Parameters<typeof t>[0])}
-                class={`h-auto w-[118px] flex-col items-start gap-1.5 rounded-xl p-1.5 ${
-                  isSelected()
+                class={`h-auto w-[118px] flex-col items-start gap-1.5 rounded-xl p-1.5 ${isSelected()
                     ? "border-2 border-ring bg-surface-2/60"
                     : "border border-transparent hover:bg-surface-2/40"
-                }`}
+                  }`}
                 onPress={() => setThemePreset(opt.id)}
               >
                 <View class="w-full gap-1.5">
@@ -990,23 +943,7 @@ export function SettingsPage(): JSX.Element {
 
   const renderShortcutsSection = (): JSX.Element => (
     <SettingsGroupCard title={t("settingsNav.shortcuts")}>
-      {[
-        { label: t("shell.menu.commandCenter"), keys: "Ctrl + K" },
-        { label: t("shell.menu.toggleSidebar"), keys: "Ctrl + B" },
-        { label: t("shell.menu.newWorkspace"), keys: "Ctrl + N" },
-        { label: t("shell.menu.splitSidePane"), keys: "Ctrl + \\" },
-        { label: t("shell.menu.settings"), keys: "Ctrl + ," },
-      ].map((row, idx, arr) => (
-        <SettingsRowItem
-          title={row.label}
-          divider={idx < arr.length - 1}
-          control={
-            <Text class="rounded border border-border bg-surface-2 px-2 py-0.5 font-mono text-xs text-muted-foreground">
-              {row.keys}
-            </Text>
-          }
-        />
-      ))}
+      <View class="p-3"><ShortcutList editable /></View>
     </SettingsGroupCard>
   );
 
@@ -1250,11 +1187,10 @@ export function SettingsPage(): JSX.Element {
                   variant="ghost"
                   size="sm"
                   selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${
-                    selected()
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${selected()
                       ? "bg-sidebar-accent text-sidebar-accent-foreground"
                       : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
-                  }`}
+                    }`}
                   onPress={() => selectSection(item.id)}
                 >
                   <View class="flex-row items-center gap-2.5">
@@ -1264,11 +1200,10 @@ export function SettingsPage(): JSX.Element {
                       tone={selected() ? "foreground" : "muted-foreground"}
                     />
                     <Text
-                      class={`text-[13px] ${
-                        selected()
+                      class={`text-[13px] ${selected()
                           ? "font-medium text-sidebar-accent-foreground"
                           : "text-sidebar-foreground"
-                      }`}
+                        }`}
                     >
                       {t(item.labelKey as Parameters<typeof t>[0])}
                     </Text>
@@ -1318,11 +1253,10 @@ export function SettingsPage(): JSX.Element {
                   variant="ghost"
                   size="sm"
                   selected={selected()}
-                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${
-                    selected()
+                  class={`min-h-8 w-full justify-start rounded-md px-2.5 py-1 ${selected()
                       ? "bg-sidebar-accent text-sidebar-accent-foreground"
                       : "text-sidebar-foreground/85 hover:bg-sidebar-accent/55"
-                  }`}
+                    }`}
                   onPress={() => selectSection(item.id)}
                 >
                   <View class="flex-row items-center gap-2.5">
@@ -1332,11 +1266,10 @@ export function SettingsPage(): JSX.Element {
                       tone={selected() ? "foreground" : "muted-foreground"}
                     />
                     <Text
-                      class={`text-[13px] ${
-                        selected()
+                      class={`text-[13px] ${selected()
                           ? "font-medium text-sidebar-accent-foreground"
                           : "text-sidebar-foreground"
-                      }`}
+                        }`}
                     >
                       {t(item.labelKey as Parameters<typeof t>[0])}
                     </Text>
@@ -1350,6 +1283,22 @@ export function SettingsPage(): JSX.Element {
 
       {/* Right Scrollable Settings Content Pane (centered column matching Paseo 04-settings.png) */}
       <View class="min-h-0 flex-1 bg-background">
+        {() => responsive().showBack ? (
+          <View class="border-b border-border px-3 py-2">
+            <Button
+              testID="settings-detail-back-btn"
+              variant="ghost"
+              size="sm"
+              accessibilityLabel={t("settingsNav.back")}
+              onPress={leaveDetail}
+            >
+              <View class="flex-row items-center gap-1.5">
+                <Icon name="arrow-left" size="sm" tone="muted-foreground" />
+                <Text>{t("settingsNav.back")}</Text>
+              </View>
+            </Button>
+          </View>
+        ) : null}
         <WindowDragBar safeRight class="px-4" />
         <Scroll class="min-h-0 flex-1" fadingEdgeLength={12}>
           <View class="w-full items-center px-8 pt-2 pb-16">

@@ -38,4 +38,4 @@ export {
   type ResizablePaneProps,
 } from "./Resizable";
 export { TitleBar, type TitleBarProps } from "./TitleBar";
-export { WindowDragBar, type WindowDragBarProps } from "./WindowDragBar";
+export { BAR_HEIGHT, WindowDragBar, type WindowDragBarProps } from "./WindowDragBar";

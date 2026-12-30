@@ -31,6 +31,74 @@ export interface PaseoThemeOption {
   readonly preview: PaseoThemePreview;
 }
 
+/** The Paseo chat/composer column width used when content is not full-bleed. */
+export const DEFAULT_CONTENT_MAX_WIDTH = 820;
+
+export interface BorderLadder {
+  readonly border: string;
+  readonly borderAccent: string;
+  readonly borderFocus: string;
+}
+
+export interface SurfaceStates {
+  readonly surfaceHover: string;
+  readonly surfaceSelected: string;
+  readonly surfaceSidebarHover: string;
+  readonly surfaceSidebarSelected: string;
+}
+
+function parseHex(hex: string): [number, number, number] {
+  const value = hex.replace("#", "");
+  const normalized = value.length === 3 ? value.split("").map((c) => `${c}${c}`).join("") : value;
+  return [0, 2, 4].map((offset) => Number.parseInt(normalized.slice(offset, offset + 2), 16)) as [number, number, number];
+}
+
+function toHex(rgb: [number, number, number]): string {
+  return `#${rgb.map((channel) => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** Derives a token by scaling perceptual OKLCH lightness (with an RGB fallback for invalid input). */
+export function deriveOklch(hex: string, lightnessScale: number): string {
+  const [r, g, b] = parseHex(hex).map((channel) => channel / 255);
+  const linear = (channel: number) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  const [lr, lg, lb] = [linear(r), linear(g), linear(b)];
+  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+  const lms = [l, m, s].map((value) => Math.cbrt(Math.max(0, value)));
+  const L = (0.2104542553 * lms[0] + 0.793617785 * lms[1] - 0.0040720468 * lms[2]) * lightnessScale;
+  const a = 1.9779984951 * lms[0] - 2.428592205 * lms[1] + 0.4505937099 * lms[2];
+  const bb = 0.0259040371 * lms[0] + 0.7827717662 * lms[1] - 0.808675766 * lms[2];
+  const l2 = (L + 0.3963377774 * a + 0.2158037573 * bb) ** 3;
+  const m2 = (L - 0.1055613458 * a - 0.0638541728 * bb) ** 3;
+  const s2 = (L - 0.0894841775 * a - 1.291485548 * bb) ** 3;
+  const red = 4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2;
+  const green = -1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2;
+  const blue = -0.0041960863 * l2 - 0.7034186147 * m2 + 1.707614701 * s2;
+  const gamma = (channel: number) => channel <= 0.0031308 ? 12.92 * channel : 1.055 * Math.max(0, channel) ** (1 / 2.4) - 0.055;
+  return toHex([gamma(red) * 255, gamma(green) * 255, gamma(blue) * 255]);
+}
+
+/** Generates Paseo's three perceptual border contrast steps from a surface color. */
+export function deriveBorderLadder(surface: string, dark: boolean): BorderLadder {
+  const base = dark ? 1.09 : 1.12;
+  return {
+    border: deriveOklch(surface, base),
+    borderAccent: deriveOklch(surface, dark ? 1.16 : 1.2),
+    borderFocus: deriveOklch(surface, dark ? 1.36 : 1.44),
+  };
+}
+
+/** Generates hover and selected surface states for a page/sidebar pair. */
+export function deriveSurfaceStates(surface: string, sidebar: string, dark: boolean): SurfaceStates {
+  return {
+    surfaceHover: deriveOklch(surface, dark ? 1.11 : 1.11),
+    surfaceSelected: deriveOklch(surface, dark ? 1.245 : 1.21),
+    surfaceSidebarHover: deriveOklch(sidebar, dark ? 1.11 : 1.15),
+    surfaceSidebarSelected: deriveOklch(sidebar, dark ? 1.245 : 1.35),
+  };
+}
+
 interface DarkPaletteSpec {
   surface0: string;
   surface1: string;
@@ -47,6 +115,72 @@ interface DarkPaletteSpec {
   accentForeground: string;
   destructive: string;
 }
+
+const IDENTITY_LIGHT_VARS: Record<string, string> = {
+  "identity-violet": "#7a6aa8",
+  "identity-violet-foreground-light": "#6d49b5",
+  "identity-violet-foreground-dark": "#a392d5",
+  "identity-sky": "#3d7ea6",
+  "identity-sky-foreground-light": "#3d6985",
+  "identity-sky-foreground-dark": "#6aa6ce",
+  "identity-emerald": "#388068",
+  "identity-emerald-foreground-light": "#3e6e5d",
+  "identity-emerald-foreground-dark": "#6cae96",
+  "identity-orange": "#a4673a",
+  "identity-orange-foreground-light": "#845838",
+  "identity-orange-foreground-dark": "#cc8f64",
+  "identity-pink": "#b05c80",
+  "identity-pink-foreground-light": "#974168",
+  "identity-pink-foreground-dark": "#d87da3",
+  "identity-indigo": "#6a70b8",
+  "identity-indigo-foreground-light": "#5251c2",
+  "identity-indigo-foreground-dark": "#9299d5",
+  "identity-teal": "#368080",
+  "identity-teal-foreground-light": "#3e6d6c",
+  "identity-teal-foreground-dark": "#6cacab",
+  "identity-red": "#b06260",
+  "identity-red-foreground-light": "#9c4243",
+  "identity-red-foreground-dark": "#d88381",
+  "identity-amber": "#8f7838",
+  "identity-amber-foreground-light": "#716239",
+  "identity-amber-foreground-dark": "#b29d64",
+  "identity-blue": "#5179b0",
+  "identity-blue-foreground-light": "#39649e",
+  "identity-blue-foreground-dark": "#7ba1d5",
+};
+
+const IDENTITY_DARK_VARS: Record<string, string> = {
+  "identity-violet": "#7a6aa8",
+  "identity-violet-foreground-light": "#a392d5",
+  "identity-violet-foreground-dark": "#a392d5",
+  "identity-sky": "#3d7ea6",
+  "identity-sky-foreground-light": "#6aa6ce",
+  "identity-sky-foreground-dark": "#6aa6ce",
+  "identity-emerald": "#388068",
+  "identity-emerald-foreground-light": "#6cae96",
+  "identity-emerald-foreground-dark": "#6cae96",
+  "identity-orange": "#a4673a",
+  "identity-orange-foreground-light": "#cc8f64",
+  "identity-orange-foreground-dark": "#cc8f64",
+  "identity-pink": "#b05c80",
+  "identity-pink-foreground-light": "#d87da3",
+  "identity-pink-foreground-dark": "#d87da3",
+  "identity-indigo": "#6a70b8",
+  "identity-indigo-foreground-light": "#9299d5",
+  "identity-indigo-foreground-dark": "#9299d5",
+  "identity-teal": "#368080",
+  "identity-teal-foreground-light": "#6cacab",
+  "identity-teal-foreground-dark": "#6cacab",
+  "identity-red": "#b06260",
+  "identity-red-foreground-light": "#d88381",
+  "identity-red-foreground-dark": "#d88381",
+  "identity-amber": "#8f7838",
+  "identity-amber-foreground-light": "#b29d64",
+  "identity-amber-foreground-dark": "#b29d64",
+  "identity-blue": "#5179b0",
+  "identity-blue-foreground-light": "#7ba1d5",
+  "identity-blue-foreground-dark": "#7ba1d5",
+};
 
 const LIGHT_VARS: Record<string, string | number> = {
   background: "#ffffff",
@@ -105,6 +239,35 @@ const LIGHT_VARS: Record<string, string | number> = {
   "status-dot-danger": "#f12e2f",
   "status-merged": "#7347af",
 };
+
+function withDerivedVars(vars: Record<string, string | number>, dark: boolean): Record<string, string | number> {
+  const surface = String(vars.background);
+  const sidebar = String(vars.sidebar);
+  const borders = deriveBorderLadder(surface, dark);
+  const surfaces = deriveSurfaceStates(surface, sidebar, dark);
+  const alpha = dark ? "29" : "1f";
+  const statusTint = (token: string): string => `${String(vars[token] ?? vars.destructive)}${alpha}`;
+  return {
+    ...vars,
+    ...(dark ? IDENTITY_DARK_VARS : IDENTITY_LIGHT_VARS),
+    "surface-0": surface,
+    "overlay-backdrop": "rgba(0,0,0,0.55)",
+    "surface-4": deriveOklch(String(vars["surface-3"] ?? surface), dark ? 1.14 : 1.16),
+    "foreground-extra-muted": deriveOklch(String(vars["muted-foreground"] ?? vars.foreground), dark ? 0.78 : 0.82),
+    "tree-guide": borders.border,
+    "border-accent": borders.borderAccent,
+    "border-focus": borders.borderFocus,
+    "surface-hover": surfaces.surfaceHover,
+    "surface-selected": surfaces.surfaceSelected,
+    "surface-sidebar-hover": surfaces.surfaceSidebarHover,
+    "surface-sidebar-selected": surfaces.surfaceSidebarSelected,
+    "status-success-tint": statusTint("success"),
+    "status-warning-tint": statusTint("warning"),
+    "status-danger-tint": statusTint("destructive"),
+    "status-merged-tint": statusTint("status-merged"),
+    "status-dot-merged": String(vars["status-merged"] ?? vars.accent),
+  };
+}
 
 function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
   return {
@@ -252,7 +415,7 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#262626",
     surface2: "#2f2e2c",
     surface3: "#42403c",
-    sidebar: "#1e1e1d",
+    sidebar: "#222222",
     sidebarAccent: "#2d2c2a",
     border: "#383633",
     sidebarBorder: "#2f2e2c",
@@ -288,7 +451,7 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
     scheme: "system",
     preview: {
       sidebar: "#f4f4f5",
-      canvas: "#141716",
+      canvas: "#000000",
       line1: "#d4d4d8",
       line2: "#71717a",
       accent: "#20744a",
@@ -394,13 +557,12 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
 ];
 
 export function buildNshThemeForPreset(id: PaseoThemeId): Theme {
-  const darkSpec =
-    id === "system" || id === "light" ? DARK_PALETTES.dark : DARK_PALETTES[id];
+  const darkSpec = id === "system" || id === "light" ? DARK_PALETTES.pureBlack : DARK_PALETTES[id];
   return {
     cssVars: {
       theme: { radius: "0.5rem" },
-      light: LIGHT_VARS,
-      dark: buildDarkVars(darkSpec),
+      light: withDerivedVars(LIGHT_VARS, false),
+      dark: withDerivedVars(buildDarkVars(darkSpec), true),
     },
   };
 }

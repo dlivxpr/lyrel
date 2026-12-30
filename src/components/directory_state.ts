@@ -3,7 +3,7 @@
  * directory state. All mutations go exclusively through `HostApi` / `HostRuntime`;
  * TSX never becomes a second write owner for Host, Project, Workspace, or Label data.
  */
-import { signal } from "nsh";
+import { batch, signal } from "nsh";
 import {
   HostRuntime,
   type HostSummaryDto,
@@ -17,6 +17,7 @@ export interface DirectoryWorkspaceView {
   readonly hostLabel: string;
   readonly workspaceId: string;
   readonly projectId?: string | null;
+  readonly projectName?: string;
   readonly displayName: string;
   readonly title?: string | null;
   readonly cwd: string;
@@ -25,9 +26,14 @@ export interface DirectoryWorkspaceView {
   readonly archivedAt?: string | null;
   readonly lastUserMessageAt?: string | null;
   readonly updatedAt?: string | null;
+  readonly status?: string | null;
+  readonly statusChangeAt?: string | null;
   readonly kind?: string;
   readonly backing?: string;
   readonly branch?: string | null;
+  readonly changeRequest?: { readonly number: number };
+  readonly checksStatus?: "success" | "failure" | "pending";
+  readonly diffStat?: { readonly additions: number; readonly deletions: number };
   readonly baseRef?: string | null;
   readonly directoryLeftBehind?: boolean;
   readonly fromCache: boolean;
@@ -53,6 +59,8 @@ const projectsMirrorSignal = signal<DirectoryProjectView[]>([]);
 const mergedLabelsMirrorSignal = signal<MergedWorkspaceLabelDto[]>([]);
 const loadingSignal = signal(false);
 const initialSyncSettledSignal = signal(false);
+const hydratedWorkspaceHostsSignal = signal<ReadonlySet<string>>(new Set());
+let directoryRefreshId = 0;
 const lastErrorSignal = signal<string | null>(null);
 const selectedWorkspaceKeySignal = signal<string | null>(null);
 
@@ -86,6 +94,14 @@ export function directoryInitialSyncSettled(): boolean {
   return initialSyncSettledSignal();
 }
 
+/** True when all currently connected hosts have supplied live project and workspace lists. */
+export function hasHydratedWorkspaces(): boolean {
+  const hydrated = hydratedWorkspaceHostsSignal();
+  const hosts = hostsMirror();
+  return hosts.some((host) => host.state === "connected") &&
+    hosts.every((host) => host.state !== "connected" || hydrated.has(host.hostId));
+}
+
 export function directoryError(): string | null {
   return lastErrorSignal();
 }
@@ -111,11 +127,52 @@ function asArray<T>(val: unknown): T[] {
   return Array.isArray(val) ? (val as T[]) : [];
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : undefined;
+}
+
+function nonnegativeCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function workspaceChecks(pullRequest: Record<string, unknown> | undefined): DirectoryWorkspaceView["checksStatus"] {
+  const summary = pullRequest?.checksStatus;
+  if (summary === "success" || summary === "failure" || summary === "pending") return summary;
+  let status: DirectoryWorkspaceView["checksStatus"];
+  for (const check of asArray(pullRequest?.checks)) {
+    const result = asRecord(check)?.status;
+    if (result === "failure") return result;
+    if (result === "pending" || (result === "success" && status === undefined)) status = result;
+  }
+  return status;
+}
+
+function workspaceRowFacts(workspace: Record<string, unknown>) {
+  const runtime = asRecord(workspace.gitRuntime);
+  const branch = runtime?.currentBranch === undefined ? workspace.branch : runtime.currentBranch;
+  const pullRequest = asRecord(asRecord(workspace.githubRuntime)?.pullRequest);
+  // Older daemon payloads have just the URL (GitHub, Gitea/Forgejo, or GitLab).
+  const number = pullRequest?.number ?? (typeof pullRequest?.url === "string"
+    ? Number(pullRequest.url.match(/\/(?:pull|pulls|merge_requests)\/(\d+)(?:[/?#]|$)/)?.[1]) : undefined);
+  const diff = asRecord(workspace.diffStat);
+  const projectName = workspace.projectCustomName ?? workspace.projectDisplayName;
+  return {
+    projectName: typeof projectName === "string" && projectName.trim() ? projectName : undefined,
+    branch: typeof branch === "string" && branch.trim() !== "HEAD" ? branch.trim() || null : null,
+    changeRequest: nonnegativeCount(number) && number > 0 ? { number } : undefined,
+    checksStatus: workspaceChecks(pullRequest),
+    diffStat: nonnegativeCount(diff?.additions) && nonnegativeCount(diff?.deletions)
+      ? { additions: diff.additions, deletions: diff.deletions } : undefined,
+  } satisfies Pick<DirectoryWorkspaceView, "projectName" | "branch" | "changeRequest" | "checksStatus" | "diffStat">;
+}
+
 /** Pulls authoritative snapshots from Rust `HostRuntime` / `HostApi` into read-only TSX mirror signals. */
 export async function refreshDirectoryMirror(options?: {
   subscribe?: boolean;
 }): Promise<void> {
   const shouldSubscribe = options?.subscribe !== false;
+  const refreshId = ++directoryRefreshId;
   loadingSignal.set(true);
   lastErrorSignal.set(null);
   try {
@@ -126,6 +183,7 @@ export async function refreshDirectoryMirror(options?: {
 
     const nextWorkspaces: DirectoryWorkspaceView[] = [];
     const nextProjects: DirectoryProjectView[] = [];
+    const hydratedHosts = new Set<string>();
 
     for (const host of hosts) {
       let api;
@@ -135,10 +193,13 @@ export async function refreshDirectoryMirror(options?: {
         continue;
       }
 
+      let liveProjects = false;
       try {
         const projRes = (await api.listProjects()) as {
+          fromCache?: boolean;
           payload?: { projects?: Array<Record<string, unknown>> };
         };
+        liveProjects = !projRes?.fromCache && Array.isArray(projRes?.payload?.projects);
         for (const p of asArray<Record<string, unknown>>(projRes?.payload?.projects)) {
           const projectId = String(p.projectId ?? "");
           if (!projectId) continue;
@@ -164,6 +225,9 @@ export async function refreshDirectoryMirror(options?: {
         };
         const fromCache = Boolean(wsRes?.fromCache);
         const wsList = wsRes?.payload?.entries ?? wsRes?.payload?.workspaces;
+        if (host.state === "connected" && liveProjects && !fromCache && Array.isArray(wsList)) {
+          hydratedHosts.add(host.hostId);
+        }
         for (const w of asArray<Record<string, unknown>>(wsList)) {
           const workspaceId = String(w.workspaceId ?? w.id ?? "");
           if (!workspaceId) continue;
@@ -174,15 +238,17 @@ export async function refreshDirectoryMirror(options?: {
             hostLabel: host.label,
             workspaceId,
             projectId: typeof w.projectId === "string" ? w.projectId : null,
-            displayName: String(w.displayName ?? workspaceId),
+            displayName: String(w.displayName ?? w.name ?? workspaceId),
             title: typeof w.title === "string" ? w.title : null,
             cwd: String(w.cwd ?? ""),
             labels: asArray<string>(w.labels).filter((x) => typeof x === "string"),
             pinned: Boolean(w.pinned),
             archivedAt,
+            status: typeof w.status === "string" ? w.status : null,
+            statusChangeAt: typeof w.statusChangeAt === "string" ? w.statusChangeAt : null,
             kind: typeof w.kind === "string" ? w.kind : undefined,
             backing: typeof w.backing === "string" ? w.backing : undefined,
-            branch: typeof w.branch === "string" ? w.branch : null,
+            ...workspaceRowFacts(w),
             baseRef: typeof w.baseRef === "string" ? w.baseRef : null,
             directoryLeftBehind: Boolean(w.directoryLeftBehind),
             lastUserMessageAt:
@@ -232,12 +298,19 @@ export async function refreshDirectoryMirror(options?: {
       api.dispose();
     }
 
-    projectsMirrorSignal.set(nextProjects);
-    workspacesMirrorSignal.set(nextWorkspaces);
-    mergedLabelsMirrorSignal.set(HostRuntime.mergedWorkspaceLabels());
+    if (refreshId === directoryRefreshId) {
+      batch(() => {
+        projectsMirrorSignal.set(nextProjects);
+        workspacesMirrorSignal.set(nextWorkspaces);
+        mergedLabelsMirrorSignal.set(HostRuntime.mergedWorkspaceLabels());
+        hydratedWorkspaceHostsSignal.set(hydratedHosts);
+      });
+    }
   } finally {
-    loadingSignal.set(false);
-    initialSyncSettledSignal.set(true);
+    if (refreshId === directoryRefreshId) {
+      loadingSignal.set(false);
+      initialSyncSettledSignal.set(true);
+    }
   }
 }
 
@@ -263,6 +336,10 @@ export async function startDirectorySync(): Promise<() => void> {
         evt.kind === "disconnected" ||
         evt.kind === "subscriptionsRestored"
       ) {
+        if (evt.kind === "disconnected" || evt.kind === "hostRemoved") {
+          const hydrated = new Set(hydratedWorkspaceHostsSignal());
+          if (hydrated.delete(evt.hostId)) hydratedWorkspaceHostsSignal.set(hydrated);
+        }
         if (evt.kind === "hostRemoved") {
           const stop = subscriptionStops.get(evt.hostId);
           if (stop) {
@@ -313,6 +390,8 @@ export function stopDirectorySync(): void {
 
 /** Clears mirror signals for isolated test cleanup. */
 export function resetDirectoryMirror(): void {
+  directoryRefreshId++;
+  hydratedWorkspaceHostsSignal.set(new Set());
   hostsMirrorSignal.set([]);
   workspacesMirrorSignal.set([]);
   projectsMirrorSignal.set([]);

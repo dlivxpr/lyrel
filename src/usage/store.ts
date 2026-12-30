@@ -14,8 +14,11 @@ import {
 export const USAGE_SUMMARY_LINES_KEY = "usage-summary-lines";
 /** Storage key for device-local pinned **Report IDs**. */
 export const USAGE_PINNED_REPORTS_KEY = "usage-pinned-reports";
+/** Device-local visibility toggle for the Usage sidebar projection. */
+export const USAGE_SIDEBAR_VISIBLE_KEY = "usage-sidebar-visible";
 
 export type UsageSummaryLines = 1 | 2;
+export type UsageDisplayMode = "used" | "remaining";
 
 // -----------------------------------------------------------------------------
 // Device-local UI preferences + synchronized read-only Usage report mirror.
@@ -24,6 +27,8 @@ export type UsageSummaryLines = 1 | 2;
 
 const pinnedReportIdsSignal = signal<string[]>([]);
 const summaryLinesSignal = signal<UsageSummaryLines>(1);
+const usageSidebarVisibleSignal = signal(true);
+const usageDisplayModeSignal = signal<UsageDisplayMode>("used");
 const usageModalOpenSignal = signal(false);
 const usageModalHostIdSignal = signal<string | null>(null);
 const usageSettingSignal = signal<DaemonUsageSettingDto>({
@@ -97,6 +102,25 @@ export function setSummaryLines(lines: UsageSummaryLines): void {
   const normalized: UsageSummaryLines = lines === 2 ? 2 : 1;
   summaryLinesSignal.set(normalized);
   void safeStorageSet(USAGE_SUMMARY_LINES_KEY, String(normalized));
+}
+
+export function usageSidebarVisible(): boolean {
+  return usageSidebarVisibleSignal();
+}
+
+export function setUsageSidebarVisible(visible: boolean): void {
+  usageSidebarVisibleSignal.set(visible);
+  void safeStorageSet(USAGE_SIDEBAR_VISIBLE_KEY, String(visible));
+}
+
+export function usageDisplayMode(): UsageDisplayMode {
+  return usageDisplayModeSignal();
+}
+
+export function setUsageDisplayMode(mode: UsageDisplayMode): void {
+  const normalized: UsageDisplayMode = mode === "remaining" ? "remaining" : "used";
+  usageDisplayModeSignal.set(normalized);
+  void safeStorageSet("usage-display-mode", normalized);
 }
 
 export function usageModalOpen(): boolean {
@@ -260,9 +284,11 @@ export function selectPinnedSidebarReports(
 
 /** Hydrates device-local Usage prefs (`usage-summary-lines` & `usage-pinned-reports`). */
 export async function hydrateUsagePrefs(): Promise<void> {
-  const [rawLines, rawPinned] = await Promise.all([
+  const [rawLines, rawPinned, rawSidebarVisible, rawDisplayMode] = await Promise.all([
     safeStorageGet(USAGE_SUMMARY_LINES_KEY),
     safeStorageGet(USAGE_PINNED_REPORTS_KEY),
+    safeStorageGet(USAGE_SIDEBAR_VISIBLE_KEY),
+    safeStorageGet("usage-display-mode"),
   ]);
   batch(() => {
     if (rawLines === "2") {
@@ -281,6 +307,12 @@ export async function hydrateUsagePrefs(): Promise<void> {
       } catch {
         // Corrupt pinned list falls back to empty.
       }
+    }
+    if (rawSidebarVisible === "false" || rawSidebarVisible === "true") {
+      usageSidebarVisibleSignal.set(rawSidebarVisible === "true");
+    }
+    if (rawDisplayMode === "used" || rawDisplayMode === "remaining") {
+      usageDisplayModeSignal.set(rawDisplayMode);
     }
     usagePrefsHydratedSignal.set(true);
   });
@@ -397,6 +429,8 @@ export function resetUsageStore(): void {
   batch(() => {
     pinnedReportIdsSignal.set([]);
     summaryLinesSignal.set(1);
+    usageSidebarVisibleSignal.set(true);
+    usageDisplayModeSignal.set("used");
     usageModalOpenSignal.set(false);
     usageModalHostIdSignal.set(null);
     usageSettingSignal.set({ enabled: true, supported: false });

@@ -1,7 +1,15 @@
-import { fontScale, platform } from "nsh";
+import { fontScale, platform, windowSize } from "nsh";
 
 /** Shared fading edge length for borderless `Scroll` / `List` edges. */
 export const FADING_EDGE_LENGTH = 12;
+
+/** Width at which compact presentation gives way to the dock/split presentation. */
+export const COMPACT_VIEWPORT_MIN_WIDTH = 600;
+
+/** Returns whether a finite viewport uses the compact presentation. */
+export function isCompactViewport(width: number): boolean {
+  return Number.isFinite(width) && width < COMPACT_VIEWPORT_MIN_WIDTH;
+}
 
 /** Graphic interaction family supported in Phase 1. */
 export type InteractionFamily = "desktop" | "mobile";
@@ -14,6 +22,9 @@ export interface DensityInput {
   desktop: boolean;
   os: string;
   fontScale?: number;
+  viewportWidth?: number;
+  pointer?: boolean;
+  touch?: boolean;
 }
 
 /** Resolved control, icon, row, and typography scale for a target family. */
@@ -42,6 +53,12 @@ export interface DensitySpec {
   supportsTooltips: boolean;
   overlayPresentation: OverlayPresentation;
   fadingEdgeLength: number;
+  layout: {
+    compact: boolean;
+    dock: boolean;
+    settingsColumns: 1 | 2 | 3;
+    inlineRename: boolean;
+  };
 }
 
 /** Scale a minimum row height upward with `fontScale` without ever shrinking below its floor. */
@@ -55,15 +72,25 @@ export function resolveDensity(input: DensityInput): DensitySpec {
   const scale = input.fontScale ?? 1;
   const effectiveScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
 
-  if (input.desktop) {
+  const width = input.viewportWidth ?? (input.desktop ? 1440 : 390);
+  const isPointerFamily = input.pointer ?? input.desktop;
+  const isTouch = input.touch ?? !input.desktop;
+  const layout = {
+    compact: isCompactViewport(width),
+    dock: !isCompactViewport(width),
+    settingsColumns: width >= 1280 ? 3 as const : width >= 720 ? 2 as const : 1 as const,
+    inlineRename: width >= 992,
+  };
+
+  if (input.desktop && isPointerFamily && !isTouch) {
     return {
       family: "desktop",
       touchTargetUnit: "pt",
       minTouchTarget: 24,
       buttons: {
-        sm: 24,
-        md: 28,
-        lg: 32,
+        sm: 28,
+        md: 32,
+        lg: 36,
       },
       icons: {
         sm: 14,
@@ -81,6 +108,7 @@ export function resolveDensity(input: DensityInput): DensitySpec {
       supportsTooltips: true,
       overlayPresentation: "popover",
       fadingEdgeLength: FADING_EDGE_LENGTH,
+      layout,
     };
   }
 
@@ -92,8 +120,8 @@ export function resolveDensity(input: DensityInput): DensitySpec {
     touchTargetUnit: isAndroid ? "dp" : "pt",
     minTouchTarget,
     buttons: {
-      sm: minTouchTarget,
-      md: minTouchTarget,
+      sm: isAndroid ? 48 : 44,
+      md: isAndroid ? 48 : 44,
       lg: Math.max(minTouchTarget, 52),
     },
     icons: {
@@ -112,14 +140,19 @@ export function resolveDensity(input: DensityInput): DensitySpec {
     supportsTooltips: false,
     overlayPresentation: "sheet",
     fadingEdgeLength: FADING_EDGE_LENGTH,
+    layout,
   };
 }
 
 /** Reactive accessor returning density for the current platform and `fontScale()`. */
 export function currentDensity(): DensitySpec {
+  const os = platform.name === "android" ? "android" : platform.os;
   return resolveDensity({
     desktop: platform.desktop,
-    os: platform.os,
+    os,
     fontScale: fontScale(),
+    viewportWidth: windowSize().width,
+    pointer: platform.idiom === "desktop" || platform.idiom === "terminal",
+    touch: platform.idiom !== "desktop" && platform.idiom !== "terminal",
   });
 }

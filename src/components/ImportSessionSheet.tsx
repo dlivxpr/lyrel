@@ -41,6 +41,30 @@ export interface ImportSessionSheetProps {
   }) => void;
 }
 
+export interface ImportProviderOption {
+  readonly value: string;
+  readonly title: string;
+}
+
+/** Projects the dynamic provider directory into stable Select options. */
+export function projectImportProviders(raw: unknown): ImportProviderOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const options: ImportProviderOption[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const value = typeof obj.provider === "string" ? obj.provider.trim() : "";
+    if (!value || seen.has(value)) continue;
+    seen.add(value);
+    const title = typeof obj.label === "string" && obj.label.trim()
+      ? obj.label.trim()
+      : value;
+    options.push({ value, title });
+  }
+  return options.sort((a, b) => a.title.localeCompare(b.title));
+}
+
 function parseRecentSessions(raw: unknown): RecentProviderSessionEntry[] {
   const payload =
     raw && typeof raw === "object" && "payload" in raw
@@ -77,17 +101,22 @@ function parseRecentSessions(raw: unknown): RecentProviderSessionEntry[] {
 export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element {
   const query = signal("");
   const providerFilter = signal<string>("all");
+  const sessionScope = signal<"workspace" | "global">("workspace");
+  const providerOptions = signal<ImportProviderOption[]>([]);
+  const failedProviders = signal<string[]>([]);
   const sessions = signal<RecentProviderSessionEntry[]>([]);
   const loading = signal(false);
   const importingId = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
+  const pageLimit = signal(40);
 
   // Manual import fallback fields
-  const manualProvider = signal("claude");
+  const manualProvider = signal("");
   const manualSessionId = signal("");
   const manualCwd = signal(props.defaultCwd ?? "");
 
   let fetchSeq = 0;
+  let queryTimer: ReturnType<typeof setTimeout> | null = null;
   let popOverlay: (() => void) | null = null;
   const detachOverlay = () => {
     popOverlay?.();
@@ -95,7 +124,19 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
   };
   cleanup(() => detachOverlay());
 
-  const loadSessions = async () => {
+  const loadProviders = async (): Promise<void> => {
+    const api = props.getApi();
+    if (!api) return;
+    try {
+      const options = projectImportProviders(await api.listAvailableProviders());
+      providerOptions.set(options);
+      if (!manualProvider() && options[0]) manualProvider.set(options[0].value);
+    } catch (err) {
+      errorMsg.set(String(err));
+    }
+  };
+
+  const loadSessions = async (singleProvider?: string): Promise<void> => {
     const api = props.getApi();
     if (!api) {
       sessions.set([]);
@@ -104,26 +145,69 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
     const seq = ++fetchSeq;
     loading.set(true);
     errorMsg.set(null);
+    const providers = singleProvider
+      ? [singleProvider]
+      : providerFilter() === "all"
+        ? providerOptions().map((option) => option.value)
+        : [providerFilter()];
+    const sources: (string | undefined)[] = providers.length > 0 ? providers : [undefined];
+    const q = query().trim();
     try {
-      const pf = providerFilter();
-      const q = query().trim();
-      const raw = await api.fetchRecentProviderSessions({
-        provider: pf === "all" ? undefined : pf,
-        query: q || undefined,
-        limit: 40,
-      });
+      const results = await Promise.all(
+        sources.map(async (provider) => {
+          try {
+            const raw = await api.fetchRecentProviderSessions({
+              provider,
+              query: q || undefined,
+              limit: pageLimit(),
+            });
+            return { provider, entries: parseRecentSessions(raw), error: null as string | null };
+          } catch (err) {
+            return { provider, entries: [] as RecentProviderSessionEntry[], error: String(err) };
+          }
+        }),
+      );
       if (seq !== fetchSeq) return;
-      sessions.set(parseRecentSessions(raw));
-    } catch (err) {
-      if (seq === fetchSeq) {
-        errorMsg.set(String(err));
-        sessions.set([]);
+      const failed = results
+        .filter((result) => result.error && result.provider)
+        .map((result) => result.provider as string);
+      failedProviders.set(failed);
+      const merged = new Map<string, RecentProviderSessionEntry>();
+      for (const result of results) {
+        for (const entry of result.entries) merged.set(entry.sessionId, entry);
+      }
+      sessions.set([...merged.values()]);
+      if (failed.length > 0 && failed.length === results.length) {
+        errorMsg.set(t("newWorkspace.importAllSourcesFailed"));
       }
     } finally {
       if (props.disposeApi) api.dispose();
       if (seq === fetchSeq) loading.set(false);
     }
   };
+
+  const scheduleSearch = () => {
+    clearTimeout(queryTimer ?? undefined);
+    queryTimer = setTimeout(() => {
+      queryTimer = null;
+      pageLimit.set(40);
+      void loadSessions();
+    }, 200);
+  };
+
+  const retryProvider = (provider: string) => {
+    failedProviders.update((current) => current.filter((item) => item !== provider));
+    void loadSessions(provider);
+  };
+
+  const alreadyImportedCount = () => sessions().filter(
+    (session) => Boolean(props.targetWorkspaceId && session.workspaceId === props.targetWorkspaceId),
+  ).length;
+
+  cleanup(() => {
+    clearTimeout(queryTimer ?? undefined);
+    queryTimer = null;
+  });
 
   const handleImport = async (input: {
     provider: string;
@@ -173,7 +257,7 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
   effect(() => {
     const isOpen = props.open;
     if (isOpen) {
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
         if (props.open && !popOverlay) {
           popOverlay = commandBus.pushOverlay({
             id: "import-session-sheet",
@@ -181,10 +265,11 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
           });
         }
         errorMsg.set(null);
-        void loadSessions();
+        await loadProviders();
+        if (props.open) void loadSessions();
       });
     } else {
-      queueMicrotask(() => {
+      queueMicrotask(async () => {
         if (!props.open) detachOverlay();
       });
     }
@@ -208,6 +293,26 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
         </View>
 
         <View class="flex-row items-center gap-2">
+          <View class="flex-row items-center gap-1">
+            <Button
+              testID="import-session-scope-workspace"
+              variant={sessionScope() === "workspace" ? "primary" : "outline"}
+              size="sm"
+              onPress={() => {
+                sessionScope.set("workspace");
+              }}
+            >
+              {t("newWorkspace.importCurrentWorkspace")}
+            </Button>
+            <Button
+              testID="import-session-scope-global"
+              variant={sessionScope() === "global" ? "primary" : "outline"}
+              size="sm"
+              onPress={() => sessionScope.set("global")}
+            >
+              {t("newWorkspace.importGlobal")}
+            </Button>
+          </View>
           <View class="min-w-0 flex-1">
             <Input
               testID="import-session-search-input"
@@ -216,7 +321,7 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
               placeholder="Search sessions by title, provider, or path..."
               onChange={({ value }) => {
                 query.set(value);
-                void loadSessions();
+                scheduleSearch();
               }}
             />
           </View>
@@ -225,17 +330,11 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
             size="sm"
             presentation="auto"
             value={providerFilter()}
-            items={[
-              { value: "all", title: "All providers" },
-              { value: "claude", title: "Claude Code" },
-              { value: "codex", title: "Codex" },
-              { value: "opencode", title: "OpenCode" },
-              { value: "pi", title: "Pi" },
-              { value: "omp", title: "OMP" },
-            ]}
+            items={[{ value: "all", title: "All providers" }, ...providerOptions()]}
             onChange={({ value }) => {
               if (value) {
                 providerFilter.set(value);
+                pageLimit.set(40);
                 void loadSessions();
               }
             }}
@@ -249,22 +348,45 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
             </View>
           ) : null
         }
+        {() =>
+          failedProviders().length > 0 ? (
+            <View testID="import-session-source-retry-banner" class="gap-1 rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5">
+              <Text class="text-xs text-warning-foreground">{t("newWorkspace.importSourceFailure")}</Text>
+              <View class="flex-row flex-wrap gap-1">
+                {failedProviders().map((provider) => (
+                  <Button
+                    testID={`import-session-retry-${provider}`}
+                    variant="outline"
+                    size="sm"
+                    onPress={() => retryProvider(provider)}
+                  >
+                    {t("newWorkspace.importRetryProvider", { provider })}
+                  </Button>
+                ))}
+              </View>
+            </View>
+          ) : null
+        }
 
         <Surface variant="muted" class="gap-1.5 border border-border p-2">
           <View class="flex-row items-center justify-between">
             <Text class="text-xs font-medium text-muted-foreground">
-              Recent sessions
+              {t("newWorkspace.importRecentSessions")}
             </Text>
             {() => (loading() ? <Spinner size="sm" /> : null)}
           </View>
           <Scroll class="max-h-52">
             <View class="gap-1">
               {() => {
-                const list = sessions();
+                const list = sessions().filter((session) =>
+                  sessionScope() === "global" ||
+                  !props.targetWorkspaceId ||
+                  session.workspaceId === props.targetWorkspaceId,
+                );
                 if (!loading() && list.length === 0) {
                   return (
                     <Text class="py-3 text-center text-xs text-muted-foreground">
-                      No recent provider sessions found. Use manual import below.
+                      {t("newWorkspace.importNoRecentSessions")}
                     </Text>
                   );
                 }
@@ -303,36 +425,49 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
                         })
                       }
                     >
-                      Import
+                      {t("newWorkspace.importAction")}
                     </Button>
                   </View>
                 ));
               }}
             </View>
           </Scroll>
+          <View class="flex-row items-center justify-between gap-2">
+            <Text testID="import-session-already-imported" class="text-xs text-muted-foreground">
+              {t("newWorkspace.importAlreadyImported", { count: alreadyImportedCount() })}
+            </Text>
+            {sessions().length >= pageLimit() ? (
+              <Button
+                testID="import-session-load-more"
+                variant="ghost"
+                size="sm"
+                disabled={loading()}
+                onPress={() => {
+                  pageLimit.update((limit) => limit + 40);
+                  void loadSessions();
+                }}
+              >
+                {t("newWorkspace.importLoadMore")}
+              </Button>
+            ) : null}
+          </View>
         </Surface>
 
         <Separator />
 
         <View class="gap-2">
           <Text class="text-xs font-medium text-muted-foreground">
-            Manual session import
+            {t("newWorkspace.importManualTitle")}
           </Text>
           <View class="flex-row flex-wrap items-end gap-2">
             <View class="w-32">
-              <Field label="Provider">
+              <Field label={t("newWorkspace.importProviderLabel")}>
                 <Select
                   testID="import-session-manual-provider"
                   size="sm"
                   presentation="auto"
                   value={manualProvider()}
-                  items={[
-                    { value: "claude", title: "Claude Code" },
-                    { value: "codex", title: "Codex" },
-                    { value: "opencode", title: "OpenCode" },
-                    { value: "pi", title: "Pi" },
-                    { value: "omp", title: "OMP" },
-                  ]}
+                  items={providerOptions()}
                   onChange={({ value }) => {
                     if (value) manualProvider.set(value);
                   }}
@@ -340,18 +475,18 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
               </Field>
             </View>
             <View class="min-w-0 flex-1">
-              <Field label="Session ID">
+              <Field label={t("newWorkspace.importSessionIdLabel")}>
                 <Input
                   testID="import-session-manual-id"
                   size="sm"
                   value={manualSessionId()}
-                  placeholder="provider session id"
+                  placeholder={t("newWorkspace.importSessionIdLabel")}
                   onChange={({ value }) => manualSessionId.set(value)}
                 />
               </Field>
             </View>
           </View>
-          <Field label="Working directory">
+          <Field label={t("newWorkspace.importWorkingDirectoryLabel")}>
             <Input
               testID="import-session-manual-cwd"
               size="sm"
@@ -385,7 +520,7 @@ export function ImportSessionSheet(props: ImportSessionSheetProps): JSX.Element 
               })
             }
           >
-            Import Session
+            {t("newWorkspace.importSessionAction")}
           </Button>
         </View>
       </View>

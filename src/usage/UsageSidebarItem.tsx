@@ -9,6 +9,7 @@ import {
   resolveSidebarFoldLayout,
   resolveUsageStatusTone,
 } from "./format";
+import { projectUsageReports } from "./options";
 import {
   openUsageModal,
   pinnedReportIds,
@@ -17,7 +18,9 @@ import {
   summaryLines,
   usageLoading,
   usageReports,
+  usageDisplayMode,
   usageSetting,
+  usageSidebarVisible,
 } from "./store";
 
 export interface UsageSidebarItemProps {
@@ -74,7 +77,11 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
   const memorized = () => props.memorizedLines ?? summaryLines();
 
   const visibleReports = () =>
-    selectPinnedSidebarReports(allReports(), activePinnedIds(), false);
+    selectPinnedSidebarReports(
+      projectUsageReports(allReports()),
+      activePinnedIds(),
+      false,
+    );
 
   const fold = () => {
     const picked = visibleReports();
@@ -114,7 +121,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
       }}
     >
       {() => {
-        if (!isEnabled()) {
+        if (!isEnabled() || !usageSidebarVisible()) {
           return null;
         }
 
@@ -223,7 +230,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               }
             >
               {shown.map((report) => {
-                const metric = pickPrimarySummaryMetric(report);
+                const metric = pickPrimarySummaryMetric(report, usageDisplayMode());
                 const sourceName = formatUsageSourceName(report);
                 const shortName = report.accountLabel?.trim() || report.sourceLabel;
                 const hasAlert =

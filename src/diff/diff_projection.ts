@@ -33,6 +33,21 @@ export interface DiffProjectionOptions {
   readonly extraBodies?: Readonly<Record<string, DiffFileBodyDto>>;
 }
 
+/** Client-owned Diff toolbar state; native DiffView receives these values directly. */
+export interface DiffToolbarState {
+  readonly ignoreWhitespace: boolean;
+  readonly softWrap: boolean;
+  readonly expandAll: boolean;
+}
+
+/** Toggles one Diff toolbar option without mutating the caller's state. */
+export function toggleDiffToolbar(
+  state: DiffToolbarState,
+  key: keyof DiffToolbarState,
+): DiffToolbarState {
+  return { ...state, [key]: !state[key] };
+}
+
 const EXTENSION_LANGUAGE_MAP: Readonly<Record<string, string>> = {
   ts: "typescript",
   tsx: "tsx",

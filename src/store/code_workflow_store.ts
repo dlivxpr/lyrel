@@ -79,6 +79,8 @@ export interface ExplorerTreeState {
   readonly expandedPaths: readonly string[];
   readonly selectedPath: string | null;
   readonly filterQuery: string;
+  readonly sortMode: "name" | "modified" | "size";
+  readonly showHidden: boolean;
 }
 
 export interface WorkspaceTabEntry {
@@ -101,6 +103,8 @@ const EMPTY_EXPLORER_STATE: ExplorerTreeState = {
   expandedPaths: [],
   selectedPath: null,
   filterQuery: "",
+  sortMode: "name",
+  showHidden: false,
 };
 
 const EMPTY_CR_STATE: ChangeRequestSurfaceState = {
@@ -490,6 +494,23 @@ export function setExplorerFilterQuery(workspaceId: string, query: string): void
     ...current,
     [workspaceId]: { ...prev, filterQuery: query },
   });
+}
+
+/** Sets deterministic Files-tree ordering for one workspace. */
+export function setExplorerSortMode(
+  workspaceId: string,
+  sortMode: ExplorerTreeState["sortMode"],
+): void {
+  const current = explorerTreeByWs();
+  const prev = current[workspaceId] ?? EMPTY_EXPLORER_STATE;
+  explorerTreeByWs.set({ ...current, [workspaceId]: { ...prev, sortMode } });
+}
+
+/** Shows or hides dot-prefixed entries for one workspace. */
+export function setExplorerShowHidden(workspaceId: string, showHidden: boolean): void {
+  const current = explorerTreeByWs();
+  const prev = current[workspaceId] ?? EMPTY_EXPLORER_STATE;
+  explorerTreeByWs.set({ ...current, [workspaceId]: { ...prev, showHidden } });
 }
 
 export function getWorkspaceTabs(workspaceId: string): readonly WorkspaceTabEntry[] {

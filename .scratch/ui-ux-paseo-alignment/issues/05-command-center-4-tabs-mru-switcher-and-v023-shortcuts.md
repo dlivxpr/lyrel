@@ -1,6 +1,6 @@
 # 05: Command Center 4-Tab、集成 Archived、MRU `Ctrl+Tab` HUD 与全量 `v0.23.0` 快捷键
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -48,3 +48,12 @@
 
 - `nsh check`、`nsh build`、`nsh test`（新增模糊高亮、PR 号搜索、MRU 排序、键位冲突检测单测与交互测试）。
 - Windows 11 实机对比 `14`、`15` 截取 Light/Dark 下 Command Center（4 Tab + 子列表）、MRU HUD 与快捷键弹窗。
+
+## Comments
+
+- 已集成 `bf385bab3def79d447d01e7b52a4a0fb141c81da` 的 Command Center/MRU/快捷键实现，并修复 `a542731c9a85613a95efb3d04d2240c249d24365` 的 palette shortcut label 与归档恢复图标类型错误。
+- 集成后已运行：`nsh check` 通过；`nsh build` 通过；`nsh test src/components/command_center_search.test.ts src/components/shell.test.tsx --filter 'Ticket 05' --offline` 通过，7/7；`git diff --check` 通过。
+- 代理离屏 Windows 宿主测试 1/1 通过，验证双主题 Command Center、Tab、`Ctrl+Y` 与 `?`；仍未完成真实 Windows 实体按键录制/绑定触发、`Ctrl+Z` 输入框/终端保护、MRU 修饰键释放、移动反转列表和窄屏 Web 验收。
+- 现有 HostApi 不返回已归档 Agent；PR/MR 搜索仅消费 Forge 缓存；Git 操作执行器留给工单 13。保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

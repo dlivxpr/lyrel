@@ -1,4 +1,5 @@
 import { expect, test } from "nsh/test";
+import { Storage } from "nsh";
 import {
   computePaneEdgeInsets,
   computePopOutPlacement,
@@ -10,7 +11,86 @@ import {
   resolveLabelsForWorkspace,
   shiftSlot,
   sortWorkspaces,
+  setSidebarOpen,
+  sidebarOpen,
+  sidebarWidth,
+  setSidebarWidth,
+  hydrateShellConfig,
+  SHELL_STORAGE_KEY,
+  focusMode,
+  setFocusMode,
+  resetShellStore,
+  selectedWorkspaceIds,
+  toggleWorkspaceSelection,
+  clearWorkspaceSelection,
+  setSidebarGroupMode,
+  sidebarGroupMode,
+  setSidebarSortMode,
+  sidebarSortMode,
+  setSidebarDisplayPreferences,
+  sidebarDisplayPreferences,
+  persistShellConfig,
 } from "./shell_store";
+
+test("Sidebar grouping, five-sort persistence state, and Escape-equivalent batch clear stay deterministic", () => {
+  resetShellStore();
+  setSidebarGroupMode("status");
+  setSidebarSortMode("statusChange");
+  expect(sidebarGroupMode()).toBe("status");
+  expect(sidebarSortMode()).toBe("statusChange");
+  toggleWorkspaceSelection("host-a:workspace-1");
+  toggleWorkspaceSelection("host-b:workspace-1");
+  expect(selectedWorkspaceIds()).toEqual(["host-a:workspace-1", "host-b:workspace-1"]);
+  clearWorkspaceSelection();
+  expect(selectedWorkspaceIds()).toEqual([]);
+});
+
+test("Sidebar row settings survive reload without partial metadata edits overwriting other choices", async () => {
+  resetShellStore();
+  setSidebarDisplayPreferences({ metaRows: { labels: false, branch: true }, trailing: "diff" });
+  setSidebarDisplayPreferences({ metaRows: { services: false }, ciStyle: "icon" });
+  await persistShellConfig();
+
+  resetShellStore();
+  await hydrateShellConfig();
+  expect(sidebarDisplayPreferences().metaRows.branch).toBe(true);
+  expect(sidebarDisplayPreferences().metaRows.labels).toBe(false);
+  expect(sidebarDisplayPreferences().metaRows.services).toBe(false);
+  expect(sidebarDisplayPreferences().metaRows.host).toBe(true);
+  expect(sidebarDisplayPreferences().trailing).toBe("diff");
+  expect(sidebarDisplayPreferences().ciStyle).toBe("icon");
+});
+
+test("sidebar width clamps to 200-600 and Focus mode restores the prior sidebar visibility", () => {
+  resetShellStore();
+  setSidebarWidth(120);
+  expect(sidebarWidth()).toBe(200);
+  setSidebarWidth(999);
+  expect(sidebarWidth()).toBe(600);
+  setSidebarOpen(false);
+  setFocusMode(true);
+  expect(focusMode()).toBe(true);
+  setSidebarOpen(true);
+  setFocusMode(false);
+  expect(focusMode()).toBe(false);
+  expect(sidebarOpen()).toBe(false);
+});
+
+test("hydrating sidebar visibility does not overwrite the persisted sidebar width", async () => {
+  resetShellStore();
+  const persisted = {
+    sidebarOpen: false,
+    sidebarWidth: 547,
+  };
+  await Storage.setItem(SHELL_STORAGE_KEY, JSON.stringify(persisted));
+
+  await hydrateShellConfig();
+
+  const stored = JSON.parse((await Storage.getItem(SHELL_STORAGE_KEY)) ?? "{}");
+  expect(stored.sidebarWidth).toBe(547);
+  expect(sidebarWidth()).toBe(547);
+  expect(sidebarOpen()).toBe(false);
+});
 
 test("Host badge 3-way gate requires multiple hosts, global toggle, and non-hidden host mode", () => {
   expect(resolveHostBadgeMode(1, true, "name")).toBe(null);

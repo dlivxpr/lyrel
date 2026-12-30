@@ -10,13 +10,16 @@ export type OnboardingStatus = "pending" | "completed" | "skipped";
 
 export interface OnboardingState {
   readonly status: OnboardingStatus;
-  readonly currentStep: 0 | 1 | 2;
+  readonly currentStep: 0 | 1 | 2 | 3 | 4;
+  readonly orchestration?: Readonly<{ tools: boolean; skills: boolean; cli: boolean }>;
+  readonly mobileStepCompleted?: boolean;
   readonly updatedAtMs: number;
 }
 
 const DEFAULT_ONBOARDING_STATE: OnboardingState = {
   status: "pending",
   currentStep: 0,
+  mobileStepCompleted: false,
   updatedAtMs: 0,
 };
 
@@ -30,26 +33,40 @@ export function parseOnboardingState(raw: string | null): OnboardingState {
         ? parsed.status
         : "pending";
     const stepRaw = parsed.currentStep;
-    const currentStep: 0 | 1 | 2 =
-      stepRaw === 1 ? 1 : stepRaw === 2 ? 2 : 0;
+    const currentStep = stepRaw === 1 || stepRaw === 2 || stepRaw === 3 || stepRaw === 4 ? stepRaw : 0;
     const updatedAtMs =
       typeof parsed.updatedAtMs === "number" && Number.isFinite(parsed.updatedAtMs)
         ? parsed.updatedAtMs
         : 0;
-    return { status, currentStep, updatedAtMs };
+    return {
+      status,
+      currentStep,
+      orchestration: parsed.orchestration ? {
+        tools: parsed.orchestration.tools !== false,
+        skills: parsed.orchestration.skills !== false,
+        cli: parsed.orchestration.cli !== false,
+      } : undefined,
+      mobileStepCompleted: parsed.mobileStepCompleted === true,
+      updatedAtMs,
+    };
   } catch {
     return DEFAULT_ONBOARDING_STATE;
   }
 }
 
-/** Returns `true` when onboarding should open automatically on launch. */
+interface OnboardingLaunchGate {
+  readonly isConnected: boolean;
+  readonly hasHydratedWorkspaces: boolean;
+  readonly hasProjects: boolean;
+  readonly isMobile: boolean;
+}
+
 export function shouldShowOnboardingOnLaunch(
   state: OnboardingState,
-  opts?: { hasProjects?: boolean; isMobile?: boolean },
+  gate: OnboardingLaunchGate,
 ): boolean {
-  if (opts?.isMobile) return false;
-  if (opts?.hasProjects) return false;
-  return state.status === "pending";
+  return state.status === "pending" && gate.isConnected && gate.hasHydratedWorkspaces &&
+    !gate.hasProjects && !gate.isMobile;
 }
 
 /** Loads persisted onboarding state from `Storage`. */
@@ -90,25 +107,18 @@ export function onboardingReopened(): boolean {
   return onboardingReopenedSignal();
 }
 
-/** Hydrates persisted onboarding state and auto-opens only when `"pending"` and not gated. */
-export async function hydrateOnboardingOnLaunch(opts?: {
-  hasProjects?: boolean;
-  isMobile?: boolean;
-}): Promise<OnboardingState> {
-  const loaded = await loadOnboardingState();
-  onboardingStateSignal.set(loaded);
-  if (shouldShowOnboardingOnLaunch(loaded, opts)) {
-    onboardingReopenedSignal.set(false);
-    onboardingOpenSignal.set(true);
-  }
-  return loaded;
+export async function hydrateOnboardingState(): Promise<void> {
+  onboardingStateSignal.set(await loadOnboardingState());
 }
 
-/** Auto-closes an auto-launched onboarding modal if initial host sync discovers existing projects. */
-export function dismissOnboardingIfProjectsHydrated(hasProjects: boolean): void {
-  if (hasProjects && onboardingOpenSignal() && !onboardingReopenedSignal()) {
-    onboardingOpenSignal.set(false);
+/** Opens at most once per root launch; never dismisses a wizard already in use. */
+export function launchOnboardingIfReady(gate: OnboardingLaunchGate): boolean {
+  if (onboardingOpenSignal() || !shouldShowOnboardingOnLaunch(onboardingStateSignal(), gate)) {
+    return false;
   }
+  onboardingReopenedSignal.set(false);
+  onboardingOpenSignal.set(true);
+  return true;
 }
 
 /** Re-opens the Onboarding wizard from Settings (starting at Step 1). */
@@ -123,8 +133,17 @@ export function closeOnboarding(): void {
   onboardingReopenedSignal.set(false);
 }
 
+/** Saves the current step for an unfinished first-run wizard. */
+export function saveOnboardingProgress(currentStep: OnboardingState["currentStep"], orchestration: OnboardingState["orchestration"]): void {
+  const previous = onboardingStateSignal();
+  if (previous.status !== "pending" || onboardingReopenedSignal()) return;
+  const next = { ...previous, currentStep, orchestration, updatedAtMs: Date.now() };
+  onboardingStateSignal.set(next);
+  void saveOnboardingState(next);
+}
+
 /** Persists `"skipped"` and closes the wizard immediately. */
-export async function skipOnboarding(step: 0 | 1 | 2 = 0): Promise<OnboardingState> {
+export async function skipOnboarding(step: 0 | 1 | 2 | 3 | 4 = 0): Promise<OnboardingState> {
   const next: OnboardingState = {
     status: "skipped",
     currentStep: step,
@@ -138,10 +157,15 @@ export async function skipOnboarding(step: 0 | 1 | 2 = 0): Promise<OnboardingSta
 }
 
 /** Persists `"completed"` and closes the wizard immediately. */
-export async function completeOnboarding(): Promise<OnboardingState> {
+export async function completeOnboarding(options: {
+  currentStep: OnboardingState["currentStep"];
+  orchestration: OnboardingState["orchestration"];
+}): Promise<OnboardingState> {
   const next: OnboardingState = {
     status: "completed",
-    currentStep: 2,
+    currentStep: options.currentStep,
+    orchestration: options.orchestration,
+    mobileStepCompleted: options.currentStep === 4,
     updatedAtMs: Date.now(),
   };
   onboardingStateSignal.set(next);

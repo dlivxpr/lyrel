@@ -1,7 +1,7 @@
 import { signal, type SheetDetent } from "nsh";
 import { commandBus } from "../actions";
 import { currentRoute, navigate, routesEqual, type AppRoute } from "../router";
-import type { DockNode } from "../ui";
+import { COMPACT_VIEWPORT_MIN_WIDTH, type DockNode } from "../ui";
 import { dockLayout } from "./shell_store";
 
 /** Mobile compact 3-panel positions (Left / Center / Right). */
@@ -10,8 +10,8 @@ export type MobilePanel = "sidebar" | "workspace" | "info";
 /** Ordered list of mobile compact panels for swipe & accessible navigation. */
 export const MOBILE_PANELS: readonly MobilePanel[] = ["sidebar", "workspace", "info"];
 
-/** Viewport width threshold (pt) switching from phone 3-panel swipe to tablet `SplitView`. */
-export const MOBILE_TABLET_MIN_WIDTH = 700;
+/** Viewport width threshold (pt) switching from compact 3-panel shell to `SplitView`. */
+export const MOBILE_TABLET_MIN_WIDTH = COMPACT_VIEWPORT_MIN_WIDTH;
 
 /** Discriminator separating regular modal sheets from transient **Sheet tab** views. */
 export type MobileSheetKind = "sheet" | "sheetTab";

@@ -4,6 +4,7 @@ import {
   effect,
   platform,
   reduceMotion,
+  signal,
   Text,
   View,
   type JSX,
@@ -30,10 +31,13 @@ import {
 export interface DictationControlProps {
   /** Transport/audio adapter (use `createHostApiDictationAdapter` in production). */
   adapter: DictationAdapter;
+  onToggleReady?: (toggle: () => void) => void | (() => void);
   /** Collects active Workspace, file, and domain terms for `transcriptionPrompt`. */
   getPromptContext?: () => DictationPromptContext | undefined;
   /** Invoked on `dictation_stream_final` (never called after cancel). */
   onFinalText: (text: string) => void;
+  /** Optional submit action that sends the inserted transcript immediately. */
+  onFinalAndSend?: (text: string) => void | Promise<void>;
   /** Disables starting dictation (e.g. disconnected host or sending turn). */
   disabled?: boolean;
   /** Initial gesture mode preference (`"toggle"` or `"pushToTalk"`). */
@@ -65,11 +69,16 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
   const isReduced = () => props.reducedMotion ?? reduceMotion();
 
   const levelAnim = createAnimatedValue(0);
+  const finalAction = signal<"insert" | "send">("insert");
   const controller = createDictationController({
     adapter: props.adapter,
     initialMode: props.initialMode,
     getPromptContext: props.getPromptContext,
-    onFinalText: (text) => props.onFinalText(text),
+    onFinalText: (text) => {
+      props.onFinalText(text);
+      if (finalAction() === "send") void props.onFinalAndSend?.(text);
+      finalAction.set("insert");
+    },
   });
   controller.bindLevelMeter(levelAnim);
 
@@ -78,6 +87,10 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
       controller.dispose();
     });
   });
+
+  effect(() => props.onToggleReady?.(() => {
+    if (!props.disabled || controller.phase() === "recording") controller.handlePress();
+  }));
 
   const micLabel = (): string => {
     const phase = controller.phase();
@@ -155,7 +168,10 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
             selected: controller.phase() === "recording",
           }}
           reducedMotion={props.reducedMotion}
-          onPress={() => controller.handlePress()}
+          onPress={() => {
+            finalAction.set("insert");
+            controller.handlePress();
+          }}
           onPressDown={() => controller.handlePressDown()}
           onPressUp={() => controller.handlePressUp()}
           class={
@@ -303,6 +319,38 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
                     </Button>
                   ) : null
                 }
+
+                {() => {
+                  if (controller.phase() !== "recording") return null;
+                  return (
+                    <>
+                      <Button
+                        testID="dictation-insert-btn"
+                        variant="secondary"
+                        size={controlSize()}
+                        accessibilityLabel={t("voice.dictation.insertAction")}
+                        onPress={() => {
+                          finalAction.set("insert");
+                          void controller.finish();
+                        }}
+                      >
+                        {t("voice.dictation.insertAction")}
+                      </Button>
+                      <Button
+                        testID="dictation-insert-send-btn"
+                        variant="primary"
+                        size={controlSize()}
+                        accessibilityLabel={t("voice.dictation.insertAndSendAction")}
+                        onPress={() => {
+                          finalAction.set("send");
+                          void controller.finish();
+                        }}
+                      >
+                        {t("voice.dictation.insertAndSendAction")}
+                      </Button>
+                    </>
+                  );
+                }}
 
                 <Button
                   testID="dictation-cancel-btn"

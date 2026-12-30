@@ -27,6 +27,8 @@ interface ToggleGroupBaseProps {
   disabled?: boolean;
   /** Density-aware frame sizing inherited by child toggles. */
   size?: ControlSize;
+  /** Accessible name for the group. */
+  accessibilityLabel?: string;
   /** Optional stable test identifier. */
   testID?: string;
   /** Optional layout-only classes. */
@@ -100,6 +102,7 @@ export function ToggleGroup(props: ToggleGroupProps): JSX.Element {
     <ToggleGroupContext.Provider value={ctx}>
       <BaseToggleGroup
         testID={props.testID}
+        accessibilityLabel={props.accessibilityLabel}
         axis={axis()}
         disabled={props.disabled}
         class={`${layoutClass()} ${props.class ?? ""}`}
@@ -128,6 +131,8 @@ export interface ToggleProps {
   hitSlop?: number | Partial<Edges>;
   /** Optional stable test identifier. */
   testID?: string;
+  /** Tooltip shown on pointer hover or keyboard focus. */
+  tooltip?: JSX.Element;
   /** Optional layout-only classes. */
   class?: string;
   /** Content inside the toggle. */
@@ -163,6 +168,7 @@ export function Toggle(props: ToggleProps): JSX.Element {
       pressed={isPressed()}
       disabled={isDisabled()}
       accessibilityLabel={props.accessibilityLabel}
+      tooltip={props.tooltip}
       hitSlop={props.hitSlop}
       onChange={(event) => {
         if (props.value !== undefined && group) {

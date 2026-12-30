@@ -1,6 +1,6 @@
 # 14: `[需后端协同]` Provider OAuth/Device Code 交互式登录流与 `BackgroundWorkTrack`
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 2`
 - `Priority: P0`
 - `Category: [需后端协同]`
@@ -38,3 +38,12 @@
 
 - `cargo test --workspace`、`cargo clippy --workspace --all-targets`、`wasm32` 检查、`nsh check`、`nsh build`、`nsh test`。
 - Windows 11 实机使用模拟认证状态与真实后台进程验证 `ProviderAuthenticationSection` 与 `BackgroundWorkTrack` 的 Light/Dark 呈现。
+
+## Comments
+
+- 2026-12-30：Lyrel 当前 `HostApi` 已暴露认证 source/attempt 的列举、发起、观察、输入、取消与事件订阅，因此客户端新增 `ProviderAuthenticationSection`，按 provider/source identity 匹配，持久化未完成 attempt ID，并对 URL/user code/交互输入做只读或提交投影；未调用 URL 打开、复制命令或伪造 OAuth。
+- 2026-12-30：当前 `HostApi` 未暴露后台 Shell/Monitor work list、elapsed stream、stop 或 dismiss RPC。新增纯 `background_work` 解析/计数与 capability-gated `BackgroundWorkTrack` seam；无后端快照时仅可显示明确 unsupported 文案，不创建假任务。
+- 2026-12-30：已运行 `nsh check`（通过）与 `nsh test src/components/provider_auth_projection.test.ts`（结果见代理回报）；未运行 wasm32、workspace 全量 Rust 检查或 Windows Light/Dark 实机视觉核验。协议缺口包括 `Environment override`、`copy_command`、后台任务 RPC/实时计时与停止/清除联动。
+- 集成分支另修复现有 NSH 类型契约：`Badge` 使用 `destructive`，后台轨道图标使用 `loader`；随后 `nsh check`、`nsh test src/components/provider_auth_projection.test.ts --offline`（2/2）与 `git diff --check` 通过。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

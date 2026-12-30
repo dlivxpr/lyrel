@@ -1,6 +1,6 @@
 # 09: Explorer、Changes/Commits、Diff/Review、文件面板、Terminal 与多 Host Schedules
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -52,3 +52,11 @@
 
 - `nsh check`、`nsh build`、`nsh test`（涵盖路径压缩、Diff 模式切换、YAML front-matter 解析、Review 双动作移交、PaneFind 自动翻转）。
 - Windows 11 实机对比 `11`、`12a`、`12`、`13a`、`17a` 截取 Light/Dark 全部工作流表面。
+
+## Comments
+
+- 已集成 `4c5ec2372a4c` 与 `44717536f744`，并修复集成后 `9d67cb2ea4` 的 nullable Host/review selector 类型：Explorer name/modified/size 排序、隐藏文件和 workspace 偏好；Diff ignoreWhitespace/softWrap/expandAll、review target 与草稿注入/直接发送 seam；Schedules Host selector 与 cron/every_ms/once cadence projection。
+- 集成后已运行：`nsh check` 通过；`nsh test src/explorer/explorer_projection.test.ts src/diff/diff_projection.test.ts src/automation/schedules/schedules_surface.test.tsx src/store/code_workflow_store.test.ts --offline` 通过，22/22；`git diff --check` 通过。
+- 未实现后端 schedule 聚合/RPC、PaneFind 全面接入、HTML/image/Markdown panel parity、拖入聊天、Forge/Commits/PR 后端和 Windows Light/Dark 实机视觉；保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

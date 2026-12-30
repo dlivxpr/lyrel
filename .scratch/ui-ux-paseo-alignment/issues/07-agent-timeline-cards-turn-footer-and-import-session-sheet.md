@@ -1,6 +1,6 @@
 # 07: Agent 对话时间线、交互卡片、Turn Footer 与 `ImportSessionSheet`
 
-- `Status: ready-for-agent`
+- `Status: wontfix`
 - `Wave: Wave 1`
 - `Priority: P0`
 - `Category: 纯客户端`
@@ -52,3 +52,11 @@
 
 - `nsh check`、`nsh build`、`nsh test`（涵盖 `BottomAnchorController`、混合工具组聚合、Rewind 草稿回填、Question 多题 Tab 与 ImportSession 并行/错误态测试）。
 - Windows 11 实机对比 `08b`、`08c`、`26` 截取 Light/Dark 时间线、工具展开、Permission/Question、Rewind 与 `ImportSessionSheet`。
+
+## Comments
+
+- 已集成 `575a2f4e174d1b5e83fb6b3c1575157064ec6a1f` 与 `c1db4fdfb7925ae4f92a0c7466389deccaddcb0f`：Timeline sticky/detached bottom anchor 与 reduced-motion 回底、TurnFooter worked/ended 指标、动态 Provider ImportSession（并行源、单源失败重试、200ms 搜索、当前工作区/全局、客户端 Load More、already-imported 计数）。
+- 集成后已运行：`nsh check` 通过；`nsh test src/components/timeline_utils.test.ts src/components/ImportSessionSheet.test.ts --offline` 通过，10/10；`git diff --check` 通过。
+- Import Session 分页使用现有 API 的递增 limit，未伪造 cursor 协议；ChatOutlineRail、完整 PromptText/附件 lightbox/Markdown Mermaid、Permission/Question 全量对齐、Archived/Parent callout 和 Windows 实机视觉/键盘/屏幕阅读器验收仍未完成，保持 `Status: ready-for-agent`。
+
+- **2026-12-30 — 归档关闭**：本轮已有实现已 squash 合入本地 `main`。本票不再单独推进；原验收清单及验证记录保留，未完成项由 [工单 19](19-remaining-paseo-parity-and-verification.md) 继续跟踪。归档不代表全量验收通过。

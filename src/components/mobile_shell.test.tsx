@@ -103,8 +103,9 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
 
   await app.waitFor("id:mobile-shell-phone");
   await app.waitFor("id:mobile-swipe-viewport");
-  await app.waitFor("id:mobile-panel-switcher");
+  await app.waitFor("id:mobile-header-info-btn");
   await app.waitFor("id:mobile-ws-open-sheet-btn");
+  expect(app.shows("id:mobile-panel-switcher")).toBe(false);
 
   // Verify iOS InputAccessoryView node exists in layout tree with >= 44x44pt buttons.
   const accessoryNode = findNodeByType(app.layoutTree(), "inputAccessory");
@@ -118,9 +119,8 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
 
   // Touch targets >= 44x44pt on iOS.
   for (const id of [
-    "mobile-tab-sidebar",
-    "mobile-tab-workspace",
-    "mobile-tab-info",
+    "mobile-header-sidebar-btn",
+    "mobile-header-info-btn",
     "mobile-ws-open-sheet-btn",
     "mobile-ws-open-sheet-tab-btn",
   ]) {
@@ -131,15 +131,14 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
   }
 
   // Accessible names present on header and switcher controls.
-  expect(app.accessibility("id:mobile-tab-sidebar")?.name).toBe("Open Sidebar panel");
-  expect(app.accessibility("id:mobile-tab-sidebar")?.role).toBe("tab");
+  expect(app.accessibility("id:mobile-header-sidebar-btn")?.name).toBe("Open Sidebar panel");
   expect(app.accessibility("id:mobile-header-settings-btn")?.name).toBe("Settings");
 
   // Switch panels via accessible switcher buttons: workspace -> sidebar -> info.
-  await app.press("id:mobile-tab-sidebar");
+  await app.press("id:mobile-header-sidebar-btn");
   await app.waitFor("id:sidebar-panel");
 
-  await app.press("id:mobile-tab-info");
+  await app.press("id:mobile-header-info-btn");
   await app.waitFor("id:mobile-info-persistent-tabs-count");
 
   // Verify body text >= 16pt on mobile.
@@ -195,10 +194,10 @@ test("iOS phone (390x844) supports 3-panel switching, InputAccessoryView, global
     },
   });
   await reducedApp.waitFor("id:mobile-shell-phone");
-  await reducedApp.press("id:mobile-tab-info");
+  await reducedApp.press("id:mobile-header-info-btn");
   await reducedApp.waitFor("id:mobile-info-persistent-tabs-count");
 
-  const tabBox = reducedApp.layout("id:mobile-tab-info");
+  const tabBox = reducedApp.layout("id:mobile-header-info-btn");
   expect(tabBox).not.toBeNull();
   expect(tabBox!.height).toBeGreaterThanOrEqual(44);
   const scaledRow = reducedApp.layout("id:mobile-info-persistent-tabs-count");
@@ -221,8 +220,9 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
   });
 
   await app.waitFor("id:mobile-shell-phone");
-  await app.waitFor("id:mobile-panel-switcher");
+  await app.waitFor("id:mobile-header-info-btn");
   await app.waitFor("id:mobile-ws-open-sheet-btn");
+  expect(app.shows("id:mobile-panel-switcher")).toBe(false);
 
   // InputAccessoryView is iOS-only and must NOT render on Android.
   const accessoryNode = findNodeByType(app.layoutTree(), "inputAccessory");
@@ -232,9 +232,8 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
   for (const id of [
     "mobile-header-search-btn",
     "mobile-header-settings-btn",
-    "mobile-tab-sidebar",
-    "mobile-tab-workspace",
-    "mobile-tab-info",
+    "mobile-header-sidebar-btn",
+    "mobile-header-info-btn",
     "mobile-ws-open-sheet-btn",
     "mobile-ws-open-sheet-tab-btn",
   ]) {
@@ -246,7 +245,7 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
 
   // Accessibility labels verified on Android controls.
   expect(app.accessibility("id:mobile-header-settings-btn")?.name).toBe("Settings");
-  expect(app.accessibility("id:mobile-tab-info")?.name).toBe("Open Info panel");
+  expect(app.accessibility("id:mobile-header-info-btn")?.name).toBe("Open Info panel");
 
   // Build exact 3-layer Android back stack:
   // Layer 3 (nav stack): Home -> Settings
@@ -254,7 +253,7 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
   await app.waitFor("id:settings-page");
 
   // Layer 2 (panel): Workspace -> Info
-  await app.press("id:mobile-tab-info");
+  await app.press("id:mobile-header-info-btn");
   await app.waitFor("id:mobile-info-persistent-tabs-count");
 
   // Verify body text >= 16pt on Android mobile.

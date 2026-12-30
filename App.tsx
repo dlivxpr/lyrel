@@ -26,6 +26,7 @@ mount(() => {
       title="Lyrel"
       titleBar={{ style: "hidden" }}
       defaultSize={{ width: 1280, height: 800 }}
+      minSize={{ width: 390, height: 600 }}
       restoreBounds
       onBoundsChange={({ bounds }) =>
         saveWindowBounds({
