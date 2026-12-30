@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.11.0`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
+Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.11.1`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
 
 > **Release Metadata & Auto-Updates:** `nsh.json` uses the confirmed Application ID `io.github.dlivxpr.lyrel` and unified version `0.1.0` (matching the Cargo workspace and `ext/lyrel-native`). Releases distribute unsigned desktop packages with zero-cost Ed25519-signed `nsh/updater` manifests (`latest.json` + `latest.json.sig`) hosted on GitHub Releases (`dlivxpr/lyrel`). See [Packaging & Release Guide](docs/release/packaging-and-release.md).
 

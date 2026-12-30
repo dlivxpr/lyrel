@@ -80,14 +80,14 @@ No standalone TSX formatter or linter is configured, and there are no `package.j
 | `nsh.json` | Application metadata and local nshm dependencies; the future configuration point for theme/capabilities. |
 | `nsh.lock` | NSH dependency lockfile; maintained by NSH tooling and does not record the CLI version. |
 | `tsconfig.json` | Extends the generated `.nsh/tsconfig.json`, enables strict TS, and includes all TS/TSX files. |
-| `ext/lyrel-native/Cargo.toml` | Crate metadata and `nsh-* = 0.11.0` dependencies. |
+| `ext/lyrel-native/Cargo.toml` | Crate metadata and `nsh-* = 0.11.1` dependencies. |
 | `ext/lyrel-native/src/lib.rs` | nshm registry, native components/modules/classes, and their public contracts. |
 | `.nsh/types/lyrel-native.d.ts` | Generated native interface declarations for TSX; use it to inspect signatures, never edit it. |
 | `README.md` | Mixed-mode layout, commands, title-bar example, and toolchain notes; its examples do not imply that features are already integrated. |
 
 ## Runtime/Tooling Preferences
 
-- Use the project's corresponding `nsh` CLI and Rust/Cargo; the current generated cache and application crates use **0.11.0**, with Rust edition 2024. When upgrading the CLI, align every `nsh-*` dependency and read the Breaking Changes for all intermediate releases; do not upgrade as a side effect of ordinary feature work.
+- Use the project's corresponding `nsh` CLI and Rust/Cargo; the current generated cache and application crates use **0.11.1**, with Rust edition 2024. When upgrading the CLI, align every `nsh-*` dependency and read the Breaking Changes for all intermediate releases; do not upgrade as a side effect of ordinary feature work.
 - TSX runs on QuickJS in native targets and on the browser engine on the web; there is no DOM, Node, or npm UI environment. Use only NSH standard modules and declared nshm modules; do not import Node dependencies such as `@getpaseo/client` directly into TSX.
 - `.nsh/` and `target/` are generated artifacts; in a clean environment, run `nsh check` first to generate declarations. Do not copy `.nsh/` across machines or edit its runners, tsconfig, or declarations.
 - Select platform targets explicitly per feature and verify their prerequisite toolchains; each desktop target can only be packaged on its corresponding host. When adding network, clipboard, or similar capabilities, configure a minimal `capabilities` allowlist in `nsh.json` and handle `ERR_ACCESS_DENIED`.

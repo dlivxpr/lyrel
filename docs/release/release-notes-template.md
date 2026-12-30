@@ -15,7 +15,7 @@ Follow AGENTS.md language policy:
 **Release Date:** YYYY-MM-DD  
 **Application ID:** `io.github.dlivxpr.lyrel`  
 **Backend Binary:** `lyrel` vX.Y.Z (single multi-role Rust binary: CLI, Daemon, Terminal worker, Speech worker, Hooks)  
-**NSH Toolchain:** 0.11.0  
+**NSH Toolchain:** 0.11.1  
 
 #### Highlights
 
@@ -59,7 +59,7 @@ Follow AGENTS.md language policy:
 **发布日期：** YYYY-MM-DD  
 **Application ID：** `io.github.dlivxpr.lyrel`  
 **后端二进制：** `lyrel` vX.Y.Z（单一多角色 Rust 二进制：CLI、Daemon、Terminal worker、Speech worker、Hooks）  
-**NSH 工具链：** 0.11.0  
+**NSH 工具链：** 0.11.1  
 
 #### 主要更新
 
