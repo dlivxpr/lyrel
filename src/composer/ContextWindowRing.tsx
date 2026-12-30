@@ -1,5 +1,7 @@
-import { Canvas, Path2D, Text, View, type JSX } from "nsh";
+import { Canvas, colorScheme, Path2D, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
+import { themePreset } from "../store/appearance_store";
+import { buildNshThemeForPreset } from "../ui/themes";
 
 export type ContextWindowRingTone = "muted" | "warning" | "danger";
 
@@ -63,21 +65,32 @@ export interface ContextWindowRingProps {
   inputTokens?: number | null;
   outputTokens?: number | null;
   maxTokens?: number | null;
+  /** Hit-area diameter in dp (default `28`). */
   size?: number;
+  /** Ring SVG diameter in dp (default `16`, matching Paseo). */
+  ringSize?: number;
   testID?: string;
 }
 
-/** Context usage ring drawn with NSH Canvas and a true SVG-compatible arc path. */
+/** Paseo-aligned clean 16px context usage ring drawn with NSH Canvas (zero center numeral). */
 export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
   const projection = () =>
-    projectContextWindow(props.inputTokens, props.outputTokens, props.maxTokens ?? 200_000);
-  const size = props.size ?? 28;
+    projectContextWindow(props.inputTokens, props.outputTokens, props.maxTokens ?? 0);
+  const slotSize = props.size ?? 28;
+  const ringSize = props.ringSize ?? 16;
   const stroke = 2;
+  const resolvedVars = () => {
+    const scheme = colorScheme() === "light" ? "light" : "dark";
+    const built = buildNshThemeForPreset(themePreset());
+    const map = (built.cssVars?.[scheme] ?? {}) as Record<string, string>;
+    return map;
+  };
   const tone = () => {
+    const vars = resolvedVars();
     switch (projection().tone) {
-      case "danger": return "var(--destructive)";
-      case "warning": return "var(--warning)";
-      default: return "var(--muted-foreground)";
+      case "danger": return vars["status-danger"] ?? vars.destructive ?? "#ef4444";
+      case "warning": return vars.warning ?? "#f59e0b";
+      default: return vars["muted-foreground"] ?? "#a1a1aa";
     }
   };
   return (
@@ -87,18 +100,19 @@ export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
         percent: projection().percent,
         used: formatTokens(projection().usedTokens),
       })}
-      class="items-center justify-center rounded-full hover:bg-accent/60"
-      style={{ width: size, height: size }}
+      class="items-center justify-center rounded-full hover:bg-surface-hover"
+      style={{ width: slotSize, height: slotSize }}
     >
       <Canvas
         testID="composer-context-ring-canvas"
-        style={{ width: size, height: size }}
+        style={{ width: ringSize, height: ringSize }}
         draw={(cx, dimensions) => {
+          const vars = resolvedVars();
           const center = dimensions.width / 2;
           const radius = Math.max(1, center - stroke);
           cx.lineWidth = stroke;
           cx.lineCap = "round";
-          cx.strokeStyle = "var(--border)";
+          cx.strokeStyle = vars["border-accent"] ?? vars.border ?? "#52525b";
           cx.beginPath();
           cx.arc(center, center, radius, 0, Math.PI * 2);
           cx.stroke();
@@ -109,9 +123,6 @@ export function ContextWindowRing(props: ContextWindowRingProps): JSX.Element {
           }
         }}
       />
-      <Text class="absolute text-[8px] font-semibold text-foreground tabular-nums">
-        {projection().percent}
-      </Text>
     </View>
   );
 }

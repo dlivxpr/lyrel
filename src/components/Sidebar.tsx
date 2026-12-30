@@ -1040,7 +1040,9 @@ export function Sidebar(props: SidebarProps): JSX.Element {
                         {() => {
                           if (row.isNoProject || !row.projectId) return null;
                           const project = projectsMirror().find(
-                            (entry) => entry.projectId === row.projectId && entry.hostId === row.groupId.split(":")[1],
+                            (entry) =>
+                              entry.projectId === row.projectId &&
+                              `${entry.hostId}:${entry.projectId}` === row.groupId,
                           );
                           if (!project) return null;
                           return (

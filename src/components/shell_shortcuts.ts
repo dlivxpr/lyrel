@@ -69,7 +69,11 @@ export function registerV23ShellShortcuts(actions: ShellShortcutActions): () => 
     setSidebarOpen(next);
     setWorkspaceSidePaneOpen(next);
   }, { disabled: tabsAvailable });
-  add(ID.composerModel, "shortcutsV23.models", "mod+/", () => openCommandCenter("all", "models"), { disabled: composerAvailable, showInPalette: false });
+  add(ID.composerModel, "shortcutsV23.models", "mod+/", () => {
+    const composer = actions.tabs()?.activeComposer();
+    if (composer?.openModelPicker?.()) return;
+    openCommandCenter("all", "models");
+  }, { disabled: composerAvailable, showInPalette: false });
   add(ID.composerThinking, "shortcutsV23.switchThinking", "mod+shift+/", () => actions.tabs()?.activeComposer()?.cycleOption("thinking"), { disabled: composerAvailable });
   add(ID.composerMode, "shortcutsV23.switchMode", "shift+tab", () => actions.tabs()?.activeComposer()?.cycleOption("mode"), { when: `${GLOBAL_NON_OVERLAY_WHEN} && composer_focused`, disabled: composerAvailable, keyOptions: { when: "always", overFocused: true } });
   add(ID.composerVoice, "shortcutsV23.voice", "mod+shift+d", () => actions.tabs()?.activeComposer()?.openVoice(), { disabled: composerAvailable });

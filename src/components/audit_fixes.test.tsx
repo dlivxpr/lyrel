@@ -252,10 +252,13 @@ test("UI-04 / UI-05 / UI-06 / UI-07 / UI-08: empty sidebar cards, focus hint, an
   });
   await app.waitFor("id:sidebar-empty-add-project-card");
   expect(app.shows("id:sidebar-empty-import-session-card")).toBe(true);
-  expect(app.shows("id:new-workspace-focus-hint")).toBe(true);
   if (app.shows("Skip setup")) {
     await app.press("Skip setup");
   }
+  await app.waitFor("id:sidebar-new-workspace-btn");
+  await app.press("id:sidebar-new-workspace-btn");
+  await app.waitFor("id:new-workspace-screen");
+  expect(app.shows("id:composer-focus-hint")).toBe(true);
 
   await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-nav-appearance");

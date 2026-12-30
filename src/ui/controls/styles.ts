@@ -46,9 +46,9 @@ export function controlTextSizeClass(size: ControlSize = "md"): string {
 
 /** Resolve density-aware horizontal padding class for buttons and inputs. */
 export function controlPaddingXClass(size: ControlSize = "md"): string {
-  if (size === "sm") return "px-2.5";
-  if (size === "lg") return "px-4";
-  return "px-3";
+  if (size === "sm") return "px-3";
+  if (size === "lg") return "px-5";
+  return currentDensity().family === "mobile" ? "px-6" : "px-4";
 }
 
 /** Build native transition inline style honoring reduced motion. */
@@ -76,7 +76,7 @@ export function controlActiveScaleStyle(reduced: boolean): ViewStyle {
 
 /** Shared Tailwind classes for anchored overlay popups and sheets (`Select`, `Combobox`). */
 export const POPUP_SURFACE_CLASS =
-  "overflow-hidden rounded-(--radius) border border-border bg-popover text-popover-foreground shadow-md";
+  "overflow-hidden rounded-(--radius) border border-border-accent bg-surface-1 text-popover-foreground shadow-md";
 
 /** Shared Tailwind classes for popup backdrop dim layers. */
 export const POPUP_BACKDROP_CLASS = "bg-foreground/30";

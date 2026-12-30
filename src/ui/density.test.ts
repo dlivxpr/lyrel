@@ -34,7 +34,7 @@ test("resolves compact pointer density for Desktop and desktop Web", () => {
     const density = resolveDensity({ desktop: true, os, fontScale: 1 });
     expect(density.family).toBe("desktop");
     expect(density.buttons).toEqual({ sm: 28, md: 32, lg: 36 });
-    expect(density.icons).toEqual({ sm: 14, md: 16, lg: 16 });
+    expect(density.icons).toEqual({ xs: 12, sm: 14, md: 16, lg: 20 });
     expect(density.rows).toEqual({ compact: 28, default: 32, comfortable: 36 });
     expect(density.supportsHover).toBe(true);
     expect(density.supportsTooltips).toBe(true);

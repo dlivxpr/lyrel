@@ -71,7 +71,7 @@ function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
   const rows = (): readonly (readonly Control[])[] => {
     const mode: AccessoryBarLayout = layout();
     if (mode === "wide") return [controls];
-    if (mode === "standard") return [controls.slice(0, 7), controls.slice(7)];
+    if (mode === "standard") return [controls.slice(0, 5), controls.slice(5, 10), controls.slice(10)];
     return [controls.slice(0, 3), controls.slice(3, 6), controls.slice(6, 9), controls.slice(9)];
   };
 
@@ -84,7 +84,7 @@ function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
         selected={active}
         disabled={props.disabled}
         accessibilityLabel={t(`terminal.accessory.${name}`)}
-        class="min-w-11"
+        class="min-w-11 px-1.5"
         onPress={() => {
           if (props.disabled) return;
           onToggle();
@@ -101,28 +101,28 @@ function AccessoryBarContent(props: TerminalAccessoryBarProps): JSX.Element {
     if (control === "shift") return modifier("shift", props.shiftActive, props.onToggleShift);
     if (control === "paste") {
       return (
-        <Button testID="terminal-acc-paste" variant="secondary" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.paste")} class="min-w-11" onPress={() => { if (props.disabled) return; props.onPaste(); props.onClearInput(); }}>
+        <Button testID="terminal-acc-paste" variant="secondary" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.paste")} class="min-w-11 px-1.5" onPress={() => { if (props.disabled) return; props.onPaste(); props.onClearInput(); }}>
           <View class="flex-row items-center gap-1"><Icon name="copy" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.paste")}</Text></View>
         </Button>
       );
     }
     if (control === "copy") {
       return (
-        <Button testID="terminal-acc-copy" variant="secondary" size="md" disabled={props.disabled || !props.onCopySelection} accessibilityLabel={t("terminal.accessory.copy")} class="min-w-11" onPress={() => props.onCopySelection?.()}>
+        <Button testID="terminal-acc-copy" variant="secondary" size="md" disabled={props.disabled || !props.onCopySelection} accessibilityLabel={t("terminal.accessory.copy")} class="min-w-11 px-1.5" onPress={() => props.onCopySelection?.()}>
           <View class="flex-row items-center gap-1"><Icon name="copy" size="sm" tone="secondary-foreground" /><Text class="text-xs font-medium text-secondary-foreground">{t("terminal.accessory.copy")}</Text></View>
         </Button>
       );
     }
     if (control === "keyboard") {
-      return <Button testID="terminal-acc-keyboard" variant="ghost" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.keyboard")} class="min-w-11" onPress={() => props.onToggleKeyboard()}><Icon name="keyboard" size="sm" tone="foreground" /></Button>;
+      return <Button testID="terminal-acc-keyboard" variant="ghost" size="md" disabled={props.disabled} accessibilityLabel={t("terminal.accessory.keyboard")} class="min-w-11 px-1.5" onPress={() => props.onToggleKeyboard()}><Icon name="keyboard" size="sm" tone="foreground" /></Button>;
     }
     const label: Record<AccessoryKeyName, string> = { esc: t("terminal.accessory.esc"), tab: t("terminal.accessory.tab"), enter: t("terminal.accessory.enter"), left: "←", up: "↑", down: "↓", right: "→" };
-    return <Button testID={`terminal-acc-${control}`} variant="outline" size="md" disabled={props.disabled} accessibilityLabel={control === "left" || control === "right" || control === "up" || control === "down" ? t(`terminal.accessory.${control}`) : label[control]} class="min-w-11" onPress={() => dispatchKey(control)}><Text class="font-mono text-xs font-medium text-foreground">{label[control]}</Text></Button>;
+    return <Button testID={`terminal-acc-${control}`} variant="outline" size="md" disabled={props.disabled} accessibilityLabel={control === "left" || control === "right" || control === "up" || control === "down" ? t(`terminal.accessory.${control}`) : label[control]} class="min-w-11 px-1.5" onPress={() => dispatchKey(control)}><Text class="font-mono text-xs font-medium text-foreground">{label[control]}</Text></Button>;
   };
 
   return (
-    <View testID="terminal-accessory-bar" accessibilityLabel={t("terminal.accessory.barLabel")} class="flex-col items-stretch gap-1.5 border-t border-border bg-card px-2 py-1" style={barStyle()}>
-      {rows().map((row, rowIndex) => <View testID={`terminal-acc-row-${rowIndex + 1}`} class="flex-row flex-nowrap items-center justify-center gap-1.5">{row.map(renderControl)}</View>)}
+    <View testID="terminal-accessory-bar" accessibilityLabel={t("terminal.accessory.barLabel")} class="flex-col items-stretch gap-1 border-t border-border bg-card px-1 py-1" style={barStyle()}>
+      {rows().map((row, rowIndex) => <View testID={`terminal-acc-row-${rowIndex + 1}`} class="flex-row flex-nowrap items-center justify-center gap-1">{row.map(renderControl)}</View>)}
     </View>
   );
 }

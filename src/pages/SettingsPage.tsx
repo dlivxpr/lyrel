@@ -1,4 +1,4 @@
-import { locale, Scroll, signal, Text, View, windowSize, type JSX } from "nsh";
+import { locale, Scroll, signal, Storage, Text, View, windowSize, type JSX } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { DesktopDaemon, HostRuntime } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
@@ -19,7 +19,7 @@ import {
 import { ProvidersSettingsSection } from "../components/ProvidersSettingsSection";
 import { ArchivedWorkspacesDialog } from "../components/WorkspaceArchiveFlow";
 import { DevicesGovernanceSection } from "../devices";
-import { ConnectedHostsPanel, HubAndTriggersPanel } from "../hosts";
+import { ConnectedHostsPanel } from "../hosts";
 import { ExternalMcpSettingsSection } from "../mcp-server";
 import { NotificationsSettingsSection } from "../notifications";
 import { reopenOnboarding } from "../onboarding";
@@ -27,36 +27,55 @@ import { PluginsSettingsSection } from "../plugins/ui";
 import { currentRoute, navigate } from "../router";
 import { localDaemonBootstrapPhase, localDaemonHome } from "../runtime/localDaemonBootstrap";
 import {
+  autoExpandReasoning,
+  chatDisplay,
+  chatOutlineEnabled,
   codeFontFamily,
   codeFontSize,
   contentFontSize,
   contentWidthPreset,
+  defaultSendBehavior,
+  sendShortcut,
+  setAutoExpandReasoning,
+  setChatDisplay,
+  setChatOutlineEnabled,
   setCodeFontFamily,
   setCodeFontSize,
   setContentFontSize,
   setContentWidthPreset,
+  setDefaultSendBehavior,
+  setSendShortcut,
   setShowHostBadges,
   setSidebarSortMode,
   setSyntaxTheme,
+  setTerminalScrollback,
   setThemePreset,
   setUiFontFamily,
   setUiFontSize,
+  setVimKeybindings,
   showHostBadges,
   sidebarSortMode,
   SYNTAX_THEME_OPTIONS,
   syntaxTheme,
+  terminalScrollback,
   themePreset,
   uiFontFamily,
   uiFontSize,
+  vimKeybindings,
+  type ChatDisplayMode,
   type ContentWidthPreset,
+  type SendBehavior,
+  type SendShortcut,
   type SyntaxThemeId,
 } from "../store";
 import {
+  AlertDialog,
   Button,
   Field,
   Icon,
   Input,
   PASEO_THEME_OPTIONS,
+  SegmentedControl,
   Select,
   Separator,
   StatusPill,
@@ -86,7 +105,7 @@ function SettingsGroupCard(props: {
           {props.title}
         </Text>
       ) : null}
-      <View class="rounded-xl border border-border bg-card">
+      <View class="rounded-xl border border-border bg-surface-1">
         {props.children}
       </View>
     </View>
@@ -129,6 +148,12 @@ export function SettingsPage(): JSX.Element {
   const archivedOpen = signal(false);
   const selectedHostId = signal<string>("");
   const pluginAutoRun = signal(false);
+  void Storage.getItem("lyrel.plugins.bypassPrompts.v1")
+    .then((v) => {
+      if (v === "true") pluginAutoRun.set(true);
+    })
+    .catch(() => {});
+  const scrollbackDraft = signal(String(terminalScrollback()));
   const daemonLogs = signal<string[]>([]);
   const mobileDetail = signal(false);
   const uiFontDraft = signal(String(uiFontSize()));
@@ -152,14 +177,15 @@ export function SettingsPage(): JSX.Element {
 
   const SYNTAX_PREVIEW_PALETTES: Record<
     SyntaxThemeId,
-    { bg: string; keyword: string; ident: string; literal: string; punct: string } | null
+    { bg: string; keyword: string; ident: string; literal: string; punct: string }
   > = {
-    auto: null,
     github: { bg: "#ffffff", keyword: "#cf222e", ident: "#0550ae", literal: "#0a3069", punct: "#24292f" },
-    "one-dark": { bg: "#282c34", keyword: "#c678dd", ident: "#61afef", literal: "#98c379", punct: "#abb2bf" },
-    nord: { bg: "#2e3440", keyword: "#81a1c1", ident: "#88c0d0", literal: "#a3be8c", punct: "#d8dee9" },
-    "tokyo-night": { bg: "#1a1b26", keyword: "#bb9af7", ident: "#7aa2f7", literal: "#9ece6a", punct: "#c0caf5" },
+    catppuccin: { bg: "#1e1e2e", keyword: "#cba6f7", ident: "#89b4fa", literal: "#a6e3a1", punct: "#cdd6f4" },
     dracula: { bg: "#282a36", keyword: "#ff79c6", ident: "#8be9fd", literal: "#50fa7b", punct: "#f8f8f2" },
+    "tokyo-night": { bg: "#1a1b26", keyword: "#bb9af7", ident: "#7aa2f7", literal: "#9ece6a", punct: "#c0caf5" },
+    one: { bg: "#282c34", keyword: "#c678dd", ident: "#61afef", literal: "#98c379", punct: "#abb2bf" },
+    nord: { bg: "#2e3440", keyword: "#81a1c1", ident: "#88c0d0", literal: "#a3be8c", punct: "#d8dee9" },
+    gruvbox: { bg: "#282828", keyword: "#fb4934", ident: "#83a598", literal: "#b8bb26", punct: "#ebdbb2" },
     solarized: { bg: "#002b36", keyword: "#859900", ident: "#268bd2", literal: "#2aa198", punct: "#839496" },
   };
 
@@ -286,11 +312,13 @@ export function SettingsPage(): JSX.Element {
               value={locale().toLowerCase().startsWith("zh") ? "zh-CN" : "en"}
               accessibilityLabel={t("settingsGeneral.languageTitle")}
               items={[
+                { value: "system", title: t("settingsGeneral.languageSystem") },
                 { value: "zh-CN", title: t("gallery.controls.zhCN") },
                 { value: "en", title: t("gallery.controls.en") },
               ]}
               onChange={({ value }) => {
                 if (value === "zh-CN" || value === "en") setLocale(value);
+                else if (value === "system") setLocale("en");
               }}
             />
           }
@@ -317,20 +345,27 @@ export function SettingsPage(): JSX.Element {
             <Switch
               checked={pluginAutoRun()}
               accessibilityLabel={t("settingsGeneral.pluginsAutoRunTitle")}
-              onChange={({ checked }) => pluginAutoRun.set(checked)}
+              onChange={({ checked }) => {
+                if (checked) {
+                  void AlertDialog.show({
+                    title: t("settingsGeneral.pluginsAutoRunTitle"),
+                    description: t("settingsGeneral.pluginsAutoRunDesc"),
+                    actions: [
+                      { id: "cancel", label: t("ui.dismiss"), role: "cancel" },
+                      { id: "confirm", label: t("settingsGeneral.pluginsAutoRunTitle"), role: "destructive" },
+                    ],
+                  }).then((choice) => {
+                    if (choice.action === "confirm") {
+                      pluginAutoRun.set(true);
+                      void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "true").catch(() => {});
+                    }
+                  });
+                  return;
+                }
+                pluginAutoRun.set(false);
+                void Storage.setItem("lyrel.plugins.bypassPrompts.v1", "false").catch(() => {});
+              }}
             />
-          }
-        />
-      </SettingsGroupCard>
-
-      <SettingsGroupCard title={t("settingsGeneral.integrationsGroup")}>
-        <SettingsRowItem
-          title={t("settingsGeneral.cliTitle")}
-          description={t("settingsGeneral.cliDesc")}
-          control={
-            <StatusPill size="sm" tone="success" dot>
-              {t("settingsGeneral.cliReady")}
-            </StatusPill>
           }
         />
       </SettingsGroupCard>
@@ -476,15 +511,15 @@ export function SettingsPage(): JSX.Element {
                 onChange={({ value }) => {
                   uiFontDraft.set(value);
                   const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 11 && n <= 22) {
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 21) {
                     setUiFontSize(n);
                   }
                 }}
                 onBlur={() =>
-                  commitFontDraft(uiFontDraft, 11, 22, uiFontSize, setUiFontSize)
+                  commitFontDraft(uiFontDraft, 10, 21, uiFontSize, setUiFontSize)
                 }
                 onSubmit={() =>
-                  commitFontDraft(uiFontDraft, 11, 22, uiFontSize, setUiFontSize)
+                  commitFontDraft(uiFontDraft, 10, 21, uiFontSize, setUiFontSize)
                 }
               />
               <Text class="text-xs text-muted-foreground">px</Text>
@@ -505,15 +540,15 @@ export function SettingsPage(): JSX.Element {
                 onChange={({ value }) => {
                   contentFontDraft.set(value);
                   const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 12 && n <= 24) {
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 21) {
                     setContentFontSize(n);
                   }
                 }}
                 onBlur={() =>
                   commitFontDraft(
                     contentFontDraft,
-                    12,
-                    24,
+                    10,
+                    21,
                     contentFontSize,
                     setContentFontSize,
                   )
@@ -521,8 +556,8 @@ export function SettingsPage(): JSX.Element {
                 onSubmit={() =>
                   commitFontDraft(
                     contentFontDraft,
-                    12,
-                    24,
+                    10,
+                    21,
                     contentFontSize,
                     setContentFontSize,
                   )
@@ -578,15 +613,15 @@ export function SettingsPage(): JSX.Element {
                 onChange={({ value }) => {
                   codeFontDraft.set(value);
                   const n = Number(value.trim());
-                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 10 && n <= 20) {
+                  if (value.trim().length > 0 && Number.isFinite(n) && n >= 9 && n <= 22) {
                     setCodeFontSize(n);
                   }
                 }}
                 onBlur={() =>
                   commitFontDraft(
                     codeFontDraft,
-                    10,
-                    20,
+                    9,
+                    22,
                     codeFontSize,
                     setCodeFontSize,
                   )
@@ -594,8 +629,8 @@ export function SettingsPage(): JSX.Element {
                 onSubmit={() =>
                   commitFontDraft(
                     codeFontDraft,
-                    10,
-                    20,
+                    9,
+                    22,
                     codeFontSize,
                     setCodeFontSize,
                   )
@@ -765,21 +800,20 @@ export function SettingsPage(): JSX.Element {
           title={t("appearance.contentWidthTitle")}
           description={t("appearance.contentWidthDesc")}
           control={
-            <View class="flex-row items-center gap-1">
-              {(["default", "wide", "full"] as ContentWidthPreset[]).map((preset) => (
-                <Button
-                  testID={`settings-width-${preset}`}
-                  variant={contentWidthPreset() === preset ? "secondary" : "ghost"}
-                  size="sm"
-                  selected={contentWidthPreset() === preset}
-                  onPress={() => setContentWidthPreset(preset)}
-                >
-                  {t(
-                    `appearance.width.${preset}` as Parameters<typeof t>[0],
-                  )}
-                </Button>
-              ))}
-            </View>
+            <SegmentedControl
+              testID="settings-content-width-segmented"
+              size="sm"
+              value={contentWidthPreset()}
+              items={(["default", "wide", "full"] as ContentWidthPreset[]).map((preset) => ({
+                value: preset,
+                label: t(`appearance.width.${preset}` as Parameters<typeof t>[0]),
+              }))}
+              onChange={({ value }) => {
+                if (value === "default" || value === "wide" || value === "full") {
+                  setContentWidthPreset(value);
+                }
+              }}
+            />
           }
         />
       </SettingsGroupCard>
@@ -901,7 +935,6 @@ export function SettingsPage(): JSX.Element {
       </SettingsGroupCard>
 
       <ConnectedHostsPanel hostId={activeHostId()} />
-      <HubAndTriggersPanel hostId={activeHostId()} />
     </View>
   );
 
@@ -1001,11 +1034,161 @@ export function SettingsPage(): JSX.Element {
             );
           }}
         </SettingsGroupCard>
-
-        <BrowserDataSettingsSection />
       </View>
     );
   };
+
+  const renderChatAndPanesSection = (): JSX.Element => (
+    <View class="gap-6">
+      <SettingsGroupCard title={t("settingsChat.sendingHeading")}>
+        <SettingsRowItem
+          title={t("settingsChat.sendShortcutTitle")}
+          description={t("settingsChat.sendShortcutDesc")}
+          divider
+          control={
+            <SegmentedControl
+              testID="settings-send-shortcut-segmented"
+              size="sm"
+              value={sendShortcut()}
+              items={[
+                { value: "enter", label: "Enter" },
+                { value: "mod-enter", label: "Mod+Enter" },
+              ]}
+              onChange={({ value }) => {
+                if (value === "enter" || value === "mod-enter") {
+                  setSendShortcut(value as SendShortcut);
+                }
+              }}
+            />
+          }
+        />
+        <SettingsRowItem
+          title={t("settingsChat.defaultSendBehaviorTitle")}
+          description={t("settingsChat.defaultSendBehaviorDesc")}
+          control={
+            <Select
+              testID="settings-default-send-behavior"
+              size="sm"
+              presentation="auto"
+              value={defaultSendBehavior()}
+              accessibilityLabel={t("settingsChat.defaultSendBehaviorTitle")}
+              items={[
+                { value: "queue", title: t("settingsChat.behaviorQueue") },
+                { value: "steer", title: t("settingsChat.behaviorSteer") },
+                { value: "interrupt", title: t("settingsChat.behaviorInterrupt") },
+              ]}
+              onChange={({ value }) => {
+                if (value === "queue" || value === "steer" || value === "interrupt") {
+                  setDefaultSendBehavior(value as SendBehavior);
+                }
+              }}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      <SettingsGroupCard title={t("settingsChat.chatHeading")}>
+        <SettingsRowItem
+          title={t("settingsChat.autoExpandReasoningTitle")}
+          description={t("settingsChat.autoExpandReasoningDesc")}
+          divider
+          control={
+            <Switch
+              testID="settings-auto-expand-reasoning"
+              checked={autoExpandReasoning()}
+              accessibilityLabel={t("settingsChat.autoExpandReasoningTitle")}
+              onChange={({ checked }) => setAutoExpandReasoning(checked)}
+            />
+          }
+        />
+        <SettingsRowItem
+          title={t("settingsChat.chatDisplayTitle")}
+          description={t("settingsChat.chatDisplayDesc")}
+          divider
+          control={
+            <Select
+              testID="settings-chat-display"
+              size="sm"
+              presentation="auto"
+              value={chatDisplay()}
+              accessibilityLabel={t("settingsChat.chatDisplayTitle")}
+              items={[
+                { value: "full", title: t("settingsChat.displayFull") },
+                { value: "collapseToolCalls", title: t("settingsChat.displayCollapseToolCalls") },
+                { value: "collapseTurns", title: t("settingsChat.displayCollapseTurns") },
+              ]}
+              onChange={({ value }) => {
+                if (
+                  value === "full" ||
+                  value === "collapseToolCalls" ||
+                  value === "collapseTurns"
+                ) {
+                  setChatDisplay(value as ChatDisplayMode);
+                }
+              }}
+            />
+          }
+        />
+        <SettingsRowItem
+          title={t("settingsChat.chatOutlineTitle")}
+          description={t("settingsChat.chatOutlineDesc")}
+          control={
+            <Switch
+              testID="settings-chat-outline"
+              checked={chatOutlineEnabled()}
+              accessibilityLabel={t("settingsChat.chatOutlineTitle")}
+              onChange={({ checked }) => setChatOutlineEnabled(checked)}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      <SettingsGroupCard title={t("settingsChat.editingHeading")}>
+        <SettingsRowItem
+          title={t("settingsChat.vimKeybindingsTitle")}
+          description={t("settingsChat.vimKeybindingsDesc")}
+          control={
+            <Switch
+              testID="settings-vim-keybindings"
+              checked={vimKeybindings()}
+              accessibilityLabel={t("settingsChat.vimKeybindingsTitle")}
+              onChange={({ checked }) => setVimKeybindings(checked)}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      <SettingsGroupCard title={t("settingsChat.terminalHeading")}>
+        <SettingsRowItem
+          title={t("settingsChat.scrollbackTitle")}
+          description={t("settingsChat.scrollbackDesc")}
+          control={
+            <Input
+              testID="settings-terminal-scrollback"
+              size="sm"
+              class="w-24"
+              value={scrollbackDraft()}
+              accessibilityLabel={t("settingsChat.scrollbackTitle")}
+              onChange={({ value }) => {
+                scrollbackDraft.set(value);
+                const n = Number(value.trim());
+                if (value.trim().length > 0 && Number.isFinite(n) && n >= 0) {
+                  setTerminalScrollback(n);
+                }
+              }}
+              onBlur={() => {
+                const n = Number(scrollbackDraft().trim());
+                if (Number.isFinite(n)) setTerminalScrollback(n);
+                scrollbackDraft.set(String(terminalScrollback()));
+              }}
+            />
+          }
+        />
+      </SettingsGroupCard>
+
+      <BrowserDataSettingsSection />
+    </View>
+  );
 
   const renderSectionContent = (sec: SettingsSectionId): JSX.Element => {
     switch (sec) {
@@ -1018,61 +1201,13 @@ export function SettingsPage(): JSX.Element {
       case "sidebar":
         return renderSidebarPrefsSection();
       case "chat":
-        return (
-          <SettingsGroupCard title={t("settingsNav.chatAndPanes")}>
-            <SettingsRowItem
-              title={t("appearance.contentWidthTitle")}
-              description={t("appearance.contentWidthDesc")}
-              control={
-                <View class="flex-row items-center gap-1">
-                  {(["default", "wide", "full"] as ContentWidthPreset[]).map(
-                    (preset) => (
-                      <Button
-                        variant={
-                          contentWidthPreset() === preset ? "secondary" : "ghost"
-                        }
-                        size="sm"
-                        onPress={() => setContentWidthPreset(preset)}
-                      >
-                        {t(
-                          `appearance.width.${preset}` as Parameters<typeof t>[0],
-                        )}
-                      </Button>
-                    ),
-                  )}
-                </View>
-              }
-            />
-          </SettingsGroupCard>
-        );
+        return renderChatAndPanesSection();
       case "shortcuts":
         return renderShortcutsSection();
       case "notifications":
         return <NotificationsSettingsSection />;
       case "about":
-        return (
-          <View class="gap-6">
-            <AboutSettingsSection />
-            <SettingsGroupCard title={t("shell.settings.galleryHeading")}>
-              <SettingsRowItem
-                title={t("shell.settings.openGallery")}
-                description={t("shell.settings.galleryDesc")}
-                control={
-                  <Button
-                    testID="settings-open-gallery-btn"
-                    variant="outline"
-                    size="sm"
-                    onPress={() =>
-                      void commandBus.execute(COMMAND_IDS.navGallery, "button")
-                    }
-                  >
-                    {t("shell.settings.openGallery")}
-                  </Button>
-                }
-              />
-            </SettingsGroupCard>
-          </View>
-        );
+        return <AboutSettingsSection />;
       case "providers":
         return <ProvidersSettingsSection hostId={activeHostId()} />;
       case "projects":
@@ -1109,22 +1244,46 @@ export function SettingsPage(): JSX.Element {
         );
       case "workspaces":
         return (
-          <SettingsGroupCard title={t("settingsNav.workspaces")}>
-            <SettingsRowItem
-              title={t("shell.archive.dialogTitle")}
-              description={t("shell.archive.dialogDesc")}
-              control={
-                <Button
-                  testID="settings-open-archived-btn"
-                  variant="outline"
-                  size="sm"
-                  onPress={() => archivedOpen.set(true)}
-                >
-                  {t("shell.archive.buttonLabel")}
-                </Button>
-              }
-            />
-          </SettingsGroupCard>
+          <View class="gap-6">
+            <SettingsGroupCard title={t("settingsWorkspaces.automationHeading")}>
+              <SettingsRowItem
+                title={t("settingsWorkspaces.archiveMergedTitle")}
+                description={t("settingsWorkspaces.archiveMergedDesc")}
+                control={
+                  <Switch
+                    testID="settings-archive-merged-switch"
+                    checked={false}
+                    disabled={!activeHostId()}
+                    accessibilityLabel={t("settingsWorkspaces.archiveMergedTitle")}
+                    onChange={({ checked }) => {
+                      const hid = activeHostId();
+                      if (!hid) return;
+                      const api = HostRuntime.getApi(hid);
+                      void api
+                        .setDaemonConfig({ workspaces: { archiveMergedPrs: checked } })
+                        .finally(() => api.dispose());
+                    }}
+                  />
+                }
+              />
+            </SettingsGroupCard>
+            <SettingsGroupCard title={t("settingsNav.workspaces")}>
+              <SettingsRowItem
+                title={t("shell.archive.dialogTitle")}
+                description={t("shell.archive.dialogDesc")}
+                control={
+                  <Button
+                    testID="settings-open-archived-btn"
+                    variant="outline"
+                    size="sm"
+                    onPress={() => archivedOpen.set(true)}
+                  >
+                    {t("shell.archive.buttonLabel")}
+                  </Button>
+                }
+              />
+            </SettingsGroupCard>
+          </View>
         );
       case "speech":
         return <SpeechSettingsSection hostId={activeHostId()} />;
@@ -1152,8 +1311,10 @@ export function SettingsPage(): JSX.Element {
       testID="settings-page"
       class="min-h-0 flex-1 flex-row bg-background text-foreground"
     >
-      {/* Left Settings Navigation Sidebar (matches Paseo 04-settings.png) */}
-      <View class="min-h-0 w-72 shrink-0 border-r border-sidebar-border bg-sidebar">
+      {/* Left Settings Navigation Sidebar (matches Paseo 04-settings.png, 320px width) */}
+      {() =>
+        responsive().showNavigation ? (
+          <View class="min-h-0 w-80 shrink-0 border-r border-sidebar-border bg-sidebar">
         <WindowDragBar
           safeLeft
           class="border-b border-sidebar-border/60 px-2.5"
@@ -1221,6 +1382,7 @@ export function SettingsPage(): JSX.Element {
               const all = hostsMirror();
               const cur = resolvedHost();
               if (all.length === 0) return null;
+              const isConn = cur?.state === "connected";
               return (
                 <View class="px-1 pb-1">
                   <Select
@@ -1229,7 +1391,14 @@ export function SettingsPage(): JSX.Element {
                     size="sm"
                     presentation="auto"
                     leadingIcon={
-                      <Icon name="laptop" size="sm" tone="muted-foreground" />
+                      <View class="flex-row items-center gap-1">
+                        <Icon name="laptop" size="sm" tone="muted-foreground" />
+                        <View
+                          class={`size-1.5 rounded-full ${
+                            isConn ? "bg-status-dot-success" : "bg-foreground-extra-muted"
+                          }`}
+                        />
+                      </View>
                     }
                     value={cur?.hostId ?? null}
                     accessibilityLabel={t("settingsNav.switchHost")}
@@ -1280,9 +1449,13 @@ export function SettingsPage(): JSX.Element {
           </View>
         </Scroll>
       </View>
+        ) : null
+      }
 
       {/* Right Scrollable Settings Content Pane (centered column matching Paseo 04-settings.png) */}
-      <View class="min-h-0 flex-1 bg-background">
+      {() =>
+        responsive().showDetail ? (
+          <View class="min-h-0 flex-1 bg-background">
         {() => responsive().showBack ? (
           <View class="border-b border-border px-3 py-2">
             <Button
@@ -1312,6 +1485,8 @@ export function SettingsPage(): JSX.Element {
           </View>
         </Scroll>
       </View>
+        ) : null
+      }
 
       <ArchivedWorkspacesDialog
         open={archivedOpen()}

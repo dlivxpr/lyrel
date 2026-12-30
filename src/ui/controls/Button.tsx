@@ -38,6 +38,8 @@ export interface ButtonProps {
   hasPopup?: boolean;
   /** Optional reduced-motion override for previews. */
   reducedMotion?: boolean;
+  /** Optional trailing slot (e.g. shortcut keycap or chevron). */
+  trailing?: JSX.Element;
   /** Accessible name when children do not provide text. */
   accessibilityLabel?: string;
   /** Optional assistive hint describing the action result. */
@@ -64,45 +66,49 @@ export interface ButtonProps {
 
 function resolveVariantClass(variant: ButtonVariant, selected: boolean): string {
   if (variant === "primary") {
-    return "border border-primary bg-primary hover:opacity-90 active:opacity-85";
+    return "border border-brand-accent bg-brand-accent hover:opacity-90 active:opacity-85";
   }
   if (variant === "destructive") {
     return "border border-destructive bg-destructive hover:opacity-90 active:opacity-85";
   }
   if (variant === "secondary") {
     return selected
-      ? "border border-primary bg-primary hover:opacity-90 active:opacity-85"
-      : "border border-border bg-secondary hover:bg-accent active:bg-muted";
+      ? "border border-brand-accent bg-brand-accent hover:opacity-90 active:opacity-85"
+      : "border border-surface-3 bg-surface-3 hover:opacity-90 active:opacity-80";
   }
   if (variant === "outline") {
     return selected
-      ? "border border-primary bg-accent hover:bg-accent/80 active:bg-muted"
-      : "border border-input bg-transparent hover:bg-accent active:bg-muted";
+      ? "border border-brand-accent bg-surface-hover hover:bg-surface-selected active:opacity-85"
+      : "border border-border-accent bg-transparent hover:bg-surface-hover active:bg-surface-selected";
   }
   return selected
-    ? "border border-transparent bg-accent hover:bg-accent/80 active:bg-muted"
-    : "border border-transparent bg-transparent hover:bg-accent active:bg-muted";
+    ? "border border-transparent bg-surface-selected hover:bg-surface-hover active:opacity-85"
+    : "border border-transparent bg-transparent hover:bg-surface-hover active:bg-surface-selected";
 }
 
 function resolveTextClass(variant: ButtonVariant, selected: boolean, size: ControlSize): string {
   const sizeClass = controlTextSizeClass(size);
   if (variant === "primary" || variant === "destructive") {
-    return `${sizeClass} font-medium text-primary-foreground`;
+    return `${sizeClass} font-medium text-brand-accent-foreground`;
   }
   if (variant === "secondary" && selected) {
-    return `${sizeClass} font-medium text-primary-foreground`;
+    return `${sizeClass} font-medium text-brand-accent-foreground`;
   }
   if (variant === "secondary") {
-    return `${sizeClass} font-medium text-secondary-foreground`;
+    return `${sizeClass} font-medium text-foreground`;
+  }
+  if (variant === "ghost" && !selected) {
+    return `${sizeClass} font-medium text-muted-foreground hover:text-foreground`;
   }
   return `${sizeClass} font-medium text-foreground`;
 }
 
 /** Resolve semantic icon tone matching [`Button`] variant and selection state. */
 export function resolveButtonIconTone(variant: ButtonVariant, selected: boolean): IconTone {
-  if (variant === "primary" || variant === "destructive") return "primary-foreground";
-  if (variant === "secondary" && selected) return "primary-foreground";
-  if (variant === "secondary") return "secondary-foreground";
+  if (variant === "primary" || variant === "destructive") return "brand-accent-foreground";
+  if (variant === "secondary" && selected) return "brand-accent-foreground";
+  if (variant === "secondary") return "foreground";
+  if (variant === "ghost" && !selected) return "muted-foreground";
   return "foreground";
 }
 
@@ -120,7 +126,7 @@ export function Button(props: ButtonProps): JSX.Element {
   const size = () => props.size ?? "md";
   const isDisabled = () => Boolean(props.disabled || props.loading);
   const reduced = () => effectiveReducedMotion(props.reducedMotion);
-  const gapClass = () => (size() === "sm" ? "gap-1" : "gap-1.5");
+  const gapClass = () => (size() === "sm" ? "gap-1.5" : "gap-2");
   const baseClass = () =>
     `flex-row items-center justify-center rounded-full focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 ${controlPaddingXClass(size())} ${gapClass()} ${resolveVariantClass(variant(), Boolean(props.selected))} ${props.class ?? ""}`;
 
@@ -165,6 +171,7 @@ export function Button(props: ButtonProps): JSX.Element {
           child
         );
       }}
+      {() => (props.trailing ? props.trailing : null)}
     </BaseButton>
   );
 }

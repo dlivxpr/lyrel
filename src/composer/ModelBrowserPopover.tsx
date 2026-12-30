@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { navigate } from "../router";
 import {
@@ -36,6 +36,8 @@ export interface ModelBrowserPopoverProps {
   onOpenProfilesDialog?: () => void;
   /** Optional notice callback when a profile is applied. */
   onNotice?: (message: string) => void;
+  /** Optional registration hook returning a disposer so `Mod+/` can toggle this popover. */
+  registerToggle?: (toggle: () => void) => () => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -110,6 +112,12 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
     }
   };
 
+  const unregisterToggle = props.registerToggle?.(() => {
+    if (props.disabled) return;
+    handleOpenChange(!open());
+  });
+  cleanup(() => unregisterToggle?.());
+
   const selectModel = (providerId: string, modelId: string) => {
     const cats = props.catalogs;
     let next = props.selection;
@@ -156,8 +164,8 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
     >
       <View
         testID="model-browser-pane"
-        style={{ width: 520 }}
-        class="gap-0 overflow-hidden rounded-lg bg-popover"
+        style={{ width: visibleCatalogs().length <= 1 ? 360 : 560 }}
+        class="gap-0 overflow-hidden rounded-lg border border-border-accent bg-surface-1"
       >
         {/* Top search input matching Paseo */}
         <View class="flex-row items-center gap-2 border-b border-border px-3 py-2">
@@ -167,8 +175,8 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
               testID="model-browser-search-input"
               size="sm"
               value={query()}
-              placeholder="搜索模型..."
-              accessibilityLabel="搜索模型"
+              placeholder={t("composerDeep.controlsModelSearchPlaceholder")}
+              accessibilityLabel={t("composerDeep.controlsModelSearchPlaceholder")}
               class="border-0 bg-transparent px-0 py-0 text-xs"
               onChange={({ value }) => query.set(value)}
             />
@@ -227,7 +235,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                 <View class="gap-1">
                   {matchedProfiles.length === 0 && matchedModels.length === 0 ? (
                     <Text class="py-6 text-center text-xs text-muted-foreground">
-                      未找到匹配的模型
+                      {t("composerDeep.controlsNoModels")}
                     </Text>
                   ) : null}
                   {matchedProfiles.map((p) => (
@@ -342,7 +350,9 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                               {formatProviderLabel(c)}
                             </Text>
                           </View>
-                          {!c.available ? (
+                          {!c.available && c.error ? (
+                            <Icon name="triangle-alert" size="xs" tone="warning" />
+                          ) : !c.available ? (
                             <View class="size-1.5 rounded-full bg-muted-foreground/40" />
                           ) : null}
                         </View>
@@ -380,7 +390,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                       <View class="gap-0.5">
                         {profiles().length === 0 ? (
                           <Text class="px-2 py-4 text-xs text-muted-foreground">
-                            暂无配置文件，点击右上角铅笔图标创建。
+                            {t("composerDeep.controlsNoProfilesHint")}
                           </Text>
                         ) : (
                           profiles().map((p) => (
@@ -429,7 +439,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                         {activeCat.models.length === 0 ? (
                           <Text class="px-2 py-4 text-xs text-muted-foreground">
                             {activeCat.available
-                              ? "该提供方暂无可用模型"
+                              ? t("composerDeep.controlsProviderNoModels")
                               : activeCat.error ?? t("composerDeep.controlsUnavailableBadge")}
                           </Text>
                         ) : (
@@ -470,7 +480,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                                   icon="layers"
                                   size="sm"
                                   variant="ghost"
-                                  accessibilityLabel="从此模型创建配置文件"
+                                  accessibilityLabel={t("composerDeep.controlsCreateProfileFromModel")}
                                   onPress={() => {
                                     agentProfileStore.create({
                                       name: m.label,
@@ -481,7 +491,7 @@ export function ModelBrowserPopover(props: ModelBrowserPopoverProps): JSX.Elemen
                                     });
                                     profiles.set(agentProfileStore.list());
                                     void agentProfileStore.persistToStorage();
-                                    props.onNotice?.(`Saved profile: ${m.label}`);
+                                    props.onNotice?.(t("composerDeep.controlsProfileSaved", { name: m.label }));
                                   }}
                                 />
                               </View>

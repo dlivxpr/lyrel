@@ -28,6 +28,7 @@ export {
 } from "./LabelChip";
 export { ListItem, type ListItemProps } from "./ListItem";
 export { Separator, type SeparatorOrientation, type SeparatorProps } from "./Separator";
+export { Shortcut, type ShortcutProps, type ShortcutTone } from "./Shortcut";
 export { Skeleton, type SkeletonProps, type SkeletonShape } from "./Skeleton";
 export { Spinner, type SpinnerProps } from "./Spinner";
 export {

@@ -1,9 +1,13 @@
 export {
+  formatElapsedDuration,
+  LiveElapsed,
   RunningIndicator,
   StatusRing,
   StreamingCaret,
+  SyncedLoader,
   ToolShimmer,
   type IndicatorBaseProps,
+  type LiveElapsedProps,
   type RunningIndicatorProps,
   type StatusRingProps,
   type ToolShimmerProps,

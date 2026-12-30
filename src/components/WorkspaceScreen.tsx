@@ -12,7 +12,7 @@ import {
 } from "nsh";
 import { t } from "nsh/i18n";
 import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
-import { HostRuntime, type HostApi, type TerminalProfileDto } from "lyrel-native";
+import { HostRuntime, type DiffEntryDto, type HostApi, type TerminalProfileDto } from "lyrel-native";
 import { COMMAND_IDS, commandBus } from "../actions";
 import { openImportSessionSheet } from "./AppShell";
 import type { RichComposerHandle } from "../composer/RichComposer";
@@ -27,11 +27,15 @@ import {
 } from "../automation/workflows";
 import { BrowserTabPane, isRemoteHostUrl } from "../browser";
 import {
+  generateIdempotencyKey,
   parseProviderSnapshots,
   resolveAvailableModels,
+  RichComposer,
+  toDaemonAttachments,
+  type DraftOptionSelection,
   type SubagentTrackItem,
 } from "../composer";
-import { DiffReviewPanel } from "../diff";
+import { DiffReviewPanel, type LoadedDiffEntryResult, type PackagedReviewBundle } from "../diff";
 import {
   BranchSwitcher,
   EditorPanel,
@@ -76,6 +80,7 @@ import { TerminalPane } from "./TerminalPane";
 
 export type WorkspaceTabKind =
   | "agent"
+  | "draft"
   | "terminal"
   | "browser"
   | "editor"
@@ -96,6 +101,16 @@ export type WorkspaceTabItem =
     readonly providerId?: string;
     readonly modelId?: string;
     readonly thinkingId?: string;
+  }
+  | {
+    readonly id: string;
+    readonly kind: "draft";
+    readonly title: string;
+    readonly providerId?: string;
+    readonly modelId?: string;
+    readonly modeId?: string | null;
+    readonly thinkingId?: string | null;
+    readonly providerOptions?: Record<string, unknown>;
   }
   | {
     readonly id: string;
@@ -548,7 +563,6 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     untracked(() => setActiveWorkspaceSideDock(key));
   });
   const loadingAgents = signal(false);
-  const creatingTab = signal(false);
   const activeCompareKey = signal<string | undefined>(undefined);
   const terminalProfiles = signal<TerminalProfileDto[]>([]);
   const composers = signal<ReadonlyMap<string, RichComposerHandle>>(new Map());
@@ -558,6 +572,7 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   let hydratedKey = "";
   let dockRef: DockAreaRef | null = null;
   let nextTerminalSeq = 0;
+  let nextDraftSeq = 0;
 
   const buildSingleGroupLayout = (tabs: WorkspaceTabItem[], activeId: string): DockAreaLayout => {
     const idx = Math.max(0, tabs.findIndex((item) => item.id === activeId));
@@ -714,70 +729,97 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
     return isRemoteHostUrl(host.url);
   };
 
-  const createNewAgentTab = async (preferredProvider?: string) => {
-    if (creatingTab()) return;
-    creatingTab.set(true);
+  const replacePanelIdInDockTree = (node: DockNode, fromId: string, toId: string): DockNode => {
+    if (node.type === "tabs") {
+      const idx = node.panels.indexOf(fromId);
+      if (idx < 0) return node;
+      const panels = node.panels.map((p) => (p === fromId ? toId : p));
+      return { ...node, panels, activeIndex: idx };
+    }
+    return {
+      ...node,
+      children: node.children.map((c) => replacePanelIdInDockTree(c, fromId, toId)),
+    };
+  };
+
+  const replaceTabInPlace = (oldTabId: string, nextTab: WorkspaceTabItem) => {
+    const key = wsKey();
+    batch(() => {
+      tabsByWorkspace.update((prev) => {
+        const list = prev[key] ?? [];
+        const found = list.some((item) => item.id === oldTabId);
+        return {
+          ...prev,
+          [key]: found
+            ? list.map((item) => (item.id === oldTabId ? nextTab : item))
+            : [...list, nextTab],
+        };
+      });
+      activeTabByWorkspace.update((prev) => ({ ...prev, [key]: nextTab.id }));
+      dockLayoutByWorkspace.update((prev) => {
+        const cur = prev[key];
+        if (!cur?.center) {
+          return {
+            ...prev,
+            [key]: reconcileDockLayout(
+              cur,
+              (tabsByWorkspace()[key] ?? [nextTab]).map((i) => i.id),
+              nextTab.id,
+            ),
+          };
+        }
+        return {
+          ...prev,
+          [key]: { ...cur, center: replacePanelIdInDockTree(cur.center, oldTabId, nextTab.id) },
+        };
+      });
+    });
+  };
+
+  const openDraftAgentTab = (initial?: {
+    providerId?: string;
+    modelId?: string;
+    modeId?: string | null;
+    thinkingId?: string | null;
+    providerOptions?: Record<string, unknown>;
+  }) => {
+    const id = `draft:${Date.now()}:${++nextDraftSeq}`;
+    pushOrFocusTab({
+      id,
+      kind: "draft",
+      title: t("workspaceHeader.newAgentDraftTitle"),
+      providerId: initial?.providerId,
+      modelId: initial?.modelId,
+      modeId: initial?.modeId ?? null,
+      thinkingId: initial?.thinkingId ?? null,
+      providerOptions: initial?.providerOptions,
+    });
+  };
+
+  const archiveAgentById = async (agentId: string): Promise<boolean> => {
     let api: HostApi | null = null;
     try {
       api = HostRuntime.getApi(props.workspace.hostId);
-      let provider = preferredProvider ?? "pi";
-      let model: string | undefined;
-      let thinking: string | undefined;
-
-      try {
-        const snapRaw = await api.getProvidersSnapshot(null, null, null);
-        const cats = parseProviderSnapshots(snapRaw);
-        const targetCat =
-          cats.find((c) => c.provider === provider && c.available) ??
-          cats.find((c) => c.provider === "pi" && c.available) ??
-          cats.find((c) => c.provider !== "mock" && c.available) ??
-          cats.find((c) => c.available);
-        if (targetCat) {
-          provider = targetCat.provider;
-          const models = resolveAvailableModels(cats, provider);
-          const flashModel =
-            provider === "pi"
-              ? models.find((m) => m.id.toLowerCase().includes("k3.2-flash"))
-              : undefined;
-          const chosen =
-            flashModel ?? models.find((m) => m.isDefault) ?? models[0];
-          model = chosen?.id;
-          thinking = chosen?.defaultThinkingOptionId ?? undefined;
-        }
-      } catch {
-        // Fallback to provider defaults.
-      }
-
-      const title = props.workspace.title ?? props.workspace.displayName;
-      const resp = (await api.createAgent({
-        provider,
-        model,
-        thinking,
-        cwd: props.workspace.cwd,
-        workspaceId: props.workspace.workspaceId,
-        title,
-      })) as { payload?: { agent?: { id?: string; title?: string; provider?: string } } };
-
-      const agentId = resp?.payload?.agent?.id;
-      if (!agentId) {
-        throw new Error("Failed to create agent session");
-      }
-
-      pushOrFocusTab({
-        id: `agent:${agentId}`,
-        kind: "agent",
-        title: resp?.payload?.agent?.title ?? title,
-        providerId: resp?.payload?.agent?.provider ?? provider,
-        modelId: model,
-        thinkingId: thinking,
-        agentId,
-      });
+      await api.rawRpc(
+        { type: "archive_agent_request", agentId },
+        false,
+        10_000,
+      );
+      return true;
     } catch (err) {
+      const msg = String(err).toLowerCase();
+      if (msg.includes("already archived") || msg.includes("not found")) {
+        return true;
+      }
       setShellStatusBanner(String(err));
+      return false;
     } finally {
       api?.dispose();
-      creatingTab.set(false);
     }
+  };
+
+  const createNewAgentTab = async (preferredProvider?: string) => {
+    openDraftAgentTab(preferredProvider ? { providerId: preferredProvider } : undefined);
   };
 
   const openTerminalTab = (
@@ -859,6 +901,66 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         item.kind === "agent" && item.agentId.length > 0,
     );
     return firstAgent?.agentId;
+  };
+
+  const reviewAgentTargets = () =>
+    currentTabs()
+      .filter((item): item is Extract<WorkspaceTabItem, { kind: "agent" }> => item.kind === "agent" && item.agentId.length > 0)
+      .map((item) => ({ value: item.agentId, title: item.title }));
+
+  const handleDirectSendReview = async (bundle: PackagedReviewBundle): Promise<void> => {
+    const agentId = targetReviewAgentId();
+    if (!agentId) {
+      setShellStatusBanner(t("workspaceHeader.noAgentPanel"));
+      return;
+    }
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(props.workspace.hostId);
+      await api.sendPrompt(agentId, {
+        text: bundle.markdown,
+        clientMessageId: generateIdempotencyKey(),
+        attachments: toDaemonAttachments([bundle.attachment]),
+      });
+      activeTabByWorkspace.update((prev) => ({ ...prev, [wsKey()]: `agent:${agentId}` }));
+      dockRef?.selectPanel(`agent:${agentId}`);
+    } catch (err) {
+      setShellStatusBanner(String(err));
+    } finally {
+      api?.dispose();
+    }
+  };
+
+  const handleLoadDiffEntryOnDemand = async (
+    entry: DiffEntryDto,
+  ): Promise<LoadedDiffEntryResult | null> => {
+    let api: HostApi | null = null;
+    try {
+      api = HostRuntime.getApi(props.workspace.hostId);
+      const override = getDiffCompareOverride(props.workspace.workspaceId);
+      const snap = await api.checkoutDiffGet(props.workspace.cwd, {
+        mode: override?.mode ?? "working_tree",
+      });
+      const body = snap.files.find((f) => f.path === entry.path);
+      if (body) return { body };
+      if (entry.content !== "binary") {
+        const read = await api.fileExplorerRead(
+          props.workspace.cwd,
+          entry.path,
+          false,
+          1024 * 1024,
+          null,
+        );
+        if (typeof read.content === "string") {
+          return { newValue: read.content, oldValue: "" };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      api?.dispose();
+    }
   };
 
   const openBrowserTab = (url?: string, profileId = "default") => {
@@ -1226,10 +1328,12 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
   });
 
   const renderTabIcon = (tab: WorkspaceTabItem): JSX.Element => {
-    if (tab.kind === "agent" && tab.providerId) {
+    if ((tab.kind === "agent" || tab.kind === "draft") && tab.providerId) {
       return <ProviderIcon provider={tab.providerId} size="sm" />;
     }
     switch (tab.kind) {
+      case "draft":
+        return <Icon name="square-pen" size="sm" tone="muted-foreground" />;
       case "terminal":
         return <Icon name="terminal" size="sm" tone="muted-foreground" />;
       case "browser":
@@ -1291,11 +1395,53 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             })()}
             onOpenChanges={() => openWorkspaceSidePaneTab("changes")}
             onForkAgent={handleForkAgent}
+            onArchiveAgent={async () => {
+              const ok = await archiveAgentById(tab.agentId);
+              if (ok) closeTab(tab.id);
+            }}
+            onReplaceWithDraft={async (sel) => {
+              await archiveAgentById(tab.agentId);
+              replaceTabInPlace(tab.id, {
+                id: `draft:${Date.now()}:${++nextDraftSeq}`,
+                kind: "draft",
+                title: t("workspaceHeader.newAgentDraftTitle"),
+                providerId: sel.provider || undefined,
+                modelId: sel.model ?? undefined,
+                modeId: sel.mode,
+                thinkingId: sel.thinking,
+                providerOptions: sel.options,
+              });
+            }}
             onOpenSubagentDesktop={(item) =>
               openSubagentTab(tab.agentId ?? "", item)
             }
             onWorkspaceLinkJump={(link) => {
               openEditorTab(link.path);
+            }}
+          />
+        );
+      case "draft":
+        return (
+          <DraftAgentPane
+            testID={`workspace-draft-pane-${tab.id}`}
+            workspace={ws}
+            draftId={tab.id}
+            initialProvider={tab.providerId}
+            initialModel={tab.modelId}
+            initialThinking={tab.thinkingId ?? undefined}
+            composerHandle={(handle) => queueMicrotask(() => {
+              if (!disposed) composers.update((previous) => new Map(previous).set(`${wsKey()}:${tab.id}`, handle));
+            })}
+            onAgentCreated={(created) => {
+              replaceTabInPlace(tab.id, {
+                id: `agent:${created.agentId}`,
+                kind: "agent",
+                title: created.title,
+                agentId: created.agentId,
+                providerId: created.providerId,
+                modelId: created.modelId,
+                thinkingId: created.thinkingId,
+              });
             }}
           />
         );
@@ -1358,6 +1504,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
             workspaceId={ws.workspaceId}
             agentOrDraftId={targetReviewAgentId()}
             snapshot={getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())}
+            reviewTargets={reviewAgentTargets()}
+            onDirectSendReview={handleDirectSendReview}
+            onLoadEntryOnDemand={(entry) => handleLoadDiffEntryOnDemand(entry)}
           />
         );
       case "branches":
@@ -1440,6 +1589,9 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
               workspaceId={ws.workspaceId}
               agentOrDraftId={targetReviewAgentId()}
               snapshot={getGitDiff(resolveServerId(), ws.cwd || ".", activeCompareKey())}
+              reviewTargets={reviewAgentTargets()}
+              onDirectSendReview={handleDirectSendReview}
+              onLoadEntryOnDemand={(entry) => handleLoadDiffEntryOnDemand(entry)}
             />
           </View>
           <View class="shrink-0 border-t border-border/70 bg-background">
@@ -2240,6 +2392,177 @@ export function WorkspaceScreen(props: WorkspaceScreenProps): JSX.Element {
         </View>
       </ResizablePanel>
     </ResizablePanelGroup>
+  );
+}
+
+function DraftAgentPane(props: {
+  workspace: DirectoryWorkspaceView;
+  draftId: string;
+  initialProvider?: string;
+  initialModel?: string;
+  initialThinking?: string;
+  composerHandle?: (handle: RichComposerHandle) => void;
+  onAgentCreated: (created: {
+    agentId: string;
+    title: string;
+    providerId: string;
+    modelId?: string;
+    thinkingId?: string;
+  }) => void;
+  testID?: string;
+}): JSX.Element {
+  const initialHost = HostRuntime.listHosts().find((h) => h.hostId === props.workspace.hostId);
+  const connected = signal(initialHost?.state === "connected");
+  const apiReady = signal(false);
+  let activeApi: HostApi | null = null;
+  let disposed = false;
+
+  effect(() => {
+    const hostId = props.workspace.hostId;
+    let stopEvents: (() => void) | null = null;
+    disposed = false;
+
+    try {
+      activeApi = HostRuntime.getApi(hostId);
+      apiReady.set(true);
+    } catch {
+      activeApi = null;
+      apiReady.set(false);
+    }
+
+    void HostRuntime.onEvent((evt) => {
+      if (evt.hostId !== hostId || disposed) return;
+      if (evt.kind === "connected" || evt.kind === "subscriptionsRestored") {
+        connected.set(true);
+      } else if (evt.kind === "disconnected") {
+        connected.set(false);
+      }
+    }).then((stop) => {
+      if (disposed) stop();
+      else stopEvents = stop;
+    });
+
+    cleanup(() => {
+      disposed = true;
+      stopEvents?.();
+      activeApi?.dispose();
+      activeApi = null;
+      apiReady.set(false);
+    });
+  });
+
+  const handleFirstSend = async (
+    text: string,
+    clientMessageId: string,
+    attachments: Array<Record<string, unknown>>,
+    selectedOpts: DraftOptionSelection,
+  ): Promise<unknown> => {
+    if (!activeApi) {
+      throw new Error(t("composer.disconnected"));
+    }
+    let provider = selectedOpts.provider || props.initialProvider || "pi";
+    let model = selectedOpts.model ?? props.initialModel;
+    let thinking = selectedOpts.thinking ?? props.initialThinking;
+
+    if (!selectedOpts.model) {
+      try {
+        const snapRaw = await activeApi.getProvidersSnapshot(props.workspace.cwd ?? null, null, null);
+        const cats = parseProviderSnapshots(snapRaw);
+        const targetCat =
+          cats.find((c) => c.provider === provider && c.available) ??
+          cats.find((c) => c.provider === "pi" && c.available) ??
+          cats.find((c) => c.provider !== "mock" && c.available) ??
+          cats.find((c) => c.available);
+        if (targetCat) {
+          provider = targetCat.provider;
+          const models = resolveAvailableModels(cats, provider);
+          const chosen = models.find((m) => m.isDefault) ?? models[0];
+          model = model ?? chosen?.id;
+          thinking = thinking ?? chosen?.defaultThinkingOptionId ?? undefined;
+        }
+      } catch {
+        // Fallback to provider defaults.
+      }
+    }
+
+    const title = props.workspace.title ?? props.workspace.displayName;
+    const resp = (await activeApi.createAgent({
+      provider,
+      model,
+      modelId: model,
+      mode: selectedOpts.mode,
+      modeId: selectedOpts.mode,
+      thinking,
+      thinkingOptionId: thinking,
+      options: selectedOpts.options,
+      providerOptions: selectedOpts.options,
+      cwd: props.workspace.cwd,
+      workspaceId: props.workspace.workspaceId,
+      title,
+    })) as { payload?: { agent?: { id?: string; title?: string; provider?: string } } };
+
+    const agentId = resp?.payload?.agent?.id;
+    if (!agentId) {
+      throw new Error("Failed to create agent session");
+    }
+
+    const sendResp = await activeApi.sendPrompt(agentId, {
+      text,
+      clientMessageId,
+      attachments,
+    });
+
+    props.onAgentCreated({
+      agentId,
+      title: resp?.payload?.agent?.title ?? title,
+      providerId: resp?.payload?.agent?.provider ?? provider,
+      modelId: model ?? undefined,
+      thinkingId: thinking ?? undefined,
+    });
+    return sendResp;
+  };
+
+  return (
+    <View testID={props.testID ?? "workspace-draft-pane"} class="min-h-0 flex-1 bg-background">
+      <View class="flex-1 items-center justify-center gap-3 px-6">
+        <Text class="text-sm font-medium text-foreground">
+          {props.workspace.title ?? props.workspace.displayName}
+        </Text>
+        <Text class="text-xs text-muted-foreground">
+          {props.workspace.cwd}
+        </Text>
+        <Button
+          testID="draft-agent-import-session-btn"
+          variant="outline"
+          size="sm"
+          class="rounded-full border-border-accent bg-surface-1 px-3.5"
+          onPress={() => openImportSessionSheet()}
+        >
+          <View class="flex-row items-center gap-1.5">
+            <Icon name="download" size="sm" tone="muted-foreground" />
+            <Text class="text-xs font-medium text-foreground">
+              {t("newWorkspace.importSession")}
+            </Text>
+          </View>
+        </Button>
+      </View>
+
+      <RichComposer
+        workspaceId={props.workspace.workspaceId}
+        draftId={props.draftId}
+        cwd={props.workspace.cwd}
+        getApi={() => activeApi}
+        apiReady={apiReady()}
+        connected={connected()}
+        isRunning={false}
+        initialProvider={props.initialProvider}
+        initialModel={props.initialModel}
+        initialThinking={props.initialThinking}
+        paseoCompact
+        onSend={handleFirstSend}
+        composerHandle={props.composerHandle}
+      />
+    </View>
   );
 }
 

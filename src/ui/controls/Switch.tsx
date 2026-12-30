@@ -56,15 +56,15 @@ export function Switch(props: SwitchProps): JSX.Element {
   const isMobile = () => currentDensity().family === "mobile";
   const trackClass = () =>
     isInvalid()
-      ? "shrink-0 justify-center rounded-full bg-input p-0.5 ring-2 ring-destructive checked:bg-primary hover:opacity-90 disabled:opacity-50"
-      : `shrink-0 justify-center rounded-full bg-input p-0.5 checked:bg-primary hover:opacity-90 disabled:opacity-50 ${isUnknown() ? "bg-muted" : ""}`;
+      ? "shrink-0 justify-center rounded-full bg-surface-3 p-0.5 ring-2 ring-destructive checked:bg-brand-accent hover:opacity-90 disabled:opacity-50"
+      : `shrink-0 justify-center rounded-full bg-surface-3 p-0.5 checked:bg-brand-accent hover:opacity-90 disabled:opacity-50 ${isUnknown() ? "bg-muted" : ""}`;
   const trackStyle = () => ({
     width: isMobile() ? 44 : 34,
     height: isMobile() ? 26 : 20,
   });
 
   const thumbClass = () =>
-    "h-4 w-4 rounded-full bg-background shadow-sm translate-x-0 checked:translate-x-4";
+    "h-4 w-4 rounded-full bg-white shadow-sm translate-x-0 checked:translate-x-3.5";
 
   const minHeight = () =>
     currentDensity().family === "mobile"

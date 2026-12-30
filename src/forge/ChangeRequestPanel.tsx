@@ -648,7 +648,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
       class={`flex-1 gap-3 p-3 ${props.class ?? ""}`}
     >
       {/* Header bar */}
-      <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-2 border border-border px-3 py-2">
+      <Surface variant="card" class="flex-row flex-wrap items-center justify-between gap-2 border border-border-accent bg-surface-1 px-3 py-2">
         <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
           <Icon name={activeView().iconName} size="sm" tone={activeView().iconTone} />
           <Text role="header" class="text-sm font-semibold text-foreground">
@@ -783,7 +783,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
 
             if (!st || !st.pullRequest) {
               return (
-                <Surface testID="forge-create-panel" variant="card" class="gap-3 border border-border p-4">
+                <Surface testID="forge-create-panel" variant="card" class="gap-3 border border-border-accent bg-surface-1 p-4">
                   <Empty
                     icon="git-branch"
                     title={t("forgePanel.panel.emptyTitle")}
@@ -861,7 +861,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
             return (
               <View class="gap-3">
                 {/* Summary Card */}
-                <Surface testID="forge-summary-card" variant="card" class="gap-2 border border-border p-3">
+                <Surface testID="forge-summary-card" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">
                   <View class="flex-row flex-wrap items-start justify-between gap-2">
                     <View class="min-w-0 flex-1 gap-1">
                       <View class="flex-row flex-wrap items-center gap-1.5">
@@ -916,7 +916,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
                 </Surface>
 
                 {/* Actions Bar */}
-                <Surface testID="forge-actions-card" variant="card" class="gap-2.5 border border-border p-3">
+                <Surface testID="forge-actions-card" variant="card" class="gap-2.5 border border-border-accent bg-surface-1 p-3">
                   <View class="flex-row flex-wrap items-center justify-between gap-2">
                     <View class="flex-row flex-wrap items-center gap-2">
                       <Button
@@ -994,7 +994,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
                 </Surface>
 
                 {/* CI Checks */}
-                <Surface testID="forge-checks-section" variant="card" class="gap-2 border border-border p-3">
+                <Surface testID="forge-checks-section" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">
                   <View class="flex-row items-center justify-between">
                     <Text role="header" class="text-xs font-semibold text-foreground">
                       {t("forgePanel.checks.heading")}
@@ -1015,7 +1015,7 @@ export function ChangeRequestPanel(props: ChangeRequestPanelProps): JSX.Element 
                 </Surface>
 
                 {/* Review Conversation Timeline */}
-                <Surface testID="forge-timeline-section" variant="card" class="gap-2 border border-border p-3">
+                <Surface testID="forge-timeline-section" variant="card" class="gap-2 border border-border-accent bg-surface-1 p-3">
                   <View class="flex-row items-center justify-between">
                     <Text role="header" class="text-xs font-semibold text-foreground">
                       {t("forgePanel.timeline.heading")}

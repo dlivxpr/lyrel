@@ -294,7 +294,7 @@ export function SchedulesPage(props: SchedulesPageProps): JSX.Element {
         <Surface
           testID={`schedule-row-${record().id}`}
           variant="card"
-          class="gap-2 border border-border p-3"
+          class="gap-2 border border-border-accent bg-surface-1 p-3"
         >
           <View class="flex-row flex-wrap items-start justify-between gap-2">
             <View class="min-w-0 flex-1 gap-1">

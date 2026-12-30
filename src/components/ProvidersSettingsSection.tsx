@@ -222,10 +222,21 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
     const seq = ++loadSeq;
     loading.set(true);
     errorMsg.set(null);
-    let api: HostApi | null = null;
     try {
       await loadLists(seq, hostId);
-      if (disposed || seq !== loadSeq || activeHost()?.hostId !== hostId) return;
+    } catch (err) {
+      if (disposed || seq !== loadSeq) return;
+      errorMsg.set(String(err));
+    } finally {
+      // Stop blocking on full-page spinner as soon as provider list arrives!
+      if (!disposed && seq === loadSeq) {
+        loading.set(false);
+      }
+    }
+    if (disposed || seq !== loadSeq || activeHost()?.hostId !== hostId) return;
+    // Fetch heavyweight catalog snapshots progressively in the background.
+    let api: HostApi | null = null;
+    try {
       api = HostRuntime.getApi(hostId);
       const snapRaw = await api.getProvidersSnapshot(null, null, null).catch(() => null);
       if (disposed || seq !== loadSeq || activeHost()?.hostId !== hostId) return;
@@ -237,14 +248,10 @@ export function ProvidersSettingsSection(props: ProvidersSettingsSectionProps = 
         }
         snapshotsById.set(map);
       }
-    } catch (err) {
-      if (disposed || seq !== loadSeq) return;
-      errorMsg.set(String(err));
+    } catch {
+      // Background snapshot probe failed; keep provider list interactive.
     } finally {
       api?.dispose();
-      if (!disposed && seq === loadSeq) {
-        loading.set(false);
-      }
     }
   };
 

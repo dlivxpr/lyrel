@@ -8,6 +8,7 @@ export interface DirectorySuggestionEntry {
 export interface ClientSlashCommand {
   readonly id: string;
   readonly name: string;
+  readonly aliases?: readonly string[];
   readonly description: string;
   readonly insertText: string;
   readonly immediate?: boolean;
@@ -27,8 +28,17 @@ export const DEFAULT_CLIENT_COMMANDS: readonly ClientSlashCommand[] = [
   {
     id: "client:clear",
     name: "clear",
-    description: "Clear the current draft and attachment tray",
+    aliases: ["new"],
+    description: "Clear the current draft or start a fresh draft agent",
     insertText: "/clear",
+    immediate: true,
+  },
+  {
+    id: "client:exit",
+    name: "exit",
+    aliases: ["quit", "q"],
+    description: "Archive the current agent",
+    insertText: "/exit",
     immediate: true,
   },
   {
@@ -40,9 +50,36 @@ export const DEFAULT_CLIENT_COMMANDS: readonly ClientSlashCommand[] = [
   },
 ];
 
+export type BuiltInClientSlashCommandKind = "clear" | "exit" | "help";
+
+const BUILT_IN_SLASH_BY_NAME: Readonly<Record<string, BuiltInClientSlashCommandKind>> = {
+  clear: "clear",
+  new: "clear",
+  exit: "exit",
+  quit: "exit",
+  q: "exit",
+  help: "help",
+};
+
+/**
+ * Resolves a built-in client slash command (`/clear`, `/new`, `/exit`, `/quit`, `/q`, `/help`)
+ * strictly when there are no attachments and no trailing arguments.
+ */
+export function resolveBuiltInClientSlashCommand(
+  text: string,
+  hasAttachments: boolean,
+): BuiltInClientSlashCommandKind | null {
+  if (hasAttachments) return null;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const cmdName = trimmed.slice(1).toLowerCase();
+  if (!cmdName || /\s/.test(cmdName)) return null;
+  return BUILT_IN_SLASH_BY_NAME[cmdName] ?? null;
+}
+
 /**
  * Merges daemon-advertised provider slash commands (e.g. `/mock handled-command`)
- * with client-side commands (e.g. `/clear`) and filters by `query`.
+ * with client-side commands (e.g. `/clear`, `/exit`) and filters by `query`.
  */
 export function mergeSlashCommands(
   providerCommands: readonly SlashCommandSnapshot[],
@@ -80,8 +117,13 @@ export function mergeSlashCommands(
   }
 
   if (!needle) return all;
+  const aliasesById = new Map<string, readonly string[]>();
+  for (const cmd of clientCommands) {
+    if (cmd.aliases?.length) aliasesById.set(cmd.id, cmd.aliases);
+  }
   return all.filter((item) => {
-    const hay = `${item.name} ${item.label} ${item.description}`.toLowerCase();
+    const aliasText = (aliasesById.get(item.id) ?? []).join(" ");
+    const hay = `${item.name} ${aliasText} ${item.label} ${item.description}`.toLowerCase();
     return hay.includes(needle);
   });
 }

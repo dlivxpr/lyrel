@@ -743,26 +743,6 @@ export function SpeechSettingsSection(props: SpeechSettingsSectionProps): JSX.El
                     <View class="flex-row flex-wrap gap-3">
                       <View class="min-w-44 flex-1">
                         <Field
-                          label={t("voice.settings.voiceTurnDetectionLabel")}
-                          loading={saving()}
-                          disabled={!supported}
-                        >
-                          <Select
-                            testID="speech-voice-vad-select"
-                            size="sm"
-                            items={providerItems()}
-                            value={normalizeProvider(cfg.voiceTurnDetection)}
-                            disabled={controlsDisabled}
-                            accessibilityLabel={t("voice.settings.voiceTurnDetectionLabel")}
-                            onChange={({ value }) => {
-                              if (!value || value === normalizeProvider(cfg.voiceTurnDetection)) return;
-                              void applyPatch({ voiceTurnDetection: value });
-                            }}
-                          />
-                        </Field>
-                      </View>
-                      <View class="min-w-44 flex-1">
-                        <Field
                           label={t("voice.settings.voiceSttLabel")}
                           loading={saving()}
                           disabled={!supported}

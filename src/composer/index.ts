@@ -108,10 +108,13 @@ export {
   DEFAULT_CLIENT_COMMANDS,
   mergeSlashCommands,
   parseDirectorySuggestionsResponse,
+  resolveBuiltInClientSlashCommand,
+  type BuiltInClientSlashCommandKind,
   type ClientSlashCommand,
   type DirectorySuggestionEntry,
   type MergedSlashCommand,
 } from "./suggestions";
+export { ComposerRecall, type RecallKeyPressEvent } from "./recall";
 export {
   HeartbeatPill,
   type HeartbeatDraftInput,

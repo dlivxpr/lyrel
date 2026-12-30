@@ -98,9 +98,9 @@ export function Input(props: InputProps): JSX.Element {
   const borderClass = () =>
     isInvalid()
       ? "border-destructive focus:border-destructive focus:ring-2 focus:ring-destructive"
-      : "border-input focus:border-ring focus:ring-2 focus:ring-ring";
+      : "border-transparent hover:border-border-accent focus:border-border-focus focus:ring-2 focus:ring-ring";
 
-  const surfaceClass = () => (props.readonly ? "bg-muted" : "bg-background");
+  const surfaceClass = () => (props.readonly ? "bg-muted" : "bg-surface-2");
   const verticalClass = () => (props.multiline ? "py-2" : "py-1");
 
   return (
@@ -137,7 +137,7 @@ export function Input(props: InputProps): JSX.Element {
       style={{
         minHeight: props.minHeight ?? controlHeight(size()),
         placeholderColor: token("muted-foreground"),
-        caretColor: token(isInvalid() ? "destructive" : "primary"),
+        caretColor: token(isInvalid() ? "destructive" : "brand-accent"),
         ...controlTransitionStyle(reduced(), "border-color, background-color, opacity", "fast"),
       }}
     />

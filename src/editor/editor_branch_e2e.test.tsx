@@ -363,6 +363,7 @@ test("Desktop E2E: BranchSwitcher (live validateBranch, create/switch, AI commit
     // 2. Modify file -> Stash save -> Stash pop round-trip!
     TestGitFixture.writeFile(`${ctx.cwd}${sep()}shared.txt`, "line one\nfeature change\n");
     await app.type("id:stash-message-input", "wip feature");
+    await app.waitUntil(() => app.enabled("id:stash-save-btn"), { timeout: 10_000 });
     await app.press("id:stash-save-btn");
     await app.waitFor("id:stash-entry-0", { timeout: 10_000 });
     await app.press("id:stash-pop-0");

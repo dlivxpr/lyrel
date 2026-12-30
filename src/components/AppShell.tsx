@@ -62,12 +62,14 @@ import {
 } from "../store";
 import {
   Button,
+  createToastQueue,
   deriveIdentityColorId,
   Icon,
-  IconButton,
   PASEO_THEME_OPTIONS,
   ResizablePanel,
   ResizablePanelGroup,
+  Toast,
+  ToastStack,
   WindowDragBar,
   type DockAreaRef,
 } from "../ui";
@@ -416,9 +418,11 @@ export function registerShellCommands(deps: {
       when: GLOBAL_NON_OVERLAY_WHEN,
       run: () => {
         const cur = currentRoute();
-        if (cur.kind !== "settings") {
-          lastNonSettingsRouteSignal.set(cur);
+        if (cur.kind === "settings") {
+          navigate(lastNonSettingsRoute());
+          return;
         }
+        lastNonSettingsRouteSignal.set(cur);
         navigate({ kind: "settings", section: "general" });
       },
     }),
@@ -542,7 +546,32 @@ export function AppShell(props: AppShellProps): JSX.Element {
   const activeRoute = () => localRoute() ?? props.windowRoute ?? currentRoute();
   const addProjectOpen = shellAddProjectOpen;
   const newWorkspaceOpen = shellNewWorkspaceOpen;
+  const forceNewWorkspaceOnEmptyHosts = signal(false);
   const undoArchiveBusy = signal(false);
+  const toastQueue = createToastQueue({ limit: 4, defaultTimeout: 4500 });
+  effect(() => {
+    const notice = lastPopOutNotice() ?? shellStatusBanner();
+    if (!notice) return;
+    const hasUndo = Boolean(lastUndoArchive());
+    toastQueue.show({
+      id: hasUndo ? "shell-archive-undo" : "shell-notice",
+      variant: "info",
+      title: notice,
+      timeout: hasUndo ? 8000 : 4500,
+      actionLabel: hasUndo ? t("shell.archive.undoAction") : undefined,
+      onAction: hasUndo
+        ? () => {
+            void commandBus.execute(COMMAND_IDS.workspaceArchiveUndo, "button");
+          }
+        : undefined,
+    });
+    if (!hasUndo) {
+      queueMicrotask(() => {
+        setLastPopOutNotice(null);
+        setShellStatusBanner(null);
+      });
+    }
+  });
   const lastUndoArchive = signal<{
     hostId: string;
     workspaceId: string;
@@ -629,6 +658,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
   });
 
   const handleNewWorkspaceFromSidebar = (projectId?: string | null) => {
+    forceNewWorkspaceOnEmptyHosts.set(true);
     newWorkspaceProjectIdSignal.set(projectId ?? null);
     setSelectedWorkspaceKey(null);
     navigate({ kind: "home" });
@@ -871,52 +901,13 @@ export function AppShell(props: AppShellProps): JSX.Element {
                         onPress={() => setFocusMode(false)}
                       >
                         <View class="flex-row items-center gap-1.5">
-                          <Icon name="square" size="sm" tone="foreground" />
+                          <Icon name="x" size="xs" tone="muted-foreground" />
                           <Text class="text-xs text-foreground">{t("shell.menu.exitFocusMode")}</Text>
                         </View>
                       </Button>
                     </View>
                   ) : null
                 }
-                {/* Transient feedback banner (hidden when idle) */}
-                {() => {
-                  const notice = lastPopOutNotice() ?? shellStatusBanner();
-                  if (!notice) return null;
-                  return (
-                    <View
-                      testID="shell-status-banner"
-                      class="flex-row items-center justify-between gap-2 border-b border-border bg-surface-1 px-3 py-1"
-                    >
-                      <Text class="text-xs text-muted-foreground">{notice}</Text>
-                      <View class="flex-row items-center gap-1">
-                        {() =>
-                          lastUndoArchive() ? (
-                            <Button
-                              testID="shell-banner-undo-archive-btn"
-                              variant="outline"
-                              size="sm"
-                              disabled={undoArchiveBusy()}
-                              onPress={() => void commandBus.execute(COMMAND_IDS.workspaceArchiveUndo, "button")}
-                            >
-                              {t("shell.archive.undoAction")}
-                            </Button>
-                          ) : null
-                        }
-                        <IconButton
-                          icon="x"
-                          size="sm"
-                          variant="ghost"
-                          accessibilityLabel={t("ui.dismiss")}
-                          onPress={() => {
-                            lastUndoArchive.set(null);
-                            setLastPopOutNotice(null);
-                            setShellStatusBanner(null);
-                          }}
-                        />
-                      </View>
-                    </View>
-                  );
-                }}
 
                 {/* Main Content Route Switcher */}
                 <View class="min-h-0 flex-1">
@@ -987,7 +978,7 @@ export function AppShell(props: AppShellProps): JSX.Element {
                       );
                     }
 
-                    if (hostsMirror().length === 0) {
+                    if (hostsMirror().length === 0 && !forceNewWorkspaceOnEmptyHosts()) {
                       return (
                         <WelcomeScreen
                           onOpenSettings={() => navigate({ kind: "settings", section: "hosts" })}
@@ -1141,6 +1132,34 @@ export function AppShell(props: AppShellProps): JSX.Element {
           void refreshDirectoryMirror();
         }}
       />
+
+      <ToastStack
+        testID="shell-toast-stack"
+        onExpandedChange={({ expanded }) => toastQueue.setExpanded(expanded)}
+        onCancel={() => toastQueue.dismissNewest()}
+      >
+        {() =>
+          toastQueue.toasts().map((item) => (
+            <Toast
+              testID={`shell-toast-${item.id}`}
+              variant={item.variant}
+              title={item.title}
+              description={item.description}
+              actionLabel={item.actionLabel}
+              onAction={item.onAction}
+              transitionStatus={item.status}
+              onDismissRequest={() => {
+                if (item.id === "shell-archive-undo") {
+                  lastUndoArchive.set(null);
+                  setLastPopOutNotice(null);
+                  setShellStatusBanner(null);
+                }
+                toastQueue.dismiss(item.id);
+              }}
+            />
+          ))
+        }
+      </ToastStack>
 
     </View>
   );

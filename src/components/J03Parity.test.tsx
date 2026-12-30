@@ -19,9 +19,9 @@ test("J03-F03: NewWorkspaceScreen resets project dropdown when switching back to
     },
   });
 
-  await app.waitFor("id:new-workspace-screen");
   await app.waitFor("id:sidebar-new-workspace-btn");
   await app.press("id:sidebar-new-workspace-btn");
+  await app.waitFor("id:new-workspace-screen");
   await app.waitFor("No project");
   expect(app.texts()).toContain("No project");
 });

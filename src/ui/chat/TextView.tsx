@@ -67,10 +67,10 @@ export type {
  * inline code, alerts, links, and tables stay visually unified across light/dark themes.
  */
 const DEFAULT_TEXT_VIEW_CLASSES: TextViewClasses = {
-  code: "rounded-sm bg-muted px-1 py-0.5 font-mono text-xs text-foreground",
-  codeBlock: "rounded-md border border-border bg-muted/60 font-mono text-xs",
-  blockquote: "border-l-2 border-border pl-3 text-muted-foreground",
-  link: "text-primary underline",
+  code: "rounded-sm bg-surface-2 px-1.5 py-0.5 font-mono text-xs text-foreground",
+  codeBlock: "rounded-lg border border-border bg-surface-2 font-mono text-xs",
+  blockquote: "rounded-md border-l-3 border-surface-2 bg-surface-1 px-3 py-2 text-foreground/80",
+  link: "text-brand-accent-bright",
   table: "rounded-md border border-border",
 };
 

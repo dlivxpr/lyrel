@@ -8,6 +8,7 @@ import {
 import {
   Badge,
   Button,
+  Dialog,
   Field,
   IconButton,
   Input,
@@ -15,6 +16,7 @@ import {
   Spinner,
   Surface,
   Switch,
+  Textarea,
 } from "../ui";
 
 /**
@@ -35,7 +37,7 @@ export function AgentProfilesSettingsSection(): JSX.Element {
   const handleAdd = () => {
     const name = nameDraft().trim();
     if (!name) {
-      errorMsg.set("Profile name is required.");
+      errorMsg.set(t("settingsProfiles.nameRequired"));
       return;
     }
     agentProfileStore.create({
@@ -60,19 +62,20 @@ export function AgentProfilesSettingsSection(): JSX.Element {
   };
 
   return (
-    <Surface testID="settings-agent-profiles-section" variant="card" bordered class="gap-3 p-4">
+    <View testID="settings-agent-profiles-section" class="gap-6">
+      <View class="rounded-xl border border-border bg-surface-1 p-4 gap-3">
       <View class="gap-0.5">
-        <Text role="header" class="text-sm font-semibold text-foreground">
+        <Text role="header" class="text-sm font-medium text-foreground">
           {t("settingsNav.agentProfiles")}
         </Text>
         <Text class="text-xs text-muted-foreground">
-          Save reusable provider, model, and thinking presets for one-click selection in the Model Picker.
+          {t("settingsProfiles.subtitle")}
         </Text>
       </View>
 
       <View class="flex-row flex-wrap items-end gap-2">
         <View class="min-w-36 flex-1">
-          <Field label="Name" error={errorMsg() ?? undefined}>
+          <Field label={t("settingsProfiles.nameLabel")} error={errorMsg() ?? undefined}>
             <Input
               testID="settings-profile-name-input"
               size="sm"
@@ -86,7 +89,7 @@ export function AgentProfilesSettingsSection(): JSX.Element {
           </Field>
         </View>
         <View class="w-28">
-          <Field label="Provider">
+          <Field label={t("settingsProfiles.providerLabel")}>
             <Input
               testID="settings-profile-provider-input"
               size="sm"
@@ -97,7 +100,7 @@ export function AgentProfilesSettingsSection(): JSX.Element {
           </Field>
         </View>
         <View class="min-w-36 flex-1">
-          <Field label="Model ID">
+          <Field label={t("settingsProfiles.modelIdLabel")}>
             <Input
               testID="settings-profile-model-input"
               size="sm"
@@ -113,7 +116,7 @@ export function AgentProfilesSettingsSection(): JSX.Element {
           size="sm"
           onPress={handleAdd}
         >
-          Add Profile
+          {t("settingsProfiles.addButton")}
         </Button>
       </View>
 
@@ -125,7 +128,7 @@ export function AgentProfilesSettingsSection(): JSX.Element {
           if (list.length === 0) {
             return (
               <Text class="py-2 text-xs text-muted-foreground">
-                No saved agent profiles yet.
+                {t("settingsProfiles.empty")}
               </Text>
             );
           }
@@ -152,7 +155,8 @@ export function AgentProfilesSettingsSection(): JSX.Element {
           ));
         }}
       </View>
-    </Surface>
+      </View>
+    </View>
   );
 }
 
@@ -163,6 +167,13 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
   const loading = signal(false);
   const saving = signal(false);
   const browserToolsEnabled = signal(true);
+  const subagentsEnabled = signal(true);
+  const schedulesEnabled = signal(true);
+  const workspaceScriptsEnabled = signal(true);
+  const paseoSkillsEnabled = signal(true);
+  const systemPrompt = signal("");
+  const promptDraft = signal("");
+  const promptModalOpen = signal(false);
   const statusMsg = signal<string | null>(null);
   let disposed = false;
   cleanup(() => {
@@ -184,6 +195,14 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
       const cfg = raw?.payload?.config ?? raw?.config ?? {};
       const bt = cfg.browserTools as { enabled?: boolean } | undefined;
       browserToolsEnabled.set(bt?.enabled !== false);
+      const toolsCfg = (cfg.tools ?? {}) as Record<string, unknown>;
+      if (typeof toolsCfg.subagents === "boolean") subagentsEnabled.set(toolsCfg.subagents);
+      if (typeof toolsCfg.schedules === "boolean") schedulesEnabled.set(toolsCfg.schedules);
+      if (typeof toolsCfg.workspaceScripts === "boolean") {
+        workspaceScriptsEnabled.set(toolsCfg.workspaceScripts);
+      }
+      if (typeof cfg.skillsEnabled === "boolean") paseoSkillsEnabled.set(cfg.skillsEnabled);
+      if (typeof cfg.systemPrompt === "string") systemPrompt.set(cfg.systemPrompt);
     } catch (err) {
       if (!disposed && props.hostId === hostId) statusMsg.set(String(err));
     } finally {
@@ -199,7 +218,7 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
     });
   });
 
-  const toggleBrowserTools = async (checked: boolean) => {
+  const patchConfig = async (patch: Record<string, unknown>, onSuccess?: () => void) => {
     const hid = props.hostId;
     if (!hid || saving()) return;
     saving.set(true);
@@ -207,10 +226,8 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
     let api: HostApi | null = null;
     try {
       api = HostRuntime.getApi(hid);
-      await api.setDaemonConfig({ browserTools: { enabled: checked } });
-      if (!disposed && props.hostId === hid) {
-        browserToolsEnabled.set(checked);
-      }
+      await api.setDaemonConfig(patch);
+      if (!disposed && props.hostId === hid) onSuccess?.();
     } catch (err) {
       if (!disposed && props.hostId === hid) statusMsg.set(String(err));
     } finally {
@@ -219,42 +236,199 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
     }
   };
 
+  const toggleBrowserTools = (checked: boolean) =>
+    patchConfig({ browserTools: { enabled: checked } }, () => browserToolsEnabled.set(checked));
+
   return (
-    <Surface testID="settings-tools-section" variant="card" bordered class="gap-3 p-4">
-      <View class="flex-row items-center justify-between">
-        <View class="gap-0.5">
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            Tools
+    <View testID="settings-tools-section" class="gap-6">
+      {/* 1. System prompt */}
+      <View class="gap-2">
+        <View class="flex-row items-center justify-between">
+          <Text role="header" class="text-xs font-medium text-muted-foreground">
+            {t("settingsTools.systemPromptHeading")}
           </Text>
-          <Text class="text-xs text-muted-foreground">
-            Configure host-wide tool capabilities exposed to agents.
-          </Text>
+          {() => (loading() ? <Spinner size="sm" /> : null)}
         </View>
-        {() => (loading() ? <Spinner size="sm" /> : null)}
+        <View class="rounded-xl border border-border bg-surface-1">
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.customSystemPromptTitle")}</Text>
+              <Text class="truncate text-xs text-muted-foreground">
+                {() => systemPrompt().trim() || t("settingsTools.customSystemPromptEmpty")}
+              </Text>
+            </View>
+            <Button
+              testID="settings-system-prompt-edit-btn"
+              variant="outline"
+              size="sm"
+              disabled={!props.hostId}
+              onPress={() => {
+                promptDraft.set(systemPrompt());
+                promptModalOpen.set(true);
+              }}
+            >
+              {t("settingsTools.editAction")}
+            </Button>
+          </View>
+        </View>
       </View>
 
-      <View class="flex-row items-center justify-between gap-3 rounded-md border border-border/60 bg-muted/20 px-3 py-2.5">
-        <View class="min-w-0 flex-1 gap-0.5">
-          <Text class="text-xs font-medium text-foreground">Browser Automation Tools</Text>
-          <Text class="text-xs text-muted-foreground">
-            Allow agents to inspect and control desktop browser tabs via browser_* MCP tools.
-          </Text>
+      {/* 2. Enable tools (4 switches matching Paseo) */}
+      <View class="gap-2">
+        <Text role="header" class="text-xs font-medium text-muted-foreground">
+          {t("settingsTools.enableToolsHeading")}
+        </Text>
+        <View class="rounded-xl border border-border bg-surface-1">
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.browserToolsTitle")}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsTools.browserToolsDesc")}
+              </Text>
+            </View>
+            <Switch
+              testID="settings-tools-browser-switch"
+              checked={browserToolsEnabled()}
+              disabled={!props.hostId || saving()}
+              accessibilityLabel={t("settingsTools.browserToolsTitle")}
+              onChange={({ checked }) => void toggleBrowserTools(checked)}
+            />
+          </View>
+          <Separator />
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.subagentsTitle")}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsTools.subagentsDesc")}
+              </Text>
+            </View>
+            <Switch
+              checked={subagentsEnabled()}
+              disabled={!props.hostId || saving()}
+              accessibilityLabel={t("settingsTools.subagentsTitle")}
+              onChange={({ checked }) =>
+                void patchConfig(
+                  { tools: { subagents: checked } },
+                  () => subagentsEnabled.set(checked),
+                )
+              }
+            />
+          </View>
+          <Separator />
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.schedulesTitle")}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsTools.schedulesDesc")}
+              </Text>
+            </View>
+            <Switch
+              checked={schedulesEnabled()}
+              disabled={!props.hostId || saving()}
+              accessibilityLabel={t("settingsTools.schedulesTitle")}
+              onChange={({ checked }) =>
+                void patchConfig(
+                  { tools: { schedules: checked } },
+                  () => schedulesEnabled.set(checked),
+                )
+              }
+            />
+          </View>
+          <Separator />
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.workspaceScriptsTitle")}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsTools.workspaceScriptsDesc")}
+              </Text>
+            </View>
+            <Switch
+              checked={workspaceScriptsEnabled()}
+              disabled={!props.hostId || saving()}
+              accessibilityLabel={t("settingsTools.workspaceScriptsTitle")}
+              onChange={({ checked }) =>
+                void patchConfig(
+                  { tools: { workspaceScripts: checked } },
+                  () => workspaceScriptsEnabled.set(checked),
+                )
+              }
+            />
+          </View>
         </View>
-        <Switch
-          testID="settings-tools-browser-switch"
-          checked={browserToolsEnabled()}
-          disabled={!props.hostId || saving()}
-          accessibilityLabel="Browser Automation Tools"
-          onChange={({ checked }) => void toggleBrowserTools(checked)}
-        />
+      </View>
+
+      {/* 3. Skills */}
+      <View class="gap-2">
+        <Text role="header" class="text-xs font-medium text-muted-foreground">
+          {t("settingsTools.skillsHeading")}
+        </Text>
+        <View class="rounded-xl border border-border bg-surface-1">
+          <View class="flex-row items-center justify-between gap-4 px-4 py-3.5">
+            <View class="min-w-0 flex-1 gap-0.5">
+              <Text class="text-sm font-medium text-foreground">{t("settingsTools.builtinSkillsTitle")}</Text>
+              <Text class="text-xs text-muted-foreground">
+                {t("settingsTools.builtinSkillsDesc")}
+              </Text>
+            </View>
+            <Switch
+              checked={paseoSkillsEnabled()}
+              disabled={!props.hostId || saving()}
+              accessibilityLabel={t("settingsTools.builtinSkillsTitle")}
+              onChange={({ checked }) =>
+                void patchConfig({ skillsEnabled: checked }, () => paseoSkillsEnabled.set(checked))
+              }
+            />
+          </View>
+        </View>
       </View>
 
       {() =>
         statusMsg() ? (
-          <Text class="text-xs text-destructive">{statusMsg()}</Text>
+          <Text class="text-xs text-status-danger">{statusMsg()}</Text>
         ) : null
       }
-    </Surface>
+
+      <Dialog
+        open={promptModalOpen()}
+        testID="settings-system-prompt-dialog"
+        accessibilityLabel={t("settingsTools.systemPromptHeading")}
+        onOpenChange={({ open }) => {
+          if (!open) promptModalOpen.set(false);
+        }}
+      >
+        <View class="min-w-[440px] gap-4 p-5">
+          <Text role="header" class="text-base font-medium text-foreground">
+            {t("settingsTools.systemPromptHeading")}
+          </Text>
+          <Textarea
+            testID="settings-system-prompt-textarea"
+            value={promptDraft()}
+            placeholder={t("settingsTools.customSystemPromptPlaceholder")}
+            onChange={({ value }) => promptDraft.set(value)}
+            class="min-h-40"
+          />
+          <View class="flex-row justify-end gap-2">
+            <Button variant="ghost" size="sm" onPress={() => promptModalOpen.set(false)}>
+              {t("ui.dismiss")}
+            </Button>
+            <Button
+              testID="settings-system-prompt-save-btn"
+              variant="primary"
+              size="sm"
+              loading={saving()}
+              onPress={() => {
+                void patchConfig({ systemPrompt: promptDraft() }, () => {
+                  systemPrompt.set(promptDraft());
+                  promptModalOpen.set(false);
+                });
+              }}
+            >
+              {t("settingsTools.saveAction")}
+            </Button>
+          </View>
+        </View>
+      </Dialog>
+    </View>
   );
 }
 
@@ -307,7 +481,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
     const name = nameDraft().trim();
     const command = commandDraft().trim();
     if (!name || !command) {
-      errorMsg.set("Name and command are required.");
+      errorMsg.set(t("settingsTerminals.nameCommandRequired"));
       return;
     }
     saving.set(true);
@@ -358,14 +532,15 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
   };
 
   return (
-    <Surface testID="settings-terminals-section" variant="card" bordered class="gap-3 p-4">
+    <View testID="settings-terminals-section" class="gap-6">
+      <View class="rounded-xl border border-border bg-surface-1 p-4 gap-3">
       <View class="flex-row items-center justify-between">
         <View class="gap-0.5">
           <Text role="header" class="text-sm font-semibold text-foreground">
             {t("settingsNav.terminals")}
           </Text>
           <Text class="text-xs text-muted-foreground">
-            Manage built-in and custom terminal profiles for this host.
+            {t("settingsTerminals.subtitle")}
           </Text>
         </View>
         {() => (loading() ? <Spinner size="sm" /> : null)}
@@ -373,7 +548,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
 
       <View class="flex-row flex-wrap items-end gap-2">
         <View class="w-32">
-          <Field label="Name" error={errorMsg() ?? undefined}>
+          <Field label={t("settingsTerminals.nameLabel")} error={errorMsg() ?? undefined}>
             <Input
               testID="settings-terminal-name-input"
               size="sm"
@@ -387,7 +562,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
           </Field>
         </View>
         <View class="min-w-32 flex-1">
-          <Field label="Command">
+          <Field label={t("settingsTerminals.commandLabel")}>
             <Input
               testID="settings-terminal-cmd-input"
               size="sm"
@@ -398,7 +573,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
           </Field>
         </View>
         <View class="min-w-28 flex-1">
-          <Field label="Args">
+          <Field label={t("settingsTerminals.argsLabel")}>
             <Input
               testID="settings-terminal-args-input"
               size="sm"
@@ -416,7 +591,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
           loading={saving()}
           onPress={() => void handleAdd()}
         >
-          Add Profile
+          {t("settingsTerminals.addButton")}
         </Button>
       </View>
 
@@ -428,7 +603,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
           if (list.length === 0) {
             return (
               <Text class="py-2 text-xs text-muted-foreground">
-                No terminal profiles returned by host.
+                {t("settingsTerminals.empty")}
               </Text>
             );
           }
@@ -441,7 +616,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
                 <View class="flex-row items-center gap-1.5">
                   <Text class="text-xs font-medium text-foreground">{p.label}</Text>
                   {p.builtin ? (
-                    <Badge variant="outline" size="sm">Built-in</Badge>
+                    <Badge variant="outline" size="sm">{t("settingsTerminals.builtinBadge")}</Badge>
                   ) : null}
                 </View>
                 <Text class="font-mono text-[11px] text-muted-foreground">
@@ -462,6 +637,7 @@ export function TerminalsSettingsSection(props: { hostId: string | null }): JSX.
           ));
         }}
       </View>
-    </Surface>
+      </View>
+    </View>
   );
 }

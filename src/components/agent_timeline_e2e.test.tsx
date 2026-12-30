@@ -150,10 +150,11 @@ test("AgentTimeline enforces safe inline image allowlist, click-to-preview dialo
   await app.press("src/main.rs:42:5");
   await app.waitFor("Jumped: src/main.rs:42:5");
 
-  // Externalized expand/collapse state on recycled tool_call row.
+  // Externalized expand/collapse state on recycled tool_call row (expand default collapsed turn summary first).
+  await app.press("1 read");
+  await app.waitFor("id:timeline-tool-toggle-call_1");
   await app.press("id:timeline-tool-toggle-call_1");
-  await app.waitFor("Hide details");
-  expect(app.texts().some((t) => t.includes("Cargo.toml"))).toBe(true);
+  await app.waitFor("Cargo.toml");
 
   // Trigger `wholeTurns` backward pagination (may already have fired automatically on mount
   // for a short list inside a tall viewport) and verify older rows prepend cleanly
@@ -249,8 +250,8 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
     });
 
     await app.waitFor("Mock Chat Session");
-    await app.waitFor("2 read calls");
-    await app.press("Expand group");
+    await app.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
+    await app.press("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     await app.waitFor("Read README.md");
 
     // 5. Empty submit validation inside BasicComposer.
@@ -310,7 +311,7 @@ test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): cre
     // Send another prompt after reconnect and verify it streams through the restored subscription.
     await app.press("id:fixture-insert-tasks");
     await app.press("id:composer-send-btn");
-    await app.waitFor("text:completed: Inspect existing daemon modules");
+    await app.waitFor("Inspect existing daemon modules");
 
     await HostRuntime.removeHost(hostId, true);
     api.dispose();

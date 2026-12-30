@@ -1,4 +1,4 @@
-//! Lyrel-owned `lyrel.workflow.*` extension Session RPC contracts (`7` inbound / `8` outbound).
+//! Lyrel-owned `lyrel.workflow.*` extension Session RPC contracts (`8` inbound / `9` outbound).
 //!
 //! These tags are intentionally **excluded** from [`super::ALL_INBOUND_TAGS`] and
 //! [`super::ALL_OUTBOUND_TAGS`] so exact Paseo `v0.22.4` parity (`288` / `322`) remains

@@ -90,8 +90,6 @@ export function NotificationsSettingsSection(
 ): JSX.Element {
   const service = () => props.service ?? getAppNotificationService();
   const isWeb = () => (props.platformOverride?.os ?? platform.os) === "web";
-  const isDesktop = () =>
-    (props.platformOverride?.desktop ?? platform.desktop) && !isWeb();
 
   const resolvedPlugins = (): PluginNotificationOption[] => {
     const prefs = service().preferences();
@@ -264,29 +262,6 @@ export function NotificationsSettingsSection(
             }
           />
         </View>
-
-        {() =>
-          isDesktop() ? (
-            <View class="flex-row items-center justify-between gap-3">
-              <View class="min-w-0 flex-1 gap-0.5">
-                <Text class="text-sm font-medium text-foreground">
-                  {t("notifications.trayLabel")}
-                </Text>
-                <Text class="text-xs text-muted-foreground">
-                  {t("notifications.trayDesc")}
-                </Text>
-              </View>
-              <Switch
-                testID={`${baseId()}-tray-switch`}
-                checked={service().preferences().trayEnabled}
-                accessibilityLabel={t("notifications.trayLabel")}
-                onChange={({ checked }) =>
-                  void service().updatePreferences({ trayEnabled: checked })
-                }
-              />
-            </View>
-          ) : null
-        }
       </View>
 
       <Separator />

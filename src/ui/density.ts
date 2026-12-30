@@ -38,6 +38,7 @@ export interface DensitySpec {
     lg: number;
   };
   icons: {
+    xs: number;
     sm: number;
     md: number;
     lg: number;
@@ -93,9 +94,10 @@ export function resolveDensity(input: DensityInput): DensitySpec {
         lg: 36,
       },
       icons: {
+        xs: 12,
         sm: 14,
         md: 16,
-        lg: 16,
+        lg: 20,
       },
       rows: {
         compact: scaledMinRowHeight(28, effectiveScale),
@@ -125,6 +127,7 @@ export function resolveDensity(input: DensityInput): DensitySpec {
       lg: Math.max(minTouchTarget, 52),
     },
     icons: {
+      xs: 14,
       sm: 18,
       md: 20,
       lg: 22,

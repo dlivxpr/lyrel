@@ -184,6 +184,29 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
   let disposed = false;
   let fetchSeq = 0;
   let isolationFetchSeq = 0;
+  let ownedComposerApi: HostApi | null = null;
+  let ownedComposerHostId: string | null = null;
+
+  const getOwnedComposerApi = (hostId: string | null): HostApi | null => {
+    if (!hostId || disposed) {
+      ownedComposerApi?.dispose();
+      ownedComposerApi = null;
+      ownedComposerHostId = null;
+      return null;
+    }
+    if (ownedComposerApi && ownedComposerHostId === hostId) {
+      return ownedComposerApi;
+    }
+    ownedComposerApi?.dispose();
+    try {
+      ownedComposerApi = HostRuntime.getApi(hostId);
+      ownedComposerHostId = hostId;
+    } catch {
+      ownedComposerApi = null;
+      ownedComposerHostId = null;
+    }
+    return ownedComposerApi;
+  };
 
   interface CreationAttemptState {
     fingerprint: string;
@@ -213,6 +236,9 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
 
   cleanup(() => {
     disposed = true;
+    ownedComposerApi?.dispose();
+    ownedComposerApi = null;
+    ownedComposerHostId = null;
     fetchSeq += 1;
     isolationFetchSeq += 1;
   });
@@ -391,6 +417,13 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
     promptOverride?: string,
     clientMessageId?: string,
     initialAttachments?: Array<Record<string, unknown>>,
+    composerOptions?: {
+      provider?: string;
+      model?: string | null;
+      mode?: string | null;
+      thinking?: string | null;
+      options?: Record<string, unknown>;
+    },
   ) => {
     if (submitting()) return;
     const host = activeHost();
@@ -422,9 +455,17 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
           ? deriveWorkspaceTitleFromPrompt(text)
           : proj?.displayName ?? t("terminal.title");
       const chosenModel = activeModelOption();
-      const provider = chosenModel?.provider ?? "pi";
-      const model = chosenModel?.modelId;
-      const thinking = selectedThinking() || undefined;
+      const provider = composerOptions?.provider || chosenModel?.provider || "pi";
+      const model =
+        composerOptions?.model !== undefined
+          ? composerOptions.model ?? undefined
+          : chosenModel?.modelId;
+      const thinking =
+        composerOptions?.thinking !== undefined
+          ? composerOptions.thinking ?? undefined
+          : selectedThinking() || undefined;
+      const agentMode = composerOptions?.mode ?? undefined;
+      const agentOptions = composerOptions?.options;
       const fingerprint = JSON.stringify({
         hostId: host.hostId,
         projectId: proj?.projectId ?? null,
@@ -440,6 +481,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         provider,
         model,
         thinking,
+        agentMode,
+        agentOptions,
         text,
       });
       const attempt = ensureCreationAttempt(fingerprint);
@@ -535,7 +578,13 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
         const agentResp = (await api.createAgent({
           provider,
           model,
+          modelId: model,
+          mode: agentMode,
+          modeId: agentMode,
           thinking,
+          thinkingOptionId: thinking,
+          options: agentOptions,
+          providerOptions: agentOptions,
           cwd: wsView.cwd,
           workspaceId: wsView.workspaceId,
           title,
@@ -762,8 +811,8 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
                 ...(externalWorktrees.length > 0 ? [{ value: "existing_worktree", title: t("composerDeep.worktreeSubModeExisting") }] : []),
               ];
               return (
-                <View testID="new-workspace-inline-options" class="gap-2 rounded-xl border border-border bg-card/60 p-3">
-                  <View class="flex-row flex-wrap items-center gap-2">
+                <View testID="new-workspace-inline-options" class="gap-1.5">
+                  <View class="flex-row flex-wrap items-center gap-1.5">
                     <Select
                       testID="new-workspace-isolation-select"
                       variant="ghost"
@@ -855,24 +904,52 @@ export function NewWorkspaceScreen(props: NewWorkspaceScreenProps): JSX.Element 
               );
             }}
 
-            <RichComposer
-              testID="new-workspace-rich-composer"
-              draftId="new-workspace"
-              cwd={activeHost()?.hostId ? projectsMirror().find((item) => item.hostId === activeHost()?.hostId && item.projectId === selectedProjectId())?.rootPath : undefined}
-              getApi={() => {
-                const host = activeHost();
-                return host?.state === "connected" ? HostRuntime.getApi(host.hostId) : null;
-              }}
-              connected={Boolean(activeHost() && activeHost()?.state === "connected")}
-              isRunning={false}
-              initialProvider={activeModelOption()?.provider}
-              initialModel={activeModelOption()?.modelId}
-              initialThinking={selectedThinking() || undefined}
-              onSend={async (text, clientMessageId, attachments) => {
-                promptText.set(text);
-                await handleCreate(text, clientMessageId, attachments);
-              }}
-            />
+            {() => {
+              const host = activeHost();
+              if (launchMode() === "terminal") {
+                return (
+                  <View class="flex-row items-center justify-end rounded-2xl border border-dashed border-border bg-surface-1 px-4 py-3">
+                    <Button
+                      testID="new-workspace-terminal-launch-btn"
+                      variant="primary"
+                      size="sm"
+                      loading={submitting()}
+                      disabled={!host || host.state !== "connected" || submitting()}
+                      onPress={() => void handleCreate()}
+                    >
+                      {t("terminal.title")}
+                    </Button>
+                  </View>
+                );
+              }
+              return (
+                <RichComposer
+                  testID="new-workspace-rich-composer"
+                  draftId="new-workspace"
+                  paseoCompact
+                  cwd={host?.hostId ? projectsMirror().find((item) => item.hostId === host.hostId && item.projectId === selectedProjectId())?.rootPath : undefined}
+                  getApi={() => getOwnedComposerApi(host?.state === "connected" ? host.hostId : null)}
+                  apiReady={Boolean(host && host.state === "connected")}
+                  connected={Boolean(host && host.state === "connected")}
+                  isRunning={false}
+                  initialProvider={activeModelOption()?.provider}
+                  initialModel={activeModelOption()?.modelId}
+                  initialThinking={selectedThinking() || undefined}
+                  onOptionsChange={(next) => {
+                    if (next.provider && next.model) {
+                      selectedModelKey.set(`${next.provider}::${next.model}`);
+                    }
+                    if (next.thinking !== undefined) {
+                      selectedThinking.set(next.thinking ?? "");
+                    }
+                  }}
+                  onSend={async (text, clientMessageId, attachments, options) => {
+                    promptText.set(text);
+                    await handleCreate(text, clientMessageId, attachments, options);
+                  }}
+                />
+              );
+            }}
 
             {/* Inline error or bootstrap notice */}
             {() => {

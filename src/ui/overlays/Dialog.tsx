@@ -9,7 +9,7 @@ import {
   type ViewStyle,
 } from "nsh";
 import { Dialog as BaseDialog, type DialogChangeReason } from "nsh/base";
-import { POPUP_BACKDROP_CLASS, effectiveReducedMotion } from "./styles";
+import { effectiveReducedMotion } from "./styles";
 
 /** Props for the styled [`Dialog`] wrapping `nsh/base` `Dialog`. */
 export interface DialogProps {
@@ -86,7 +86,7 @@ export function Dialog(props: DialogProps): JSX.Element {
     return props.animation ?? (platform.desktop ? "fade" : "slide");
   };
   const backdropClass = () =>
-    props.backdropClass ?? (platform.desktop ? "bg-transparent" : POPUP_BACKDROP_CLASS);
+    props.backdropClass ?? "bg-overlay-backdrop";
 
   return (
     <BaseDialog
@@ -108,7 +108,7 @@ export function Dialog(props: DialogProps): JSX.Element {
       grabber={props.grabber}
       backdropClass={backdropClass()}
       backdropStyle={props.backdropStyle}
-      class={`m-auto w-full max-w-lg overflow-hidden rounded-(--radius) border border-border bg-popover text-popover-foreground shadow-lg ${props.class ?? ""}`}
+      class={`m-auto w-full max-w-lg overflow-hidden rounded-xl border border-border-accent bg-surface-0 text-foreground shadow-lg ${props.class ?? ""}`}
       style={props.style}
       ios={props.ios}
       android={props.android}

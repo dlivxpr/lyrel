@@ -24,18 +24,13 @@ test("windows desktop: local notification, setBadge, optional Tray without title
   await app.press("id:fixture-set-badge-btn");
   await app.waitUntil(() => hasExactText(app, "badge=4"));
 
-  // Enable optional Tray toggle on Windows (must not rely on title runs).
-  await app.press("id:notifications-settings-section-tray-switch");
-  await app.waitUntil(() => hasText(app, "tray=on;title=false"));
+  // Tray toggle is not rendered inside Notifications settings (aligned with Paseo).
+  expect(app.shows("id:notifications-settings-section-tray-switch")).toBe(false);
 
   // Toggle hidePreviews and verify subsequent local notification strips body.
   await app.press("id:notifications-settings-section-hide-previews-switch");
   await app.press("id:fixture-emit-local-btn");
   await app.waitUntil(() => hasExactText(app, "shown=2;body="));
-
-  // Toggle Tray back off.
-  await app.press("id:notifications-settings-section-tray-switch");
-  await app.waitUntil(() => hasExactText(app, "tray=off;title=false;tooltip="));
 });
 
 test("windows desktop: ERR_ACCESS_DENIED surfaces PermissionGuidance and never blocks stream UI", async () => {

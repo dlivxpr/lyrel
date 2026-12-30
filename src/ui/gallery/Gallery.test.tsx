@@ -13,7 +13,7 @@ test("Desktop Windows gallery renders tokens, toggles dark appearance, switches 
   await app.waitFor("UI Gallery");
   expect(app.texts()).toContain("Desktop");
   expect(app.texts()).toContain("28 / 32 / 36 pt");
-  expect(app.texts()).toContain("14–16 pt");
+  expect(app.texts()).toContain("14–20 pt");
   await app.waitFor("Paseo v0.23 primitives");
   await app.press("id:gallery-segment-track-advanced");
   expect(app.accessibility("id:gallery-segment-track-advanced")?.pressed).toBe("true");

@@ -18,7 +18,8 @@ use lyrel_protocol::session::tunnels::{
     TunnelExposureState, TunnelStability, WorkspaceScriptTunnel,
 };
 use lyrel_protocol::session::workflows::{
-    self, WorkflowConflictPolicy, WorkflowDefinitionSource, WorkflowDefinitionSummary,
+    self, WorkflowConflictPolicy, WorkflowDefinitionSaveRequest,
+    WorkflowDefinitionSaveResponsePayload, WorkflowDefinitionSource, WorkflowDefinitionSummary,
     WorkflowDefinitionsListRequest, WorkflowDefinitionsListResponsePayload, WorkflowDiagnostic,
     WorkflowDiagnosticSeverity, WorkflowGateChoice, WorkflowGateResolveRequest,
     WorkflowGateResolveResponsePayload, WorkflowGateStatus, WorkflowGateSummary,
@@ -634,8 +635,8 @@ fn legacy_every_ms(ms: u64) -> ScheduleCadence {
 
 #[test]
 fn lyrel_workflow_extension_tags_and_dtos_roundtrip_without_affecting_paseo_parity() {
-    assert_eq!(workflows::INBOUND_TAGS.len(), 7);
-    assert_eq!(workflows::OUTBOUND_TAGS.len(), 8);
+    assert_eq!(workflows::INBOUND_TAGS.len(), 8);
+    assert_eq!(workflows::OUTBOUND_TAGS.len(), 9);
 
     // Every lyrel.workflow.* tag passes validate_lyrel_extension_tag and stays out of Paseo 288/322 sets.
     assert_eq!(ALL_INBOUND_TAGS.len(), 288);
@@ -661,11 +662,18 @@ fn lyrel_workflow_extension_tags_and_dtos_roundtrip_without_affecting_paseo_pari
         );
     }
 
-    // All 7 inbound messages round-trip through workflows::decode_inbound.
+    // All 8 inbound messages round-trip through workflows::decode_inbound.
     let inbound_cases = [
         WorkflowsInbound::DefinitionsListRequest(WorkflowDefinitionsListRequest {
             request_id: "wf-1".to_owned(),
             project_root: Some("/repo".to_owned()),
+        }),
+        WorkflowsInbound::DefinitionSaveRequest(WorkflowDefinitionSaveRequest {
+            request_id: "wf-1b".to_owned(),
+            project_root: "/repo".to_owned(),
+            filename: "demo.yaml".to_owned(),
+            yaml: "id: demo\n".to_owned(),
+            overwrite: true,
         }),
         WorkflowsInbound::YamlValidateRequest(WorkflowYamlValidateRequest {
             request_id: "wf-2".to_owned(),
@@ -802,12 +810,18 @@ fn lyrel_workflow_extension_tags_and_dtos_roundtrip_without_affecting_paseo_pari
         updated_at_ms: 1_700_000_001_000,
     };
 
-    // All 8 outbound messages round-trip through workflows::decode_outbound.
+    // All 9 outbound messages round-trip through workflows::decode_outbound.
     let outbound_cases = [
         WorkflowsOutbound::DefinitionsListResponse {
             payload: WorkflowDefinitionsListResponsePayload {
                 request_id: "wf-1".to_owned(),
-                definitions: vec![def_summary],
+                definitions: vec![def_summary.clone()],
+            },
+        },
+        WorkflowsOutbound::DefinitionSaveResponse {
+            payload: WorkflowDefinitionSaveResponsePayload {
+                request_id: "wf-1b".to_owned(),
+                definition: def_summary,
             },
         },
         WorkflowsOutbound::YamlValidateResponse {

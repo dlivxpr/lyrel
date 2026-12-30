@@ -226,7 +226,7 @@ test("Desktop 1280x800 E2E: @ and / suggestions, /mock handled-command, /clear, 
     // 5. Binary attachment upload (`0x10..=0x12`) + invalid SVG rejection
     await app.press("id:fixture-upload-png");
     await app.waitFor("pixel.png");
-    await app.waitFor("Uploaded");
+    await app.waitUntil(() => !app.texts().includes("Uploading…"));
 
     await app.press("id:fixture-upload-svg-bad");
     await app.waitFor("Unsupported image MIME type: image/svg+xml");
@@ -487,8 +487,6 @@ test("Desktop 1280x800 E2E: Add Project via directory_suggestions, New Workspace
     await app.waitFor("composer");
     await app.press("id:add-project-suggestion-0");
     await app.press("id:add-project-submit-btn");
-    await app.waitFor("id:add-project-success");
-    await app.press("id:add-project-cancel-btn");
     await app.waitFor("Projects: 1");
 
     // 2. New Workspace: verify both Worktree & Forge checkout are unlocked!

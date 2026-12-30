@@ -194,7 +194,7 @@ export function ScheduleLogsView(props: ScheduleLogsViewProps): JSX.Element {
                       <Surface
                         testID={`schedule-log-row-${entry.runId}`}
                         variant="card"
-                        class="gap-1.5 border border-border p-3"
+                        class="gap-1.5 border border-border-accent bg-surface-1 p-3"
                       >
                         <View class="flex-row flex-wrap items-center justify-between gap-2">
                           <Text class="text-xs font-semibold text-foreground tabular-nums">

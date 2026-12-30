@@ -240,6 +240,61 @@ export function DictationControl(props: DictationControlProps): JSX.Element {
           controller.phase() !== "idle" || controller.committedSegments().length > 0;
         if (!isVisible) return null;
 
+        // Paseo compact DictationOverlay bar (clean accent pill with X / meter / Pencil / ArrowUp icons)
+        if (props.compact && controller.phase() === "recording") {
+          return (
+            <View
+              testID="dictation-status-panel"
+              class="flex-row items-center gap-2 rounded-full bg-brand-accent px-2.5 py-1"
+            >
+              <Button
+                testID="dictation-cancel-btn"
+                variant="ghost"
+                size="sm"
+                class="size-7 rounded-full px-0"
+                accessibilityLabel={t("voice.dictation.cancelLabel")}
+                onPress={() => void controller.cancel()}
+              >
+                <Icon name="x" size="sm" tone="primary-foreground" />
+              </Button>
+              <AudioLevelMeter
+                active
+                elapsedMs={controller.elapsedMs()}
+                levelAnim={levelAnim}
+                reducedMotion={isReduced()}
+              />
+              <Button
+                testID="dictation-insert-btn"
+                variant="ghost"
+                size="sm"
+                class="size-7 rounded-full px-0"
+                accessibilityLabel={t("voice.dictation.insertAction")}
+                onPress={() => {
+                  finalAction.set("insert");
+                  void controller.finish();
+                }}
+              >
+                <Icon name="pencil" size="sm" tone="primary-foreground" />
+              </Button>
+              {props.onFinalAndSend ? (
+                <Button
+                  testID="dictation-insert-send-btn"
+                  variant="ghost"
+                  size="sm"
+                  class="size-7 rounded-full px-0"
+                  accessibilityLabel={t("voice.dictation.insertAndSendAction")}
+                  onPress={() => {
+                    finalAction.set("send");
+                    void controller.finish();
+                  }}
+                >
+                  <Icon name="arrow-up" size="sm" tone="primary-foreground" />
+                </Button>
+              ) : null}
+            </View>
+          );
+        }
+
         return (
           <Surface
             testID="dictation-status-panel"

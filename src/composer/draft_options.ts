@@ -18,6 +18,7 @@ export interface ModelSnapshot {
   readonly description?: string | null;
   readonly isDefault?: boolean;
   readonly isSelectable: boolean;
+  readonly legacy?: boolean;
   readonly thinkingOptions: readonly ThinkingOptionSnapshot[];
   readonly defaultThinkingOptionId?: string | null;
 }
@@ -46,6 +47,9 @@ export interface ProviderControlDescriptor {
   readonly kind: "select" | "boolean";
   readonly defaultValue?: unknown;
   readonly options?: readonly ProviderControlOption[];
+  readonly icon?: string | null;
+  readonly tooltip?: string | null;
+  readonly desktopTrigger?: "icon" | "label" | null;
 }
 
 export interface ProviderCapabilitiesSnapshot {
@@ -59,12 +63,14 @@ export interface ProviderCapabilitiesSnapshot {
 export interface ProviderCatalogSnapshot {
   readonly provider: string;
   readonly available: boolean;
+  readonly status?: "ready" | "loading" | "error" | "unavailable";
   readonly error?: string | null;
   readonly displayName?: string | null;
   readonly extends?: string | null;
   readonly catalogRefresh?: string | null;
   readonly contentHash?: string | null;
   readonly fetchedAt?: string | null;
+  readonly shownModels?: readonly string[];
   readonly capabilities: ProviderCapabilitiesSnapshot;
   readonly models: readonly ModelSnapshot[];
   readonly modes: readonly ModeSnapshot[];
@@ -144,16 +150,36 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
       typeof entry.contentHash === "string" ? entry.contentHash : null;
     const fetchedAt = typeof entry.fetchedAt === "string" ? entry.fetchedAt : null;
 
+    const rawStatus =
+      typeof entry.status === "string"
+        ? entry.status.toLowerCase()
+        : undefined;
+    const status: ProviderCatalogSnapshot["status"] =
+      rawStatus === "ready" ||
+      rawStatus === "loading" ||
+      rawStatus === "error" ||
+      rawStatus === "unavailable"
+        ? rawStatus
+        : errorReason
+          ? "error"
+          : entry.available === false
+            ? "unavailable"
+            : "ready";
+    const shownModels = asArray<unknown>(entry.shownModels)
+      .filter((x): x is string => typeof x === "string" && x.length > 0);
+
     if (!cat) {
       out.push({
         provider: providerId,
         available: false,
+        status,
         error: errorReason,
         displayName,
         extends: extendsParent,
         catalogRefresh,
         contentHash,
         fetchedAt,
+        shownModels: shownModels.length > 0 ? shownModels : undefined,
         capabilities: {
           supportsStreaming: false,
           supportsReasoningStream: false,
@@ -182,6 +208,7 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
         description: typeof m.description === "string" ? m.description : null,
         isDefault: Boolean(m.isDefault),
         isSelectable: m.isSelectable !== false,
+        legacy: Boolean(m.legacy),
         thinkingOptions: asArray<Record<string, unknown>>(m.thinkingOptions)
           .filter((t) => typeof t.id === "string" && t.id.length > 0)
           .map((t) => ({
@@ -218,28 +245,44 @@ export function parseProviderSnapshots(raw: unknown): ProviderCatalogSnapshot[] 
       cat.controls,
     )
       .filter((ctrl) => typeof ctrl.key === "string" && ctrl.key.length > 0)
-      .map((ctrl) => ({
-        key: String(ctrl.key),
-        label: typeof ctrl.label === "string" ? ctrl.label : String(ctrl.key),
-        kind: ctrl.kind === "boolean" ? "boolean" : "select",
-        defaultValue: ctrl.defaultValue,
-        options: asArray<Record<string, unknown>>(ctrl.options)
-          .filter((o) => typeof o.value === "string")
-          .map((o) => ({
-            value: String(o.value),
-            label: typeof o.label === "string" ? o.label : String(o.value),
-          })),
-      }));
+      .map((ctrl) => {
+        const isToggle = ctrl.type === "toggle" || ctrl.kind === "boolean";
+        const rawChoices = Array.isArray(ctrl.choices)
+          ? ctrl.choices
+          : Array.isArray(ctrl.options)
+            ? ctrl.options
+            : [];
+        return {
+          key: String(ctrl.key),
+          label: typeof ctrl.label === "string" ? ctrl.label : String(ctrl.key),
+          kind: isToggle ? "boolean" : "select",
+          defaultValue: ctrl.defaultValue,
+          icon: typeof ctrl.icon === "string" ? ctrl.icon : null,
+          tooltip: typeof ctrl.tooltip === "string" ? ctrl.tooltip : null,
+          desktopTrigger:
+            ctrl.desktopTrigger === "icon" || ctrl.desktopTrigger === "label"
+              ? ctrl.desktopTrigger
+              : null,
+          options: asArray<Record<string, unknown>>(rawChoices)
+            .filter((o) => typeof o.value === "string")
+            .map((o) => ({
+              value: String(o.value),
+              label: typeof o.label === "string" ? o.label : String(o.value),
+            })),
+        };
+      });
 
     out.push({
       provider: providerId,
       available: entry.available !== false && cat.available !== false,
+      status,
       error: errorReason,
       displayName,
       extends: extendsParent,
       catalogRefresh,
       contentHash,
       fetchedAt,
+      shownModels: shownModels.length > 0 ? shownModels : undefined,
       capabilities: {
         supportsStreaming: Boolean(rawCaps.supportsStreaming),
         supportsReasoningStream: Boolean(rawCaps.supportsReasoningStream),

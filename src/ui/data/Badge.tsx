@@ -30,27 +30,27 @@ export interface BadgeProps {
 }
 
 const VARIANT_CONTAINER_CLASSES: Record<BadgeVariant, string> = {
-  default: "border border-primary bg-primary",
-  secondary: "border border-border bg-secondary",
-  outline: "border border-border bg-transparent",
-  success: "border border-success bg-success",
-  warning: "border border-warning bg-warning",
-  info: "border border-info bg-info",
-  destructive: "border border-destructive bg-destructive",
+  default: "border border-transparent bg-brand-accent",
+  secondary: "border border-transparent bg-surface-3",
+  outline: "border border-border-accent bg-transparent",
+  success: "border border-transparent bg-status-success-tint",
+  warning: "border border-transparent bg-status-warning-tint",
+  info: "border border-transparent bg-info/15",
+  destructive: "border border-transparent bg-status-danger-tint",
 };
 
 const VARIANT_TEXT_CLASSES: Record<BadgeVariant, string> = {
-  default: "text-primary-foreground",
-  secondary: "text-secondary-foreground",
+  default: "text-brand-accent-foreground",
+  secondary: "text-foreground",
   outline: "text-foreground",
-  success: "text-success-foreground",
-  warning: "text-warning-foreground",
-  info: "text-info-foreground",
-  destructive: "text-primary-foreground",
+  success: "text-success",
+  warning: "text-warning",
+  info: "text-info",
+  destructive: "text-status-danger",
 };
 
 /**
- * Compact semantic status/category badge styled exclusively with theme tokens.
+ * Compact semantic status/category badge aligned with Paseo's tinted pill badges.
  */
 export function Badge(props: BadgeProps): JSX.Element {
   const variant = () => props.variant ?? "default";
@@ -61,7 +61,7 @@ export function Badge(props: BadgeProps): JSX.Element {
     <View
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
-      class={`self-start flex-row items-center gap-1 rounded-(--radius) ${sizeClass()} ${VARIANT_CONTAINER_CLASSES[variant()]} ${props.class ?? ""}`}
+      class={`self-start flex-row items-center gap-1 rounded-full ${sizeClass()} ${VARIANT_CONTAINER_CLASSES[variant()]} ${props.class ?? ""}`}
     >
       {() => {
         const child =
@@ -69,7 +69,7 @@ export function Badge(props: BadgeProps): JSX.Element {
             ? (props.children as () => JSX.Element)()
             : props.children;
         return typeof child === "string" || typeof child === "number" ? (
-          <Text class={`text-xs font-medium ${VARIANT_TEXT_CLASSES[variant()]}`}>
+          <Text class={`text-xs font-normal ${VARIANT_TEXT_CLASSES[variant()]}`}>
             {String(child)}
           </Text>
         ) : (

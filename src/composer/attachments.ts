@@ -28,6 +28,8 @@ export interface ComposerAttachment {
   readonly status: AttachmentStatus;
   /** Optional inline content for `text_snippet` or `chat_history` summaries. */
   readonly content?: string;
+  /** Optional raster preview URL (`data:image/*` or local proxy URL) for image thumbnails/lightbox. */
+  readonly dataUrl?: string;
   /** Daemon upload identifier returned by binary `file-transfer` (`0x10..=0x12`). */
   readonly uploadId?: string;
   /** Daemon stored path returned by binary `file-transfer`. */

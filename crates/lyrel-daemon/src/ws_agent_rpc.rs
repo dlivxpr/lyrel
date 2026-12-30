@@ -813,7 +813,8 @@ pub fn handle_agents_timeline_message(
         AgentsTimelineInbound::SendAgentMessageRequest(req) => {
             let client_message_id = req
                 .extra
-                .get("clientMessageId")
+                .get("messageId")
+                .or_else(|| req.extra.get("clientMessageId"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let source_agent_id = req
@@ -823,7 +824,8 @@ pub fn handle_agents_timeline_message(
                 .map(ToOwned::to_owned);
             let urgency = req
                 .extra
-                .get("urgency")
+                .get("activeTurnBehavior")
+                .or_else(|| req.extra.get("urgency"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let author = req.extra.get("author").cloned();
@@ -1505,7 +1507,8 @@ pub fn handle_agents_timeline_message(
             };
             let model = req
                 .extra
-                .get("model")
+                .get("modelId")
+                .or_else(|| req.extra.get("model"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -1549,7 +1552,8 @@ pub fn handle_agents_timeline_message(
             };
             let mode = req
                 .extra
-                .get("mode")
+                .get("modeId")
+                .or_else(|| req.extra.get("mode"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
@@ -1593,7 +1597,8 @@ pub fn handle_agents_timeline_message(
             };
             let thinking = req
                 .extra
-                .get("thinking")
+                .get("thinkingOptionId")
+                .or_else(|| req.extra.get("thinking"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let agents = Arc::clone(&state.agents);
@@ -1636,7 +1641,9 @@ pub fn handle_agents_timeline_message(
             };
             let options: BTreeMap<String, Value> = req
                 .extra
-                .get("providerOptions")
+                .get("config")
+                .and_then(|c| c.get("options"))
+                .or_else(|| req.extra.get("providerOptions"))
                 .or_else(|| req.extra.get("options"))
                 .and_then(Value::as_object)
                 .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
@@ -1728,7 +1735,8 @@ pub fn handle_agents_timeline_message(
                 .map(ToOwned::to_owned);
             let thinking = req
                 .extra
-                .get("thinking")
+                .get("thinkingOptionId")
+                .or_else(|| req.extra.get("thinking"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let labels = parse_string_map(req.extra.get("labels")).unwrap_or_default();
@@ -1829,7 +1837,8 @@ pub fn handle_agents_timeline_message(
             let labels = parse_string_map(req.extra.get("labels"));
             let thinking = req
                 .extra
-                .get("thinking")
+                .get("thinkingOptionId")
+                .or_else(|| req.extra.get("thinking"))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             let agents = Arc::clone(&state.agents);

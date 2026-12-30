@@ -192,26 +192,149 @@ export function computeAnchorAfterPrepend(
 }
 
 /**
- * Helper reading a tool call's display summary without throwing on malformed JSON.
+ * Helper reading a tool call's display model matching Paseo's `buildToolCallDisplayModel`:
+ * handles canonical `detail.type` (`shell`/`read`/`edit`/`write`/`search`/`fetch`/`plain_text`/`plan`/`speak`/`sub_agent`)
+ * as well as legacy `detail.kind` and `title`.
  */
 export function summarizeToolCall(item: Record<string, unknown>): {
   name: string;
   title: string;
+  secondaryLabel: string;
   status: string;
+  iconKind: string;
+  filePath: string | null;
+  detailType: string;
   detailText: string;
+  command: string | null;
+  output: string | null;
+  unifiedDiff: string | null;
+  content: string | null;
+  errorText: string | null;
 } {
   const name = typeof item.name === "string" ? item.name : "tool";
-  const title = typeof item.title === "string" ? item.title : name;
+  const detail =
+    item.detail && typeof item.detail === "object"
+      ? (item.detail as Record<string, unknown>)
+      : null;
+  const detailType =
+    typeof detail?.type === "string"
+      ? detail.type.toLowerCase()
+      : typeof detail?.kind === "string"
+        ? detail.kind.toLowerCase()
+        : normalizeToolCallKind(item);
   const status = typeof item.status === "string" ? item.status : "running";
+  const filePath =
+    typeof detail?.filePath === "string"
+      ? detail.filePath
+      : typeof detail?.path === "string"
+        ? detail.path
+        : typeof (item.input as Record<string, unknown> | undefined)?.filePath === "string"
+          ? String((item.input as Record<string, unknown>).filePath)
+          : typeof (item.input as Record<string, unknown> | undefined)?.path === "string"
+            ? String((item.input as Record<string, unknown>).path)
+            : null;
+  const command =
+    typeof detail?.command === "string"
+      ? detail.command
+      : typeof (item.input as Record<string, unknown> | undefined)?.command === "string"
+        ? String((item.input as Record<string, unknown>).command)
+        : null;
+  const output =
+    typeof detail?.output === "string"
+      ? detail.output
+      : typeof detail?.result === "string"
+        ? detail.result
+        : typeof item.output === "string"
+          ? item.output
+          : null;
+  const unifiedDiff =
+    typeof detail?.unifiedDiff === "string"
+      ? detail.unifiedDiff
+      : typeof detail?.diff === "string"
+        ? detail.diff
+        : null;
+  const content =
+    typeof detail?.content === "string"
+      ? detail.content
+      : typeof detail?.text === "string"
+        ? detail.text
+        : null;
+  const errorText =
+    typeof item.error === "string"
+      ? item.error
+      : typeof detail?.error === "string"
+        ? detail.error
+        : null;
+
+  const rawTitle = typeof item.title === "string" && item.title.trim() ? item.title.trim() : "";
+  const canonicalTitle = (() => {
+    if (rawTitle) return rawTitle;
+    switch (detailType) {
+      case "shell":
+        return "Shell";
+      case "read":
+        return "Read";
+      case "edit":
+        return "Edit";
+      case "write":
+        return "Write";
+      case "search":
+        return "Search";
+      case "fetch":
+        return "Fetch";
+      case "plan":
+        return "Plan";
+      case "speak":
+        return "Spoke";
+      case "sub_agent":
+      case "subagent":
+        return typeof detail?.subagentType === "string" ? detail.subagentType : "Task";
+      default:
+        return name;
+    }
+  })();
+
+  const secondaryLabel = (() => {
+    if (command) return command.replace(/\s+/g, " ").trim();
+    if (filePath) return filePath;
+    if (typeof detail?.query === "string") return detail.query;
+    if (typeof detail?.url === "string") return detail.url;
+    if (typeof detail?.description === "string") return detail.description;
+    return "";
+  })();
+
   let detailText = "";
-  if (item.detail !== undefined && item.detail !== null) {
+  if (command) {
+    detailText = `$ ${command}${output ? `\n\n${output}` : ""}`;
+  } else if (unifiedDiff) {
+    detailText = unifiedDiff;
+  } else if (content) {
+    detailText = content;
+  } else if (output) {
+    detailText = output;
+  } else if (item.detail !== undefined && item.detail !== null) {
     try {
       detailText = JSON.stringify(item.detail, null, 2);
     } catch {
       detailText = String(item.detail);
     }
   }
-  return { name, title, status, detailText };
+
+  return {
+    name,
+    title: canonicalTitle,
+    secondaryLabel,
+    status,
+    iconKind: detailType,
+    filePath,
+    detailType,
+    detailText,
+    command,
+    output,
+    unifiedDiff,
+    content,
+    errorText,
+  };
 }
 
 /**
@@ -279,10 +402,22 @@ export type TimelineDisplayEntry =
       readonly kind: "tool_group";
       readonly id: string;
       readonly toolKind: string;
+      readonly summaryLabel?: string;
       readonly items: readonly TimelineItemDto[];
       readonly runningCount: number;
       readonly failedCount: number;
       readonly completedCount: number;
+    }
+  | {
+      readonly kind: "turn_summary";
+      readonly id: string;
+      readonly turnId: string;
+      readonly toolCount: number;
+      readonly reasoningCount: number;
+      readonly summaryLabel: string;
+      readonly items: readonly TimelineItemDto[];
+      readonly runningCount: number;
+      readonly failedCount: number;
     }
   | {
       readonly kind: "turn_footer";
@@ -291,16 +426,79 @@ export type TimelineDisplayEntry =
     };
 
 /**
- * Collapses consecutive `tool_call` rows sharing the same normalized kind (2+ items)
- * into a single `tool_group` entry keyed by stable domain ID `group:<firstItemId>`.
+ * Formats a natural-language deduplicated summary for a mixed-kind activity group
+ * (e.g. "Ran 2 commands, read 3 files, edited 1 file").
  */
-export function groupTimelineItems(items: readonly TimelineItemDto[]): TimelineDisplayEntry[] {
+export function summarizeActivityGroup(items: readonly TimelineItemDto[]): string {
+  const counts = new Map<string, number>();
+  for (const entry of items) {
+    if (entry.itemType === "reasoning") {
+      counts.set("reasoning", (counts.get("reasoning") ?? 0) + 1);
+      continue;
+    }
+    const payload = (entry.item && typeof entry.item === "object"
+      ? entry.item
+      : {}) as Record<string, unknown>;
+    const kind = normalizeToolCallKind(payload);
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  const parts: string[] = [];
+  const add = (n: number | undefined, singular: string, plural: string) => {
+    if (!n) return;
+    parts.push(`${n} ${n === 1 ? singular : plural}`);
+  };
+  add(counts.get("shell"), "command", "commands");
+  add(counts.get("read"), "read", "reads");
+  add(counts.get("search"), "search", "searches");
+  add(counts.get("edit"), "edit", "edits");
+  add(counts.get("write"), "write", "writes");
+  add(counts.get("fetch"), "fetch", "fetches");
+  add(counts.get("subagent"), "subagent", "subagents");
+  add(counts.get("reasoning"), "thought", "thoughts");
+  for (const [k, n] of counts) {
+    if (
+      ![
+        "shell",
+        "read",
+        "search",
+        "edit",
+        "write",
+        "fetch",
+        "subagent",
+        "reasoning",
+      ].includes(k)
+    ) {
+      add(n, k, `${k}s`);
+    }
+  }
+  return parts.length > 0 ? parts.join(", ") : `${items.length} actions`;
+}
+
+export interface GroupTimelineOptions {
+  /** When `true`, also fold `reasoning` items into consecutive activity groups. */
+  collapseReasoning?: boolean;
+  /** When `true`, group mixed-kind consecutive tool calls into a single activity group. */
+  mixedKinds?: boolean;
+}
+
+/**
+ * Collapses consecutive `tool_call` (and optionally `reasoning`) rows into a single
+ * `tool_group` entry keyed by stable domain ID `group:<firstItemId>`.
+ */
+export function groupTimelineItems(
+  items: readonly TimelineItemDto[],
+  options?: GroupTimelineOptions,
+): TimelineDisplayEntry[] {
   const out: TimelineDisplayEntry[] = [];
+  const collapseReasoning = Boolean(options?.collapseReasoning);
+  const mixedKinds = Boolean(options?.mixedKinds);
+  const isGroupable = (entry: TimelineItemDto): boolean =>
+    entry.itemType === "tool_call" || (collapseReasoning && entry.itemType === "reasoning");
   let i = 0;
 
   while (i < items.length) {
     const current = items[i];
-    if (current.itemType !== "tool_call") {
+    if (!isGroupable(current)) {
       out.push({ kind: "item", id: current.id, item: current });
       i += 1;
       continue;
@@ -309,15 +507,23 @@ export function groupTimelineItems(items: readonly TimelineItemDto[]): TimelineD
     const payload = (current.item && typeof current.item === "object"
       ? current.item
       : {}) as Record<string, unknown>;
-    const toolKind = normalizeToolCallKind(payload);
+    const toolKind =
+      current.itemType === "reasoning" ? "reasoning" : normalizeToolCallKind(payload);
     const run: TimelineItemDto[] = [current];
     let j = i + 1;
 
-    while (j < items.length && items[j].itemType === "tool_call") {
-      const nextPayload = (items[j].item && typeof items[j].item === "object"
-        ? items[j].item
-        : {}) as Record<string, unknown>;
-      if (normalizeToolCallKind(nextPayload) !== toolKind) break;
+    while (j < items.length && isGroupable(items[j])) {
+      if (!mixedKinds) {
+        const nextKind =
+          items[j].itemType === "reasoning"
+            ? "reasoning"
+            : normalizeToolCallKind(
+                (items[j].item && typeof items[j].item === "object"
+                  ? items[j].item
+                  : {}) as Record<string, unknown>,
+              );
+        if (nextKind !== toolKind) break;
+      }
       run.push(items[j]);
       j += 1;
     }
@@ -328,10 +534,18 @@ export function groupTimelineItems(items: readonly TimelineItemDto[]): TimelineD
       let runningCount = 0;
       let failedCount = 0;
       let completedCount = 0;
+      const kindsSet = new Set<string>();
       for (const entry of run) {
+        if (entry.itemType === "reasoning") {
+          kindsSet.add("reasoning");
+          if (entry.streaming) runningCount += 1;
+          else completedCount += 1;
+          continue;
+        }
         const p = (entry.item && typeof entry.item === "object"
           ? entry.item
           : {}) as Record<string, unknown>;
+        kindsSet.add(normalizeToolCallKind(p));
         const status = typeof p.status === "string" ? p.status : "running";
         if (status === "running") runningCount += 1;
         else if (status === "failed") failedCount += 1;
@@ -340,7 +554,8 @@ export function groupTimelineItems(items: readonly TimelineItemDto[]): TimelineD
       out.push({
         kind: "tool_group",
         id: `group:${run[0].id}`,
-        toolKind,
+        toolKind: kindsSet.size === 1 ? [...kindsSet][0] : "mixed",
+        summaryLabel: kindsSet.size > 1 ? summarizeActivityGroup(run) : undefined,
         items: run,
         runningCount,
         failedCount,
@@ -426,9 +641,20 @@ export function buildTimelineDisplayEntries(
   isRunning: boolean,
   activeTurnId: string | null | undefined,
   includeTurnFooters: boolean,
+  displayOptions?: {
+    chatDisplay?: "full" | "collapseToolCalls" | "collapseTurns";
+    autoExpandReasoning?: boolean;
+  },
 ): TimelineDisplayEntry[] {
-  if (!includeTurnFooters) {
-    return groupTimelineItems(items);
+  const mode = displayOptions?.chatDisplay ?? "full";
+  const collapseReasoning = displayOptions?.autoExpandReasoning === false;
+  const groupOpts: GroupTimelineOptions = {
+    collapseReasoning: collapseReasoning && mode !== "full",
+    mixedKinds: mode === "collapseToolCalls",
+  };
+
+  if (!includeTurnFooters && mode !== "collapseTurns") {
+    return groupTimelineItems(items, groupOpts);
   }
 
   const summaries = new Map(
@@ -440,16 +666,66 @@ export function buildTimelineDisplayEntries(
 
   const flushBuffer = (turnId: string | null): void => {
     if (buffer.length === 0) return;
-    out.push(...groupTimelineItems(buffer));
-    if (turnId) {
-      const summary = summaries.get(turnId);
-      if (summary) {
+    const summary = turnId ? summaries.get(turnId) : undefined;
+    if (mode === "collapseTurns" && summary?.completed) {
+      const workItems = buffer.filter(
+        (it) => it.itemType === "tool_call" || it.itemType === "reasoning",
+      );
+      if (workItems.length > 0) {
+        const userMessages = buffer.filter((it) => it.itemType === "user_message");
+        const assistantMessages = buffer.filter(
+          (it) =>
+            it.itemType !== "user_message" &&
+            it.itemType !== "tool_call" &&
+            it.itemType !== "reasoning",
+        );
+        for (const u of userMessages) {
+          out.push({ kind: "item", id: u.id, item: u });
+        }
+        let runningCount = 0;
+        let failedCount = 0;
+        let toolCount = 0;
+        let reasoningCount = 0;
+        for (const w of workItems) {
+          if (w.itemType === "reasoning") {
+            reasoningCount += 1;
+            if (w.streaming) runningCount += 1;
+          } else {
+            toolCount += 1;
+            const p = (w.item && typeof w.item === "object"
+              ? w.item
+              : {}) as Record<string, unknown>;
+            if (p.status === "running") runningCount += 1;
+            else if (p.status === "failed") failedCount += 1;
+          }
+        }
         out.push({
-          kind: "turn_footer",
-          id: `footer:${turnId}`,
-          summary,
+          kind: "turn_summary",
+          id: `turn-summary:${turnId}`,
+          turnId: turnId!,
+          toolCount,
+          reasoningCount,
+          summaryLabel: summarizeActivityGroup(workItems),
+          items: workItems,
+          runningCount,
+          failedCount,
         });
+        for (const a of assistantMessages) {
+          out.push({ kind: "item", id: a.id, item: a });
+        }
+      } else {
+        out.push(...groupTimelineItems(buffer, groupOpts));
       }
+    } else {
+      out.push(...groupTimelineItems(buffer, groupOpts));
+    }
+
+    if (includeTurnFooters && turnId && summary) {
+      out.push({
+        kind: "turn_footer",
+        id: `footer:${turnId}`,
+        summary,
+      });
     }
     buffer = [];
   };

@@ -36,6 +36,35 @@ import {
 } from "./profiles";
 import { ModelBrowserPopover } from "./ModelBrowserPopover";
 
+function formatThinkingOptionLabel(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (lower === "xhigh" || lower === "extrahigh" || lower === "extra_high" || lower === "extra-high") {
+    return "Extra high";
+  }
+  if (!raw.trim()) return "";
+  const spaced = raw.replace(/[_-]+/g, " ").trim();
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function resolveModeIcon(modeId: string): "bot" | "shield" | "shield-check" | "shield-alert" {
+  const lower = modeId.toLowerCase();
+  if (lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo") || lower.includes("auto")) {
+    return "shield-alert";
+  }
+  if (lower.includes("accept") || lower.includes("allow")) {
+    return "shield-check";
+  }
+  if (lower.includes("plan") || lower.includes("ask") || lower.includes("safe")) {
+    return "shield";
+  }
+  return "bot";
+}
+
+function isUnattendedMode(modeId: string): boolean {
+  const lower = modeId.toLowerCase();
+  return lower.includes("unattended") || lower.includes("bypass") || lower.includes("yolo");
+}
+
 export interface AgentControlsProps {
   /** Authoritative daemon provider catalogs (empty when disconnected/loading). */
   catalogs: readonly ProviderCatalogSnapshot[];
@@ -55,6 +84,8 @@ export interface AgentControlsProps {
   refreshing?: boolean;
   /** Optional status callback (e.g. one-shot profile applied confirmation). */
   onNotice?: (message: string) => void;
+  /** Optional registration hook allowing `Mod+/` to toggle the active `ModelBrowserPopover`. */
+  registerModelPickerToggle?: (toggle: () => void) => () => void;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -136,14 +167,11 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
     const sel = props.selection;
     const editId = editingProfileId();
     if (editId) {
+      // Only update metadata when renaming/editing — do NOT overwrite the profile's
+      // saved provider/model/mode/thinking/options with whatever draft is currently active!
       agentProfileStore.update(editId, {
         name,
         description: profileDescDraft().trim() || undefined,
-        provider: sel.provider,
-        model: sel.model,
-        mode: sel.mode,
-        thinking: sel.thinking,
-        options: sel.options,
       });
     } else {
       agentProfileStore.create({
@@ -187,33 +215,75 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         const sel = props.selection;
 
         if (cats.length === 0) {
-          const hasHydrated =
-            Boolean(sel.provider || sel.model || sel.thinking);
+          // NEVER degrade to static raw text (`pi · k3.2-flash · max   刷新目录`) while catalogs load!
+          // Always render Paseo's interactive pill buttons immediately.
           return (
-            <View class="flex-row items-center gap-1.5">
-              {hasHydrated ? (
-                <Text
-                  testID="controls-hydrated-fallback"
-                  class="text-xs text-foreground"
-                >
-                  {[sel.provider, sel.model, sel.thinking]
-                    .filter((part): part is string => Boolean(part))
-                    .join(" · ")}
-                </Text>
-              ) : (
-                <Text class="text-xs text-muted-foreground">
-                  {t("composerDeep.controlsNoProviders")}
-                </Text>
-              )}
-              {props.onRefreshCatalogs ? (
+            <View class="flex-row flex-wrap items-center gap-1">
+              <Menu
+                testID="composer-plus-menu-btn"
+                trigger={
+                  <View
+                    accessibilityLabel={t("settingsProviders.moreComposerActions")}
+                    class="size-7 items-center justify-center rounded-md hover:bg-surface-hover"
+                  >
+                    <Icon name="plus" size="sm" tone="muted-foreground" />
+                  </View>
+                }
+              >
+                {props.onAttachFile ? (
+                  <>
+                    <MenuItem
+                      testID="composer-plus-attach-file"
+                      icon="file"
+                      onSelect={() => props.onAttachFile?.()}
+                    >
+                      {t("composerDeep.attachFileButton")}
+                    </MenuItem>
+                    <MenuSeparator />
+                  </>
+                ) : null}
+                <MenuItem onSelect={openProfilesDialog}>
+                  {t("composerDeep.profilesButton")}
+                </MenuItem>
+                {props.onRefreshCatalogs ? (
+                  <MenuItem onSelect={() => props.onRefreshCatalogs?.()}>
+                    {t("composerDeep.controlsRefresh")}
+                  </MenuItem>
+                ) : null}
+              </Menu>
+
+              <Button
+                testID="controls-hydrated-fallback"
+                variant="ghost"
+                size="sm"
+                disabled={props.disabled}
+                onPress={() => props.onRefreshCatalogs?.()}
+                class="h-7 gap-1.5 rounded-md px-2 hover:bg-surface-hover"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  {sel.provider ? <ProviderIcon provider={sel.provider} size="sm" /> : null}
+                  <Text class="max-w-44 truncate text-xs font-medium text-foreground">
+                    {sel.model || sel.provider || t("composerDeep.controlsNoProviders")}
+                  </Text>
+                  <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                </View>
+              </Button>
+
+              {sel.thinking ? (
                 <Button
-                  testID="controls-refresh-btn"
                   variant="ghost"
                   size="sm"
                   disabled={props.disabled}
                   onPress={() => props.onRefreshCatalogs?.()}
+                  class="h-7 gap-1 rounded-md px-2 hover:bg-surface-hover"
                 >
-                  {t("composerDeep.controlsRefresh")}
+                  <View class="flex-row items-center gap-1">
+                    <Icon name="brain" size="sm" tone="muted-foreground" />
+                    <Text class="text-xs font-medium text-muted-foreground">
+                      {formatThinkingOptionLabel(sel.thinking)}
+                    </Text>
+                    <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                  </View>
                 </Button>
               ) : null}
             </View>
@@ -245,7 +315,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
         );
         const thinkingItems = thinkingOpts.map((opt) => ({
           value: opt.id,
-          title: opt.label,
+          title: formatThinkingOptionLabel(opt.label || opt.id),
         }));
         const nativeControls = resolveAvailableProviderControls(cats, sel.provider);
 
@@ -253,6 +323,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
           const availableProviders = cats.filter((c) => c.available && c.provider !== "mock");
           const switchableProviders =
             availableProviders.length > 0 ? availableProviders : cats;
+          const activeMode = modes.find((m) => m.id === sel.mode);
 
           return (
             <View class="flex-row flex-wrap items-center gap-1">
@@ -261,7 +332,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 trigger={
                   <View
                     accessibilityLabel={t("settingsProviders.moreComposerActions")}
-                    class="size-7 items-center justify-center rounded-md hover:bg-accent/60"
+                    class="size-7 items-center justify-center rounded-md hover:bg-surface-hover"
                   >
                     <Icon name="plus" size="sm" tone="muted-foreground" />
                   </View>
@@ -287,21 +358,6 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                     {t("composerDeep.controlsRefresh")}
                   </MenuItem>
                 ) : null}
-                {modes.length > 1 ? (
-                  <>
-                    <MenuSeparator />
-                    {modes.map((m) => (
-                      <MenuItem
-                        checked={sel.mode === m.id}
-                        onSelect={() =>
-                          props.onChangeSelection({ ...sel, mode: m.id })
-                        }
-                      >
-                        {`${t("composerDeep.controlsMode")}: ${m.label}`}
-                      </MenuItem>
-                    ))}
-                  </>
-                ) : null}
                 {switchableProviders.length > 1 ? (
                   <>
                     <MenuSeparator />
@@ -319,6 +375,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 ) : null}
               </Menu>
 
+              {/* Fixed Paseo order: Model -> Thinking -> Mode -> Provider Feature Controls */}
               <ModelBrowserPopover
                 catalogs={cats}
                 selection={sel}
@@ -326,6 +383,7 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                 onChangeSelection={props.onChangeSelection}
                 onOpenProfilesDialog={openProfilesDialog}
                 onNotice={props.onNotice}
+                registerToggle={props.registerModelPickerToggle}
               />
 
               {thinkingItems.length > 0 ? (
@@ -350,6 +408,92 @@ export function AgentControls(props: AgentControlsProps): JSX.Element {
                   }}
                 />
               ) : null}
+
+              {modeItems.length > 1 ? (
+                <Select
+                  testID="controls-mode-select"
+                  variant="ghost"
+                  size="sm"
+                  presentation="auto"
+                  disabled={props.disabled}
+                  leadingIcon={
+                    <Icon
+                      name={resolveModeIcon(activeMode?.id ?? sel.mode ?? "")}
+                      size="sm"
+                      tone={isUnattendedMode(activeMode?.id ?? sel.mode ?? "") ? "warning" : "muted-foreground"}
+                    />
+                  }
+                  value={sel.mode}
+                  placeholder={t("composerDeep.controlsMode")}
+                  accessibilityLabel={t("composerDeep.controlsMode")}
+                  items={modeItems}
+                  onChange={({ value }) => {
+                    props.onChangeSelection({
+                      ...sel,
+                      mode: value,
+                    });
+                  }}
+                />
+              ) : null}
+
+              {nativeControls.map((ctrl) => {
+                if (ctrl.kind === "boolean") {
+                  const active = Boolean(sel.options[ctrl.key]);
+                  const iconName =
+                    ctrl.key.includes("fast") || ctrl.key.includes("speed")
+                      ? ("zap" as const)
+                      : ctrl.key.includes("plan")
+                        ? ("list-todo" as const)
+                        : ctrl.key.includes("accept")
+                          ? ("shield-check" as const)
+                          : ("settings" as const);
+                  return (
+                    <IconButton
+                      testID={`controls-toggle-${ctrl.key}`}
+                      icon={iconName}
+                      size="sm"
+                      variant="ghost"
+                      selected={active}
+                      disabled={props.disabled}
+                      accessibilityLabel={ctrl.label}
+                      onPress={() =>
+                        props.onChangeSelection({
+                          ...sel,
+                          options: {
+                            ...sel.options,
+                            [ctrl.key]: !active,
+                          },
+                        })
+                      }
+                    />
+                  );
+                }
+                if (ctrl.options && ctrl.options.length > 0) {
+                  return (
+                    <Select
+                      testID={`controls-native-${ctrl.key}`}
+                      variant="ghost"
+                      size="sm"
+                      presentation="auto"
+                      disabled={props.disabled}
+                      value={typeof sel.options[ctrl.key] === "string" ? String(sel.options[ctrl.key]) : null}
+                      placeholder={ctrl.label}
+                      accessibilityLabel={ctrl.label}
+                      items={ctrl.options.map((o) => ({ value: o.value, title: o.label }))}
+                      onChange={({ value }) =>
+                        props.onChangeSelection({
+                          ...sel,
+                          options: {
+                            ...sel.options,
+                            [ctrl.key]: value,
+                          },
+                        })
+                      }
+                    />
+                  );
+                }
+                return null;
+              })}
             </View>
           );
         }

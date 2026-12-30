@@ -1271,7 +1271,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   <Button
                     testID={`diff-hunk-revert-${hunk.index}`}
                     variant="ghost"
-                    size={controlSize()}
+                    size="sm"
                     reducedMotion={props.reducedMotion}
                     onPress={() => handleRevertHunk(hunk)}
                   >
@@ -1280,7 +1280,7 @@ export function DiffReviewPanel(props: DiffReviewPanelProps): JSX.Element {
                   <Button
                     testID={`diff-hunk-accept-${hunk.index}`}
                     variant="ghost"
-                    size={controlSize()}
+                    size="sm"
                     reducedMotion={props.reducedMotion}
                     onPress={() => handleAcceptHunk(hunk)}
                   >

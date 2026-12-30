@@ -4,6 +4,7 @@ import { commandBus } from "../actions";
 import {
   Badge,
   Button,
+  formatElapsedDuration,
   HoverCard,
   Icon,
   IconButton,
@@ -12,6 +13,7 @@ import {
   MenuItem,
   Sheet,
   Surface,
+  TextView,
 } from "../ui";
 import { AgentSessionUsageCard } from "../usage";
 import { isMultiAllowPermission, type TurnSummary } from "./timeline_utils";
@@ -26,13 +28,16 @@ export interface PermissionOptionDto {
 export interface QuestionOptionDto {
   label: string;
   description?: string | null;
+  preview?: string | null;
 }
 
 export interface QuestionPromptStepDto {
   id: string;
+  header?: string | null;
   question: string;
   required: boolean;
   multiSelect: boolean;
+  placeholder?: string | null;
   options?: QuestionOptionDto[];
 }
 
@@ -63,17 +68,6 @@ function permissionKindLabel(kind: string): string {
   if (lower === "reject_once") return t("timelineDeep.permissionKindRejectOnce");
   if (lower === "reject_always") return t("timelineDeep.permissionKindRejectAlways");
   return t("timelineDeep.permissionKindCustom");
-}
-
-function permissionButtonVariant(kind: string): "primary" | "outline" | "destructive" {
-  const lower = kind.toLowerCase();
-  if (lower === "reject_once" || lower === "reject_always" || lower.startsWith("reject")) {
-    return "destructive";
-  }
-  if (lower === "allow_once" || lower === "allow_always" || lower.startsWith("allow")) {
-    return "primary";
-  }
-  return "outline";
 }
 
 function formatTurnEndTime(raw: string | null): string | null {
@@ -115,76 +109,67 @@ export function PermissionApprovalCard(props: PermissionApprovalCardProps): JSX.
     <Surface
       testID={`permission-card-${props.request.permissionId}`}
       variant="card"
-      class="gap-2.5 border border-warning/50 bg-card p-3"
+      class="gap-2 rounded-lg border border-border bg-surface-1 p-3"
     >
-      <View class="flex-row flex-wrap items-center justify-between gap-2">
-        <View class="flex-row items-center gap-2">
-          <Icon name="alert-triangle" size="sm" tone="warning" />
-          <Text role="header" class="text-sm font-semibold text-foreground">
-            {props.request.title ?? t("timelineDeep.permissionTitle")}
-          </Text>
-        </View>
-        <Badge variant="outline" size="sm">
-          {t("timelineDeep.permissionToolLabel", { tool: props.request.toolName })}
-        </Badge>
+      <View class="flex-row items-center justify-between gap-2">
+        <Text role="header" class="text-sm font-medium text-foreground">
+          {props.request.title ?? props.request.toolName ?? t("timelineDeep.permissionTitle")}
+        </Text>
       </View>
 
       {props.request.description ? (
         <Text class="text-xs text-muted-foreground">{props.request.description}</Text>
       ) : null}
 
-      {() =>
-        multiAllow() ? (
-          <Surface
-            testID="permission-multi-allow-notice"
-            variant="muted"
-            class="flex-row items-center gap-2 border border-warning/40 px-2.5 py-1.5"
-          >
-            <Icon name="info" size="sm" tone="warning" />
-            <Text class="flex-1 text-xs font-medium text-foreground">
-              {t("timelineDeep.permissionMultiAllowNotice")}
-            </Text>
-          </Surface>
-        ) : null
-      }
-
       {() => {
         const preview = inputSummary();
         if (!preview) return null;
         return (
-          <View class="rounded-sm border border-border bg-muted p-2">
-            <Text class="font-mono text-xs text-muted-foreground">{preview}</Text>
+          <View class="rounded-md border border-border bg-surface-2 p-2.5" style={{ maxHeight: 200 }}>
+            <Text class="font-mono text-xs text-foreground">{preview}</Text>
           </View>
         );
       }}
 
-      {/* Strictly preserve exact server-sent option order! */}
-      <View testID="permission-options-list" class="flex-row flex-wrap items-center gap-2">
+      {() =>
+        multiAllow() ? (
+          <Text testID="permission-multi-allow-notice" class="text-xs text-muted-foreground">
+            {t("timelineDeep.permissionMultiAllowNotice")}
+          </Text>
+        ) : null
+      }
+
+      {/* Strictly preserve exact server-sent option order with Paseo Check/X outline buttons */}
+      <View testID="permission-options-list" class="flex-row flex-wrap items-center gap-2 pt-0.5">
         {() =>
-          props.request.options.map((opt, idx) => (
-            <Button
-              testID={`permission-option-${opt.optionId}`}
-              variant={permissionButtonVariant(opt.kind)}
-              size="sm"
-              disabled={props.busy}
-              accessibilityLabel={`${opt.label} (${permissionKindLabel(opt.kind)})`}
-              accessibilityHint={opt.description ?? undefined}
-              onPress={() => props.onSelectOption(props.request.permissionId, opt.optionId)}
-              class={`shrink-0 ${idx === 0 ? "" : ""}`}
-            >
-              {opt.label}
-            </Button>
-          ))
+          props.request.options.map((opt) => {
+            const lower = opt.kind.toLowerCase();
+            const isDeny = lower.startsWith("reject") || lower.startsWith("deny");
+            return (
+              <Button
+                testID={`permission-option-${opt.optionId}`}
+                variant="outline"
+                size="sm"
+                disabled={props.busy}
+                accessibilityLabel={`${opt.label} (${permissionKindLabel(opt.kind)})`}
+                accessibilityHint={opt.description ?? undefined}
+                onPress={() => props.onSelectOption(props.request.permissionId, opt.optionId)}
+                class="shrink-0 rounded-lg border-border-accent bg-surface-1 hover:bg-surface-2"
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Icon
+                    name={isDeny ? "x" : "check"}
+                    size="sm"
+                    tone={isDeny ? "status-danger" : "foreground"}
+                  />
+                  <Text class={`text-xs font-medium ${isDeny ? "text-muted-foreground" : "text-foreground"}`}>
+                    {opt.label}
+                  </Text>
+                </View>
+              </Button>
+            );
+          })
         }
-        <Button
-          testID="permission-cancel-btn"
-          variant="ghost"
-          size="sm"
-          disabled={props.busy}
-          onPress={() => props.onCancel(props.request.permissionId)}
-        >
-          {t("timelineDeep.permissionCancel")}
-        </Button>
       </View>
     </Surface>
   );
@@ -205,11 +190,53 @@ export interface QuestionStepCardProps {
  * Mounted outside recycled `List` rows so in-progress step drafts are never recycled away.
  */
 export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
-  const steps = () => props.request.questions ?? [];
+  const steps = (): QuestionPromptStepDto[] => {
+    if (props.request.questions && props.request.questions.length > 0) {
+      return props.request.questions;
+    }
+    // Parse Paseo canonical `request.input.questions` shape when flat `questions` is absent.
+    const rawInput =
+      props.request.input && typeof props.request.input === "object"
+        ? (props.request.input as Record<string, unknown>)
+        : null;
+    const rawQuestions = Array.isArray(rawInput?.questions) ? rawInput.questions : [];
+    const parsed: QuestionPromptStepDto[] = [];
+    for (let i = 0; i < rawQuestions.length; i++) {
+      const q = rawQuestions[i] as Record<string, unknown>;
+      if (!q || typeof q !== "object") continue;
+      const question = typeof q.question === "string" ? q.question : "";
+      if (!question) continue;
+      const optsRaw = Array.isArray(q.options) ? q.options : [];
+      const options: QuestionOptionDto[] = optsRaw
+        .map((o): QuestionOptionDto | null => {
+          if (!o || typeof o !== "object") return null;
+          const rec = o as Record<string, unknown>;
+          const label = typeof rec.label === "string" ? rec.label : "";
+          if (!label) return null;
+          return {
+            label,
+            description: typeof rec.description === "string" ? rec.description : null,
+            preview: typeof rec.preview === "string" ? rec.preview : null,
+          };
+        })
+        .filter((o): o is QuestionOptionDto => o !== null);
+      parsed.push({
+        id: typeof q.id === "string" && q.id ? q.id : `q-${i}`,
+        header: typeof q.header === "string" ? q.header : null,
+        question,
+        required: q.required !== false,
+        multiSelect: Boolean(q.multiSelect),
+        placeholder: typeof q.placeholder === "string" ? q.placeholder : null,
+        options,
+      });
+    }
+    return parsed;
+  };
   const stepIndex = signal(0);
   const answersById = signal<Record<string, QuestionAnswerDto>>({});
   const draftSingle = signal("");
   const draftMulti = signal<string[]>([]);
+  const draftOther = signal("");
 
   let lastPermissionId = props.request.permissionId;
   effect(() => {
@@ -221,6 +248,7 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
         answersById.set({});
         draftSingle.set("");
         draftMulti.set([]);
+        draftOther.set("");
       });
     }
   });
@@ -234,11 +262,42 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
     if (!step) {
       draftSingle.set("");
       draftMulti.set([]);
+      draftOther.set("");
       return;
     }
     const existing = answersById()[step.id];
     draftSingle.set(existing?.value ?? "");
     draftMulti.set(existing?.values ? [...existing.values] : []);
+    draftOther.set("");
+  };
+
+  const buildCurrentAnswer = (step: QuestionPromptStepDto): QuestionAnswerDto => {
+    if (step.multiSelect) {
+      const other = draftOther().trim();
+      const values = other ? [...draftMulti(), other] : draftMulti();
+      return { id: step.id, skipped: false, values };
+    }
+    return { id: step.id, skipped: false, value: draftSingle().trim() };
+  };
+
+  const commitDraftSilently = (): void => {
+    const step = currentStep();
+    if (!step) return;
+    const ans = buildCurrentAnswer(step);
+    const hasContent = step.multiSelect
+      ? (ans.values?.length ?? 0) > 0
+      : Boolean(ans.value && ans.value.length > 0);
+    if (hasContent) {
+      answersById.update((prev) => ({ ...prev, [step.id]: ans }));
+    }
+  };
+
+  const jumpToStep = (nextIdx: number): void => {
+    const list = steps();
+    if (nextIdx < 0 || nextIdx >= list.length) return;
+    commitDraftSilently();
+    stepIndex.set(nextIdx);
+    resetDraftForStep(list[nextIdx]);
   };
 
   const commitAndAdvance = (answer: QuestionAnswerDto): void => {
@@ -265,17 +324,14 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
     const step = currentStep();
     if (!step) return false;
     if (!step.required) return true;
-    if (step.multiSelect) return draftMulti().length > 0;
+    if (step.multiSelect) return draftMulti().length > 0 || draftOther().trim().length > 0;
     return draftSingle().trim().length > 0;
   };
 
   const handleNextOrSubmit = (): void => {
     const step = currentStep();
     if (!step || !canAdvance()) return;
-    const answer: QuestionAnswerDto = step.multiSelect
-      ? { id: step.id, skipped: false, values: draftMulti() }
-      : { id: step.id, skipped: false, value: draftSingle().trim() };
-    commitAndAdvance(answer);
+    commitAndAdvance(buildCurrentAnswer(step));
   };
 
   const handleSkipStep = (): void => {
@@ -288,7 +344,7 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
     <Surface
       testID={`question-card-${props.request.permissionId}`}
       variant="card"
-      class="gap-2.5 border border-info/50 bg-card p-3"
+      class="gap-2.5 rounded-lg border border-border-accent bg-surface-1 p-3"
     >
       {() => {
         const list = steps();
@@ -301,8 +357,8 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
           <View class="gap-2.5">
             <View class="flex-row flex-wrap items-center justify-between gap-2">
               <View class="flex-row items-center gap-2">
-                <Icon name="info" size="sm" tone="info" />
-                <Text role="header" class="text-sm font-semibold text-foreground">
+                <Icon name="help-circle" size="sm" tone="muted-foreground" />
+                <Text role="header" class="text-sm font-medium text-foreground">
                   {props.request.title ?? t("timelineDeep.questionTitle")}
                 </Text>
               </View>
@@ -321,56 +377,160 @@ export function QuestionStepCard(props: QuestionStepCardProps): JSX.Element {
               </View>
             </View>
 
-            <Text testID={`question-prompt-${step.id}`} class="text-sm font-medium text-foreground">
-              {step.question}
-            </Text>
-
-            {options.length > 0 ? (
-              <View class="flex-row flex-wrap gap-2">
-                {options.map((opt) => {
-                  const isSelected = () =>
-                    step.multiSelect
-                      ? draftMulti().includes(opt.label)
-                      : draftSingle() === opt.label;
+            {/* Tabbed QuestionNav when multiple steps exist */}
+            {list.length > 1 ? (
+              <View class="flex-row flex-wrap gap-1.5">
+                {list.map((q, idx) => {
+                  const isActive = idx === stepIndex();
+                  const existing = answersById()[q.id];
+                  const isAnswered = Boolean(
+                    existing &&
+                      (existing.skipped ||
+                        (existing.value && existing.value.length > 0) ||
+                        (existing.values && existing.values.length > 0)),
+                  );
                   return (
                     <Button
-                      testID={`question-option-${step.id}-${opt.label}`}
-                      variant={isSelected() ? "primary" : "outline"}
+                      testID={`question-nav-${idx}`}
+                      variant="outline"
                       size="sm"
-                      selected={isSelected()}
                       disabled={props.busy}
-                      accessibilityHint={opt.description ?? undefined}
-                      onPress={() => {
-                        if (step.multiSelect) {
-                          draftMulti.update((prev) =>
-                            prev.includes(opt.label)
-                              ? prev.filter((x) => x !== opt.label)
-                              : [...prev, opt.label],
-                          );
-                        } else {
-                          draftSingle.set(opt.label);
-                        }
-                      }}
+                      onPress={() => jumpToStep(idx)}
+                      class={`h-7 rounded-md px-2.5 py-0 ${
+                        isActive
+                          ? "border-border-focus bg-surface-2"
+                          : "border-border-accent bg-surface-1"
+                      }`}
                     >
-                      {opt.label}
+                      <View class="flex-row items-center gap-1.5">
+                        {isAnswered ? (
+                          <Icon name="check" size="xs" tone="brand-accent-bright" />
+                        ) : null}
+                        <Text
+                          class={`text-xs ${
+                            isActive ? "font-medium text-foreground" : "text-muted-foreground"
+                          }`}
+                        >
+                          {q.header || `${idx + 1}/${list.length}`}
+                        </Text>
+                      </View>
                     </Button>
                   );
                 })}
               </View>
             ) : null}
 
-            {!step.multiSelect ? (
+            <View class="gap-2" style={{ maxHeight: 280 }}>
+              <Text testID={`question-prompt-${step.id}`} class="text-sm font-medium text-foreground">
+                {step.question}
+              </Text>
+
+              {options.length > 0 ? (
+                <View class="gap-1">
+                  {options.map((opt) => {
+                    const isSelected = () =>
+                      step.multiSelect
+                        ? draftMulti().includes(opt.label)
+                        : draftSingle() === opt.label;
+                    return (
+                      <Button
+                        testID={`question-option-${step.id}-${opt.label}`}
+                        variant="ghost"
+                        size="sm"
+                        selected={isSelected()}
+                        disabled={props.busy}
+                        accessibilityHint={opt.description ?? undefined}
+                        onPress={() => {
+                          if (step.multiSelect) {
+                            draftMulti.update((prev) =>
+                              prev.includes(opt.label)
+                                ? prev.filter((x) => x !== opt.label)
+                                : [...prev, opt.label],
+                            );
+                          } else {
+                            draftSingle.set(opt.label);
+                          }
+                        }}
+                        class={`h-auto w-full items-start justify-start rounded-lg px-2.5 py-2 ${
+                          isSelected() ? "bg-surface-2" : "bg-transparent hover:bg-surface-2"
+                        }`}
+                      >
+                        <View class="w-full flex-row items-start gap-2.5">
+                          <View
+                            class={`mt-0.5 size-4 shrink-0 items-center justify-center border ${
+                              step.multiSelect ? "rounded-sm" : "rounded-full"
+                            } ${
+                              isSelected()
+                                ? step.multiSelect
+                                  ? "border-brand-accent bg-brand-accent"
+                                  : "border-brand-accent bg-transparent"
+                                : "border-foreground-extra-muted bg-transparent"
+                            }`}
+                          >
+                            {isSelected() && step.multiSelect ? (
+                              <Icon name="check" size="xs" tone="primary-foreground" />
+                            ) : isSelected() && !step.multiSelect ? (
+                              <View class="size-2 rounded-full bg-brand-accent" />
+                            ) : null}
+                          </View>
+                          <View class="min-w-0 flex-1 gap-1">
+                            <TextView
+                              markdown={opt.label}
+                              styles={{
+                                root: { fontSize: 13 },
+                                paragraph: { fontSize: 13 },
+                              }}
+                            />
+                            {opt.description ? (
+                              <View testID="question-form-option-description">
+                                <TextView
+                                  markdown={opt.description}
+                                  styles={{
+                                    root: { fontSize: 12 },
+                                    paragraph: { fontSize: 12 },
+                                  }}
+                                />
+                              </View>
+                            ) : null}
+                            {opt.preview ? (
+                              <View
+                                testID="question-form-option-preview"
+                                class="rounded-md border border-border bg-surface-0 p-2"
+                                style={{ maxHeight: 160 }}
+                              >
+                                <Text class="font-mono text-xs text-muted-foreground">
+                                  {opt.preview}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+                        </View>
+                      </Button>
+                    );
+                  })}
+                </View>
+              ) : null}
+
               <Input
                 testID={`question-input-${step.id}`}
                 size="sm"
-                value={draftSingle()}
+                value={step.multiSelect ? draftOther() : draftSingle()}
                 disabled={props.busy}
-                placeholder={t("timelineDeep.questionCustomPlaceholder")}
-                onChange={({ value }) => draftSingle.set(value)}
+                placeholder={
+                  step.placeholder ?? t("timelineDeep.questionCustomPlaceholder")
+                }
+                onChange={({ value }) => {
+                  if (step.multiSelect) {
+                    draftOther.set(value);
+                  } else {
+                    draftSingle.set(value);
+                  }
+                }}
               />
-            ) : null}
+            </View>
 
-            <View class="flex-row flex-wrap items-center justify-between gap-2 pt-1">
+            {/* Sticky actions row */}
+            <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
               <View class="flex-row flex-wrap items-center gap-2">
                 <Button
                   testID="question-next-submit-btn"
@@ -464,23 +624,20 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
   const durationLabel = () => {
     const ms = props.summary.durationMs;
     if (ms === null) return null;
-    const sec = (ms / 1000).toFixed(ms < 10_000 ? 1 : 0);
-    return t("timelineDeep.turnDuration", { seconds: sec });
+    return formatElapsedDuration(ms);
   };
+  const endedAtLabel = () =>
+    props.summary.completed ? formatTurnEndTime(props.summary.endedAt) : null;
+  const hasProviderMetrics = () =>
+    (props.inputTokens != null && props.inputTokens > 0) ||
+    (props.outputTokens != null && props.outputTokens > 0) ||
+    props.contextWindowTokens != null;
   const contextTokens = () => {
     if (props.contextWindowTokens != null) return props.contextWindowTokens;
     if (props.inputTokens != null && props.outputTokens != null) {
       return props.inputTokens + props.outputTokens;
     }
     return null;
-  };
-  const turnTokensLabel = () => {
-    if (!props.summary.completed) return null;
-    const total = (props.inputTokens ?? 0) + (props.outputTokens ?? 0);
-    if (total <= 0) return null;
-    const formatted =
-      total >= 1000 ? `${(total / 1000).toFixed(total >= 10_000 ? 0 : 1)}k` : String(total);
-    return t("timelineDeep.turnTokensShort", { count: formatted });
   };
 
   let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -545,7 +702,8 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
   return (
     <View
       testID={`turn-footer-${props.summary.turnId}`}
-      class="flex-row flex-wrap items-center gap-1 pt-1"
+      class="mt-3 flex-row items-center gap-1 pb-6"
+      style={{ minHeight: 24 }}
     >
       {props.summary.completed && props.summary.copyText ? (
         <IconButton
@@ -564,16 +722,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
         />
       ) : null}
 
-      {props.readOnly ? (
-        <IconButton
-          testID={`turn-fork-btn-${props.summary.turnId}`}
-          icon="git-fork"
-          size="sm"
-          variant="ghost"
-          disabled
-          accessibilityLabel={t("timelineDeep.readOnlyDisabledFork")}
-        />
-      ) : (
+      {props.readOnly ? null : (
         <Menu
           testID={`turn-fork-menu-${props.summary.turnId}`}
           presentation="auto"
@@ -587,7 +736,7 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
               class="size-7 px-0"
               accessibilityLabel={t("timelineDeep.forkAction")}
             >
-              <Icon name="git-fork" size="sm" tone="muted-foreground" />
+              <Icon name="split" size="sm" tone="muted-foreground" />
             </Button>
           }
         >
@@ -608,108 +757,78 @@ export function TurnFooterBar(props: TurnFooterBarProps): JSX.Element {
         </Menu>
       )}
 
-      {platform.desktop ? (
-        <HoverCard
-          openDelay={120}
-          closeDelay={180}
-          reducedMotion={props.reducedMotion}
-          testID={`turn-usage-hovercard-${props.summary.turnId}`}
-          trigger={
+      {() => {
+        if (!hasProviderMetrics()) return null;
+        return platform.desktop ? (
+          <HoverCard
+            openDelay={120}
+            closeDelay={180}
+            reducedMotion={props.reducedMotion}
+            testID={`turn-usage-hovercard-${props.summary.turnId}`}
+            trigger={
+              <IconButton
+                testID={`turn-usage-trigger-${props.summary.turnId}`}
+                icon="bar-chart-2"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
+              />
+            }
+          >
+            {renderUsageBody()}
+          </HoverCard>
+        ) : (
+          <View>
             <IconButton
               testID={`turn-usage-trigger-${props.summary.turnId}`}
               icon="bar-chart-2"
               size="sm"
               variant="ghost"
               accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
+              onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, true)}
             />
-          }
-        >
-          {renderUsageBody()}
-        </HoverCard>
-      ) : (
-        <View>
-          <IconButton
-            testID={`turn-usage-trigger-${props.summary.turnId}`}
-            icon="bar-chart-2"
-            size="sm"
-            variant="ghost"
-            accessibilityLabel={t("timelineDeep.turnUsageTrigger")}
-            onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, true)}
-          />
-          <Sheet
-            open={Boolean(props.usageSheetOpen)}
-            side="bottom"
-            detents={["medium"]}
-            accessibilityLabel={t("timelineDeep.turnUsageTitle")}
-            testID={`turn-usage-sheet-${props.summary.turnId}`}
-            onOpenChange={({ open }) =>
-              props.onUsageSheetOpenChange?.(props.summary.turnId, open)
-            }
-            footer={
-              <Button
-                testID={`turn-usage-sheet-close-${props.summary.turnId}`}
-                variant="outline"
-                size="sm"
-                onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, false)}
-              >
-                {t("timelineDeep.turnUsageClose")}
-              </Button>
-            }
-          >
-            <View class="p-4">{renderUsageBody()}</View>
-          </Sheet>
-        </View>
-      )}
-
-      {props.summary.completed ? (
-        <IconButton
-          testID={`turn-rewind-btn-${props.summary.turnId}`}
-          icon="rotate-ccw"
-          size="sm"
-          variant="ghost"
-          disabled={Boolean(props.readOnly)}
-          accessibilityLabel={
-            props.readOnly
-              ? t("timelineDeep.readOnlyDisabledRewind")
-              : t("timelineDeep.rewindAction")
-          }
-          onPress={() => props.onRequestRewind?.(props.summary)}
-        />
-      ) : null}
-
-      {turnTokensLabel() ? (
-        <Text
-          testID={`turn-stats-${props.summary.turnId}`}
-          class="pl-1 text-xs text-muted-foreground tabular-nums"
-        >
-          {turnTokensLabel()}
-        </Text>
-      ) : null}
-
-      {durationLabel() ? (
-        <Text
-          testID={`turn-worked-${props.summary.turnId}`}
-          class="pl-1 text-xs text-muted-foreground tabular-nums"
-        >
-          {t("timelineDeep.turnWorked", {
-            seconds: durationLabel()?.replace(/s$/, "") ?? "0",
-          })}
-        </Text>
-      ) : null}
-      {() => {
-        const endedAt = props.summary.completed ? formatTurnEndTime(props.summary.endedAt) : null;
-        return endedAt ? (
-          <Text class="text-xs text-muted-foreground tabular-nums">
-            {t("timelineDeep.turnEndedAt", { at: endedAt })}
-          </Text>
-        ) : null;
+            <Sheet
+              open={Boolean(props.usageSheetOpen)}
+              side="bottom"
+              detents={["medium"]}
+              accessibilityLabel={t("timelineDeep.turnUsageTitle")}
+              testID={`turn-usage-sheet-${props.summary.turnId}`}
+              onOpenChange={({ open }) =>
+                props.onUsageSheetOpenChange?.(props.summary.turnId, open)
+              }
+              footer={
+                <Button
+                  testID={`turn-usage-sheet-close-${props.summary.turnId}`}
+                  variant="outline"
+                  size="sm"
+                  onPress={() => props.onUsageSheetOpenChange?.(props.summary.turnId, false)}
+                >
+                  {t("timelineDeep.turnUsageClose")}
+                </Button>
+              }
+            >
+              <View class="p-4">{renderUsageBody()}</View>
+            </Sheet>
+          </View>
+        );
       }}
 
-      {!props.summary.completed ? (
-        <Badge variant="info" size="sm">
-          {t("timelineDeep.forkLiveLabel")}
-        </Badge>
-      ) : null}
+      {() => {
+        const dur = durationLabel();
+        const ended = endedAtLabel();
+        if (!dur && !ended) return null;
+        return (
+          <View
+            testID={`turn-worked-${props.summary.turnId}`}
+            class="pl-1"
+            accessibilityLabel={ended ? `${t("timelineDeep.turnWorked", { seconds: dur ?? "0s" })}, ${t("timelineDeep.turnEndedAt", { at: ended })}` : undefined}
+          >
+            <Text class="text-[13px] text-muted-foreground tabular-nums">
+              {dur ? t("timelineDeep.turnWorked", { seconds: dur }) : ended ?? ""}
+            </Text>
+          </View>
+        );
+      }}
     </View>
   );
 }

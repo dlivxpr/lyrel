@@ -4,6 +4,7 @@ import {
   createMotion,
   effect,
   motions,
+  signal,
   Text,
   View,
   type JSX,
@@ -24,6 +25,119 @@ export interface IndicatorBaseProps {
 export interface RunningIndicatorProps extends IndicatorBaseProps {
   /** Accessible label announced while agent turn is active. */
   label?: string;
+}
+
+/**
+ * Formats an elapsed duration matching Paseo's `formatDuration`:
+ * `5s`, `31s`, `1m 4s`, `1h 2m`.
+ */
+export function formatElapsedDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) {
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  const remMinutes = minutes % 60;
+  return remMinutes > 0 ? `${hours}h ${remMinutes}m` : `${hours}h`;
+}
+
+/**
+ * Paseo's synchronized 14px 2×3 six-dot Braille-like `SyncedLoader`
+ * (`SYNCED_LOADER_DOT_COUNT = 6`, `950ms` clockwise pulse cycle).
+ */
+export function SyncedLoader(props: IndicatorBaseProps): JSX.Element {
+  const reduced = () => effectiveReducedMotion(props.reducedMotion);
+  const phase = signal(0);
+
+  // Clockwise 2×3 grid step indices matching Paseo `components/synced-loader/index.tsx`
+  const GRID_STEPS = [
+    [0, 1],
+    [5, 2],
+    [4, 3],
+  ] as const;
+  const OPACITIES = [1, 0.14, 0.78, 0.14, 0.56, 0.34] as const;
+
+  effect(() => {
+    if (reduced()) {
+      phase.set(0);
+      return;
+    }
+    const id = setInterval(() => {
+      phase.update((p) => (p + 1) % 6);
+    }, 158);
+    cleanup(() => clearInterval(id));
+  });
+
+  const dotOpacity = (step: number): number => {
+    const idx = (step - phase() + 6) % 6;
+    return OPACITIES[idx];
+  };
+
+  return (
+    <View
+      testID={props.testID}
+      role="progressbar"
+      accessibilityLabel={t("timeline.running")}
+      accessibilityState={{ busy: true }}
+      class={`shrink-0 items-center justify-center ${props.class ?? ""}`}
+      style={{ width: 14, height: 14, gap: 2 }}
+    >
+      {GRID_STEPS.map((pair) => (
+        <View class="flex-row items-center justify-center" style={{ gap: 2.5 }}>
+          {pair.map((step) => (
+            <View
+              class="rounded-full bg-foreground"
+              style={{
+                width: 3,
+                height: 3,
+                opacity: dotOpacity(step),
+              }}
+            />
+          ))}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+export interface LiveElapsedProps {
+  /** Epoch milliseconds when the turn started. */
+  startedAtMs?: number | null;
+  /** Optional prefix (e.g. `"Worked for"`). */
+  prefix?: string;
+  readonly testID?: string;
+  readonly class?: string;
+}
+
+/** 1-second ticking elapsed duration matching Paseo's `LiveElapsed` (`tabular-nums`). */
+export function LiveElapsed(props: LiveElapsedProps): JSX.Element {
+  const now = signal(Date.now());
+  const baseMs = props.startedAtMs ?? Date.now();
+
+  effect(() => {
+    const id = setInterval(() => {
+      now.set(Date.now());
+    }, 1000);
+    cleanup(() => clearInterval(id));
+  });
+
+  const label = () => {
+    const elapsed = formatElapsedDuration(Math.max(0, now() - (props.startedAtMs ?? baseMs)));
+    return props.prefix ? `${props.prefix} ${elapsed}` : elapsed;
+  };
+
+  return (
+    <Text
+      testID={props.testID}
+      class={`text-[13px] text-muted-foreground ${props.class ?? ""}`}
+      style={{ fontVariant: ["tabular-nums"] }}
+    >
+      {label()}
+    </Text>
+  );
 }
 
 /**

@@ -88,10 +88,10 @@ export function Field(props: FieldProps): JSX.Element {
       <View testID={props.testID} class={`gap-1.5 ${props.class ?? ""}`}>
         <View class="flex-row items-center justify-between gap-2">
           <View class="flex-row items-center gap-1">
-            <Text class="text-sm font-medium text-foreground">{props.label}</Text>
+            <Text class="text-sm font-normal text-muted-foreground">{props.label}</Text>
             {() =>
               props.required ? (
-                <Text class="text-sm font-medium text-destructive" accessibilityElementsHidden>
+                <Text class="text-sm font-normal text-muted-foreground" accessibilityElementsHidden>
                   *
                 </Text>
               ) : null

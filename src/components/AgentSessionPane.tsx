@@ -1,9 +1,10 @@
-import { batch, cleanup, effect, List, platform, Scroll, signal, Text, View, type JSX, type ListRef } from "nsh";
+import { batch, cleanup, effect, platform, signal, Text, View, type JSX, type ListRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
   HostRuntime,
   type HostApi,
   type PaneFindResultDto,
+  type ScheduleRecordDto,
   type TimelineBatchDto,
   type TimelineItemDto,
 } from "lyrel-native";
@@ -17,6 +18,7 @@ import {
   parseChildAgentsForParent,
   parseHeartbeatListResponse,
   parseQueueListResponse,
+  parseQueueSyncResponse,
   parseSubagentListResponse,
   parseTaskItemsArray,
   parseTasksFromAgentRecord,
@@ -34,6 +36,7 @@ import {
   AlertDialog,
   Badge,
   Button,
+  Icon,
   IconButton,
   StatusPill,
   Surface,
@@ -107,6 +110,10 @@ export interface AgentSessionPaneProps {
   diffStats?: { additions: number; deletions: number; files?: number } | null;
   /** Opens the Changes panel when clicking the above-composer diff stat pill. */
   onOpenChanges?: () => void;
+  /** Optional handler invoked by `/exit` (`/quit`, `/q`) to archive the current agent. */
+  onArchiveAgent?: () => Promise<void>;
+  /** Optional handler invoked by `/clear` (`/new`) to archive this agent and open a fresh draft tab. */
+  onReplaceWithDraft?: (selection: DraftOptionSelection) => Promise<void>;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -136,9 +143,49 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const startSeq = signal<number | null>(null);
   const inputTokens = signal<number | null>(null);
   const outputTokens = signal<number | null>(null);
+  const contextMaxTokens = signal<number | null>(null);
   const hydratedProvider = signal<string | undefined>(props.initialProvider);
   const hydratedModel = signal<string | undefined>(props.initialModel);
   const hydratedThinking = signal<string | undefined>(props.initialThinking);
+  const stagedSwitch = signal<DraftOptionSelection | null>(null);
+  let useScheduleBackedHeartbeats = false;
+
+  const sentMessages = (): string[] => {
+    const rows = items();
+    const out: string[] = [];
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const row = rows[i];
+      if (row.itemType !== "user_message" || !row.item || typeof row.item !== "object") continue;
+      const text = (row.item as Record<string, unknown>).text;
+      if (typeof text === "string" && text.trim().length > 0) {
+        out.push(text.trim());
+      }
+    }
+    return out;
+  };
+
+  const scheduleToHeartbeatDto = (s: ScheduleRecordDto): HeartbeatDto => ({
+    id: s.id,
+    agentId: s.targetAgentId ?? props.agentId,
+    label: s.name?.trim() || t("composerTracks.heartbeatDefaultLabel"),
+    cron: s.cronExpression ?? "",
+    prompt: s.prompt,
+    enabled: s.status === "active",
+    lastTriggeredAt: s.lastRunAt ?? null,
+    triggerCount: s.runCount ?? 0,
+  });
+
+  const isUnsupportedMethodError = (err: unknown): boolean => {
+    const msg = String(err).toLowerCase();
+    return (
+      msg.includes("unknown") ||
+      msg.includes("unsupported") ||
+      msg.includes("not found") ||
+      msg.includes("not implemented") ||
+      msg.includes("unrecognized") ||
+      msg.includes("invalid_request")
+    );
+  };
 
   // Pending permission / question cards pinned outside recycled List rows.
   const pendingPermissions = signal<PermissionRequestDto[]>([]);
@@ -263,6 +310,19 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
             provider?: string;
             model?: string | null;
             thinking?: string | null;
+            thinkingOptionId?: string | null;
+            currentModeId?: string | null;
+            runtimeInfo?: {
+              model?: string | null;
+              thinkingOptionId?: string | null;
+            } | null;
+            lastUsage?: {
+              inputTokens?: number | null;
+              outputTokens?: number | null;
+              contextWindowUsedTokens?: number | null;
+              contextWindowMaxTokens?: number | null;
+              totalCostUsd?: number | null;
+            } | null;
           };
         };
       };
@@ -275,11 +335,22 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           if (typeof rec.provider === "string" && rec.provider) {
             hydratedProvider.set(rec.provider);
           }
-          if (typeof rec.model === "string" && rec.model) {
-            hydratedModel.set(rec.model);
+          const modelVal = rec.runtimeInfo?.model ?? rec.model;
+          if (typeof modelVal === "string" && modelVal) {
+            hydratedModel.set(modelVal);
           }
-          if (typeof rec.thinking === "string" && rec.thinking) {
-            hydratedThinking.set(rec.thinking);
+          const thinkingVal =
+            rec.runtimeInfo?.thinkingOptionId ?? rec.thinkingOptionId ?? rec.thinking;
+          if (typeof thinkingVal === "string" && thinkingVal) {
+            hydratedThinking.set(thinkingVal);
+          }
+          const usage = rec.lastUsage;
+          if (usage) {
+            if (typeof usage.inputTokens === "number") inputTokens.set(usage.inputTokens);
+            if (typeof usage.outputTokens === "number") outputTokens.set(usage.outputTokens);
+            if (typeof usage.contextWindowMaxTokens === "number") {
+              contextMaxTokens.set(usage.contextWindowMaxTokens);
+            }
           }
         }
         const agentTasks = parseTasksFromAgentRecord(resp);
@@ -303,7 +374,17 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         queueHeld.set(parsed.held);
       });
     } catch {
-      // Ignore transient queue hydrate failures.
+      try {
+        const syncResp = await activeApi.queueOperation(props.agentId, "sync", {});
+        if (disposed) return;
+        const parsed = parseQueueSyncResponse(syncResp, props.agentId);
+        batch(() => {
+          queueItems.set(parsed.items);
+          queueHeld.set(parsed.held);
+        });
+      } catch {
+        // Ignore transient queue hydrate failures.
+      }
     }
   };
 
@@ -328,13 +409,34 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const refreshHeartbeats = async (): Promise<void> => {
     if (!activeApi || disposed) return;
     const seq = ++heartbeatSeq;
+    const loadFromSchedules = async () => {
+      const list = await activeApi!.listSchedules();
+      if (!disposed && seq === heartbeatSeq) {
+        heartbeats.set(
+          list.schedules
+            .filter((s) => s.targetKind === "existing_agent" && s.targetAgentId === props.agentId)
+            .map(scheduleToHeartbeatDto),
+        );
+      }
+    };
     try {
+      if (useScheduleBackedHeartbeats) {
+        await loadFromSchedules();
+        return;
+      }
       const resp = await activeApi.manageHeartbeat(props.agentId, "list", {});
       if (!disposed && seq === heartbeatSeq) {
         heartbeats.set(parseHeartbeatListResponse(resp));
       }
-    } catch {
-      // Ignore transient heartbeat hydrate failures.
+    } catch (err) {
+      if (isUnsupportedMethodError(err)) {
+        useScheduleBackedHeartbeats = true;
+        try {
+          await loadFromSchedules();
+        } catch {
+          // Ignore fallback errors.
+        }
+      }
     }
   };
 
@@ -420,9 +522,21 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi || permissionBusy()) return;
     permissionBusy.set(true);
     try {
+      const req = pendingPermissions().find((p) => p.permissionId === permissionId);
+      const opt = req?.options.find((o) => o.optionId === optionId);
+      const kindLower = (opt?.kind ?? "").toLowerCase();
+      const idLower = optionId.toLowerCase();
+      const isDeny =
+        kindLower.startsWith("reject") ||
+        kindLower.startsWith("deny") ||
+        idLower.startsWith("reject") ||
+        idLower.startsWith("deny") ||
+        idLower === "cancel";
       await activeApi.replyPermission(props.agentId, permissionId, {
         optionId,
-        cancelled: false,
+        selectedActionId: optionId,
+        behavior: isDeny ? "deny" : "allow",
+        cancelled: isDeny,
       });
       pendingPermissions.update((prev) => prev.filter((p) => p.permissionId !== permissionId));
       statusBanner.set(t("timelineDeep.permissionResolved"));
@@ -579,6 +693,35 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     }
   };
 
+  const applyStagedProviderSwitchIfNeeded = async (): Promise<void> => {
+    const sw = stagedSwitch();
+    if (!sw || !activeApi) return;
+    await activeApi.rawRpc(
+      {
+        type: "agent.provider.switch.request",
+        agentId: props.agentId,
+        provider: sw.provider,
+        model: sw.model,
+        modelId: sw.model,
+        modeId: sw.mode,
+        thinkingOptionId: sw.thinking,
+        providerOptions: sw.options,
+      },
+      false,
+      15_000,
+    );
+    batch(() => {
+      hydratedProvider.set(sw.provider);
+      hydratedModel.set(sw.model ?? undefined);
+      hydratedThinking.set(sw.thinking ?? undefined);
+      stagedSwitch.set(null);
+    });
+    lastAppliedOptions = {
+      ...sw,
+      options: sw.options ? { ...sw.options } : {},
+    };
+  };
+
   const handleSend = async (
     text: string,
     clientMessageId: string,
@@ -588,6 +731,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) {
       throw new Error(t("composer.disconnected"));
     }
+    await applyStagedProviderSwitchIfNeeded();
     const res = await activeApi.sendPrompt(props.agentId, {
       text,
       clientMessageId,
@@ -608,6 +752,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) {
       throw new Error(t("composer.disconnected"));
     }
+    await applyStagedProviderSwitchIfNeeded();
     const res = await activeApi.steerAgent(props.agentId, {
       text,
       clientMessageId,
@@ -672,12 +817,35 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   const handleCreateHeartbeat = async (input: HeartbeatDraftInput): Promise<void> => {
     if (!activeApi) return;
     heartbeatSeq += 1;
-    await activeApi.manageHeartbeat(props.agentId, "create", {
-      label: input.label,
-      cron: input.cron,
-      prompt: input.prompt,
-      enabled: input.enabled,
-    });
+    const createViaSchedule = async () => {
+      const created = await activeApi!.createSchedule({
+        name: input.label,
+        prompt: input.prompt,
+        cadenceKind: "cron",
+        cronExpression: input.cron,
+        targetKind: "existing_agent",
+        targetAgentId: props.agentId,
+      });
+      if (!input.enabled && created.scheduleId) {
+        await activeApi!.pauseSchedule(created.scheduleId);
+      }
+    };
+    if (useScheduleBackedHeartbeats) {
+      await createViaSchedule();
+    } else {
+      try {
+        await activeApi.manageHeartbeat(props.agentId, "create", {
+          label: input.label,
+          cron: input.cron,
+          prompt: input.prompt,
+          enabled: input.enabled,
+        });
+      } catch (err) {
+        if (!isUnsupportedMethodError(err)) throw err;
+        useScheduleBackedHeartbeats = true;
+        await createViaSchedule();
+      }
+    }
     await refreshHeartbeats();
   };
 
@@ -687,17 +855,51 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
   ): Promise<void> => {
     if (!activeApi) return;
     heartbeatSeq += 1;
-    await activeApi.manageHeartbeat(props.agentId, "update", {
-      heartbeatId,
-      ...patch,
-    });
+    const updateViaSchedule = async () => {
+      await activeApi!.updateSchedule({
+        scheduleId: heartbeatId,
+        name: patch.label,
+        prompt: patch.prompt,
+        cadenceKind: patch.cron !== undefined ? "cron" : undefined,
+        cronExpression: patch.cron,
+      });
+      if (patch.enabled === true) {
+        await activeApi!.resumeSchedule(heartbeatId);
+      } else if (patch.enabled === false) {
+        await activeApi!.pauseSchedule(heartbeatId);
+      }
+    };
+    if (useScheduleBackedHeartbeats) {
+      await updateViaSchedule();
+    } else {
+      try {
+        await activeApi.manageHeartbeat(props.agentId, "update", {
+          heartbeatId,
+          ...patch,
+        });
+      } catch (err) {
+        if (!isUnsupportedMethodError(err)) throw err;
+        useScheduleBackedHeartbeats = true;
+        await updateViaSchedule();
+      }
+    }
     await refreshHeartbeats();
   };
 
   const handleDeleteHeartbeat = async (heartbeatId: string): Promise<void> => {
     if (!activeApi) return;
     heartbeatSeq += 1;
-    await activeApi.manageHeartbeat(props.agentId, "delete", { heartbeatId });
+    if (useScheduleBackedHeartbeats) {
+      await activeApi.deleteSchedule(heartbeatId);
+    } else {
+      try {
+        await activeApi.manageHeartbeat(props.agentId, "delete", { heartbeatId });
+      } catch (err) {
+        if (!isUnsupportedMethodError(err)) throw err;
+        useScheduleBackedHeartbeats = true;
+        await activeApi.deleteSchedule(heartbeatId);
+      }
+    }
     await refreshHeartbeats();
   };
 
@@ -705,7 +907,17 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (!activeApi) return;
     heartbeatSeq += 1;
     const target = heartbeats().find((h) => h.id === heartbeatId);
-    await activeApi.manageHeartbeat(props.agentId, "trigger", { heartbeatId });
+    if (useScheduleBackedHeartbeats) {
+      await activeApi.runScheduleOnce(heartbeatId);
+    } else {
+      try {
+        await activeApi.manageHeartbeat(props.agentId, "trigger", { heartbeatId });
+      } catch (err) {
+        if (!isUnsupportedMethodError(err)) throw err;
+        useScheduleBackedHeartbeats = true;
+        await activeApi.runScheduleOnce(heartbeatId);
+      }
+    }
     await refreshHeartbeats();
     if (target) {
       statusBanner.set(t("composerTracks.heartbeatTriggeredNotice", { label: target.label }));
@@ -716,6 +928,17 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
 
   const handleOptionsChange = (next: DraftOptionSelection): void => {
     if (!activeApi || !connected()) return;
+    const liveProvider = hydratedProvider() ?? props.initialProvider ?? "";
+    if (liveProvider && next.provider && next.provider !== liveProvider) {
+      stagedSwitch.set({
+        ...next,
+        options: next.options ? { ...next.options } : {},
+      });
+      return;
+    }
+    if (stagedSwitch()) {
+      stagedSwitch.set(null);
+    }
     const api = activeApi;
     const prev = lastAppliedOptions;
     lastAppliedOptions = {
@@ -726,7 +949,12 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (next.model && (!prev || prev.model !== next.model)) {
       void api
         .rawRpc(
-          { type: "set_agent_model_request", agentId: props.agentId, model: next.model },
+          {
+            type: "set_agent_model_request",
+            agentId: props.agentId,
+            modelId: next.model,
+            model: next.model,
+          },
           false,
           10_000,
         )
@@ -737,7 +965,12 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
     if (next.mode && (!prev || prev.mode !== next.mode)) {
       void api
         .rawRpc(
-          { type: "set_agent_mode_request", agentId: props.agentId, mode: next.mode },
+          {
+            type: "set_agent_mode_request",
+            agentId: props.agentId,
+            modeId: next.mode,
+            mode: next.mode,
+          },
           false,
           10_000,
         )
@@ -752,6 +985,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
             {
               type: "set_agent_thinking_request",
               agentId: props.agentId,
+              thinkingOptionId: next.thinking,
               thinking: next.thinking,
             },
             false,
@@ -774,6 +1008,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           {
             type: "agent.config.apply.request",
             agentId: props.agentId,
+            config: { options: next.options },
             providerOptions: next.options,
           },
           false,
@@ -843,25 +1078,38 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         payload?: {
           agentId?: string;
           request?: PermissionRequestDto;
+          requestId?: string;
           permissionId?: string;
           autoDeniedForSteer?: boolean;
           meta?: { held?: boolean };
           event?: {
+            type?: string;
             kind?: string;
             items?: unknown[];
             retractedSteerTexts?: unknown[];
+            usage?: {
+              inputTokens?: number;
+              outputTokens?: number;
+              contextWindowMaxTokens?: number;
+            };
           };
         };
       };
       if (!evt || evt.payload?.agentId !== agentId) return;
-      if (evt.type === "agent_permission_request" && evt.payload.request) {
+      const pid = evt.payload.permissionId ?? evt.payload.requestId;
+      if (
+        (evt.type === "agent_permission_request" || evt.type === "permission_requested") &&
+        evt.payload.request
+      ) {
         const req = evt.payload.request;
         pendingPermissions.update((prev) => {
           if (prev.some((p) => p.permissionId === req.permissionId)) return prev;
           return [...prev, req];
         });
-      } else if (evt.type === "agent_permission_resolved" && evt.payload.permissionId) {
-        const pid = evt.payload.permissionId;
+      } else if (
+        (evt.type === "agent_permission_resolved" || evt.type === "permission_resolved") &&
+        pid
+      ) {
         pendingPermissions.update((prev) => prev.filter((p) => p.permissionId !== pid));
         if (evt.payload.autoDeniedForSteer) {
           statusBanner.set(t("composerTracks.steerAutoDeniedNotice"));
@@ -875,19 +1123,51 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         void refreshSubagents();
       } else if (evt.type === "agent_stream" && evt.payload.event) {
         const streamEv = evt.payload.event;
-        if (streamEv.kind === "tasks_updated") {
+        const evTag = streamEv.type ?? streamEv.kind;
+        if (evTag === "tasks_updated") {
           const nextTasks = parseTaskItemsArray(streamEv.items);
           if (nextTasks.length > 0) {
             tasks.set(nextTasks);
           }
         } else if (
-          streamEv.kind === "turn_completed" &&
-          Array.isArray(streamEv.retractedSteerTexts) &&
-          streamEv.retractedSteerTexts.length > 0
+          evTag === "turn_completed" ||
+          evTag === "turn_failed" ||
+          evTag === "turn_canceled"
         ) {
-          const texts = extractRetractedSteerTexts({ payload: streamEv });
-          if (texts.length > 0) {
-            retractedSteerTexts.set(texts);
+          if (streamEv.usage) {
+            if (typeof streamEv.usage.inputTokens === "number") {
+              inputTokens.set(streamEv.usage.inputTokens);
+            }
+            if (typeof streamEv.usage.outputTokens === "number") {
+              outputTokens.set(streamEv.usage.outputTokens);
+            }
+            if (typeof streamEv.usage.contextWindowMaxTokens === "number") {
+              contextMaxTokens.set(streamEv.usage.contextWindowMaxTokens);
+            }
+          }
+          if (
+            evTag === "turn_completed" &&
+            Array.isArray(streamEv.retractedSteerTexts) &&
+            streamEv.retractedSteerTexts.length > 0
+          ) {
+            const texts = extractRetractedSteerTexts({ payload: streamEv });
+            if (texts.length > 0) {
+              retractedSteerTexts.set(texts);
+            }
+          }
+          void refreshQueue();
+          void refreshSubagents();
+        } else if (evTag === "permission_requested" || evTag === "permission_resolved") {
+          void fetchPendingPermissions();
+        } else if (evTag === "usage_updated" && streamEv.usage) {
+          if (typeof streamEv.usage.inputTokens === "number") {
+            inputTokens.set(streamEv.usage.inputTokens);
+          }
+          if (typeof streamEv.usage.outputTokens === "number") {
+            outputTokens.set(streamEv.usage.outputTokens);
+          }
+          if (typeof streamEv.usage.contextWindowMaxTokens === "number") {
+            contextMaxTokens.set(streamEv.usage.contextWindowMaxTokens);
           }
         }
       }
@@ -1189,15 +1469,11 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
         onRequestUserRewind={(input) => void handleUserRewind(input)}
         onFork={(summary, target) => void handleFork(summary, target)}
         onWorkspaceLinkJump={props.onWorkspaceLinkJump}
-      />
-
-      {/* Pinned pending Permission & multi-step Question cards (outside recycled List rows) */}
-      {() => {
-        const pending = pendingPermissions();
-        if (pending.length === 0) return null;
-        return (
-          <Scroll testID="pending-approvals-tray" class="max-h-60 border-t border-border bg-muted/40">
-            <View class="gap-2 p-2.5">
+        bottomSlot={(() => {
+          const pending = pendingPermissions();
+          if (pending.length === 0) return null;
+          return (
+            <View testID="pending-approvals-tray" class="gap-2 pb-4 pt-2">
               {pending.map((req) =>
                 req.isQuestion ? (
                   <QuestionStepCard
@@ -1216,9 +1492,9 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
                 ),
               )}
             </View>
-          </Scroll>
-        );
-      }}
+          );
+        })()}
+      />
 
       {props.readOnly ? null : (
         <RichComposer
@@ -1232,6 +1508,7 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
           initialThinking={hydratedThinking()}
           contextInputTokens={inputTokens()}
           contextOutputTokens={outputTokens()}
+          contextMaxTokens={contextMaxTokens()}
           diffStats={props.diffStats}
           onOpenChanges={props.onOpenChanges}
           paseoCompact={props.hideHeader}
@@ -1288,6 +1565,20 @@ export function AgentSessionPane(props: AgentSessionPaneProps): JSX.Element {
             });
           }}
           onOptionsChange={handleOptionsChange}
+          sentMessages={sentMessages()}
+          stagedProviderSwitch={(() => {
+            const sw = stagedSwitch();
+            if (!sw) return null;
+            return {
+              provider: sw.provider,
+              providerLabel: sw.provider,
+              model: sw.model,
+              modelLabel: sw.model,
+            };
+          })()}
+          onCancelStagedSwitch={() => stagedSwitch.set(null)}
+          onArchiveAgent={props.onArchiveAgent}
+          onReplaceWithDraft={props.onReplaceWithDraft}
           editorRef={props.editorRef}
           composerHandle={(h) => {
             composerHandleRef = h;
@@ -1313,6 +1604,10 @@ export interface SubagentTimelinePaneProps {
   diffStats?: { additions: number; deletions: number; files?: number } | null;
   /** Opens the Changes panel when clicking the above-composer diff stat pill. */
   onOpenChanges?: () => void;
+  /** Optional handler invoked by `/exit` (`/quit`, `/q`) to archive the current agent. */
+  onArchiveAgent?: () => Promise<void>;
+  /** Optional handler invoked by `/clear` (`/new`) to archive this agent and open a fresh draft tab. */
+  onReplaceWithDraft?: (selection: DraftOptionSelection) => Promise<void>;
   /** Optional stable test identifier. */
   testID?: string;
 }
@@ -1322,7 +1617,7 @@ export interface SubagentTimelinePaneProps {
  * a Desktop `DockArea` pane or **Side pane**.
  */
 export function SubagentTimelinePane(props: SubagentTimelinePaneProps): JSX.Element {
-  const rows = signal<Array<{ id: string; text: string }>>([]);
+  const items = signal<TimelineItemDto[]>([]);
   const loading = signal(true);
   const error = signal<string | null>(null);
 
@@ -1344,16 +1639,39 @@ export function SubagentTimelinePane(props: SubagentTimelinePaneProps): JSX.Elem
             if (!active) return;
             const payload = (resp as { payload?: { page?: { rows?: unknown[] } } })?.payload;
             const rawRows = Array.isArray(payload?.page?.rows) ? payload.page.rows : [];
-            const parsed: Array<{ id: string; text: string }> = [];
+            const parsed: TimelineItemDto[] = [];
             for (let i = 0; i < rawRows.length; i++) {
-              const r = rawRows[i] as { seq?: number; item?: { text?: unknown } };
-              const text =
-                typeof r?.item?.text === "string"
-                  ? r.item.text
-                  : `\`\`\`json\n${JSON.stringify(r?.item ?? r, null, 2)}\n\`\`\``;
-              parsed.push({ id: `row-${r?.seq ?? i}`, text });
+              const r = rawRows[i] as {
+                seq?: number;
+                turnId?: string;
+                timestamp?: string;
+                item?: Record<string, unknown>;
+              };
+              const itemObj = (r?.item && typeof r.item === "object" ? r.item : {}) as Record<
+                string,
+                unknown
+              >;
+              const itemType =
+                typeof itemObj.type === "string"
+                  ? itemObj.type
+                  : typeof itemObj.itemType === "string"
+                    ? itemObj.itemType
+                    : "assistant_message";
+              const seq = typeof r?.seq === "number" ? r.seq : i + 1;
+              parsed.push({
+                id: `sub-${subagentId}-${seq}`,
+                provider: "",
+                itemType,
+                seqStart: seq,
+                seqEnd: seq,
+                turnId: typeof r?.turnId === "string" ? r.turnId : undefined,
+                turnTrigger: itemType === "user_message",
+                timestamp: typeof r?.timestamp === "string" ? r.timestamp : "",
+                streaming: false,
+                item: itemObj,
+              });
             }
-            rows.set(parsed);
+            items.set(parsed);
           })
           .catch((err) => {
             if (active) error.set(String(err));
@@ -1375,11 +1693,13 @@ export function SubagentTimelinePane(props: SubagentTimelinePaneProps): JSX.Elem
   return (
     <View
       testID={props.testID ?? `subagent-timeline-pane-${props.subagentId}`}
-      class="min-h-0 flex-1 gap-2 bg-background p-3"
+      class="min-h-0 flex-1 bg-background"
     >
-      <View class="flex-row flex-wrap items-center justify-between gap-2 border-b border-border pb-2">
-        <View class="flex-row flex-wrap items-center gap-2">
-          <Text role="header" class="text-sm font-semibold text-foreground">
+      {/* ParentAgentCallout */}
+      <View class="flex-row items-center justify-between gap-2 border-b border-border bg-surface-1 px-4 py-2">
+        <View class="min-w-0 flex-row items-center gap-2">
+          <Icon name="bot" size="sm" tone="muted-foreground" />
+          <Text role="header" class="truncate text-sm font-medium text-foreground">
             {t("composerTracks.subagentPaneTitle", {
               title: props.title ?? props.subagentId,
             })}
@@ -1392,34 +1712,36 @@ export function SubagentTimelinePane(props: SubagentTimelinePaneProps): JSX.Elem
 
       {() => {
         if (error()) {
-          return <Text class="text-xs text-destructive">{error()}</Text>;
+          return (
+            <View class="p-4">
+              <Text class="text-xs text-status-danger">{error()}</Text>
+            </View>
+          );
         }
         if (loading()) {
-          return <Text class="text-xs text-muted-foreground">{t("ui.pending")}</Text>;
-        }
-        const list = rows();
-        if (list.length === 0) {
           return (
-            <Text class="text-xs text-muted-foreground">
-              {t("composerTracks.subagentPaneEmpty")}
-            </Text>
+            <View class="items-center justify-center p-8">
+              <Text class="text-xs text-muted-foreground">{t("ui.pending")}</Text>
+            </View>
+          );
+        }
+        if (items().length === 0) {
+          return (
+            <View class="items-center justify-center p-8">
+              <Text class="text-xs text-muted-foreground">
+                {t("composerTracks.subagentPaneEmpty")}
+              </Text>
+            </View>
           );
         }
         return (
-          <List
+          <AgentTimeline
             testID={`subagent-timeline-list-${props.subagentId}`}
-            each={list}
-            keyExtractor={(entry) => entry.id}
-            estimatedItemSize={72}
-            class="min-h-0 flex-1"
-            contentClass="gap-2 pb-2"
-          >
-            {(entryAccessor) => (
-              <Surface variant="card" class="border border-border p-3">
-                <TextView markdown={entryAccessor().text} />
-              </Surface>
-            )}
-          </List>
+            items={items()}
+            isRunning={false}
+            hasOlder={false}
+            readOnly
+          />
         );
       }}
     </View>

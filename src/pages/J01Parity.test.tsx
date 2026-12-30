@@ -37,9 +37,11 @@ test("J01-F02: themeToggle command syncs Settings Appearance active theme card a
   await app.waitFor("id:sidebar-search-btn");
   await app.press("id:sidebar-search-btn");
   await app.waitFor("id:command-center-command");
-  await app.type("label:Search commands and Workspaces...", "Appearance");
-  await app.waitFor("Appearance");
-  await app.press("Appearance");
+  await app.type("label:Search commands and Workspaces...", "Switch theme");
+  await app.waitFor("Switch theme");
+  await app.press("Switch theme");
+  await app.waitFor("Light");
+  await app.press("Light");
   await app.press("id:sidebar-settings-btn");
   await app.waitFor("id:settings-nav-appearance");
   await app.press("id:settings-nav-appearance");

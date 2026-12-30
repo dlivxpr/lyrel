@@ -25,14 +25,28 @@ export interface PaseoThemePreview {
 }
 
 export interface PaseoThemeOption {
-  readonly id: PaseoThemeId;
-  readonly labelKey: string;
+  readonly id: PaseoThemeId | string;
+  readonly labelKey?: string;
+  readonly label?: string;
   readonly scheme: "system" | "light" | "dark";
   readonly preview: PaseoThemePreview;
+  readonly pluginId?: string;
+}
+
+/** Optional plugin-contributed theme descriptor for `resolveThemeCatalog`. */
+export interface PluginThemeEntry {
+  readonly id: string;
+  readonly label: string;
+  readonly scheme: "light" | "dark";
+  readonly pluginId?: string;
+  readonly vars: Record<string, string | number>;
+  readonly preview?: Partial<PaseoThemePreview>;
 }
 
 /** The Paseo chat/composer column width used when content is not full-bleed. */
 export const DEFAULT_CONTENT_MAX_WIDTH = 820;
+
+export const WIDE_CONTENT_MAX_WIDTH = 1200;
 
 export interface BorderLadder {
   readonly border: string;
@@ -47,56 +61,177 @@ export interface SurfaceStates {
   readonly surfaceSidebarSelected: string;
 }
 
-function parseHex(hex: string): [number, number, number] {
-  const value = hex.replace("#", "");
-  const normalized = value.length === 3 ? value.split("").map((c) => `${c}${c}`).join("") : value;
-  return [0, 2, 4].map((offset) => Number.parseInt(normalized.slice(offset, offset + 2), 16)) as [number, number, number];
+type ColorScheme = "light" | "dark";
+
+// ---------------------------------------------------------------------------
+// WCAG contrast-ratio color math (ported from Paseo `utils/color.ts` + `styles/derive-colors.ts`)
+// ---------------------------------------------------------------------------
+
+function srgbToLinear(channel: number): number {
+  return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
 }
 
-function toHex(rgb: [number, number, number]): string {
-  return `#${rgb.map((channel) => Math.max(0, Math.min(255, Math.round(channel))).toString(16).padStart(2, "0")).join("")}`;
+function linearToSrgb(channel: number): number {
+  return channel <= 0.0031308 ? channel * 12.92 : 1.055 * Math.max(0, channel) ** (1 / 2.4) - 0.055;
 }
 
-/** Derives a token by scaling perceptual OKLCH lightness (with an RGB fallback for invalid input). */
+function toHexChannel(channel: number): string {
+  return Math.min(255, Math.max(0, Math.round(channel * 255)))
+    .toString(16)
+    .padStart(2, "0");
+}
+
+function withoutAlpha(hex: string): string {
+  const clean = hex.trim();
+  if (/^#[0-9a-fA-F]{4}$/.test(clean)) return clean.slice(0, 4);
+  if (/^#[0-9a-fA-F]{8}$/.test(clean)) return clean.slice(0, 7);
+  return clean;
+}
+
+function hexAlpha(hex: string): number {
+  const clean = hex.trim();
+  if (/^#[0-9a-fA-F]{4}$/.test(clean)) {
+    return Number.parseInt(`${clean[4]}${clean[4]}`, 16) / 255;
+  }
+  if (/^#[0-9a-fA-F]{8}$/.test(clean)) {
+    return Number.parseInt(clean.slice(7, 9), 16) / 255;
+  }
+  return 1;
+}
+
+function parseHexRgb01(hex: string): [number, number, number] {
+  const body = withoutAlpha(hex).replace(/^#/, "");
+  const expanded =
+    body.length === 3
+      ? `${body[0]}${body[0]}${body[1]}${body[1]}${body[2]}${body[2]}`
+      : body.length === 6
+        ? body
+        : "000000";
+  return [
+    Number.parseInt(expanded.slice(0, 2), 16) / 255,
+    Number.parseInt(expanded.slice(2, 4), 16) / 255,
+    Number.parseInt(expanded.slice(4, 6), 16) / 255,
+  ];
+}
+
+function relativeLuminance([r, g, b]: [number, number, number]): number {
+  return 0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+}
+
+export function contrastRatio(a: string, b: string): number {
+  const first = relativeLuminance(parseHexRgb01(a));
+  const second = relativeLuminance(parseHexRgb01(b));
+  const [lighter, darker] = first >= second ? [first, second] : [second, first];
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+export function hexColorWithAlpha(hex: string, alpha: number): string {
+  const clamped = Math.min(1, Math.max(0, alpha));
+  const baseAlpha = hexAlpha(hex);
+  const combined = baseAlpha < 1 ? Number((baseAlpha * clamped).toFixed(3)) : Number(clamped.toFixed(3));
+  const [r, g, b] = parseHexRgb01(hex).map((c) => Math.round(c * 255));
+  return `rgba(${r}, ${g}, ${b}, ${combined})`;
+}
+
+export function mixHexColors(hex: string, toward: string, amount: number): string {
+  const from = parseHexRgb01(hex);
+  const goal = parseHexRgb01(toward);
+  const channels = from.map((c, i) => toHexChannel(c + (goal[i] - c) * amount));
+  return `#${channels.join("")}`;
+}
+
+export function stepContrast(hex: string, toward: string, ratio: number): string {
+  const from = parseHexRgb01(hex);
+  const goal = parseHexRgb01(toward);
+  const fromLum = relativeLuminance(from);
+  const goalLum = relativeLuminance(goal);
+  if (goalLum === fromLum) return withoutAlpha(hex);
+  const lighter = goalLum > fromLum;
+  const targetLum = lighter
+    ? ratio * (fromLum + 0.05) - 0.05
+    : (fromLum + 0.05) / ratio - 0.05;
+  const reach = (targetLum - fromLum) / (goalLum - fromLum);
+  const amount = Math.min(1, Math.max(0, reach));
+  const channels = from.map((c, i) => {
+    const start = srgbToLinear(c);
+    const end = srgbToLinear(goal[i]);
+    return toHexChannel(linearToSrgb(start + (end - start) * amount));
+  });
+  return `#${channels.join("")}`;
+}
+
+export function translucentStep(surface: string, ink: string, ratio: number): string {
+  let low = 0;
+  let high = 1;
+  for (let i = 0; i < 8; i += 1) {
+    const mid = (low + high) / 2;
+    if (contrastRatio(surface, mixHexColors(surface, ink, mid)) < ratio) low = mid;
+    else high = mid;
+  }
+  return hexColorWithAlpha(withoutAlpha(ink), Number(high.toFixed(3)));
+}
+
+const SURFACE_STATE_STEPS = {
+  dark: { hover: 1.11, selected: 1.245 },
+  light: { hover: 1.15, selected: 1.35 },
+} as const;
+
+const PAGE_SURFACE_STATE_STEPS = {
+  dark: SURFACE_STATE_STEPS.dark,
+  light: { hover: 1.11, selected: 1.21 },
+} as const;
+
+const TREE_GUIDE_STEPS = { dark: 1.35, light: 1.47 } as const;
+
+const BORDER_STEPS = {
+  dark: { border: 1.09, borderAccent: 1.16, borderFocus: 1.36 },
+  light: { border: 1.12, borderAccent: 1.2, borderFocus: 1.44 },
+} as const;
+
+const NEUTRAL_FILL_STEPS = {
+  dark: { surface3: 1.8, surface4: 2.5 },
+  light: { surface3: 1.27, surface4: 1.48 },
+} as const;
+
+/** Generates Paseo's three translucent WCAG-stepped border colors from `(surface0, foreground)`. */
+export function deriveBorderLadder(
+  surface: string,
+  dark: boolean,
+  foreground = dark ? "#fafafa" : "#1a1a1e",
+): BorderLadder {
+  const steps = BORDER_STEPS[dark ? "dark" : "light"];
+  return {
+    border: translucentStep(surface, foreground, steps.border),
+    borderAccent: translucentStep(surface, foreground, steps.borderAccent),
+    borderFocus: translucentStep(surface, foreground, steps.borderFocus),
+  };
+}
+
+/** Generates hover and selected surface states stepped toward `foreground`. */
+export function deriveSurfaceStates(
+  surface: string,
+  sidebar: string,
+  dark: boolean,
+  foreground = dark ? "#fafafa" : "#1a1a1e",
+): SurfaceStates {
+  const scheme: ColorScheme = dark ? "dark" : "light";
+  const page = PAGE_SURFACE_STATE_STEPS[scheme];
+  const side = SURFACE_STATE_STEPS[scheme];
+  return {
+    surfaceHover: stepContrast(surface, foreground, page.hover),
+    surfaceSelected: stepContrast(surface, foreground, page.selected),
+    surfaceSidebarHover: stepContrast(sidebar, foreground, side.hover),
+    surfaceSidebarSelected: stepContrast(sidebar, foreground, side.selected),
+  };
+}
+
+/** Back-compat helper stepping `hex` using WCAG contrast ratio rather than broken OKLCH multiplication. */
 export function deriveOklch(hex: string, lightnessScale: number): string {
-  const [r, g, b] = parseHex(hex).map((channel) => channel / 255);
-  const linear = (channel: number) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
-  const [lr, lg, lb] = [linear(r), linear(g), linear(b)];
-  const l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
-  const m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
-  const s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
-  const lms = [l, m, s].map((value) => Math.cbrt(Math.max(0, value)));
-  const L = (0.2104542553 * lms[0] + 0.793617785 * lms[1] - 0.0040720468 * lms[2]) * lightnessScale;
-  const a = 1.9779984951 * lms[0] - 2.428592205 * lms[1] + 0.4505937099 * lms[2];
-  const bb = 0.0259040371 * lms[0] + 0.7827717662 * lms[1] - 0.808675766 * lms[2];
-  const l2 = (L + 0.3963377774 * a + 0.2158037573 * bb) ** 3;
-  const m2 = (L - 0.1055613458 * a - 0.0638541728 * bb) ** 3;
-  const s2 = (L - 0.0894841775 * a - 1.291485548 * bb) ** 3;
-  const red = 4.0767416621 * l2 - 3.3077115913 * m2 + 0.2309699292 * s2;
-  const green = -1.2684380046 * l2 + 2.6097574011 * m2 - 0.3413193965 * s2;
-  const blue = -0.0041960863 * l2 - 0.7034186147 * m2 + 1.707614701 * s2;
-  const gamma = (channel: number) => channel <= 0.0031308 ? 12.92 * channel : 1.055 * Math.max(0, channel) ** (1 / 2.4) - 0.055;
-  return toHex([gamma(red) * 255, gamma(green) * 255, gamma(blue) * 255]);
-}
-
-/** Generates Paseo's three perceptual border contrast steps from a surface color. */
-export function deriveBorderLadder(surface: string, dark: boolean): BorderLadder {
-  const base = dark ? 1.09 : 1.12;
-  return {
-    border: deriveOklch(surface, base),
-    borderAccent: deriveOklch(surface, dark ? 1.16 : 1.2),
-    borderFocus: deriveOklch(surface, dark ? 1.36 : 1.44),
-  };
-}
-
-/** Generates hover and selected surface states for a page/sidebar pair. */
-export function deriveSurfaceStates(surface: string, sidebar: string, dark: boolean): SurfaceStates {
-  return {
-    surfaceHover: deriveOklch(surface, dark ? 1.11 : 1.11),
-    surfaceSelected: deriveOklch(surface, dark ? 1.245 : 1.21),
-    surfaceSidebarHover: deriveOklch(sidebar, dark ? 1.11 : 1.15),
-    surfaceSidebarSelected: deriveOklch(sidebar, dark ? 1.245 : 1.35),
-  };
+  const [r, g, b] = parseHexRgb01(hex);
+  const lum = relativeLuminance([r, g, b]);
+  const toward = lum < 0.5 ? "#fafafa" : "#1a1a1e";
+  const ratio = lightnessScale >= 1 ? lightnessScale : 1 / Math.max(0.25, lightnessScale);
+  return stepContrast(hex, toward, ratio);
 }
 
 interface DarkPaletteSpec {
@@ -104,16 +239,17 @@ interface DarkPaletteSpec {
   surface1: string;
   surface2: string;
   surface3: string;
+  surface4: string;
   sidebar: string;
   sidebarAccent: string;
-  border: string;
-  sidebarBorder: string;
   foreground: string;
   foregroundMuted: string;
+  foregroundExtraMuted: string;
   accent: string;
   accentBright: string;
   accentForeground: string;
   destructive: string;
+  ring?: string;
 }
 
 const IDENTITY_LIGHT_VARS: Record<string, string> = {
@@ -189,8 +325,8 @@ const LIGHT_VARS: Record<string, string | number> = {
   "card-foreground": "#1a1a1e",
   popover: "#ffffff",
   "popover-foreground": "#1a1a1e",
-  primary: "#18181b",
-  "primary-foreground": "#fafafa",
+  primary: "#20744a",
+  "primary-foreground": "#ffffff",
   secondary: "#f4f4f5",
   "secondary-foreground": "#18181b",
   muted: "#f4f4f5",
@@ -198,7 +334,6 @@ const LIGHT_VARS: Record<string, string | number> = {
   accent: "#ebecef",
   "accent-foreground": "#1a1a1e",
   destructive: "#b04138",
-  border: "#e4e4e7",
   input: "#d4d4d8",
   ring: "#20744a",
   "chart-1": "#20744a",
@@ -230,9 +365,12 @@ const LIGHT_VARS: Record<string, string | number> = {
   "surface-1": "#fafafa",
   "surface-2": "#f4f4f5",
   "surface-3": "#e4e4e7",
+  "surface-4": "#d4d4d8",
+  "foreground-extra-muted": "#a1a1aa",
   "brand-accent": "#20744a",
   "brand-accent-bright": "#239956",
   "brand-accent-foreground": "#ffffff",
+  "status-danger": "#9d433b",
   "status-dot-running": "#268ae0",
   "status-dot-success": "#299f51",
   "status-dot-warning": "#b37824",
@@ -240,36 +378,61 @@ const LIGHT_VARS: Record<string, string | number> = {
   "status-merged": "#7347af",
 };
 
-function withDerivedVars(vars: Record<string, string | number>, dark: boolean): Record<string, string | number> {
+function withDerivedVars(
+  vars: Record<string, string | number>,
+  dark: boolean,
+): Record<string, string | number> {
   const surface = String(vars.background);
   const sidebar = String(vars.sidebar);
-  const borders = deriveBorderLadder(surface, dark);
-  const surfaces = deriveSurfaceStates(surface, sidebar, dark);
+  const foreground = String(vars.foreground);
+  const scheme: ColorScheme = dark ? "dark" : "light";
+  const borders = deriveBorderLadder(surface, dark, foreground);
+  const surfaces = deriveSurfaceStates(surface, sidebar, dark, foreground);
   const alpha = dark ? "29" : "1f";
-  const statusTint = (token: string): string => `${String(vars[token] ?? vars.destructive)}${alpha}`;
+  const statusDanger = String(vars["status-danger"] ?? (dark ? "#d8847b" : "#9d433b"));
+  const accent = String(vars["brand-accent"] ?? vars.primary);
+  const accentBright = String(vars["brand-accent-bright"] ?? accent);
+  const statusTint = (tokenName: string, fallback: string): string =>
+    `${withoutAlpha(String(vars[tokenName] ?? fallback))}${alpha}`;
+  const neutralFills = NEUTRAL_FILL_STEPS[scheme];
   return {
     ...vars,
     ...(dark ? IDENTITY_DARK_VARS : IDENTITY_LIGHT_VARS),
     "surface-0": surface,
+    "surface-workspace": dark ? String(vars["surface-1"] ?? surface) : surface,
+    "surface-segment-thumb": dark ? String(vars["surface-3"] ?? surface) : surface,
+    "border-segment-thumb": dark ? "rgba(255,255,255,0.08)" : "transparent",
+    "interaction-highlight": dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)",
+    "prompt-accent": dark ? accentBright : accent,
+    "prompt-accent-fill": hexColorWithAlpha(dark ? accentBright : accent, dark ? 0.16 : 0.12),
     "overlay-backdrop": "rgba(0,0,0,0.55)",
-    "surface-4": deriveOklch(String(vars["surface-3"] ?? surface), dark ? 1.14 : 1.16),
-    "foreground-extra-muted": deriveOklch(String(vars["muted-foreground"] ?? vars.foreground), dark ? 0.78 : 0.82),
-    "tree-guide": borders.border,
+    "surface-4": String(
+      vars["surface-4"] ?? stepContrast(surface, foreground, neutralFills.surface4),
+    ),
+    "foreground-extra-muted": String(
+      vars["foreground-extra-muted"] ??
+        mixHexColors(String(vars["muted-foreground"] ?? foreground), surface, 0.35),
+    ),
+    "tree-guide": translucentStep(sidebar, foreground, TREE_GUIDE_STEPS[scheme]),
+    border: borders.border,
     "border-accent": borders.borderAccent,
     "border-focus": borders.borderFocus,
+    "sidebar-border": borders.border,
     "surface-hover": surfaces.surfaceHover,
     "surface-selected": surfaces.surfaceSelected,
     "surface-sidebar-hover": surfaces.surfaceSidebarHover,
     "surface-sidebar-selected": surfaces.surfaceSidebarSelected,
-    "status-success-tint": statusTint("success"),
-    "status-warning-tint": statusTint("warning"),
-    "status-danger-tint": statusTint("destructive"),
-    "status-merged-tint": statusTint("status-merged"),
-    "status-dot-merged": String(vars["status-merged"] ?? vars.accent),
+    "status-danger": statusDanger,
+    "status-success-tint": statusTint("success", dark ? "#6cb17b" : "#3e704a"),
+    "status-warning-tint": statusTint("warning", dark ? "#c09664" : "#7b5d39"),
+    "status-danger-tint": `${withoutAlpha(statusDanger)}${alpha}`,
+    "status-merged-tint": statusTint("status-merged", dark ? "#a890d5" : "#7347af"),
+    "status-dot-merged": String(vars["status-merged"] ?? accent),
   };
 }
 
 function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
+  const ring = spec.ring ?? spec.accent;
   return {
     background: spec.surface0,
     foreground: spec.foreground,
@@ -286,9 +449,8 @@ function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
     accent: spec.surface2,
     "accent-foreground": spec.foreground,
     destructive: spec.destructive,
-    border: spec.border,
     input: spec.surface3,
-    ring: spec.accentBright,
+    ring,
     "chart-1": spec.accentBright,
     "chart-2": "#5caaf6",
     "chart-3": "#c09664",
@@ -300,8 +462,7 @@ function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
     "sidebar-primary-foreground": spec.accentForeground,
     "sidebar-accent": spec.sidebarAccent,
     "sidebar-accent-foreground": spec.foreground,
-    "sidebar-border": spec.sidebarBorder,
-    "sidebar-ring": spec.accentBright,
+    "sidebar-ring": ring,
     success: "#6cb17b",
     "success-foreground": spec.sidebar,
     warning: "#c09664",
@@ -318,9 +479,12 @@ function buildDarkVars(spec: DarkPaletteSpec): Record<string, string | number> {
     "surface-1": spec.surface1,
     "surface-2": spec.surface2,
     "surface-3": spec.surface3,
+    "surface-4": spec.surface4,
+    "foreground-extra-muted": spec.foregroundExtraMuted,
     "brand-accent": spec.accent,
     "brand-accent-bright": spec.accentBright,
     "brand-accent-foreground": spec.accentForeground,
+    "status-danger": "#d8847b",
     "status-dot-running": "#5caaf6",
     "status-dot-success": "#35c264",
     "status-dot-warning": "#db932e",
@@ -335,12 +499,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#1e2120",
     surface2: "#272a29",
     surface3: "#434645",
+    surface4: "#595b5b",
     sidebar: "#141716",
     sidebarAccent: "#222625",
-    border: "#2f3332",
-    sidebarBorder: "#262a29",
     foreground: "#fafafa",
     foregroundMuted: "#a1a5a4",
+    foregroundExtraMuted: "#717574",
     accent: "#20744a",
     accentBright: "#7ccba0",
     accentForeground: "#ffffff",
@@ -351,12 +515,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#1f1f22",
     surface2: "#27272a",
     surface3: "#3f3f46",
+    surface4: "#52525b",
     sidebar: "#131316",
     sidebarAccent: "#242428",
-    border: "#2e2e33",
-    sidebarBorder: "#242428",
     foreground: "#fafafa",
     foregroundMuted: "#a1a1aa",
+    foregroundExtraMuted: "#71717a",
     accent: "#e4e4e7",
     accentBright: "#fafafa",
     accentForeground: "#18181b",
@@ -367,12 +531,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#1c1e27",
     surface2: "#252731",
     surface3: "#3c3e4c",
+    surface4: "#505264",
     sidebar: "#121420",
     sidebarAccent: "#212432",
-    border: "#2c2f3d",
-    sidebarBorder: "#232635",
     foreground: "#fafafa",
     foregroundMuted: "#9a9db0",
+    foregroundExtraMuted: "#6b6e82",
     accent: "#3b6fcf",
     accentBright: "#7eaaeb",
     accentForeground: "#ffffff",
@@ -383,12 +547,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#262523",
     surface2: "#2f2d2b",
     surface3: "#4a4745",
+    surface4: "#5d5a57",
     sidebar: "#1a1918",
     sidebarAccent: "#2c2a28",
-    border: "#363432",
-    sidebarBorder: "#2c2a28",
     foreground: "#fafafa",
     foregroundMuted: "#ada9a5",
+    foregroundExtraMuted: "#78746f",
     accent: "#d97757",
     accentBright: "#e89a7f",
     accentForeground: "#ffffff",
@@ -399,12 +563,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#2f333d",
     surface2: "#383c48",
     surface3: "#4a4f5e",
+    surface4: "#5c6274",
     sidebar: "#21252d",
     sidebarAccent: "#323743",
-    border: "#3b404d",
-    sidebarBorder: "#2d323d",
     foreground: "#fafafa",
     foregroundMuted: "#c8ccd8",
+    foregroundExtraMuted: "#a0a4b2",
     accent: "#3570e0",
     accentBright: "#b4d0fc",
     accentForeground: "#ffffff",
@@ -415,12 +579,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#262626",
     surface2: "#2f2e2c",
     surface3: "#42403c",
+    surface4: "#55524d",
     sidebar: "#222222",
     sidebarAccent: "#2d2c2a",
-    border: "#383633",
-    sidebarBorder: "#2f2e2c",
     foreground: "#dad7cb",
     foregroundMuted: "#9b968c",
+    foregroundExtraMuted: "#75716a",
     accent: "#e1cd81",
     accentBright: "#ecdca0",
     accentForeground: "#1e1d1b",
@@ -431,12 +595,12 @@ const DARK_PALETTES: Record<Exclude<PaseoThemeId, "system" | "light">, DarkPalet
     surface1: "#0a0a0a",
     surface2: "#181818",
     surface3: "#303030",
+    surface4: "#454545",
     sidebar: "#000000",
     sidebarAccent: "#181818",
-    border: "#222222",
-    sidebarBorder: "#1c1c1c",
     foreground: "#fafafa",
     foregroundMuted: "#a1a1aa",
+    foregroundExtraMuted: "#71717a",
     accent: "#20744a",
     accentBright: "#7ccba0",
     accentForeground: "#ffffff",
@@ -451,7 +615,7 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
     scheme: "system",
     preview: {
       sidebar: "#f4f4f5",
-      canvas: "#000000",
+      canvas: "#181b1a",
       line1: "#d4d4d8",
       line2: "#71717a",
       accent: "#20744a",
@@ -535,7 +699,7 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
     labelKey: "appearance.themes.nikus",
     scheme: "dark",
     preview: {
-      sidebar: "#1e1e1d",
+      sidebar: "#222222",
       canvas: "#222222",
       line1: "#dad7cb",
       line2: "#75716a",
@@ -556,8 +720,69 @@ export const PASEO_THEME_OPTIONS: readonly PaseoThemeOption[] = [
   },
 ];
 
-export function buildNshThemeForPreset(id: PaseoThemeId): Theme {
-  const darkSpec = id === "system" || id === "light" ? DARK_PALETTES.pureBlack : DARK_PALETTES[id];
+let registeredPluginThemes: readonly PluginThemeEntry[] = [];
+
+/** Registers plugin-contributed themes so Settings and Command Center display them together. */
+export function setRegisteredPluginThemes(themes: readonly PluginThemeEntry[]): void {
+  registeredPluginThemes = themes;
+}
+
+/** Merges the 9 built-in Paseo themes with any active plugin-contributed themes. */
+export function resolveThemeCatalog(
+  pluginThemes: readonly PluginThemeEntry[] = registeredPluginThemes,
+): PaseoThemeOption[] {
+  const builtins = [...PASEO_THEME_OPTIONS];
+  const extras: PaseoThemeOption[] = pluginThemes.map((pt) => {
+    const bg = String(pt.vars.background ?? (pt.scheme === "dark" ? "#181b1a" : "#ffffff"));
+    const sb = String(pt.vars.sidebar ?? bg);
+    const fg = String(pt.vars.foreground ?? (pt.scheme === "dark" ? "#fafafa" : "#1a1a1e"));
+    const muted = String(pt.vars["muted-foreground"] ?? "#71717a");
+    const accent = String(pt.vars["brand-accent"] ?? pt.vars.primary ?? "#20744a");
+    return {
+      id: pt.id,
+      label: pt.label,
+      scheme: pt.scheme,
+      pluginId: pt.pluginId,
+      preview: {
+        sidebar: pt.preview?.sidebar ?? sb,
+        canvas: pt.preview?.canvas ?? bg,
+        line1: pt.preview?.line1 ?? fg,
+        line2: pt.preview?.line2 ?? muted,
+        accent: pt.preview?.accent ?? accent,
+      },
+    };
+  });
+  return [...builtins, ...extras];
+}
+
+export function buildNshThemeForPreset(id: PaseoThemeId | string): Theme {
+  if (!isPaseoThemeId(id)) {
+    const plugin = registeredPluginThemes.find((p) => p.id === id);
+    if (plugin) {
+      const baseLight = withDerivedVars(LIGHT_VARS, false);
+      const baseDark = withDerivedVars(buildDarkVars(DARK_PALETTES.dark), true);
+      if (plugin.scheme === "light") {
+        return {
+          cssVars: {
+            theme: { radius: "0.5rem" },
+            light: withDerivedVars({ ...LIGHT_VARS, ...plugin.vars }, false),
+            dark: baseDark,
+          },
+        };
+      }
+      return {
+        cssVars: {
+          theme: { radius: "0.5rem" },
+          light: baseLight,
+          dark: withDerivedVars({ ...buildDarkVars(DARK_PALETTES.dark), ...plugin.vars }, true),
+        },
+      };
+    }
+  }
+  const darkSpec =
+    !isPaseoThemeId(id) || id === "system" || id === "light"
+      ? DARK_PALETTES.dark
+      : DARK_PALETTES[id];
   return {
     cssVars: {
       theme: { radius: "0.5rem" },
@@ -567,14 +792,17 @@ export function buildNshThemeForPreset(id: PaseoThemeId): Theme {
   };
 }
 
-/** Applies one of the 9 Paseo theme presets live across the entire NSH application. */
-export function applyPaseoTheme(id: PaseoThemeId): void {
+/** Applies one of the 9 Paseo theme presets (or a plugin theme) live across the entire NSH app. */
+export function applyPaseoTheme(id: PaseoThemeId | string): void {
   const themeDef = buildNshThemeForPreset(id);
   setTheme(themeDef);
   if (id === "system") {
     setColorScheme("system");
   } else if (id === "light") {
     setColorScheme("light");
+  } else if (!isPaseoThemeId(id)) {
+    const plugin = registeredPluginThemes.find((p) => p.id === id);
+    setColorScheme(plugin?.scheme ?? "dark");
   } else {
     setColorScheme("dark");
   }

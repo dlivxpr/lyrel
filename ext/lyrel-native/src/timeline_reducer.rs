@@ -786,11 +786,48 @@ impl TimelineReducerCore {
     }
 
     /// Ingests an `agent_stream.payload.event` object.
+    /// Supports both canonical Paseo `event.type` (`"timeline"`, `"turn_started"`,
+    /// `"turn_completed"`, `"turn_failed"`, `"turn_canceled"`, etc.) and legacy `event.kind`.
     pub fn ingest_stream_event(&mut self, event: &Value, now_ms: u64) {
-        let kind = event.get("kind").and_then(Value::as_str).unwrap_or("");
+        let kind = event
+            .get("type")
+            .or_else(|| event.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         match kind {
+            "timeline" => {
+                if let Some(item) = event.get("item").or_else(|| event.get("row")) {
+                    // Fold outer `turnId` / `seq` / `timestamp` if item omits them
+                    if item.is_object() {
+                        let mut merged = item.clone();
+                        if let Some(obj) = merged.as_object_mut() {
+                            if !obj.contains_key("seq")
+                                && let Some(s) = event.get("seq")
+                            {
+                                obj.insert("seq".to_owned(), s.clone());
+                            }
+                            if !obj.contains_key("turnId")
+                                && let Some(t) = event.get("turnId")
+                            {
+                                obj.insert("turnId".to_owned(), t.clone());
+                            }
+                            if !obj.contains_key("timestamp")
+                                && let Some(ts) = event.get("timestamp")
+                            {
+                                obj.insert("timestamp".to_owned(), ts.clone());
+                            }
+                            if !obj.contains_key("turnMetrics")
+                                && let Some(tm) = event.get("turnMetrics")
+                            {
+                                obj.insert("turnMetrics".to_owned(), tm.clone());
+                            }
+                        }
+                        self.ingest_row(&merged, now_ms);
+                    }
+                }
+            }
             "timeline_item" => {
-                if let Some(row) = event.get("row") {
+                if let Some(row) = event.get("row").or_else(|| event.get("item")) {
                     self.ingest_row(row, now_ms);
                 }
             }
@@ -822,22 +859,51 @@ impl TimelineReducerCore {
                     );
                 }
             }
-            "turn_started" => {
+            "turn_started" | "thread_started" => {
                 self.total_ingested_events += 1;
-                self.active_turn_id = event
-                    .get("turnId")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned);
+                if let Some(tid) = event.get("turnId").and_then(Value::as_str) {
+                    self.active_turn_id = Some(tid.to_owned());
+                }
                 self.is_running = true;
                 self.status_text = Some("running".to_owned());
                 self.pending_coalesced_events += 1;
                 self.mark_dirty(now_ms);
             }
-            "turn_completed" => {
+            "turn_completed" | "turn_failed" | "turn_canceled" => {
                 self.total_ingested_events += 1;
-                self.active_turn_id = None;
-                self.is_running = false;
-                self.status_text = Some("idle".to_owned());
+                let next_pending = event
+                    .get("nextTurnPending")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !next_pending {
+                    self.active_turn_id = None;
+                    self.is_running = false;
+                }
+                self.status_text = Some(match kind {
+                    "turn_failed" => "error".to_owned(),
+                    "turn_canceled" => "canceled".to_owned(),
+                    _ if next_pending => "running".to_owned(),
+                    _ => "idle".to_owned(),
+                });
+                if let Some(usage) = event.get("usage") {
+                    if let Some(inp) = usage.get("inputTokens").and_then(Value::as_u64) {
+                        self.input_tokens = Some(inp);
+                    }
+                    if let Some(out) = usage.get("outputTokens").and_then(Value::as_u64) {
+                        self.output_tokens = Some(out);
+                    }
+                }
+                for item in self.items_by_id.values_mut() {
+                    if item.streaming {
+                        item.streaming = false;
+                        self.pending_changed_ids.insert(item.id.clone());
+                    }
+                }
+                self.pending_coalesced_events += 1;
+                self.mark_dirty(now_ms);
+            }
+            "permission_requested" => {
+                self.total_ingested_events += 1;
                 for item in self.items_by_id.values_mut() {
                     if item.streaming {
                         item.streaming = false;

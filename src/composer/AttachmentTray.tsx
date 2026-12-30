@@ -1,10 +1,9 @@
-import { cleanup, Scroll, signal, Text, View, type JSX } from "nsh";
+import { cleanup, Image, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { commandBus } from "../actions";
-import { Badge, Button, Dialog, Icon, IconButton, Surface } from "../ui";
+import { Badge, Button, Dialog, Icon, IconButton, Popover, Surface } from "../ui";
 import {
   attachmentIconContract,
-  formatByteSize,
   type AttachmentKind,
   type ComposerAttachment,
 } from "./attachments";
@@ -72,8 +71,120 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
   return (
     <View testID={props.testID ?? "composer-attachment-tray-wrap"}>
       {() => {
-        const list = props.attachments;
-        if (list.length === 0) return null;
+        const rawList = props.attachments;
+        if (rawList.length === 0) return null;
+        // Paseo order: images first, then other attachments.
+        const list = [
+          ...rawList.filter((a) => a.kind === "image"),
+          ...rawList.filter((a) => a.kind !== "image"),
+        ];
+
+        const renderChip = (att: ComposerAttachment) => {
+          const contract = attachmentIconContract(att);
+          const canPreview =
+            (att.kind === "text_snippet" ||
+              att.kind === "chat_history" ||
+              att.kind === "review_annotation" ||
+              att.kind === "image") &&
+            Boolean(att.content || att.dataUrl);
+
+          return (
+            <Surface
+              testID={`attachment-chip-${att.id}`}
+              variant="muted"
+              class={`h-7 max-w-[260px] flex-row items-center gap-1.5 rounded-md border px-2 py-0 ${
+                att.status === "error"
+                  ? "border-status-danger/60 bg-status-danger-tint"
+                  : "border-border bg-surface-2"
+              }`}
+            >
+              {att.kind === "image" && att.dataUrl ? (
+                <Image
+                  src={att.dataUrl}
+                  accessibilityLabel={contract.label}
+                  class="size-4.5 rounded-sm object-cover"
+                />
+              ) : (
+                <Icon
+                  name={contract.iconName}
+                  size="xs"
+                  tone={att.status === "error" ? "status-danger" : "muted-foreground"}
+                />
+              )}
+              {canPreview ? (
+                <Button
+                  testID={`attachment-preview-${att.id}`}
+                  variant="ghost"
+                  size="sm"
+                  class="h-6 min-w-0 px-0.5 py-0"
+                  onPress={() => openPreview(att)}
+                >
+                  <Text class="truncate text-xs font-medium text-foreground">
+                    {contract.label}
+                  </Text>
+                </Button>
+              ) : (
+                <Text class="truncate text-xs font-medium text-foreground">
+                  {contract.label}
+                </Text>
+              )}
+              {att.status === "uploading" ? (
+                <Badge variant="outline" size="sm">
+                  {t("composerDeep.attachmentUploading")}
+                </Badge>
+              ) : att.status === "error" ? (
+                <Badge variant="destructive" size="sm">
+                  {t("composerDeep.attachmentError")}
+                </Badge>
+              ) : null}
+              <IconButton
+                testID={`attachment-remove-${att.id}`}
+                icon="x"
+                size="sm"
+                variant="ghost"
+                accessibilityLabel={t("composerDeep.attachmentRemove", {
+                  name: contract.label,
+                })}
+                class="size-5"
+                onPress={() => props.onRemove(att.id)}
+              />
+            </Surface>
+          );
+        };
+
+        // Paseo auto-collapse: when more than 4 attachments exist, collapse into a single summary chip + popover list.
+        if (list.length > 4) {
+          const imgCount = list.filter((a) => a.kind === "image").length;
+          const summary =
+            imgCount > 0
+              ? `${list.length} attachments · ${imgCount} ${imgCount === 1 ? "image" : "images"}`
+              : `${list.length} attachments`;
+          return (
+            <View
+              testID="composer-attachment-tray"
+              accessibilityLabel={t("composerDeep.attachmentTrayLabel")}
+              class="flex-row items-center pb-1"
+            >
+              <Popover
+                placement="top"
+                align="start"
+                trigger={
+                  <View class="h-7 flex-row items-center gap-1.5 rounded-md border border-border bg-surface-2 px-2.5 hover:bg-surface-hover">
+                    <Icon name="paperclip" size="xs" tone="muted-foreground" />
+                    <Text class="text-xs font-medium text-foreground">{summary}</Text>
+                    <Icon name="chevron-down" size="xs" tone="muted-foreground" />
+                  </View>
+                }
+              >
+                <Scroll class="max-h-56 w-64 p-1.5">
+                  <View class="gap-1">
+                    {list.map((att) => renderChip(att))}
+                  </View>
+                </Scroll>
+              </Popover>
+            </View>
+          );
+        }
 
         return (
           <View
@@ -83,81 +194,7 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
           >
             <Scroll horizontal>
               <View class="flex-row items-center gap-1.5 py-0.5">
-                {list.map((att) => {
-                  const contract = attachmentIconContract(att);
-                  const canPreview =
-                    (att.kind === "text_snippet" ||
-                      att.kind === "chat_history" ||
-                      att.kind === "review_annotation") &&
-                    Boolean(att.content);
-
-                  return (
-                    <Surface
-                      testID={`attachment-chip-${att.id}`}
-                      variant="muted"
-                      class={
-                        att.status === "error"
-                          ? "flex-row items-center gap-1.5 border border-destructive/60 bg-destructive/10 px-2 py-1"
-                          : "flex-row items-center gap-1.5 border border-border bg-secondary/60 px-2 py-1"
-                      }
-                    >
-                      <Icon
-                        name={contract.iconName}
-                        size="sm"
-                        tone={att.status === "error" ? "destructive" : "muted-foreground"}
-                      />
-                      {canPreview ? (
-                        <Button
-                          testID={`attachment-preview-${att.id}`}
-                          variant="ghost"
-                          size="sm"
-                          onPress={() => openPreview(att)}
-                        >
-                          <Text class="text-xs font-medium text-foreground">
-                            {contract.label}
-                          </Text>
-                        </Button>
-                      ) : (
-                        <Text class="text-xs font-medium text-foreground">
-                          {contract.label}
-                        </Text>
-                      )}
-                      <Badge
-                        variant={
-                          att.status === "error"
-                            ? "destructive"
-                            : att.status === "uploaded"
-                              ? "success"
-                              : "outline"
-                        }
-                        size="sm"
-                      >
-                        {att.status === "uploading"
-                          ? t("composerDeep.attachmentUploading")
-                          : att.status === "uploaded"
-                            ? t("composerDeep.attachmentUploaded")
-                            : att.status === "error"
-                              ? t("composerDeep.attachmentError")
-                              : kindLabel(contract.kind)}
-                      </Badge>
-                      {att.sizeBytes > 0 ? (
-                        <Text class="text-xs text-muted-foreground tabular-nums">
-                          {formatByteSize(att.sizeBytes)}
-                        </Text>
-                      ) : null}
-                      <IconButton
-                        testID={`attachment-remove-${att.id}`}
-                        icon="x"
-                        size="sm"
-                        variant="ghost"
-                        accessibilityLabel={t("composerDeep.attachmentRemove", {
-                          name: contract.label,
-                        })}
-                        onPress={() => props.onRemove(att.id)}
-                      />
-                    </Surface>
-                  );
-                })}
+                {list.map((att) => renderChip(att))}
               </View>
             </Scroll>
           </View>
@@ -185,11 +222,19 @@ export function AttachmentTray(props: AttachmentTrayProps): JSX.Element {
                   {kindLabel(preview.kind)}
                 </Badge>
               </View>
-              <Scroll class="max-h-72 rounded-md border border-border bg-muted p-2.5">
-                <Text class="font-mono text-xs text-foreground">
-                  {preview.content ?? ""}
-                </Text>
-              </Scroll>
+              {preview.kind === "image" && preview.dataUrl ? (
+                <Image
+                  src={preview.dataUrl}
+                  accessibilityLabel={preview.label}
+                  class="h-72 w-full rounded-md border border-border bg-surface-0 object-contain"
+                />
+              ) : (
+                <Scroll class="max-h-72 rounded-md border border-border bg-muted p-2.5">
+                  <Text class="font-mono text-xs text-foreground">
+                    {preview.content ?? ""}
+                  </Text>
+                </Scroll>
+              )}
               <View class="flex-row justify-end">
                 <Button
                   testID="attachment-snippet-preview-close"

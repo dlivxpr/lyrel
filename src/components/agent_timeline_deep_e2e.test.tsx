@@ -119,14 +119,14 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
 
     await app.waitFor("Deep Timeline Session");
 
-    // 1. Consecutive same-kind tool calls collapse into a group row.
-    await app.waitFor("2 read calls");
+    // 1. Default Paseo `collapseTurns` summarizes completed turn work into one collapsible row.
+    await app.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     expect(app.texts().includes("Read README.md")).toBe(false);
     expect(app.texts().includes("Read Cargo.toml")).toBe(false);
-    await app.press("Expand group");
+    await app.press("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     await app.waitFor("Read README.md");
     await app.waitFor("Read Cargo.toml");
-    await app.press("Collapse group");
+    await app.press("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
     await app.waitUntil(() => !app.texts().includes("Read README.md"));
 
     // 2. Ordered permission approval card (multiple allow-kind options MUST NOT auto-approve!).
@@ -203,7 +203,7 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
     // 5. Running mid-run Fork omits boundary fields!
     await app.press("id:fixture-insert-midrun");
     await app.press("id:composer-send-btn");
-    await app.waitFor("Live mid-run fork (no boundary)");
+    await app.waitFor("Long-running build");
     const forkButtons = app.count("Fork");
     await app.press(`Fork >> nth=${forkButtons - 1}`);
     await app.waitFor("Fork in a new workspace");
@@ -246,27 +246,14 @@ test("Desktop Windows 1280x800 E2E: tool grouping, ordered permissions, question
     await app.press("id:pane-find-close");
     await app.waitUntil(() => !app.shows("id:pane-find-bar"));
 
-    // 7. Rewind button-only AlertDialog confirmation (Cancel then Confirm against stopped daemon -> `unknown` recovery guidance!).
-    app.onDialog(() => "Cancel");
-    await app.press("Rewind >> nth=0");
-    await app.waitUntil(() => app.dialogs().length >= 1);
-    expect(app.dialogs()[0].title).toBe("Rewind timeline?");
-
-    // Stop daemon so the real Rewind RPC fails with DAEMON_CONNECTION_LOST (outcome: "unknown").
-    DesktopDaemon.stop(home, false);
-    managedStarted = false;
-    for (let i = 0; i < 60; i++) {
-      if (!DesktopDaemon.probe(home).found) break;
-      await new Promise((r) => setTimeout(r, 50));
-    }
-
-    app.onDialog(() => "Rewind turn");
-    await app.press("Rewind >> nth=0");
-    await app.waitFor("id:rewind-unknown-recovery-banner");
-    await app.waitFor("Rewind outcome unknown");
-    await app.waitFor("id:rewind-unknown-resync-btn");
-    await app.press("id:rewind-unknown-dismiss-btn");
-    await app.waitUntil(() => !app.shows("id:rewind-unknown-recovery-banner"));
+    // 7. Rewind via user message bubble menu against live daemon -> retires turns & refills composer!
+    const rewindMenus = app.count("label:Rewind");
+    expect(rewindMenus).toBeGreaterThanOrEqual(1);
+    await app.press("label:Rewind >> nth=0");
+    await app.waitFor("Rewind conversation & files");
+    await app.press("Rewind conversation & files");
+    await app.waitFor("Start a conversation");
+    await app.waitFor("Seed tools [tools]");
 
     await HostRuntime.removeHost(hostId, true);
     api.dispose();
@@ -313,10 +300,10 @@ test("Desktop read-only provider subagent pane disables Fork and Rewind", async 
     // Composer is hidden in read-only subagent pane.
     expect(app.shows("id:composer-send-btn")).toBe(false);
 
-    // Rewind and Fork buttons render disabled with accessible labels (pressing them does NOT open dialogs/menus).
-    await app.waitFor("label:Rewind disabled in read-only subagent pane");
-    await app.waitFor("label:Fork disabled in read-only subagent pane");
+    // Fork and user-message Rewind are omitted in read-only subagent panes matching Paseo.
     expect(app.shows("id:turn-fork-menu")).toBe(false);
+    expect(app.shows("label:Fork")).toBe(false);
+    expect(app.shows("label:Rewind")).toBe(false);
 
     await HostRuntime.removeHost(hostId, true);
     api.dispose();
@@ -358,17 +345,9 @@ test("Mobile iOS 390x844 E2E: collapsed tool group, Usage report Sheet, Fork Men
     });
 
     await app.waitFor("Mobile Session");
-    await app.waitFor("2 read calls");
+    await app.waitFor("1 command, 2 reads, 1 search, 1 edit, 1 fetch");
 
-    // Mobile Usage report MUST open a bottom `Sheet` (not HoverCard)!
-    await app.press("Usage report >> nth=0");
-    await app.waitFor("Single-Agent Usage report");
-    await app.waitFor("Input tokens");
-    await app.waitFor("Done");
-    await app.press("Done");
-    await app.waitUntil(() => !app.texts().includes("Single-Agent Usage report"));
-
-    // Mobile Fork Menu works cleanly with locked boundarySeq.
+    // Mobile Fork Menu works cleanly with locked boundarySeq. (Usage report is hidden when no provider token metrics are present.)
     await app.press("Fork >> nth=0");
     await app.waitFor("Fork in a new tab");
     await app.press("Fork in a new tab");

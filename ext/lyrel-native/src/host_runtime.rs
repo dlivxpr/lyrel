@@ -3415,7 +3415,7 @@ impl HostApi {
         .await
     }
 
-    /// Sends a prompt to an agent session (flat `send_agent_message_request` fields; never auto-replayed!).
+    /// Sends a prompt to an agent session (canonical Paseo `messageId` + `activeTurnBehavior` + compat fields).
     pub async fn send_prompt(
         this: Instance<Self>,
         agent_id: String,
@@ -3429,16 +3429,27 @@ impl HostApi {
             "attachments": [],
         });
         merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId"]);
-        if let Some(obj) = msg.as_object_mut()
-            && (!obj.contains_key("attachments")
-                || obj.get("attachments").is_some_and(Value::is_null))
-        {
-            obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+        if let Some(obj) = msg.as_object_mut() {
+            if !obj.contains_key("attachments")
+                || obj.get("attachments").is_some_and(Value::is_null)
+            {
+                obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+            }
+            if !obj.contains_key("messageId")
+                && let Some(cid) = obj.get("clientMessageId").cloned()
+            {
+                obj.insert("messageId".to_owned(), cid);
+            }
+            if !obj.contains_key("activeTurnBehavior")
+                && let Some(urg) = obj.get("urgency").cloned()
+            {
+                obj.insert("activeTurnBehavior".to_owned(), urg);
+            }
         }
         send_host_rpc(&host_id, msg, false, 30_000).await
     }
 
-    /// Steers an active agent turn (`send_agent_message_request` with flat `urgency: "steer"`; never auto-replayed!).
+    /// Steers an active agent turn (`send_agent_message_request` with `activeTurnBehavior: "steer"` and compat `urgency`).
     pub async fn steer_agent(
         this: Instance<Self>,
         agent_id: String,
@@ -3451,13 +3462,24 @@ impl HostApi {
             "text": "",
             "attachments": [],
             "urgency": "steer",
+            "activeTurnBehavior": "steer",
         });
-        merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "urgency"]);
-        if let Some(obj) = msg.as_object_mut()
-            && (!obj.contains_key("attachments")
-                || obj.get("attachments").is_some_and(Value::is_null))
-        {
-            obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+        merge_payload_preserving_reserved(
+            &mut msg,
+            payload,
+            &["type", "agentId", "urgency", "activeTurnBehavior"],
+        );
+        if let Some(obj) = msg.as_object_mut() {
+            if !obj.contains_key("attachments")
+                || obj.get("attachments").is_some_and(Value::is_null)
+            {
+                obj.insert("attachments".to_owned(), Value::Array(Vec::new()));
+            }
+            if !obj.contains_key("messageId")
+                && let Some(cid) = obj.get("clientMessageId").cloned()
+            {
+                obj.insert("messageId".to_owned(), cid);
+            }
         }
         send_host_rpc(&host_id, msg, false, 15_000).await
     }
@@ -3582,19 +3604,36 @@ impl HostApi {
         });
         merge_payload_preserving_reserved(&mut msg, payload, &["type", "agentId", "permissionId"]);
         if msg.get("response").is_none() {
+            let explicit_behavior = msg.get("behavior").and_then(Value::as_str);
+            let selected_option = msg
+                .get("selectedActionId")
+                .or_else(|| msg.get("optionId"))
+                .and_then(Value::as_str);
             let cancelled = msg
                 .get("cancelled")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let is_reject = cancelled
+                || explicit_behavior == Some("deny")
+                || selected_option.is_some_and(|opt| {
+                    let lower = opt.to_ascii_lowercase();
+                    lower.starts_with("reject") || lower.starts_with("deny") || lower == "cancel"
+                });
             let mut compat = serde_json::Map::new();
             compat.insert(
                 "behavior".to_owned(),
-                Value::String(if cancelled { "deny" } else { "allow" }.to_owned()),
+                Value::String(if is_reject { "deny" } else { "allow" }.to_owned()),
             );
+            if let Some(sel) = selected_option {
+                compat.insert("selectedActionId".to_owned(), Value::String(sel.to_owned()));
+            }
             if let Some(m) = msg.get("message").and_then(Value::as_str) {
                 compat.insert("message".to_owned(), Value::String(m.to_owned()));
             }
             if let Some(obj) = msg.as_object_mut() {
+                if !obj.contains_key("requestId") {
+                    obj.insert("requestId".to_owned(), Value::String(request_id.clone()));
+                }
                 obj.insert("response".to_owned(), Value::Object(compat));
             }
         }
