@@ -35,6 +35,24 @@ function hostTransportLabel(host: HostSummaryDto): string {
   }
 }
 
+export function formatLatency(latencyMs: number): string {
+  if (latencyMs < 1) {
+    return `${Math.round(latencyMs * 1000)}\u00b5s`;
+  }
+  if (latencyMs < 1000) {
+    return `${Math.round(latencyMs)}ms`;
+  }
+  const seconds = latencyMs / 1000;
+  const roundedSeconds = Math.round(seconds * 10) / 10;
+  return Number.isInteger(roundedSeconds) ? `${roundedSeconds}s` : `${roundedSeconds.toFixed(1)}s`;
+}
+
+export function formatDaemonVersion(version?: string | null): string | undefined {
+  const trimmed = version?.trim();
+  if (!trimmed) return undefined;
+  return trimmed.startsWith("v") ? trimmed : `v${trimmed}`;
+}
+
 export interface ClientHostsSectionProps {
   readonly onSelectHost: (hostId: string) => void;
   readonly activeHostId?: string | null;
@@ -69,15 +87,19 @@ export function ClientHostsSection(props: ClientHostsSectionProps): JSX.Element 
                       : host.state === "error"
                         ? "bg-status-dot-danger"
                         : "bg-foreground-extra-muted";
+                  const hintParts = [hostTransportLabel(host), host.url];
+                  if (host.state === "connected" && host.latencyMs != null) {
+                    hintParts.push(formatLatency(host.latencyMs));
+                  }
                   const summary =
                     host.state === "connected"
-                      ? t("shell.sidebar.connected")
+                      ? (formatDaemonVersion(host.serverVersion) ?? t("shell.sidebar.connected"))
                       : t("settings.about.offline");
                   return (
                     <SettingsDetailRow
                       testID={`client-host-row-${host.hostId}`}
                       label={host.label}
-                      hint={`${hostTransportLabel(host)} · ${host.url}`}
+                      hint={hintParts.join(" · ")}
                       summary={summary}
                       leading={
                         <View class="flex-row items-center gap-1.5">
@@ -249,7 +271,11 @@ export function ClientHostDetailPage(props: ClientHostDetailPageProps): JSX.Elem
               <SettingsCard testID="host-page-connections-card">
                 <SettingsRow
                   label={hostTransportLabel(cur)}
-                  hint={cur.url}
+                  hint={
+                    isConnected && cur.latencyMs != null
+                      ? `${cur.url} · ${formatLatency(cur.latencyMs)}`
+                      : cur.url
+                  }
                   labelAccessory={
                     isConnected ? (
                       <StatusPill size="sm" dot tone="success">

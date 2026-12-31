@@ -1371,6 +1371,7 @@ fn send_server_info(
     let mut extra = serde_json::Map::new();
     extra.insert("serverId".to_owned(), json!(server_id));
     extra.insert("sessionId".to_owned(), json!(session_id));
+    extra.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
     extra.insert("accountId".to_owned(), json!(admission.account_id));
     extra.insert("accountLabel".to_owned(), json!(admission.account_label));
     extra.insert("permissions".to_owned(), json!(admission.permissions));

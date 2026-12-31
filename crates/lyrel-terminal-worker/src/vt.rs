@@ -161,6 +161,9 @@ pub struct AlacrittyVtEngine {
     /// Scrollback rows preserved intact across height-grow resizes when `resize_pull_scrollback == false`.
     pinned_scrollback: VecDeque<Row<Cell>>,
     cached_history_bytes: usize,
+    upper_bound_bytes_since_scan: usize,
+    history_bytes_dirty: bool,
+    has_hyperlinks: bool,
 }
 
 impl AlacrittyVtEngine {
@@ -181,6 +184,9 @@ impl AlacrittyVtEngine {
             tracker: TerminalInputModeTracker::new(rows as usize),
             pinned_scrollback: VecDeque::new(),
             cached_history_bytes: 0,
+            upper_bound_bytes_since_scan: 0,
+            history_bytes_dirty: false,
+            has_hyperlinks: false,
         }
     }
 
@@ -200,14 +206,19 @@ impl AlacrittyVtEngine {
         self.tracker.reset(self.rows as usize);
         self.pinned_scrollback.clear();
         self.cached_history_bytes = 0;
+        self.upper_bound_bytes_since_scan = 0;
+        self.history_bytes_dirty = false;
+        self.has_hyperlinks = false;
     }
 
     fn total_history_lines(&self) -> usize {
         self.pinned_scrollback.len() + self.term.grid().history_size()
     }
 
-    fn enforce_history_caps(&mut self) {
-        // 1. Enforce line count cap (oldest lines evicted first).
+    fn enforce_history_line_cap(&mut self) {
+        if self.pinned_scrollback.is_empty() {
+            return;
+        }
         let grid_hist = self.term.grid().history_size();
         let total = self.pinned_scrollback.len() + grid_hist;
         if total > self.max_history_lines {
@@ -223,8 +234,9 @@ impl AlacrittyVtEngine {
                 self.term.grid_mut().update_history(self.max_history_lines);
             }
         }
+    }
 
-        // 2. Enforce byte history budget (newest lines retained up to `max_history_bytes`).
+    fn enforce_history_byte_cap_exact(&mut self) {
         let grid_hist = self.term.grid().history_size();
         let mut used_bytes = 0usize;
         let mut keep_grid = 0usize;
@@ -266,6 +278,46 @@ impl AlacrittyVtEngine {
         }
 
         self.cached_history_bytes = used_bytes;
+        self.upper_bound_bytes_since_scan = 0;
+        self.history_bytes_dirty = false;
+    }
+
+    fn enforce_history_caps_after_feed(&mut self, bytes: &[u8]) {
+        self.enforce_history_line_cap();
+        if !self.has_hyperlinks && bytes.windows(3).any(|w| w == b"]8;") {
+            self.has_hyperlinks = true;
+        }
+        let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+        let max_rows = newlines
+            .saturating_add(bytes.len() / (self.cols.max(1) as usize))
+            .saturating_add(1);
+        let row_upper = (self.cols as usize).saturating_mul(4).saturating_add(1);
+        let delta_upper = max_rows.saturating_mul(row_upper).max(bytes.len());
+        self.upper_bound_bytes_since_scan =
+            self.upper_bound_bytes_since_scan.saturating_add(delta_upper);
+        self.history_bytes_dirty = true;
+        if self.has_hyperlinks
+            || self
+                .cached_history_bytes
+                .saturating_add(self.upper_bound_bytes_since_scan)
+                > self.max_history_bytes
+        {
+            self.enforce_history_byte_cap_exact();
+        }
+    }
+
+    fn compute_exact_history_bytes(&self) -> usize {
+        let mut total = 0usize;
+        for row in &self.pinned_scrollback {
+            total = total.saturating_add(estimate_row_bytes(row));
+        }
+        let grid = self.term.grid();
+        let grid_hist = grid.history_size();
+        for offset in 1..=grid_hist {
+            let line = Line(-(offset as i32));
+            total = total.saturating_add(estimate_row_bytes(&grid[line]));
+        }
+        total
     }
 
     fn serialize_inner(&self, options: ReplayOptions) -> VtReplaySnapshot {
@@ -466,7 +518,7 @@ impl VtEngine for AlacrittyVtEngine {
                 };
                 self.processor.advance(&mut handler, bytes);
             }
-            self.enforce_history_caps();
+            self.enforce_history_caps_after_feed(bytes);
             self.tracker.take_title_change()
         }));
 
@@ -515,7 +567,8 @@ impl VtEngine for AlacrittyVtEngine {
             });
         }
         self.tracker.on_resize(new_rows as usize);
-        self.enforce_history_caps();
+        self.enforce_history_line_cap();
+        self.enforce_history_byte_cap_exact();
     }
 
     fn serialize_replay(&mut self, options: ReplayOptions) -> VtReplaySnapshot {
@@ -548,7 +601,11 @@ impl VtEngine for AlacrittyVtEngine {
     }
 
     fn history_bytes(&self) -> usize {
-        self.cached_history_bytes
+        if !self.history_bytes_dirty {
+            self.cached_history_bytes
+        } else {
+            self.compute_exact_history_bytes()
+        }
     }
 
     fn title(&self) -> Option<&str> {
@@ -902,4 +959,23 @@ fn sanitize_osc_title(raw: &str) -> String {
     raw.chars()
         .filter(|&c| c != '\x07' && c != '\x1b' && c != '\0')
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_20000_line_feed_enforces_line_and_byte_caps_fast() {
+        let mut vt = AlacrittyVtEngine::new(VtConfig::new(120, 24));
+        let mut payload = String::with_capacity(20_000 * 64);
+        for i in 0..20_000 {
+            payload.push_str(&format!("LINE-{i:05} {}\r\n", "0".repeat(48)));
+        }
+        for chunk in payload.as_bytes().chunks(1024) {
+            vt.feed(chunk);
+        }
+        assert_eq!(vt.history_lines(), DEFAULT_MAX_HISTORY_LINES);
+        assert!(vt.history_bytes() <= DEFAULT_MAX_HISTORY_BYTES);
+    }
 }

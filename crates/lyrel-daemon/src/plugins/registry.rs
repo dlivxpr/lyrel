@@ -48,6 +48,12 @@ const MAX_REGISTRY_HEADERS_BYTES: usize = 64 * 1024;
 /// Timeout per Open Registry HTTP hop.
 pub const REGISTRY_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default Open Registry identifier used when `pluginRegistries` is not explicitly configured.
+pub const DEFAULT_PLUGIN_REGISTRY_ID: &str = "paseo";
+
+/// Default Paseo Open Registry index URL used when `pluginRegistries` is not explicitly configured.
+pub const DEFAULT_PLUGIN_REGISTRY_URL: &str = "https://plugins.paseo.sh/index.json";
+
 /// Sensitive standard headers always stripped on cross-origin redirects.
 #[cfg(debug_assertions)]
 const STANDARD_SENSITIVE_HEADERS: &[&str] = &["authorization", "proxy-authorization", "cookie"];
@@ -165,9 +171,47 @@ impl CanonicalOrigin {
     }
 }
 
+fn normalize_registry_index_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with(".json") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}/index.json")
+    }
+}
+
+fn default_registry_from_env(env_override: Option<&str>) -> ConfiguredPluginRegistry {
+    let raw_url = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PLUGIN_REGISTRY_URL);
+    ConfiguredPluginRegistry {
+        id: DEFAULT_PLUGIN_REGISTRY_ID.to_owned(),
+        url: normalize_registry_index_url(raw_url),
+        label: Some("Paseo".to_owned()),
+        token: None,
+        headers: BTreeMap::new(),
+    }
+}
+
 /// Reads configured `pluginRegistries` from `lyrel.json` (or `daemon.pluginRegistries`).
+///
+/// When `pluginRegistries` is absent from config, falls back to `LYREL_PLUGIN_REGISTRY` /
+/// `PASEO_PLUGIN_REGISTRY` or [`DEFAULT_PLUGIN_REGISTRY_URL`]. An explicit `"pluginRegistries": []`
+/// opts out cleanly and returns an empty list.
 pub fn load_configured_registries(
     config_store: &DaemonConfigStore,
+) -> Vec<ConfiguredPluginRegistry> {
+    let env_override = std::env::var("LYREL_PLUGIN_REGISTRY")
+        .ok()
+        .or_else(|| std::env::var("PASEO_PLUGIN_REGISTRY").ok());
+    load_configured_registries_with_env(config_store, env_override.as_deref())
+}
+
+/// Inner helper enabling deterministic unit tests without mutating process env vars.
+fn load_configured_registries_with_env(
+    config_store: &DaemonConfigStore,
+    env_override: Option<&str>,
 ) -> Vec<ConfiguredPluginRegistry> {
     let snapshot = config_store.get();
     let raw = snapshot.get("pluginRegistries").or_else(|| {
@@ -175,7 +219,10 @@ pub fn load_configured_registries(
             .get("daemon")
             .and_then(|d| d.get("pluginRegistries"))
     });
-    let Some(Value::Array(items)) = raw else {
+    let Some(raw_val) = raw else {
+        return vec![default_registry_from_env(env_override)];
+    };
+    let Some(items) = raw_val.as_array() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -364,12 +411,19 @@ fn parse_registry_detail(
 
     let mut plugins = Vec::with_capacity(items_val.len());
     for entry in items_val {
+        let fallback_summary = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         let mut item: PluginRegistryItem = serde_json::from_value(entry).map_err(|e| {
             PluginRuntimeError::new(
                 PluginRuntimeErrorCode::RegistryError,
                 format!("invalid registry plugin entry: {e}"),
             )
         })?;
+        if item.description.is_none() {
+            item.description = fallback_summary;
+        }
         // Always strictly sanitize untrusted overview Markdown before returning to clients.
         if let Some(overview) = item.overview_markdown.take() {
             item.overview_markdown = Some(sanitize_overview_markdown(&overview));
@@ -1024,5 +1078,70 @@ mod tests {
         assert!(!rendered.contains("super-secret-key"));
         assert!(!rendered.contains("tok_super_secret"));
         assert!(rendered.contains("X-Registry-Key"));
+    }
+
+    #[test]
+    fn unconfigured_registry_defaults_to_paseo_and_explicit_empty_opts_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DaemonConfigStore::open(dir.path());
+
+        let defaults = load_configured_registries_with_env(&store, None);
+        assert_eq!(defaults.len(), 1);
+        assert_eq!(defaults[0].id, DEFAULT_PLUGIN_REGISTRY_ID);
+        assert_eq!(defaults[0].url, DEFAULT_PLUGIN_REGISTRY_URL);
+        assert_eq!(defaults[0].label.as_deref(), Some("Paseo"));
+
+        let env_custom =
+            load_configured_registries_with_env(&store, Some("https://plugins.example.test/"));
+        assert_eq!(env_custom[0].url, "https://plugins.example.test/index.json");
+
+        // Explicit empty array opts out completely.
+        store
+            .apply_patch(&serde_json::json!({ "pluginRegistries": [] }))
+            .unwrap();
+        assert!(load_configured_registries_with_env(&store, None).is_empty());
+
+        // Explicit configured registry preserves exact order without prepending defaults.
+        store
+            .apply_patch(&serde_json::json!({
+                "pluginRegistries": [{
+                    "id": "mock-reg",
+                    "url": "https://mock.example.test/registry.json",
+                    "label": "Mock"
+                }]
+            }))
+            .unwrap();
+        let explicit = load_configured_registries_with_env(&store, None);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].id, "mock-reg");
+    }
+
+    #[test]
+    fn parse_registry_detail_maps_summary_and_sanitizes_overview_markdown() {
+        let reg = ConfiguredPluginRegistry {
+            id: "paseo".to_owned(),
+            url: DEFAULT_PLUGIN_REGISTRY_URL.to_owned(),
+            label: Some("Paseo".to_owned()),
+            token: None,
+            headers: BTreeMap::new(),
+        };
+        let body = serde_json::json!({
+            "plugins": [{
+                "id": "demo",
+                "name": "Demo Plugin",
+                "version": "1.2.3",
+                "summary": "Short Paseo summary",
+                "overviewMarkdown": "# Hello\n\n<script>alert(1)</script>\n\nSafe body."
+            }]
+        });
+        let detail = parse_registry_detail(&reg, &serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(detail.plugins.len(), 1);
+        assert_eq!(
+            detail.plugins[0].description.as_deref(),
+            Some("Short Paseo summary")
+        );
+        let overview = detail.plugins[0].overview_markdown.as_deref().unwrap();
+        assert!(overview.contains("Safe body."));
+        assert!(!overview.contains("<script"));
     }
 }

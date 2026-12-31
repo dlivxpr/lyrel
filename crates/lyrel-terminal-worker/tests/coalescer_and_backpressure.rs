@@ -517,14 +517,15 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
     )
     .expect("connect stalled");
 
-    // Emit > 6 MiB of PTY output quickly so stalled controller exceeds 4 MiB socket backlog.
+    // Emit > 6 MiB of PTY output only AFTER both `healthy` and `stalled` are attached so the
+    // stalled controller reliably observes the full burst and crosses its 4 MiB backlog cap.
     #[cfg(windows)]
     let (cmd, args) = (
         "powershell.exe".to_owned(),
         vec![
             "-NoProfile".to_owned(),
             "-Command".to_owned(),
-            "$out = [Console]::OpenStandardOutput(); $chunk = [Text.Encoding]::ASCII.GetBytes((('B' * 110) + \"`r`n\") * 512); for ($i = 0; $i -lt 110; $i++) { $out.Write($chunk, 0, $chunk.Length) }; $out.Flush(); Start-Sleep -Seconds 30".to_owned(),
+            "[Console]::ReadLine() | Out-Null; $out = [Console]::OpenStandardOutput(); $chunk = [Text.Encoding]::ASCII.GetBytes((('B' * 110) + \"`r`n\") * 512); for ($i = 0; $i -lt 110; $i++) { $out.Write($chunk, 0, $chunk.Length) }; $out.Flush(); Start-Sleep -Seconds 30".to_owned(),
         ],
     );
     #[cfg(not(windows))]
@@ -532,7 +533,7 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
         "/bin/sh".to_owned(),
         vec![
             "-c".to_owned(),
-            "yes \"$(printf '%0110d' 0)\" | head -n 56000; sleep 30".to_owned(),
+            "read _go; yes \"$(printf '%0110d' 0)\" | head -n 56000; sleep 30".to_owned(),
         ],
     );
 
@@ -570,7 +571,10 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
             _ => continue,
         }
     }
-    // Now `stalled` stops calling `read_next()`!
+    // Now `stalled` stops calling `read_next()`, then trigger the PTY flood!
+    healthy
+        .send_pty_input(created.terminal_slot, b"go\n")
+        .expect("trigger flood");
 
     // Drain flood on `healthy` controller until >= 5.5 MiB received.
     healthy
@@ -596,13 +600,25 @@ fn worker_drops_stalled_controller_over_4mib_without_killing_pty() {
         "PTY must NOT be terminated when stalled controller drops"
     );
 
-    // Stalled controller must have been disconnected (reading eventually errors / EOF).
-    stalled
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .expect("stalled timeout");
+    // Stalled controller must have been disconnected (on macOS `setsockopt(SO_RCVTIMEO)` on an
+    // already-closed Unix socket can itself return `EINVAL` / `InvalidInput`).
+    let mut stalled_disconnected = match stalled.set_read_timeout(Some(Duration::from_millis(200))) {
+        Ok(()) => false,
+        Err(lyrel_terminal_worker::client::ClientError::Io(ref e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::NotConnected
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            true
+        }
+        Err(err) => panic!("unexpected stalled set_read_timeout error: {err:?}"),
+    };
     let disconnect_deadline = Instant::now() + Duration::from_secs(5);
-    let mut stalled_disconnected = false;
-    while Instant::now() < disconnect_deadline {
+    while !stalled_disconnected && Instant::now() < disconnect_deadline {
         match stalled.read_next() {
             Ok(_) => continue,
             Err(lyrel_terminal_worker::client::ClientError::Frame(

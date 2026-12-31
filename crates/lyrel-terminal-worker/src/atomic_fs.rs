@@ -280,25 +280,17 @@ where
     }
 }
 
-/// Returns whether `err` represents a transient `EPERM`/`EBUSY`/`EACCES` lock on Windows.
+/// Returns whether `err` represents a transient `EPERM`/`EBUSY`/`EACCES`/sharing lock on Windows.
+///
+/// [`retry_windows_io`] only invokes this helper when `ops.platform() == PlatformKind::Windows`,
+/// so checking Windows raw OS error codes unconditionally preserves deterministic cross-platform
+/// unit tests without changing POSIX runtime I/O behavior.
 pub fn is_retryable_windows_error(err: &io::Error) -> bool {
     if err.kind() == io::ErrorKind::PermissionDenied {
         return true;
     }
-    #[cfg(windows)]
-    {
-        // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
-        matches!(err.raw_os_error(), Some(5 | 32 | 33))
-    }
-    #[cfg(unix)]
-    {
-        // POSIX: EPERM (1), EACCES (13), EBUSY (16)
-        matches!(err.raw_os_error(), Some(1 | 13 | 16))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        false
-    }
+    // Windows: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 fn reject_symlink_target_io(path: &Path) -> io::Result<()> {
@@ -331,4 +323,27 @@ fn reject_symlink_target_io(path: &Path) -> io::Result<()> {
 
 fn reject_symlink_target(path: &Path) -> Result<(), AtomicFsError> {
     reject_symlink_target_io(path).map_err(AtomicFsError::Io)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_retryable_windows_error_recognizes_sharing_access_lock_codes() {
+        assert!(is_retryable_windows_error(&io::Error::from_raw_os_error(5)));
+        assert!(is_retryable_windows_error(&io::Error::from_raw_os_error(
+            32
+        )));
+        assert!(is_retryable_windows_error(&io::Error::from_raw_os_error(
+            33
+        )));
+        assert!(is_retryable_windows_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+        assert!(!is_retryable_windows_error(&io::Error::from_raw_os_error(
+            2
+        )));
+    }
 }

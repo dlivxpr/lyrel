@@ -2035,6 +2035,107 @@ pub fn handle_agents_timeline_message(
                 }
             });
         }
+        AgentsTimelineInbound::AgentSkillsGetStatusRequest(req) => {
+            let snap = crate::agent_skills::get_status(&state.daemon_config, &state.lyrel_home);
+            let mut payload = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("requestId".to_owned(), json!(req.request_id));
+            }
+            send_session_json_pub(
+                sender,
+                &AgentsTimelineOutbound::AgentSkillsGetStatusResponse { payload },
+            );
+        }
+        AgentsTimelineInbound::AgentSkillsReconcileRequest(req) => {
+            let snap = crate::agent_skills::reconcile(&state.daemon_config, &state.lyrel_home);
+            let mut payload = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("requestId".to_owned(), json!(req.request_id));
+            }
+            send_session_json_pub(
+                sender,
+                &AgentsTimelineOutbound::AgentSkillsReconcileResponse { payload },
+            );
+        }
+        AgentsTimelineInbound::AgentSkillsUninstallRequest(req) => {
+            match crate::agent_skills::uninstall(&state.daemon_config, &state.lyrel_home) {
+                Ok(snap) => {
+                    let mut payload = serde_json::to_value(snap).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("requestId".to_owned(), json!(req.request_id));
+                    }
+                    send_session_json_pub(
+                        sender,
+                        &AgentsTimelineOutbound::AgentSkillsUninstallResponse { payload },
+                    );
+                }
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("agent.skills.uninstall.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        AgentsTimelineInbound::AgentSkillsSaveSelectionRequest(req) => {
+            let selection =
+                crate::agent_skills::coerce_skill_selection(req.extra.get("selection"));
+            let confirmed_removals =
+                crate::agent_skills::coerce_skill_names(req.extra.get("confirmedRemovals"));
+            match crate::agent_skills::save_selection(
+                &state.daemon_config,
+                &state.lyrel_home,
+                selection,
+                &confirmed_removals,
+            ) {
+                Ok(result) => {
+                    let mut payload = serde_json::to_value(result).unwrap_or_else(|_| json!({}));
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("requestId".to_owned(), json!(req.request_id));
+                    }
+                    send_session_json_pub(
+                        sender,
+                        &AgentsTimelineOutbound::AgentSkillsSaveSelectionResponse { payload },
+                    );
+                }
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("agent.skills.save_selection.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
+        AgentsTimelineInbound::AgentSkillsImportLegacySelectionRequest(req) => {
+            let selection =
+                crate::agent_skills::coerce_skill_selection(req.extra.get("selection"));
+            match crate::agent_skills::import_legacy_selection_if_unset(
+                &state.daemon_config,
+                selection,
+            ) {
+                Ok((imported, selection)) => {
+                    send_session_json_pub(
+                        sender,
+                        &AgentsTimelineOutbound::AgentSkillsImportLegacySelectionResponse {
+                            payload: json!({
+                                "requestId": req.request_id,
+                                "imported": imported,
+                                "selection": selection,
+                            }),
+                        },
+                    );
+                }
+                Err(err) => send_rpc_error_pub(
+                    sender,
+                    &req.request_id,
+                    Some("agent.skills.import_legacy_selection.request"),
+                    err.code(),
+                    &err.to_string(),
+                ),
+            }
+        }
         other => {
             send_rpc_error_pub(
                 sender,

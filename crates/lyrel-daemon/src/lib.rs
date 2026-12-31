@@ -3,6 +3,7 @@
 pub mod access;
 pub mod agent_manager;
 pub mod agent_queue;
+pub mod agent_skills;
 pub mod agent_subscriptions;
 pub mod agent_timeline;
 pub mod agent_types;

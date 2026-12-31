@@ -238,21 +238,52 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
         workspaceScriptsEnabled.set(toolsCfg.workspaceScripts);
       }
       if (typeof cfg.skillsEnabled === "boolean") paseoSkillsEnabled.set(cfg.skillsEnabled);
-      if (Array.isArray(cfg.availableSkills)) {
-        availableSkills.set(
-          cfg.availableSkills.filter((entry): entry is string => typeof entry === "string"),
-        );
+      let hydratedSkills = false;
+      try {
+        const skillsRaw = (await api.getAgentSkillsStatus()) as {
+          payload?: Record<string, unknown>;
+          available?: unknown;
+          selection?: unknown;
+        };
+        if (disposed || props.hostId !== hostId) return;
+        const snap = (skillsRaw?.payload ?? skillsRaw) as Record<string, unknown>;
+        if (Array.isArray(snap.available)) {
+          availableSkills.set(
+            snap.available.filter((entry): entry is string => typeof entry === "string"),
+          );
+          hydratedSkills = true;
+        }
+        const sel = snap.selection as Record<string, unknown> | undefined;
+        if (sel?.mode === "all") {
+          skillsSelection.set({ mode: "all" });
+          hydratedSkills = true;
+        } else if (sel?.mode === "custom" && Array.isArray(sel.skills)) {
+          skillsSelection.set({
+            mode: "custom",
+            skills: sel.skills.filter((s): s is string => typeof s === "string"),
+          });
+          hydratedSkills = true;
+        }
+      } catch {
+        // Legacy hosts without `agent.skills.get_status.request` fall back to daemon config fields.
       }
-      const rawSelection = cfg.skillsSelection as Record<string, unknown> | undefined;
-      if (rawSelection?.mode === "all") {
-        skillsSelection.set({ mode: "all" });
-      } else if (rawSelection?.mode === "custom" && Array.isArray(rawSelection.skills)) {
-        skillsSelection.set({
-          mode: "custom",
-          skills: rawSelection.skills.filter((s): s is string => typeof s === "string"),
-        });
-      } else {
-        skillsSelection.set({ mode: "all" });
+      if (!hydratedSkills) {
+        if (Array.isArray(cfg.availableSkills)) {
+          availableSkills.set(
+            cfg.availableSkills.filter((entry): entry is string => typeof entry === "string"),
+          );
+        }
+        const rawSelection = cfg.skillsSelection as Record<string, unknown> | undefined;
+        if (rawSelection?.mode === "all") {
+          skillsSelection.set({ mode: "all" });
+        } else if (rawSelection?.mode === "custom" && Array.isArray(rawSelection.skills)) {
+          skillsSelection.set({
+            mode: "custom",
+            skills: rawSelection.skills.filter((s): s is string => typeof s === "string"),
+          });
+        } else {
+          skillsSelection.set({ mode: "all" });
+        }
       }
       const rawPrompt =
         typeof cfg.appendSystemPrompt === "string"
@@ -305,23 +336,46 @@ export function ToolsSettingsSection(props: { hostId: string | null }): JSX.Elem
     if (!hid) {
       throw new Error(t("settings.host.skills.unavailable"));
     }
-    const prev = skillsSelection();
-    const avail = availableSkills();
-    if (!confirmedRemovals && next.mode === "custom" && avail.length > 0) {
-      const prevSet = prev.mode === "all" ? avail : prev.skills;
-      const removals = prevSet.filter((name) => !next.skills.includes(name));
-      if (removals.length > 0) {
-        return { confirmationRequired: { removals } };
-      }
-    }
     saving.set(true);
     statusMsg.set(null);
     let api: HostApi | null = null;
     try {
       api = HostRuntime.getApi(hid);
-      await api.setDaemonConfig({ skillsSelection: next });
+      const raw = (await api.saveAgentSkillsSelection(
+        next,
+        confirmedRemovals ? [...confirmedRemovals] : undefined,
+      )) as {
+        payload?: Record<string, unknown>;
+        confirmationRequired?: { removals?: string[] } | null;
+        available?: unknown;
+        selection?: unknown;
+      };
+      const payload = (raw?.payload ?? raw) as {
+        confirmationRequired?: { removals?: string[] } | null;
+        available?: unknown;
+        selection?: unknown;
+      };
+      const removals = payload.confirmationRequired?.removals;
+      if (Array.isArray(removals) && removals.length > 0) {
+        return { confirmationRequired: { removals } };
+      }
       if (!disposed && props.hostId === hid) {
-        skillsSelection.set(next);
+        if (Array.isArray(payload.available)) {
+          availableSkills.set(
+            payload.available.filter((entry): entry is string => typeof entry === "string"),
+          );
+        }
+        const savedSel = payload.selection as Record<string, unknown> | undefined;
+        if (savedSel?.mode === "all") {
+          skillsSelection.set({ mode: "all" });
+        } else if (savedSel?.mode === "custom" && Array.isArray(savedSel.skills)) {
+          skillsSelection.set({
+            mode: "custom",
+            skills: savedSel.skills.filter((s): s is string => typeof s === "string"),
+          });
+        } else {
+          skillsSelection.set(next);
+        }
       }
       return {};
     } catch (err) {

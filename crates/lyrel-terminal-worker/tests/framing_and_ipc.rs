@@ -9,9 +9,8 @@ use lyrel_terminal_worker::framing::{
     encode_frame, encode_pty_binary, read_frame, verify_secret_constant_time,
 };
 use lyrel_terminal_worker::ipc::{
-    IpcListener, LINUX_MAX_UNIX_SOCKET_PATH_BYTES, MACOS_MAX_UNIX_SOCKET_PATH_BYTES, UnixDirMeta,
-    UnixDirProbe, UnixDirProbeError, resolve_unix_worker_socket_path, short_home_hash,
-    windows_worker_pipe_name,
+    LINUX_MAX_UNIX_SOCKET_PATH_BYTES, MACOS_MAX_UNIX_SOCKET_PATH_BYTES, UnixDirMeta, UnixDirProbe,
+    UnixDirProbeError, resolve_unix_worker_socket_path, short_home_hash, windows_worker_pipe_name,
 };
 use lyrel_terminal_worker::server::{ServeConfig, run_worker_server};
 use lyrel_terminal_worker::{MAX_FRAME_BYTES, TERMINAL_WORKER_PROTOCOL_VERSION};

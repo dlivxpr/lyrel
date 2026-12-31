@@ -229,24 +229,45 @@ fn detached_worker_survives_parent_controller_kill_and_reconnects_to_live_pty() 
         })
         .expect("send createTerminal");
 
+    let mut early_pty = Vec::new();
     let created = loop {
         match client1.read_next().expect("read create result") {
             IncomingFrame::Control(ControlMessage::CreateTerminalResult { terminal }) => {
                 break terminal;
             }
-            IncomingFrame::Pty(_) => continue,
+            IncomingFrame::Pty(frame) => {
+                early_pty.push(frame);
+                continue;
+            }
             other => panic!("unexpected frame: {other:?}"),
         }
     };
     assert_eq!(created.terminal_id, "term-survive");
     assert!(created.alive);
 
-    let rev1 = wait_for_pty_output(
-        &mut client1,
-        created.terminal_slot,
-        "BOOT_OK_MARKER",
-        Duration::from_secs(10),
-    );
+    let mut early_collected = String::new();
+    let mut early_rev = 0u64;
+    for frame in early_pty {
+        if frame.terminal_slot == created.terminal_slot {
+            assert!(
+                frame.revision > early_rev,
+                "PTY revision must be strictly monotonic: {} <= {early_rev}",
+                frame.revision
+            );
+            early_rev = frame.revision;
+            early_collected.push_str(&String::from_utf8_lossy(&frame.data));
+        }
+    }
+    let rev1 = if early_collected.contains("BOOT_OK_MARKER") {
+        early_rev
+    } else {
+        wait_for_pty_output(
+            &mut client1,
+            created.terminal_slot,
+            "BOOT_OK_MARKER",
+            Duration::from_secs(10),
+        )
+    };
     assert!(rev1 >= 1);
 
     // Abruptly kill simulated parent controller and drop client 1 without shutdown.

@@ -257,6 +257,10 @@ pub struct HostSummaryDto {
     pub state: HostConnectionState,
     /// Authoritative daemon `serverId` once admitted.
     pub server_id: Option<String>,
+    /// Remote daemon version string learned from `server_info.version` on admission.
+    pub server_version: Option<String>,
+    /// Most recent measured session-layer RTT ping latency in milliseconds.
+    pub latency_ms: Option<u32>,
     /// Negotiated subscription ownership (`"modern"` or `"legacy"`).
     pub subscription_ownership: Option<String>,
     /// Last error string when `state == "error"`.
@@ -1170,6 +1174,8 @@ impl HostRuntime {
             transport,
             state: HostConnectionState::Disconnected,
             server_id: None,
+            server_version: None,
+            latency_ms: None,
             subscription_ownership: None,
             last_error: None,
             active_subscriptions: 0,
@@ -1356,6 +1362,7 @@ impl HostRuntime {
                 )
             })?;
             entry.summary.state = HostConnectionState::Connecting;
+            entry.summary.latency_ms = None;
             entry.summary.last_error = None;
             (entry.summary.url.clone(), entry.summary.transport)
         };
@@ -1392,6 +1399,8 @@ impl HostRuntime {
                         })?;
                         entry.summary.state = HostConnectionState::Connected;
                         entry.summary.server_id = Some(admitted.server_id);
+                        entry.summary.server_version = parse_server_version(&admitted.server_info);
+                        entry.summary.latency_ms = None;
                         entry.summary.subscription_ownership =
                             Some(admitted.subscription_ownership);
                         entry.summary.server_features = Some(
@@ -1415,6 +1424,7 @@ impl HostRuntime {
                         .get_mut(&host_id)
                     {
                         entry.summary.state = HostConnectionState::Error;
+                        entry.summary.latency_ms = None;
                         entry.summary.last_error = Some(err.clone());
                     }
                     rt.publish_snapshot();
@@ -1458,6 +1468,7 @@ impl HostRuntime {
                 entry.wants_connection = false;
             }
             entry.summary.state = HostConnectionState::Disconnected;
+            entry.summary.latency_ms = None;
             (entry.summary.clone(), tunnel)
         };
         #[cfg(not(target_arch = "wasm32"))]
@@ -1738,6 +1749,8 @@ impl HostRuntime {
                                 transport,
                                 state: HostConnectionState::Connecting,
                                 server_id: None,
+                                server_version: None,
+                                latency_ms: None,
                                 subscription_ownership: None,
                                 last_error: None,
                                 active_subscriptions: 0,
@@ -1967,6 +1980,7 @@ async fn connect_host_and_store_with_invite(
                 .get_mut(host_id)
             {
                 entry.summary.state = HostConnectionState::Error;
+                entry.summary.latency_ms = None;
                 entry.summary.last_error = Some(err.clone());
             }
             rt.publish_snapshot();
@@ -2008,6 +2022,8 @@ async fn finish_connected_host(
         entry.wants_connection = true;
         entry.summary.state = HostConnectionState::Connected;
         entry.summary.server_id = Some(info.server_id);
+        entry.summary.server_version = parse_server_version(&info.server_info);
+        entry.summary.latency_ms = None;
         entry.summary.subscription_ownership = Some(info.subscription_ownership);
         entry.summary.server_features = Some(parse_server_features(&info.server_info));
         entry.summary.voice_capabilities = parse_voice_capabilities(&info.server_info);
@@ -2270,6 +2286,7 @@ async fn finish_connected_host(
                             entry.browser_host_sub_id = None;
                             let dead = entry.ssh_tunnel.take();
                             entry.summary.state = HostConnectionState::Disconnected;
+                            entry.summary.latency_ms = None;
                             entry.summary.last_error = Some(reason.clone());
                             (true, dead)
                         } else {
@@ -2307,6 +2324,40 @@ async fn finish_connected_host(
     rt.publish_snapshot();
     rt.emit_event("connected", host_id, summary.server_id.clone());
     drain_pending_engine_dispatches();
+
+    // Non-blocking session-layer RTT probe bound to `my_conn_gen` so stale probes cannot overwrite
+    // latency after reconnect or disconnect.
+    let probe_rt = Arc::clone(rt);
+    let probe_host_id = host_id.to_owned();
+    let probe_conn = conn.clone();
+    client_runtime().spawn(async move {
+        let started = std::time::Instant::now();
+        let sent_at = current_wall_ms();
+        let req = json!({ "type": "ping", "clientSentAt": sent_at });
+        let ok = probe_conn
+            .send_rpc(req, true, std::time::Duration::from_millis(3_000))
+            .await
+            .is_ok();
+        if ok {
+            let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+            let updated = {
+                let mut guard = probe_rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.get_mut(&probe_host_id)
+                    && entry.conn_gen == my_conn_gen
+                    && entry.summary.state == HostConnectionState::Connected
+                {
+                    entry.summary.latency_ms = Some(rtt_ms);
+                    true
+                } else {
+                    false
+                }
+            };
+            if updated {
+                probe_rt.publish_snapshot();
+            }
+        }
+    });
+
     Ok((summary, restored))
 }
 
@@ -5439,15 +5490,99 @@ impl HostApi {
         reveal_native_path(&path)
     }
 
-    /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`).
+    /// Sends a session-layer RTT `ping` (isolated from the top-level keepalive `ping`),
+    /// updating `HostSummaryDto.latencyMs` when connected.
     pub async fn ping_rtt(this: Instance<Self>) -> Result<Value, String> {
         let host_id = this.with(|s| s.host_id.clone());
+        let started = std::time::Instant::now();
         let sent_at = current_wall_ms();
-        send_host_rpc(
+        let resp = send_host_rpc(
             &host_id,
             json!({ "type": "ping", "clientSentAt": sent_at }),
             true,
             5_000,
+        )
+        .await?;
+        let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+        record_host_latency(&host_id, rtt_ms);
+        Ok(resp)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dedicated `agent.skills.*` RPCs
+    // -------------------------------------------------------------------------
+
+    /// Fetches the host's orchestration skills status snapshot (`agent.skills.get_status.request`).
+    pub async fn get_agent_skills_status(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "agent.skills.get_status.request" }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Saves the host's orchestration skills selection (`agent.skills.save_selection.request`).
+    ///
+    /// Returns `{ confirmationRequired: { removals } }` without mutating config when deselections
+    /// have not been explicitly confirmed.
+    pub async fn save_agent_skills_selection(
+        this: Instance<Self>,
+        selection: Value,
+        confirmed_removals: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        let mut msg = json!({
+            "type": "agent.skills.save_selection.request",
+            "selection": selection,
+        });
+        if let Some(removals) = confirmed_removals {
+            msg["confirmedRemovals"] = json!(removals);
+        }
+        send_host_rpc(&host_id, msg, false, 10_000).await
+    }
+
+    /// Reconciles managed orchestration skills on the host (`agent.skills.reconcile.request`).
+    pub async fn reconcile_agent_skills(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "agent.skills.reconcile.request" }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Uninstalls managed orchestration skills on the host (`agent.skills.uninstall.request`).
+    pub async fn uninstall_agent_skills(this: Instance<Self>) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({ "type": "agent.skills.uninstall.request" }),
+            false,
+            10_000,
+        )
+        .await
+    }
+
+    /// Imports a legacy client-side skill selection only if unset on the host
+    /// (`agent.skills.import_legacy_selection.request`).
+    pub async fn import_legacy_agent_skills_selection(
+        this: Instance<Self>,
+        selection: Value,
+    ) -> Result<Value, String> {
+        let host_id = this.with(|s| s.host_id.clone());
+        send_host_rpc(
+            &host_id,
+            json!({
+                "type": "agent.skills.import_legacy_selection.request",
+                "selection": selection,
+            }),
+            false,
+            10_000,
         )
         .await
     }
@@ -8687,6 +8822,34 @@ fn derive_tunnel_ws_url(host_url: &str, tunnel_path: &str) -> Result<String, Str
     Ok(format!("{scheme}{authority}{path}"))
 }
 
+fn parse_server_version(server_info: &Value) -> Option<String> {
+    server_info
+        .get("version")
+        .or_else(|| server_info.get("serverVersion"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn record_host_latency(host_id: &str, rtt_ms: u32) {
+    let rt = core();
+    let updated = {
+        let mut guard = rt.hosts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(host_id)
+            && entry.summary.state == HostConnectionState::Connected
+        {
+            entry.summary.latency_ms = Some(rtt_ms);
+            true
+        } else {
+            false
+        }
+    };
+    if updated {
+        rt.publish_snapshot();
+    }
+}
+
 fn current_wall_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -8704,6 +8867,20 @@ fn current_wall_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_server_version_reads_version_or_server_version() {
+        assert_eq!(
+            parse_server_version(&json!({ "version": "0.23.1" })).as_deref(),
+            Some("0.23.1")
+        );
+        assert_eq!(
+            parse_server_version(&json!({ "serverVersion": " 0.1.0 " })).as_deref(),
+            Some("0.1.0")
+        );
+        assert_eq!(parse_server_version(&json!({ "version": "   " })), None);
+        assert_eq!(parse_server_version(&json!({})), None);
+    }
 
     #[test]
     fn merge_payload_preserves_reserved_keys() {

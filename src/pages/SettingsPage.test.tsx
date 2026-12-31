@@ -5,6 +5,7 @@ import { DesktopDaemon, HostRuntime, TestGitFixture } from "lyrel-native";
 import { APPEARANCE_STORAGE_KEY } from "../store/appearance_store";
 import { SHELL_STORAGE_KEY } from "../store/shell_store";
 import { PROFILES_STORAGE_KEY } from "../composer/profiles";
+import { formatDaemonVersion, formatLatency } from "./settings/ClientHostsPage";
 
 const SETTINGS_FIXTURE_SECTION_KEY = "lyrel.test.settings.section";
 const SETTINGS_FIXTURE_HOST_KEY = "lyrel.test.settings.hostId";
@@ -263,6 +264,39 @@ test("SettingsPage triple layout (>=1280) with live isolated Host: AgentProfiles
     await app.waitFor("id:skill-selection-all-card");
     await app.press("id:skill-selection-save");
     await app.waitUntil(() => app.accessibility("id:skill-selection-all-card") === null);
+
+    // Verify dedicated agent.skills.* RPCs and serverVersion/latencyMs telemetry on HostSummaryDto
+    const summary = HostRuntime.listHosts().find((h) => h.hostId === hostId);
+    expect(summary?.serverVersion).toBe("0.1.0");
+    await app.waitUntil(() => {
+      const latest = HostRuntime.listHosts().find((h) => h.hostId === hostId);
+      return latest?.latencyMs != null;
+    });
+    const hostApi = HostRuntime.getApi(hostId);
+    try {
+      const skillsSnap = (await hostApi.getAgentSkillsStatus()) as {
+        payload?: { available?: string[]; selection?: { mode?: string } };
+      };
+      expect(Array.isArray(skillsSnap.payload?.available)).toBe(true);
+      expect(skillsSnap.payload?.selection?.mode).toBe("all");
+      const savedSnap = (await hostApi.saveAgentSkillsSelection({ mode: "all" })) as {
+        payload?: { confirmationRequired?: unknown; selection?: { mode?: string } };
+      };
+      expect(savedSnap.payload?.confirmationRequired ?? null).toBeNull();
+      expect(savedSnap.payload?.selection?.mode).toBe("all");
+      await hostApi.pingRtt();
+      expect(HostRuntime.listHosts().find((h) => h.hostId === hostId)?.latencyMs).not.toBeNull();
+    } finally {
+      hostApi.dispose();
+    }
+
+    expect(formatLatency(0.42)).toBe("420\u00b5s");
+    expect(formatLatency(12.4)).toBe("12ms");
+    expect(formatLatency(1500)).toBe("1.5s");
+    expect(formatLatency(2000)).toBe("2s");
+    expect(formatDaemonVersion("0.1.0")).toBe("v0.1.0");
+    expect(formatDaemonVersion("v0.23.1")).toBe("v0.23.1");
+    expect(formatDaemonVersion("  ")).toBeUndefined();
   } finally {
     await HostRuntime.removeHost(hostId, true).catch(() => {});
     if (started) {
