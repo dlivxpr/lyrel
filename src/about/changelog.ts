@@ -17,7 +17,7 @@ export const CHANGELOG_ENTRIES: readonly ChangelogEntry[] = [
     date: "2026-12-28",
     title: "Phase 1 Release — Unified CLI, Notifications, Web & Diagnostics",
     summary:
-      "Completes the native cross-platform Lyrel ADE baseline rebuilt on NSH 0.11.0 with a pure-Rust multi-role backend.",
+      "Completes the native cross-platform Lyrel ADE baseline rebuilt on NSH 0.12.0 with a pure-Rust multi-role backend.",
     highlights: [
       "Unified multi-role lyrel binary with full CLI workflow parity and per-Host Ed25519 keys.",
       "Daemon notification routing with focus suppression, hidePreviews server redaction, Desktop Tray, and Mobile PushBridge.",

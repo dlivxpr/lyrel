@@ -1,6 +1,7 @@
 # NSH / Rust build artifacts
 .nsh/
 target/
+sidecar/
 **/*.rs.bk
 *.pdb
 

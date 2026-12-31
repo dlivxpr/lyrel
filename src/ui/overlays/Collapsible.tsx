@@ -38,8 +38,7 @@ export interface CollapsibleProps {
 
 /**
  * Styled 1:1 wrapper around `nsh/base` `Collapsible`.
- * Remember NSH `0.11.0` uses `children` for the always-visible trigger/header
- * and `content` for the expanded region.
+ * Uses `children` for the always-visible trigger/header and `content` for the expanded region.
  * Wires native `reveal={!reduced}` + `revealSpring` and accessible trigger semantics.
  */
 export function Collapsible(props: CollapsibleProps): JSX.Element {

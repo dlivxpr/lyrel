@@ -184,8 +184,16 @@ test("Desktop (windows 1280x800): definitions show source/conflict badges, valid
   // Invalid definition displays diagnostic count
   expect(textOf(app, "id:workflow-def-broken-cycle")).toContain("Invalid");
 
-  // Manual trigger with subject key
+  // Manual trigger subject draft survives sibling workflow draft edits, IME composition, and store refresh.
   await app.type("id:workflow-trigger-subject-pr-pipeline", "pr-99");
+  await app.type("id:workflow-trigger-subject-release-gate", "rel-1");
+  expect(app.value("id:workflow-trigger-subject-pr-pipeline")).toBe("pr-99");
+  await app.compose("id:workflow-trigger-subject-pr-pipeline", "zhong");
+  await app.press("id:workflows-refresh-btn");
+  await app.waitUntil(() => app.enabled("id:workflow-trigger-btn-pr-pipeline"));
+  expect(app.value("id:workflow-trigger-subject-pr-pipeline")).toBe("pr-99");
+  expect(app.value("id:workflow-trigger-subject-release-gate")).toBe("rel-1");
+  await app.compose("id:workflow-trigger-subject-pr-pipeline", "");
   await app.press("id:workflow-trigger-btn-pr-pipeline");
   await app.waitFor("text:Triggered (queued)");
 
@@ -250,8 +258,13 @@ test("Desktop (windows 1280x800): runs detail separates outcome vs engineResult,
   expect(textOf(app, "id:workflow-gate-card-gate_resolved_1")).toContain("alice");
   expect(textOf(app, "id:workflow-gate-card-gate_expired_1")).toContain("expired");
 
-  // Resolve open gate with note
+  // Open gate note draft survives sibling updates and IME composition, then resolves with note.
   await app.type("id:workflow-gate-note-gate_open_1", "Approved for prod");
+  await app.compose("id:workflow-gate-note-gate_open_1", "ok");
+  await app.press("id:workflows-refresh-btn");
+  await app.waitFor("id:workflow-gate-note-gate_open_1");
+  expect(app.value("id:workflow-gate-note-gate_open_1")).toBe("Approved for prod");
+  await app.compose("id:workflow-gate-note-gate_open_1", "");
   await app.press("id:workflow-gate-choice-gate_open_1-ship");
   await app.waitFor("text:Resolved: Ship now");
 

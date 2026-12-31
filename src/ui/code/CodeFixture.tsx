@@ -12,6 +12,7 @@ import {
   type DiffStats,
   type DiffViewRef,
   type EditorBlock,
+  type EditorChange,
   type EditorDiagnostic,
   type EditorFoldRange,
   type EditorRef,
@@ -68,6 +69,9 @@ function CodeFixture(): JSX.Element {
   const readOnly = signal(false);
   const softWrap = signal(false);
   const lineNumbers = signal(true);
+  const customLineNumbers = signal(false);
+  const lastEditCount = signal(0);
+  const lastEditText = signal("");
   const query = signal("");
   const searchResult = signal<EditorSearchResult>({ count: 0, current: null });
   const folds = signal<EditorFoldRange[]>([]);
@@ -203,6 +207,9 @@ function CodeFixture(): JSX.Element {
           <Button testID="btn-ed-lines" size="sm" onPress={() => lineNumbers.update((v) => !v)}>
             Toggle lines
           </Button>
+          <Button testID="btn-ed-custom-lines" size="sm" onPress={() => customLineNumbers.update((v) => !v)}>
+            Custom lines
+          </Button>
           <Button testID="btn-ed-fold" size="sm" onPress={() => editorRef?.foldLevel(1)}>
             Fold
           </Button>
@@ -232,7 +239,7 @@ function CodeFixture(): JSX.Element {
         </View>
 
         <Text testID="editor-status">
-          {`ReadOnly: ${readOnly()} | Wrap: ${softWrap()} | Lines: ${lineNumbers()} | Matches: ${searchResult().count} | Folds: ${folds().length} | Replaced: ${replaced()} | Focused: ${editorFocused()}`}
+          {`ReadOnly: ${readOnly()} | Wrap: ${softWrap()} | Lines: ${lineNumbers()} | CustomLines: ${customLineNumbers()} | Edits: ${lastEditCount()}:${lastEditText()} | Matches: ${searchResult().count} | Folds: ${folds().length} | Replaced: ${replaced()} | Focused: ${editorFocused()}`}
         </Text>
         <Text testID="editor-class-summary">{editorClassesSummary()}</Text>
 
@@ -245,7 +252,7 @@ function CodeFixture(): JSX.Element {
           language="typescript"
           readOnly={readOnly()}
           softWrap={softWrap()}
-          lineNumbers={lineNumbers()}
+          lineNumbers={customLineNumbers() ? (line: number) => `L${line + 1}` : lineNumbers()}
           reducedMotion={reduced()}
           folding
           search={query() ? { query: query() } : null}
@@ -256,7 +263,11 @@ function CodeFixture(): JSX.Element {
               <Text class="text-xs text-muted-foreground">{`Block ${block.id}`}</Text>
             </View>
           )}
-          onChange={({ value }) => code.set(value)}
+          onChange={(change: EditorChange) => {
+            code.set(change.value);
+            lastEditCount.set(change.edits.length);
+            lastEditText.set(change.edits[0]?.text ?? "");
+          }}
           onSearchChange={({ result }) => searchResult.set(result)}
           onFoldChange={({ folds: next }) => folds.set(next)}
           onFocus={() => editorFocused.set(true)}

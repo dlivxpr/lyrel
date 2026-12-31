@@ -324,12 +324,7 @@ impl SecureStoreManager {
     pub fn open_default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let backend: Arc<dyn SecureStoreBackend> = if let Some(dir) = nsh_core::data_dir() {
-                Arc::new(FileSecureStoreBackend::new(dir.join("secure-store.json")))
-            } else {
-                Arc::new(MemorySecureStoreBackend::new())
-            };
-            Self::new(backend)
+            Self::open_for_data_dir(nsh_core::data_dir().as_deref())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -337,6 +332,17 @@ impl SecureStoreManager {
                 "lyrel.secure-store.v1",
             )))
         }
+    }
+
+    /// Opens a persistent store bound to `dir`, falling back to memory when `dir` is `None`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_for_data_dir(dir: Option<&Path>) -> Self {
+        let backend: Arc<dyn SecureStoreBackend> = if let Some(dir) = dir {
+            Arc::new(FileSecureStoreBackend::new(dir.join("secure-store.json")))
+        } else {
+            Arc::new(MemorySecureStoreBackend::new())
+        };
+        Self::new(backend)
     }
 
     /// Returns whether host passwords are retained across disconnects/rejections (`true`).
@@ -849,10 +855,44 @@ fn generate_random_seed() -> Result<[u8; 32], String> {
     }
 }
 
-fn global_secure_store() -> &'static SecureStoreManager {
-    use std::sync::OnceLock;
-    static STORE: OnceLock<SecureStoreManager> = OnceLock::new();
-    STORE.get_or_init(SecureStoreManager::open_default)
+#[cfg(not(target_arch = "wasm32"))]
+struct SecureStoreSlot {
+    cached: Mutex<Option<(Option<PathBuf>, Arc<SecureStoreManager>)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SecureStoreSlot {
+    const fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    fn get_for_dir(&self, dir: Option<&Path>) -> Arc<SecureStoreManager> {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dir, store)) = guard.as_ref()
+            && cached_dir.as_deref() == dir
+        {
+            return Arc::clone(store);
+        }
+        let opened = Arc::new(SecureStoreManager::open_for_data_dir(dir));
+        *guard = Some((dir.map(Path::to_path_buf), Arc::clone(&opened)));
+        opened
+    }
+}
+
+fn global_secure_store() -> Arc<SecureStoreManager> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static STORE: SecureStoreSlot = SecureStoreSlot::new();
+        STORE.get_for_dir(nsh_core::data_dir().as_deref())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::sync::OnceLock;
+        static STORE: OnceLock<Arc<SecureStoreManager>> = OnceLock::new();
+        Arc::clone(STORE.get_or_init(|| Arc::new(SecureStoreManager::open_default())))
+    }
 }
 
 /// Exposed `SecureStore` module managing per-Host independent Ed25519 keys & host passwords.
@@ -933,7 +973,7 @@ impl SecureStore {
 }
 
 /// Shared accessor for `HostRuntime` to reuse the same `SecureStoreManager`.
-pub(crate) fn shared_secure_store() -> &'static SecureStoreManager {
+pub(crate) fn shared_secure_store() -> Arc<SecureStoreManager> {
     global_secure_store()
 }
 
@@ -1135,5 +1175,54 @@ mod tests {
             Some("cred_r1")
         );
         assert!(tab_1.has_host_password("host_relay").unwrap());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn data_dir_slot_isolates_dirs_rebinds_and_falls_back_to_memory() {
+        let slot = SecureStoreSlot::new();
+
+        // None uses in-memory fallback and reuses the same instance while constant.
+        let mem_1 = slot.get_for_dir(None);
+        let mem_2 = slot.get_for_dir(None);
+        assert!(Arc::ptr_eq(&mem_1, &mem_2));
+        mem_1.begin_pairing("mem_host").unwrap();
+        mem_1.commit_admission("mem_host", "cred_mem").unwrap();
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        // Rebinding to dir_a isolates from memory store and caches while path is constant.
+        let store_a1 = slot.get_for_dir(Some(dir_a.path()));
+        let store_a2 = slot.get_for_dir(Some(dir_a.path()));
+        assert!(Arc::ptr_eq(&store_a1, &store_a2));
+        assert_eq!(store_a1.public_key("mem_host").unwrap(), None);
+        let pk_a = store_a1.begin_pairing("host_1").unwrap();
+        store_a1.commit_admission("host_1", "cred_a").unwrap();
+        assert!(dir_a.path().join("secure-store.json").exists());
+
+        // Rebinding to dir_b isolates from dir_a and drops the slot's reference to store_a.
+        let store_b = slot.get_for_dir(Some(dir_b.path()));
+        assert!(!Arc::ptr_eq(&store_a1, &store_b));
+        assert_eq!(store_b.public_key("host_1").unwrap(), None);
+        let pk_b = store_b.begin_pairing("host_1").unwrap();
+        assert_ne!(pk_a, pk_b);
+        store_b.commit_admission("host_1", "cred_b").unwrap();
+
+        // Deleting dir_a must not affect dir_b or subsequent rebinding to a fresh dir_c.
+        drop(store_a1);
+        drop(store_a2);
+        drop(dir_a);
+        assert_eq!(
+            store_b.persisted_credential_id("host_1").unwrap().as_deref(),
+            Some("cred_b")
+        );
+
+        let dir_c = tempfile::tempdir().expect("tempdir c");
+        let store_c = slot.get_for_dir(Some(dir_c.path()));
+        assert_eq!(store_c.public_key("host_1").unwrap(), None);
+        store_c.begin_pairing("host_c").unwrap();
+        store_c.commit_admission("host_c", "cred_c").unwrap();
+        assert!(dir_c.path().join("secure-store.json").exists());
     }
 }

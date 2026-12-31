@@ -17,8 +17,16 @@ export {
 export {
   computeDownloadPercent,
   createDefaultAboutUpdaterAdapter,
+  isPackageUpdateAllowed,
   isUpdaterInstallAllowed,
+  loadUpdateChannel,
+  normalizeUpdateChannel,
+  saveUpdateChannel,
+  UPDATE_CHANNEL_STORAGE_KEY,
   type AboutPlatformHint,
   type AboutUpdaterAdapter,
+  type OtaPackageUiState,
+  type UpdateChannel,
+  type UpdateChannelStorage,
   type UpdaterUiState,
 } from "./updater";

@@ -281,3 +281,63 @@ test("Android phone (412x915) enforces >= 48dp touch targets, omits InputAccesso
   await app.waitUntil(() => !app.shows("id:settings-page"));
   await app.waitFor("id:mobile-workspace-scroll");
 });
+
+test("iPad registers application menu without Dock menu, while iPhone skips both", async () => {
+  const ipadAppMenus: unknown[] = [];
+  const ipadDockMenus: unknown[] = [];
+  const ipad = await open("../../App.tsx", {
+    platform: "ios",
+    width: 1024,
+    height: 768,
+    locale: "en-US",
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
+    modules: {
+      nsh: {
+        "platform.idiom": "pad",
+      },
+      "nsh/desktop": {
+        "Menu.setApplicationMenu": (items: unknown) => {
+          ipadAppMenus.push(items);
+        },
+        "Menu.setDockMenu": (items: unknown) => {
+          ipadDockMenus.push(items);
+        },
+      },
+    },
+  });
+  await ipad.waitFor("id:mobile-shell-tablet");
+  await ipad.waitUntil(() => ipadAppMenus.length >= 1);
+  expect(ipadDockMenus.length).toBe(0);
+  ipad.dispose();
+
+  const iphoneAppMenus: unknown[] = [];
+  const iphone = await open("../../App.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    locale: "en-US",
+    storage: {
+      "lyrel.onboarding.state.v1": JSON.stringify({
+        status: "skipped",
+        currentStep: 0,
+        updatedAtMs: 0,
+      }),
+    },
+    modules: {
+      "nsh/desktop": {
+        "Menu.setApplicationMenu": (items: unknown) => {
+          iphoneAppMenus.push(items);
+        },
+      },
+    },
+  });
+  await iphone.waitFor("id:mobile-shell-phone");
+  expect(iphoneAppMenus.length).toBe(0);
+  iphone.dispose();
+});

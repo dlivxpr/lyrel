@@ -20,6 +20,17 @@ test("windows desktop: local notification, setBadge, optional Tray without title
   await app.waitFor("id:notifications-settings-section");
   await app.press("id:fixture-emit-local-btn");
   await app.waitUntil(() => hasExactText(app, "shown=1;body=Secret prompt text"));
+  await app.waitUntil(() =>
+    hasExactText(app, "icon=asset:/notify.png;actions=approve:Approve secret;actionEvent=none"),
+  );
+
+  await app.press("id:fixture-press-action-btn");
+  await app.waitUntil(() =>
+    hasExactText(
+      app,
+      "icon=asset:/notify.png;actions=approve:Approve secret;actionEvent=approve:agent:host_1:ag_exists",
+    ),
+  );
 
   await app.press("id:fixture-set-badge-btn");
   await app.waitUntil(() => hasExactText(app, "badge=4"));
@@ -27,10 +38,13 @@ test("windows desktop: local notification, setBadge, optional Tray without title
   // Tray toggle is not rendered inside Notifications settings (aligned with Paseo).
   expect(app.shows("id:notifications-settings-section-tray-switch")).toBe(false);
 
-  // Toggle hidePreviews and verify subsequent local notification strips body.
+  // Toggle hidePreviews and verify subsequent local notification strips body, icon, and actions.
   await app.press("id:notifications-settings-section-hide-previews-switch");
   await app.press("id:fixture-emit-local-btn");
   await app.waitUntil(() => hasExactText(app, "shown=2;body="));
+  await app.waitUntil(() =>
+    hasExactText(app, "icon=;actions=;actionEvent=approve:agent:host_1:ag_exists"),
+  );
 });
 
 test("windows desktop: ERR_ACCESS_DENIED surfaces PermissionGuidance and never blocks stream UI", async () => {

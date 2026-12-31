@@ -719,8 +719,91 @@ const SIDECAR_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::
 const TERMINAL_WORKER_RESERVED_SUBDIRS: [&str; 2] = ["records", "sock"];
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidecarPlatform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SidecarPlatform {
+    const fn current() -> Self {
+        if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else {
+            Self::Linux
+        }
+    }
+
+    const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Windows => "lyrel.exe",
+            Self::MacOs | Self::Linux => "lyrel",
+        }
+    }
+
+    const fn daemon_binary_name(self) -> &'static str {
+        match self {
+            Self::Windows => "lyrel-daemon.exe",
+            Self::MacOs | Self::Linux => "lyrel-daemon",
+        }
+    }
+
+    const fn asset_subdir(self) -> &'static str {
+        match self {
+            Self::MacOs => "macos",
+            Self::Windows => "windows",
+            Self::Linux => "linux",
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_asset_relative_dir(platform: SidecarPlatform) -> std::path::PathBuf {
+    std::path::Path::new("nsh")
+        .join("assets")
+        .join("sidecar")
+        .join(platform.asset_subdir())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_asset_exe_candidates(
+    platform: SidecarPlatform,
+    exe_parent: &std::path::Path,
+    bin_name: &str,
+) -> Vec<std::path::PathBuf> {
+    let rel = native_asset_relative_dir(platform).join(bin_name);
+    match platform {
+        SidecarPlatform::MacOs => exe_parent
+            .parent()
+            .map(|contents| contents.join("Resources").join(rel))
+            .into_iter()
+            .collect(),
+        SidecarPlatform::Windows | SidecarPlatform::Linux => vec![exe_parent.join(rel)],
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn native_asset_bundle_candidates(
+    platform: SidecarPlatform,
+    bundle_dir: &std::path::Path,
+    bin_name: &str,
+) -> Vec<std::path::PathBuf> {
+    let rel = native_asset_relative_dir(platform).join(bin_name);
+    let mut out = Vec::new();
+    if matches!(platform, SidecarPlatform::MacOs) {
+        out.push(bundle_dir.join("Contents").join("Resources").join(&rel));
+    }
+    out.push(bundle_dir.join(rel));
+    out
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) const fn sidecar_binary_name() -> &'static str {
-    if cfg!(windows) { "lyrel.exe" } else { "lyrel" }
+    SidecarPlatform::current().binary_name()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -783,12 +866,16 @@ pub(crate) fn resolve_local_daemon_executable_path() -> Option<std::path::PathBu
 pub(crate) fn resolve_local_daemon_executable_path_with_exe(
     current_exe: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
-    let daemon_bin = if cfg!(windows) {
-        "lyrel-daemon.exe"
-    } else {
-        "lyrel-daemon"
-    };
-    let cli_bin = sidecar_binary_name();
+    resolve_local_daemon_executable_path_for_platform(SidecarPlatform::current(), current_exe)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_local_daemon_executable_path_for_platform(
+    platform: SidecarPlatform,
+    current_exe: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    let daemon_bin = platform.daemon_binary_name();
+    let cli_bin = platform.binary_name();
     let not_self = |p: &std::path::Path| current_exe.is_none_or(|cur| !is_same_executable(p, cur));
 
     for env_key in ["LYREL_DAEMON_EXE", "LYREL_SIDECAR_EXE"] {
@@ -807,6 +894,15 @@ pub(crate) fn resolve_local_daemon_executable_path_with_exe(
     if let Some(cur_exe) = current_exe
         && let Some(parent) = cur_exe.parent()
     {
+        // NSH 0.12.0 native per-platform `assets` destinations take highest bundled priority.
+        for bin in [cli_bin, daemon_bin] {
+            for candidate in native_asset_exe_candidates(platform, parent, bin) {
+                if candidate.is_file() && not_self(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        // Legacy bundled and adjacent fallbacks (`sidecar/`, `bin/`, adjacent, macOS `Resources/`).
         for bin in [daemon_bin, cli_bin] {
             for candidate in [
                 parent.join("sidecar").join(bin),
@@ -818,8 +914,9 @@ pub(crate) fn resolve_local_daemon_executable_path_with_exe(
                 }
             }
         }
-        #[cfg(target_os = "macos")]
-        if let Some(contents) = parent.parent() {
+        if matches!(platform, SidecarPlatform::MacOs)
+            && let Some(contents) = parent.parent()
+        {
             for bin in [daemon_bin, cli_bin] {
                 let c = contents.join("Resources").join(bin);
                 if c.is_file() && not_self(&c) {
@@ -953,7 +1050,24 @@ pub(crate) fn resolve_sidecar_binary_with_exe(
     bundle_dir_override: Option<&std::path::Path>,
     current_exe: Option<&std::path::Path>,
 ) -> SidecarResolutionDto {
-    let bin_name = sidecar_binary_name();
+    resolve_sidecar_binary_for_platform(
+        SidecarPlatform::current(),
+        expected_version,
+        explicit_path,
+        bundle_dir_override,
+        current_exe,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_sidecar_binary_for_platform(
+    platform: SidecarPlatform,
+    expected_version: &str,
+    explicit_path: Option<&std::path::Path>,
+    bundle_dir_override: Option<&std::path::Path>,
+    current_exe: Option<&std::path::Path>,
+) -> SidecarResolutionDto {
+    let bin_name = platform.binary_name();
     let expected_norm = normalize_version_str(expected_version).to_owned();
     let not_self = |p: &std::path::Path| current_exe.is_none_or(|cur| !is_same_executable(p, cur));
 
@@ -968,17 +1082,24 @@ pub(crate) fn resolve_sidecar_binary_with_exe(
         }
     }
     if let Some(bundle_dir) = bundle_dir_override {
+        for p in native_asset_bundle_candidates(platform, bundle_dir, bin_name) {
+            candidates.push(("bundled", p));
+        }
         candidates.push(("bundled", bundle_dir.join("sidecar").join(bin_name)));
         candidates.push(("bundled", bundle_dir.join("bin").join(bin_name)));
         candidates.push(("bundled", bundle_dir.join(bin_name)));
     } else if let Some(current) = current_exe
         && let Some(parent) = current.parent()
     {
+        for p in native_asset_exe_candidates(platform, parent, bin_name) {
+            candidates.push(("bundled", p));
+        }
         candidates.push(("bundled", parent.join("sidecar").join(bin_name)));
         candidates.push(("bundled", parent.join("bin").join(bin_name)));
         candidates.push(("adjacent", parent.join(bin_name)));
-        #[cfg(target_os = "macos")]
-        if let Some(contents_dir) = parent.parent() {
+        if matches!(platform, SidecarPlatform::MacOs)
+            && let Some(contents_dir) = parent.parent()
+        {
             candidates.push(("bundled", contents_dir.join("Resources").join(bin_name)));
         }
     }
@@ -1514,5 +1635,352 @@ mod tests {
             "127.0.0.1:0",
         );
         assert_eq!(daemon_args[0], "daemon");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_native_asset_sidecar_takes_priority_over_legacy_paths() {
+        let dir = TempDir::new().unwrap();
+        let contents = dir.path().join("Lyrel.app").join("Contents");
+        let macos_dir = contents.join("MacOS");
+        let resources_dir = contents.join("Resources");
+        let native_asset_dir = resources_dir
+            .join("nsh")
+            .join("assets")
+            .join("sidecar")
+            .join("macos");
+        std::fs::create_dir_all(&macos_dir).unwrap();
+        std::fs::create_dir_all(macos_dir.join("sidecar")).unwrap();
+        std::fs::create_dir_all(macos_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(&native_asset_dir).unwrap();
+
+        let gui_exe = macos_dir.join("Lyrel");
+        std::fs::write(&gui_exe, b"gui").unwrap();
+        let legacy_sidecar = macos_dir.join("sidecar").join("lyrel");
+        let legacy_bin = macos_dir.join("bin").join("lyrel");
+        let legacy_resources = resources_dir.join("lyrel");
+        let native_asset = native_asset_dir.join("lyrel");
+        std::fs::write(&legacy_sidecar, b"legacy-sidecar").unwrap();
+        std::fs::write(&legacy_bin, b"legacy-bin").unwrap();
+        std::fs::write(&legacy_resources, b"legacy-resources").unwrap();
+        std::fs::write(&native_asset, b"native-asset").unwrap();
+
+        let daemon_path = resolve_local_daemon_executable_path_with_exe(Some(&gui_exe)).unwrap();
+        assert!(
+            is_same_executable(&daemon_path, &native_asset),
+            "expected native asset {}, got {}",
+            native_asset.display(),
+            daemon_path.display()
+        );
+
+        let sidecar_res = resolve_sidecar_binary_with_exe("0.1.0", None, None, Some(&gui_exe));
+        assert!(sidecar_res.found);
+        assert_eq!(sidecar_res.source, "bundled");
+        let resolved = std::path::PathBuf::from(sidecar_res.path.unwrap());
+        assert!(
+            is_same_executable(&resolved, &native_asset),
+            "expected native asset {}, got {}",
+            native_asset.display(),
+            resolved.display()
+        );
+    }
+
+    #[test]
+    fn cross_platform_native_asset_priority_and_fallbacks() {
+        for platform in [
+            SidecarPlatform::MacOs,
+            SidecarPlatform::Windows,
+            SidecarPlatform::Linux,
+        ] {
+            let root = TempDir::new().unwrap();
+            let bin = platform.binary_name();
+            let (exe_dir, gui_exe, native_asset, legacy_resources) = match platform {
+                SidecarPlatform::MacOs => {
+                    let contents = root.path().join("Lyrel.app").join("Contents");
+                    let exe_dir = contents.join("MacOS");
+                    let native_asset = contents
+                        .join("Resources")
+                        .join("nsh")
+                        .join("assets")
+                        .join("sidecar")
+                        .join("macos")
+                        .join(bin);
+                    let legacy_resources = contents.join("Resources").join(bin);
+                    (
+                        exe_dir.clone(),
+                        exe_dir.join("LyrelApp"),
+                        native_asset,
+                        Some(legacy_resources),
+                    )
+                }
+                SidecarPlatform::Windows => {
+                    let exe_dir = root.path().join("Lyrel");
+                    let native_asset = exe_dir
+                        .join("nsh")
+                        .join("assets")
+                        .join("sidecar")
+                        .join("windows")
+                        .join(bin);
+                    (
+                        exe_dir.clone(),
+                        exe_dir.join("LyrelApp.exe"),
+                        native_asset,
+                        None,
+                    )
+                }
+                SidecarPlatform::Linux => {
+                    let exe_dir = root.path().join("Lyrel");
+                    let native_asset = exe_dir
+                        .join("nsh")
+                        .join("assets")
+                        .join("sidecar")
+                        .join("linux")
+                        .join(bin);
+                    (
+                        exe_dir.clone(),
+                        exe_dir.join("LyrelApp"),
+                        native_asset,
+                        None,
+                    )
+                }
+            };
+
+            let legacy_sidecar = exe_dir.join("sidecar").join(bin);
+            let legacy_bin = exe_dir.join("bin").join(bin);
+            let adjacent = exe_dir.join(bin);
+            let dev_target = root.path().join("target").join("debug").join(bin);
+
+            for file in [
+                &gui_exe,
+                &native_asset,
+                &legacy_sidecar,
+                &legacy_bin,
+                &adjacent,
+                &dev_target,
+            ] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, b"stub").unwrap();
+            }
+            if let Some(res_file) = &legacy_resources {
+                std::fs::create_dir_all(res_file.parent().unwrap()).unwrap();
+                std::fs::write(res_file, b"stub").unwrap();
+            }
+
+            // 1. Native asset wins for both launcher and sidecar inspector.
+            let daemon =
+                resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                    .unwrap();
+            assert!(
+                is_same_executable(&daemon, &native_asset),
+                "{platform:?}: expected native asset {}, got {}",
+                native_asset.display(),
+                daemon.display()
+            );
+            let sidecar =
+                resolve_sidecar_binary_for_platform(platform, "0.1.0", None, None, Some(&gui_exe));
+            assert!(sidecar.found);
+            assert_eq!(sidecar.source, "bundled");
+            assert!(is_same_executable(
+                std::path::Path::new(sidecar.path.as_deref().unwrap()),
+                &native_asset
+            ));
+
+            // 2. Fallback: sidecar/
+            std::fs::remove_file(&native_asset).unwrap();
+            assert!(is_same_executable(
+                &resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                    .unwrap(),
+                &legacy_sidecar
+            ));
+            let s2 =
+                resolve_sidecar_binary_for_platform(platform, "0.1.0", None, None, Some(&gui_exe));
+            assert_eq!(s2.source, "bundled");
+            assert!(is_same_executable(
+                std::path::Path::new(s2.path.as_deref().unwrap()),
+                &legacy_sidecar
+            ));
+
+            // 3. Fallback: bin/
+            std::fs::remove_file(&legacy_sidecar).unwrap();
+            assert!(is_same_executable(
+                &resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                    .unwrap(),
+                &legacy_bin
+            ));
+            let s3 =
+                resolve_sidecar_binary_for_platform(platform, "0.1.0", None, None, Some(&gui_exe));
+            assert_eq!(s3.source, "bundled");
+            assert!(is_same_executable(
+                std::path::Path::new(s3.path.as_deref().unwrap()),
+                &legacy_bin
+            ));
+
+            // 4. Fallback: adjacent
+            std::fs::remove_file(&legacy_bin).unwrap();
+            assert!(is_same_executable(
+                &resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                    .unwrap(),
+                &adjacent
+            ));
+            let s4 =
+                resolve_sidecar_binary_for_platform(platform, "0.1.0", None, None, Some(&gui_exe));
+            assert_eq!(s4.source, "adjacent");
+            assert!(is_same_executable(
+                std::path::Path::new(s4.path.as_deref().unwrap()),
+                &adjacent
+            ));
+
+            // 5. Fallback: macOS legacy Contents/Resources/<bin>
+            std::fs::remove_file(&adjacent).unwrap();
+            if let Some(res_file) = &legacy_resources {
+                assert!(is_same_executable(
+                    &resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                        .unwrap(),
+                    res_file
+                ));
+                let s5 = resolve_sidecar_binary_for_platform(
+                    platform,
+                    "0.1.0",
+                    None,
+                    None,
+                    Some(&gui_exe),
+                );
+                assert_eq!(s5.source, "bundled");
+                assert!(is_same_executable(
+                    std::path::Path::new(s5.path.as_deref().unwrap()),
+                    res_file
+                ));
+                std::fs::remove_file(res_file).unwrap();
+            }
+
+            // 6. Fallback: dev target/ for daemon launcher; none for sidecar inspector.
+            assert!(is_same_executable(
+                &resolve_local_daemon_executable_path_for_platform(platform, Some(&gui_exe))
+                    .unwrap(),
+                &dev_target
+            ));
+            let s_none =
+                resolve_sidecar_binary_for_platform(platform, "0.1.0", None, None, Some(&gui_exe));
+            assert!(!s_none.found);
+            assert_eq!(s_none.source, "none");
+
+            // 7. bundle_dir_override prefers native asset layouts before legacy sidecar/.
+            let bundle = TempDir::new().unwrap();
+            let b_sidecar = bundle.path().join("sidecar").join(bin);
+            let b_native = bundle
+                .path()
+                .join("nsh")
+                .join("assets")
+                .join("sidecar")
+                .join(platform.asset_subdir())
+                .join(bin);
+            std::fs::create_dir_all(b_sidecar.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(b_native.parent().unwrap()).unwrap();
+            std::fs::write(&b_sidecar, b"legacy").unwrap();
+            std::fs::write(&b_native, b"native").unwrap();
+            let b_res = resolve_sidecar_binary_for_platform(
+                platform,
+                "0.1.0",
+                None,
+                Some(bundle.path()),
+                Some(&gui_exe),
+            );
+            assert!(b_res.found);
+            assert_eq!(b_res.source, "bundled");
+            assert!(is_same_executable(
+                std::path::Path::new(b_res.path.as_deref().unwrap()),
+                &b_native
+            ));
+
+            if matches!(platform, SidecarPlatform::MacOs) {
+                let app_native = bundle
+                    .path()
+                    .join("Contents")
+                    .join("Resources")
+                    .join("nsh")
+                    .join("assets")
+                    .join("sidecar")
+                    .join("macos")
+                    .join(bin);
+                std::fs::create_dir_all(app_native.parent().unwrap()).unwrap();
+                std::fs::write(&app_native, b"app-native").unwrap();
+                let b_mac_res = resolve_sidecar_binary_for_platform(
+                    platform,
+                    "0.1.0",
+                    None,
+                    Some(bundle.path()),
+                    Some(&gui_exe),
+                );
+                assert!(is_same_executable(
+                    std::path::Path::new(b_mac_res.path.as_deref().unwrap()),
+                    &app_native
+                ));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_asset_sidecar_verifies_version_parity_and_skips_self() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let platform = SidecarPlatform::current();
+        let bin = platform.binary_name();
+        let (gui_exe, native_asset) = match platform {
+            SidecarPlatform::MacOs => {
+                let contents = root.path().join("Lyrel.app").join("Contents");
+                (
+                    contents.join("MacOS").join("Lyrel"),
+                    contents
+                        .join("Resources")
+                        .join("nsh")
+                        .join("assets")
+                        .join("sidecar")
+                        .join("macos")
+                        .join(bin),
+                )
+            }
+            SidecarPlatform::Linux | SidecarPlatform::Windows => {
+                let exe_dir = root.path().join("Lyrel");
+                (
+                    exe_dir.join("Lyrel"),
+                    exe_dir
+                        .join("nsh")
+                        .join("assets")
+                        .join("sidecar")
+                        .join(platform.asset_subdir())
+                        .join(bin),
+                )
+            }
+        };
+        std::fs::create_dir_all(gui_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(native_asset.parent().unwrap()).unwrap();
+        std::fs::write(&gui_exe, b"gui").unwrap();
+        std::fs::write(&native_asset, "#!/bin/sh\necho 'lyrel 0.2.0'\n").unwrap();
+        std::fs::set_permissions(&native_asset, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let matched =
+            resolve_sidecar_binary_for_platform(platform, "0.2.0", None, None, Some(&gui_exe));
+        assert!(matched.found);
+        assert_eq!(matched.source, "bundled");
+        assert!(matched.version_matches);
+        assert_eq!(matched.reported_version.as_deref(), Some("0.2.0"));
+
+        let mismatched =
+            resolve_sidecar_binary_for_platform(platform, "0.3.0", None, None, Some(&gui_exe));
+        assert!(mismatched.found);
+        assert!(!mismatched.version_matches);
+        assert!(mismatched.guidance.contains("mismatch"));
+
+        // Self-reference guard: native asset path equal to current_exe must be skipped.
+        let self_res =
+            resolve_sidecar_binary_for_platform(platform, "0.2.0", None, None, Some(&native_asset));
+        assert!(!self_res.found);
+        assert_eq!(self_res.source, "none");
+        assert!(
+            resolve_local_daemon_executable_path_for_platform(platform, Some(&native_asset))
+                .is_none_or(|p| !is_same_executable(&p, &native_asset))
+        );
     }
 }

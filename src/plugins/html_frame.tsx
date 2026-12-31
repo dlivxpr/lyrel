@@ -616,68 +616,82 @@ export interface DeclarativeSchemaFormProps {
  */
 export function DeclarativeSchemaForm(props: DeclarativeSchemaFormProps): JSX.Element {
   const seed: Record<string, string | number | boolean> = {};
+  const fieldTextDrafts = new Map<string, ReturnType<typeof signal<string>>>();
+  const fieldValueSignals = new Map<
+    string,
+    ReturnType<typeof signal<string | number | boolean>>
+  >();
+  const fieldErrorSignals = new Map<string, ReturnType<typeof signal<string | undefined>>>();
+
   for (const field of props.schema.fields) {
     const initial = props.initialValues?.[field.key];
+    let initialVal: string | number | boolean;
     if (initial !== undefined) {
-      seed[field.key] = initial;
+      initialVal = initial;
     } else if (field.defaultValue !== undefined) {
-      seed[field.key] = field.defaultValue;
+      initialVal = field.defaultValue;
     } else if (field.kind === "boolean") {
-      seed[field.key] = false;
+      initialVal = false;
     } else if (field.kind === "number") {
-      seed[field.key] = 0;
+      initialVal = 0;
     } else {
-      seed[field.key] = "";
+      initialVal = "";
+    }
+    seed[field.key] = initialVal;
+    fieldValueSignals.set(field.key, signal<string | number | boolean>(initialVal));
+    fieldErrorSignals.set(field.key, signal<string | undefined>(undefined));
+    if (field.kind === "text" || field.kind === "number") {
+      fieldTextDrafts.set(field.key, signal<string>(String(initialVal ?? "")));
     }
   }
 
-  const values = signal<Record<string, string | number | boolean>>(seed);
-  const errors = signal<Record<string, string>>({});
+  const values: Record<string, string | number | boolean> = { ...seed };
   const pendingAction = signal<string | null>(null);
   const statusText = signal<string | null>(null);
 
   const setValue = (key: string, next: string | number | boolean) => {
-    values.update((prev) => ({ ...prev, [key]: next }));
-    if (errors()[key]) {
-      errors.update((prev) => {
-        const copy = { ...prev };
-        delete copy[key];
-        return copy;
-      });
+    values[key] = next;
+    fieldValueSignals.get(key)?.set(next);
+    const errSig = fieldErrorSignals.get(key);
+    if (errSig && errSig() !== undefined) {
+      errSig.set(undefined);
     }
   };
 
   const validateAll = (): boolean => {
-    const nextErrors: Record<string, string> = {};
-    const current = values();
+    let valid = true;
     for (const field of props.schema.fields) {
-      const val = current[field.key];
+      const val = values[field.key];
+      let err: string | undefined;
       if (field.kind === "text" && field.required && String(val ?? "").trim().length === 0) {
-        nextErrors[field.key] = t("plugins.runtime.schemaFieldRequired", { field: field.label });
+        err = t("plugins.runtime.schemaFieldRequired", { field: field.label });
       }
       if (field.kind === "select" && field.required && String(val ?? "").trim().length === 0) {
-        nextErrors[field.key] = t("plugins.runtime.schemaFieldRequired", { field: field.label });
+        err = t("plugins.runtime.schemaFieldRequired", { field: field.label });
       }
       if (field.kind === "number") {
         const rawText = typeof val === "string" ? val.trim() : "";
         const num = rawText === "" && typeof val === "string" ? Number.NaN : Number(val);
         if (!Number.isFinite(num)) {
-          nextErrors[field.key] = t("plugins.runtime.schemaNumberInvalid", { field: field.label });
+          err = t("plugins.runtime.schemaNumberInvalid", { field: field.label });
         } else if (field.min !== undefined && num < field.min) {
-          nextErrors[field.key] = t("plugins.runtime.schemaNumberMin", {
+          err = t("plugins.runtime.schemaNumberMin", {
             field: field.label,
             min: field.min,
           });
         } else if (field.max !== undefined && num > field.max) {
-          nextErrors[field.key] = t("plugins.runtime.schemaNumberMax", {
+          err = t("plugins.runtime.schemaNumberMax", {
             field: field.label,
             max: field.max,
           });
         }
       }
+      fieldErrorSignals.get(field.key)?.set(err);
+      if (err !== undefined) {
+        valid = false;
+      }
     }
-    errors.set(nextErrors);
-    return Object.keys(nextErrors).length === 0;
+    return valid;
   };
 
   const triggerAction = async (action: DeclarativeActionSchema) => {
@@ -689,7 +703,7 @@ export function DeclarativeSchemaForm(props: DeclarativeSchemaFormProps): JSX.El
     pendingAction.set(action.id);
     statusText.set(null);
     try {
-      await props.onAction?.(action.id, deepFreeze({ ...values() }));
+      await props.onAction?.(action.id, deepFreeze({ ...values }));
       statusText.set(t("plugins.runtime.schemaActionComplete", { action: action.label }));
     } catch (err) {
       statusText.set(err instanceof Error ? err.message : String(err));
@@ -712,81 +726,87 @@ export function DeclarativeSchemaForm(props: DeclarativeSchemaFormProps): JSX.El
       </View>
 
       <View class="gap-2.5">
-        {() =>
-          props.schema.fields.map((field) => {
-            const fieldId = `${baseId()}-field-${field.key}`;
-            if (field.kind === "boolean") {
-              return (
-                <Switch
-                  testID={fieldId}
-                  size="sm"
-                  checked={Boolean(values()[field.key])}
-                  onChange={({ checked }) => setValue(field.key, checked)}
-                >
-                  {field.label}
-                </Switch>
-              );
-            }
-            if (field.kind === "select") {
-              return (
-                <Field
-                  label={field.label}
-                  description={field.description}
-                  error={errors()[field.key]}
-                >
-                  <Select
-                    testID={fieldId}
-                    size="sm"
-                    value={String(values()[field.key] ?? "")}
-                    accessibilityLabel={field.label}
-                    items={field.options.map((opt) => ({ value: opt.value, title: opt.label }))}
-                    onChange={({ value }) => setValue(field.key, value ?? "")}
-                  />
-                </Field>
-              );
-            }
-            if (field.kind === "number") {
-              return (
-                <Field
-                  label={field.label}
-                  description={field.description}
-                  error={errors()[field.key]}
-                >
-                  <Input
-                    testID={fieldId}
-                    size="sm"
-                    value={String(values()[field.key] ?? "")}
-                    accessibilityLabel={field.label}
-                    onChange={({ value }) => {
-                      if (value.trim() === "") {
-                        setValue(field.key, "");
-                        return;
-                      }
-                      const parsed = Number(value);
-                      setValue(field.key, Number.isFinite(parsed) ? parsed : value);
-                    }}
-                  />
-                </Field>
-              );
-            }
+        {props.schema.fields.map((field) => {
+          const fieldId = `${baseId()}-field-${field.key}`;
+          const valueSig = fieldValueSignals.get(field.key)!;
+          const errorSig = fieldErrorSignals.get(field.key)!;
+          if (field.kind === "boolean") {
+            return (
+              <Switch
+                testID={fieldId}
+                size="sm"
+                checked={Boolean(valueSig())}
+                onChange={({ checked }) => setValue(field.key, checked)}
+              >
+                {field.label}
+              </Switch>
+            );
+          }
+          if (field.kind === "select") {
             return (
               <Field
                 label={field.label}
                 description={field.description}
-                error={errors()[field.key]}
+                error={errorSig()}
+              >
+                <Select
+                  testID={fieldId}
+                  size="sm"
+                  value={String(valueSig() ?? "")}
+                  accessibilityLabel={field.label}
+                  items={field.options.map((opt) => ({ value: opt.value, title: opt.label }))}
+                  onChange={({ value }) => setValue(field.key, value ?? "")}
+                />
+              </Field>
+            );
+          }
+          if (field.kind === "number") {
+            const draftSig = fieldTextDrafts.get(field.key)!;
+            return (
+              <Field
+                label={field.label}
+                description={field.description}
+                error={errorSig()}
               >
                 <Input
                   testID={fieldId}
                   size="sm"
-                  value={String(values()[field.key] ?? "")}
-                  placeholder={field.placeholder}
+                  value={draftSig()}
                   accessibilityLabel={field.label}
-                  onChange={({ value }) => setValue(field.key, value)}
+                  onChange={({ value }) => {
+                    draftSig.set(value);
+                    if (value.trim() === "") {
+                      setValue(field.key, "");
+                      return;
+                    }
+                    const parsed = Number(value);
+                    setValue(field.key, Number.isFinite(parsed) ? parsed : value);
+                  }}
                 />
               </Field>
             );
-          })
-        }
+          }
+          const draftSig = fieldTextDrafts.get(field.key)!;
+          return (
+            <Field
+              label={field.label}
+              description={field.description}
+              error={errorSig()}
+            >
+              <Input
+                testID={fieldId}
+                size="sm"
+                value={draftSig()}
+                placeholder={field.placeholder}
+                accessibilityLabel={field.label}
+                onChange={({ value }) => {
+                  draftSig.set(value);
+                  setValue(field.key, value);
+                }}
+              />
+            </Field>
+          );
+        })}
       </View>
 
       {() =>

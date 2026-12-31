@@ -1,4 +1,6 @@
 import {
+  computed,
+  linkedSignal,
   List,
   platform,
   Scroll,
@@ -147,6 +149,10 @@ function DefinitionCard(props: {
   const def = () => props.def;
   const feedback = () => props.store.triggerFeedbackFor(def().id);
   const pending = () => props.store.isTriggerPending(def().id);
+  const storeSubjectDraft = computed(() =>
+    props.store.subjectDraftFor(props.def.id),
+  );
+  const subjectDraft = linkedSignal(() => storeSubjectDraft());
 
   return (
     <Surface
@@ -219,11 +225,14 @@ function DefinitionCard(props: {
           <Input
             testID={`workflow-trigger-subject-${def().id}`}
             size="sm"
-            value={props.store.subjectDraftFor(def().id)}
+            value={subjectDraft()}
             disabled={!def().valid || pending()}
             placeholder={t("workflows.definitions.subjectKeyPlaceholder")}
             accessibilityLabel={t("workflows.definitions.subjectKeyLabel")}
-            onChange={({ value }) => props.store.setSubjectDraft(def().id, value)}
+            onChange={({ value }) => {
+              subjectDraft.set(value);
+              props.store.setSubjectDraft(def().id, value);
+            }}
           />
         </View>
         <Button

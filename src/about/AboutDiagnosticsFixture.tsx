@@ -39,6 +39,10 @@ type FixtureMode =
   | "desktop_sidecar_mismatch"
   | "desktop_dev"
   | "web_mode"
+  | "ota_flush_error"
+  | "ota_up_to_date"
+  | "ota_missing_download"
+  | "ota_missing_restart"
   | "diag_cancel"
   | "diag_error"
   | "diag_clipboard_denied"
@@ -49,6 +53,10 @@ function parseMode(raw: string | null): FixtureMode {
     case "desktop_sidecar_mismatch":
     case "desktop_dev":
     case "web_mode":
+    case "ota_flush_error":
+    case "ota_up_to_date":
+    case "ota_missing_download":
+    case "ota_missing_restart":
     case "diag_cancel":
     case "diag_error":
     case "diag_clipboard_denied":
@@ -65,6 +73,11 @@ export function AboutDiagnosticsFixture(): JSX.Element {
   const mode = signal<FixtureMode>("desktop_release_update");
   const reopenCount = signal(0);
   const lastExportAction = signal("none");
+  const lastCheckChannel = signal("none");
+  const lastPromptChannel = signal("none");
+  const sidecarCalls = signal(0);
+  const otaRestarts = signal(0);
+  const otaFlow = signal("none");
   const failOnce = signal(true);
 
   const appSettingsStub: AppSettingsAdapter = {
@@ -96,26 +109,52 @@ export function AboutDiagnosticsFixture(): JSX.Element {
     shellInfo: () => ({
       version: "0.1.0",
       build: 100,
-      nshVersion: "0.11.1",
+      nshVersion: "0.12.0",
       packages: true,
     }),
+    runningPackage: () =>
+      mode() === "desktop_dev" || mode() === "web_mode" || mode() === "ota_up_to_date"
+        ? null
+        : { version: "0.1.2", build: 120 },
+    checkForPackage: async () =>
+      mode() === "ota_up_to_date"
+        ? null
+        : {
+            version: "0.1.3",
+            build: 130,
+            notes: "Faster composer rendering and refined sheet layout.",
+            size: 2048,
+          },
+    downloadPackage: async (onProgress) => {
+      onProgress?.({ received: 1024, total: 2048 });
+      await new Promise((r) => setTimeout(r, 20));
+      onProgress?.({ received: 2048, total: 2048 });
+    },
+    restartToPackage: async () => {
+      otaRestarts.update((n) => n + 1);
+      otaFlow.update((prev) => (prev === "flush" ? "flush->restart" : "restart"));
+    },
     platform: () =>
       mode() === "web_mode"
         ? { desktop: false, os: "web" }
         : { desktop: platform.desktop, os: platform.os },
-    checkForUpdate: async () => ({
-      version: "0.2.0",
-      notes: "Improved Terminal worker reconnection and faster Diagnostics export.",
-      url: "https://example.invalid/lyrel-0.2.0",
-      canInstall: true,
-      shell: false,
-    }),
+    checkForUpdate: async (opts) => {
+      lastCheckChannel.set(opts?.channel ?? "default");
+      return {
+        version: "0.2.0",
+        notes: "Improved Terminal worker reconnection and faster Diagnostics export.",
+        url: "https://example.invalid/lyrel-0.2.0",
+        canInstall: true,
+        shell: false,
+      };
+    },
     downloadUpdate: async (onProgress) => {
       onProgress({ received: 500, total: 1000 });
       await new Promise((r) => setTimeout(r, 20));
       onProgress({ received: 1000, total: 1000 });
     },
-    promptForUpdate: async () => {
+    promptForUpdate: async (opts) => {
+      lastPromptChannel.set(opts?.channel ?? "default");
       lastExportAction.set("prompted");
     },
     installAndRestart: async () => {
@@ -125,6 +164,7 @@ export function AboutDiagnosticsFixture(): JSX.Element {
       lastExportAction.set("install_on_quit");
     },
     inspectSidecarUpdate: async (expectedVersion): Promise<SidecarUpdateCoordinationDto> => {
+      sidecarCalls.update((n) => n + 1);
       if (mode() === "desktop_sidecar_mismatch") {
         return {
           sidecar: {
@@ -282,7 +322,9 @@ export function AboutDiagnosticsFixture(): JSX.Element {
       <View class="p-4">
       <Surface variant="muted" class="mb-3 flex-row flex-wrap items-center justify-between gap-2 p-3">
         <Text testID="about-fixture-telemetry" class="text-xs text-foreground">
-          {() => `reopen=${reopenCount()};action=${lastExportAction()};scheme=${colorScheme()}`}
+          {() =>
+            `reopen=${reopenCount()};action=${lastExportAction()};scheme=${colorScheme()};checkCh=${lastCheckChannel()};promptCh=${lastPromptChannel()};sidecarCalls=${sidecarCalls()};otaRestarts=${otaRestarts()};otaFlow=${otaFlow()}`
+          }
         </Text>
         <Button
           testID="about-fixture-toggle-theme-btn"
@@ -294,16 +336,30 @@ export function AboutDiagnosticsFixture(): JSX.Element {
         </Button>
       </Surface>
 
-      {() =>
-        ready() ? (
+      {() => {
+        if (!ready()) return null;
+        const resolvedUpdater: AboutUpdaterAdapter = {
+          ...updaterAdapter,
+          downloadPackage:
+            mode() === "ota_missing_download" ? undefined : updaterAdapter.downloadPackage,
+          restartToPackage:
+            mode() === "ota_missing_restart" ? undefined : updaterAdapter.restartToPackage,
+        };
+        return (
           <AboutSettingsSection
-            updaterAdapter={updaterAdapter}
+            updaterAdapter={resolvedUpdater}
             diagnosticsAdapter={diagnosticsAdapter}
             appSettings={appSettingsStub}
             onReopenOnboarding={() => reopenCount.update((n) => n + 1)}
+            onBeforePackageRestart={async () => {
+              if (mode() === "ota_flush_error") {
+                throw new Error("Draft flush failed");
+              }
+              otaFlow.set("flush");
+            }}
           />
-        ) : null
-      }
+        );
+      }}
       </View>
     </Scroll>
   );

@@ -75,7 +75,7 @@ export interface DialogProps {
 
 /**
  * Styled 1:1 wrapper around `nsh/base` `Dialog`.
- * Note NSH `0.11.0` uses `animation: "slide" | "fade" | "none"` (no `popupClass`).
+ * Uses `animation: "slide" | "fade" | "none"` (no `popupClass`).
  * Desktop defaults to `"none"` for instant opaque presentation (preventing translucent
  * bleed-through on macOS `ModalIn` transitions), while mobile defaults to `"slide"`.
  * Focus is trapped inside and restored to the trigger on close natively.

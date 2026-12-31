@@ -6,6 +6,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -787,13 +789,16 @@ struct RuntimeCore {
     voice: VoiceBridge,
     plugins: PluginBridge,
     #[cfg(not(target_arch = "wasm32"))]
-    browser_profiles: OnceLock<BrowserProfileStore>,
+    browser_profiles: Mutex<Option<(PathBuf, Arc<BrowserProfileStore>)>>,
     #[cfg(not(target_arch = "wasm32"))]
     browser_proxy_pool: RemoteBrowserProxyPool,
     next_id: AtomicU64,
     revision: AtomicU64,
     _pump_guard: AtomicBool,
-    cache: ReplicaCache,
+    #[cfg(not(target_arch = "wasm32"))]
+    cache_slot: Mutex<Option<(Option<PathBuf>, Arc<ReplicaCache>)>>,
+    #[cfg(target_arch = "wasm32")]
+    cache: Arc<ReplicaCache>,
 }
 
 impl RuntimeCore {
@@ -808,34 +813,71 @@ impl RuntimeCore {
             voice: VoiceBridge::with_shared_keep_awake(shared_keep_awake()),
             plugins: PluginBridge::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            browser_profiles: OnceLock::new(),
+            browser_profiles: Mutex::new(None),
             #[cfg(not(target_arch = "wasm32"))]
             browser_proxy_pool: RemoteBrowserProxyPool::new(),
             next_id: AtomicU64::new(1),
             revision: AtomicU64::new(1),
             _pump_guard: AtomicBool::new(false),
-            cache: ReplicaCache::open_default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            cache_slot: Mutex::new(None),
+            #[cfg(target_arch = "wasm32")]
+            cache: Arc::new(ReplicaCache::open_default()),
+        }
+    }
+
+    fn replica_cache(&self) -> Arc<ReplicaCache> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.replica_cache_for_dir(nsh_core::data_dir().as_deref())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Arc::clone(&self.cache)
         }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn browser_profile_store(&self) -> Result<&BrowserProfileStore, String> {
-        if let Some(store) = self.browser_profiles.get() {
-            return Ok(store);
+    fn replica_cache_for_dir(&self, data_dir: Option<&Path>) -> Arc<ReplicaCache> {
+        let mut guard = self.cache_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dir, cache)) = guard.as_ref()
+            && cached_dir.as_deref() == data_dir
+        {
+            return Arc::clone(cache);
         }
-        let base_dir = nsh_core::data_dir()
+        let opened = Arc::new(ReplicaCache::open_for_data_dir(data_dir));
+        *guard = Some((data_dir.map(Path::to_path_buf), Arc::clone(&opened)));
+        opened
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_profile_store(&self) -> Result<Arc<BrowserProfileStore>, String> {
+        self.browser_profile_store_for_dir(nsh_core::data_dir().as_deref())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn browser_profile_store_for_dir(
+        &self,
+        data_dir: Option<&Path>,
+    ) -> Result<Arc<BrowserProfileStore>, String> {
+        let base_dir = data_dir
             .map(|d| d.join("browser-profiles"))
             .unwrap_or_else(|| std::env::temp_dir().join("lyrel-browser-profiles"));
-        let opened = BrowserProfileStore::open(base_dir)
-            .map_err(|err| coded_error(err.code.as_str(), err.message, false))?;
-        let _ = self.browser_profiles.set(opened);
-        self.browser_profiles.get().ok_or_else(|| {
-            coded_error(
-                "browser_profile_io_error",
-                "failed to initialize browser profile store",
-                false,
-            )
-        })
+        let mut guard = self
+            .browser_profiles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dir, store)) = guard.as_ref()
+            && cached_dir == &base_dir
+        {
+            return Ok(Arc::clone(store));
+        }
+        let opened = Arc::new(
+            BrowserProfileStore::open(&base_dir)
+                .map_err(|err| coded_error(err.code.as_str(), err.message, false))?,
+        );
+        *guard = Some((base_dir, Arc::clone(&opened)));
+        Ok(opened)
     }
 
     fn close_browser_proxy_for_host(&self, host_id: &str) {
@@ -1265,6 +1307,8 @@ impl HostRuntime {
     ) -> Result<RemoveHostResultDto, String> {
         let force = force_offline.unwrap_or(false);
         let rt = core();
+        let cache = rt.replica_cache();
+        let secure_store = shared_secure_store();
 
         #[cfg(not(target_arch = "wasm32"))]
         let maybe_conn = {
@@ -1274,7 +1318,7 @@ impl HostRuntime {
 
         // Perform the async remote credential revocation RPC BEFORE entering the
         // synchronous `shared_secure_store().remove_host(...)` call (no nested `block_on`).
-        let cred_id = shared_secure_store().persisted_credential_id(&host_id)?;
+        let cred_id = secure_store.persisted_credential_id(&host_id)?;
         let precomputed_revoke: Result<(), String> = if let Some(cid) = cred_id {
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -1312,7 +1356,7 @@ impl HostRuntime {
         };
 
         let revoked_online =
-            shared_secure_store().remove_host(&host_id, force, |_cred_id| precomputed_revoke)?;
+            secure_store.remove_host(&host_id, force, |_cred_id| precomputed_revoke)?;
 
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(conn) = maybe_conn {
@@ -1335,7 +1379,7 @@ impl HostRuntime {
         rt.clear_dir_muxes(&host_id);
         rt.close_browser_proxy_for_host(&host_id);
         rt.voice.cleanup_on_disconnect(&host_id);
-        let _ = rt.cache.delete_host(&host_id);
+        let _ = cache.delete_host(&host_id);
         rt.publish_snapshot();
         rt.emit_event("hostRemoved", &host_id, None);
         drain_pending_engine_dispatches();
@@ -1632,7 +1676,7 @@ impl HostRuntime {
             .keys()
             .cloned()
             .collect();
-        let merged = core().cache.merged_workspace_labels(&host_ids)?;
+        let merged = core().replica_cache().merged_workspace_labels(&host_ids)?;
         Ok(merged
             .into_iter()
             .map(|l| MergedWorkspaceLabelDto {
@@ -1646,7 +1690,7 @@ impl HostRuntime {
 
     /// Returns `ReplicaCache` usage metrics for one host.
     pub fn cache_stats(host_id: String) -> Result<CacheStatsDto, String> {
-        let s = core().cache.host_stats(&host_id)?;
+        let s = core().replica_cache().host_stats(&host_id)?;
         Ok(CacheStatsDto {
             used_bytes: s.used_bytes,
             soft_cap_bytes: s.soft_cap_bytes,
@@ -1843,8 +1887,9 @@ async fn connect_host_and_store_with_invite(
     password: Option<String>,
     invite: Option<String>,
 ) -> Result<(HostSummaryDto, u32), String> {
+    let secure_store = shared_secure_store();
     let effective_pw = password.or_else(|| {
-        shared_secure_store()
+        secure_store
             .load_host_password(host_id)
             .ok()
             .flatten()
@@ -1871,7 +1916,7 @@ async fn connect_host_and_store_with_invite(
                             &ws_url,
                             &client_id,
                             effective_pw,
-                            shared_secure_store(),
+                            &secure_store,
                             event_tx,
                         )
                         .await
@@ -1888,7 +1933,7 @@ async fn connect_host_and_store_with_invite(
                         &client_id,
                         effective_pw,
                         invite,
-                        shared_secure_store(),
+                        &secure_store,
                         event_tx,
                     )
                     .await
@@ -1903,7 +1948,7 @@ async fn connect_host_and_store_with_invite(
                         &url_owned,
                         &client_id,
                         effective_pw,
-                        shared_secure_store(),
+                        &secure_store,
                         event_tx,
                     )
                     .await
@@ -1928,7 +1973,7 @@ async fn connect_host_and_store_with_invite(
                             &local_ws,
                             &client_id,
                             effective_pw,
-                            shared_secure_store(),
+                            &secure_store,
                             event_tx,
                         )
                         .await
@@ -1959,7 +2004,7 @@ async fn connect_host_and_store_with_invite(
                             &target.target_server_id,
                             &client_id,
                             effective_pw,
-                            shared_secure_store(),
+                            &secure_store,
                             event_tx,
                         )
                         .await
@@ -2596,6 +2641,7 @@ impl HostApi {
     /// Lists registered projects (offline-first cache fallback when disconnected).
     pub async fn list_projects(this: Instance<Self>) -> Result<Value, String> {
         let host_id = this.with(|s| s.host_id.clone());
+        let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
             json!({ "type": "project.list.request" }),
@@ -2623,7 +2669,7 @@ impl HostApi {
                                 Some((id.to_owned(), item.clone()))
                             })
                             .collect();
-                        let _ = core().cache.commit_network_snapshot(
+                        let _ = cache.commit_network_snapshot(
                             &host_id,
                             "projects",
                             generation,
@@ -2636,7 +2682,8 @@ impl HostApi {
                 Ok(resp)
             }
             Err(err) => {
-                if let Ok(Some(cached)) = core().cache.load_scope_on_demand(&host_id, "projects") {
+                if let Ok(Some(cached)) = cache.load_scope_on_demand(&host_id, "projects")
+                {
                     let items: Vec<Value> = cached.entities.into_values().collect();
                     return Ok(json!({
                         "type": "project.list.response",
@@ -2699,6 +2746,7 @@ impl HostApi {
         include_background: Option<bool>,
     ) -> Result<Value, String> {
         let host_id = this.with(|s| s.host_id.clone());
+        let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
             json!({
@@ -2736,7 +2784,7 @@ impl HostApi {
                                 Some((id.to_owned(), item.clone()))
                             })
                             .collect();
-                        let _ = core().cache.commit_network_snapshot(
+                        let _ = cache.commit_network_snapshot(
                             &host_id,
                             "workspaces",
                             generation,
@@ -2749,7 +2797,7 @@ impl HostApi {
                 Ok(resp)
             }
             Err(err) => {
-                if let Ok(Some(cached)) = core().cache.load_scope_on_demand(&host_id, "workspaces")
+                if let Ok(Some(cached)) = cache.load_scope_on_demand(&host_id, "workspaces")
                 {
                     let items: Vec<Value> = cached.entities.into_values().collect();
                     return Ok(json!({
@@ -3365,6 +3413,7 @@ impl HostApi {
     /// Lists workspace labels for this host (updates independent per-Host `ReplicaCache` replica).
     pub async fn list_workspace_labels(this: Instance<Self>) -> Result<Value, String> {
         let host_id = this.with(|s| s.host_id.clone());
+        let cache = core().replica_cache();
         match send_host_rpc(
             &host_id,
             json!({ "type": "workspace.label.list.request" }),
@@ -3388,12 +3437,12 @@ impl HostApi {
                             })
                         })
                         .collect();
-                    let _ = core().cache.set_host_labels(&host_id, &labels);
+                    let _ = cache.set_host_labels(&host_id, &labels);
                 }
                 Ok(resp)
             }
             Err(err) => {
-                if let Ok(labels) = core().cache.get_host_labels(&host_id)
+                if let Ok(labels) = cache.get_host_labels(&host_id)
                     && !labels.is_empty()
                 {
                     return Ok(json!({
@@ -3939,7 +3988,7 @@ impl HostApi {
 
     /// Searches across loaded and historical reduced timeline items maintained in `lyrel-native`,
     /// returning UTF-16 `TextViewRange` offsets and wrapped `activeIndex`.
-    /// Note: NSH 0.11.0 `TextView.searchMatches` skips code blocks, formulas, and images.
+    /// Note: NSH 0.12.0 `TextView.searchMatches` skips code blocks, formulas, and images.
     pub async fn find_in_pane(
         this: Instance<Self>,
         agent_id: String,
@@ -8905,5 +8954,61 @@ mod tests {
         assert_eq!(msg["urgency"], "steer");
         assert_eq!(msg["text"], "hello world");
         assert_eq!(msg["clientMessageId"], "cm_1");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn runtime_core_rebinds_replica_cache_and_browser_profiles_per_data_dir() {
+        let rt = RuntimeCore::new();
+
+        // Replica cache: None falls back to in-memory and stays pointer-stable.
+        let mem_1 = rt.replica_cache_for_dir(None);
+        let mem_2 = rt.replica_cache_for_dir(None);
+        assert!(Arc::ptr_eq(&mem_1, &mem_2));
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        let rc_a1 = rt.replica_cache_for_dir(Some(dir_a.path()));
+        let rc_a2 = rt.replica_cache_for_dir(Some(dir_a.path()));
+        assert!(Arc::ptr_eq(&rc_a1, &rc_a2));
+        rc_a1
+            .commit_network_snapshot(
+                "h1",
+                "projects",
+                "g1",
+                1,
+                &[("pa".to_owned(), json!({ "id": "pa" }))],
+                &[],
+            )
+            .unwrap();
+        drop(rc_a1);
+        drop(rc_a2);
+
+        let rc_b = rt.replica_cache_for_dir(Some(dir_b.path()));
+        assert_eq!(rc_b.load_scope_on_demand("h1", "projects").unwrap(), None);
+
+        // Browser profiles: isolates per data_dir and rebinds cleanly on change.
+        let bp_a1 = rt.browser_profile_store_for_dir(Some(dir_a.path())).unwrap();
+        let bp_a2 = rt.browser_profile_store_for_dir(Some(dir_a.path())).unwrap();
+        assert!(Arc::ptr_eq(&bp_a1, &bp_a2));
+        bp_a1.create("route_1", "work", Some("Work")).unwrap();
+        assert_eq!(bp_a1.list("route_1").unwrap().len(), 2);
+        drop(bp_a1);
+        drop(bp_a2);
+
+        let bp_b = rt.browser_profile_store_for_dir(Some(dir_b.path())).unwrap();
+        assert_eq!(bp_b.list("route_1").unwrap().len(), 1);
+        bp_b.create("route_1", "personal", Some("Personal"))
+            .unwrap();
+
+        // Removing dir_a must not impact dir_b handles.
+        drop(dir_a);
+        assert_eq!(bp_b.list("route_1").unwrap().len(), 2);
+        assert_eq!(rc_b.load_scope_on_demand("h1", "projects").unwrap(), None);
+
+        let dir_c = tempfile::tempdir().expect("tempdir c");
+        let bp_c = rt.browser_profile_store_for_dir(Some(dir_c.path())).unwrap();
+        assert_eq!(bp_c.list("route_1").unwrap().len(), 1);
     }
 }

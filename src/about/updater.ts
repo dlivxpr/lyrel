@@ -2,15 +2,22 @@
  * Injectable adapter over `nsh/updater`, `appInfo()`, and `DesktopDaemon`
  * sidecar version parity coordination.
  */
-import { appInfo, locale, platform, type AppInfo } from "nsh";
+import { appInfo, locale, platform, Storage, type AppInfo } from "nsh";
 import {
+  checkForPackage,
   checkForUpdate,
+  downloadPackage,
   downloadUpdate,
   installAndRestart,
   installOnQuit,
   promptForUpdate,
+  restartToPackage,
+  runningPackage,
   shellInfo,
   type AppUpdate,
+  type PackageCheckOptions,
+  type PackageUpdate,
+  type RunningPackage,
   type ShellInfo,
   type UpdateProgress,
 } from "nsh/updater";
@@ -20,6 +27,46 @@ import {
   type VersionReplaceResultDto,
 } from "lyrel-native";
 import { localDaemonHome } from "../runtime/localDaemonBootstrap";
+
+/** Release channel selected for full-app desktop updates. */
+export type UpdateChannel = "stable" | "beta";
+
+/** Storage key persisting the selected full-app update channel. */
+export const UPDATE_CHANNEL_STORAGE_KEY = "lyrel.updater.channel.v1";
+
+/** Minimal async key-value storage contract used to persist the update channel. */
+export interface UpdateChannelStorage {
+  getItem(key: string): Promise<string | null>;
+  setItem(key: string, value: string): Promise<void>;
+}
+
+/** Normalizes arbitrary persisted text into a valid update channel, defaulting to `"stable"`. */
+export function normalizeUpdateChannel(raw: string | null | undefined): UpdateChannel {
+  return raw === "beta" ? "beta" : "stable";
+}
+
+/** Reads the persisted full-app update channel from local storage. */
+export async function loadUpdateChannel(
+  storage: UpdateChannelStorage = Storage,
+): Promise<UpdateChannel> {
+  try {
+    return normalizeUpdateChannel(await storage.getItem(UPDATE_CHANNEL_STORAGE_KEY));
+  } catch {
+    return "stable";
+  }
+}
+
+/** Persists the selected full-app update channel to local storage. */
+export async function saveUpdateChannel(
+  channel: UpdateChannel,
+  storage: UpdateChannelStorage = Storage,
+): Promise<void> {
+  try {
+    await storage.setItem(UPDATE_CHANNEL_STORAGE_KEY, channel);
+  } catch {
+    // Ignore storage persistence failures so channel selection remains usable in memory.
+  }
+}
 
 export type UpdaterUiState =
   | { readonly kind: "idle" }
@@ -32,6 +79,17 @@ export type UpdaterUiState =
   | { readonly kind: "scheduledQuit"; readonly update: AppUpdate }
   | { readonly kind: "error"; readonly message: string };
 
+/** UI state machine for signed TSX/UI hot-update (OTA) packages. */
+export type OtaPackageUiState =
+  | { readonly kind: "idle" }
+  | { readonly kind: "checking" }
+  | { readonly kind: "upToDate" }
+  | { readonly kind: "available"; readonly pkg: PackageUpdate }
+  | { readonly kind: "downloading"; readonly pkg: PackageUpdate; readonly progress: UpdateProgress }
+  | { readonly kind: "readyToRestart"; readonly pkg: PackageUpdate }
+  | { readonly kind: "restarting"; readonly pkg: PackageUpdate }
+  | { readonly kind: "error"; readonly message: string };
+
 export interface AboutPlatformHint {
   readonly desktop: boolean;
   readonly os: string;
@@ -41,12 +99,19 @@ export interface AboutUpdaterAdapter {
   appInfo(): AppInfo;
   shellInfo(): ShellInfo;
   platform(): AboutPlatformHint;
-  checkForUpdate(opts?: { locale?: string | null }): Promise<AppUpdate | null>;
+  checkForUpdate(opts?: {
+    channel?: UpdateChannel | null;
+    locale?: string | null;
+  }): Promise<AppUpdate | null>;
   downloadUpdate(
     onProgress: (progress: UpdateProgress) => void,
     signal?: AbortSignal,
   ): Promise<void>;
-  promptForUpdate(opts?: { locale?: string | null; quiet?: boolean }): Promise<void>;
+  promptForUpdate(opts?: {
+    channel?: UpdateChannel | null;
+    locale?: string | null;
+    quiet?: boolean;
+  }): Promise<void>;
   installAndRestart(): Promise<void>;
   installOnQuit(): Promise<void>;
   inspectSidecarUpdate(expectedVersion: string): Promise<SidecarUpdateCoordinationDto | null>;
@@ -54,6 +119,14 @@ export interface AboutUpdaterAdapter {
     expectedVersion: string,
     force?: boolean,
   ): Promise<VersionReplaceResultDto | null>;
+  /** Returns the signed TSX package currently running, or `null` for the bundled build. */
+  runningPackage?(): RunningPackage | null;
+  /** Checks for a newer signed TSX/UI hot-update package (`PackageCheckOptions` has no `channel`). */
+  checkForPackage?(opts?: PackageCheckOptions | null): Promise<PackageUpdate | null>;
+  /** Downloads the hot-update package found by the last `checkForPackage`. */
+  downloadPackage?(onProgress?: ((progress: UpdateProgress) => void) | null): Promise<void>;
+  /** Restarts into the downloaded hot-update package (same-process restart on iOS/Android). */
+  restartToPackage?(): Promise<void>;
 }
 
 /** Returns whether binary install/update actions should be shown for the given runtime. */
@@ -63,6 +136,16 @@ export function isUpdaterInstallAllowed(
 ): boolean {
   if (plat.os === "web") return false;
   if (!plat.desktop) return false;
+  if (info.development) return false;
+  return true;
+}
+
+/** Returns whether TSX hot-update (OTA) package controls should be shown (all non-dev native platforms). */
+export function isPackageUpdateAllowed(
+  info: Pick<AppInfo, "development">,
+  plat: AboutPlatformHint,
+): boolean {
+  if (plat.os === "web") return false;
   if (info.development) return false;
   return true;
 }
@@ -99,16 +182,28 @@ export function createDefaultAboutUpdaterAdapter(options?: {
     shellInfo: () => shellInfo(),
     platform: () => ({ desktop: platform.desktop, os: platform.os }),
     checkForUpdate: (opts) =>
-      checkForUpdate({ locale: opts?.locale ?? locale() }),
+      checkForUpdate({
+        channel: opts?.channel ?? undefined,
+        locale: opts?.locale ?? locale(),
+      }),
     downloadUpdate: (onProgress, signal) =>
       downloadUpdate(onProgress, signal ? { signal } : undefined),
     promptForUpdate: (opts) =>
       promptForUpdate({
+        channel: opts?.channel ?? undefined,
         locale: opts?.locale ?? locale(),
         quiet: opts?.quiet ?? false,
       }),
     installAndRestart: () => installAndRestart(),
     installOnQuit: () => installOnQuit(),
+    runningPackage: () => runningPackage(),
+    checkForPackage: (opts) =>
+      checkForPackage({
+        locale: opts?.locale ?? locale(),
+        url: opts?.url ?? undefined,
+      }),
+    downloadPackage: (onProgress) => downloadPackage(onProgress ?? null),
+    restartToPackage: () => restartToPackage(),
     async inspectSidecarUpdate(
       expectedVersion: string,
     ): Promise<SidecarUpdateCoordinationDto | null> {

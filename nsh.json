@@ -13,6 +13,15 @@
   "window": {
     "backdrop": "window"
   },
+  "macos": {
+    "assets": ["sidecar/macos"]
+  },
+  "windows": {
+    "assets": ["sidecar/windows"]
+  },
+  "linux": {
+    "assets": ["sidecar/linux"]
+  },
   "capabilities": {
     "network": {
       "hosts": ["127.0.0.1", "localhost"],

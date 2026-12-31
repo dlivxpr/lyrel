@@ -43,7 +43,7 @@ export interface TooltipProps {
 
 /**
  * Styled 1:1 wrapper around `nsh/base` `Tooltip`.
- * Note NSH `0.11.0` uses `startingClass`/`endingClass` (not `popupStartingClass`/`popupEndingClass`).
+ * Uses `startingClass`/`endingClass` (not `popupStartingClass`/`popupEndingClass`).
  * Shown on hover/focus on desktop only unless explicitly controlled via `open`.
  */
 export function Tooltip(props: TooltipProps): JSX.Element {

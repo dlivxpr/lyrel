@@ -28,6 +28,7 @@ mount(() => {
       defaultSize={{ width: 1280, height: 800 }}
       minSize={{ width: 390, height: 600 }}
       restoreBounds
+      smoothWheel
       onBoundsChange={({ bounds }) =>
         saveWindowBounds({
           x: bounds.origin.x,

@@ -335,11 +335,22 @@ export function RootShell(): JSX.Element {
   });
 
   const stops: Array<() => void> = [];
-  if (desktopAvailable) {
-    // Keep native application & Dock menus reactive to locale and checked-state signals (STD-10).
+  if (desktopAvailable || platform.idiom === "pad") {
+    // Register synchronously before/on the initial window frame so Windows `0.12.0` (#8782)
+    // shows the menu bar immediately; iPad also exposes the main menu / shortcut list.
+    // Keep it reactive to locale and checked-state signals (STD-10).
+    let initialAppMenu = true;
+    Menu.setApplicationMenu(untracked(buildAppMenu));
     effect(() => {
-      Menu.setApplicationMenu(buildAppMenu());
+      const items = buildAppMenu();
+      if (initialAppMenu) {
+        initialAppMenu = false;
+        return;
+      }
+      Menu.setApplicationMenu(items);
     });
+  }
+  if (desktopAvailable) {
     effect(() => {
       Menu.setDockMenu(buildDockMenu());
     });

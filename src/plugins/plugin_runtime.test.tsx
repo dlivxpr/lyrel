@@ -16,6 +16,7 @@ import {
   getManagedExtensionStatus,
   getPluginTabHandle,
   getSharedAgentObserverStats,
+  installSignedExtension,
   isExtensionApiCompatible,
   isFrameNavigationAllowed,
   MAX_FRAME_MESSAGE_BYTES,
@@ -34,6 +35,7 @@ import {
   setSharedAgentObserverFactory,
   shallowEqual,
   translatePlugin,
+  uninstallSignedExtension,
   useLyrel,
   validateFrameMessage,
 } from "./index";
@@ -498,9 +500,22 @@ test("Panel example plugin end-to-end on Windows desktop (1280x800): dedup, Host
   await app.waitFor("text:Tab counter: 0");
   await app.waitFor("text:0 workspace(s) on host-b");
 
-  // Layer 2 declarative schema action execution.
+  // Layer 2 declarative schema: independent per-field drafts survive sibling edits and IME composition,
+  // and numeric text drafts preserve intermediate decimals like "12." before submission.
+  await app.clear("id:plugin-example-schema-field-refreshSeconds");
+  await app.type("id:plugin-example-schema-field-refreshSeconds", "12.");
+  expect(app.value("id:plugin-example-schema-field-refreshSeconds")).toBe("12.");
+  await app.press("id:plugin-example-schema-field-compactMode");
+  expect(app.value("id:plugin-example-schema-field-refreshSeconds")).toBe("12.");
+  await app.clear("id:plugin-example-schema-field-endpointLabel");
+  await app.type("id:plugin-example-schema-field-endpointLabel", "custom-ep");
+  await app.compose("id:plugin-example-schema-field-endpointLabel", "bianji");
+  await app.press("id:plugin-example-schema-field-compactMode");
+  expect(app.value("id:plugin-example-schema-field-endpointLabel")).toBe("custom-ep");
+  expect(app.value("id:plugin-example-schema-field-refreshSeconds")).toBe("12.");
+  await app.compose("id:plugin-example-schema-field-endpointLabel", "");
   await app.press("id:plugin-example-schema-action-apply");
-  await app.waitFor("text:Schema action apply -> local-preview");
+  await app.waitFor("text:Schema action apply -> custom-ep");
 
   // Layer 2 strict CSP HtmlFrame structured message & unauthorized nav blocking.
   await app.press("id:fixture-frame-valid-msg-btn");
@@ -537,4 +552,91 @@ test("Panel example plugin end-to-end on mobile viewports (iOS 390x844 & Android
   await androidApp.waitFor("text:sidebar-views:1");
   await androidApp.press("id:fixture-frame-valid-msg-btn");
   await androidApp.waitFor("text:frame:msg-ok:demo.ready:true");
+});
+
+test("Web nsh/extensions activates build-time extensions, cleans up failures without uninstall rollback, and rejects runtime install/uninstall", async () => {
+  resetAll();
+  const uninstalled: string[] = [];
+  let installCalled = false;
+
+  const webAdapter: ExtensionsModule = {
+    list: () => [
+      { id: "ext.web-good", version: "1.0.0", build: 1, api: "1.0", state: "running" },
+      { id: "ext.web-bad", version: "1.0.0", build: 1, api: "1.0", state: "trial" },
+    ],
+    activate: async (rawApi: unknown): Promise<ExtensionActivation[]> => {
+      const factory = rawApi as { forPlugin: (id: string) => ReturnType<typeof createPluginClientApi> };
+      const goodApi = factory.forPlugin("ext.web-good");
+      goodApi.slots.registerSidebarView({
+        id: "web-kept",
+        title: "Web Kept",
+        render: () => null as never,
+      });
+      const badApi = factory.forPlugin("ext.web-bad");
+      badApi.slots.registerSidebarView({
+        id: "web-leaked",
+        title: "Web Leaked",
+        render: () => null as never,
+      });
+      badApi.i18n.register({ en: { hello: "bad" } });
+      badApi.theme.register({
+        id: "web-bad-theme",
+        label: "Bad Theme",
+        light: { ring: "var(--primary)" },
+      });
+      return [
+        { id: "ext.web-good", ok: true },
+        { id: "ext.web-bad", ok: false, error: new Error("web activation exploded") },
+      ];
+    },
+    install: async () => {
+      installCalled = true;
+      return { id: "ext.should-not-install", ok: true };
+    },
+    uninstall: async (id: string) => {
+      uninstalled.push(id);
+    },
+  };
+
+  await activateSignedExtensions({
+    adapter: webAdapter,
+    hostApiVersion: "1.0",
+    platformOs: "web",
+  });
+
+  // Valid bundled extension stays running with its slots intact.
+  expect(getManagedExtensionStatus("ext.web-good")?.state).toBe("running");
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.web-good")).toBe(true);
+
+  // Failing bundled extension is cleaned up & marked failed, WITHOUT calling native uninstall rollback.
+  expect(getManagedExtensionStatus("ext.web-bad")?.state).toBe("failed");
+  expect(getManagedExtensionStatus("ext.web-bad")?.rolledBack).toBe(false);
+  expect(getManagedExtensionStatus("ext.web-bad")?.errorCode).toBe("extension_activate_failed");
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.web-bad")).toBe(false);
+  expect(uninstalled).toEqual([]);
+
+  // Runtime install on Web returns structured unavailable error without calling adapter.install.
+  const installRes = await installSignedExtension("stub-bundle", {
+    adapter: webAdapter,
+    platformOs: "web",
+  });
+  expect(installCalled).toBe(false);
+  expect(installRes.ok).toBe(false);
+  const installErr = installRes.error as { code?: string; message?: string } | undefined;
+  expect(installErr?.code).toBe("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+  expect((installErr?.message ?? "").toLowerCase()).toContain("build-time");
+
+  // Runtime uninstall on Web returns structured unavailable result without calling adapter.uninstall or clearing state.
+  const uninstallRes = await uninstallSignedExtension("ext.web-good", {
+    adapter: webAdapter,
+    platformOs: "web",
+  });
+  expect(uninstalled).toEqual([]);
+  expect(uninstallRes.ok).toBe(false);
+  expect(uninstallRes.error?.code).toBe("ERR_FEATURE_UNAVAILABLE_ON_PLATFORM");
+  expect((uninstallRes.error?.message ?? "").toLowerCase()).toContain("build-time");
+  expect(getManagedExtensionStatus("ext.web-good")?.state).toBe("running");
+  expect(dedupedSidebarEntries("view").some((e) => e.pluginId === "ext.web-good")).toBe(true);
+
+  resetAll();
 });

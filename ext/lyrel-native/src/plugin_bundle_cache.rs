@@ -14,8 +14,8 @@
 
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -554,44 +554,50 @@ impl PluginBundleCacheCore {
     pub fn open_default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let store: Box<dyn PluginBundleStore> = match nsh_core::data_dir() {
-                Some(dir) => {
-                    let path = dir.join("lyrel-plugin-bundles.db");
-                    match SqlitePluginBundleStore::open(&path) {
-                        Ok(sqlite) => Box::new(sqlite),
-                        Err(err) => {
-                            eprintln!(
-                                "warn: failed to open plugin bundle SQLite cache at '{}': {err}; falling back to in-memory cache",
-                                path.display()
-                            );
-                            match SqlitePluginBundleStore::open_in_memory() {
-                                Ok(mem) => Box::new(mem),
-                                Err(mem_err) => {
-                                    eprintln!(
-                                        "warn: failed to open in-memory plugin bundle SQLite cache: {mem_err}; falling back to pure memory store"
-                                    );
-                                    Box::new(MemoryPluginBundleStore::new())
-                                }
-                            }
-                        }
-                    }
-                }
-                None => match SqlitePluginBundleStore::open_in_memory() {
-                    Ok(mem) => Box::new(mem),
-                    Err(mem_err) => {
-                        eprintln!(
-                            "warn: failed to open in-memory plugin bundle SQLite cache: {mem_err}; falling back to pure memory store"
-                        );
-                        Box::new(MemoryPluginBundleStore::new())
-                    }
-                },
-            };
-            Self::new(store)
+            Self::open_for_data_dir(nsh_core::data_dir().as_deref())
         }
         #[cfg(target_arch = "wasm32")]
         {
             Self::new(Box::new(IndexedDbPluginBundleStore::open_or_fallback()))
         }
+    }
+
+    /// Opens a bundle cache bound to `dir`, falling back to in-memory storage when `dir` is `None`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_for_data_dir(dir: Option<&Path>) -> Self {
+        let store: Box<dyn PluginBundleStore> = match dir {
+            Some(dir) => {
+                let path = dir.join("lyrel-plugin-bundles.db");
+                match SqlitePluginBundleStore::open(&path) {
+                    Ok(sqlite) => Box::new(sqlite),
+                    Err(err) => {
+                        eprintln!(
+                            "warn: failed to open plugin bundle SQLite cache at '{}': {err}; falling back to in-memory cache",
+                            path.display()
+                        );
+                        match SqlitePluginBundleStore::open_in_memory() {
+                            Ok(mem) => Box::new(mem),
+                            Err(mem_err) => {
+                                eprintln!(
+                                    "warn: failed to open in-memory plugin bundle SQLite cache: {mem_err}; falling back to pure memory store"
+                                );
+                                Box::new(MemoryPluginBundleStore::new())
+                            }
+                        }
+                    }
+                }
+            }
+            None => match SqlitePluginBundleStore::open_in_memory() {
+                Ok(mem) => Box::new(mem),
+                Err(mem_err) => {
+                    eprintln!(
+                        "warn: failed to open in-memory plugin bundle SQLite cache: {mem_err}; falling back to pure memory store"
+                    );
+                    Box::new(MemoryPluginBundleStore::new())
+                }
+            },
+        };
+        Self::new(store)
     }
 
     /// Verifies `bytes` against `expected_sha256` and stores them under `(plugin_id, sha256)`.
@@ -712,10 +718,45 @@ impl PluginBundleCacheCore {
     }
 }
 
-/// Returns the process-global `(pluginId, sha256)` client bundle cache instance.
-pub fn shared_plugin_bundle_cache() -> &'static PluginBundleCacheCore {
-    static CACHE: OnceLock<PluginBundleCacheCore> = OnceLock::new();
-    CACHE.get_or_init(PluginBundleCacheCore::open_default)
+#[cfg(not(target_arch = "wasm32"))]
+struct PluginBundleCacheSlot {
+    cached: Mutex<Option<(Option<PathBuf>, Arc<PluginBundleCacheCore>)>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PluginBundleCacheSlot {
+    const fn new() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+
+    fn get_for_dir(&self, dir: Option<&Path>) -> Arc<PluginBundleCacheCore> {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_dir, cache)) = guard.as_ref()
+            && cached_dir.as_deref() == dir
+        {
+            return Arc::clone(cache);
+        }
+        let opened = Arc::new(PluginBundleCacheCore::open_for_data_dir(dir));
+        *guard = Some((dir.map(Path::to_path_buf), Arc::clone(&opened)));
+        opened
+    }
+}
+
+/// Returns the `(pluginId, sha256)` client bundle cache bound to the active `nsh_core::data_dir()`.
+pub fn shared_plugin_bundle_cache() -> Arc<PluginBundleCacheCore> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static CACHE: PluginBundleCacheSlot = PluginBundleCacheSlot::new();
+        CACHE.get_for_dir(nsh_core::data_dir().as_deref())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        use std::sync::OnceLock;
+        static CACHE: OnceLock<Arc<PluginBundleCacheCore>> = OnceLock::new();
+        Arc::clone(CACHE.get_or_init(|| Arc::new(PluginBundleCacheCore::open_default())))
+    }
 }
 
 fn now_ms() -> u64 {
@@ -889,5 +930,57 @@ mod tests {
             .put("p1", "not-a-sha", b"x".to_vec(), None, 1)
             .expect_err("bad sha256");
         assert!(err.contains(CODE_INVALID_ARGUMENT));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn data_dir_slot_isolates_dirs_rebinds_and_releases_old_sqlite_handle() {
+        let slot = PluginBundleCacheSlot::new();
+        let bytes_a = b"bundle-from-dir-a".to_vec();
+        let digest_a = compute_sha256_hex(&bytes_a);
+        let bytes_b = b"bundle-from-dir-b".to_vec();
+        let digest_b = compute_sha256_hex(&bytes_b);
+
+        // None uses in-memory fallback and stays pointer-stable.
+        let mem_1 = slot.get_for_dir(None);
+        let mem_2 = slot.get_for_dir(None);
+        assert!(Arc::ptr_eq(&mem_1, &mem_2));
+        mem_1
+            .put("mem-plugin", &digest_a, bytes_a.clone(), None, 1)
+            .expect("mem put");
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        let cache_a1 = slot.get_for_dir(Some(dir_a.path()));
+        let cache_a2 = slot.get_for_dir(Some(dir_a.path()));
+        assert!(Arc::ptr_eq(&cache_a1, &cache_a2));
+        assert!(cache_a1.cached_client_bundles().unwrap().is_empty());
+        cache_a1
+            .put("p-a", &digest_a, bytes_a.clone(), Some("1.0.0".to_owned()), 10)
+            .expect("put a");
+        assert!(dir_a.path().join("lyrel-plugin-bundles.db").exists());
+        drop(cache_a1);
+        drop(cache_a2);
+
+        // Rebinding to dir_b isolates from dir_a and releases dir_a's SQLite handle.
+        let cache_b = slot.get_for_dir(Some(dir_b.path()));
+        assert!(cache_b.cached_client_bundles().unwrap().is_empty());
+        cache_b
+            .put("p-b", &digest_b, bytes_b.clone(), Some("2.0.0".to_owned()), 20)
+            .expect("put b");
+
+        // Cleanup dir_a safely without disturbing dir_b.
+        drop(dir_a);
+        let (_, loaded_b) = cache_b
+            .get("p-b", &digest_b)
+            .expect("get b")
+            .expect("entry b present");
+        assert_eq!(loaded_b, bytes_b);
+
+        // Rebind to fresh dir_c and confirm clean isolation.
+        let dir_c = tempfile::tempdir().expect("tempdir c");
+        let cache_c = slot.get_for_dir(Some(dir_c.path()));
+        assert!(cache_c.cached_client_bundles().unwrap().is_empty());
     }
 }

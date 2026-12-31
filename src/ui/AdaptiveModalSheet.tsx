@@ -1,4 +1,4 @@
-import { Scroll, Text, View, type JSX, type LengthValue } from "nsh";
+import { Scroll, Text, View, windowSize, type JSX, type LengthValue } from "nsh";
 import { t } from "nsh/i18n";
 import { IconButton } from "./controls/IconButton";
 import { Dialog } from "./overlays/Dialog";
@@ -39,6 +39,18 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
   const subtitleText = () => props.subtitle ?? props.description;
   const headerActionsNode = () => props.headerActions ?? props.actions;
   const bodyFlexClass = () => (props.height === undefined ? "min-h-0 shrink" : "min-h-0 flex-1");
+  // NSH 0.12.0 resolves percentage heights on Modal/Dialog popup roots as auto;
+  // resolve percentages against reactive windowSize().height so bounded Scroll viewports keep room.
+  const resolveDialogLength = (value: LengthValue | undefined): LengthValue | undefined => {
+    if (typeof value === "string" && value.endsWith("%")) {
+      const pct = Number.parseFloat(value);
+      const winH = windowSize().height;
+      if (Number.isFinite(pct) && pct > 0 && winH > 0) {
+        return Math.round((winH * pct) / 100);
+      }
+    }
+    return value;
+  };
 
   const renderHeader = () => (
     <View class="shrink-0 border-b border-border">
@@ -150,8 +162,8 @@ export function AdaptiveModalSheet(props: AdaptiveModalSheetProps): JSX.Element 
             class="m-auto flex w-full flex-col overflow-hidden rounded-xl border border-border-accent bg-surface-0 shadow-lg"
             style={{
               maxWidth: props.maxWidth ?? 520,
-              maxHeight: props.maxHeight ?? "85%",
-              height: props.height,
+              maxHeight: resolveDialogLength(props.maxHeight ?? "85%"),
+              height: resolveDialogLength(props.height),
             }}
             backdropClass="bg-overlay-backdrop"
             onOpenChange={(event) => props.onOpenChange({ open: event.open, reason: event.reason })}

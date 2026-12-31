@@ -16,7 +16,7 @@ export interface SeparatorProps {
 /**
  * Horizontal or vertical hairline divider drawn with the `bg-border` token.
  *
- * Note: NSH `0.11.0`'s `AccessibilityRole` union omits `"separator"`, so this
+ * Note: NSH `0.12.0`'s `AccessibilityRole` union omits `"separator"`, so this
  * divider exposes `role="none"` and `importantForAccessibility="no"` instead of
  * casting an invalid role string.
  */

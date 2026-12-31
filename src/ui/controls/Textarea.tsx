@@ -34,8 +34,10 @@ export function Textarea(props: TextareaProps): JSX.Element {
       minHeight={minHeight()}
       maxLength={props.maxLength}
       autoFocus={props.autoFocus}
+      keyboardType={props.keyboardType}
       autoCapitalize={props.autoCapitalize}
       autoCorrect={props.autoCorrect}
+      spellCheck={props.spellCheck}
       submitBehavior={props.submitBehavior ?? "newline"}
       reducedMotion={props.reducedMotion}
       accessibilityLabel={props.accessibilityLabel}

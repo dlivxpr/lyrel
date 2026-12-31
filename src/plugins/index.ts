@@ -136,9 +136,11 @@ export {
   resetExtensionsRuntime,
   uninstallSignedExtension,
   type ActivateExtensionsOptions,
+  type ExtensionUnavailableError,
   type LyrelPluginClientApi,
   type ManagedExtensionStatus,
   type PluginActivator,
+  type UninstallExtensionResult,
 } from "./extensions_runtime";
 export {
   activatePanelExamplePlugin,

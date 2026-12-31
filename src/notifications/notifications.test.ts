@@ -602,3 +602,200 @@ test("service surfaces ERR_ACCESS_DENIED for PermissionGuidance and degrades cle
   expect(webService.webPermissionDenied()).toBe(true);
   webService.stop();
 });
+
+test("showLocalNotification forwards NSH 0.12 actions and icon and drops empty entries", async () => {
+  const shown: Array<Record<string, unknown>> = [];
+
+  const service = createNotificationService({
+    platform: { desktop: true, os: "macos" },
+    persistPreferences: false,
+    notifications: {
+      permission: async () => "granted",
+      requestPermission: async () => "granted",
+      show: async (opts) => {
+        shown.push(opts as unknown as Record<string, unknown>);
+        return true;
+      },
+      close: async () => {},
+      closeAll: async () => {},
+      setBadge: async () => {},
+      onPress: () => () => {},
+    },
+  });
+
+  service.start();
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_9",
+    title: "Approval requested",
+    body: "Run tests in repo",
+    icon: "https://example.invalid/avatar.png",
+    actions: [
+      { id: "open", label: "Open session" },
+      { id: "   ", label: "Ignored empty id" },
+      { id: "dismiss", label: "" },
+      { id: "approve", label: "Approve" },
+    ],
+  });
+
+  expect(shown[0]).toEqual({
+    id: "agent:host_1:ag_9",
+    title: "Approval requested",
+    body: "Run tests in repo",
+    silent: false,
+    icon: "https://example.invalid/avatar.png",
+    actions: [
+      { id: "open", label: "Open session" },
+      { id: "approve", label: "Approve" },
+    ],
+  });
+
+  // Legacy callers omitting icon/actions keep clean payloads without undefined keys.
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_10",
+    title: "Done",
+  });
+  expect(shown[1]).toEqual({
+    id: "agent:host_1:ag_10",
+    title: "Done",
+    silent: false,
+  });
+  expect("icon" in shown[1]).toBe(false);
+  expect("actions" in shown[1]).toBe(false);
+
+  // Explicit null icon / empty actions array are omitted.
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_11",
+    title: "Null fields",
+    icon: null,
+    actions: [],
+  });
+  expect("icon" in shown[2]).toBe(false);
+  expect("actions" in shown[2]).toBe(false);
+
+  // Whitespace-only icon strings are omitted; non-string ImageAsset objects pass through.
+  const assetIcon = { uri: "asset:/avatar.png", width: 64, height: 64 } as unknown as string;
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_12",
+    title: "Asset icon",
+    icon: "   ",
+  });
+  expect("icon" in shown[3]).toBe(false);
+
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_13",
+    title: "Asset object",
+    icon: assetIcon,
+  });
+  expect(shown[4].icon).toEqual(assetIcon);
+
+  // hidePreviews strips body, custom icon, and custom actions while keeping safe redacted title.
+  await service.updatePreferences({ hidePreviews: true });
+  await service.showLocalNotification({
+    id: "agent:host_1:ag_14",
+    title: "Deploy prod-db-secret",
+    body: "Apply migration 0042 on customer table",
+    icon: "https://example.invalid/private-user.png",
+    actions: [
+      { id: "approve_prod", label: "Approve prod-db-secret" },
+      { id: "reject_prod", label: "Reject prod-db-secret" },
+    ],
+  });
+  expect(shown[5].id).toBe("agent:host_1:ag_14");
+  expect(shown[5].title).not.toContain("prod-db-secret");
+  expect("body" in shown[5]).toBe(false);
+  expect("icon" in shown[5]).toBe(false);
+  expect("actions" in shown[5]).toBe(false);
+
+  service.stop();
+});
+
+test("onPress dispatches registered action handlers and falls back to deep-link guard otherwise", () => {
+  const pressListeners: Array<(press: { id: string; action?: string | null }) => void> = [];
+  const navigated: unknown[] = [];
+  const handledCalls: Array<{ id: string; action: string | null }> = [];
+  const replacementCalls: Array<{ id: string; action: string | null }> = [];
+
+  const service = createNotificationService({
+    platform: { desktop: true, os: "macos" },
+    persistPreferences: false,
+    notifications: {
+      permission: async () => "granted",
+      requestPermission: async () => "granted",
+      show: async () => true,
+      close: async () => {},
+      closeAll: async () => {},
+      setBadge: async () => {},
+      onPress: (listener) => {
+        pressListeners.push(listener);
+        return () => {
+          const idx = pressListeners.indexOf(listener);
+          if (idx >= 0) pressListeners.splice(idx, 1);
+        };
+      },
+    },
+    deepLinkGuard: createColdStartDeepLinkGuard({
+      isDirectoryReady: () => true,
+      targetExists: () => true,
+      onNavigate: (route) => navigated.push(route),
+      onMissingTarget: () => {},
+      onRejected: () => {},
+    }),
+  });
+
+  service.start();
+
+  // Registering a blank action id is a safe no-op.
+  const stopBlank = service.registerActionHandler("   ", () => {
+    handledCalls.push({ id: "blank", action: "" });
+  });
+  stopBlank();
+
+  const stopApprove = service.registerActionHandler("approve", (press) => {
+    handledCalls.push(press);
+  });
+
+  // Matching action invokes registered handler without triggering deep-link navigation.
+  pressListeners[0]({ id: "agent:host_1:ag_20", action: "approve" });
+  expect(handledCalls).toEqual([{ id: "agent:host_1:ag_20", action: "approve" }]);
+  expect(navigated.length).toBe(0);
+
+  // Direct handleNotificationPress(id, action) uses the same dispatch path.
+  expect(service.handleNotificationPress("agent:host_1:ag_21", "approve")).toBe("action_handled");
+  expect(handledCalls).toEqual([
+    { id: "agent:host_1:ag_20", action: "approve" },
+    { id: "agent:host_1:ag_21", action: "approve" },
+  ]);
+  expect(navigated.length).toBe(0);
+
+  // Null, empty, or unregistered action falls back to deep-link navigation.
+  pressListeners[0]({ id: "agent:host_1:ag_22", action: null });
+  pressListeners[0]({ id: "agent:host_1:ag_23", action: "   " });
+  pressListeners[0]({ id: "agent:host_1:ag_24", action: "unknown_action" });
+  pressListeners[0]({ id: "agent:host_1:ag_25" });
+  expect(navigated).toEqual([
+    { kind: "agent", hostId: "host_1", agentId: "ag_22" },
+    { kind: "agent", hostId: "host_1", agentId: "ag_23" },
+    { kind: "agent", hostId: "host_1", agentId: "ag_24" },
+    { kind: "agent", hostId: "host_1", agentId: "ag_25" },
+  ]);
+
+  // Replacing a handler and invoking the old unsubscribe keeps the replacement intact.
+  const stopReplacement = service.registerActionHandler("approve", (press) => {
+    replacementCalls.push(press);
+  });
+  stopApprove();
+  pressListeners[0]({ id: "agent:host_1:ag_26", action: "approve" });
+  expect(handledCalls.length).toBe(2);
+  expect(replacementCalls).toEqual([{ id: "agent:host_1:ag_26", action: "approve" }]);
+
+  // Unsubscribing the active handler restores deep-link fallback.
+  stopReplacement();
+  expect(service.handleNotificationPress("agent:host_1:ag_27", "approve")).toBe("navigated");
+  expect(navigated[navigated.length - 1]).toEqual({
+    kind: "agent",
+    hostId: "host_1",
+    agentId: "ag_27",
+  });
+
+  service.stop();
+});

@@ -108,8 +108,8 @@ pub struct TimelineBatchDto {
     pub output_tokens: Option<u64>,
 }
 
-/// Honest NSH 0.11 capability note surfaced alongside `pane-find` results.
-pub const PANE_FIND_LIMITATION_NOTE: &str = "NSH 0.11 TextView searchMatches highlights plain-text ranges and skips code blocks, formulas, and images.";
+/// Honest NSH 0.12 capability note surfaced alongside `pane-find` results.
+pub const PANE_FIND_LIMITATION_NOTE: &str = "NSH 0.12 TextView searchMatches highlights plain-text ranges and skips code blocks, formulas, and images.";
 
 /// One UTF-16 `TextViewRange` match emitted by `pane-find`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsObject)]
@@ -1165,7 +1165,7 @@ impl TimelineReducer {
     }
 
     /// Searches across loaded and historical reduced items, returning UTF-16 `TextViewRange`
-    /// matches and wrapped `activeIndex`. Note: NSH 0.11.0 `TextView.searchMatches` skips
+    /// matches and wrapped `activeIndex`. Note: NSH 0.12.0 `TextView.searchMatches` skips
     /// code blocks, formulas, and images.
     pub fn find_in_pane(&self, query: String, requested_index: Option<i64>) -> PaneFindResultDto {
         self.inner.find_in_pane(&query, requested_index)
@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(res.matches[3].start, 5);
         assert_eq!(res.matches[3].end, 11);
 
-        // Honest NSH 0.11.0 limitation note is included.
+        // Honest NSH 0.12.0 limitation note is included.
         assert!(res.note.contains("code blocks"));
 
         // Wrapping navigation: prev from 0 wraps to 3; next from 3 wraps to 0.

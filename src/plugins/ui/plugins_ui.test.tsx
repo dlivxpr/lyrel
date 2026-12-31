@@ -333,3 +333,53 @@ test("Standalone PluginsGalleryScreen renders Installed / Browse tabs, filters, 
   await app.press("id:plugins-gallery-screen-detail-back");
   await app.waitFor("id:plugin-listing-uninstalled-widget");
 });
+
+test("Web client extensions section shows build-time read-only status, bilingual explanation, and zero runtime install/uninstall buttons", async () => {
+  const app = await open("./PluginsUiFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 900,
+    locale: "en",
+  });
+
+  await app.waitFor("id:plugins-settings-plugin-row-hello-plugin");
+  await app.press("id:fixture-mode-web-extensions");
+
+  await app.waitFor("id:plugins-settings-client-extensions");
+  await app.waitFor("id:plugins-settings-client-extensions-readonly-badge");
+  await app.waitFor("id:plugins-settings-client-extensions-web-notice");
+  expect(textOf(app, "id:plugins-settings-client-extensions-readonly-badge")).toContain(
+    "Build-time managed",
+  );
+  expect(textOf(app, "id:plugins-settings-client-extensions-web-notice").toLowerCase()).toContain(
+    "rebuild",
+  );
+
+  const goodRow = textOf(app, "id:plugins-settings-client-extension-row-ext.web-theme");
+  expect(goodRow).toContain("ext.web-theme");
+  expect(goodRow).toContain("v1.2.0");
+  expect(goodRow).toContain("API 1.0");
+  expect(goodRow).toContain("Running");
+  expect(goodRow).toContain("Read-only");
+
+  const badRow = textOf(app, "id:plugins-settings-client-extension-row-ext.web-broken");
+  expect(badRow).toContain("ext.web-broken");
+  expect(badRow).toContain("Failed");
+  expect(badRow).toContain("boom on web");
+
+  // No runtime install/uninstall buttons are rendered for bundled client extensions on Web.
+  const sectionText = textOf(app, "id:plugins-settings-client-extensions");
+  expect(app.shows("id:plugins-settings-client-extension-install-btn")).toBe(false);
+  expect(app.shows("id:plugins-settings-client-extension-uninstall-btn-ext.web-theme")).toBe(false);
+  expect(app.shows("id:plugins-settings-client-extension-uninstall-btn-ext.web-broken")).toBe(false);
+  expect(sectionText.includes("Uninstall")).toBe(false);
+
+  // Switch to zh-CN and verify localized copy without raw translation keys.
+  await app.press("id:fixture-locale-zh");
+  await app.waitFor("text:构建期托管");
+  await app.waitFor("text:内置客户端扩展");
+  expect(textOf(app, "id:plugins-settings-client-extensions-web-notice")).toContain("重新构建");
+  expect(
+    app.texts().some((s) => s.includes("plugins.clientExtensions.")),
+  ).toBe(false);
+});

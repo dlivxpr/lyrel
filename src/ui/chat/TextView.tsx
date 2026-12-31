@@ -149,7 +149,7 @@ export function normalizeBlockMathMarkdown(markdown: string): string {
 /**
  * Styled 1:1 wrapper around `nsh/base` `TextView`.
  *
- * NOTE (NSH 0.11.0): `selectable` enables native text selection **per block**
+ * NOTE (NSH 0.12.0): `selectable` enables native text selection **per block**
  * (each paragraph/heading/code block independently), not cross-block selection.
  */
 function TextViewImpl(props: TextViewProps & { style?: StyleProp<ViewStyle> }): JSX.Element {

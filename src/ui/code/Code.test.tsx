@@ -98,6 +98,7 @@ test("Editor wrapper handles readOnly, wrap, lineNumbers, search/replaceAll, fol
 
   await app.press("id:btn-ed-replace-all");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Replaced: 3")));
+  await app.waitUntil(() => app.texts().some((t) => t.includes("Edits: 3:hi")));
 
   await app.press("id:btn-ed-fold");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Folds: 1")));
@@ -110,6 +111,10 @@ test("Editor wrapper handles readOnly, wrap, lineNumbers, search/replaceAll, fol
 
   await app.press("id:btn-ed-wrap");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Wrap: true")));
+
+  await app.press("id:btn-ed-custom-lines");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("CustomLines: true")));
+  await app.waitUntil(() => app.texts().includes("L1") && app.texts().includes("L6"));
 
   await app.press("id:btn-ed-lines");
   await app.waitUntil(() => app.texts().some((t) => t.includes("Lines: false")));

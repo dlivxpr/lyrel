@@ -4,6 +4,7 @@ import {
   type AccessibilityState,
   type Edges,
   type JSX,
+  type ViewStyle,
 } from "nsh";
 import { Button as BaseButton } from "nsh/base";
 import { Icon, type IconSize, type IconTone } from "../icons";
@@ -54,6 +55,8 @@ export interface ButtonProps {
   testID?: string;
   /** Optional layout-only classes (width, flex, margin, alignment). */
   class?: string;
+  /** Optional inline layout/dimension style merged after `minHeight` and before transition invariants. */
+  style?: ViewStyle;
   /** Button content (text or elements). */
   children?: JSX.Element;
   /** Fired when pressed (not fired when `disabled` or `loading`). */
@@ -149,6 +152,7 @@ export function Button(props: ButtonProps): JSX.Element {
       class={baseClass()}
       style={{
         minHeight: controlHeight(size()),
+        ...props.style,
         ...controlTransitionStyle(
           reduced(),
           "background-color, border-color, transform, opacity",

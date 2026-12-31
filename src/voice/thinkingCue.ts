@@ -87,6 +87,11 @@ export async function playThinkingCue(
 /** Disposes cached thinking-cue native sound resources. */
 export function disposeThinkingCue(): void {
   try {
+    cachedThinkingSound?.stop();
+  } catch {
+    // Best-effort stop before disposal (NSH 0.12 #8330).
+  }
+  try {
     cachedThinkingSound?.dispose();
   } catch {
     // Best-effort cleanup.

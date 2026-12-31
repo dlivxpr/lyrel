@@ -1,8 +1,10 @@
 import { expect, test } from "nsh/test";
 import type { TimelineItemDto } from "lyrel-native";
+import { TextView } from "../ui";
 import {
   buildForkPayload,
   buildTurnSummaries,
+  classifyDocumentImageLayouts,
   computeAnchorAfterPrepend,
   extractPlainTextFromRichDoc,
   getBottomAnchorState,
@@ -14,6 +16,7 @@ import {
   normalizeToolCallKind,
   parseWorkspaceLink,
   preserveScrollAnchor,
+  resolveTimelineImagePresentation,
 } from "./timeline_utils";
 
 test("parseWorkspaceLink intercepts relative paths and path:line(:col) targets", () => {
@@ -79,6 +82,48 @@ test("isSafeInlineImageUrl allows raster data URLs and local daemon proxy, block
   expect(isSafeInlineImageUrl("data:image/svg+xml;base64,PHN2Zy8+")).toBe(false);
   expect(isSafeInlineImageUrl("javascript:alert(1)")).toBe(false);
   expect(isSafeInlineImageUrl("")).toBe(false);
+});
+
+test("classifyDocumentImageLayouts and resolveTimelineImagePresentation distinguish lone block images from inline mixed/sibling and compact-sized images", () => {
+  const lone = "data:image/png;base64,AAAA";
+  const linkedLone = "data:image/png;base64,BBBB";
+  const mixed = "data:image/png;base64,CCCC";
+  const sibA = "data:image/png;base64,DDDD";
+  const sibB = "data:image/png;base64,EEEE";
+  const compactBlock = "data:image/png;base64,FFFF";
+  const tableImg = "data:image/png;base64,GGGG";
+
+  const markdown = [
+    `![hero](${lone})`,
+    "",
+    `[![linked](${linkedLone})](https://example.com)`,
+    "",
+    `See ![badge](${mixed}) in line.`,
+    "",
+    `![left](${sibA}) ![right](${sibB})`,
+    "",
+    `![tiny](${compactBlock})`,
+    "",
+    "| Col |",
+    "| --- |",
+    `| ![cell](${tableImg}) |`,
+  ].join("\n");
+
+  const doc = TextView.parse(markdown);
+  const layouts = classifyDocumentImageLayouts(doc);
+
+  expect(resolveTimelineImagePresentation({ src: lone }, layouts)).toBe("block");
+  expect(resolveTimelineImagePresentation({ src: linkedLone }, layouts)).toBe("block");
+  expect(resolveTimelineImagePresentation({ src: mixed }, layouts)).toBe("inline");
+  expect(resolveTimelineImagePresentation({ src: sibA }, layouts)).toBe("inline");
+  expect(resolveTimelineImagePresentation({ src: sibB }, layouts)).toBe("inline");
+  expect(resolveTimelineImagePresentation({ src: tableImg }, layouts)).toBe("inline");
+  expect(
+    resolveTimelineImagePresentation({ src: compactBlock, width: 64, height: 24 }, layouts),
+  ).toBe("inline");
+  expect(
+    resolveTimelineImagePresentation({ src: compactBlock, width: 300, height: 180 }, layouts),
+  ).toBe("block");
 });
 
 test("extractPlainTextFromRichDoc reads paragraphs and hardBreaks cleanly", () => {

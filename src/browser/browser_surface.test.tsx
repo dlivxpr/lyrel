@@ -275,3 +275,41 @@ test("Web (web 1280x800): honest fallback card offering openUrl with no fake pro
     textOf(webApp, "id:browser-opened-urls").includes("https://example.com/app"),
   );
 });
+
+test("Desktop (windows 1280x800): URL address bar preserves uncommitted draft across sibling field updates and syncs on external nav or tab switch", async () => {
+  const app = await open("./BrowserTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [BROWSER_FIXTURE_MODE_KEY]: "desktop_remote" },
+  });
+
+  await app.waitFor("id:browser-url-input");
+  expect(app.value("id:browser-url-input")).toBe("https://example.com/app");
+
+  await app.clear("id:browser-url-input");
+  await app.type("id:browser-url-input", "https://draft.example/editing");
+  expect(app.value("id:browser-url-input")).toBe("https://draft.example/editing");
+
+  // Sibling field updates (loading, canGoBack, canGoForward, error) must not reset or re-push the draft,
+  // including while IME composition is active.
+  await app.compose("id:browser-url-input", "zhongwen");
+  await app.press("id:browser-fixture-sibling-update");
+  await app.waitFor("id:browser-url-loading");
+  expect(app.value("id:browser-url-input")).toBe("https://draft.example/editing");
+  await app.compose("id:browser-url-input", "");
+
+  // External navigation updates URL bar to the new URL.
+  await app.press("id:browser-fixture-external-nav");
+  await app.waitUntil(() => app.value("id:browser-url-input") === "https://navigated.example/docs");
+
+  // Switching tabId syncs URL bar to the new tab's URL (and back).
+  await app.press("id:browser-fixture-switch-tab");
+  await app.waitUntil(() => app.value("id:browser-url-input") === "https://second-tab.example/");
+  await app.clear("id:browser-url-input");
+  await app.type("id:browser-url-input", "https://tab2.example/draft");
+  await app.press("id:browser-fixture-switch-tab");
+  await app.waitUntil(() => app.value("id:browser-url-input") === "https://navigated.example/docs");
+  await app.press("id:browser-fixture-switch-tab");
+  await app.waitUntil(() => app.value("id:browser-url-input") === "https://tab2.example/draft");
+});

@@ -55,6 +55,8 @@ export interface ContextMenuProps {
   popupClass?: string | null;
   /** Target element whose right-click / long-press / Shift+F10 opens the menu. */
   trigger?: JSX.Element;
+  /** Optional pinned title/header rendered above drawn menu items (not used by system `items`). */
+  header?: JSX.Element;
   /** Drawn menu items (`MenuItem`, `MenuSeparator`, `Submenu`). */
   children?: JSX.Element;
   /** Fired when open state changes with reason. */
@@ -105,6 +107,7 @@ export function ContextMenu(props: ContextMenuProps): JSX.Element {
       title={props.title}
       preview={props.preview}
       class={props.class}
+      header={props.header}
       trigger={props.trigger}
       onOpenChange={props.onOpenChange}
       onOpen={props.onOpen}

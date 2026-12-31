@@ -1,4 +1,4 @@
-import { Text, View, type JSX } from "nsh";
+import { computed, linkedSignal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import type { WorkflowGateSummaryDto } from "lyrel-native";
 import {
@@ -89,6 +89,8 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
   const gate = () => props.gate;
   const visual = () => gateVisual(gate().status);
   const isOpen = () => gate().status === "open";
+  const externalNote = computed(() => props.note);
+  const noteDraft = linkedSignal(() => externalNote());
   const resolvedChoiceLabel = () => {
     const g = gate();
     if (!g.choice) return "";
@@ -147,11 +149,14 @@ export function WorkflowGateCard(props: WorkflowGateCardProps): JSX.Element {
                 <Input
                   testID={`workflow-gate-note-${g.id}`}
                   size="sm"
-                  value={props.note}
+                  value={noteDraft()}
                   disabled={props.pending}
                   placeholder={t("workflows.gate.notePlaceholder")}
                   accessibilityLabel={t("workflows.gate.noteLabel")}
-                  onChange={({ value }) => props.onNoteChange(value)}
+                  onChange={({ value }) => {
+                    noteDraft.set(value);
+                    props.onNoteChange(value);
+                  }}
                 />
               </Field>
 

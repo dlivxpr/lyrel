@@ -43,6 +43,9 @@ export function NotificationsFixture(): JSX.Element {
   const notice = signal<string | null>(null);
   const shownCount = signal(0);
   const lastShownBody = signal<string>("");
+  const lastShownIcon = signal<string>("");
+  const lastShownActions = signal<string>("");
+  const lastActionEvent = signal<string>("none");
   const lastBadge = signal(0);
   const trayState = signal<"off" | "on">("off");
   const pushSyncSummary = signal("none");
@@ -90,6 +93,10 @@ export function NotificationsFixture(): JSX.Element {
         if (isWeb) return false;
         shownCount.update((n) => n + 1);
         lastShownBody.set(opts.body ?? "");
+        lastShownIcon.set(typeof opts.icon === "string" ? opts.icon : opts.icon ? "asset" : "");
+        lastShownActions.set(
+          opts.actions ? opts.actions.map((a) => `${a.id}:${a.label}`).join(",") : "",
+        );
         return true;
       },
       close: async () => {},
@@ -207,6 +214,9 @@ export function NotificationsFixture(): JSX.Element {
       deepLinkGuard: guard,
     });
     activeService = service;
+    service.registerActionHandler("approve", (press) => {
+      lastActionEvent.set(`${press.action}:${press.id}`);
+    });
     service.start();
     hydrated.set(true);
   };
@@ -244,6 +254,9 @@ export function NotificationsFixture(): JSX.Element {
           <Text testID="fixture-shown" class="text-xs text-foreground">
             {() => `shown=${shownCount()};body=${lastShownBody()}`}
           </Text>
+          <Text testID="fixture-shown-meta" class="text-xs text-foreground">
+            {() => `icon=${lastShownIcon()};actions=${lastShownActions()};actionEvent=${lastActionEvent()}`}
+          </Text>
           <Text testID="fixture-badge" class="text-xs text-foreground">
             {() => `badge=${lastBadge()}`}
           </Text>
@@ -268,10 +281,20 @@ export function NotificationsFixture(): JSX.Element {
                 id: "agent:host_1:ag_exists",
                 title: "Build finished",
                 body: "Secret prompt text",
+                icon: "asset:/notify.png",
+                actions: [{ id: "approve", label: "Approve secret" }],
               })
             }
           >
             Emit local
+          </Button>
+          <Button
+            testID="fixture-press-action-btn"
+            variant="outline"
+            size="sm"
+            onPress={() => activeService?.handleNotificationPress("agent:host_1:ag_exists", "approve")}
+          >
+            Press action
           </Button>
           <Button
             testID="fixture-set-badge-btn"

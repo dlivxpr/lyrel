@@ -58,18 +58,26 @@ import { AttachmentLightbox } from "./AttachmentLightbox";
 import { TurnFooterBar } from "./TimelineCards";
 import {
   buildTimelineDisplayEntries,
+  classifyDocumentImageLayouts,
   formatWorkspaceLinkTarget,
   getBottomAnchorState,
   isSafeInlineImageUrl,
   parseWorkspaceLink,
   preserveScrollAnchor,
+  resolveTimelineImagePresentation,
   stabilizeDisplayEntries,
   summarizeToolCall,
   type BottomAnchorState,
   type ParsedTimelineLink,
   type TimelineDisplayEntry,
+  type TimelineImagePresentation,
   type TurnSummary,
 } from "./timeline_utils";
+
+const INLINE_IMAGE_FALLBACK_WIDTH = 96;
+const INLINE_IMAGE_FALLBACK_HEIGHT = 32;
+const BLOCK_IMAGE_FALLBACK_WIDTH = 320;
+const BLOCK_IMAGE_FALLBACK_HEIGHT = 180;
 
 function toolKindDisplayLabel(kind: string): string {
   if (kind === "read") return t("timelineDeep.toolKindRead");
@@ -345,7 +353,26 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     props.onLinkEvent?.(parsed);
   };
 
-  const renderSafeImage = (value: TextViewImage, _ctx: TextViewImageContext): JSX.Element => {
+  const createImageLayoutLookup = (getMarkdown: () => string) => {
+    let cachedMarkdown: string | null = null;
+    let cachedLayouts: Map<string, TimelineImagePresentation> | null = null;
+    return (value: TextViewImage): TimelineImagePresentation => {
+      const md = getMarkdown();
+      if (md !== cachedMarkdown) {
+        cachedMarkdown = md;
+        cachedLayouts = md.includes("![")
+          ? classifyDocumentImageLayouts(TextView.parse(md))
+          : null;
+      }
+      return resolveTimelineImagePresentation(value, cachedLayouts);
+    };
+  };
+
+  const renderSafeImage = (
+    value: TextViewImage,
+    _ctx: TextViewImageContext,
+    presentation: TimelineImagePresentation = "block",
+  ): JSX.Element => {
     if (!isSafeInlineImageUrl(value.src)) {
       return (
         <View
@@ -360,17 +387,54 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
     }
 
     const imageErrored = () => Boolean(erroredInlineImageBySrc()[value.src]);
+    const label = value.alt
+      ? `${t("timeline.imagePreviewTitle")}: ${value.alt}`
+      : t("timeline.imagePreviewTitle");
+
+    if (presentation === "inline") {
+      return (
+        <Button
+          testID={`timeline-image-preview-trigger-${value.alt ?? "img"}`}
+          variant="ghost"
+          size="sm"
+          accessibilityLabel={label}
+          onPress={() => openImagePreview(value)}
+          class="h-auto w-auto max-w-full rounded-sm border border-border/60 bg-surface-1 p-0.5 hover:bg-surface-2"
+        >
+          {() =>
+            imageErrored() ? (
+              <View class="flex-row items-center gap-1 rounded-sm bg-surface-0 px-1.5 py-0.5">
+                <Icon name="image" size="xs" tone="muted-foreground" />
+                <Text class="text-xs text-muted-foreground">
+                  {value.alt ?? t("message.attachments.imageLoadFailed")}
+                </Text>
+              </View>
+            ) : (
+              <Image
+                src={value.src}
+                accessibilityLabel={value.alt ?? t("timeline.imagePreviewTitle")}
+                class="max-w-full rounded-sm"
+                style={{
+                  width: value.width ?? INLINE_IMAGE_FALLBACK_WIDTH,
+                  height: value.height ?? INLINE_IMAGE_FALLBACK_HEIGHT,
+                  objectFit: "contain",
+                }}
+                onError={() =>
+                  erroredInlineImageBySrc.update((prev) => ({ ...prev, [value.src]: true }))
+                }
+              />
+            )
+          }
+        </Button>
+      );
+    }
 
     return (
       <Button
         testID={`timeline-image-preview-trigger-${value.alt ?? "img"}`}
         variant="ghost"
         size="sm"
-        accessibilityLabel={
-          value.alt
-            ? `${t("timeline.imagePreviewTitle")}: ${value.alt}`
-            : t("timeline.imagePreviewTitle")
-        }
+        accessibilityLabel={label}
         onPress={() => openImagePreview(value)}
         class="h-auto w-full max-w-[420px] justify-start overflow-hidden rounded-lg border border-border bg-surface-1 p-1.5 hover:bg-surface-2"
       >
@@ -386,11 +450,10 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             <Image
               src={value.src}
               accessibilityLabel={value.alt ?? t("timeline.imagePreviewTitle")}
-              class="w-full rounded-md"
+              class="w-full max-w-full rounded-md"
               style={{
-                width: 320,
-                height: 180,
-                maxWidth: "100%",
+                width: value.width ?? BLOCK_IMAGE_FALLBACK_WIDTH,
+                height: value.height ?? BLOCK_IMAGE_FALLBACK_HEIGHT,
                 objectFit: "contain",
               }}
               onError={() =>
@@ -722,6 +785,7 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
               const fs = findState();
               return fs.activeItemId === e.id ? fs.activeLocalIdx : null;
             };
+            const resolveImageLayout = createImageLayoutLookup(getMarkdown);
             return (
               <View class="items-start gap-1 py-1">
                 <View class="w-full">
@@ -752,7 +816,9 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     searchMatches={getMatches()}
                     currentSearchMatch={getCurrentMatch()}
                     codeBlockActions={[{ id: "copy", label: t("timeline.copyCode") }]}
-                    renderImage={renderSafeImage}
+                    renderImage={(value, ctx) =>
+                      renderSafeImage(value, ctx, resolveImageLayout(value))
+                    }
                     renderCodeBlock={
                       props.renderCodeBlock || hasAnyPluginCodeBlockRenderer()
                         ? (value) => (
@@ -1277,10 +1343,11 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
             const fs = findState();
             const itemMatches = fs.byItem[entry.id];
             const localCurrent = fs.activeItemId === entry.id ? fs.activeLocalIdx : null;
+            const resolveImageLayout = createImageLayoutLookup(() => markdown);
             return (
               <View class="items-start gap-1 py-1">
                 <View class="w-full">
-                  {/* Note (NSH 0.11.0): `selectable` is per-block, not cross-block.
+                  {/* Note (NSH 0.12.0): `selectable` is per-block, not cross-block.
                       `searchMatches` skips code blocks, formulas, and images. */}
                   <TextView
                     testID={`timeline-markdown-${entry.id}`}
@@ -1309,7 +1376,9 @@ export function AgentTimeline(props: AgentTimelineProps): JSX.Element {
                     searchMatches={itemMatches && itemMatches.length > 0 ? itemMatches : undefined}
                     currentSearchMatch={localCurrent}
                     codeBlockActions={[{ id: "copy", label: t("timeline.copyCode") }]}
-                    renderImage={renderSafeImage}
+                    renderImage={(value, ctx) =>
+                      renderSafeImage(value, ctx, resolveImageLayout(value))
+                    }
                     renderCodeBlock={
                       props.renderCodeBlock || hasAnyPluginCodeBlockRenderer()
                         ? (value) => (

@@ -30,6 +30,10 @@ import type {
   PluginUpdateProposalDto,
 } from "lyrel-native";
 import { hostsMirror } from "../../components/directory_state";
+import {
+  listManagedExtensionStatuses,
+  type ManagedExtensionStatus,
+} from "../extensions_runtime";
 import { DeclarativeSchemaForm, type DeclarativePluginSchema } from "../html_frame";
 import {
   AdaptiveModalSheet,
@@ -86,8 +90,28 @@ export interface PluginsSettingsSectionProps {
   ) => void | Promise<void>;
   /** Initial tab (`"manage"` | `"directory"`). Defaults to `"manage"`. */
   initialTab?: "manage" | "directory";
+  /** Optional override for tracked Layer 1 client extension statuses (defaults to `listManagedExtensionStatuses()`). */
+  clientExtensions?: readonly ManagedExtensionStatus[];
+  /** Optional platform OS override for testing Web build-time read-only behavior (defaults to `platform.os`). */
+  platformOs?: string;
   /** Optional stable test identifier prefix. */
   testID?: string;
+}
+
+function clientExtensionStateMeta(state: ManagedExtensionStatus["state"]): {
+  tone: StatusPillTone;
+  label: string;
+} {
+  switch (state) {
+    case "running":
+      return { tone: "success", label: t("plugins.settings.stateRunning") };
+    case "trial":
+      return { tone: "info", label: t("plugins.clientExtensions.stateTrial") };
+    case "incompatible":
+      return { tone: "warning", label: t("plugins.settings.stateIncompatible") };
+    case "failed":
+      return { tone: "destructive", label: t("plugins.settings.stateFailed") };
+  }
 }
 
 function pluginStateMeta(state: string): { tone: StatusPillTone; label: string } {
@@ -181,6 +205,8 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
   const hasSource = () => Boolean(props.client || activeHost());
 
   const isMobile = () => !platform.desktop;
+  const isWebPlatform = () => (props.platformOs ?? platform.os) === "web";
+  const bundledExtensions = () => props.clientExtensions ?? listManagedExtensionStatuses();
   const minTouch = () => (isMobile() ? currentDensity().minTouchTarget : undefined);
   const btnSize = () => (isMobile() ? "md" : "sm");
   const testBase = () => props.testID ?? "plugins-settings";
@@ -774,6 +800,92 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
     }
   };
 
+  const renderClientExtensionsSection = (): JSX.Element => (
+    <View testID={`${testBase()}-client-extensions`} class="gap-2.5">
+      <View class="flex-row flex-wrap items-center justify-between gap-2">
+        <Text role="header" class="text-xs font-semibold text-foreground">
+          {t("plugins.clientExtensions.heading")}
+        </Text>
+        {() =>
+          isWebPlatform() ? (
+            <Badge
+              testID={`${testBase()}-client-extensions-readonly-badge`}
+              variant="info"
+              size="sm"
+            >
+              {t("plugins.clientExtensions.buildTimeManagedBadge")}
+            </Badge>
+          ) : null
+        }
+      </View>
+
+      {() =>
+        isWebPlatform() ? (
+          <Alert
+            testID={`${testBase()}-client-extensions-web-notice`}
+            variant="info"
+            title={t("plugins.clientExtensions.webNoticeTitle")}
+          >
+            {t("plugins.clientExtensions.webNoticeDesc")}
+          </Alert>
+        ) : null
+      }
+
+      {() =>
+        bundledExtensions().length === 0 ? (
+          <Text
+            testID={`${testBase()}-client-extensions-empty`}
+            class="text-xs text-muted-foreground"
+          >
+            {t("plugins.clientExtensions.empty")}
+          </Text>
+        ) : null
+      }
+
+      <Each of={bundledExtensions()} key={(ext) => ext.id}>
+        {(ext) => {
+          const meta = () => clientExtensionStateMeta(ext().state);
+          return (
+            <Surface
+              testID={`${testBase()}-client-extension-row-${ext().id}`}
+              variant="card"
+              bordered
+              radius="md"
+              class="gap-1.5 p-3"
+            >
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <View class="min-w-0 flex-1 flex-row flex-wrap items-center gap-2">
+                  <Text class="text-sm font-semibold text-foreground">{ext().id}</Text>
+                  <Badge variant="outline" size="sm">{`v${ext().version}`}</Badge>
+                  <Badge variant="outline" size="sm">{`API ${ext().api}`}</Badge>
+                  <StatusPill size="sm" tone={meta().tone} dot>{meta().label}</StatusPill>
+                  {() =>
+                    isWebPlatform() ? (
+                      <Badge variant="secondary" size="sm">
+                        {t("plugins.clientExtensions.readOnlyBadge")}
+                      </Badge>
+                    ) : null
+                  }
+                </View>
+              </View>
+              {() =>
+                ext().errorMessage ? (
+                  <StatusPill
+                    size="sm"
+                    tone={ext().state === "incompatible" ? "warning" : "destructive"}
+                    dot
+                  >
+                    {ext().errorMessage}
+                  </StatusPill>
+                ) : null
+              }
+            </Surface>
+          );
+        }}
+      </Each>
+    </View>
+  );
+
   const renderUpdateProposalsBody = (): JSX.Element => (
     <View testID={`${testBase()}-update-dialog-body`} class="gap-3 p-4">
       <View class="gap-1">
@@ -892,12 +1004,16 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
       {() => {
         if (!hasSource()) {
           return (
-            <Empty
-              testID={`${testBase()}-no-host`}
-              icon="globe"
-              title={t("plugins.settings.noHostTitle")}
-              description={t("plugins.settings.noHostDesc")}
-            />
+            <View class="gap-4">
+              <Empty
+                testID={`${testBase()}-no-host`}
+                icon="globe"
+                title={t("plugins.settings.noHostTitle")}
+                description={t("plugins.settings.noHostDesc")}
+              />
+              <Separator />
+              {renderClientExtensionsSection()}
+            </View>
           );
         }
 
@@ -1477,6 +1593,10 @@ export function PluginsSettingsSection(props: PluginsSettingsSectionProps): JSX.
                 ));
               }}
             </View>
+
+            <Separator />
+
+            {renderClientExtensionsSection()}
           </View>
         );
       }}

@@ -360,3 +360,73 @@ test("Sidebar Display Preferences popover and 2-Column Settings (Appearance 9 Th
   await app.press("id:settings-back-btn");
   await app.waitFor("id:sidebar-panel");
 });
+
+test("WindowDragBar delegates desktop safe insets to native TitleBar without double-padding JS titleBar()", async () => {
+  const app = await open("../../App.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    storage: ticket05Storage,
+    modules: {
+      "nsh/desktop": {
+        titleBar: { height: 28, left: 78, right: 0 },
+      },
+    },
+  });
+
+  await app.waitFor("id:sidebar-top-bar");
+  const bar = app.layout("id:sidebar-top-bar");
+  const toggleBtn = app.layout("id:sidebar-toggle-btn");
+  expect(bar).not.toBeNull();
+  expect(toggleBtn).not.toBeNull();
+  expect(bar!.height).toBe(36);
+  // Desktop WindowDragBar must NOT manually apply JS titleBar().left (78pt) on top of
+  // native BaseTitleBar inset_padding — only its app padding (minPaddingLeft: 16pt) applies here.
+  expect(toggleBtn!.x).toBe(16);
+
+  // Collapsing the sidebar keeps the right pane header bar at the exact 36pt baseline.
+  await app.keyboard.press("mod+b");
+  await app.waitFor("id:collapsed-toggle-sidebar-btn");
+  const collapsedBtn = app.layout("id:collapsed-toggle-sidebar-btn");
+  expect(collapsedBtn).not.toBeNull();
+  expect(collapsedBtn!.x).toBe(16);
+});
+
+test("Desktop application menu registers synchronously on mount and updates reactively on locale change", async () => {
+  const appMenuLabels: string[][] = [];
+  const app = await open("../../App.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: ticket05Storage,
+    locale: "en-US",
+    modules: {
+      "nsh/desktop": {
+        "Menu.setApplicationMenu": (items: unknown) => {
+          if (Array.isArray(items)) {
+            appMenuLabels.push(
+              items.map((item) => String((item as { label?: string } | null)?.label ?? "")),
+            );
+          }
+        },
+      },
+    },
+  });
+
+  await app.waitFor("id:app-shell-root");
+  // Initial menu must be registered once with File / Edit / View / Window / Help.
+  await app.waitUntil(() => appMenuLabels.length >= 1);
+  expect(appMenuLabels[0]).toContain("File");
+  expect(appMenuLabels[0]).toContain("Edit");
+  expect(appMenuLabels[0]).toContain("View");
+  expect(appMenuLabels[0]).toContain("Window");
+  const initialCount = appMenuLabels.length;
+
+  // Switching locale via Command Center updates the application menu reactively.
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-center-tabs-actions");
+  await app.press("id:command-center-tabs-actions");
+  await app.press("Language");
+  await app.waitUntil(() => appMenuLabels.length > initialCount);
+  expect(appMenuLabels[appMenuLabels.length - 1]).not.toEqual(appMenuLabels[0]);
+});

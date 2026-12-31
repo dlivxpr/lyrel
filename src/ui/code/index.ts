@@ -32,6 +32,7 @@ export {
   type EditorBlock,
   type EditorBlockPlacement,
   type EditorBounds,
+  type EditorChange,
   type EditorClasses,
   type EditorCodeActionRequest,
   type EditorCommand,

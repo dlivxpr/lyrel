@@ -44,6 +44,7 @@ export {
   getAppNotificationService,
   setAppNotificationService,
   type LocalNotificationInput,
+  type NotificationActionHandler,
   type NotificationPlatformHint,
   type NotificationsAdapter,
   type NotificationService,

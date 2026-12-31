@@ -93,6 +93,8 @@ export interface ComboboxProps {
   prefix?: JSX.Element;
   /** Content after the trigger button. */
   suffix?: JSX.Element;
+  /** Optional pinned title/header rendered above list rows in popup/sheet. */
+  header?: JSX.Element;
   /** Content rendered below the list rows. */
   footer?: JSX.Element;
   /** Custom empty-state content when no items match. */
@@ -219,6 +221,7 @@ export function Combobox(props: ComboboxProps): JSX.Element {
       listClass={POPUP_LIST_CLASS}
       itemClass={POPUP_ITEM_CLASS}
       groupClass={POPUP_GROUP_CLASS}
+      header={props.header}
       footerClass="border-t border-border px-2.5 py-1.5"
       footer={props.footer}
       empty={

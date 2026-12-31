@@ -1,4 +1,4 @@
-import { Clipboard, computed, effect, Scroll, signal, Text, View, type JSX } from "nsh";
+import { Clipboard, computed, effect, linkedSignal, Scroll, signal, Text, View, type JSX } from "nsh";
 import { t } from "nsh/i18n";
 import { HostRuntime, type FileDownloadTokenDto, type FsEntryDto } from "lyrel-native";
 import {
@@ -265,6 +265,7 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
   const filterQuery = computed(
     () => getExplorerTreeState(props.workspaceId).filterQuery,
   );
+  const filterDraft = linkedSignal(() => filterQuery());
   const sortMode = computed(
     () => getExplorerTreeState(props.workspaceId).sortMode,
   );
@@ -1112,20 +1113,26 @@ export function ExplorerSidebar(props: ExplorerSidebarProps): JSX.Element {
           testID={`${rootId()}-filter-input`}
           class="min-w-0 flex-1"
           size={btnSize()}
-          value={treeState().filterQuery}
+          value={filterDraft()}
           placeholder={t("explorer.searchPlaceholder")}
           accessibilityLabel={t("explorer.searchLabel")}
-          onChange={({ value }) => setExplorerFilterQuery(props.workspaceId, value)}
+          onChange={({ value }) => {
+            filterDraft.set(value);
+            setExplorerFilterQuery(props.workspaceId, value);
+          }}
         />
         {() =>
-          treeState().filterQuery.length > 0 ? (
+          filterDraft().length > 0 ? (
             <IconButton
               testID={`${rootId()}-filter-clear-btn`}
               icon="x"
               size={btnSize()}
               variant="ghost"
               accessibilityLabel={t("explorer.clearSearch")}
-              onPress={() => setExplorerFilterQuery(props.workspaceId, "")}
+              onPress={() => {
+                filterDraft.set("");
+                setExplorerFilterQuery(props.workspaceId, "");
+              }}
             />
           ) : null
         }

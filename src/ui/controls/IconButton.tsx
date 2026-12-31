@@ -1,4 +1,4 @@
-import { View, type Edges, type JSX } from "nsh";
+import { type Edges, type JSX } from "nsh";
 import { Icon, type IconName, type IconSize } from "../icons";
 import { Button, resolveButtonIconTone, type ButtonVariant } from "./Button";
 import { controlHeight, type ControlSize } from "./styles";
@@ -53,36 +53,32 @@ export function IconButton(props: IconButtonProps): JSX.Element {
   const dim = () => controlHeight(size());
 
   return (
-    <View
-      class={`shrink-0 ${props.class ?? ""}`}
-      style={{ width: dim(), height: dim() }}
+    <Button
+      testID={props.testID}
+      variant={variant()}
+      size={size()}
+      disabled={props.disabled}
+      selected={props.selected}
+      loading={props.loading}
+      expanded={props.expanded}
+      hasPopup={props.hasPopup}
+      reducedMotion={props.reducedMotion}
+      accessibilityLabel={props.accessibilityLabel}
+      accessibilityHint={props.accessibilityHint}
+      hitSlop={props.hitSlop}
+      onPress={props.onPress}
+      class={`shrink-0 rounded-full px-0 ${props.class ?? ""}`}
+      style={{ width: dim(), height: dim(), minWidth: dim(), minHeight: dim() }}
     >
-      <Button
-        testID={props.testID}
-        variant={variant()}
-        size={size()}
-        disabled={props.disabled}
-        selected={props.selected}
-        loading={props.loading}
-        expanded={props.expanded}
-        hasPopup={props.hasPopup}
-        reducedMotion={props.reducedMotion}
-        accessibilityLabel={props.accessibilityLabel}
-        accessibilityHint={props.accessibilityHint}
-        hitSlop={props.hitSlop}
-        onPress={props.onPress}
-        class="h-full w-full rounded-full px-0"
-      >
-        {() =>
-          props.loading ? null : (
-            <Icon
-              name={props.icon}
-              size={resolveIconSize(size())}
-              tone={resolveButtonIconTone(variant(), Boolean(props.selected))}
-            />
-          )
-        }
-      </Button>
-    </View>
+      {() =>
+        props.loading ? null : (
+          <Icon
+            name={props.icon}
+            size={resolveIconSize(size())}
+            tone={resolveButtonIconTone(variant(), Boolean(props.selected))}
+          />
+        )
+      }
+    </Button>
   );
 }

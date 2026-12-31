@@ -53,7 +53,7 @@ Builds:
       - # Verify the placeholder app id has been replaced prior to release tagging.
       - "! grep -q 'com.example.lyrel' nsh.json"
     build:
-      - # Pin NSH CLI and Rust toolchain matching `ext/lyrel-native/Cargo.toml` (0.11.1).
+      - # Pin NSH CLI and Rust toolchain matching `ext/lyrel-native/Cargo.toml` (0.12.0).
       - # Example build command once Android SDK, NDK, and `nsh` are installed:
       - nsh package --target android --format apk --id io.github.dlivxpr.lyrel --app-version $$VERSION$$ --build $$VERCODE$$ --abi arm64-v8a
     # Note: Verify the exact output path inside `.nsh/out/` for the pinned NSH version

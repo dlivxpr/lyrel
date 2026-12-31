@@ -61,6 +61,8 @@ export interface MenuProps {
   popupClass?: string | null;
   /** Element that opens the menu when pressed. */
   trigger?: JSX.Element;
+  /** Optional pinned title/header rendered above menu items in popup and sheet presentations. */
+  header?: JSX.Element;
   /** Menu items (`MenuItem`, `MenuSeparator`, `Submenu`). */
   children?: JSX.Element;
   /** Fired when open state changes with reason. */
@@ -105,6 +107,7 @@ export function Menu(props: MenuProps): JSX.Element {
       popupWindows={props.popupWindows}
       backdropClass={POPUP_BACKDROP_CLASS}
       class={props.class}
+      header={props.header}
       trigger={props.trigger}
       onOpenChange={props.onOpenChange}
       onOpen={props.onOpen}

@@ -167,12 +167,29 @@ test("Desktop windows 1280x800 E2E: Explorer Files tree keyboard nav, filter, pr
     await app.press("id:fixture-explorer-tab-files");
     await app.waitFor("id:fixture-explorer-file-row-README.md");
 
-    // Filter preserves ancestor folder `src` for `beta.rs`.
+    // Filter preserves ancestor folder `src` for `beta.rs`, and keeps draft & IME composition
+    // intact across tree expand/collapse, sort, show-hidden, and background refresh.
     await app.type("id:fixture-explorer-filter-input", "beta");
     await app.waitFor("id:fixture-explorer-file-row-src/beta.rs");
     await app.waitUntil(() => !app.shows("id:fixture-explorer-file-row-README.md"));
+    await app.compose("id:fixture-explorer-filter-input", "zu");
+    await app.press("id:fixture-explorer-show-hidden-toggle");
+    await app.press("id:fixture-explorer-refresh-btn");
+    await app.waitFor("id:fixture-explorer-file-row-src/beta.rs");
+    expect(app.value("id:fixture-explorer-filter-input")).toBe("beta");
+    await app.compose("id:fixture-explorer-filter-input", "");
+    await app.press("id:fixture-explorer-show-hidden-toggle");
+    expect(app.value("id:fixture-explorer-filter-input")).toBe("beta");
+
+    // Switching to WS-B clears the visible filter draft to WS-B's empty query; switching back restores WS-A's.
+    await app.press("id:fixture-switch-wsb");
+    await app.waitUntil(() => app.value("id:fixture-explorer-filter-input") === "");
+    await app.press("id:fixture-switch-wsa");
+    await app.waitUntil(() => app.value("id:fixture-explorer-filter-input") === "beta");
+
     await app.press("id:fixture-explorer-filter-clear-btn");
     await app.waitFor("id:fixture-explorer-file-row-README.md");
+    expect(app.value("id:fixture-explorer-filter-input")).toBe("");
 
     // Single press opens preview tab (`pinned: false`); double press / Enter pins (`pinned: true`).
     await app.press("id:fixture-explorer-file-row-README.md");

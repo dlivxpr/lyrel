@@ -624,7 +624,7 @@ export function AddProjectDialog(props: AddProjectDialogProps): JSX.Element {
             );
           }
           return (
-            <View class="gap-3">
+            <View class="min-h-0 flex-1 gap-3">
               <Field
                 label={t("composerDeep.addProjectPathLabel")}
                 error={errorMsg() ?? undefined}

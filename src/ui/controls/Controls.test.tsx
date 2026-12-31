@@ -267,11 +267,9 @@ test("Select and Combobox support desktop popover, filtering, multi-select, and 
   await app.waitUntil(() => app.texts().some((t) => t.includes("Tags:  | Confirmed: rust,tsx")));
 });
 
-test("ShortcutInput records keystrokes, clears with Backspace, and cancels with Escape on desktop Linux headless", async () => {
-  // NSH 0.11.0 headless delivers raw KeyDown events only on platform: "linux"
-  // (nsh-testing/src/headless/keyboard.rs delivers_raw_input).
+test("ShortcutInput records keystrokes, clears with Backspace, and cancels with Escape on desktop", async () => {
   const app = await open("./ControlsFixture.tsx", {
-    platform: "linux",
+    platform: "windows",
     width: 1280,
     height: 800,
     colorScheme: "light",
@@ -368,4 +366,74 @@ test("SettingsSwitch, SettingsSelect, and SettingsInput preserve reactive getter
   expect(app.enabled("id:settings-sw-reactive")).toBe(false);
   expect(app.enabled("id:settings-sel-reactive")).toBe(false);
   expect(app.enabled("id:settings-inp-reactive")).toBe(false);
+});
+
+test("Select and Combobox render header on desktop popup and mobile sheet while keeping keyboard focus on list items", async () => {
+  const desktop = await open("./ControlsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await desktop.scroll("id:controls-scroll", 400);
+  await desktop.waitFor("Model: none | Events:  | Tags: rust | Confirmed:  | Shortcut: ctrl+k");
+
+  // Select desktop popup renders header and keyboard ArrowDown + Enter picks first item.
+  await desktop.press("label:Model");
+  await desktop.waitFor("id:select-model-header");
+  expect(desktop.texts()).toContain("Select Model");
+  await desktop.keyboard.press("down");
+  await desktop.keyboard.press("enter");
+  await desktop.waitUntil(() => desktop.texts().some((t) => t.includes("Model: claude-sonnet")));
+
+  // Combobox desktop popup renders header and keeps typing/keyboard on input and list items.
+  await desktop.type("id:combo-tags-input", "web");
+  await desktop.waitFor("id:combo-tags-header");
+  expect(desktop.texts()).toContain("Select Tags");
+  await desktop.waitFor("WebAssembly");
+  await desktop.keyboard.press("down");
+  await desktop.keyboard.press("enter");
+  await desktop.waitUntil(() => desktop.texts().some((t) => t.includes("Tags: rust,wasm")));
+  desktop.dispose();
+
+  // Mobile sheet presentation renders Select header above list rows.
+  const mobile = await open("./ControlsFixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    colorScheme: "dark",
+  });
+  await mobile.scroll("id:controls-scroll", 600);
+  await mobile.waitFor("label:Model");
+  await mobile.press("label:Model");
+  await mobile.waitFor("id:select-model-header");
+  expect(mobile.texts()).toContain("Select Model");
+  await mobile.press("Claude Sonnet");
+  await mobile.waitUntil(() => mobile.texts().some((t) => t.includes("Model: claude-sonnet")));
+
+  // Mobile sheet presentation renders Combobox header above list rows.
+  await mobile.press("id:combo-tags-input");
+  await mobile.waitFor("id:combo-tags-header");
+  expect(mobile.texts()).toContain("Select Tags");
+  await mobile.press("WebAssembly");
+  await mobile.waitUntil(() => mobile.texts().some((t) => t.includes("Tags: rust,wasm")));
+  mobile.dispose();
+});
+
+test("Input and Textarea accept spellCheck and ascii-capable keyboardType cleanly", async () => {
+  const app = await open("./ControlsFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await app.type("id:input-ascii", "lyrel_agent_01");
+  await app.waitFor("id:input-ascii");
+  expect(app.accessibility("id:input-ascii")?.label).toBe("ASCII identifier");
+
+  await app.type("id:textarea-notes", "ascii_notes");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("Notes: ascii_notes")));
+  app.dispose();
 });

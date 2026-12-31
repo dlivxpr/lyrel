@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-Lyrel 是基于 [NSH](https://nsh.dev)（`0.11.1`）与纯 Rust（edition `2024`、Cargo `resolver = "3"`）重构的跨平台 Agentic Development Environment（ADE）。项目将统一的 TSX + Rust `nshm` 客户端（桌面端、移动端与自托管 `web`）与单一纯 Rust 多角色后端二进制（`lyrel`）配对协同。
+Lyrel 是基于 [NSH](https://nsh.dev)（`0.12.0`）与纯 Rust（edition `2024`、Cargo `resolver = "3"`）重构的跨平台 Agentic Development Environment（ADE）。项目将统一的 TSX + Rust `nshm` 客户端（桌面端、移动端与自托管 `web`）与单一纯 Rust 多角色后端二进制（`lyrel`）配对协同。
 
 > **发布元数据与自动更新：** `nsh.json` 已采用正式 Application ID `io.github.dlivxpr.lyrel` 与统一版本号 `0.1.0`（与 Cargo workspace 及 `ext/lyrel-native` 一致）。发布包采用零成本无 OS 代码签名证书方案，并通过托管于 GitHub Releases（`dlivxpr/lyrel`）的 Ed25519 签名 `nsh/updater` 清单（`latest.json` + `latest.json.sig`）提供应用内自动更新。详见 [打包与发布指南](docs/release/packaging-and-release.md)。
 
@@ -21,7 +21,7 @@ crates/
 ├── lyrel-daemon/       Supervisor/Worker Daemon、SQLite、HTTP/WS 服务、通知、诊断、内嵌 Web
 └── lyrel-cli/          单一多角色 `lyrel` 二进制（CLI、Daemon、Terminal worker、Speech worker、Hooks）
 docs/
-├── adr/                架构决策记录（ADR-0001 至 ADR-0005）
+├── adr/                架构决策记录（ADR-0001 至 ADR-0007）
 └── release/            打包、Sidecar、符号表归档、F-Droid 模板与 Release Notes 模板
 Dockerfile              多阶段 Debian slim 镜像（零 Node.js、非 root `lyrel`、端口 `6789`、`/home/lyrel`）
 nsh.json                应用元数据、`singleInstance`、URL scheme、最小 `capabilities` 白名单
@@ -36,12 +36,13 @@ nsh.json                应用元数据、`singleInstance`、URL scheme、最小
   - 按 **Host** 独立存储 CLI Ed25519 密钥于 `$LYREL_HOME/client-keypair.json.hosts/`（`0600` 原子写），并由 **Daemon** 文件传输路由硬拒绝暴露。
 - **跨端通知与冷启动深链：**
   - **Daemon** 落地 `computeNotificationPlan`（`PRESENCE_THRESHOLD_MS = 180_000`），支持 Focus 抑制、单在线客户端应用内投递、无在线远端推送、未读 `finished` 去重、`hidePreviews` 服务端脱敏、插件通知过滤与失效 Token 自动吊销。
-  - Desktop 支持本地系统通知、角标与可选系统 `Tray`；Mobile 通过 `PushBridge` 接入 APNs/FCM（无闭源 FCM 的构建变体如 F-Droid 明确上报 `fcmDisabled` 并优雅降级为长连接本地通知），冷启动点击通知等待 **Directory** 就绪后再路由；Web 在线时降级为浏览器本地通知。
+  - Desktop 支持本地系统通知（含 `actions` 与 `icon` 支持及 `hidePreviews` 隐私脱敏）、角标与可选系统 `Tray`；Mobile 通过 `PushBridge` 接入 APNs/FCM（无闭源 FCM 的构建变体如 F-Droid 明确上报 `fcmDisabled` 并优雅降级为长连接本地通知），冷启动点击通知等待 **Directory** 就绪后再路由；Web 在线时降级为浏览器本地通知。
 - **Onboarding、诊断、About 与更新器：**
   - 可跳过的首次引导向导（本机 Provider CLI 探测、托管 **Daemon** 启停、可选 **Relay** 配对）。
   - 集中式外部协议策略校验 `lyrel://` 与白名单 `paseo://` 配对链接，并配合桌面端 `singleInstance` `<dir>` 路由。
   - 双层自动脱敏诊断中心（结构/文件级凭据剔除 + 正则二次擦除）。
-  - About 页面内嵌 Changelog 并接入桌面端 `nsh/updater`，协同 `DesktopDaemon` 执行 sidecar 版本一致性校验。
+  - About 页面内嵌 Changelog、`stable`/`beta` 更新通道切换、跨平台签名 TSX 热更新包（OTA，`restartToPackage`），并接入桌面端 `nsh/updater`，协同 `DesktopDaemon` 执行 sidecar 版本一致性校验。
+  - 桌面端通过 `nsh.json` 平台 `assets` 原生将同版本 `lyrel` sidecar 打包进安装包与更新归档（**ADR-0007**）；自托管 Web 构建将随站点打包的签名 `nsh/extensions` 客户端插件作为只读构建期托管扩展运行。
 - **生产级 `nsh.json` 最小能力白名单：**
   - 明确声明最小 `capabilities` 白名单并由 `nsh build` 强校验拼写；UI 针对 `ERR_ACCESS_DENIED` 提供统一可恢复引导。
 - **自托管 Web 与 Docker：**

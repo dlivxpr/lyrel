@@ -256,6 +256,14 @@ test("Desktop (windows): Usage modal renders Dialog, plots, USD <$1 precision, h
   await app.waitFor("id:usage-modal-sidebar-switch");
   expect(app.shows("text:Show Usage in sidebar")).toBe(true);
   await app.press("id:usage-modal-options-btn");
+  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
+
+  // Reopen options popover and dismiss with Escape (leaving the Usage Dialog open).
+  await app.press("id:usage-modal-options-btn");
+  await app.waitFor("id:usage-modal-display-segmented");
+  await app.keyboard.press("Escape");
+  await app.waitUntil(() => !app.shows("id:usage-modal-display-segmented"));
+  expect(app.shows("id:usage-modal-dialog")).toBe(true);
 
   // USD < $1 keeps 4 decimals ($0.0123), compact sidebar shows $14 / $1.2K.
   expect(app.shows("text:Used: $0.0123")).toBe(true);

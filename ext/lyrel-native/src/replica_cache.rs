@@ -902,19 +902,7 @@ impl ReplicaCache {
     pub fn open_default() -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let store: Box<dyn ReplicaRowStore> = if let Some(dir) = nsh_core::data_dir() {
-                let db_path = dir.join("lyrel-replica-cache.db");
-                match SqliteReplicaRowStore::open(&db_path) {
-                    Ok(sql) => Box::new(sql),
-                    Err(_) => Box::new(MemoryReplicaRowStore::new()),
-                }
-            } else {
-                match SqliteReplicaRowStore::open_in_memory() {
-                    Ok(sql) => Box::new(sql),
-                    Err(_) => Box::new(MemoryReplicaRowStore::new()),
-                }
-            };
-            Self::new(store, DEFAULT_HOST_SOFT_CAP_BYTES)
+            Self::open_for_data_dir(nsh_core::data_dir().as_deref())
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -923,6 +911,24 @@ impl ReplicaCache {
                 DEFAULT_HOST_SOFT_CAP_BYTES,
             )
         }
+    }
+
+    /// Opens a `ReplicaCache` bound to `dir`, falling back to in-memory storage when `dir` is `None`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_for_data_dir(dir: Option<&Path>) -> Self {
+        let store: Box<dyn ReplicaRowStore> = if let Some(dir) = dir {
+            let db_path = dir.join("lyrel-replica-cache.db");
+            match SqliteReplicaRowStore::open(&db_path) {
+                Ok(sql) => Box::new(sql),
+                Err(_) => Box::new(MemoryReplicaRowStore::new()),
+            }
+        } else {
+            match SqliteReplicaRowStore::open_in_memory() {
+                Ok(sql) => Box::new(sql),
+                Err(_) => Box::new(MemoryReplicaRowStore::new()),
+            }
+        };
+        Self::new(store, DEFAULT_HOST_SOFT_CAP_BYTES)
     }
 
     /// Loads one `(host_id, scope)` snapshot on demand, rejecting it if newer network state
@@ -1423,5 +1429,60 @@ mod tests {
         );
         // host_b is completely isolated.
         assert_eq!(cache.host_stats("host_b").unwrap().entity_count, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_for_data_dir_isolates_dirs_and_falls_back_to_memory() {
+        let mem = ReplicaCache::open_for_data_dir(None);
+        mem.commit_network_snapshot(
+            "host_1",
+            "projects",
+            "g1",
+            1,
+            &[("p_mem".to_owned(), json!({ "name": "mem" }))],
+            &[],
+        )
+        .unwrap();
+
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+
+        let cache_a = ReplicaCache::open_for_data_dir(Some(dir_a.path()));
+        assert_eq!(cache_a.load_scope_on_demand("host_1", "projects").unwrap(), None);
+        cache_a
+            .commit_network_snapshot(
+                "host_1",
+                "projects",
+                "g1",
+                1,
+                &[("p_a".to_owned(), json!({ "name": "alpha" }))],
+                &[],
+            )
+            .unwrap();
+        assert!(dir_a.path().join("lyrel-replica-cache.db").exists());
+        drop(cache_a);
+
+        let cache_b = ReplicaCache::open_for_data_dir(Some(dir_b.path()));
+        assert_eq!(cache_b.load_scope_on_demand("host_1", "projects").unwrap(), None);
+        cache_b
+            .commit_network_snapshot(
+                "host_1",
+                "projects",
+                "g1",
+                1,
+                &[("p_b".to_owned(), json!({ "name": "beta" }))],
+                &[],
+            )
+            .unwrap();
+
+        // Removing dir_a must not affect dir_b.
+        drop(dir_a);
+        let snap_b = cache_b
+            .load_scope_on_demand("host_1", "projects")
+            .unwrap()
+            .expect("dir_b snapshot intact");
+        assert!(snap_b.entities.contains_key("p_b"));
+        assert!(!snap_b.entities.contains_key("p_a"));
     }
 }

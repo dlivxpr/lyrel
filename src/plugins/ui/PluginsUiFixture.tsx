@@ -14,6 +14,7 @@ import { PluginsGalleryScreen } from "./PluginsGalleryScreen";
 import { PluginsSettingsSection } from "./PluginsSettingsSection";
 import type { PluginsUiClient } from "./plugin_ui_client";
 import type { DeclarativePluginSchema } from "../html_frame";
+import type { ManagedExtensionStatus } from "../extensions_runtime";
 
 const VALID_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg>';
@@ -156,6 +157,8 @@ export function PluginsUiFixture(): JSX.Element {
   const schemaActionSummary = signal("none");
   const initialTab = signal<"manage" | "directory">("manage");
   const showGallery = signal(false);
+  const platformOsOverride = signal<string | undefined>(undefined);
+  const clientExtensionsOverride = signal<readonly ManagedExtensionStatus[] | undefined>(undefined);
 
   let pluginsState: PluginSummaryDto[] = makeDefaultPlugins();
   let pluginsEnabledState = false;
@@ -294,7 +297,7 @@ export function PluginsUiFixture(): JSX.Element {
         version: "0.2.0",
         name: "Local Demo",
         description: "Local manifest preview.",
-        lyrel: ">=0.11.0",
+        lyrel: ">=0.12.0",
         server: "./bin/local-demo",
         hasClient: true,
         hasBuild: true,
@@ -402,50 +405,92 @@ export function PluginsUiFixture(): JSX.Element {
     },
   };
 
-  return (
-    <Scroll testID="plugins-ui-fixture" class="flex-1 bg-background text-foreground">
-      <View class="gap-3 p-4">
-        <Surface variant="muted" class="flex-row flex-wrap items-center gap-1.5 p-2">
-          <Button testID="fixture-mode-normal" size="sm" variant="outline" onPress={() => { logsEmpty = false; logsTruncated = true; pluginsState = makeDefaultPlugins(); mode.set("normal"); hostKey.set(`normal-${Date.now()}`); }}>Normal</Button>
-          <Button testID="fixture-mode-empty" size="sm" variant="outline" onPress={() => { mode.set("empty"); hostKey.set(`empty-${Date.now()}`); }}>Empty</Button>
-          <Button testID="fixture-mode-error" size="sm" variant="outline" onPress={() => { mode.set("error"); hostKey.set(`error-${Date.now()}`); }}>Error</Button>
-          <Button testID="fixture-mode-pd" size="sm" variant="outline" onPress={() => { mode.set("permission_denied"); hostKey.set(`pd-${Date.now()}`); }}>PermDenied</Button>
-          <Button testID="fixture-mode-loading" size="sm" variant="outline" onPress={() => { slowStaleMode = true; mode.set("loading"); hostKey.set(`slow-${Date.now()}`); }}>SlowHost</Button>
-          <Button testID="fixture-switch-fresh-host" size="sm" variant="outline" onPress={() => { mode.set("normal"); hostKey.set(`fresh-${Date.now()}`); }}>FreshHost</Button>
-          <Button testID="fixture-resolve-stale" size="sm" variant="outline" onPress={() => { resolveSlowLoad?.(); resolveSlowLoad = null; }}>ResolveStale</Button>
-          <Button testID="fixture-logs-empty" size="sm" variant="outline" onPress={() => { logsEmpty = true; logsTruncated = false; }}>LogsEmpty</Button>
-          <Button testID="fixture-locale-zh" size="sm" variant="outline" onPress={() => setLocale("zh-CN")}>ZH</Button>
-          <Button testID="fixture-locale-en" size="sm" variant="outline" onPress={() => setLocale("en")}>EN</Button>
-          <Button testID="fixture-show-gallery" size="sm" variant="outline" onPress={() => showGallery.set(!showGallery())}>Gallery</Button>
-        </Surface>
+  const toolbar = (
+    <>
+      <Surface variant="muted" class="flex-row flex-wrap items-center gap-1.5 p-2">
+        <Button testID="fixture-mode-normal" size="sm" variant="outline" onPress={() => { logsEmpty = false; logsTruncated = true; pluginsState = makeDefaultPlugins(); mode.set("normal"); hostKey.set(`normal-${Date.now()}`); }}>Normal</Button>
+        <Button testID="fixture-mode-empty" size="sm" variant="outline" onPress={() => { mode.set("empty"); hostKey.set(`empty-${Date.now()}`); }}>Empty</Button>
+        <Button testID="fixture-mode-error" size="sm" variant="outline" onPress={() => { mode.set("error"); hostKey.set(`error-${Date.now()}`); }}>Error</Button>
+        <Button testID="fixture-mode-pd" size="sm" variant="outline" onPress={() => { mode.set("permission_denied"); hostKey.set(`pd-${Date.now()}`); }}>PermDenied</Button>
+        <Button testID="fixture-mode-loading" size="sm" variant="outline" onPress={() => { slowStaleMode = true; mode.set("loading"); hostKey.set(`slow-${Date.now()}`); }}>SlowHost</Button>
+        <Button testID="fixture-switch-fresh-host" size="sm" variant="outline" onPress={() => { mode.set("normal"); hostKey.set(`fresh-${Date.now()}`); }}>FreshHost</Button>
+        <Button testID="fixture-resolve-stale" size="sm" variant="outline" onPress={() => { resolveSlowLoad?.(); resolveSlowLoad = null; }}>ResolveStale</Button>
+        <Button testID="fixture-logs-empty" size="sm" variant="outline" onPress={() => { logsEmpty = true; logsTruncated = false; }}>LogsEmpty</Button>
+        <Button testID="fixture-locale-zh" size="sm" variant="outline" onPress={() => setLocale("zh-CN")}>ZH</Button>
+        <Button testID="fixture-locale-en" size="sm" variant="outline" onPress={() => setLocale("en")}>EN</Button>
+        <Button testID="fixture-show-gallery" size="sm" variant="outline" onPress={() => showGallery.set(!showGallery())}>Gallery</Button>
+        <Button
+          testID="fixture-mode-web-extensions"
+          size="sm"
+          variant="outline"
+          onPress={() => {
+            platformOsOverride.set("web");
+            clientExtensionsOverride.set([
+              {
+                id: "ext.web-theme",
+                version: "1.2.0",
+                api: "1.0",
+                state: "running",
+                rolledBack: false,
+                errorCode: null,
+                errorMessage: null,
+              },
+              {
+                id: "ext.web-broken",
+                version: "0.3.0",
+                api: "1.0",
+                state: "failed",
+                rolledBack: false,
+                errorCode: "extension_activate_failed",
+                errorMessage: "boom on web",
+              },
+            ]);
+          }}
+        >
+          WebExtensions
+        </Button>
+      </Surface>
 
-        <Text testID="fixture-telemetry" class="font-mono text-xs text-muted-foreground">
-          {() =>
-            `enabledCalls=${setEnabledCalls()}|lastEnabled=${String(lastEnabledValue())}|apply=${applyCalls()}|remove=${removeCalls()}|reload=${reloadCalls()}|dirInst=${dirInstallCalls()}|git=${gitInstallSummary()}|schema=${schemaActionSummary()}`
-          }
-        </Text>
-
+      <Text testID="fixture-telemetry" class="font-mono text-xs text-muted-foreground">
         {() =>
-          showGallery() ? (
+          `enabledCalls=${setEnabledCalls()}|lastEnabled=${String(lastEnabledValue())}|apply=${applyCalls()}|remove=${removeCalls()}|reload=${reloadCalls()}|dirInst=${dirInstallCalls()}|git=${gitInstallSummary()}|schema=${schemaActionSummary()}`
+        }
+      </Text>
+    </>
+  );
+
+  return (
+    <View testID="plugins-ui-fixture" class="min-h-0 flex-1 bg-background text-foreground">
+      {() =>
+        showGallery() ? (
+          <View class="min-h-0 flex-1 gap-3 p-4">
+            {toolbar}
             <PluginsGalleryScreen
               testID="plugins-gallery-screen"
               client={client}
             />
-          ) : (
-            <PluginsSettingsSection
-              testID="plugins-settings"
-              client={client}
-              hostKey={hostKey()}
-              initialTab={initialTab()}
-              schemasByPluginId={{ "hello-plugin": HELLO_SCHEMA }}
-              onSchemaAction={(pluginId, actionId, values) => {
-                schemaActionSummary.set(`${pluginId}:${actionId}:${String(values.greeting ?? "")}`);
-              }}
-            />
-          )
-        }
-      </View>
-    </Scroll>
+          </View>
+        ) : (
+          <Scroll class="min-h-0 flex-1">
+            <View class="gap-3 p-4">
+              {toolbar}
+              <PluginsSettingsSection
+                testID="plugins-settings"
+                client={client}
+                hostKey={hostKey()}
+                initialTab={initialTab()}
+                platformOs={platformOsOverride()}
+                clientExtensions={clientExtensionsOverride()}
+                schemasByPluginId={{ "hello-plugin": HELLO_SCHEMA }}
+                onSchemaAction={(pluginId, actionId, values) => {
+                  schemaActionSummary.set(`${pluginId}:${actionId}:${String(values.greeting ?? "")}`);
+                }}
+              />
+            </View>
+          </Scroll>
+        )
+      }
+    </View>
   );
 }
 

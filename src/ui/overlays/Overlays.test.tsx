@@ -1,10 +1,8 @@
 import { expect, open, test } from "nsh/test";
 
 test("Tabs switch by press and Arrow/Home/End keys on desktop", async () => {
-  // NSH 0.11.0 headless delivers raw Arrow/Home/End KeyDown events only on platform: "linux"
-  // (nsh-testing/src/headless/keyboard.rs delivers_raw_input).
   const app = await open("./OverlaysFixture.tsx", {
-    platform: "linux",
+    platform: "windows",
     width: 1280,
     height: 800,
     colorScheme: "light",
@@ -42,7 +40,7 @@ test("Menu, Submenu, and ContextMenu open, select, toggle check, and close on de
   await app.waitFor("Menu: none | Pinned: false");
 
   // Open Menu first and dismiss directly with Escape (before opening Submenu).
-  // Verified NSH 0.11.0 quirk: after selecting a Submenu item that closes the menu
+  // Historical NSH quirk (seen on 0.11.0): after selecting a Submenu item that closes the menu
   // on desktop headless, reopening the same Menu and pressing Escape did not dismiss it.
   await app.press("id:menu-trigger");
   await app.waitFor("id:menu-item-delete");
@@ -301,4 +299,119 @@ test("AdaptiveModalSheet sizes Scroll non-zero without height prop and updates b
   await mobile.press("id:adaptive-next-btn");
   await mobile.waitFor("Step 2 body content");
   expect(mobile.shows("id:adaptive-back-btn")).toBe(true);
+});
+
+test("Sheet clears desktop hidden titleBar controls for left, right, and top sides and allows popupStyle override", async () => {
+  // macOS-like hidden title bar: traffic lights occupy left 78pt, height 32pt.
+  const macApp = await open("./OverlaysFixture.tsx", {
+    platform: "macos",
+    width: 1280,
+    height: 800,
+    modules: {
+      "nsh/desktop": {
+        titleBar: { height: 32, left: 78, right: 0 },
+      },
+    },
+  });
+
+  // Left sheet overlaps macOS traffic lights -> top offset >= 32pt.
+  await macApp.scroll("id:overlays-scroll", 900);
+  await macApp.press("id:sheet-left-trigger");
+  await macApp.waitFor("id:side-sheet-body");
+  expect(macApp.layout("id:side-sheet-body")?.y).toBe(32);
+  await macApp.keyboard.press("escape");
+  await macApp.waitUntil(() => !macApp.shows("id:side-sheet-body"));
+
+  // Right sheet does NOT overlap macOS left traffic lights -> starts at y=0.
+  await macApp.press("id:sheet-right-trigger");
+  await macApp.waitFor("id:side-sheet-body");
+  expect(macApp.layout("id:side-sheet-body")?.y).toBe(0);
+  await macApp.keyboard.press("escape");
+  await macApp.waitUntil(() => !macApp.shows("id:side-sheet-body"));
+
+  // Top sheet spans full width -> overlaps traffic lights -> starts at y=32.
+  await macApp.press("id:sheet-top-trigger");
+  await macApp.waitFor("id:side-sheet-body");
+  expect(macApp.layout("id:side-sheet-body")?.y).toBe(32);
+  await macApp.keyboard.press("escape");
+  await macApp.waitUntil(() => !macApp.shows("id:side-sheet-body"));
+
+  // Explicit caller popupStyle={{ top: 0 }} overrides automatic clearance.
+  await macApp.press("id:sheet-left-override-trigger");
+  await macApp.waitFor("id:side-sheet-body");
+  expect(macApp.layout("id:side-sheet-body")?.y).toBe(0);
+  macApp.dispose();
+
+  // Windows-like hidden title bar: caption buttons occupy right 138pt, height 36pt.
+  const winApp = await open("./OverlaysFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    modules: {
+      "nsh/desktop": {
+        titleBar: { height: 36, left: 0, right: 138 },
+      },
+    },
+  });
+
+  await winApp.scroll("id:overlays-scroll", 900);
+  await winApp.press("id:sheet-right-trigger");
+  await winApp.waitFor("id:side-sheet-body");
+  expect(winApp.layout("id:side-sheet-body")?.y).toBe(36);
+  await winApp.keyboard.press("escape");
+  await winApp.waitUntil(() => !winApp.shows("id:side-sheet-body"));
+
+  await winApp.press("id:sheet-left-trigger");
+  await winApp.waitFor("id:side-sheet-body");
+  expect(winApp.layout("id:side-sheet-body")?.y).toBe(0);
+  winApp.dispose();
+});
+
+test("Menu and ContextMenu render header on desktop popup and mobile sheet while keeping keyboard focus on items", async () => {
+  const desktop = await open("./OverlaysFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    colorScheme: "light",
+  });
+
+  await desktop.waitFor("Menu: none | Pinned: false");
+
+  // Menu desktop popup renders header and ArrowDown + Enter selects first item (New Agent).
+  await desktop.press("id:menu-trigger");
+  await desktop.waitFor("id:menu-header");
+  expect(desktop.texts()).toContain("Workspace Actions");
+  await desktop.keyboard.press("down");
+  await desktop.keyboard.press("enter");
+  await desktop.waitFor("Menu: new-session | Pinned: false");
+
+  // ContextMenu desktop popup renders header and ArrowDown + Enter selects first item (Copy path).
+  await desktop.rightClick("id:context-trigger");
+  await desktop.waitFor("id:context-menu-header");
+  expect(desktop.texts()).toContain("Item Actions");
+  await desktop.keyboard.press("down");
+  await desktop.keyboard.press("enter");
+  await desktop.waitFor("Menu: context-copy | Pinned: false");
+  desktop.dispose();
+
+  // Mobile sheet presentation renders Menu header above items.
+  const mobile = await open("./OverlaysFixture.tsx", {
+    platform: "ios",
+    width: 390,
+    height: 844,
+    colorScheme: "dark",
+  });
+  await mobile.press("id:menu-trigger");
+  await mobile.waitFor("id:menu-header");
+  expect(mobile.texts()).toContain("Workspace Actions");
+  await mobile.press("id:menu-item-new");
+  await mobile.waitFor("Menu: new-session | Pinned: false");
+
+  // Mobile sheet presentation renders ContextMenu header above items.
+  await mobile.longPress("id:context-trigger");
+  await mobile.waitFor("id:context-menu-header");
+  expect(mobile.texts()).toContain("Item Actions");
+  await mobile.press("id:context-item-copy");
+  await mobile.waitFor("Menu: context-copy | Pinned: false");
+  mobile.dispose();
 });

@@ -177,6 +177,13 @@ function ControlsFixture() {
           accessibilityLabel="Readonly token"
         />
         <Input
+          testID="input-ascii"
+          placeholder="ASCII identifier"
+          spellCheck={false}
+          keyboardType="ascii-capable"
+          accessibilityLabel="ASCII identifier"
+        />
+        <Input
           testID="input-masked"
           placeholder="API key"
           masked
@@ -186,6 +193,8 @@ function ControlsFixture() {
           testID="textarea-notes"
           value={notes()}
           placeholder="Add notes"
+          spellCheck={false}
+          keyboardType="ascii-capable"
           accessibilityLabel="Workspace notes"
           onChange={({ value }) => notes.set(value)}
         />
@@ -325,6 +334,11 @@ function ControlsFixture() {
           items={MODEL_ITEMS}
           value={model()}
           placeholder="Choose a model"
+          header={
+            <View testID="select-model-header" class="border-b border-border px-2.5 py-1.5">
+              <Text class="text-xs font-medium text-muted-foreground">Select Model</Text>
+            </View>
+          }
           searchable
           searchPlaceholder="Filter models"
           searchAccessibilityLabel="Search models"
@@ -343,6 +357,11 @@ function ControlsFixture() {
           inputTestID="combo-tags-input"
           items={TAG_ITEMS}
           multiple
+          header={
+            <View testID="combo-tags-header" class="border-b border-border px-2.5 py-1.5">
+              <Text class="text-xs font-medium text-muted-foreground">Select Tags</Text>
+            </View>
+          }
           value={comboValues()}
           loading={comboLoading()}
           cleanable

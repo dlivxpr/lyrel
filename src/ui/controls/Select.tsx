@@ -90,6 +90,8 @@ export interface SelectProps {
   testID?: string;
   /** Optional layout-only classes. */
   class?: string;
+  /** Optional pinned title/header rendered above search field and option rows in popup/sheet. */
+  header?: JSX.Element;
   /** Custom empty-state content shown when no items match. */
   empty?: JSX.Element;
   /** Optional custom item row renderer. */
@@ -239,6 +241,7 @@ export function Select(props: SelectProps): JSX.Element {
         placeholderColor: token("muted-foreground"),
         caretColor: token("primary"),
       }}
+      header={props.header}
       empty={
         props.empty ?? (
           <View class="items-center justify-center px-3 py-4">

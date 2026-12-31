@@ -1,15 +1,16 @@
 import { View, type JSX, type StyleProp, type ViewStyle } from "nsh";
-import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
+import { TitleBar as BaseTitleBar } from "nsh/base";
+import { isAvailable as desktopAvailable } from "nsh/desktop";
 import { currentDensity } from "../density";
 
 export interface WindowDragBarProps {
-  /** Reserve leading space for macOS traffic lights when this bar touches the window's top-left corner. */
+  /** @deprecated No-op compatibility prop; on desktop `0.12.0` `TitleBar` computes leading overlap insets automatically. */
   safeLeft?: boolean;
-  /** Reserve trailing space for Windows/Linux caption controls when this bar touches the window's top-right corner. */
+  /** @deprecated No-op compatibility prop; on desktop `0.12.0` `TitleBar` computes trailing overlap insets automatically. */
   safeRight?: boolean;
-  /** Minimum leading padding (px) when native inset is smaller. Defaults to `16`. */
+  /** Leading app padding (px) before native window-control insets. Defaults to `16`. */
   minPaddingLeft?: number;
-  /** Minimum trailing padding (px) when native inset is smaller. Defaults to `12`. */
+  /** Trailing app padding (px) before native window-control insets. Defaults to `12`. */
   minPaddingRight?: number;
   testID?: string;
   accessibilityLabel?: string;
@@ -22,30 +23,36 @@ export interface WindowDragBarProps {
 export const BAR_HEIGHT = { pointer: 36, touch: 44 } as const;
 
 /**
- * Paseo-aligned 36pt pointer / 44pt touch draggable top chrome strip (`desktop={{ windowDrag: true }}`)
- * that respects native window control safe insets (`titleBar().left` / `titleBar().right`)
- * on whichever column actually touches the window's top-left or top-right corner.
+ * Paseo-aligned 36pt pointer / 44pt touch top chrome strip.
+ * On desktop (`desktopAvailable`), backed by `nsh/base` `TitleBar` so native drag,
+ * double-click zoom, Linux theme buttons, and dynamic window-control safe insets
+ * work automatically without manual JS `titleBar()` padding. Non-desktop targets
+ * keep a lightweight `View` layout container.
  */
 export function WindowDragBar(props: WindowDragBarProps): JSX.Element {
-  const resolveLayoutStyle = (): ViewStyle => {
-    const area = desktopAvailable ? titleBar() : { height: BAR_HEIGHT.touch, left: 0, right: 0 };
-    const height = currentDensity().family === "mobile" ? BAR_HEIGHT.touch : BAR_HEIGHT.pointer;
-    const minLeft = props.minPaddingLeft ?? 16;
-    const minRight = props.minPaddingRight ?? 12;
-    const padLeft = props.safeLeft ? Math.max(minLeft, area.left) : minLeft;
-    const padRight = props.safeRight ? Math.max(minRight, area.right) : minRight;
-    return {
-      height,
-      paddingLeft: padLeft,
-      paddingRight: padRight,
-    };
-  };
+  const resolveLayoutStyle = (): ViewStyle => ({
+    height: currentDensity().family === "mobile" ? BAR_HEIGHT.touch : BAR_HEIGHT.pointer,
+    paddingLeft: props.minPaddingLeft ?? 16,
+    paddingRight: props.minPaddingRight ?? 12,
+  });
+
+  if (desktopAvailable) {
+    return (
+      <BaseTitleBar
+        testID={props.testID}
+        accessibilityLabel={props.accessibilityLabel}
+        class={props.class}
+        style={[resolveLayoutStyle(), props.style]}
+      >
+        {props.children}
+      </BaseTitleBar>
+    );
+  }
 
   return (
     <View
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
-      desktop={desktopAvailable ? { windowDrag: true } : undefined}
       class={`shrink-0 flex-row items-center ${props.class ?? ""}`}
       style={[resolveLayoutStyle(), props.style]}
     >

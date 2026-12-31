@@ -168,6 +168,95 @@ test("AgentTimeline enforces safe inline image allowlist, click-to-preview dialo
   expect(app.texts().some((t) => t.includes("Cargo.toml"))).toBe(true);
 });
 
+test("AgentTimeline renders inline images compactly alongside text/siblings, block images as cards, and single-line block math cleanly", async () => {
+  const inlineMixed = `${ONE_PIXEL_PNG}`;
+  const siblingA = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFElEQVR4nGP8z8DwnwEI/mNAAAD//wMAn0wF/5cAAAAASUVORK5CYII=";
+  const siblingB = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+  const blockHero = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAD0lEQVR4nGNg+M/A8B8AAAUAAf9+5eRAAAAAAElFTkSuQmCC";
+
+  const items: TimelineItemDto[] = [
+    {
+      id: "msg_media_math_1",
+      seqStart: 1,
+      seqEnd: 1,
+      provider: "mock",
+      itemType: "assistant_message",
+      item: {
+        type: "assistant_message",
+        messageId: "msg_media_math_1",
+        text: [
+          `![hero](${blockHero})`,
+          "",
+          `Inline badge: ![badge](${inlineMixed}) inside text.`,
+          "",
+          `![sibA](${siblingA}) ![sibB](${siblingB})`,
+          "",
+          "$$E = mc^2$$",
+        ].join("\n"),
+      },
+      turnId: "turn_media",
+      turnTrigger: false,
+      timestamp: "2026-12-31T00:00:00Z",
+      streaming: false,
+    },
+  ];
+
+  const app = await open("./AgentTimelineFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: {
+      [FIXTURE_CONFIG_KEY]: JSON.stringify({
+        mode: "pagination-and-safety",
+        items,
+        olderItems: [],
+        hasOlder: false,
+      }),
+    },
+  });
+
+  await app.waitFor("id:timeline-image-preview-trigger-hero");
+  await app.waitFor("id:timeline-image-preview-trigger-badge");
+  await app.waitFor("id:timeline-image-preview-trigger-sibA");
+  await app.waitFor("id:timeline-image-preview-trigger-sibB");
+  await app.waitFor("E = mc^2");
+
+  const heroBox = app.layout("id:timeline-image-preview-trigger-hero")!;
+  const badgeBox = app.layout("id:timeline-image-preview-trigger-badge")!;
+  const sibABox = app.layout("id:timeline-image-preview-trigger-sibA")!;
+  const sibBBox = app.layout("id:timeline-image-preview-trigger-sibB")!;
+
+  // Block hero keeps wide card presentation.
+  expect(heroBox.width).toBeGreaterThan(200);
+  expect(heroBox.height).toBeGreaterThanOrEqual(140);
+
+  // Inline mixed and sibling images stay compact (no forced w-full / 320x180 card).
+  expect(badgeBox.width).toBeLessThan(140);
+  expect(badgeBox.height).toBeLessThanOrEqual(48);
+  expect(sibABox.width).toBeLessThan(140);
+  expect(sibABox.height).toBeLessThanOrEqual(48);
+  expect(sibBBox.width).toBeLessThan(140);
+  expect(sibBBox.height).toBeLessThanOrEqual(48);
+
+  // Sibling inline images sit side by side on an overlapping vertical band.
+  expect(sibBBox.x).toBeGreaterThan(sibABox.x);
+  const overlapTop = Math.max(sibABox.y, sibBBox.y);
+  const overlapBottom = Math.min(sibABox.y + sibABox.height, sibBBox.y + sibBBox.height);
+  expect(overlapBottom).toBeGreaterThan(overlapTop);
+
+  // Single-line $$E = mc^2$$ renders as a horizontally centered block math line.
+  // Note: headless runner builds nsh-base without the `math` feature so this measures the TeX fallback box bounds.
+  const mathBox = app.layout("text:E = mc^2");
+  expect(mathBox).toBeTruthy();
+  const mathCenterX = mathBox!.x + mathBox!.width / 2;
+  expect(Math.abs(mathCenterX - 640)).toBeLessThanOrEqual(2);
+
+  // Clicking an inline image still opens the preview dialog cleanly.
+  await app.press("id:timeline-image-preview-trigger-badge");
+  await app.waitFor("id:timeline-image-preview-dialog");
+  await app.press("id:timeline-image-preview-close");
+});
+
 test("full E2E Ticket 08 loop against isolated lyrel-daemon (mock provider): create project/ws/agent, stream Markdown via RichEditor, link intercept, image preview, resync & reconnect restore", async () => {
   const home = isolatedTempHome("lyrel-e2e-ticket08");
   const bin = daemonBinaryPath();

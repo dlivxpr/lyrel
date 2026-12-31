@@ -594,12 +594,17 @@ export function RichComposer(props: RichComposerProps): JSX.Element {
       () => props.sentMessages ?? [],
     );
     if (next === null) return false;
-    setDraftTextProgrammatically(next);
-    if (next.length === 0) {
-      slashOpen.set(false);
-      slashItems.set([]);
-    }
-    syncEnterCapturing();
+    // NSH 0.12 (#7738): defer programmatic editor updates out of plugin captureKeys hook.
+    const targetDraftKey = currentDraftKey;
+    queueMicrotask(() => {
+      if (disposed || currentDraftKey !== targetDraftKey) return;
+      setDraftTextProgrammatically(next);
+      if (next.length === 0) {
+        slashOpen.set(false);
+        slashItems.set([]);
+      }
+      syncEnterCapturing();
+    });
     return true;
   });
   enterSendPlugin.captureKeys(["Enter", "Mod-Enter"], (evt?: unknown) => {

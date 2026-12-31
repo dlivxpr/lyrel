@@ -42,6 +42,9 @@ function OverlaysFixture() {
   const alertResult = signal("none");
   const sheetOpen = signal(false);
   const sheetDetent = signal<"medium" | "large">("medium");
+  const sideSheetOpen = signal(false);
+  const sideSheetSide = signal<"left" | "right" | "top">("left");
+  const sideSheetOverrideTop = signal(false);
   const collapsibleOpen = signal(false);
   const accordionValue = signal<string[]>(["first"]);
   const adaptiveOpen = signal(false);
@@ -99,6 +102,11 @@ function OverlaysFixture() {
         <View class="flex-row flex-wrap items-center gap-3">
           <Menu
             testID="menu-actions"
+            header={
+              <View testID="menu-header" class="border-b border-border px-2.5 py-1.5">
+                <Text class="text-xs font-medium text-muted-foreground">Workspace Actions</Text>
+              </View>
+            }
             trigger={
               <Button testID="menu-trigger" variant="outline" hasPopup>
                 Open Menu
@@ -146,6 +154,11 @@ function OverlaysFixture() {
 
           <ContextMenu
             testID="context-menu"
+            header={
+              <View testID="context-menu-header" class="border-b border-border px-2.5 py-1.5">
+                <Text class="text-xs font-medium text-muted-foreground">Item Actions</Text>
+              </View>
+            }
             trigger={
               <View testID="context-trigger" class="rounded-(--radius) border border-border bg-muted px-3 py-2">
                 <Text class="text-xs text-foreground">Context Target</Text>
@@ -475,6 +488,70 @@ function OverlaysFixture() {
             )
           }
         </AdaptiveModalSheet>
+
+        <View class="flex-row flex-wrap items-center gap-2">
+          <Button
+            testID="sheet-left-trigger"
+            variant="outline"
+            size="sm"
+            onPress={() => {
+              sideSheetSide.set("left");
+              sideSheetOverrideTop.set(false);
+              sideSheetOpen.set(true);
+            }}
+          >
+            Open Left Sheet
+          </Button>
+          <Button
+            testID="sheet-right-trigger"
+            variant="outline"
+            size="sm"
+            onPress={() => {
+              sideSheetSide.set("right");
+              sideSheetOverrideTop.set(false);
+              sideSheetOpen.set(true);
+            }}
+          >
+            Open Right Sheet
+          </Button>
+          <Button
+            testID="sheet-top-trigger"
+            variant="outline"
+            size="sm"
+            onPress={() => {
+              sideSheetSide.set("top");
+              sideSheetOverrideTop.set(false);
+              sideSheetOpen.set(true);
+            }}
+          >
+            Open Top Sheet
+          </Button>
+          <Button
+            testID="sheet-left-override-trigger"
+            variant="outline"
+            size="sm"
+            onPress={() => {
+              sideSheetSide.set("left");
+              sideSheetOverrideTop.set(true);
+              sideSheetOpen.set(true);
+            }}
+          >
+            Open Left Override Sheet
+          </Button>
+        </View>
+
+        <Sheet
+          testID="side-sheet-demo"
+          open={sideSheetOpen()}
+          side={sideSheetSide()}
+          accessibilityLabel="Side Sheet"
+          popupStyle={sideSheetOverrideTop() ? { top: 0 } : undefined}
+          onOpenChange={({ open }) => sideSheetOpen.set(open)}
+        >
+          <View testID="side-sheet-body" class="p-4">
+            <Text class="text-sm text-popover-foreground">Side sheet body</Text>
+          </View>
+        </Sheet>
       </View>
     </Scroll>
   );

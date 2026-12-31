@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.11.1`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
+Lyrel is a cross-platform Agentic Development Environment (ADE) rebuilt on [NSH](https://nsh.dev) (`0.12.0`) and pure Rust (edition `2024`, Cargo `resolver = "3"`). It pairs one shared TSX + Rust `nshm` client (`desktop`, `mobile`, and self-hosted `web`) with a single multi-role Rust backend binary (`lyrel`).
 
 > **Release Metadata & Auto-Updates:** `nsh.json` uses the confirmed Application ID `io.github.dlivxpr.lyrel` and unified version `0.1.0` (matching the Cargo workspace and `ext/lyrel-native`). Releases distribute unsigned desktop packages with zero-cost Ed25519-signed `nsh/updater` manifests (`latest.json` + `latest.json.sig`) hosted on GitHub Releases (`dlivxpr/lyrel`). See [Packaging & Release Guide](docs/release/packaging-and-release.md).
 
@@ -21,7 +21,7 @@ crates/
 ├── lyrel-daemon/       Supervisor/worker daemon, SQLite, HTTP/WS server, notifications, diagnostics, embedded web
 └── lyrel-cli/          Single multi-role `lyrel` binary (CLI, daemon, terminal worker, speech worker, hooks)
 docs/
-├── adr/                Architecture Decision Records (ADR-0001 through ADR-0005)
+├── adr/                Architecture Decision Records (ADR-0001 through ADR-0007)
 └── release/            Packaging, sidecar, symbol archival, F-Droid template, and release notes templates
 Dockerfile              Multi-stage Debian slim image (zero Node.js, non-root `lyrel`, port `6789`, `/home/lyrel`)
 nsh.json                App metadata, `singleInstance`, URL schemes, minimal `capabilities` allowlist
@@ -36,12 +36,13 @@ nsh.json                App metadata, `singleInstance`, URL schemes, minimal `ca
   - Stores per-Host CLI Ed25519 keys under `$LYREL_HOME/client-keypair.json.hosts/` (`0600` atomic writes), blocked from daemon file transfer routes.
 - **Cross-platform notifications & deep links:**
   - Daemon `computeNotificationPlan` (`PRESENCE_THRESHOLD_MS = 180_000`) with focus suppression, single active client in-app delivery, remote push fallback, unread `finished` deduplication, `hidePreviews` server-side redaction, plugin notification filtering, and invalid token revocation.
-  - Desktop local notifications, badge counts, and optional system `Tray`; Mobile APNs/FCM `PushBridge` (with explicit `fcmDisabled` graceful fallback to live-connection local notifications for no-FCM builds such as F-Droid) and cold-start routing awaiting **Directory** readiness; Web online browser notification fallback.
+  - Desktop local notifications (with `actions` and `icon` support plus `hidePreviews` redaction), badge counts, and optional system `Tray`; Mobile APNs/FCM `PushBridge` (with explicit `fcmDisabled` graceful fallback to live-connection local notifications for no-FCM builds such as F-Droid) and cold-start routing awaiting **Directory** readiness; Web online browser notification fallback.
 - **Onboarding, diagnostics, about & updater:**
   - Skippable Onboarding wizard (local provider CLI detection, managed daemon controls, optional Relay pairing).
   - Centralized external protocol policy for `lyrel://` and allowlisted `paseo://` pairing links, plus desktop `singleInstance` `<dir>` routing.
   - Two-layer redacted Diagnostics Center (structural secret-file exclusion + pattern scrubbing).
-  - About view with embedded Changelog and Desktop `nsh/updater` integration coordinated with `DesktopDaemon` sidecar parity checks.
+  - About view with embedded Changelog, `stable`/`beta` update channel selector, cross-platform signed TSX OTA package updates (`restartToPackage`), and Desktop `nsh/updater` integration coordinated with `DesktopDaemon` sidecar parity checks.
+  - Desktop `nsh.json` platform `assets` bundle the matching `lyrel` sidecar natively into installers and update archives (**ADR-0007**); self-hosted Web builds treat bundled signed `nsh/extensions` client plugins as read-only build-time-managed extensions.
 - **Production `nsh.json` capability allowlist:**
   - Explicit minimal `capabilities` allowlist validated by `nsh build`, paired with unified `ERR_ACCESS_DENIED` recovery guidance in the UI.
 - **Self-hosted Web & Docker:**

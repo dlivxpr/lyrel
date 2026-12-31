@@ -10,7 +10,7 @@
  * - Injects a controlled `LyrelPluginClientApi` built strictly on `src/ui/` plus
  *   deeply frozen `useLyrel()`, isolated per-plugin i18n, and `setTheme()` tokens.
  */
-import { signal } from "nsh";
+import { platform, signal } from "nsh";
 import {
   Extensions,
   type ExtensionActivation,
@@ -359,24 +359,51 @@ export function createPluginClientApi(
   });
 }
 
+/** Structured error returned when an extension mutation is unavailable on the current platform. */
+export interface ExtensionUnavailableError {
+  readonly code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+  readonly message: string;
+}
+
+/** Structured result returned by {@link uninstallSignedExtension}. */
+export interface UninstallExtensionResult {
+  readonly ok: boolean;
+  readonly id: string;
+  readonly error?: ExtensionUnavailableError;
+}
+
+const WEB_EXTENSION_INSTALL_UNAVAILABLE_MESSAGE =
+  "Web client extensions are build-time managed. Rebuild and redeploy the site to add or update extensions.";
+const WEB_EXTENSION_UNINSTALL_UNAVAILABLE_MESSAGE =
+  "Web client extensions are build-time managed. Rebuild and redeploy the site to remove extensions.";
+
 export interface ActivateExtensionsOptions {
   /** Override `nsh/extensions` adapter (used by tests to simulate `trial` / `incompatible`). */
   adapter?: ExtensionsModule;
   /** Host API version string used for gating. Defaults to `HOST_EXTENSION_API_VERSION`. */
   hostApiVersion?: string;
+  /** Optional platform OS override (used by tests to simulate `"web"`). Defaults to `platform.os`. */
+  platformOs?: string;
+}
+
+function isWebPlatform(options?: ActivateExtensionsOptions): boolean {
+  return (options?.platformOs ?? platform.os) === "web";
 }
 
 /**
  * Lists and activates installed signed `nsh/extensions` packages in id order with:
  * - API version gating (`incompatible` isolated, never activated)
  * - Per-extension `try/catch` isolation
- * - Automatic `trial` failure rollback (`cleanup` + `uninstall`)
+ * - Automatic `trial` failure rollback (`cleanup` + `uninstall` on native hosts;
+ *   on Web, cleanup runs and the extension is marked `"failed"` without calling
+ *   native-only `uninstall`)
  */
 export async function activateSignedExtensions(
   options?: ActivateExtensionsOptions,
 ): Promise<readonly ManagedExtensionStatus[]> {
   const adapter = options?.adapter ?? Extensions;
   const hostApi = options?.hostApiVersion ?? HOST_EXTENSION_API_VERSION;
+  const isWeb = isWebPlatform(options);
 
   let installed: ExtensionInfo[] = [];
   try {
@@ -424,7 +451,7 @@ export async function activateSignedExtensions(
         version: info.version,
         api: info.api,
         state: "failed",
-        rolledBack: info.state === "trial",
+        rolledBack: !isWeb && info.state === "trial",
         errorCode: "extension_activate_failed",
         errorMessage: fallbackMessage,
       };
@@ -455,8 +482,9 @@ export async function activateSignedExtensions(
       results.push(status);
     } else {
       const isTrial = info?.state === "trial";
+      const shouldRollbackUninstall = isTrial && !isWeb;
       runPluginCleanup(act.id);
-      if (isTrial) {
+      if (shouldRollbackUninstall) {
         try {
           await adapter.uninstall(act.id);
         } catch {
@@ -470,8 +498,8 @@ export async function activateSignedExtensions(
         version: info?.version ?? "0.0.0",
         api: info?.api ?? hostApi,
         state: "failed",
-        rolledBack: isTrial,
-        errorCode: isTrial ? "extension_trial_rolled_back" : "extension_activate_failed",
+        rolledBack: shouldRollbackUninstall,
+        errorCode: shouldRollbackUninstall ? "extension_trial_rolled_back" : "extension_activate_failed",
         errorMessage: errMsg,
       };
       setStatus(status);
@@ -485,11 +513,24 @@ export async function activateSignedExtensions(
 /**
  * Installs and activates a signed extension package via `nsh/extensions`,
  * applying `trial` rollback semantics on failure.
+ *
+ * On Web, returns a structured `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` result
+ * without calling `adapter.install`, because Web extensions are build-time managed.
  */
 export async function installSignedExtension(
   source: Uint8Array | ArrayBuffer | string,
   options?: ActivateExtensionsOptions,
 ): Promise<ExtensionActivation> {
+  if (isWebPlatform(options)) {
+    return {
+      id: "",
+      ok: false,
+      error: Object.freeze({
+        code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" as const,
+        message: WEB_EXTENSION_INSTALL_UNAVAILABLE_MESSAGE,
+      }),
+    };
+  }
   const adapter = options?.adapter ?? Extensions;
   const activation = await adapter.install(source);
   if (!activation.ok) {
@@ -525,11 +566,27 @@ export async function installSignedExtension(
   return activation;
 }
 
-/** Uninstalls an extension package and clears all its registered slots, i18n, and themes. */
+/**
+ * Uninstalls an extension package and clears all its registered slots, i18n, and themes.
+ *
+ * On Web, returns a structured `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` result
+ * without calling `adapter.uninstall` or clearing state, because Web extensions
+ * are build-time managed.
+ */
 export async function uninstallSignedExtension(
   id: string,
   options?: ActivateExtensionsOptions,
-): Promise<void> {
+): Promise<UninstallExtensionResult> {
+  if (isWebPlatform(options)) {
+    return {
+      ok: false,
+      id,
+      error: Object.freeze({
+        code: "ERR_FEATURE_UNAVAILABLE_ON_PLATFORM" as const,
+        message: WEB_EXTENSION_UNINSTALL_UNAVAILABLE_MESSAGE,
+      }),
+    };
+  }
   const adapter = options?.adapter ?? Extensions;
   runPluginCleanup(id);
   try {
@@ -542,6 +599,7 @@ export async function uninstallSignedExtension(
       return next;
     });
   }
+  return { ok: true, id };
 }
 
 /**

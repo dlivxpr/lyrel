@@ -57,6 +57,8 @@ export interface InputProps {
   autoCapitalize?: AutoCapitalize;
   /** Automatic correction toggle. */
   autoCorrect?: boolean;
+  /** Enables or disables system spelling underline/suggestions independently of `autoCorrect`. */
+  spellCheck?: boolean;
   /** Autofill content hint. */
   autoComplete?: AutoComplete | TextContentType;
   /** Behavior when Return is pressed. */
@@ -134,6 +136,7 @@ export function Input(props: InputProps): JSX.Element {
       returnKeyType={props.returnKeyType}
       autoCapitalize={props.autoCapitalize}
       autoCorrect={props.autoCorrect}
+      spellCheck={props.spellCheck}
       autoComplete={props.autoComplete}
       submitBehavior={props.submitBehavior}
       ios={props.iosInputAccessoryViewID ? { inputAccessoryViewID: props.iosInputAccessoryViewID } : undefined}

@@ -522,6 +522,7 @@ export function openDesktopRouteWindow(
     defaultSize: { width: 1200, height: 800 },
     defaultPosition: placement?.origin ?? placement?.defaultPosition ?? "center",
     restoreBounds: true,
+    smoothWheel: true,
   });
   setShellStatusBanner(
     t("shell.actions.windowOpened", { route: formatRoutePath(route) }),

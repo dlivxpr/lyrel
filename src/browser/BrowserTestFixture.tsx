@@ -1,13 +1,15 @@
 import { mount, Scroll, signal, Storage, Text, View, type JSX } from "nsh";
 import { setLocale } from "nsh/i18n";
 import type { BrowserProfileDto, BrowserProxyStatusDto } from "lyrel-native";
-import { Separator, Surface } from "../ui";
 import {
   BrowserDataSettingsSection,
   BrowserTabPane,
+  ensureBrowserTab,
   resetBrowserStore,
+  updateBrowserTab,
   type BrowserClient,
 } from "./index";
+import { Button, Separator, Surface } from "../ui";
 
 export const BROWSER_FIXTURE_MODE_KEY = "lyrel.fixture.browser.mode";
 
@@ -115,6 +117,7 @@ function BrowserTestFixture(): JSX.Element {
   const audit = signal<string[]>([]);
   const newTabs = signal<string[]>([]);
   const openedUrls = signal<string[]>([]);
+  const activeTabId = signal("browser:host-remote:ws-1:tab-1");
   const ready = signal(false);
 
   const appendAudit = (line: string) => {
@@ -149,7 +152,7 @@ function BrowserTestFixture(): JSX.Element {
             <View class="gap-4">
               <View class="min-h-80">
                 <BrowserTabPane
-                  tabId="browser:host-remote:ws-1:tab-1"
+                  tabId={activeTabId()}
                   hostId="host-remote"
                   workspaceId="ws-1"
                   routeKey={routeKey}
@@ -169,6 +172,62 @@ function BrowserTestFixture(): JSX.Element {
                     appendAudit(`NEW_TAB:${entry}`);
                   }}
                 />
+              </View>
+
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Button
+                  testID="browser-fixture-sibling-update"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => {
+                    updateBrowserTab(activeTabId(), {
+                      loading: true,
+                      canGoBack: true,
+                      canGoForward: true,
+                      error: "Transient sibling error",
+                    });
+                  }}
+                >
+                  Trigger sibling update
+                </Button>
+                <Button
+                  testID="browser-fixture-external-nav"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => {
+                    updateBrowserTab(activeTabId(), {
+                      url: "https://navigated.example/docs",
+                      urlDraft: "https://navigated.example/docs",
+                      loading: false,
+                      error: null,
+                    });
+                  }}
+                >
+                  External nav
+                </Button>
+                <Button
+                  testID="browser-fixture-switch-tab"
+                  variant="outline"
+                  size="sm"
+                  onPress={() => {
+                    const nextId =
+                      activeTabId() === "browser:host-remote:ws-1:tab-1"
+                        ? "browser:host-remote:ws-1:tab-2"
+                        : "browser:host-remote:ws-1:tab-1";
+                    if (nextId.endsWith("tab-2")) {
+                      ensureBrowserTab({
+                        tabId: nextId,
+                        hostId: "host-remote",
+                        workspaceId: "ws-1",
+                        route: routeKey,
+                        url: "https://second-tab.example/",
+                      });
+                    }
+                    activeTabId.set(nextId);
+                  }}
+                >
+                  Switch tab
+                </Button>
               </View>
 
               <Separator />

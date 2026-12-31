@@ -395,7 +395,6 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
               accessibilityLabel={t("usage.modal.options")}
               hasPopup
               expanded={optionsOpen()}
-              onPress={() => optionsOpen.set(!optionsOpen())}
             />
           }
         >
@@ -417,13 +416,18 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
               {sourceOptions().map((source) => (
                 <Button
                   testID={`usage-source-option-${source.id}`}
-                  variant={source.visible ? "secondary" : "ghost"}
+                  variant="ghost"
                   size="sm"
-                  class="justify-start"
+                  class="justify-start rounded-md"
                   selected={source.visible}
                   onPress={() => toggleSource(source.id)}
                 >
-                  {source.visible ? <Icon name="check" size="sm" tone="foreground" /> : null}{source.label}
+                  <View class="flex-row items-center gap-2">
+                    <View class="size-3.5 items-center justify-center">
+                      {source.visible ? <Icon name="check" size="xs" tone="foreground" /> : null}
+                    </View>
+                    <Text class="text-xs font-medium text-foreground">{source.label}</Text>
+                  </View>
                 </Button>
               ))}
             </View>

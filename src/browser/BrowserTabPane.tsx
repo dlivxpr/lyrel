@@ -1,7 +1,9 @@
 import {
   cleanup,
+  computed,
   effect,
   keymap,
+  linkedSignal,
   openUrl,
   platform,
   Scroll,
@@ -354,6 +356,9 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   let disposed = false;
   const useWindowsNativeView = platform.os === "windows";
 
+  const storeUrlDraft = computed(() => getBrowserTab(props.tabId)?.urlDraft ?? "");
+  const urlDraft = linkedSignal(() => storeUrlDraft());
+
   let ownedHandle: ReturnType<typeof createHostBrowserClient> | null = null;
   if (!props.client && hostId) {
     try {
@@ -594,7 +599,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   const focusUrlBar = () => {
     try {
       urlInputRef?.focus();
-      const len = (tab()?.urlDraft ?? "").length;
+      const len = urlDraft().length;
       urlInputRef?.setSelection(0, len);
     } catch {
       // Ignore if input ref is not yet mounted.
@@ -603,7 +608,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
 
   const selectAllUrlBar = () => {
     try {
-      const len = (tab()?.urlDraft ?? "").length;
+      const len = urlDraft().length;
       if (len > 0) {
         urlInputRef?.setSelection(0, len);
       }
@@ -667,7 +672,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
   });
 
   const handleNavigateSubmit = () => {
-    const raw = tab()?.urlDraft ?? "";
+    const raw = urlDraft();
     const parsed = normalizeBrowserUrl(raw);
     if (!parsed.ok) {
       setBrowserTabBlockedBanner(
@@ -678,10 +683,12 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
       );
       return;
     }
+    const nextDraft = parsed.url === "about:blank" ? "" : parsed.url;
+    urlDraft.set(nextDraft);
     setBrowserTabBlockedBanner(props.tabId, null);
     updateBrowserTab(props.tabId, {
       url: parsed.url,
-      urlDraft: parsed.url === "about:blank" ? "" : parsed.url,
+      urlDraft: nextDraft,
       loading: true,
       error: null,
     });
@@ -834,7 +841,7 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 }}
                 testID="browser-url-input"
                 size="sm"
-                value={tab()?.urlDraft ?? ""}
+                value={urlDraft()}
                 placeholder={t("browser.toolbar.urlPlaceholder")}
                 accessibilityLabel={t("browser.toolbar.urlLabel")}
                 autoCapitalize="none"
@@ -842,7 +849,10 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 returnKeyType="go"
                 class="border-0 bg-transparent px-1 focus:ring-0"
                 onFocus={selectAllUrlBar}
-                onChange={({ value }) => setBrowserUrlDraft(props.tabId, value)}
+                onChange={({ value }) => {
+                  urlDraft.set(value);
+                  setBrowserUrlDraft(props.tabId, value);
+                }}
                 onSubmit={handleNavigateSubmit}
               />
             </View>
@@ -1431,11 +1441,13 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
               url={currentUrl()}
               onReady={() => updateBrowserTab(props.tabId, { ready: true, error: null })}
               onNavigationStateChange={(event) => {
+                const current = getBrowserTab(props.tabId);
+                const urlChanged = Boolean(event.url && event.url !== current?.url);
                 updateBrowserTab(props.tabId, {
                   loading: false,
                   ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
                   ...(typeof event.canGoForward === "boolean" ? { canGoForward: event.canGoForward } : {}),
-                  ...(event.url
+                  ...(urlChanged && event.url
                     ? {
                         url: event.url,
                         urlDraft: event.url === "about:blank" ? "" : event.url,
@@ -1509,6 +1521,10 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                 });
               }}
               onLoad={(event) => {
+                const current = getBrowserTab(props.tabId);
+                const urlChanged = Boolean(
+                  event.url && event.url !== "about:blank" && event.url !== current?.url,
+                );
                 updateBrowserTab(props.tabId, {
                   ready: true,
                   loading: false,
@@ -1517,19 +1533,21 @@ export function BrowserTabPane(props: BrowserTabPaneProps): JSX.Element {
                   ...(typeof event.canGoForward === "boolean"
                     ? { canGoForward: event.canGoForward }
                     : {}),
-                  ...(event.url && event.url !== "about:blank"
+                  ...(urlChanged && event.url
                     ? { url: event.url, urlDraft: event.url }
                     : {}),
                 });
               }}
               onNavigationStateChange={(event) => {
+                const current = getBrowserTab(props.tabId);
+                const urlChanged = Boolean(event.url && event.url !== current?.url);
                 updateBrowserTab(props.tabId, {
                   loading: event.loading,
                   ...(typeof event.canGoBack === "boolean" ? { canGoBack: event.canGoBack } : {}),
                   ...(typeof event.canGoForward === "boolean"
                     ? { canGoForward: event.canGoForward }
                     : {}),
-                  ...(event.url
+                  ...(urlChanged && event.url
                     ? {
                         url: event.url,
                         urlDraft: event.url === "about:blank" ? "" : event.url,

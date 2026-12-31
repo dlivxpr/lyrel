@@ -12,7 +12,10 @@ import {
   Notifications,
   platform,
   signal,
+  type ImageAsset,
+  type NotificationAction,
   type NotificationPermission,
+  type NotificationPress,
   type ShowNotificationOptions,
 } from "nsh";
 import {
@@ -48,6 +51,9 @@ import {
   type PushTokenSync,
 } from "./push_sync";
 
+/** Handler invoked when a pressed notification carries a matching action ID. */
+export type NotificationActionHandler = (press: NotificationPress) => void;
+
 /** Narrow injectable adapter matching `nsh` `Notifications`. */
 export interface NotificationsAdapter {
   permission(): Promise<NotificationPermission>;
@@ -56,7 +62,7 @@ export interface NotificationsAdapter {
   close(id: string): Promise<void>;
   closeAll(): Promise<void>;
   setBadge(count: number): Promise<void>;
-  onPress(listener: (press: { id: string }) => void): () => void;
+  onPress(listener: (press: { id: string; action?: string | null }) => void): () => void;
 }
 
 /** Narrow injectable adapter matching `nsh/desktop` `Tray`. */
@@ -75,6 +81,10 @@ export interface LocalNotificationInput {
   readonly silent?: boolean;
   /** Optional generic redacted title override when `hidePreviews` is enabled. */
   readonly redactedTitle?: string;
+  /** Optional notification icon (`string` URL/path or imported `ImageAsset`; stripped when `hidePreviews` is enabled). */
+  readonly icon?: string | ImageAsset | null;
+  /** Optional quick action buttons (stripped when `hidePreviews` is enabled). */
+  readonly actions?: readonly NotificationAction[] | null;
 }
 
 export interface NotificationPlatformHint {
@@ -142,8 +152,13 @@ export interface NotificationService {
   unreadCount(): number;
   /** Updates unread badge count (`>= 0` integer) and refreshes optional Desktop `Tray`. */
   setUnreadCount(count: number): Promise<void>;
-  /** Routes a notification press ID through `external-protocol-policy` and cold-start guard. */
-  handleNotificationPress(id: string): NotificationPressOutcome;
+  /** Registers a handler for a notification action `id`; returns an unsubscribe function. */
+  registerActionHandler(actionId: string, handler: NotificationActionHandler): () => void;
+  /** Routes a notification press ID (and optional action ID) through registered action handlers or `external-protocol-policy` and cold-start guard. */
+  handleNotificationPress(
+    id: string,
+    action?: string | null,
+  ): NotificationPressOutcome | "action_handled";
   /** Accesses the underlying cold-start deep-link guard. */
   deepLinkGuard(): ColdStartDeepLinkGuard;
   /** Accesses the underlying push token sync controller. */
@@ -200,6 +215,30 @@ function buildTrayMenu(
   ];
 }
 
+function sanitizeNotificationActions(
+  actions: readonly NotificationAction[] | null | undefined,
+): NotificationAction[] | undefined {
+  if (!actions || actions.length === 0) return undefined;
+  const sanitized: NotificationAction[] = [];
+  for (const action of actions) {
+    const id = action.id.trim();
+    const label = action.label.trim();
+    if (!id || !label) continue;
+    sanitized.push({ id, label });
+  }
+  return sanitized.length > 0 ? sanitized : undefined;
+}
+
+function sanitizeNotificationIcon(
+  icon: string | ImageAsset | null | undefined,
+): string | ImageAsset | undefined {
+  if (icon === undefined || icon === null) return undefined;
+  if (typeof icon === "string") {
+    return icon.trim().length > 0 ? icon : undefined;
+  }
+  return icon;
+}
+
 function buildSafeRedactedTitle(input: LocalNotificationInput): string {
   if (input.redactedTitle && input.redactedTitle.trim()) {
     return input.redactedTitle.trim();
@@ -253,9 +292,41 @@ export function createNotificationService(
       : pushSync.status(),
   );
 
+  const actionHandlers = new Map<string, NotificationActionHandler>();
   let stopPress: (() => void) | null = null;
   let started = false;
   let trayActive = false;
+
+  const registerActionHandler = (
+    actionId: string,
+    handler: NotificationActionHandler,
+  ): (() => void) => {
+    const key = actionId.trim();
+    if (!key) {
+      return () => {};
+    }
+    actionHandlers.set(key, handler);
+    return () => {
+      if (actionHandlers.get(key) === handler) {
+        actionHandlers.delete(key);
+      }
+    };
+  };
+
+  const handleNotificationPress = (
+    id: string,
+    action?: string | null,
+  ): NotificationPressOutcome | "action_handled" => {
+    const actionId = typeof action === "string" ? action.trim() : "";
+    if (actionId) {
+      const handler = actionHandlers.get(actionId);
+      if (handler) {
+        handler({ id, action: actionId });
+        return "action_handled";
+      }
+    }
+    return deepLinkGuard.handlePress(id);
+  };
 
   const captureError = (err: unknown): void => {
     if (isAccessDeniedError(err)) {
@@ -328,8 +399,8 @@ export function createNotificationService(
     started = true;
 
     try {
-      stopPress = notif.onPress(({ id }) => {
-        deepLinkGuard.handlePress(id);
+      stopPress = notif.onPress(({ id, action }) => {
+        handleNotificationPress(id, action);
       });
     } catch (err) {
       captureError(err);
@@ -432,6 +503,9 @@ export function createNotificationService(
     if (!prefs.enabled) return false;
     if (!input.id.trim() || !input.title.trim()) return false;
 
+    const sanitizedIcon = sanitizeNotificationIcon(input.icon);
+    const sanitizedActions = sanitizeNotificationActions(input.actions);
+
     const payload: ShowNotificationOptions = prefs.hidePreviews
       ? {
           id: input.id,
@@ -443,6 +517,8 @@ export function createNotificationService(
           title: input.title,
           ...(input.body !== undefined ? { body: input.body } : {}),
           silent: input.silent ?? false,
+          ...(sanitizedIcon !== undefined ? { icon: sanitizedIcon } : {}),
+          ...(sanitizedActions !== undefined ? { actions: sanitizedActions } : {}),
         };
 
     try {
@@ -487,7 +563,8 @@ export function createNotificationService(
     showLocalNotification,
     unreadCount: () => unreadCountSignal(),
     setUnreadCount,
-    handleNotificationPress: (id: string) => deepLinkGuard.handlePress(id),
+    registerActionHandler,
+    handleNotificationPress,
     deepLinkGuard: () => deepLinkGuard,
     pushSync: () => pushSync,
   };

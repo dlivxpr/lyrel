@@ -42,7 +42,11 @@ export const motionEasing = {
   move: "easeInOut" as const,
 };
 
-/** Tight critically-damped spring (c / (2 * sqrt(k * m)) = 1.0). */
+/**
+ * Tight critically-damped spring (c / (2 * sqrt(k * m)) = 1.0).
+ * Compatible with NSH 0.12.0 interruptible `MotionSpec.spring` and
+ * `MotionPlayOptions.spring` (preserves velocity when interrupted).
+ */
 export const motionSpring = {
   snappy: {
     stiffness: 400,
@@ -103,12 +107,20 @@ export function resolveMotionTokens(reduced: boolean): ResolvedMotionTokens {
   };
 }
 
-/** Reactive accessor returning effective motion tokens based on system `reduceMotion()`. */
+/**
+ * Reactive accessor returning effective motion tokens based on native NSH 0.12.0
+ * `reduceMotion()`. Keeps the optional `overrideReduced` parameter for explicit
+ * preview overrides (such as the UI Gallery).
+ */
 export function currentMotionTokens(overrideReduced?: boolean): ResolvedMotionTokens {
   return resolveMotionTokens(overrideReduced ?? reduceMotion());
 }
 
-/** Native `MotionSpec` for popup/menu entrances, falling back to opacity-only under reduced motion. */
+/**
+ * Native `MotionSpec` for popup/menu entrances, falling back to opacity-only under
+ * reduced motion. NSH 0.12.0 natively honors `reduceMotion()` on transitions and
+ * interruptible springs unless `ignoreReduceMotion: true` is passed.
+ */
 export function popupEnterSpec(reduced: boolean): MotionSpec {
   const tokens = resolveMotionTokens(reduced);
   if (tokens.reduced) {
@@ -131,7 +143,10 @@ export function popupEnterSpec(reduced: boolean): MotionSpec {
   };
 }
 
-/** Native `MotionSpec` for a subtle preview pulse using only opacity/scale/offset channels. */
+/**
+ * Native `MotionSpec` for a subtle preview pulse using only opacity/scale/offset channels.
+ * NSH 0.12.0 natively honors `reduceMotion()` unless `ignoreReduceMotion: true` is passed.
+ */
 export function previewPulseSpec(reduced: boolean): MotionSpec {
   const tokens = resolveMotionTokens(reduced);
   if (tokens.reduced) {

@@ -4,6 +4,7 @@ import {
   type OpenChangeReason,
   type Placement,
 } from "nsh/base";
+import { isAvailable as desktopAvailable, titleBar } from "nsh/desktop";
 import {
   POPUP_BACKDROP_CLASS,
   SHEET_GRABBER_CLASS,
@@ -83,15 +84,32 @@ function resolveSheetSurfaceClass(side: Placement): string {
   return "overflow-hidden rounded-t-(--radius) border-t border-border bg-popover text-popover-foreground shadow-lg";
 }
 
+function resolveDesktopTitleBarTopOffset(side: Placement): number {
+  if (!desktopAvailable || side === "bottom") return 0;
+  const area = titleBar();
+  if (area.height <= 0) return 0;
+  if (side === "left") return area.left > 0 ? area.height : 0;
+  if (side === "right") return area.right > 0 ? area.height : 0;
+  return area.left > 0 || area.right > 0 ? area.height : 0;
+}
+
 /**
  * Styled 1:1 wrapper around `nsh/base` `Sheet` with edge-aware semantic surface,
- * grabber styling, pinned footer styling, and bottom-sheet `detents`.
- * Note NSH `0.11.0` `Sheet` drives slide/fade motion natively (no `popupStartingClass`/`popupEndingClass`)
+ * grabber styling, pinned footer styling, bottom-sheet `detents`, and automatic
+ * desktop hidden-titleBar clearance for `left`, `right`, and `top` sheets
+ * (caller `popupStyle` overrides it when needed).
+ * `Sheet` drives slide/fade motion natively (no `popupStartingClass`/`popupEndingClass`)
  * and snaps automatically under system reduced motion.
  */
 export function Sheet(props: SheetProps): JSX.Element {
   const side = () => props.side ?? "bottom";
   const showGrabber = () => props.grabber ?? (side() === "bottom" && (props.detents?.length ?? 0) > 0);
+  const resolvedPopupStyle = (): StyleProp<ViewStyle> => {
+    const topOffset = resolveDesktopTitleBarTopOffset(side());
+    if (topOffset <= 0) return props.popupStyle;
+    const clearance: ViewStyle = { top: topOffset };
+    return props.popupStyle ? [clearance, props.popupStyle] : clearance;
+  };
 
   return (
     <BaseSheet
@@ -114,7 +132,7 @@ export function Sheet(props: SheetProps): JSX.Element {
       footerClass={`border-t border-border bg-popover px-4 py-3 ${props.footerClass ?? ""}`}
       footerStyle={props.footerStyle}
       popupClass={`${resolveSheetSurfaceClass(side())} ${props.popupClass ?? ""}`}
-      popupStyle={props.popupStyle}
+      popupStyle={resolvedPopupStyle()}
       backdropClass={props.backdropClass ?? POPUP_BACKDROP_CLASS}
       backdropStyle={props.backdropStyle}
       accessibilityLabel={props.accessibilityLabel}
