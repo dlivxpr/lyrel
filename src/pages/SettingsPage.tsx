@@ -76,7 +76,7 @@ import {
   type IconName,
 } from "../ui";
 import { Shortcut } from "../ui/data";
-import { UsageSettingsSection } from "../usage";
+import { setUsageSidebarVisible, UsageSettingsSection } from "../usage";
 import { SpeechSettingsSection } from "../voice";
 import { AgentProfilesListAndItem } from "./settings/AgentProfilesPage";
 import { AppearanceSection } from "./settings/AppearanceSection";
@@ -600,7 +600,12 @@ export function SettingsPage(): JSX.Element {
                       <Switch
                         checked={item.visible}
                         accessibilityLabel={label}
-                        onChange={({ checked }) => setSidebarFooterItemVisible(item.id, checked)}
+                        onChange={({ checked }) => {
+                          setSidebarFooterItemVisible(item.id, checked);
+                          if (item.id === "usage") {
+                            setUsageSidebarVisible(checked);
+                          }
+                        }}
                       />
                     </View>
                   }

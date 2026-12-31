@@ -12,9 +12,9 @@ import {
   openUsageModal,
   replaceUsageReports,
   resetUsageStore,
-  setPinnedReportIds,
   setSummaryLines,
   setUsageLoading,
+  setUsagePins,
   setUsageSetting,
   UsageModal,
   UsageSettingsSection,
@@ -342,14 +342,25 @@ export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
   } else if (mode() === "legacy_host") {
     setUsageSetting({ enabled: true, supported: false });
     replaceUsageReports(sampleReports);
-    setPinnedReportIds(["rep_claude_work", "rep_openrouter"]);
+    setUsagePins([
+      { sourceId: "claude", windowId: "5h" },
+      { sourceId: "claude", windowId: "wk" },
+      { sourceId: "openrouter-host", balanceId: "credits" },
+    ]);
+  } else if (mode() === "default_unmodified_pins") {
+    setUsageSetting({ enabled: true, supported: true });
+    replaceUsageReports(sampleReports);
   } else if (mode() === "empty") {
     setUsageSetting({ enabled: true, supported: true });
     replaceUsageReports([]);
   } else {
     setUsageSetting({ enabled: true, supported: true });
     replaceUsageReports(sampleReports);
-    setPinnedReportIds(["rep_claude_work", "rep_openrouter"]);
+    setUsagePins([
+      { sourceId: "claude", windowId: "5h" },
+      { sourceId: "claude", windowId: "wk" },
+      { sourceId: "openrouter-host", balanceId: "credits" },
+    ]);
     if (mode() === "modal_open") {
       openUsageModal("host_fixture");
     }
@@ -366,10 +377,10 @@ export function UsageFixtureSurface(props: UsageFixtureProps): JSX.Element {
           </Text>
           <View
             class="border-t border-border pt-2"
-            style={{ width: mode() === "narrow" ? 116 : 260 }}
+            style={{ width: mode() === "narrow" ? 116 : 320 }}
           >
             <UsageSidebarItem
-              availableWidth={mode() === "narrow" ? 116 : 260}
+              availableWidth={mode() === "narrow" ? 116 : 320}
               reducedMotion={props.reducedMotion}
             />
           </View>

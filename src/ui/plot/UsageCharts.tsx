@@ -215,13 +215,20 @@ export function QuotaBarChart(props: QuotaBarChartProps): JSX.Element {
           return idx !== null ? currentRows[idx] ?? null : null;
         };
 
+        const maxLabelLen = currentRows.reduce(
+          (max, row) => Math.max(max, row.label.length),
+          0,
+        );
+        const horizontalLeftPad = Math.max(56, Math.min(144, maxLabelLen * 7 + 12));
+
         return (
           <View
             class={
               isHorizontal
-                ? "w-full pb-6 pl-14 pr-3 pt-2"
+                ? "w-full pb-6 pr-3 pt-2"
                 : "w-full pb-7 pl-10 pr-3 pt-2"
             }
+            style={isHorizontal ? { paddingLeft: horizontalLeftPad } : undefined}
           >
             <Plot<ResolvedQuotaRow>
               testID={props.testID}

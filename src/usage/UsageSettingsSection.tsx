@@ -19,16 +19,17 @@ import {
   type UsageClient,
 } from "./api";
 import {
-  projectUsageReports,
   usageSourceOptions,
   type UsageDisplayMode,
 } from "./options";
 import {
+  setUsageCardOn,
   setUsageDisplayMode,
   setUsageLoading,
   setUsageSetting,
   setUsageSidebarVisible,
   syncHostUsage,
+  usageCardVisibility,
   usageDisplayMode,
   usageError,
   usageLoading,
@@ -59,7 +60,6 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
   const refreshingAll = signal(false);
   const refreshingReportIds = signal<ReadonlySet<string>>(new Set());
   const optionsOpen = signal(false);
-  const visibleSourceIds = signal<readonly string[] | null>(null);
   const notice = signal<string | null>(null);
   const errorMsg = signal<string | null>(null);
   let disposed = false;
@@ -195,15 +195,22 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
     }
   };
 
+  const sourceVisibilityIds = () => {
+    const map = usageCardVisibility();
+    const visible = new Set<string>();
+    for (const report of usageReports()) {
+      if (map[report.id] !== false) visible.add(report.sourceId);
+    }
+    return Array.from(visible);
+  };
+
   const toggleSource = (sourceId: string) => {
-    const all = usageSourceOptions(usageReports(), visibleSourceIds()).map(
-      (s) => s.id,
-    );
-    const current = visibleSourceIds() ?? all;
-    const next = current.includes(sourceId)
-      ? current.filter((id) => id !== sourceId)
-      : [...current, sourceId];
-    visibleSourceIds.set(next);
+    const matching = usageReports().filter((r) => r.sourceId === sourceId);
+    const map = usageCardVisibility();
+    const anyOn = matching.some((r) => map[r.id] !== false);
+    for (const report of matching) {
+      setUsageCardOn(report.id, !anyOn);
+    }
   };
 
   const hasHost = () => Boolean(props.client) || Boolean(activeHostId());
@@ -317,7 +324,7 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
                 />
               </View>
               {() => {
-                const sources = usageSourceOptions(usageReports(), visibleSourceIds());
+                const sources = usageSourceOptions(usageReports(), sourceVisibilityIds());
                 if (sources.length === 0) return null;
                 return (
                   <View class="gap-1 border-t border-border pt-2.5">
@@ -368,9 +375,8 @@ export function UsageSettingsSection(props: UsageSettingsSectionProps): JSX.Elem
 
         const setting = usageSetting();
         const reports = usageReports();
-        const visible = projectUsageReports(reports, {
-          visibleSourceIds: visibleSourceIds(),
-        });
+        const map = usageCardVisibility();
+        const visible = reports.filter((r) => map[r.id] !== false);
         const loading = usageLoading();
         const topErr = errorMsg() ?? usageError();
 

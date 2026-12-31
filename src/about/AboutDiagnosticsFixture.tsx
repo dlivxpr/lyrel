@@ -71,7 +71,7 @@ export function AboutDiagnosticsFixture(): JSX.Element {
   setLocale("en");
   const ready = signal(false);
   const mode = signal<FixtureMode>("desktop_release_update");
-  const reopenCount = signal(0);
+  const audioPlays = signal(0);
   const lastExportAction = signal("none");
   const lastCheckChannel = signal("none");
   const lastPromptChannel = signal("none");
@@ -323,7 +323,7 @@ export function AboutDiagnosticsFixture(): JSX.Element {
       <Surface variant="muted" class="mb-3 flex-row flex-wrap items-center justify-between gap-2 p-3">
         <Text testID="about-fixture-telemetry" class="text-xs text-foreground">
           {() =>
-            `reopen=${reopenCount()};action=${lastExportAction()};scheme=${colorScheme()};checkCh=${lastCheckChannel()};promptCh=${lastPromptChannel()};sidecarCalls=${sidecarCalls()};otaRestarts=${otaRestarts()};otaFlow=${otaFlow()}`
+            `audioPlays=${audioPlays()};action=${lastExportAction()};scheme=${colorScheme()};checkCh=${lastCheckChannel()};promptCh=${lastPromptChannel()};sidecarCalls=${sidecarCalls()};otaRestarts=${otaRestarts()};otaFlow=${otaFlow()}`
           }
         </Text>
         <Button
@@ -350,7 +350,10 @@ export function AboutDiagnosticsFixture(): JSX.Element {
             updaterAdapter={resolvedUpdater}
             diagnosticsAdapter={diagnosticsAdapter}
             appSettings={appSettingsStub}
-            onReopenOnboarding={() => reopenCount.update((n) => n + 1)}
+            onPlayAudioTest={async () => {
+              audioPlays.update((n) => n + 1);
+              return true;
+            }}
             onBeforePackageRestart={async () => {
               if (mode() === "ota_flush_error") {
                 throw new Error("Draft flush failed");

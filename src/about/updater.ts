@@ -34,6 +34,12 @@ export type UpdateChannel = "stable" | "beta";
 /** Storage key persisting the selected full-app update channel. */
 export const UPDATE_CHANNEL_STORAGE_KEY = "lyrel.updater.channel.v1";
 
+/** Automatic desktop update check/download policy matching Paseo. */
+export type AutoUpdateMode = "automatic" | "notify" | "off";
+
+/** Storage key persisting the automatic desktop update mode. */
+export const AUTO_UPDATE_MODE_STORAGE_KEY = "lyrel.updater.autoMode.v1";
+
 /** Minimal async key-value storage contract used to persist the update channel. */
 export interface UpdateChannelStorage {
   getItem(key: string): Promise<string | null>;
@@ -43,6 +49,12 @@ export interface UpdateChannelStorage {
 /** Normalizes arbitrary persisted text into a valid update channel, defaulting to `"stable"`. */
 export function normalizeUpdateChannel(raw: string | null | undefined): UpdateChannel {
   return raw === "beta" ? "beta" : "stable";
+}
+
+/** Normalizes arbitrary persisted text into a valid auto-update mode, defaulting to `"automatic"`. */
+export function normalizeAutoUpdateMode(raw: string | null | undefined): AutoUpdateMode {
+  if (raw === "notify" || raw === "off") return raw;
+  return "automatic";
 }
 
 /** Reads the persisted full-app update channel from local storage. */
@@ -65,6 +77,29 @@ export async function saveUpdateChannel(
     await storage.setItem(UPDATE_CHANNEL_STORAGE_KEY, channel);
   } catch {
     // Ignore storage persistence failures so channel selection remains usable in memory.
+  }
+}
+
+/** Reads the persisted automatic update mode from local storage. */
+export async function loadAutoUpdateMode(
+  storage: UpdateChannelStorage = Storage,
+): Promise<AutoUpdateMode> {
+  try {
+    return normalizeAutoUpdateMode(await storage.getItem(AUTO_UPDATE_MODE_STORAGE_KEY));
+  } catch {
+    return "automatic";
+  }
+}
+
+/** Persists the selected automatic update mode to local storage. */
+export async function saveAutoUpdateMode(
+  mode: AutoUpdateMode,
+  storage: UpdateChannelStorage = Storage,
+): Promise<void> {
+  try {
+    await storage.setItem(AUTO_UPDATE_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage persistence failures so mode selection remains usable in memory.
   }
 }
 

@@ -184,8 +184,8 @@ test("App.tsx with zero Hosts shows Welcome and can open onboarding from Setting
 
   await app.press("id:welcome-connect-btn");
   await app.waitFor("id:settings-page");
-  await app.press("id:settings-nav-about");
-  await app.waitFor("id:settings-about-section-reopen-onboarding-btn");
-  await app.press("id:settings-about-section-reopen-onboarding-btn");
+  await app.press("id:settings-nav-general");
+  await app.waitFor("id:settings-reopen-onboarding-btn");
+  await app.press("id:settings-reopen-onboarding-btn");
   await app.waitFor("id:onboarding-wizard-dialog");
 });

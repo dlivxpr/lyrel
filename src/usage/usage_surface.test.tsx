@@ -167,6 +167,22 @@ test("syncHostUsage guards stale responses on host switch/disable and redacts se
   expect(usageError()).not.toContain("sk-live-secret-12345");
 });
 
+test("Desktop (windows): default pins (pins === null) auto-pin summary windows including multi-window OMP Kimi", async () => {
+  const app = await open("./UsageTestFixture.tsx", {
+    platform: "windows",
+    width: 1280,
+    height: 800,
+    storage: { [USAGE_FIXTURE_MODE_KEY]: "default_unmodified_pins" },
+  });
+
+  await app.waitFor("id:usage-sidebar-item");
+  expect(app.shows("id:usage-sidebar-summary")).toBe(true);
+  expect(app.shows("id:usage-sidebar-empty")).toBe(false);
+  const summaryText = textOf(app, "id:usage-sidebar-summary");
+  expect(summaryText).toContain("42%");
+  expect(summaryText).toContain("84%");
+});
+
 test("Desktop (windows): Check usage toggle off hides sidebar item & stops polling; COMPAT(usageSetting) defaults enabled", async () => {
   const app = await open("./UsageTestFixture.tsx", {
     platform: "windows",
@@ -230,7 +246,7 @@ test("Desktop (windows): Sidebar cold-start Skeleton matches memorized 2 lines, 
   });
 
   await narrowApp.waitFor("id:usage-sidebar-summary");
-  expect(narrowApp.shows("id:usage-sidebar-meter-rep_claude_work")).toBe(false);
+  expect(narrowApp.shows("id:usage-sidebar-meter-rep_claude_work-rep_claude_work/5h")).toBe(false);
   expect(narrowApp.shows("id:usage-sidebar-entry-rep_claude_work")).toBe(true);
 
   // Empty reports fall back to concise Usage row that opens the modal.
@@ -292,9 +308,9 @@ test("Desktop (windows): Usage modal renders Dialog, plots, USD <$1 precision, h
   await app.press("id:usage-modal-refresh-btn");
   await app.waitUntil(() => textOf(app, "id:audit-refresh").includes('"forceRefresh":true'));
 
-  // Device-local Pin toggle unpins OpenRouter from sidebar immediately.
+  // Device-local per-balance Pin toggle unpins OpenRouter credits from sidebar immediately.
   expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(true);
-  await app.press("id:usage-pin-btn-rep_openrouter");
+  await app.press("id:usage-pin-openrouter-host-balance-credits");
   expect(app.shows("id:usage-sidebar-entry-rep_openrouter")).toBe(false);
 
   // Escape closes the Dialog and clears modal open state.
@@ -312,8 +328,10 @@ test("Desktop (windows): Agent session Usage card has NO Pin button and auto-hid
 
   await app.waitFor("id:agent-session-usage-card");
   expect(app.shows("id:agent-session-usage-report-rep_claude_work")).toBe(true);
-  // Modal is closed, so zero Pin buttons exist anywhere in the agent session card view.
-  expect(app.shows("id:usage-pin-btn-rep_claude_work")).toBe(false);
+  // Modal is closed, so zero per-window Pin checkboxes exist inside the agent session card view.
+  expect(app.shows("id:agent-session-usage-report-rep_claude_work")).toBe(true);
+  expect(app.shows("id:settings-usage-pin-claude-5h")).toBe(true); // From Settings card above.
+  expect(app.accessibility("id:agent-session-usage-card")?.role ?? "").not.toBe("checkbox");
 
   const noReportApp = await open("./UsageTestFixture.tsx", {
     platform: "windows",

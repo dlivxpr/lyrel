@@ -4,21 +4,27 @@ import type { UsageReportEntryDto } from "lyrel-native";
 import { hostsMirror } from "../components/directory_state";
 import { Button, Icon, ProviderIcon, Skeleton } from "../ui";
 import {
-  formatUsageSourceName,
-  pickPrimarySummaryMetric,
-  resolveSidebarFoldLayout,
-  resolveUsageStatusTone,
-} from "./format";
-import { projectUsageReports } from "./options";
+  choosePinnedUsageLayout,
+  estimatePinnedUsageWidths,
+  resolvePinnedUsage,
+  resolveUsageSidebarItem,
+  SUMMARY_LINE_HEIGHT,
+  SUMMARY_ROW_GAP,
+  type PinnedUsageLayout,
+  type PinnedUsageSource,
+  type PinnedUsageValue,
+  type UsagePin,
+} from "./pinned";
 import {
   openUsageModal,
-  pinnedReportIds,
-  selectPinnedSidebarReports,
   setSummaryLines,
   summaryLines,
-  usageLoading,
-  usageReports,
+  usageCardVisibility,
   usageDisplayMode,
+  usageLoading,
+  usagePins,
+  usageReports,
+  usageReportsSettled,
   usageSetting,
   usageSidebarVisible,
 } from "./store";
@@ -30,10 +36,14 @@ export interface UsageSidebarItemProps {
   reports?: readonly UsageReportEntryDto[];
   /** Optional override for loading state. */
   loading?: boolean;
+  /** Optional override for settled state. */
+  settled?: boolean;
   /** Optional override for host Check usage enabled flag. */
   enabled?: boolean;
-  /** Optional override for pinned report IDs. */
-  pinnedIds?: readonly string[];
+  /** Optional override for per-window/balance pins (`null` = source defaults). */
+  pins?: readonly UsagePin[] | null;
+  /** Optional override for card visibility map. */
+  cardVisibility?: Readonly<Record<string, boolean>>;
   /** Optional override for memorized cold-start line count (`1 | 2`). */
   memorizedLines?: 1 | 2;
   /** Optional reduced-motion override for Skeleton animation. */
@@ -59,11 +69,100 @@ function meterFillClass(tone: "success" | "warning" | "destructive" | "info" | "
   }
 }
 
+function valueSuffix(value: PinnedUsageValue, layout: PinnedUsageLayout): string {
+  if (layout === "labels" || layout === "meters") return value.shortLabel;
+  if (layout === "compact") return value.compactLabel;
+  return "";
+}
+
+function renderSourceItems(
+  source: PinnedUsageSource,
+  layout: PinnedUsageLayout,
+  sourceIndex: number,
+  wrapped: boolean,
+): JSX.Element {
+  return (
+    <View
+      testID={`usage-sidebar-entry-${source.key}`}
+      class="shrink-0 flex-row items-center"
+      style={{
+        height: SUMMARY_LINE_HEIGHT,
+        marginLeft: !wrapped && sourceIndex > 0 ? 12 : 0,
+      }}
+    >
+      <View class="flex-row items-center gap-1">
+        <ProviderIcon
+          provider={source.icon ?? source.sourceId}
+          size="sm"
+          tone="muted-foreground"
+          accessibilityLabel={source.sourceId}
+        />
+        {source.tag ? (
+          <Text
+            testID={`usage-sidebar-tag-${source.key}`}
+            class="max-w-14 shrink truncate text-xs text-muted-foreground"
+            style={{ lineHeight: SUMMARY_LINE_HEIGHT }}
+          >
+            {source.tag}
+          </Text>
+        ) : null}
+        {source.hasError ? (
+          <Icon
+            name="triangle-alert"
+            size="xs"
+            tone="destructive"
+            testID={`usage-sidebar-error-${source.key}`}
+          />
+        ) : null}
+      </View>
+
+      {source.values.map((value, valueIndex) => {
+        const suffix = valueSuffix(value, layout);
+        const meter = layout === "meters" ? value.meter : null;
+        const leadGap = valueIndex === 0 ? 6 : 8;
+        return (
+          <View
+            class="shrink-0 flex-row items-center"
+            style={{ marginLeft: leadGap }}
+          >
+            {meter ? (
+              <View
+                testID={`usage-sidebar-meter-${source.key}-${value.key}`}
+                class="h-1.5 w-5 shrink-0 overflow-hidden rounded-full bg-muted"
+                style={{ marginRight: 4 }}
+              >
+                <View
+                  class={`h-full rounded-full ${meterFillClass(meter.tone)}`}
+                  style={{
+                    width: `${Math.max(0, Math.min(100, meter.percent))}%`,
+                  }}
+                />
+              </View>
+            ) : null}
+            <Text
+              testID={`usage-sidebar-value-${value.key}`}
+              class="shrink-0 text-xs font-medium text-foreground tabular-nums"
+              style={{ lineHeight: SUMMARY_LINE_HEIGHT }}
+            >
+              {value.valueText}
+              {suffix ? (
+                <Text class="text-xs font-normal text-muted-foreground">
+                  {` ${suffix}`}
+                </Text>
+              ) : null}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
 /**
- * Compact sidebar footer **Usage** summary item.
- * - Hidden when host **Check usage** (`usage.enabled`) is `false`.
- * - Cold-start renders `Skeleton` matching memorized `1 | 2` row height to prevent footer jump.
- * - Width-adaptively drops meters then labels (max 2 lines; concise **Usage** row when empty).
+ * Compact sidebar footer **Usage** summary item aligned with Paseo:
+ * - Hidden when host **Check usage** (`usage.enabled`) or footer visibility is `false`.
+ * - Auto-pins source `summary` windows when `usagePins() === null`.
+ * - Uses Paseo's 5-tier width-adaptive layout: `meters` → `labels` → `compact` → `values` → `wrapped`.
  * - Clicking ANY state opens the route-less Usage modal.
  */
 export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | null {
@@ -71,32 +170,50 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
 
   const isEnabled = () => props.enabled ?? usageSetting().enabled;
   const isLoading = () => props.loading ?? usageLoading();
+  const isSettled = () =>
+    props.settled ??
+    (props.reports !== undefined ? true : usageReportsSettled() || !isLoading());
   const allReports = () => props.reports ?? usageReports();
-  const activePinnedIds = () => props.pinnedIds ?? pinnedReportIds();
+  const activePins = () => (props.pins !== undefined ? props.pins : usagePins());
+  const activeVisibility = () => props.cardVisibility ?? usageCardVisibility();
   const activeWidth = () => props.availableWidth ?? measuredWidth();
   const memorized = () => props.memorizedLines ?? summaryLines();
 
-  const visibleReports = () =>
-    selectPinnedSidebarReports(
-      projectUsageReports(allReports()),
-      activePinnedIds(),
-      false,
-    );
+  const resolvedSources = () =>
+    resolvePinnedUsage(allReports(), activePins(), {
+      displayMode: usageDisplayMode(),
+      cardVisibility: activeVisibility(),
+    });
 
-  const fold = () => {
-    const picked = visibleReports();
-    if (picked.length === 0) {
-      return { lines: 1 as const, showLabels: true, showMeters: false, maxVisibleItems: 0 };
-    }
-    return resolveSidebarFoldLayout(picked.length, activeWidth());
+  const itemState = () =>
+    resolveUsageSidebarItem({
+      hostPending: isLoading() && allReports().length === 0,
+      reportsSettled: isSettled(),
+      sources: resolvedSources(),
+    });
+
+  const chosenLayout = (): PinnedUsageLayout => {
+    const sources = resolvedSources();
+    if (sources.length === 0) return "labels";
+    const widths = estimatePinnedUsageWidths(sources);
+    return (
+      choosePinnedUsageLayout({
+        available: activeWidth(),
+        labelsWidth: widths.labelsWidth,
+        compactWidth: widths.compactWidth,
+        valuesWidth: widths.valuesWidth,
+        meterCount: widths.meterCount,
+      }) ?? "labels"
+    );
   };
 
   // Persist settled line count so the next cold start matches height with zero footer jump.
   effect(() => {
     if (!isEnabled()) return;
-    if (isLoading() && allReports().length === 0) return;
-    const picked = visibleReports();
-    const nextLines: 1 | 2 = picked.length === 0 ? 1 : fold().lines;
+    const state = itemState();
+    if (state.kind === "loading") return;
+    const nextLines: 1 | 2 =
+      state.kind === "summary" && chosenLayout() === "wrapped" ? 2 : 1;
     if (props.memorizedLines === undefined && nextLines !== summaryLines()) {
       queueMicrotask(() => setSummaryLines(nextLines));
     }
@@ -116,7 +233,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
     <View
       onLayout={({ bounds }) => {
         if (props.availableWidth === undefined && bounds.size.width > 0) {
-          measuredWidth.set(bounds.size.width);
+          measuredWidth.set(Math.max(0, bounds.size.width - 16));
         }
       }}
     >
@@ -125,8 +242,8 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
           return null;
         }
 
-        const loadingCold = isLoading() && allReports().length === 0;
-        if (loadingCold) {
+        const state = itemState();
+        if (state.kind === "loading") {
           const lines = memorized();
           return (
             <Button
@@ -140,43 +257,27 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               <View
                 testID="usage-sidebar-skeleton"
                 accessibilityDescription={`lines:${lines}`}
-                class="w-full gap-1.5"
-                style={{ minHeight: lines === 2 ? 40 : 20 }}
+                class="w-full gap-1"
+                style={{
+                  minHeight:
+                    lines === 2
+                      ? 2 * SUMMARY_LINE_HEIGHT + SUMMARY_ROW_GAP
+                      : SUMMARY_LINE_HEIGHT,
+                }}
               >
-                <View class="flex-row items-center gap-2">
-                  <Skeleton
-                    shape="circle"
-                    size={14}
-                    reducedMotion={props.reducedMotion}
-                  />
-                  <Skeleton
-                    width={96}
-                    height={12}
-                    reducedMotion={props.reducedMotion}
-                  />
-                  <Skeleton
-                    width={36}
-                    height={12}
-                    reducedMotion={props.reducedMotion}
-                  />
+                <View class="flex-row items-center gap-1.5" style={{ height: SUMMARY_LINE_HEIGHT }}>
+                  <Skeleton shape="circle" size={14} reducedMotion={props.reducedMotion} />
+                  <Skeleton width={20} height={6} reducedMotion={props.reducedMotion} />
+                  <Skeleton width={28} height={10} reducedMotion={props.reducedMotion} />
+                  <Skeleton shape="circle" size={14} reducedMotion={props.reducedMotion} />
+                  <Skeleton width={20} height={6} reducedMotion={props.reducedMotion} />
+                  <Skeleton width={28} height={10} reducedMotion={props.reducedMotion} />
                 </View>
                 {lines === 2 ? (
-                  <View class="flex-row items-center gap-2">
-                    <Skeleton
-                      shape="circle"
-                      size={14}
-                      reducedMotion={props.reducedMotion}
-                    />
-                    <Skeleton
-                      width={80}
-                      height={12}
-                      reducedMotion={props.reducedMotion}
-                    />
-                    <Skeleton
-                      width={40}
-                      height={12}
-                      reducedMotion={props.reducedMotion}
-                    />
+                  <View class="flex-row items-center gap-1.5" style={{ height: SUMMARY_LINE_HEIGHT }}>
+                    <Skeleton shape="circle" size={14} reducedMotion={props.reducedMotion} />
+                    <Skeleton width={20} height={6} reducedMotion={props.reducedMotion} />
+                    <Skeleton width={28} height={10} reducedMotion={props.reducedMotion} />
                   </View>
                 ) : null}
               </View>
@@ -184,8 +285,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
           );
         }
 
-        const picked = visibleReports();
-        if (picked.length === 0) {
+        if (state.kind === "entry") {
           return (
             <Button
               testID={props.testID ?? "usage-sidebar-item"}
@@ -198,6 +298,7 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
               <View
                 testID="usage-sidebar-empty"
                 class="flex-row items-center gap-2"
+                style={{ minHeight: SUMMARY_LINE_HEIGHT }}
               >
                 <Icon name="gauge" size="sm" tone="muted-foreground" />
                 <Text class="text-xs font-medium text-muted-foreground">
@@ -208,8 +309,9 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
           );
         }
 
-        const layout = fold();
-        const shown = picked.slice(0, layout.maxVisibleItems || 2);
+        const layout = chosenLayout();
+        const wrapped = layout === "wrapped";
+        const lines: 1 | 2 = wrapped ? 2 : 1;
 
         return (
           <Button
@@ -222,84 +324,24 @@ export function UsageSidebarItem(props: UsageSidebarItemProps): JSX.Element | nu
           >
             <View
               testID="usage-sidebar-summary"
-              accessibilityDescription={`lines:${layout.lines};labels:${layout.showLabels};meters:${layout.showMeters}`}
+              accessibilityDescription={`layout:${layout};lines:${lines}`}
               class={
-                layout.lines === 2
-                  ? "w-full flex-col gap-1"
-                  : "w-full flex-row items-center gap-2.5"
+                wrapped
+                  ? "w-full flex-row flex-wrap items-center gap-x-3 gap-y-1 overflow-hidden"
+                  : "w-full flex-row items-center overflow-hidden"
+              }
+              style={
+                wrapped
+                  ? {
+                      minHeight: 2 * SUMMARY_LINE_HEIGHT + SUMMARY_ROW_GAP,
+                      maxHeight: 2 * SUMMARY_LINE_HEIGHT + SUMMARY_ROW_GAP,
+                    }
+                  : { minHeight: SUMMARY_LINE_HEIGHT }
               }
             >
-              {shown.map((report) => {
-                const metric = pickPrimarySummaryMetric(report, usageDisplayMode());
-                const sourceName = formatUsageSourceName(report);
-                const shortName = report.accountLabel?.trim() || report.sourceLabel;
-                const hasAlert =
-                  report.status === "error" ||
-                  report.status === "unavailable" ||
-                  Boolean(report.refreshDeferred);
-                const tone = resolveUsageStatusTone(
-                  metric?.tone,
-                  metric?.usedPct,
-                );
-                const valueText =
-                  metric?.valueText ??
-                  (report.status === "error"
-                    ? t("usage.sidebar.errorBadge")
-                    : report.refreshDeferred
-                      ? t("usage.sidebar.deferredBadge")
-                      : "—");
-
-                return (
-                  <View
-                    testID={`usage-sidebar-entry-${report.id}`}
-                    class="min-w-0 flex-1 flex-row items-center gap-1.5"
-                  >
-                    <ProviderIcon
-                      provider={report.icon ?? report.sourceId}
-                      size="sm"
-                      tone="muted-foreground"
-                      accessibilityLabel={sourceName}
-                    />
-                    {layout.showLabels ? (
-                      <Text
-                        testID={`usage-sidebar-label-${report.id}`}
-                        class="max-w-14 shrink truncate text-xs text-muted-foreground"
-                      >
-                        {shortName}
-                      </Text>
-                    ) : null}
-                    {hasAlert ? (
-                      <Icon
-                        name={
-                          report.status === "error"
-                            ? "alert-circle"
-                            : "alert-triangle"
-                        }
-                        size="sm"
-                        tone={
-                          report.status === "error" ? "destructive" : "warning"
-                        }
-                      />
-                    ) : null}
-                    {layout.showMeters && metric?.usedPct != null ? (
-                      <View
-                        testID={`usage-sidebar-meter-${report.id}`}
-                        class="h-1.5 min-w-6 flex-1 overflow-hidden rounded-full bg-muted"
-                      >
-                        <View
-                          class={`h-full rounded-full ${meterFillClass(tone)}`}
-                          style={{
-                            width: `${Math.max(0, Math.min(100, metric.usedPct))}%`,
-                          }}
-                        />
-                      </View>
-                    ) : null}
-                    <Text class="shrink-0 text-xs font-medium text-foreground tabular-nums">
-                      {valueText}
-                    </Text>
-                  </View>
-                );
-              })}
+              {state.sources.map((source, idx) =>
+                renderSourceItems(source, layout, idx, wrapped),
+              )}
             </View>
           </Button>
         );

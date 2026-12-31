@@ -25,7 +25,8 @@ import {
   resolveUsageStatusTone,
 } from "./format";
 import type { UsageDisplayMode } from "./options";
-import { isReportPinned, pinnedReportIds, togglePinnedReportId } from "./store";
+import { canPinBalance } from "./pinned";
+import { isUsagePinActive, toggleUsagePin, usagePins } from "./store";
 
 export interface UsageReportCardProps {
   readonly report: UsageReportEntryDto;
@@ -194,10 +195,6 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
   const report = () => props.report;
   const metrics = () => extractReportMetrics(report());
   const sourceName = () => formatUsageSourceName(report());
-  const pinned = () => {
-    void pinnedReportIds();
-    return isReportPinned(report().id);
-  };
   const barItems = () =>
     showCharts() ? buildQuotaBarItems(report(), props.nowMs, props.displayMode) : [];
   const primaryWindow = () =>
@@ -205,6 +202,10 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
   const primaryPct = () => {
     const win = primaryWindow();
     return win ? resolveUsedPct(win) : null;
+  };
+  const isPinned = (pin: { sourceId: string; windowId: string } | { sourceId: string; balanceId: string }) => {
+    void usagePins();
+    return isUsagePinActive(pin);
   };
 
   return (
@@ -294,25 +295,6 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
               onPress={() => props.onRefreshReport?.(props.report.id)}
             />
           ) : null}
-
-          {props.pinnable !== false ? (
-            <Button
-              testID={`${prefix()}usage-pin-btn-${props.report.id}`}
-              variant={pinned() ? "secondary" : "outline"}
-              size="sm"
-              selected={pinned()}
-              accessibilityLabel={
-                pinned()
-                  ? t("usage.modal.unpinAriaLabel", { name: sourceName() })
-                  : t("usage.modal.pinAriaLabel", { name: sourceName() })
-              }
-              onPress={() => togglePinnedReportId(props.report.id)}
-            >
-              {pinned()
-                ? t("usage.modal.pinnedAction")
-                : t("usage.modal.pinAction")}
-            </Button>
-          ) : null}
         </View>
       </View>
 
@@ -325,25 +307,27 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
         const win = primaryWindow();
         const pct = primaryPct();
         return (
-          <View class="flex-row flex-wrap items-center gap-3">
+          <View class="flex-row items-center gap-4">
             {win && pct !== null ? (
-              <QuotaGauge
-                testID={`usage-gauge-${props.report.id}`}
-                value={pct}
-                max={100}
-                size="sm"
-                label={win.shortLabel ?? win.label}
-                subtitle={
-                  formatResetLabel(win.resetsAt, props.nowMs)
-                    ? t("usage.modal.resetsIn", {
-                        time: formatResetLabel(win.resetsAt, props.nowMs) ?? "",
-                      })
-                    : undefined
-                }
-                reducedMotion={props.reducedMotion}
-              />
+              <View class="shrink-0">
+                <QuotaGauge
+                  testID={`usage-gauge-${props.report.id}`}
+                  value={pct}
+                  max={100}
+                  size="sm"
+                  label={win.shortLabel ?? win.label}
+                  subtitle={
+                    formatResetLabel(win.resetsAt, props.nowMs)
+                      ? t("usage.modal.resetsIn", {
+                          time: formatResetLabel(win.resetsAt, props.nowMs) ?? "",
+                        })
+                      : undefined
+                  }
+                  reducedMotion={props.reducedMotion}
+                />
+              </View>
             ) : null}
-            <View class="min-w-48 flex-1">
+            <View class="min-w-0 flex-1 overflow-hidden">
               <QuotaBarChart
                 testID={`usage-bar-chart-${props.report.id}`}
                 items={items}
@@ -359,6 +343,7 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
       {() => {
         const wins = metrics().windows;
         if (wins.length === 0) return null;
+        const canPin = props.pinnable !== false;
         return (
           <View class="gap-1.5">
             {wins.map((w) => {
@@ -371,13 +356,14 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
                   : tone === "warning"
                     ? "bg-warning"
                     : "bg-success";
-              return (
-                <View class="gap-1">
+              const pin = { sourceId: props.report.sourceId, windowId: w.id };
+              const rowContent = (
+                <View class="w-full gap-1">
                   <View class="flex-row flex-wrap items-center justify-between gap-2">
-                    <Text class="text-xs font-medium text-foreground">
+                    <Text class="min-w-0 flex-1 text-xs font-medium text-foreground">
                       {w.label}
                     </Text>
-                    <View class="flex-row items-center gap-2">
+                    <View class="shrink-0 flex-row items-center gap-2">
                       {reset ? (
                         <Text class="text-xs text-muted-foreground tabular-nums">
                           {t("usage.modal.resetsIn", { time: reset })}
@@ -398,6 +384,22 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
                             `${Math.round(usedPct)}%`}
                         </Badge>
                       ) : null}
+                      {canPin && usedPct !== null ? (
+                        <View
+                          testID={
+                            isPinned(pin)
+                              ? "usage-pin-glyph-pinned"
+                              : "usage-pin-glyph-unpinned"
+                          }
+                          class="size-3.5 items-center justify-center"
+                        >
+                          <Icon
+                            name="pin"
+                            size="xs"
+                            tone={isPinned(pin) ? "foreground" : "muted-foreground"}
+                          />
+                        </View>
+                      ) : null}
                     </View>
                   </View>
                   {!showCharts() && usedPct !== null ? (
@@ -412,6 +414,30 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
                   ) : null}
                 </View>
               );
+
+              if (!canPin || usedPct === null) {
+                return rowContent;
+              }
+
+              const pinned = isPinned(pin);
+              return (
+                <Button
+                  testID={`${prefix()}usage-pin-${props.report.sourceId}-${w.id}`}
+                  variant="ghost"
+                  size="sm"
+                  role="checkbox"
+                  accessibilityState={{ checked: pinned }}
+                  accessibilityLabel={
+                    pinned
+                      ? t("usage.modal.unpinAriaLabel", { name: `${sourceName()} ${w.label}` })
+                      : t("usage.modal.pinAriaLabel", { name: `${sourceName()} ${w.label}` })
+                  }
+                  class="h-auto w-full justify-start rounded-md px-1.5 py-1 hover:bg-surface-hover"
+                  onPress={() => toggleUsagePin(pin)}
+                >
+                  {rowContent}
+                </Button>
+              );
             })}
           </View>
         );
@@ -420,34 +446,79 @@ export function UsageReportCard(props: UsageReportCardProps): JSX.Element {
       {() => {
         const bals = metrics().balances;
         if (bals.length === 0) return null;
+        const canPin = props.pinnable !== false;
         return (
           <View class="gap-1.5">
             <Separator />
             <Text class="text-xs font-semibold text-muted-foreground">
               {t("usage.modal.balancesHeading")}
             </Text>
-            {bals.map((b) => (
-              <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <Text class="text-xs font-medium text-foreground">{b.label}</Text>
-                <View class="flex-row flex-wrap items-center gap-3">
-                  {b.used !== null && b.used !== undefined ? (
-                    <Text class="text-xs text-foreground tabular-nums">
-                      {`${t("usage.modal.usedLabel")}: ${formatAmount(b.used, b.unit)}`}
-                    </Text>
-                  ) : null}
-                  {b.remaining !== null && b.remaining !== undefined ? (
-                    <Text class="text-xs text-foreground tabular-nums">
-                      {`${t("usage.modal.remainingLabel")}: ${formatAmount(b.remaining, b.unit)}`}
-                    </Text>
-                  ) : null}
-                  {b.limit !== null && b.limit !== undefined ? (
-                    <Text class="text-xs text-muted-foreground tabular-nums">
-                      {`${t("usage.modal.limitLabel")}: ${formatAmount(b.limit, b.unit)}`}
-                    </Text>
-                  ) : null}
+            {bals.map((b) => {
+              const pinnableBalance = canPin && canPinBalance(b);
+              const pin = { sourceId: props.report.sourceId, balanceId: b.id };
+              const pinned = pinnableBalance ? isPinned(pin) : false;
+              const rowContent = (
+                <View class="w-full flex-row flex-wrap items-center justify-between gap-2">
+                  <Text class="text-xs font-medium text-foreground">{b.label}</Text>
+                  <View class="flex-row flex-wrap items-center gap-3">
+                    {b.used !== null && b.used !== undefined ? (
+                      <Text class="text-xs text-foreground tabular-nums">
+                        {`${t("usage.modal.usedLabel")}: ${formatAmount(b.used, b.unit)}`}
+                      </Text>
+                    ) : null}
+                    {b.remaining !== null && b.remaining !== undefined ? (
+                      <Text class="text-xs text-foreground tabular-nums">
+                        {`${t("usage.modal.remainingLabel")}: ${formatAmount(b.remaining, b.unit)}`}
+                      </Text>
+                    ) : null}
+                    {b.limit !== null && b.limit !== undefined ? (
+                      <Text class="text-xs text-muted-foreground tabular-nums">
+                        {`${t("usage.modal.limitLabel")}: ${formatAmount(b.limit, b.unit)}`}
+                      </Text>
+                    ) : null}
+                    {pinnableBalance ? (
+                      <View
+                        testID={
+                          pinned
+                            ? "usage-pin-glyph-pinned"
+                            : "usage-pin-glyph-unpinned"
+                        }
+                        class="size-3.5 items-center justify-center"
+                      >
+                        <Icon
+                          name="pin"
+                          size="xs"
+                          tone={pinned ? "foreground" : "muted-foreground"}
+                        />
+                      </View>
+                    ) : null}
+                  </View>
                 </View>
-              </View>
-            ))}
+              );
+
+              if (!pinnableBalance) {
+                return rowContent;
+              }
+
+              return (
+                <Button
+                  testID={`${prefix()}usage-pin-${props.report.sourceId}-balance-${b.id}`}
+                  variant="ghost"
+                  size="sm"
+                  role="checkbox"
+                  accessibilityState={{ checked: pinned }}
+                  accessibilityLabel={
+                    pinned
+                      ? t("usage.modal.unpinAriaLabel", { name: `${sourceName()} ${b.label}` })
+                      : t("usage.modal.pinAriaLabel", { name: `${sourceName()} ${b.label}` })
+                  }
+                  class="h-auto w-full justify-start rounded-md px-1.5 py-1 hover:bg-surface-hover"
+                  onPress={() => toggleUsagePin(pin)}
+                >
+                  {rowContent}
+                </Button>
+              );
+            })}
           </View>
         );
       }}

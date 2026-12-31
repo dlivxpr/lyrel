@@ -195,10 +195,9 @@ test("Visual capture: Diagnostics Center disclosure & redacted export result", a
       },
     });
 
-    await app.waitFor("id:settings-about-section-diagnostics-disclosure");
-    await app.press("id:settings-about-section-diagnostics-export-btn");
+    await app.press("id:settings-about-section-app-diagnostic-run-btn");
     await app.waitFor("id:settings-about-section-diagnostics-state-success");
-    await app.press("id:settings-about-section-diagnostics-preview-toggle");
+    await app.press("id:settings-about-section-diagnostics-disclosure-toggle");
     await app.waitFor("id:settings-about-section-diagnostics-preview-json");
     await captureIfGraphical(app, v.file);
     expect(app.shows("id:settings-about-section-diagnostics-state-success")).toBe(true);
@@ -248,6 +247,6 @@ test("Visual capture: About / Changelog / nsh/updater & sidecar parity mismatch"
     await app.waitFor("id:settings-about-section-download-update-btn");
     await captureIfGraphical(app, c.file);
     expect(app.shows("id:settings-about-section-sidecar-card")).toBe(true);
-    expect(app.shows("id:settings-about-section-changelog-0.1.0")).toBe(true);
+    expect(app.shows("id:settings-about-section-whats-new-row")).toBe(true);
   }
 });

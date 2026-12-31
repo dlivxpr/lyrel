@@ -20,7 +20,6 @@ import {
 import { createHostUsageClient, type UsageClient } from "./api";
 import { UsageReportCard } from "./UsageReportCard";
 import {
-  projectUsageReports,
   resolveUsageHostId,
   usageSourceOptions,
   type UsageDisplayMode,
@@ -28,9 +27,11 @@ import {
 import {
   closeUsageModal,
   openUsageModal,
+  setUsageCardOn,
   setUsageDisplayMode,
   setUsageSidebarVisible,
   syncHostUsage,
+  usageCardVisibility,
   usageDisplayMode,
   usageError,
   usageSidebarVisible,
@@ -82,7 +83,6 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   const refreshingReportIds = signal<ReadonlySet<string>>(new Set());
   const optionsOpen = signal(false);
   const selectedHostId = signal<string | null>(usageModalHostId());
-  const selectedSourceIds = signal<readonly string[] | null>(null);
   const localDisplayMode = signal<UsageDisplayMode>(usageDisplayMode());
   let popOverlay: (() => void) | null = null;
   let dialogFocusRef: ViewRef | null = null;
@@ -90,8 +90,19 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   const isOpen = () => props.open ?? usageModalOpen();
   const isEnabled = () => props.enabled ?? usageSetting().enabled;
   const list = () => props.reports ?? usageReports();
-  const projectedList = () => projectUsageReports(list(), { visibleSourceIds: selectedSourceIds() });
-  const sourceOptions = () => usageSourceOptions(list(), selectedSourceIds());
+  const sourceVisibilityIds = () => {
+    const map = usageCardVisibility();
+    const visible = new Set<string>();
+    for (const report of list()) {
+      if (map[report.id] !== false) visible.add(report.sourceId);
+    }
+    return Array.from(visible);
+  };
+  const projectedList = () => {
+    const map = usageCardVisibility();
+    return list().filter((r) => map[r.id] !== false);
+  };
+  const sourceOptions = () => usageSourceOptions(list(), sourceVisibilityIds());
   const isLoading = () => (props.loading ?? usageLoading()) || localRefreshing();
   const topError = () => props.error ?? usageError();
   const nowMs = () => props.nowMs ?? Date.now();
@@ -198,12 +209,12 @@ export function UsageModal(props: UsageModalProps): JSX.Element {
   };
 
   const toggleSource = (sourceId: string) => {
-    const all = sourceOptions().map((source) => source.id);
-    const current = selectedSourceIds() ?? all;
-    const next = current.includes(sourceId)
-      ? current.filter((id) => id !== sourceId)
-      : [...current, sourceId];
-    selectedSourceIds.set(next);
+    const matching = list().filter((r) => r.sourceId === sourceId);
+    const map = usageCardVisibility();
+    const anyOn = matching.some((r) => map[r.id] !== false);
+    for (const report of matching) {
+      setUsageCardOn(report.id, !anyOn);
+    }
   };
 
   const handleHostChange = async (hostId: string) => {

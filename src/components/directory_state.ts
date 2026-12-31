@@ -11,7 +11,7 @@ import {
 } from "lyrel-native";
 import { applyScriptStatusUpdate } from "../automation/scripts/store";
 import { createHostUsageClient } from "../usage/api";
-import { applyUsageStreamEvent, syncHostUsage } from "../usage/store";
+import { applyUsageStreamEvent, syncHostUsage, usageLoading, usageReports } from "../usage/store";
 
 export interface DirectoryWorkspaceView {
   readonly hostId: string;
@@ -376,6 +376,16 @@ export async function startDirectorySync(): Promise<() => void> {
   }
 
   await refreshDirectoryMirror();
+
+  const connectedHost = hostsMirror().find((h) => h.state === "connected");
+  if (connectedHost && usageReports().length === 0 && !usageLoading()) {
+    try {
+      const { client, dispose } = createHostUsageClient(connectedHost.hostId);
+      void syncHostUsage(client, { hostId: connectedHost.hostId }).finally(() => dispose());
+    } catch {
+      // Non-fatal: host may already be disposed during shutdown/tests.
+    }
+  }
 
   return () => {
     stopDirectorySync();

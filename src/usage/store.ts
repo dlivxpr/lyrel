@@ -4,16 +4,27 @@ import type {
   UsageReportEntryDto,
 } from "lyrel-native";
 import { redactSecretsInMessage } from "../runtime/errors";
+import { setSidebarFooterItemVisible, sidebarFooterItems } from "../store/shell_store";
 import {
   parseUsageStreamEvent,
   resolveEffectiveUsageSetting,
   type UsageClient,
 } from "./api";
+import {
+  isUsageCardVisible,
+  isUsagePinSelected,
+  toggleUsagePinSelection,
+  type UsagePin,
+} from "./pinned";
 
 /** Storage key matching Paseo `v0.22.4` for memorized sidebar summary line count (`1 | 2`). */
 export const USAGE_SUMMARY_LINES_KEY = "usage-summary-lines";
-/** Storage key for device-local pinned **Report IDs**. */
+/** Storage key for legacy whole-report pinned **Report IDs**. */
 export const USAGE_PINNED_REPORTS_KEY = "usage-pinned-reports";
+/** Storage key for Paseo-aligned per-window/balance pins (`null` = source defaults). */
+export const USAGE_PINS_KEY = "usage-pins";
+/** Storage key for per-report card visibility overrides (`Record<reportId, boolean>`). */
+export const USAGE_CARD_VISIBILITY_KEY = "usage-card-visibility";
 /** Device-local visibility toggle for the Usage sidebar projection. */
 export const USAGE_SIDEBAR_VISIBLE_KEY = "usage-sidebar-visible";
 
@@ -26,6 +37,9 @@ export type UsageDisplayMode = "used" | "remaining";
 // -----------------------------------------------------------------------------
 
 const pinnedReportIdsSignal = signal<string[]>([]);
+const usagePinsSignal = signal<UsagePin[] | null>(null);
+const usageCardVisibilitySignal = signal<Record<string, boolean>>({});
+const usageReportsSettledSignal = signal(false);
 const summaryLinesSignal = signal<UsageSummaryLines>(1);
 const usageSidebarVisibleSignal = signal(true);
 const usageDisplayModeSignal = signal<UsageDisplayMode>("used");
@@ -104,12 +118,67 @@ export function setSummaryLines(lines: UsageSummaryLines): void {
   void safeStorageSet(USAGE_SUMMARY_LINES_KEY, String(normalized));
 }
 
+export function usagePins(): UsagePin[] | null {
+  return usagePinsSignal();
+}
+
+export function setUsagePins(pins: readonly UsagePin[] | null): void {
+  const next = pins === null ? null : [...pins];
+  usagePinsSignal.set(next);
+  void safeStorageSet(USAGE_PINS_KEY, JSON.stringify(next));
+}
+
+export function isUsagePinActive(pin: UsagePin, reports?: readonly UsageReportEntryDto[]): boolean {
+  return isUsagePinSelected(
+    usagePinsSignal(),
+    pin,
+    reports ?? usageReportsSignal(),
+    usageDisplayModeSignal(),
+  );
+}
+
+export function toggleUsagePin(pin: UsagePin, reports?: readonly UsageReportEntryDto[]): UsagePin[] {
+  const next = toggleUsagePinSelection(
+    usagePinsSignal(),
+    pin,
+    reports ?? usageReportsSignal(),
+    usageDisplayModeSignal(),
+  );
+  setUsagePins(next);
+  return next;
+}
+
+export function usageCardVisibility(): Record<string, boolean> {
+  return usageCardVisibilitySignal();
+}
+
+export function isUsageCardOn(report: Pick<UsageReportEntryDto, "id" | "defaultEnabled">): boolean {
+  return isUsageCardVisible(usageCardVisibilitySignal(), report);
+}
+
+export function setUsageCardOn(reportId: string, on: boolean): void {
+  const next = { ...usageCardVisibilitySignal(), [reportId]: on };
+  usageCardVisibilitySignal.set(next);
+  void safeStorageSet(USAGE_CARD_VISIBILITY_KEY, JSON.stringify(next));
+}
+
+export function usageReportsSettled(): boolean {
+  return usageReportsSettledSignal();
+}
+
+export function setUsageReportsSettled(settled: boolean): void {
+  usageReportsSettledSignal.set(settled);
+}
+
 export function usageSidebarVisible(): boolean {
+  const footerUsage = sidebarFooterItems().find((item) => item.id === "usage");
+  if (footerUsage && !footerUsage.visible) return false;
   return usageSidebarVisibleSignal();
 }
 
 export function setUsageSidebarVisible(visible: boolean): void {
   usageSidebarVisibleSignal.set(visible);
+  setSidebarFooterItemVisible("usage", visible);
   void safeStorageSet(USAGE_SIDEBAR_VISIBLE_KEY, String(visible));
 }
 
@@ -217,6 +286,7 @@ export function replaceUsageReports(reports: readonly UsageReportEntryDto[]): vo
   const sorted = sortUsageReports(Array.from(byId.values()));
   batch(() => {
     usageReportsSignal.set(sorted);
+    usageReportsSettledSignal.set(true);
     const latest = sorted.reduce<string | null>(
       (acc, r) => (!acc || r.fetchedAt > acc ? r.fetchedAt : acc),
       null,
@@ -282,11 +352,13 @@ export function selectPinnedSidebarReports(
   return [];
 }
 
-/** Hydrates device-local Usage prefs (`usage-summary-lines` & `usage-pinned-reports`). */
+/** Hydrates device-local Usage prefs (`usage-summary-lines`, `usage-pins`, `usage-card-visibility`, etc.). */
 export async function hydrateUsagePrefs(): Promise<void> {
-  const [rawLines, rawPinned, rawSidebarVisible, rawDisplayMode] = await Promise.all([
+  const [rawLines, rawPinned, rawPins, rawVisibility, rawSidebarVisible, rawDisplayMode] = await Promise.all([
     safeStorageGet(USAGE_SUMMARY_LINES_KEY),
     safeStorageGet(USAGE_PINNED_REPORTS_KEY),
+    safeStorageGet(USAGE_PINS_KEY),
+    safeStorageGet(USAGE_CARD_VISIBILITY_KEY),
     safeStorageGet(USAGE_SIDEBAR_VISIBLE_KEY),
     safeStorageGet("usage-display-mode"),
   ]);
@@ -306,6 +378,44 @@ export async function hydrateUsagePrefs(): Promise<void> {
         }
       } catch {
         // Corrupt pinned list falls back to empty.
+      }
+    }
+    if (rawPins === "null") {
+      usagePinsSignal.set(null);
+    } else if (rawPins) {
+      try {
+        const parsed = JSON.parse(rawPins);
+        if (parsed === null) {
+          usagePinsSignal.set(null);
+        } else if (Array.isArray(parsed)) {
+          const valid: UsagePin[] = [];
+          for (const item of parsed) {
+            if (item && typeof item === "object" && typeof item.sourceId === "string") {
+              if (typeof item.windowId === "string") {
+                valid.push({ sourceId: item.sourceId, windowId: item.windowId });
+              } else if (typeof item.balanceId === "string") {
+                valid.push({ sourceId: item.sourceId, balanceId: item.balanceId });
+              }
+            }
+          }
+          usagePinsSignal.set(valid);
+        }
+      } catch {
+        // Corrupt pins fall back to source defaults (`null`).
+      }
+    }
+    if (rawVisibility) {
+      try {
+        const parsed = JSON.parse(rawVisibility);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const map: Record<string, boolean> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === "boolean") map[k] = v;
+          }
+          usageCardVisibilitySignal.set(map);
+        }
+      } catch {
+        // Corrupt visibility falls back to empty.
       }
     }
     if (rawSidebarVisible === "false" || rawSidebarVisible === "true") {
@@ -416,7 +526,10 @@ export async function syncHostUsage(
     }
   } finally {
     if (seq === syncSeq) {
-      usageLoadingSignal.set(false);
+      batch(() => {
+        usageLoadingSignal.set(false);
+        usageReportsSettledSignal.set(true);
+      });
     }
   }
   return setting;
@@ -428,6 +541,9 @@ export function resetUsageStore(): void {
   activeSyncHostId = null;
   batch(() => {
     pinnedReportIdsSignal.set([]);
+    usagePinsSignal.set(null);
+    usageCardVisibilitySignal.set({});
+    usageReportsSettledSignal.set(false);
     summaryLinesSignal.set(1);
     usageSidebarVisibleSignal.set(true);
     usageDisplayModeSignal.set("used");
